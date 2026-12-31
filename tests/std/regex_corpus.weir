@@ -107,6 +107,7 @@ fn main() with Alloc, Stdout, Env {
     let t = Tally { run: 0, failed: 0, limit: if full() { 100000 } else { 4 } };
     cases(&mut t);
     testdata(&mut t);
+    many_groups(&mut t);
     println(f"{t.run} cases, {t.failed} failed");
 }
 
@@ -795,6 +796,33 @@ fn cases(t: &mut Tally) with Alloc, Stdout {
     );
     c(t, b"bob@", b"\xffbob@\xffbo", b"f:1-5 i:1-5 c:1-5 p:1,3 r:\xff<>\xffbo");
     c(t, b"(?-u:\\xff)ab", b"ab \xffa \xffab", b"f:6-9 i:6-9 c:6-9 p:6,0 r:ab \xffa <>");
+}
+
+// std's own: the slots of thousands of groups take no memory till threads fill them, and past a
+// gigabyte of room the pattern is an error, where a cache of it could only end the run.
+fn many_groups(t: &mut Tally) with Alloc, Stdout {
+    for (n, fits) in [(2000, true), (6000, false)] {
+        if t.run >= t.limit { return };
+        t.run +%= 1;
+        let p: Buf<u8> = Buf::new();
+        for _ in 0..n { p.extend_from_slice(b"(a)") }
+        let h: Buf<u8> = Buf::new();
+        for _ in 0..n { h.push(b'a') }
+        let ok = match Regex::new(&p) {
+            Ok(re) => {
+                let cache = re.cache();
+                let locs: CaptureLocations = re.capture_locations();
+                fits
+                    && re.captures_read(&mut cache, &mut locs, &h).is_some()
+                    && locs.get(n) == Some((n -% 1, n))
+            },
+            Err(e) => !fits && e.kind() is CompiledTooBig(_),
+        };
+        if !ok {
+            t.failed +%= 1;
+            println(f"{n} groups")
+        }
+    }
 }
 
 // The crate's own tables (its testdata/*.toml), those of the files named: each a mistake an engine

@@ -5,6 +5,39 @@
 //! and `*`, `+`, `?` and `{n,m}` are greedy unless written lazy. The search never backtracks:
 //! it is linear in the haystack for a given pattern.
 //!
+//! A pattern is compiled once, `Regex::new`, and searched with beside a cache, which holds what
+//! the searches write. A `\` of the pattern is `\\` in a literal, `b"\\d+"`:
+//!
+//! ```weir
+//! use std::regex::{Matches, Regex};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Panic, Stdout {
+//!     let Ok(re) = Regex::new(b"([a-z]+)=([0-9]+)") else { panic("a pattern that is wrong") };
+//!     let cache = re.cache();
+//!     let text = b"width=80 height=24";
+//!     if let Some(m) = re.find(&mut cache, text) { println(f"{m:?} {m.as_bytes(text)}") };
+//!     let groups = re.capture_locations();
+//!     let it = Matches::new();
+//!     while it.next_captures(&re, &mut cache, text, &mut groups).is_some() {
+//!         let (Some(k), Some(v)) = (groups.get_match(1), groups.get_match(2)) else { continue };
+//!         println(f"{k.as_bytes(text)} is {v.as_bytes(text)}")
+//!     };
+//!     // The error of a pattern a user typed says where it is wrong.
+//!     if let Err(e) = Regex::new(b"[a-z") { println(&e) }
+//! }
+//!
+//! //> Match(0..8) width=80
+//! //> width is 80
+//! //> height is 24
+//! //> regex parse error:
+//! //>     [a-z
+//! //>     ^
+//! //> error: unclosed character class
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
 //! A haystack is any bytes, UTF-8 or not, and every offset a search answers is a byte offset.
 //! Unicode classes (`.`, `\w`, `\p{Greek}`, a literal `é`) match only well-formed UTF-8, so a
 //! byte that starts no sequence matches none of them; under `(?-u)` a class is over bytes, and
@@ -37,8 +70,18 @@
 //! taken to keep what it is handed; [`CaptureLocations`] holds offsets, and the haystack and
 //! group names are passed where needed; `shortest_match` answers the earliest end the search
 //! sees, where the crate's depends on which of its engines runs; the DFA caches have a fixed
-//! size, so a pattern whose DFA needs more states than they hold runs on the Pike VM. A pattern
-//! is bytes and must be UTF-8; replacements append to a buffer the caller hands in.
+//! size, so a pattern whose DFA needs more states than they hold runs on the Pike VM; a pattern
+//! of thousands of groups is refused ([`ErrorKind::CompiledTooBig`]) where the crate's caches
+//! would take gigabytes; a group under `{0}` is counted, and never matches, where the crate
+//! forgets it. A pattern is bytes and must be UTF-8; replacements append to a buffer the caller
+//! hands in.
+//!
+//! A pattern from a stranger is safe to compile and to search with: what it takes is bounded by
+//! the pattern's length, [`SIZE_LIMIT`] and the haystack's, and nothing panics. Bound the
+//! pattern's length too, as compiling takes up to a millisecond for each class of a few bytes
+//! (`[\pL&&\w]`). One search is linear in the haystack; a walk over all its matches is a search
+//! for each, which a pattern that must read to the end of the haystack to rule a longer match out
+//! (`.*[^A-Z]|[A-Z]` over capitals) makes quadratic.
 use buf::{Buf};
 use bytes::{find, find_byte, is_ascii_alphanumeric, range};
 use char::{};
@@ -61,7 +104,8 @@ use utf8::{char_at, valid_up_to};
 pub enum ErrorKind: copy {
     /// The pattern is not valid syntax, names a class that does not exist, or is not UTF-8.
     Syntax,
-    /// The compiled program would exceed this many bytes ([`SIZE_LIMIT`]).
+    /// The compiled program would exceed this many bytes ([`SIZE_LIMIT`]), or its groups are so
+    /// many that a [`Cache`] would set aside more than 1 GiB for where they match.
     CompiledTooBig(usize),
 }
 
@@ -130,6 +174,10 @@ fn put_rule() with Fmt {
 
 /// The regex crate's default `size_limit`: 10 MiB of compiled program.
 pub const SIZE_LIMIT: usize = 10485760;
+
+// The most bytes the Pike VM's capture slots may have room for: two lists of a slot pair a group,
+// for every state (`Threads`). Past some 3,300 groups of one character, or 250 of `\w+`.
+const SLOTS_LIMIT: usize = 1 << 30;
 
 /// The regex crate's default `nest_limit`: how deeply groups, repetitions and classes nest.
 pub const NEST_LIMIT: u32 = 250;
@@ -2900,8 +2948,8 @@ impl<r> Comp in r {
     // that class's own exit, so no node of this class can find it.
     fn make_cache(&mut self) with Alloc in r {
         if self.keys.len() < CACHE_SLOTS {
-            self.keys = filled_u64(CACHE_SLOTS, 0);
-            self.vals = filled32(CACHE_SLOTS, 0);
+            self.keys = filled(CACHE_SLOTS, 0);
+            self.vals = filled(CACHE_SLOTS, 0);
         }
     }
 
@@ -3285,15 +3333,10 @@ fn word_flag(u: u32) -> u8 {
 
 // ── The program ─────────────────────────────────────────────────────────────────────────────
 
-fn filled32<r>(n: usize, x: u32) -> Buf<u32> in r with Alloc in r {
-    let b: Buf<u32> in r = Buf::with_capacity(n);
-    for _ in 0..n { if b.len() < b.cap { b.push_within_capacity(x) } else { break } }
-    b
-}
-
-fn filled_usize<r>(n: usize, x: usize) -> Buf<usize> in r with Alloc in r {
-    let b: Buf<usize> in r = Buf::with_capacity(n);
-    for _ in 0..n { if b.len() < b.cap { b.push_within_capacity(x) } else { break } }
+// `n` copies of `x`.
+fn filled<T: copy + owned, r>(n: usize, x: T) -> Buf<T> in r with Alloc in r {
+    let b: Buf<T> in r = Buf::with_capacity(n);
+    let _ = b.try_resize(n, x);
     b
 }
 
@@ -3468,6 +3511,11 @@ impl SparseSet {
     // Adds `x`; whether it was new.
     fn insert(&mut self, x: u32) -> Bool {
         if self.contains(x) { return false };
+        self.add(x)
+    }
+
+    // Adds `x`, which is not in the set; false when it is no state of the program.
+    fn add(&mut self, x: u32) -> Bool {
         let xi = usize::from(x);
         let k = self.len;
         if xi >= self.sparse.len() || k >= self.dense.len() { return false };
@@ -3483,7 +3531,7 @@ impl SparseSet {
 }
 
 fn sparse_set<r>(n: usize) -> SparseSet in r with Alloc in r {
-    SparseSet { dense: filled32(n, 0), sparse: filled32(n, 0), len: 0 }
+    SparseSet { dense: filled(n, 0), sparse: filled(n, 0), len: 0 }
 }
 
 // A stack of NFA states (with a value beside each, for the Pike VM's slot restores) whose
@@ -3519,7 +3567,7 @@ impl Stack {
 
 fn stack_for<r>(nfa: &Nfa) -> Stack in r with Alloc in r {
     let n = nfa.states.len() *| 2 +| nfa.alts.len() +| 2;
-    Stack { ids: filled32(n, 0), vals: filled_usize(n, 0), len: 0 }
+    Stack { ids: filled(n, 0), vals: filled(n, 0), len: 0 }
 }
 
 // ── The lazy DFA ────────────────────────────────────────────────────────────────────────────
@@ -3951,11 +3999,11 @@ fn dfa_for<r>(nfa: &Nfa, classes: &ByteClasses, which: u8, tag_start: Bool) -> D
         wide,
         quit: uword && !wide,
         // Each state is expanded once, pushing at most its ways on.
-        stack: filled32(n *| 2 +| nfa.alts.len() +| 2, 0),
-        mark: filled32(n, 0),
+        stack: filled(n *| 2 +| nfa.alts.len() +| 2, 0),
+        mark: filled(n, 0),
         stamp: 0,
-        next: filled32(n, 0),
-        hold: filled32(if wide { n } else { 0 }, 0),
+        next: filled(n, 0),
+        hold: filled(if wide { n } else { 0 }, 0),
     }
 }
 
@@ -3993,7 +4041,7 @@ fn dfa_room<r>(nfa: &Nfa, classes: &ByteClasses, which: u8, tag_start: Bool) -> 
 
 // Fills `b` with zeros to its capacity.
 fn zero_to_cap(b: &mut Buf<u32>) {
-    while b.len() < b.cap { b.push_within_capacity(0) }
+    let _ = b.try_resize(b.cap, 0);
 }
 
 fn push(stack: &mut Buf<u32>, sp: usize, x: u32) -> usize {
@@ -4718,10 +4766,61 @@ impl Dfa {
 
 // ── The Pike VM ─────────────────────────────────────────────────────────────────────────────
 
-// One step's threads: the NFA states in priority order, and each one's capture slots.
+// One step's threads: the NFA states in priority order, and the capture slots of each one that
+// holds a thread (`is_thread`), a row each in that order. The rows have room for every state, but
+// are made only as far as a step had threads: a program of many groups has more slots for its
+// states than a search ever fills (`(a)` 2,000 times, 384 MB).
 struct Threads {
     set: SparseSet,
     slots: Buf<usize>,
+    // Where the next thread's row starts.
+    top: usize,
+}
+
+impl Threads {
+    fn clear(&mut self) {
+        self.set.clear();
+        self.top = 0;
+    }
+
+    // Gives the thread just added to `set` the slots `from`, in a row of its own.
+    fn add_row(&mut self, from: &[usize]) {
+        let row = self.top;
+        let to = row +% from.len();
+        self.top = to;
+        if self.slots.len() < to { self.widen(to) };
+        if row <= to <= self.slots.len() {
+            for x in &mut self.slots[row..to], i in 0.. { if i < from.len() { *x = from[i] } }
+        }
+    }
+
+    // The row of `n` slots at `row`.
+    fn row(&self, row: usize, n: usize) -> &[usize] {
+        let to = row +% n;
+        if row <= to <= self.slots.len() { &self.slots[row..to] } else { &self.slots[..0] }
+    }
+
+    // Makes the rows up to slot `to`, the first time a step has so many threads.
+    #[inline(never)]
+    fn widen(&mut self, to: usize) {
+        let _ = self.slots.try_resize(to, NONE);
+    }
+}
+
+// The first `n` slots of `b`.
+fn first_slots(b: &Buf<usize>, n: usize) -> &[usize] {
+    if n <= b.len() { &b[..n] } else { &b[..] }
+}
+
+// Writes `from` over the first slots of `to`.
+fn copy_slots(from: &[usize], to: &mut Buf<usize>) {
+    for &x in from, i in 0.. { if i < to.len() { to[i] = x } }
+}
+
+// Whether a state holds a thread between two bytes, one that reads a byte or matches; every
+// other is passed through on the way to one.
+fn is_thread(s: State) -> Bool {
+    s.kind == S_RANGE || s.kind == S_SPARSE || s.kind == S_MATCH
 }
 
 // The Pike VM's cache (regex-automata's `pikevm::Cache`): two thread lists, the slots being
@@ -4748,10 +4847,10 @@ fn pike_for<r>(nfa: &Nfa, groups: usize) -> Pike in r with Alloc in r {
     let n = nfa.states.len();
     let per = groups *| 2;
     let p: Pike in r = Pike {
-        a: Threads { set: sparse_set(n), slots: filled_usize(n *| per, NONE) },
-        b: Threads { set: sparse_set(n), slots: filled_usize(n *| per, NONE) },
-        scratch: filled_usize(per, NONE),
-        out: filled_usize(per, NONE),
+        a: Threads { set: sparse_set(n), slots: Buf::with_capacity(n *| per), top: 0 },
+        b: Threads { set: sparse_set(n), slots: Buf::with_capacity(n *| per), top: 0 },
+        scratch: filled(per, NONE),
+        out: filled(per, NONE),
         stack: stack_for(nfa),
         per,
         first: FirstBytes { bits: [0; 4], every: false },
@@ -4862,7 +4961,6 @@ fn closure<t>(
     stack: &mut Stack,
     scratch: &mut Buf<usize>,
     looks: &mut Looks,
-    per: usize,
     active: usize,
     hay: &[u8],
     at: usize,
@@ -4873,12 +4971,8 @@ fn closure<t>(
         loop {
             if !list.set.insert(x) { break };
             let st = state_at(&nfa.states, x);
-            if st.kind == S_RANGE || st.kind == S_SPARSE || st.kind == S_MATCH {
-                let row = usize::from(x) *% per;
-                for i in 0..active {
-                    let k = row +% i;
-                    if k < list.slots.len() && i < scratch.len() { list.slots[k] = scratch[i] }
-                }
+            if is_thread(st) {
+                list.add_row(first_slots(scratch, active));
                 break
             } else if st.kind == S_LOOK {
                 if !looks.holds(st.a.wrap::<u8>(), hay, at) { break };
@@ -4935,7 +5029,6 @@ fn pike_step<t>(
     out: &mut Buf<usize>,
     stack: &mut Stack,
     looks: &mut Looks,
-    per: usize,
     active: usize,
     hay: &[u8],
     at: usize,
@@ -4945,53 +5038,43 @@ fn pike_step<t>(
     if cur.set.len == 0 && !seed { return Stop };
     if seed {
         for i in 0..active { if i < scratch.len() { scratch[i] = NONE } }
-        closure(nfa, cur, stack, scratch, looks, per, active, hay, at, nfa.start);
+        closure(nfa, cur, stack, scratch, looks, active, hay, at, nfa.start);
     };
-    nxt.set.clear();
+    nxt.clear();
     let b = if at < end && at < hay.len() { hay[at] } else { 0 };
     let can_read = at < end && at < hay.len();
+    // The threads' rows, in their order.
+    let rows: usize = 0;
     for t in 0..cur.set.len {
         let sid = cur.set.at(t);
         let st = state_at(&nfa.states, sid);
-        let row = usize::from(sid) *% per;
+        let row = rows;
         if st.kind == S_MATCH {
-            for i in 0..active {
-                let k = row +% i;
-                if k < cur.slots.len() && i < out.len() { out[i] = cur.slots[k] }
-            }
+            copy_slots(cur.row(row, active), out);
             return Matched
         };
-        let target = if !can_read {
-            NO_TARGET
-        } else if st.kind == S_RANGE {
-            if u32::from(b) >= st.a & 0xFF && u32::from(b) <= st.a >> 8 & 0xFF {
+        let target = if st.kind == S_RANGE {
+            if can_read && u32::from(b) >= st.a & 0xFF && u32::from(b) <= st.a >> 8 & 0xFF {
                 st.b
             } else {
                 NO_TARGET
             }
         } else if st.kind == S_SPARSE {
-            sparse_target(nfa, st, b)
+            if can_read { sparse_target(nfa, st, b) } else { NO_TARGET }
         } else {
-            NO_TARGET
+            continue
         };
+        rows = row +% active;
         // A state already in `nxt` came there by a thread ranked higher; one that reads a byte
         // or matches takes this thread's slots as they are (`closure` with no empty way).
         if target != NO_TARGET && !nxt.set.contains(target) {
             let next = state_at(&nfa.states, target);
-            if next.kind == S_RANGE || next.kind == S_SPARSE || next.kind == S_MATCH {
-                let _ = nxt.set.insert(target);
-                let to = usize::from(target) *% per;
-                for i in 0..active {
-                    let k = row +% i;
-                    let j = to +% i;
-                    if k < cur.slots.len() && j < nxt.slots.len() { nxt.slots[j] = cur.slots[k] }
-                }
+            if is_thread(next) {
+                let _ = nxt.set.add(target);
+                nxt.add_row(cur.row(row, active));
             } else {
-                for i in 0..active {
-                    let k = row +% i;
-                    if k < cur.slots.len() && i < scratch.len() { scratch[i] = cur.slots[k] }
-                }
-                closure(nfa, nxt, stack, scratch, looks, per, active, hay, at +% 1, target);
+                copy_slots(cur.row(row, active), scratch);
+                closure(nfa, nxt, stack, scratch, looks, active, hay, at +% 1, target);
             }
         }
     }
@@ -5030,8 +5113,8 @@ fn pike_search<t>(
     earliest: Bool,
     active: usize,
 ) -> Option<usize> {
-    p.a.set.clear();
-    p.b.set.clear();
+    p.a.clear();
+    p.b.clear();
     p.looks = Looks { at: start, known: 0, held: 0 };
     let found: Option<usize> = None;
     let at = start;
@@ -5051,7 +5134,6 @@ fn pike_search<t>(
                 &mut p.out,
                 &mut p.stack,
                 &mut p.looks,
-                p.per,
                 active,
                 hay,
                 at,
@@ -5067,7 +5149,6 @@ fn pike_search<t>(
                 &mut p.out,
                 &mut p.stack,
                 &mut p.looks,
-                p.per,
                 active,
                 hay,
                 at,
@@ -5304,9 +5385,9 @@ fn onepass_for<r>(nfa: &Nfa, classes: &ByteClasses, groups: usize) -> Option<One
     let blank = &blank[..len];
     // Row 0, every byte dead, is no state's: a transition's next row 0 says none.
     let b: OnePassBuilder in r = OnePassBuilder {
-        table: filled_u64(stride, OP_DEAD),
+        table: filled(stride, OP_DEAD),
         stride,
-        rows: filled32(n, 0),
+        rows: filled(n, 0),
         todo: Buf::new(),
         stack: Buf::new(),
         seen: sparse_set(n),
@@ -5616,7 +5697,7 @@ fn keep_first<r>(s: &Seq in r, k: usize, merge: Bool) -> Seq in r with Alloc in 
 // prefixes of the lengths kept ones span.
 fn minimize<r>(s: &Seq in r, keep: usize) -> Seq in r with Alloc in r {
     let out: Seq in r = seq_new(s.finite);
-    let table: Buf<u32> in r = filled32(pow2_at_least(s.len() +| 1), 0);
+    let table: Buf<u32> in r = filled(pow2_at_least(s.len() +| 1), 0);
     let hashes: Buf<u64> in r = Buf::with_capacity(s.len());
     let mask = table.len() -% 1;
     // The shortest and longest kept literal (none yet: the empty range).
@@ -8472,12 +8553,6 @@ fn new_comp<r>(reverse: Bool) -> Comp in r with Alloc in r {
     }
 }
 
-fn filled_u64<r>(n: usize, x: u64) -> Buf<u64> in r with Alloc in r {
-    let b: Buf<u64> in r = Buf::with_capacity(n);
-    for _ in 0..n { if b.len() < b.cap { b.push_within_capacity(x) } else { break } }
-    b
-}
-
 // Compiles `h` and a match state after it; `Err` past SIZE_LIMIT.
 fn compile_nfa<r>(b: &Builder in r, h: u32, reverse: Bool) -> Result<Nfa in r, Unit> with
     Alloc in r,
@@ -8868,7 +8943,7 @@ impl<r> Regex in r {
             *class = count.wrap::<u8>();
             if ends { count +%= 1 }
         }
-        let names: Buf<(u32, u32)> in r = filled_pairs(groups);
+        let names: Buf<(u32, u32)> in r = filled(groups, (0, 0));
         for i in 0..p.names.len() {
             let n = p.names[i];
             let g = usize::from(n.index);
@@ -8900,6 +8975,9 @@ impl<r> Regex in r {
             },
             PikeVm => None,
         };
+        // Said here, as an error: the allocation in `cache` that fails can only abort.
+        let per = if onepass.is_some() { 1 } else { groups };
+        if automata && prog.fwd.states.len() *| per *| 32 > SLOTS_LIMIT { return Err(too_big()) };
         let pat: Buf<u8> in r = Buf::with_capacity(pattern.len());
         pat.extend_from_slice(pattern);
         // FNV-1a over the pattern, then the engine.
@@ -8914,7 +8992,7 @@ impl<r> Regex in r {
 
     /// An empty set of capture locations for this regex, for [`Regex::captures_read`].
     pub fn capture_locations<s>(&self) -> CaptureLocations in s with Alloc in s {
-        CaptureLocations { slots: filled_usize(self.prog.groups *| 2, NONE) }
+        CaptureLocations { slots: filled(self.prog.groups *| 2, NONE) }
     }
 
     /// The capture groups of the leftmost-first match in `hay`, in a new
@@ -8926,7 +9004,7 @@ impl<r> Regex in r {
         hay: &[u8],
     ) -> Option<CaptureLocations in s> with Alloc in s {
         let locs: CaptureLocations in s = CaptureLocations {
-            slots: filled_usize(self.prog.groups *| 2, NONE),
+            slots: filled(self.prog.groups *| 2, NONE),
         };
         let _ = self.captures_read(cache, &mut locs, hay)?;
         Some(locs)
@@ -8962,7 +9040,7 @@ impl<r> Regex in r {
             Folded => dfa_for(&none, &prog.classes, NFA_REV, false),
         };
         let inner: Dfa in s = dfa_for(&prog.inner_rev, &prog.classes, NFA_INNER, false);
-        let saved: Buf<usize> in s = filled_usize(
+        let saved: Buf<usize> in s = filled(
             if self.onepass.is_some() { prog.groups *| 2 } else { 0 },
             NONE,
         );
@@ -8978,12 +9056,6 @@ impl<r> Regex in r {
 
 fn at_usize(b: &Buf<usize>, i: usize) -> usize {
     if i < b.len() { b[i] } else { NONE }
-}
-
-fn filled_pairs<r>(n: usize) -> Buf<(u32, u32)> in r with Alloc in r {
-    let b: Buf<(u32, u32)> in r = Buf::with_capacity(n);
-    for _ in 0..n { if b.len() < b.cap { b.push_within_capacity((0, 0)) } else { break } }
-    b
 }
 
 impl Regex {
@@ -9584,7 +9656,7 @@ fn replace_n<s, t>(
 ) with Alloc in s {
     let expands = find_byte(replacement, b'$').is_some();
     let locs: CaptureLocations in s = CaptureLocations {
-        slots: filled_usize(if expands { re.prog.groups *| 2 } else { 2 }, NONE),
+        slots: filled(if expands { re.prog.groups *| 2 } else { 2 }, NONE),
     };
     let it = Matches::new();
     let last: usize = 0;
@@ -9751,7 +9823,7 @@ impl Matches {
 /// searched as a set of literals whose search can watch for the NUL, each search tests the bytes
 /// it reads for a 0 beside its candidates, so the haystack is read once; else the first pull
 /// finds the NUL (`std::scan::find`) and every pull searches the haystack up to it, look-around
-/// seeing its end there (decision 14320). Every pull takes the same haystack, from a start at or
+/// seeing its end there. Every pull takes the same haystack, from a start at or
 /// after the last one's, the bytes between them holding no NUL (a grep starts each search after
 /// the line of the last match, whose end it found). It holds no borrow, as [`Matches`] holds
 /// none, so the cache stays free between pulls.
