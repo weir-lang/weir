@@ -27,6 +27,27 @@ use raw::{ptr_offset, ptr_read, ptr_write, slice_ptr};
 /// O(1) allocation (the buffer doubles); [`BinaryHeap::pop`] is O(log n);
 /// [`BinaryHeap::from_buf`] heapifies in O(n). Elements that compare `Equal` leave in no
 /// particular order. Dropping the heap destroys its elements.
+///
+/// The least first is a heap of `std::cmp`'s `Reverse`; pairs compare by their first, then by
+/// their second. Jobs by the time they are due:
+///
+/// ```weir
+/// use std::cmp::{Reverse};
+/// use std::heap::{BinaryHeap};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let due: BinaryHeap<Reverse<(Int, Str)>> = BinaryHeap::new();
+///     for job in [(30, "sync"), (10, "ping"), (20, "poll")] { due.push(Reverse(job)) };
+///     while let Some(Reverse((at, what))) = due.pop() { println(f"{at} {what}") }
+/// }
+///
+/// //> 10 ping
+/// //> 20 poll
+/// //> 30 sync
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct BinaryHeap<T> {
     items: Buf<T>,
 }
@@ -275,8 +296,9 @@ impl<T: Ord, r> BinaryHeap<T> in r {
 }
 
 impl<T: Ord + drops {Free}, r> BinaryHeap<T> in r {
-    /// Keeps the elements `keep` accepts and destroys the others (`with Free`), then restores
-    /// the heap: O(n). If `keep` aborts, the heap is restored first.
+    /// Keeps the elements `keep` accepts and destroys the others as it goes (`with Free`), then
+    /// restores the heap: O(n). If `keep` aborts, the elements not yet refused are still in the
+    /// heap, which is restored first.
     pub fn retain(&mut self, keep: fn(&T) -> Bool) with Free in r {
         self.items.retain(keep) on_abort { heapify(&mut self.items) };
         heapify(&mut self.items);
@@ -289,17 +311,16 @@ impl<T: drops {Free}, r> BinaryHeap<T> in r {
         self.items.clear()
     }
 
-    /// Takes every element out into an iterator by value, in the buffer's order (no particular
-    /// order), leaving the heap empty with its memory. Elements an early `break` leaves are
-    /// destroyed when the iterator is dropped.
+    /// Takes every element out into an iterator by value, in no particular order, leaving the
+    /// heap empty with its memory. Elements an early `break` leaves are destroyed when the
+    /// iterator is dropped.
     pub fn drain(&mut self) -> HeapDrain<T> in r {
-        self.items.reverse();
         HeapDrain { items: &mut self.items }
     }
 }
 
-// The buffer reversed in place, so each pull is a `pop`; the drop block destroys what is left
-// with the heap's region's `Free`.
+// Each pull is a `pop` of the buffer; the drop block destroys what is left with the heap's
+// region's `Free`.
 /// The iterator `BinaryHeap::drain` returns: the elements by value, holding the emptied heap's
 /// loan.
 pub struct HeapDrain<T> {
