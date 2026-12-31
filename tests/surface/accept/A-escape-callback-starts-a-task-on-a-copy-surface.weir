@@ -1,0 +1,46 @@
+// surface-only A-escape-callback-starts-a-task-on-a-copy-surface ✅ R-Escape: the tasks of a callback, a lock and a clause that capture a copy of what the code was lent (value ())
+// Control of R-escape-callback-starts-a-task-on-what-it-was-lent-surface.
+//~ OUTCOME value ()
+use std::task::{Fork, Pool, Scope};
+struct P { v: Int }
+effect Keep { fn keep(y: &mut P); }
+handler H for Keep with Fork {
+    fn keep(y: &mut P) {
+        let k = y.v;
+        fork(|| {
+            let _z = k;
+        })
+    }
+}
+fn kept() with Keep {
+    let p = P { v: 1 };
+    keep(&mut p)
+}
+fn own<F: Fn(&mut P)>(f: F) with F::E {
+    let p = P { v: 1 };
+    f(&mut p)
+}
+fn main() with Lock, Alloc, Reactor, Sys, Threads {
+    let n = mutex(P { v: 1 });
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            with Scope(open()) {
+                own(|y| {
+                    let k = y.v;
+                    fork(|| {
+                        let _z = k;
+                    })
+                });
+                n.with_lock(|y| {
+                    let k = y.v;
+                    fork(|| {
+                        let _z = k;
+                    })
+                });
+                with H() {
+                    kept()
+                }
+            }
+        })
+    }
+}
