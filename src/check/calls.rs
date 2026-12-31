@@ -4811,13 +4811,15 @@ impl<'p> Checker<'p> {
                     }
                     // What a value of a type parameter in the payload holds has no stand-in of its
                     // own: the payload's holds what the mutex does.
-                    if ctx.locals.len() > first + 1
-                        && let Ty::Borrow(_, payload, _) = ctx.locals[first].ty().clone()
-                        && self.idx.carries_borrow(&payload)
-                        && self.idx.holds_param(&payload)
+                    let payload = (first..ctx.locals.len())
+                        .find(|&r| ctx.locals[r].kind == LocalKind::Referent);
+                    if let Some(r) = payload
+                        && let Ty::Borrow(_, t, _) = ctx.locals[first].ty().clone()
+                        && self.idx.carries_borrow(&t)
+                        && self.idx.holds_param(&t)
                     {
                         let inner = ctx.contents(flow, holder);
-                        flow.add_origins(&ctx.locals, first + 1, inner.iter().copied());
+                        flow.add_origins(&ctx.locals, r, inner.iter().copied());
                         given.extend(inner);
                     }
                     lent.extend(first..ctx.locals.len());
