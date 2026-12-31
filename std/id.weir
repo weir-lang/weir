@@ -134,10 +134,16 @@ impl Id for u8 {
 /// shape has no ids: `of` is `None` for every number.
 impl DeriveId<T: reflect(Id) + copy> Id for T {
     fn of(n: usize) -> Option<T> {
+        // How many variants, and how many fields they have in all.
+        let (many, held) = (0usize, 0usize);
         comptime for v in variants::<T>() {
-            let fields = 0usize;
-            comptime for _f in v.fields() { fields +%= 1 };
-            if fields == 1 || fields == 0 && n == v.index { return Some([v] { [f]: f::of(n)? }) }
+            many +%= 1;
+            comptime for _f in v.fields() { held +%= 1 }
+        }
+        comptime for v in variants::<T>() {
+            if many == 1 && held == 1 || held == 0 && n == v.index {
+                return Some([v] { [f]: f::of(n)? })
+            }
         }
         None
     }
@@ -274,8 +280,10 @@ impl<I: Id, T: drops {Alloc}, r> Table<I, T> in r {
 
 impl<I, T: copy + owned, r> Table<I, T> in r {
     /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all rows, and
-    /// an allocation only where `o` has more than there is room for.
+    /// an allocation only where `o` has more than there is room for. Refused the memory, the table
+    /// is as it was.
     pub fn copy_from(&mut self, o: &Table<I, T>) with Alloc in r {
+        self.rows.reserve(o.rows.len() -| self.rows.len());
         self.rows.clear();
         self.rows.extend_from_slice(&o.rows)
     }
@@ -338,6 +346,28 @@ impl<I> ExactSizeIterator for Ids<I> {
 
 /// A `V` for some ids: [`HashMap`]'s operations at an array's price, where the ids are dense, as
 /// a [`Table`]'s are. It takes room for every id up to the greatest it has held.
+///
+/// The depth of each node a walk has reached, the nodes being another table's rows:
+///
+/// ```weir
+/// use std::id::{IdMap};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let depth: IdMap<u32, usize> = IdMap::new();
+///     depth.insert(4, 1);
+///     depth.insert(1, 0);
+///     if let Some(d) = depth.get_mut(4) { *d +%= 1 };
+///     for (node, d) in &depth { println(f"{node}: {d}") };
+///     println(f"{depth.len()} {depth.contains_key(3)}")
+/// }
+///
+/// //> 1: 0
+/// //> 4: 2
+/// //> 2 false
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct IdMap<I, V> {
     at: Buf<Option<V>>,
     // How many of them are `Some`.
@@ -414,10 +444,11 @@ impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
 
 impl<I, V: copy + owned, r> IdMap<I, V> in r {
     /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all there is
-    /// room for.
+    /// room for, and an allocation only where `o` has more. Refused the memory, the map is as it
+    /// was.
     pub fn copy_from(&mut self, o: &IdMap<I, V>) with Alloc in r {
+        self.at.reserve(o.at.len() -| self.at.len());
         self.at.clear();
-        self.held = 0;
         self.at.extend_from_slice(&o.at);
         self.held = o.held
     }
