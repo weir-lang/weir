@@ -6214,12 +6214,20 @@ impl<'p> Checker<'p> {
                     let lent = lends.then_some(path).and_then(|path| {
                         // They lie in the storage the argument points to, not in what that
                         // holds borrows of, at the place its own loans say.
-                        let of = match arg_lent.get(i) {
+                        let mut of: BTreeSet<usize> = match arg_lent.get(i) {
                             Some(Some(own)) => (own.iter().copied())
                                 .chain(ctx.own_loans(flow, ao))
                                 .collect(),
                             _ => ao.clone(),
                         };
+                        // Of several it may be, they lie where one of their type can.
+                        if let Some((_, Ty::Slice(t), _)) = ret_sub.declared_borrow() {
+                            let stores =
+                                |x: &usize| (ctx.stood_ty(*x)).map(|s| self.idx.may_store(s, t));
+                            if of.iter().any(|x| stores(x) == Some(true)) {
+                                of.retain(|x| stores(x) != Some(false));
+                            }
+                        }
                         // The marks of the borrow go with the result, below: code that only moves
                         // values out of the elements leaves them (`past_borrow`).
                         let mut held = deps.clone();
