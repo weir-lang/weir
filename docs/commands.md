@@ -1193,7 +1193,7 @@ The mutation pass and the long sweeps and fuzzers, off the critical path: run on
 The report is one file outside every worktree, `<git common dir>/weir-background/<commit>.md`, with `last.md` linking to the last, and the logs beside it in `<commit>/` (`<nn>.log` a step, `steps.tsv`):
 the commit, the base, the seed, whether `refs/weir/mutated` moved, a table of each step's exit status, wall seconds and log, every mutation survivor as `weir-mutants` names it (`mutants.land/<from>-<to>.txt`), or, when the pass stopped before its end (a stale `mutants/exclude.toml` entry, a failing baseline), `not judged` with `mutants-owed`'s exit and the driver's reason lines, never `none.`,
 under a heading of their own the survivors of `self-mutants` that no earlier pass knew (the first 200, then their file), or `not judged` with its exit,
-every finding with its replay (a fuzzer `FINDING` as `WEIR_MUT_SEED=<seed> WEIR_MUT_REPLAY=<i> just mutate 600`, `check`'s fixed set with seed 1, any other failed step as its command at the commit, with its `FINDING`, `HOLE`, `FAILED` and `panicked` lines), and the logs' paths.
+every finding with its replay (a fuzzer `FINDING` as `WEIR_MUT_SEED=<seed> WEIR_MUT_REPLAY=<i> just mutate 300`, or `just mutate-carriers`, `check`'s fixed set as `just mutate-set`, any other failed step as its command at the commit, with its `FINDING`, `HOLE`, `FAILED` and `panicked` lines), and the logs' paths.
 Its `selfhost` step is `cargo test --profile gate --test selfhost`, the front end written in Weir (`selfhost/`) against the Rust one, which no `just check` or plain `cargo test` runs, and a landing only where it changes `selfhost/` (`test = false` in Cargo.toml):
 syntax the Weir one lacks is that step's finding, never a landing's failure, and the report names every file on which the two differ, with the first difference.
 Its `selfhost_fmt` step is the same of the surface reader and `weir fmt`, `selfhost/surface/` against `src/surface/read/`: `cargo test --profile gate --test selfhost_fmt`.
@@ -1411,6 +1411,7 @@ Generator failures are minimised (Hegel choice-sequence shrinking, then the muta
 | `just fuzz <target> [secs] [jobs]` | AFL campaign of one target (full, io, kernel, full-accepted, io-accepted, kernel-accepted, weir, w) on jobs cores (default all) for secs (default 0: until interrupted); findings in target/afl/<target>/out/*/crashes |
 | `just fuzz-smoke [secs]` | every AFL target for secs (default 60) side by side; fails on a crash, a target that ran nothing, or a hang that still exceeds 10 s replayed alone on the uninstrumented build (`fuzz/afl.sh replay <target> <file>…`); every hang is listed; `WEIR_ALLOW_NO_AFL=1` skips it without cargo-afl |
 | `just mutate [secs]` | mutation fuzzer ([below](#just-mutate)) |
+| `just mutate-carriers [secs]`, `just self-fuzz [secs] [flags]` | the carriers of the Rust checker and of the one written in Weir, an hour by default ([below](#carriers)) |
 | `just mutate-set [n] [seed]` | `just check`'s fixed mutant set: mutants 0..n (default 130000) of seed (default 1) in release, about 7 min on 20 cores; exported `WEIR_MUT_SEED`/`WEIR_MUT_SECS` do not reach it (decision 3280). Workers are processes (`WEIR_MUT_JOBS`; by default one per core, as many as free memory holds at 1.5 GiB each); each is replaced once it holds more than 1 GiB after a mutant, so 20 workers peak at 19 GiB (decision 6640). Its last line is the run's "Fuzzer exposure" row, as `mutate`'s |
 
 #### just mutate
@@ -1420,6 +1421,14 @@ Secs of release (default 30), 0 = debug smoke;
 Its last line is the run's row of docs/metrics.md's "Fuzzer exposure" table (`python3 scripts/metrics.py --fuzz-row -`, which passes the run's output through: commit, seed, mutants, accepted, findings, and the findings per accepted mutant, or with none their 95% upper bound 3/accepted);
 `--fuzz-row '<mutate: … line>' [--commit c] [--seed s]` formats a past run's line, `--fuzz-header` the table's header;
 a run with no summary line (a replay) gets no row.
+
+#### Carriers
+
+Two operators of both fuzzers, `carry-local` and `carry-param`, put what a local or a parameter names in a struct, a tuple, an array, a slice, a `Buf`, an `Option`, a `Box`, an `Rc` or a `Mutex`, by value or by `&mut`, and have every use read it there (tests/mutator/carry.rs, selfhost/fuzz/carry.weir).
+They start from the reject cases that stop when run unchecked, so a mutant that a checker accepts and that still stops is a finding.
+`just mutate-carriers [secs]` runs them against the Rust checker (findings in target/mutate-failures/), `just self-fuzz [secs] [flags]` against the one written in Weir (each finding printed, made short; `--first <n>` for other programs, `--show <n>` for one, `target/self-fuzz/fuzz --help` for the rest).
+Each ends with `carriers: <mutants>, <findings>, <classes>`, a class being a seed and a monitor: over an hour on 8 threads it is the measure of how near a checker is to no holes, and `just background` puts the line of five minutes of each in its report.
+`just mutate <secs>` draws them among its other operators. The sets that are the same every run, the smoke and `mutate-set`, leave them out until an hour finds nothing in either checker (`FIXED_SETS_CARRY` in tests/mutate.rs).
 
 ### The Lean model
 

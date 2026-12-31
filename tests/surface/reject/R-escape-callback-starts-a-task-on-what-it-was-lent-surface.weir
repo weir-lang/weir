@@ -1,0 +1,46 @@
+// surface-only R-escape-callback-starts-a-task-on-what-it-was-lent-surface ❌ R-Escape: a task that a callback, and a clause, starts captures what the code was lent for the call, and outlives it
+// What a callback or a clause borrows by a parameter may end with the call, which a task of a `with` around it does not (R-Escape clause 13, R-Held clause 10; decision 17177).
+//~ ERROR R-Escape @12
+//~ ERROR R-Escape @30
+//~ ERROR R-Escape @36
+//~ UNCHECKED violation cont-capture
+use std::task::{Fork, Pool, Scope};
+struct P { v: Int }
+effect Keep { fn keep(y: &mut P); }
+handler H for Keep with Fork {
+    fn keep(y: &mut P) {
+        fork(|| {
+            y.v = 5
+        })
+    }
+}
+fn kept() with Keep {
+    let p = P { v: 1 };
+    keep(&mut p)
+}
+fn own<F: Fn(&mut P)>(f: F) with F::E {
+    let p = P { v: 1 };
+    f(&mut p)
+}
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            with Scope(open()) {
+                own(|y| {
+                    fork(|| {
+                        y.v = 5
+                    })
+                });
+                own(|y| {
+                    let q = &y.v;
+                    fork(|| {
+                        let _z = *q;
+                    })
+                });
+                with H() {
+                    kept()
+                }
+            }
+        })
+    }
+}

@@ -363,9 +363,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 place.via = p.via;
                 let write = a.write && op == BytesOp::SliceMut;
                 let a = self.access_in(&place, write, zone);
-                if let ByteSrc::Elems(_, o) = src {
-                    self.note_lent(o, write);
-                }
                 Value::Ref(Rc::new(place), a)
             }
             BytesOp::StrLen => {

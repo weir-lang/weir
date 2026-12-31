@@ -1,0 +1,793 @@
+// `carry-local` and `carry-param`: what a local or a parameter names goes into a carrier (a struct, a
+// tuple, an array, a `Buf`, an `Option`, a `Box`, an `Rc`, a `Mutex`), by value or by `&mut`, and every
+// use of it reads it there. A rule told of a local is often not told of the same storage behind an
+// element or a field.
+//
+// tests/mutator/carry.rs has the same two, by the same names, for the Rust checker. Core W writes a
+// generic's type arguments out, so there a carrier is an array, which needs none, or a struct where the
+// program says the type.
+use std::buf::{Buf};
+use std::bytes::{is_ascii_alphabetic, is_ascii_lowercase};
+use std::cmp::{DeriveEq, Eq};
+use std::rand::{Random, chance, index};
+use std::string::{String};
+use fuzz::tokens::{Kind, Shape, Tok, Toks};
+
+pub fn one<T: copy>(xs: &[T]) -> Option<T> with Random {
+    xs.get(index(xs.len())?).copied()
+}
+
+// What goes in the place of tokens `lo..hi`.
+struct Put {
+    lo: usize,
+    hi: usize,
+    text: String,
+}
+
+// A function: its name, the bracket of its parameters and its body's.
+struct Fun: forget copy {
+    name: usize,
+    params: usize,
+    body: usize,
+}
+
+struct Range: forget copy {
+    lo: usize,
+    hi: usize,
+}
+
+// The program under edit, what is put in it, and the capabilities that its functions are to have.
+struct Edit {
+    t: &Toks,
+    s: &Shape,
+    funs: Buf<Fun>,
+    puts: Buf<Put>,
+    rows: Buf<(usize, Str)>,
+}
+
+enum Carrier: forget copy {
+    Struct,
+    Tuple,
+    Array,
+    Buffer,
+    Opt,
+    Boxed,
+    Counted,
+    Mutual,
+}
+
+impl Eq for Carrier = DeriveEq;
+
+const CARRIERS: [Carrier; 8] = [
+    Carrier::Struct,
+    Carrier::Tuple,
+    Carrier::Array,
+    Carrier::Buffer,
+    Carrier::Opt,
+    Carrier::Boxed,
+    Carrier::Counted,
+    Carrier::Mutual,
+];
+
+// Those of a parameter.
+const HANDED: [Carrier; 7] = [
+    Carrier::Struct,
+    Carrier::Struct,
+    Carrier::Tuple,
+    Carrier::Array,
+    Carrier::Opt,
+    Carrier::Boxed,
+    Carrier::Buffer,
+];
+
+impl Carrier {
+    // What stands before and after what it holds.
+    fn of(self) -> (Str, Str) {
+        match self {
+            Struct => ("Cy { t: ", " }"),
+            Tuple => ("(1, ", ")"),
+            Array => ("[", "]"),
+            Buffer => ("cy_buf(", ")"),
+            Opt => ("Some(", ")"),
+            Boxed => ("Box::new(", ")"),
+            Counted => ("rc(", ")"),
+            Mutual => ("mutex(", ")"),
+        }
+    }
+
+    // The same of its type.
+    fn typed(self) -> (Str, Str) {
+        match self {
+            Struct => ("Cy<", ">"),
+            Tuple => ("(Int, ", ")"),
+            Array => ("[", "; 1]"),
+            Buffer => ("Buf<", ">"),
+            Opt => ("Option<", ">"),
+            Boxed => ("Box<", ">"),
+            Counted => ("Rc<", ">"),
+            Mutual => ("Mutex<", ">"),
+        }
+    }
+
+    // What it holds, `c` being it or, where `by_mut`, a borrow of it; to be written where `writes`.
+    fn place(self, c: &String, by_mut: Bool, writes: Bool) -> String with Alloc {
+        match self {
+            Struct => String::from_fmt(f"{c}.t"),
+            Tuple => String::from_fmt(f"{c}.1"),
+            Array | Buffer => String::from_fmt(f"{c}[0]"),
+            Opt if writes => String::from_fmt(f"(*{c}.as_mut().expect(\"c\"))"),
+            Opt => String::from_fmt(f"(*{c}.as_ref().expect(\"c\"))"),
+            Boxed | Counted if by_mut => String::from_fmt(f"(**{c})"),
+            // Of a mutex, the parameter of the callback that its lock hands it to.
+            _ => String::from_fmt(f"(*{c})"),
+        }
+    }
+
+    // The same where it holds an `&mut`: what that points to, of which a field is asked for where `field`.
+    fn held(self, c: &String, by_mut: Bool, writes: Bool, field: Bool) -> String with Alloc {
+        // An element that is no `copy` is no value: it is read through a borrow.
+        if self is Array | Buffer {
+            return if field {
+                String::from_fmt(f"{c}[0]")
+            } else if writes {
+                String::from_fmt(f"(**&mut {c}[0])")
+            } else {
+                String::from_fmt(f"(**&{c}[0])")
+            }
+        };
+        String::from_fmt(f"(*{self.place(c, by_mut, writes)})")
+    }
+
+    // The capabilities that making it and reaching into it take.
+    fn caps(self, slice: Bool) -> &[Str] {
+        match self {
+            Struct | Tuple => &[],
+            Array if !slice => &[],
+            Array | Opt => &["Panic"],
+            Buffer => &["Alloc", "Panic"],
+            Boxed | Counted => &["Alloc"],
+            Mutual => &["Lock"],
+        }
+    }
+}
+
+const NO_NAMES: [Str; 24] = [
+    "self",
+    "let",
+    "if",
+    "else",
+    "match",
+    "loop",
+    "while",
+    "for",
+    "in",
+    "break",
+    "continue",
+    "return",
+    "fn",
+    "with",
+    "mut",
+    "true",
+    "false",
+    "resume",
+    "destroy",
+    "forget",
+    "discard",
+    "unsafe",
+    "main",
+    "_",
+];
+
+fn is_name(t: &Toks, k: usize) -> Bool with Panic {
+    let w = t.at(k);
+    t.is_word(k)
+        && w.first().is_some_and(|&c| is_ascii_lowercase(c) || c == b'_')
+        && !NO_NAMES.iter().any(|n| n.as_bytes() == w)
+}
+
+// Whether `w` ends token `k`'s place, which something before it starts.
+fn follows(t: &Toks, k: usize, w: Str) -> Bool with Panic {
+    0 < k && t.is(k - 1, w)
+}
+
+// Past the `<…>` at `from`, if one is there and is no comparison.
+fn past_types(t: &Toks, s: &Shape, from: usize) -> usize with Panic {
+    if !t.is(from, "<") { return from };
+    let (i, deep) = (from, 0);
+    while i < t.len() {
+        if t.kind(i) == Some(Kind::Close) || t.is(i, ";") { return from };
+        if t.is(i, "<") { deep += 1 };
+        if t.is(i, ">") && !(0 < i && t.is_pair(i - 1, "->")) { deep -= 1 };
+        i = s.mate[i] + 1;
+        if deep == 0 { return i }
+    };
+    from
+}
+
+// The first of `ends` from `from` on that no bracket holds; `None`: one closes first.
+fn find(t: &Toks, s: &Shape, from: usize, ends: &[Str]) -> Option<usize> with Panic {
+    let i = from;
+    while i < t.len() && t.kind(i) != Some(Kind::Close) {
+        if ends.iter().any(|e| t.is(i, *e)) { return Some(i) };
+        i = s.mate[i] + 1
+    };
+    None
+}
+
+fn funs(t: &Toks, s: &Shape) -> Buf<Fun> with Alloc, Panic {
+    let out: Buf<Fun> = Buf::new();
+    for n in 1..t.len() {
+        if !t.is(n - 1, "fn") || !is_name(t, n) && !t.is(n, "main") { continue };
+        let open = past_types(t, s, n + 1);
+        let params = if t.is(open, "[") { s.mate[open] + 1 } else { open };
+        if !t.is(params, "(") { continue };
+        let at = s.mate[params] + 1;
+        while let Some(b) = find(t, s, at, &["{", ";"]) {
+            if t.is(b, ";") { break };
+            // `&{a} T` and `drops {a}` are of the head.
+            if !(t.at(b - 1) is b"&" | b"drops" | b"mut") {
+                out.push(Fun { name: n, params, body: b });
+                break
+            };
+            at = s.mate[b] + 1
+        }
+    };
+    out
+}
+
+// The statement token `k` is in, without its `;`, and whether one ends it.
+fn stated(t: &Toks, s: &Shape, k: usize) -> Option<(Range, Bool)> with Panic {
+    let i = k;
+    loop {
+        let o = s.around(t, i)?;
+        let (lo, part) = (i, false);
+        while o + 1 < lo {
+            if t.is(lo - 1, ";") { break };
+            // The arms of a `match`, the fields of a literal, or what follows a comma.
+            if t.is(lo - 1, ",") || 1 < lo && t.is_pair(lo - 2, "=>") { part = true };
+            lo = s.mate[lo - 1]
+        };
+        let field = t.is(lo + 1, ":") && !t.is_pair(lo + 1, "::");
+        // The arm of a `match` that has one.
+        let arm = find(t, s, i, &["="]).is_some_and(|e| t.is_pair(e, "=>"));
+        if !t.is(o, "{") || part || field || arm {
+            i = o;
+            continue
+        };
+        let end = find(t, s, i, &[";"]);
+        return Some((Range { lo, hi: end ?? s.mate[o] }, end.is_some()))
+    }
+}
+
+// Where `lo..hi` uses the word that token `w` is.
+fn uses(t: &Toks, w: usize, lo: usize, hi: usize) -> Buf<usize> with Alloc, Panic {
+    let out: Buf<usize> = Buf::new();
+    for k in lo..hi {
+        if t.at(k) != t.at(w) || follows(t, k, "let") || follows(t, k, "fn") { continue };
+        if follows(t, k, ".") && !(1 < k && t.is_pair(k - 2, "..")) { continue };
+        if t.is(k + 1, ":") && !t.is_pair(k + 1, "::") { continue };
+        out.push(k)
+    };
+    out
+}
+
+// Whether the place that begins at `k` is written there, or lent by `&mut`.
+fn is_written(t: &Toks, k: usize) -> Bool with Panic {
+    let j = k + 1;
+    while t.is(j, ".") && is_name(t, j + 1) { j += 2 };
+    follows(t, k, "mut") || t.is(j, "=") && !t.is(j + 1, "=") && !t.is(j + 1, ">")
+}
+
+// Whether `destroy` or the like ends what token `k` names.
+fn is_ended(t: &Toks, k: usize) -> Bool with Panic {
+    ["destroy", "discard", "forget"].iter().any(|w| follows(t, k, *w)) && !t.is(k + 1, ".")
+}
+
+// Whether a field or a method of what token `k` names is asked for.
+fn asks_field(t: &Toks, k: usize) -> Bool with Panic {
+    t.is(k + 1, ".") && !t.is_pair(k + 1, "..")
+}
+
+// The commas' parts of what bracket `o` holds.
+fn parts(t: &Toks, s: &Shape, o: usize) -> Buf<Range> with Alloc, Panic {
+    let out: Buf<Range> = Buf::new();
+    let (lo, i, angles) = (o + 1, o + 1, 0);
+    while i < s.mate[o] {
+        if t.is(i, "<") { angles += 1 };
+        if t.is(i, ">") && 0 < angles && !t.is_pair(i - 1, "->") { angles -= 1 };
+        if t.is(i, ",") && angles == 0 {
+            out.push(Range { lo, hi: i });
+            lo = i + 1
+        };
+        i = s.mate[i] + 1
+    };
+    if lo < i { out.push(Range { lo, hi: i }) };
+    out
+}
+
+// The `(` of each call, in `lo..hi`, of the function or method that token `n` names.
+fn calls(t: &Toks, s: &Shape, n: usize, lo: usize, hi: usize) -> Buf<usize> with Alloc, Panic {
+    let out: Buf<usize> = Buf::new();
+    for k in lo..hi {
+        if t.at(k) != t.at(n) || follows(t, k, "fn") { continue };
+        let o = past_types(t, s, k + 1);
+        if t.is(o, "[") { o = s.mate[o] + 1 };
+        if t.is(o, "(") { out.push(o) }
+    };
+    out
+}
+
+// Tokens `lo..hi` as text.
+fn text(t: &Toks, lo: usize, hi: usize) -> String with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for k in lo..hi {
+        if k != lo && !t.all[k].glued { out.push(b' ') };
+        out.extend_from_slice(t.at(k))
+    };
+    String::from_utf8_lossy(&out)
+}
+
+fn has(t: &Toks, w: &[u8]) -> Bool with Panic {
+    for k in 0..t.len() { if t.at(k) == w { return true } };
+    false
+}
+
+// A name that begins with `base` and that the program lacks.
+fn fresh(t: &Toks, base: Str) -> String with Alloc, Panic {
+    let n = 1;
+    loop {
+        let w = String::from_fmt(f"{base}{n}");
+        if !has(t, w.as_bytes()) { return w };
+        n += 1
+    }
+}
+
+impl Edit {
+    fn of(t: &Toks, s: &Shape) -> Edit with Alloc, Panic {
+        Edit { t, s, funs: funs(t, s), puts: Buf::new(), rows: Buf::new() }
+    }
+
+    fn put(&mut self, lo: usize, hi: usize, text: String) with Alloc {
+        self.puts.push(Put { lo, hi, text })
+    }
+
+    // The function around token `k`.
+    fn fun_of(&self, k: usize) -> Option<usize> with Panic {
+        let found = None;
+        for f in &self.funs, i in 0usize.. {
+            if f.name < k < self.s.mate[f.body] { found = Some(i) }
+        };
+        found
+    }
+
+    // Notes that the function around token `k` needs `caps`, and each that calls one that does.
+    fn needs(&mut self, k: usize, caps: &[Str]) with Alloc, Panic {
+        let Some(first) = self.fun_of(k) else { return };
+        let (work, seen) = (Buf::from_slice(&[first]), Buf::from_slice(&[first]));
+        while let Some(f) = work.pop() {
+            for c in caps { if !self.rows.contains(&(f, *c)) { self.rows.push((f, *c)) } };
+            let name = self.funs[f].name;
+            for g in 0..self.funs.len() {
+                if seen.contains(&g) { continue };
+                let b = self.funs[g].body;
+                if !calls(self.t, self.s, name, b, self.s.mate[b]).is_empty() {
+                    seen.push(g);
+                    work.push(g)
+                }
+            }
+        }
+    }
+
+    // Whether the function that token `name` names is a clause, which has the row of its handler.
+    fn in_handler(&self, name: usize) -> Bool with Panic {
+        let j = self.s.around(self.t, name) ?? return false;
+        while 0 < j && !(self.t.at(j - 1) is b";" | b"}") {
+            j = self.s.mate[j - 1];
+            if self.t.is(j, "handler") { return true }
+        };
+        false
+    }
+
+    // Has each function that needs a capability say so.
+    fn declare(&mut self) with Alloc, Panic {
+        for f in 0..self.funs.len() {
+            let Fun { name, params, body } = self.funs[f];
+            if self.in_handler(name) { continue };
+            let row = None;
+            for k in self.s.mate[params]..body {
+                if row.is_none() && self.t.is(k, "with") { row = Some(k) }
+            };
+            let more = String::new();
+            for (g, c) in &self.rows {
+                if *g != f { continue };
+                let said = false;
+                for k in row ?? body..body { if self.t.is(k, *c) { said = true } };
+                if said { continue };
+                if !more.is_empty() { more.push_str(", ") };
+                more.push_str(*c)
+            };
+            if more.is_empty() { continue };
+            match row {
+                Some(r) => self.put(r + 1, r + 1, String::from_fmt(f"{more},")),
+                None => {
+                    // Before what it requires and ensures.
+                    let at = body;
+                    for k in self.s.mate[params]..body {
+                        if k < at && self.t.at(k) is b"requires" | b"ensures" { at = k }
+                    };
+                    self.put(at, at, String::from_fmt(f"with {more}"))
+                },
+            }
+        }
+    }
+
+    // The program with what was put in it, and `after` it; `None`: two overlap.
+    fn done(self, after: &String) -> Option<Toks> with Alloc, Panic {
+        let Edit { t, puts, .. } = self;
+        let out = Toks { text: t.text.clone(), all: Buf::new(), uses: t.uses.clone() };
+        puts.sort_by(|a, b| a.lo < b.lo || a.lo == b.lo && a.hi < b.hi);
+        // Up to where it is taken over, and whether something was put there.
+        let (from, apart) = (0usize, false);
+        for p in &puts {
+            if p.lo < from { return None };
+            apart = takes(&mut out, &t.all[from..p.lo], apart);
+            let made: Buf<Tok> = Buf::new();
+            out.lexed(p.text.as_bytes(), &mut made);
+            out.all.append(&mut made);
+            (from, apart) = (p.hi, true)
+        };
+        takes(&mut out, &t.all[from..], apart);
+        let more: Buf<Tok> = Buf::new();
+        out.lexed(after.as_bytes(), &mut more);
+        out.all.append(&mut more);
+        Some(out)
+    }
+}
+
+// Appends `all` to `t`, its first token `apart` from what is before it; whether the next is to be.
+fn takes(t: &mut Toks, all: &[Tok], apart: Bool) -> Bool with Alloc, Panic {
+    let n = t.all.len();
+    t.all.extend_from_slice(all);
+    if apart && !all.is_empty() { t.all[n].glued = false };
+    apart && all.is_empty()
+}
+
+// `t` with the items that a carrier needs and it lacks, its own names marked; `None` where one of them
+// is something else's too.
+fn completed(t: Toks, surface: Bool) -> Option<Toks> with Alloc, Panic {
+    if surface {
+        let more = String::new();
+        if has(&t, b"Cy") && !declares(&t, "struct", "Cy") {
+            more.push_str("struct Cy<T> { t: T } ")
+        };
+        if has(&t, b"cy_buf") && !declares(&t, "fn", "cy_buf") {
+            more.push_str(
+                "fn cy_buf<T>(x: T) -> Buf<T> with Alloc { let b: Buf<T> = Buf::new(); b.push(x); b }",
+            );
+            let line = b"use std::buf::{Buf};\n";
+            if !t.uses.iter().any(|u| &u[..] == line) { t.uses.push(Buf::from_slice(line)) }
+        };
+        let made: Buf<Tok> = Buf::new();
+        t.lexed(more.as_bytes(), &mut made);
+        t.all.append(&mut made)
+    };
+    let s = Shape::of(&t)?;
+    if t.owned(&s, surface) { Some(t) } else { None }
+}
+
+fn declares(t: &Toks, what: Str, w: Str) -> Bool with Panic {
+    for k in 1..t.len() { if t.is(k, w) && t.is(k - 1, what) { return true } };
+    false
+}
+
+// The struct of Core W that holds a `ty`, of the kind such a value most likely has.
+fn core_struct(t: &Toks, ty: &String) -> String with Alloc, Panic {
+    if has(t, b"Cy") { return String::new() };
+    let plain = ["&", "Int", "Bool", "usize", "Ref"].iter().any(
+        |w| ty.as_bytes().starts_with(w.as_bytes()),
+    );
+    let kind = if plain { "forget" } else { "destruct" };
+    String::from_fmt(f"struct Cy<T: {kind}>: {kind} {{ t: T }}")
+}
+
+// A `let p = e;` that something after it uses: its `let`, its `=`, its `;` and the uses.
+struct Site {
+    at: usize,
+    eq: usize,
+    end: usize,
+    uses: Buf<usize>,
+}
+
+fn sites(t: &Toks, s: &Shape) -> Buf<Site> with Alloc, Panic {
+    let out: Buf<Site> = Buf::new();
+    for l in 0..t.len() {
+        if !t.is(l, "let") || !is_name(t, l + 1) || !(t.is(l + 2, "=") || t.is(l + 2, ":")) {
+            continue
+        };
+        let eq = find(t, s, l, &["="]) ?? continue;
+        let end = find(t, s, l, &[";"]) ?? continue;
+        let o = s.around(t, l) ?? continue;
+        // To where the block ends, or the name is given anew.
+        let to = end;
+        while to < s.mate[o] && !(t.is(to, "let") && t.at(to + 1) == t.at(l + 1)) { to += 1 };
+        let used = uses(t, l + 1, end, to);
+        // A closure is called by its name.
+        if end < eq || used.is_empty() || used.iter().any(|&k| t.is(k + 1, "(")) { continue };
+        out.push(Site { at: l, eq, end, uses: used })
+    };
+    out
+}
+
+// `let p = e;` → `let p = C(e);`, or `let q = e; let p = C(&mut q);`, that itself, by `&mut`, as a
+// slice, or by `&mut` in a struct.
+pub fn local(t: &mut Toks, s: &Shape, surface: Bool) -> Option<Unit> with Random, Alloc, Panic {
+    let all = sites(t, s);
+    let x = &all[index(all.len())?];
+    let held = chance(0.4);
+    let made = if surface { local_in(t, s, x, held)? } else { core_local(t, s, x, held)? };
+    *t = completed(made, surface)?;
+    Some(())
+}
+
+fn typed(ty: &Option<String>) -> String with Alloc {
+    match ty {
+        Some(t) => String::from_fmt(f": {t}"),
+        None => String::new(),
+    }
+}
+
+fn local_in(t: &Toks, s: &Shape, x: &Site, held: Bool) -> Option<Toks> with Random, Alloc, Panic {
+    let ed = Edit::of(t, s);
+    let p = text(t, x.at + 1, x.at + 2);
+    let ty = if t.is(x.at + 2, ":") { Some(text(t, x.at + 3, x.eq)) } else { None };
+    let c = one(&CARRIERS)?;
+    // As what `p` stands for it.
+    let of = match c {
+        Mutual => 0,
+        Array | Buffer => index(6)?,
+        _ => index(4)?,
+    };
+    let (slice, by_mut, in_struct) = (of >= 4, of >= 2, of == 3 || of == 5);
+    let (q, r) = (fresh(t, "cyq"), fresh(t, "cyr"));
+    let head = String::new();
+    let v = text(t, x.eq + 1, x.end);
+    if held {
+        head.push_fmt(f"let {q}{typed(&ty)} = {v}; ");
+        v = String::from_fmt(f"&mut {q}");
+        ty = match &ty {
+            Some(t) => Some(String::from_fmt(f"&mut {t}")),
+            None => None,
+        }
+    };
+    let (open, shut) = c.of();
+    let (topen, tshut) = c.typed();
+    let cty = match &ty {
+        Some(t) => Some(String::from_fmt(f"{topen}{t}{tshut}")),
+        None => None,
+    };
+    if by_mut {
+        let range = if slice { "[..]" } else { "" };
+        head.push_fmt(f"let {r}{typed(&cty)} = {open}{v}{shut}; ");
+        if in_struct {
+            head.push_fmt(f"let {p} = Cy {{ t: &mut {r}{range} }}; ")
+        } else {
+            head.push_fmt(f"let {p} = &mut {r}{range}; ")
+        }
+    } else {
+        head.push_fmt(f"let {p}{typed(&cty)} = {open}{v}{shut}; ")
+    };
+    ed.put(x.at, x.end + 1, head);
+    let base = if in_struct { String::from_fmt(f"{p}.t") } else { p.clone() };
+    let each = c is Array | Buffer && chance(0.3);
+    let looped = false;
+    let seen = 0usize;
+    while seen < x.uses.len() {
+        let (st, ended) = stated(t, s, x.uses[seen])?;
+        let is_let = t.is(st.lo, "let");
+        // What the statement's own lock or loop names, or `None`: the place itself.
+        let given = if c is Mutual {
+            // The statement under its lock, or what a `let` binds.
+            let cy = fresh(t, "cyt");
+            let from = if is_let { find(t, s, st.lo, &["="])? + 1 } else { st.lo };
+            let brace = if is_let { "" } else { "{" };
+            ed.put(from, from, String::from_fmt(f"{p}.with_lock(|{cy}| {brace}"));
+            ed.put(
+                st.hi,
+                st.hi,
+                String::from_str(if is_let { ")" } else if ended { "; })" } else { "})" }),
+            );
+            Some(cy)
+        } else if each && !is_let && ended {
+            let cy = fresh(t, "cye");
+            let star = if by_mut { "*" } else { "" };
+            ed.put(st.lo, st.lo, String::from_fmt(f"for {cy} in &mut {star}{base} {{"));
+            ed.put(st.hi, st.hi, String::from_str("; }"));
+            looped = true;
+            Some(cy)
+        } else {
+            None
+        };
+        let first = seen;
+        while seen < x.uses.len() && x.uses[seen] < st.hi {
+            let k = x.uses[seen];
+            seen += 1;
+            if is_ended(t, k) {
+                // What held the value goes, and it with it.
+                if by_mut { ed.put(k, k + 1, r.clone()) };
+                continue
+            };
+            let field = asks_field(t, k);
+            let name = match &given {
+                Some(cy) if held => String::from_fmt(f"(**{cy})"),
+                Some(cy) => String::from_fmt(f"(*{cy})"),
+                None => {
+                    let writes = is_written(t, k) || chance(if field { 0.5 } else { 0.2 });
+                    if held {
+                        c.held(&base, by_mut, writes, field)
+                    } else {
+                        c.place(&base, by_mut, writes)
+                    }
+                },
+            };
+            ed.put(k, k + 1, name)
+        };
+        if first == seen { return None }
+    };
+    if !(c is Array && looped && !slice) { ed.needs(x.at, c.caps(slice)) };
+    ed.declare();
+    ed.done(&String::new())
+}
+
+// The same of Core W: an array, whose element a `let` before each statement borrows, or a struct where
+// the program says the type.
+fn core_local(t: &Toks, s: &Shape, x: &Site, held: Bool) -> Option<Toks> with Random, Alloc, Panic {
+    let ed = Edit::of(t, s);
+    let p = text(t, x.at + 1, x.at + 2);
+    let ty = if t.is(x.at + 2, ":") { Some(text(t, x.at + 3, x.eq)) } else { None };
+    let head = String::new();
+    let v = text(t, x.eq + 1, x.end);
+    if held {
+        let q = fresh(t, "cyq");
+        head.push_fmt(f"let {q}{typed(&ty)} = {v}; ");
+        v = String::from_fmt(f"&mut {q}")
+    };
+    if let Some(ty) = &ty && chance(0.5) {
+        let ty = if held { String::from_fmt(f"&mut {ty}") } else { ty.clone() };
+        head.push_fmt(f"let {p} = Cy<{ty}> {{ t: {v} }};");
+        ed.put(x.at, x.end + 1, head);
+        let name = if held { String::from_fmt(f"(*{p}.t)") } else { String::from_fmt(f"{p}.t") };
+        for &k in &x.uses { if !is_ended(t, k) { ed.put(k, k + 1, name.clone()) } };
+        return ed.done(&core_struct(t, &ty))
+    };
+    head.push_fmt(f"let {p} = [{v}];");
+    ed.put(x.at, x.end + 1, head);
+    let cy = fresh(t, "cye");
+    let (seen, n) = (0usize, 0usize);
+    while seen < x.uses.len() {
+        let (st, _) = stated(t, s, x.uses[seen])?;
+        n += 1;
+        let first = seen;
+        let writes = chance(0.3);
+        while seen < x.uses.len() && x.uses[seen] < st.hi {
+            let k = x.uses[seen];
+            seen += 1;
+            if is_ended(t, k) { continue };
+            if is_written(t, k) { writes = true };
+            let name = if held {
+                String::from_fmt(f"(**{cy}_{n})")
+            } else {
+                String::from_fmt(f"(*{cy}_{n})")
+            };
+            ed.put(k, k + 1, name)
+        };
+        if first == seen { return None };
+        let borrow = if writes { "array_mut(&mut" } else { "array_ref(&" };
+        ed.put(st.lo, st.lo, String::from_fmt(f"let {cy}_{n} = {borrow} {p}, 0usize);"))
+    };
+    ed.done(&String::new())
+}
+
+// A parameter: of which function, which of its calls' arguments, and where it stands.
+struct Param: forget copy {
+    fun: Fun,
+    nth: usize,
+    at: Range,
+}
+
+// `fn f(p: T)` → `fn f(p: C<T>)`, `&C<T>` or `&mut C<T>`, and each call hands it one; or, of a `p: &T`,
+// `C<&mut T>`.
+pub fn param(t: &mut Toks, s: &Shape, surface: Bool) -> Option<Unit> with Random, Alloc, Panic {
+    let made = param_in(t, s, surface)?;
+    *t = completed(made, surface)?;
+    Some(())
+}
+
+// Whether the type of parameter `at`, of `f`, names one of `f<…>`, which in Core W a caller would have
+// to say something else for.
+fn is_generic(t: &Toks, f: Fun, at: Range) -> Bool with Panic {
+    for j in at.lo + 2..at.hi {
+        if !t.at(j).first().is_some_and(|&c| is_ascii_alphabetic(c)) { continue };
+        for k in f.name + 1..f.params { if t.at(k) == t.at(j) { return true } }
+    };
+    false
+}
+
+fn param_in(t: &Toks, s: &Shape, surface: Bool) -> Option<Toks> with Random, Alloc, Panic {
+    let ed = Edit::of(t, s);
+    let all: Buf<Param> = Buf::new();
+    for &f in &ed.funs {
+        if calls(t, s, f.name, 0, t.len()).is_empty() { continue };
+        let ps = parts(t, s, f.params);
+        let method = false;
+        for q in &ps { for k in q.lo..q.hi.min(q.lo + 4) { if t.is(k, "self") { method = true } } };
+        for &at in &ps, i in 0usize.. {
+            if !is_name(t, at.lo) || !t.is(at.lo + 1, ":") { continue };
+            if !surface && is_generic(t, f, at) { continue };
+            // A callback is called by its name.
+            let used = uses(t, at.lo, f.body, s.mate[f.body]);
+            if used.iter().any(|&k| t.is(k + 1, "(")) { continue };
+            all.push(Param { fun: f, nth: if method { i -| 1 } else { i }, at })
+        }
+    };
+    let Param { fun, nth, at } = one(&all)?;
+    let c = if surface { one(&HANDED)? } else { Carrier::Struct };
+    let borrow = one(&["", "&", "&mut "])?;
+    let is_lent = borrow != "";
+    let slice = is_lent && c is Array | Buffer && chance(0.5);
+    let called = calls(t, s, fun.name, 0, t.len());
+    // What is lent by `&` may be held by `&mut` instead: the callee has a shared view of the holder.
+    let shares = |r: Range| t.is(r.lo, "&") && !t.is(r.lo + 1, "mut");
+    let ty_at = Range { lo: at.lo + 2, hi: at.hi };
+    let args: Buf<Range> = Buf::new();
+    for &o in &called { args.push(parts(t, s, o).as_slice().get(nth).copied()?) };
+    let held = shares(ty_at)
+        && args.iter().all(|a| shares(*a))
+        && !t.is(ty_at.lo + 1, "{")
+        && chance(0.5);
+    let (by, skip) = if held { ("&mut ", 1usize) } else { ("", 0) };
+    let ty = String::from_fmt(f"{by}{text(t, ty_at.lo + skip, ty_at.hi)}");
+    let (topen, tshut) = if slice { ("[", "]") } else { c.typed() };
+    ed.put(ty_at.lo, ty_at.hi, String::from_fmt(f"{borrow}{topen}{ty}{tshut}"));
+    let name = text(t, at.lo, at.lo + 1);
+    // What it is for in `requires` too.
+    let all = uses(t, at.lo, s.mate[fun.params], s.mate[fun.body]);
+    for &k in &all {
+        if is_ended(t, k) { continue };
+        let field = asks_field(t, k);
+        let writes = borrow != "&" && (is_written(t, k) || chance(if field { 0.5 } else { 0.2 }));
+        let inside = if !held {
+            c.place(&name, is_lent, writes)
+        } else if field {
+            c.held(&name, is_lent, false, true)
+        } else {
+            String::from_fmt(f"(&{c.held(&name, is_lent, false, false)})")
+        };
+        ed.put(k, k + 1, inside)
+    };
+    let (open, shut) = c.of();
+    let cy = fresh(t, "cyp");
+    for &o in &called, a in &args, n in 0usize.. {
+        // The `&` of what is held is written anew.
+        let lo = a.lo + skip;
+        if held { ed.put(a.lo, lo, String::new()) };
+        if surface {
+            let range = if slice { "[..]" } else { "" };
+            ed.put(lo, lo, String::from_fmt(f"{borrow}{open}{by}"));
+            ed.put(a.hi, a.hi, String::from_fmt(f"{shut}{range}"));
+            if c is Boxed | Buffer { ed.needs(o, &["Alloc"]) };
+            continue
+        };
+        let made = String::from_fmt(f"Cy<{ty}> {{ t: {by}{text(t, lo, a.hi)} }}");
+        if is_lent {
+            // Only a place is lent: the statement binds it first.
+            let (st, _) = stated(t, s, o)?;
+            ed.put(st.lo, st.lo, String::from_fmt(f"let {cy}_{n} = {made};"));
+            made = String::from_fmt(f"{borrow}{cy}_{n}")
+        };
+        ed.put(lo, a.hi, made)
+    };
+    if !surface { return ed.done(&core_struct(t, &ty)) };
+    if c.caps(slice).iter().any(|w| *w == "Panic") { ed.needs(fun.body + 1, &["Panic"]) };
+    ed.declare();
+    ed.done(&String::new())
+}

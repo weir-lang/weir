@@ -1,0 +1,55 @@
+// surface-only R-spawn-callee-leaves-a-task-that-writes-past-what-it-was-lent-surface ❌ R-Spawn: a callee leaves a task that writes through an `&mut` in what its parameter borrows, beside a read of that by its caller
+// What a task left behind parameter `x` may write is all that the `&mut`s from there lead to (R-Spawn clause 19, decision 17178).
+//~ ERROR R-Spawn @28
+//~ ERROR R-Spawn @36
+//~ ERROR R-Spawn @44
+//~ UNCHECKED violation data-race
+use std::task::{Fork, Pool, Scope, Tasks};
+struct P { v: Int }
+struct W { p: &mut P, k: Int }
+fn leave(x: &mut W) with Fork {
+    fork(|| {
+        x.p.v = 5
+    })
+}
+fn twice(x: &mut &mut P) with Fork {
+    fork(|| {
+        x.v = 5
+    })
+}
+fn passed(x: &mut W) with Fork {
+    leave(x)
+}
+fn one() with Tasks {
+    let s = P { v: 0 };
+    let w = W { p: &mut s, k: 1 };
+    with Scope(open()) {
+        leave(&mut w);
+        let _z = s.v;
+    }
+}
+fn two() with Tasks {
+    let s = P { v: 0 };
+    let w = &mut s;
+    with Scope(open()) {
+        twice(&mut w);
+        let _z = s.v;
+    }
+}
+fn three() with Tasks {
+    let s = P { v: 0 };
+    let w = W { p: &mut s, k: 1 };
+    with Scope(open()) {
+        passed(&mut w);
+        let _z = s.v;
+    }
+}
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            one();
+            two();
+            three()
+        })
+    }
+}

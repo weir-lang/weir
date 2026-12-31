@@ -3,7 +3,9 @@
 // place that is named there is judged where it is written (check::par).
 use std::buf::{Buf};
 use ast::{Count, Kind};
+use check::beside::{wields};
 use check::cx::{Cx, LocalId, Source};
+use check::into;
 use check::nodes::{Node, Nodes, is_installed, lands, node_of};
 use check::origin::{Act, InstId, NONE, is_local};
 use check::par::{race};
@@ -22,6 +24,22 @@ pub fn judge(cx: &mut Cx, at: usize, s: &Nodes) with Checking {
     let races = match r.act {
         Stores(p, _, _) => stores(cx, s, p, shared),
         Through(v, _, _) => v != NONE && writes(cx, s, Node::Val(v), shared),
+        Calls(k) => {
+            let c = cx.here.trace.calls[k];
+            let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
+            let any = false;
+            for &v in &vs, i in 0usize.. {
+                if any || v == NONE { continue };
+                let t = cx.here.trace.val(v).0;
+                any = wields(cx, c.what, i, t) && writes(cx, s, Node::Val(v), shared)
+            };
+            any
+        },
+        // Its glue writes by the `&mut`s it holds.
+        Ends(l, _) => {
+            let t = cx.local_of(l).ty;
+            into::glue_sees(cx, t) && writes(cx, s, Node::Local(l), shared)
+        },
         // Its state has what they borrow from there.
         Installs(_, vs) => {
             let vs = Buf::from_slice(rows(&cx.here.trace.lists, vs));

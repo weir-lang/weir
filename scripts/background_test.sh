@@ -65,6 +65,9 @@ weir-mutants *args:
         exit 1
     fi
     exit 2
+self-fuzz secs="3600" *flags:
+    @echo "self-fuzz $(pwd)" >>"$BG_TEST_RAN"
+    @echo "// 7: raw, from R-a by carry-local"; echo "carriers: 9, 2, 1"; exit 1
 self-mutants jobs="" *flags:
     #!/usr/bin/env bash
     echo "self-mutants $(pwd)" >>"$BG_TEST_RAN"
@@ -140,7 +143,7 @@ c=0; env -u TMPDIR just background >"$work/out" 2>&1 || c=$?
 [ "$c" = 0 ] || fail "a run with findings: exit $c"
 [ "$(state)" = "$before" ] || fail "the checkout's HEAD, index or files changed"
 [ "$(git rev-parse refs/weir/mutated)" = "$master" ] || fail "the ref did not move to master after the pass"
-for s in check matrices weir-mutants self-mutants gen mutate fuzz-smoke playground-smoke cargo model-gen-diff model-frag-diff model-matrices-diff; do
+for s in check matrices weir-mutants self-mutants self-fuzz gen mutate fuzz-smoke playground-smoke cargo model-gen-diff model-frag-diff model-matrices-diff; do
     grep -q "^$s $repo-background\( \|$\)" "$BG_TEST_RAN" || fail "step $s did not run in $repo-background: $(cat "$BG_TEST_RAN")"
 done
 grep -qF "check $repo-background nice=19 tmp=$repo-background-tmp" "$BG_TEST_RAN" || fail "check ran as: $(grep '^check' "$BG_TEST_RAN")"
@@ -153,8 +156,10 @@ seed=$(sed -n 's/^- seed: \([0-9]*\) .*/\1/p' "$report")
 grep -qxF -- "- src/lib.rs:1:1: replace f with ()" "$report" || fail "the survivor is not named"
 grep -qxF -- "- 7 left out selfhost/check/a.weir:1:1 g R-Loan x.push(y)" "$report" || fail "the survivor of the checker written in Weir is not named"
 ! grep -qF -- "- self-mutants (exit" "$report" || fail "the pass's survivors are a finding too"
-grep -qF -- "FINDING race on a: mutant 42 by swap (1 like it)" "$report" && grep -qF "replay: \`WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=42 just mutate 600\`" "$report" \
+grep -qF -- "FINDING race on a: mutant 42 by swap (1 like it)" "$report" && grep -qF "replay: \`WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=42 just mutate 300\`" "$report" \
+    && grep -qF "WEIR_MUT_REPLAY=42 just mutate-carriers\`" "$report" && grep -qxF "    // 7: raw, from R-a by carry-local" "$report" \
     || fail "the fuzzer finding or its replay is not named"
+grep -qxF -- "- self-fuzz: carriers: 9, 2, 1" "$report" || fail "the carriers' line is not in the report"
 grep -qF -- "- check (exit 1): replay: \`just check\`" "$report" || fail "the failed check is not listed"
 for s in selfhost selfhost_tool; do
     grep -qxF "cargo $repo-background test -q --profile gate --test $s" "$BG_TEST_RAN" || fail "$s was not run"
