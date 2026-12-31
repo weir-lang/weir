@@ -1643,7 +1643,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// syncs its file's data (decision 4508: a close after a sync with nothing written since
     /// makes no second `fdatasync`); a simulated file nothing holds open, no directory names and
     /// no unsynced name change could link again gives its bytes back. `op_close` answers the
-    /// error a host file's data met on its way to the device (decisions 4137, 4155).
+    /// error a host file's data met on its way to the device (decisions 4137, 4155); a device file
+    /// has no disk behind it, of which the sync says `EINVAL`, and that is no error here.
     pub(super) fn close_file(&mut self, of: OpenFile) -> Result<(), i64> {
         if let Some(o) = of.snapshot {
             self.end_storage(o, Monitor::BorrowLiveness);
@@ -1671,7 +1672,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.reclaim_file(n);
                 Ok(())
             }
-            FileRef::Host(h) if of.dirty => h.sync_data().map_err(|e| errno(&e)),
+            FileRef::Host(h) if of.dirty => match h.sync_data().map_err(|e| errno(&e)) {
+                Err(EINVAL) => Ok(()),
+                r => r,
+            },
             FileRef::Host(_) => Ok(()),
         }
     }

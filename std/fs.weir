@@ -550,15 +550,6 @@ fn beneath<T: linear>(r: Result<T, Int>) -> Result<T, ErrorKind> {
     }
 }
 
-// What a close answers: a device file or a pipe has nothing to bring to a disk, and `fdatasync` says so by
-// `EINVAL` (22), which `close` itself never answers.
-fn closed(r: Result<Unit, Int>) -> Result<Unit, ErrorKind> {
-    match r {
-        Err(22) => Ok(()),
-        r => kinded(r),
-    }
-}
-
 // The answer of an op on two names, whose `EXDEV` is one of them leaving the directory where its
 // text says so, and else two file systems.
 fn both(from: &[u8], to: &[u8], r: Result<Unit, Int>) -> Result<Unit, ErrorKind> {
@@ -858,7 +849,8 @@ pub struct Mapped {
 /// A file opened to write, and read. [`Writer::write_all`] writes at its cursor, which starts at
 /// 0 and moves past each write it makes; the positional methods leave it where it is. `linear`:
 /// [`Writer::close`] consumes it and answers whether what was written reached the device. An
-/// abort past a live `Writer` closes it, its answer dropped (`abandon`).
+/// abort past a live `Writer` closes it, its answer dropped (`abandon`). Each write names an offset, so
+/// one to a FIFO, a socket or a terminal is `NotSeekable`.
 ///
 /// A `Writer` and a [`Reader`] over one file: the writes go at the cursor, one after the other,
 /// and the `Reader` reads at the offset it names; the body answers the count it read there:
@@ -1526,14 +1518,16 @@ impl Dir {
     }
 
     // Makes the directory `path` or finds it there, as one that ends in `..` or `.`, no name to make,
-    // has to be: why it is not is then the answer.
+    // has to be: why it is not is then the answer. Looked at and not opened, which would take the right
+    // to list it.
     fn stands(&self, path: &[u8]) -> Result<Unit, ErrorKind> with Fs {
         match self.mkdir(path) {
             Ok(()) => Ok(()),
             Err(NotFound) => Err(NotFound),
-            Err(e) => match self.open_dir(path) {
-                Ok(_) => Ok(()),
-                Err(why) => Err(if e == InvalidInput { why } else { e }),
+            Err(e) => match self.metadata(path) {
+                Ok(m) if m.is_dir() => Ok(()),
+                Err(why) if file_name(path).is_none() => Err(why),
+                _ => Err(e),
             },
         }
     }
@@ -1658,7 +1652,7 @@ impl Dir {
         if !m.is_dir() { return Err(NotADirectory) };
         let at: Buf<u8> = Buf::from_slice(top);
         let inside = Levels::new();
-        let near = Near::new();
+        let near = Near::new(top.len());
         let here = self.open_deep(top, OPEN_NOFOLLOW)?;
         inside.enter(&here, at.len())?;
         while let Some(l) = inside.top() {
@@ -1737,7 +1731,8 @@ impl Dir {
     /// editor's save through a link does not turn the link into a file; a link to a name not
     /// there yet makes it. A directory at `path`, or at the end of its links, is `IsADirectory`
     /// before anything is written, and a device, a FIFO or a socket `InvalidInput`: a file in the place
-    /// of `/dev/null` would be its end. The new file is named `.` then 16 hexadecimal digits of a
+    /// of `/dev/null` would be its end. That is looked at as the call starts: one put there while it writes
+    /// is replaced, as a file is. The new file is named `.` then 16 hexadecimal digits of a
     /// hash of the file name, `.`, a count of 4 digits and `.tmp`, the same length for any
     /// name, so a name of 255 bytes still fits; one already taken (another writer's, or one a
     /// killed run left) is skipped for the next count, [`ATOMIC_TRIES`] of them in all, then
@@ -1917,15 +1912,21 @@ const NEAR_SPAN: usize = 256;
 // bytes of its path, so that coming back up a tree of depth n does not open n paths from its top.
 // They are placed halfway, again and again, from the last one kept to the directory wanted: going up
 // from there meets each in turn, and places the ones between.
+//
+// None is placed within the first `given` bytes, the path the caller gave: past a `..` or a link in it, or
+// two slashes, the rest is not to be found beneath the directory before. What follows was listed, each
+// a plain name after one slash.
 struct Near {
+    given: usize,
     dirs: [Option<Dir>; NEAR_DIRS],
     lens: [usize; NEAR_DIRS],
     count: usize,
 }
 
 impl Near {
-    fn new() -> Near {
+    fn new(given: usize) -> Near {
         Near {
+            given,
             dirs: [None, None, None, None, None, None, None, None],
             lens: [0; NEAR_DIRS],
             count: 0,
@@ -1954,7 +1955,11 @@ impl Near {
             if path.len() < start { return Err(InputOutputError) };
             let rest = &path[start..];
             let n = self.count;
-            let cut = if n < NEAR_DIRS && NEAR_SPAN <= rest.len() { halfway(rest) } else { None };
+            let cut = if n < NEAR_DIRS && NEAR_SPAN <= rest.len() {
+                halfway(rest, self.given -| start)
+            } else {
+                None
+            };
             let to = cut ?? rest.len();
             if rest.len() < to { return Err(InputOutputError) };
             let part = &rest[..to];
@@ -1992,9 +1997,11 @@ impl Near {
     }
 }
 
-// Where a `/` past the middle of `path` stands, none when its last name is as long as that.
-fn halfway(path: &[u8]) -> Option<usize> {
-    let i = find(path, path.len() / 2, b'/');
+// Where a `/` past the middle of `path` and its first `least` bytes stands, none when its last name is as
+// long as that.
+fn halfway(path: &[u8], least: usize) -> Option<usize> {
+    let half = path.len() / 2;
+    let i = find(path, if half < least { least } else { half }, b'/');
     if i < path.len() { Some(i) } else { None }
 }
 
@@ -2127,7 +2134,9 @@ pub struct WalkEntry: copy {
 
 impl<r> Walk in r {
     /// A walk of what is beneath the directory `path`, of the whole [`Dir`] when it is empty; each
-    /// path answered starts with it. Nothing is read before the first [`Walk::next`].
+    /// path answered starts with it. Nothing is read before the first [`Walk::next`]. A `path` of 4096
+    /// bytes or more, longer than the kernel takes, is opened a part at a time, and a `..` or a link in
+    /// it that leads out of the part before it is `LeavesDirectory`.
     pub fn new(path: &[u8]) -> Walk in r with Alloc in r {
         let at: Buf<u8> in r = Buf::from_slice(path);
         Walk {
@@ -2138,7 +2147,7 @@ impl<r> Walk in r {
             here_len: 0,
             above: None,
             above_len: 0,
-            near: Near::new(),
+            near: Near::new(path.len()),
         }
     }
 
@@ -2897,7 +2906,7 @@ impl Writer {
     /// ```
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
         let Writer { fd, at: _at } = self;
-        closed(close_errno(fd))
+        kinded(close_errno(fd))
     }
 }
 
@@ -2960,7 +2969,7 @@ impl Appender {
     /// as [`Writer::close`] does.
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
         let Appender { fd } = self;
-        closed(close_errno(fd))
+        kinded(close_errno(fd))
     }
 }
 
