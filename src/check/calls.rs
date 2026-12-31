@@ -35,6 +35,9 @@ pub(super) struct Seed<'a> {
     pub(super) rparams: &'a [String],
     pub(super) wanted: &'a [(String, String)],
     pub(super) settle: bool,
+    /// Whether what takes the arguments declares result facts, which read the lengths of the views
+    /// passed (`Args::lens`).
+    pub(super) ensures: bool,
     /// For a perform, on the instance it is handed: whether its clause may run code an argument
     /// holds, and per argument whether it sees its state written then (`state_seen`).
     pub(super) perform: Option<(bool, &'a [bool])>,
@@ -52,6 +55,7 @@ impl Seed<'_> {
         rparams: &[],
         wanted: &[],
         settle: false,
+        ensures: false,
         perform: None,
         apart: &[],
         lockless: false,
@@ -99,6 +103,9 @@ pub(super) struct Args {
     /// ghost terms where the arguments after the last one whose evaluation may write begin, and
     /// the first of those arguments.
     pub(super) settled: Option<(super::factstate::Facts, usize, usize)>,
+    /// Under `Seed::ensures`, per argument, a view's length where it was evaluated, when a later
+    /// argument may write (`passed_len`): no write changes the view that was passed.
+    pub(super) lens: Vec<Option<super::factstate::Affine>>,
     /// Whether the code the arguments are handed to may lock a mutex they reach and store into
     /// its payload (R-Store clause 4): a callee supplied a `Lock` capability or one of
     /// an effect whose clauses this call does not see, a closure called by name, an op's
@@ -1605,6 +1612,11 @@ impl<'p> Checker<'p> {
             out.tys.push(info.ty);
             if seed.settle && !self.inert(ctx, a) {
                 settle(&mut out, flow, ctx, i + 1);
+            }
+            if seed.ensures {
+                let read = args[i + 1..].iter().any(|x| !self.inert(ctx, x));
+                let len = read.then(|| self.passed_len(ctx, flow, a, &out.tys[i]));
+                out.lens.push(len.flatten());
             }
         }
         ctx.unreserve(marks);
@@ -4192,6 +4204,38 @@ impl<'p> Checker<'p> {
         true
     }
 
+    /// What a call's answer of type `ret` that declares no origins may hold of arguments of types
+    /// `pts` and origins `origins` (R-Escape clause 2): of the storage a borrow lends that no borrow
+    /// in `ret` can point at, only what that storage holds. Every type that hides one, a type
+    /// parameter, a handle, code or a box of it, may point anywhere.
+    fn pointed_at(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        ret: &Ty,
+        (pts, origins): (&[Ty], &[BTreeSet<usize>]),
+    ) -> BTreeSet<usize> {
+        let open = |t: &Ty| {
+            let mut named = Vec::new();
+            super::tywalk::ty_params(t, &mut named);
+            !named.is_empty()
+        };
+        let mut borrows = Vec::new();
+        self.borrow_positions(ret, &mut borrows);
+        let plain = !open(ret) && borrows.iter().all(|b| matches!(b, Ty::Borrow(..)));
+        let held = (origins.iter().enumerate())
+            .flat_map(|(i, o)| match pts.get(i) {
+                Some(p @ Ty::Borrow(..))
+                    if plain && !open(p) && self.lends_held_only(ret, Some(p)) =>
+                {
+                    ctx.contents(flow, o)
+                }
+                _ => o.clone(),
+            })
+            .collect();
+        ctx.reach_handed(flow, &held)
+    }
+
     /// R-Home for capability `c` supplied for `p` of `unit`: the slot of `p`'s region (`_`
     /// unless it declares one) and the region `c` serves there. Only `heap` serves `heap`; a
     /// capability serving another region is reported.
@@ -5857,6 +5901,7 @@ impl<'p> Checker<'p> {
             rparams: &rparams,
             wanted: &wanted,
             settle,
+            ensures: promises,
             perform: None,
             apart: &apart,
             lockless: false,
@@ -5949,7 +5994,7 @@ impl<'p> Checker<'p> {
                 }
                 ctx.reach_handed(flow, &held)
             }
-            None => ctx.reach_handed(flow, &a.origins.iter().flatten().copied().collect()),
+            None => self.pointed_at(ctx, flow, &ret_sub, (&pts, &a.origins)),
         };
         a.locks = got
             .iter()
@@ -6007,7 +6052,7 @@ impl<'p> Checker<'p> {
             );
         }
         let lends = (f.ret.declared_origins()).is_some_and(|d| d.iter().any(|p| p.range.is_some()));
-        let inert = (promises || lends) && args.iter().all(|a| self.inert(ctx, a));
+        let inert = lends && args.iter().all(|a| self.inert(ctx, a));
         if let Some((before, ghosts, from)) = entry {
             let params: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
             let after = std::mem::replace(&mut flow.facts, before);
@@ -6021,7 +6066,7 @@ impl<'p> Checker<'p> {
         // The callee's result facts over the arguments' values at its entry (R-EnsureFact
         // clause 3), read before what it writes is forgotten.
         let promise = self.fn_promise(&f);
-        let ensured = self.ensured_at_call(ctx, flow, &promise, (args, inert));
+        let ensured = self.ensured_at_call(ctx, flow, &promise, (args, &a.lens));
         // A value the callee sees only at its own type parameters (`opaque`) is written by
         // nothing it runs but the glue destroying it.
         let opaque: Vec<bool> = (tys.iter().enumerate())
@@ -8355,6 +8400,7 @@ impl<'p> Checker<'p> {
             (
                 ArgTypes::Checked,
                 Seed {
+                    ensures: !decl.ensures.is_empty(),
                     perform: Some((runs, &seen)),
                     apart: &apart,
                     ..Seed::NONE
@@ -8368,9 +8414,8 @@ impl<'p> Checker<'p> {
         self.held_lits.truncate(mark);
         self.held_spots.truncate(spots);
         // The op's result facts, as a callee's (R-EnsureFact clause 7).
-        let inert = !decl.ensures.is_empty() && args.iter().all(|x| self.inert(ctx, x));
         let promise = self.op_promise(&info.sig.effect, &decl);
-        let ensured = self.ensured_at_call(ctx, flow, &promise, (args, inert));
+        let ensured = self.ensured_at_call(ctx, flow, &promise, (args, &a.lens));
         // The clause's body is unseen here: it writes what the op's parameter types name
         // through handles (R-Spawn clause 22), and what its instance's state holds; each
         // parameter sees the storage its type reaches, raw storage too, as it is handed on.
@@ -8458,7 +8503,7 @@ impl<'p> Checker<'p> {
             }
             // The clause reads through the borrows it is given as they are here (R-Escape
             // clause 1).
-            (None, None) => ctx.reach_handed(flow, &a.all_origins()),
+            (None, None) => self.pointed_at(ctx, flow, &decl.ret, (&pts, &a.origins)),
         };
         // The instance and what it depends on must still be owned (R-Escape), on this thread.
         self.perform_use(ctx, flow, &info, cap, span);

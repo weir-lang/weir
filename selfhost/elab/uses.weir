@@ -21,6 +21,7 @@ use elab::prog::{Fact, Head, Item};
 use elab::scope::{Resolved};
 use elab::types::{DataId, EffectId, NO_ORIGINS, Range, Ty, TyId};
 use place::{Place};
+use refuse::{Refusing};
 use table::{Span, rows};
 
 pub enum Target: forget copy {
@@ -419,11 +420,24 @@ pub fn local_in(cx: &mut Cx, n: Name, within: Place) with Alloc, Panic {
     if is_own(cx) { local(cx, n, cx.spelled(n, within)) }
 }
 
-// The locals that the place `e` names, of which only the type is asked: `a.len()` of an array `a`.
-pub fn place(cx: &mut Cx, e: ExprId) with Alloc, Panic {
+// The locals and items that the place `e` names, of which only the type is asked: `a.len()` of an array
+// `a`.
+pub fn place(cx: &mut Cx, e: ExprId) with Refusing {
     if !is_own(cx) { return };
     match cx.hir.get(e) {
-        Expr::Name(n) => local(cx, n, cx.hir.place(e)),
+        Expr::Name(n) => {
+            let at = cx.hir.place(e);
+            if cx.local(if n == SELF { SELF_PARAM } else { n }).is_some() {
+                return local(cx, n, at)
+            };
+            let Some(i) = cx.scopes.item(&cx.names, cx.here.file, n) else { return };
+            item(cx, n, at, i);
+            if let Item::Const(c) = i { cx.here.matched.push(c) }
+        },
+        // What has lowered it told of its names.
+        Expr::Path(p) => {
+            if let Some(Resolved::Item(Item::Const(c))) = cx.resolve(p) { cx.here.matched.push(c) }
+        },
         Expr::Field(b, _) | Expr::Unary(_, b) | Expr::Borrow(_, b) => place(cx, b),
         Expr::AsIndex(b) => place(cx, b),
         Expr::Index(b, i) => {
