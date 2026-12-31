@@ -3822,8 +3822,7 @@ fn par_inside_unsafe_still_shares_its_frame() {
     );
     let shared = |src: &str| {
         let an = analysis(src);
-        let made =
-            native::emit_llvm(&typed(&an), EmitOpts::new(an.sources())).expect("in slice");
+        let made = native::emit_llvm(&typed(&an), EmitOpts::new(an.sources())).expect("in slice");
         let blockers: Vec<_> = made.pars.into_iter().map(|p| p.blocker).collect();
         assert_eq!(blockers, vec![None]);
         made.ir.matches("@weir_rt_comm").count()

@@ -142,6 +142,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             // A canonical clause is `tail` (R-Canon): it suspends through no row capability.
             shielded: Vec::new(),
             in_shield: false,
+            covered: false,
             isa: 0,
         };
         let found = (
