@@ -1,0 +1,188 @@
+// build: makes what a `build.ninja` describes, and of that only what is out of date, several commands
+// at once: ninja's work, by ninja's file format.
+//
+//   weir build -O examples/build/main.weir -o build
+//   ./build                    what the file makes by default, in this directory
+//   ./build -C out -j4 app     `app`, by out/build.ninja, four commands at once
+//   ./build -n --explain       what would run, and why
+//   weir test examples/build/build_test.weir
+//
+// The files, from the bottom up: `tree` finds files, `manifest` reads the build file, `depfile` what a
+// compiler says it read, `record` keeps what was made by which command, `plan` decides what is to run,
+// `shell` runs one command, `screen` says what goes on, `run` runs them all, `make` is a whole run,
+// `interrupts` hears a Ctrl-C. Only this file touches the process, so the rest runs in a test's memory.
+//
+// A program reaches only what is beneath the directories it is handed. A build whose commands read
+// files outside of its own (`../src`, `/usr/include`) names one that holds them, `--outside /` for
+// any; without it a file that only a compiler named is taken not to change, and one that the build
+// file names is an error.
+//
+// Under `weir run` there is no build file here, which is what the last lines show.
+use std::buf::{Buf};
+use std::cli::{Args, DeriveArgs, Opt, Options, arg, flag, from_env, opt};
+use std::cmp::{min};
+use std::command;
+use std::command::{search_path};
+use std::env::{var, var_or};
+use std::fs::{Blocking, cwd, named};
+use std::io::{StdoutWrite};
+use std::path::{Path};
+use std::string::{String, eprintln, println};
+use std::task::{Pool};
+use std::thread::{cpu_count};
+use interrupts::{Interrupts};
+use make::{make};
+use run::{End, How};
+use screen::{Screen};
+use shell;
+use tree::{Place, Tree, put_canonical};
+
+struct Line {
+    directory: Option<Buf<u8>>,
+    file: Buf<u8>,
+    jobs: Option<usize>,
+    keep_going: usize,
+    dry_run: Bool,
+    verbose: Bool,
+    explain: Bool,
+    outside: Option<Buf<u8>>,
+    targets: Buf<Buf<u8>>,
+}
+
+impl Args for Line = DeriveArgs;
+
+impl Options for Line {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 9] = [
+            opt("directory", "DIR", "work in DIR").short('C'),
+            opt("file", "FILE", "read FILE").short('f').or("build.ninja"),
+            opt(
+                "jobs",
+                "N",
+                "run N commands at once; by default two more than there are CPUs",
+            ).short('j'),
+            opt("keep-going", "N", "stop after N failures, 0 for never").short('k').or("1"),
+            flag("dry-run", "say what would run, and run nothing").short('n'),
+            flag("verbose", "show each command").short('v'),
+            flag("explain", "say why each command runs"),
+            opt("outside", "DIR", "look also at the files beneath DIR that the build reads"),
+            arg("targets", "FILE", "what to make; by default what the build file says"),
+        ];
+        &OPTS
+    }
+}
+
+const NAME: Str = "build";
+
+fn absolute(home: &[u8], path: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    put_canonical(&mut out, Path::new(home).join(path).as_bytes());
+    out
+}
+
+// The directory `path` of the command line.
+fn place(home: &[u8], path: &[u8]) -> Result<Place, String> with Alloc, Panic, Sys {
+    with Blocking;
+    let dir = named(path).and_then(|(dir, rest)| dir.open_dir(rest));
+    match dir {
+        Ok(dir) => Ok(Place { dir, name: absolute(home, path) }),
+        Err(e) => Err(String::from_fmt(f"{path}: {e}")),
+    }
+}
+
+fn main() -> ExitCode with
+    Alloc,
+    Env,
+    Exit,
+    Interrupts,
+    Lock,
+    Panic,
+    Reactor,
+    Stderr,
+    Stdout,
+    Sys,
+    Terminal,
+    Threads,
+{
+    let line: Line = from_env(NAME, "make what a build.ninja describes and is out of date");
+    match work(&line) {
+        Ok(Built) => ExitCode::SUCCESS,
+        Ok(Nothing) => {
+            println(f"{NAME}: nothing to do");
+            ExitCode::SUCCESS
+        },
+        Ok(Failed(n)) => {
+            eprintln(f"{NAME}: stopped: {n} {if n == 1 { "command" } else { "commands" }} failed");
+            ExitCode::FAILURE
+        },
+        Ok(Interrupted(signal)) => {
+            eprintln(f"{NAME}: interrupted");
+            ExitCode::from(128 +| signal)
+        },
+        Err(why) => {
+            eprintln(f"{NAME}: {why}");
+            ExitCode::FAILURE
+        },
+    }
+}
+
+fn work(line: &Line) -> Result<End, String> with
+    Alloc {alloc: tail},
+    Env,
+    Interrupts,
+    Lock,
+    Panic {panic: terminal},
+    Reactor,
+    Stdout,
+    Sys,
+    Terminal,
+    Threads,
+{
+    with Blocking;
+    with command::Blocking;
+    with StdoutWrite;
+    // The shell's word for where this is: std has no other.
+    let here = var_or(b"PWD", b"");
+    let home = match &line.directory {
+        Some(dir) => place(&here, dir)?,
+        None => match cwd() {
+            Ok(dir) => Place { dir, name: here.clone() },
+            Err(e) => return Err(String::from_fmt(f"the working directory: {e}")),
+        },
+    };
+    let outside = match &line.outside {
+        Some(dir) => Some(place(&here, dir)?),
+        None => None,
+    };
+    let tree = Tree::new(home, outside);
+    let jobs = match line.jobs {
+        Some(0) => return Err(String::from_str("`--jobs 0` runs nothing")),
+        // A thread waits for each command, and an executor has 256.
+        Some(n) => min(n, 255),
+        None => cpu_count() + 2,
+    };
+    let how = How {
+        jobs,
+        failures: line.keep_going,
+        dry_run: line.dry_run,
+        verbose: line.verbose,
+        explain: line.explain,
+    };
+    let columns = if Terminal.stdout() {
+        Some(var(b"COLUMNS").and_then(|v| v.parse_usize().ok()) ?? 80)
+    } else {
+        None
+    };
+    let screen = Screen::new(columns);
+    let sh = match search_path().and_then(|all| all.find(b"sh")) {
+        Ok(sh) => sh,
+        Err(e) => return Err(String::from_fmt(f"sh: {e}")),
+    };
+    let stop = atomic(0u8);
+    hold();
+    // A thread waits for each command, and one does the rest.
+    with Pool(slots(), jobs + 1, atomic(false));
+    make(&line.file, &line.targets, &tree, how, &mut screen, &stop, |job| {
+        shell::run(&sh, tree.dir(), job, &stop)
+    })
+}

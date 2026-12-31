@@ -1,0 +1,90 @@
+// One command of a build, run by `sh` as a child process: what it wrote and how it ended.
+use std::buf::{Buf};
+use std::command::{Command, ExitStatus, Processes, Program, SIGKILL};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::time::{Clock, Duration, Instant};
+use manifest::{EdgeId};
+
+pub struct Job {
+    pub edge: EdgeId,
+    pub text: Buf<u8>,
+    // Whether it has the terminal, and nothing of what it writes is kept.
+    pub console: Bool,
+}
+
+pub struct Ran {
+    pub edge: EdgeId,
+    // `Err` for one that did not start.
+    pub end: Result<ExitStatus, ErrorKind>,
+    // What it wrote, its output and its errors as they came.
+    pub text: Buf<u8>,
+    pub took: Duration,
+}
+
+// How often a command that runs is looked at for a reason to end it.
+const TICK: Duration = Duration::from_millis(50);
+
+// What a command has to end in once it was sent a signal, before it is killed.
+const GRACE: Duration = Duration::from_secs(5);
+
+// Runs `job` in `dir`. Once `stop` holds a signal, the command and all that it started are sent it.
+pub fn run(sh: &Program, dir: &Dir, job: &Job, stop: &Atomic<u8>) -> Ran with
+    Alloc portable,
+    Clock portable migrates,
+    Env portable,
+    Fs,
+    Processes,
+{
+    let start = Instant::now();
+    let text: Buf<u8> = Buf::new();
+    let end = follow(sh, dir, job, stop, &mut text);
+    Ran { edge: job.edge, end, text, took: start.elapsed() }
+}
+
+fn follow(
+    sh: &Program,
+    dir: &Dir,
+    job: &Job,
+    stop: &Atomic<u8>,
+    text: &mut Buf<u8>,
+) -> Result<ExitStatus, ErrorKind> with
+    Alloc portable,
+    Clock portable migrates,
+    Env portable,
+    Fs,
+    Processes,
+{
+    let command = if job.console {
+        Command::new(b"sh").arg(b"-c").arg(&job.text)
+    } else {
+        // One pipe for both, so that they are read in the order they were written.
+        let script: Buf<u8> = Buf::from_slice(b"exec 2>&1\n");
+        script.extend_from_slice(&job.text);
+        Command::new(b"sh").arg(b"-c").arg(&script).stdin(Null).stdout(Piped).own_group()
+    };
+    let child = command.inherit_vars(&[]).spawn(sh, dir)?;
+    let room: Buf<u8> = Buf::new();
+    room.resize(65537, 0);
+    let last: Option<Instant> = None;
+    loop {
+        match child.next(&mut room, Some(Instant::after(TICK))) {
+            Ok(Stdout(b) | Stderr(b)) => text.extend_from_slice(b),
+            Ok(Ended(status)) => return Ok(status),
+            Err(TimedOut) => (),
+            Err(e) => return Err(e),
+        };
+        let signal = stop.load(Acquire);
+        if signal == 0 { continue };
+        // `Err` where it ended meanwhile, which the next look answers.
+        match last {
+            None => {
+                let _ = child.signal(signal);
+                last = Some(Instant::after(GRACE))
+            },
+            Some(t) => if t.left().is_none() {
+                let _ = child.signal(SIGKILL);
+            },
+        }
+    }
+}

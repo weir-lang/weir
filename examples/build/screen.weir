@@ -1,0 +1,153 @@
+// What a build says as it goes on: a line a command, which on a terminal is written over by the next,
+// and what the commands wrote.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{BufWrite, Write, write_all};
+use std::string::{append_fmt};
+use std::test::{assert_eq};
+use std::width::{str_width};
+
+pub struct Screen {
+    // The columns of the terminal, `None` where there is none.
+    columns: Option<usize>,
+    // Whether the terminal's last line is one to be written over.
+    open: Bool,
+    // Whether a command has the terminal, and what is to be said once it is done with it.
+    lent: Bool,
+    held: Buf<u8>,
+    // Why nothing can be written any more.
+    pub broken: Option<ErrorKind>,
+}
+
+impl Screen {
+    pub fn new(columns: Option<usize>) -> Screen with Alloc {
+        Screen { columns, open: false, lent: false, held: Buf::new(), broken: None }
+    }
+
+    pub fn is_terminal(&self) -> Bool {
+        self.columns.is_some()
+    }
+
+    fn put(&mut self, b: &[u8]) with Alloc, Write {
+        if self.lent { return self.held.extend_from_slice(b) };
+        if self.broken.is_none() { self.broken = write_all(b).err() }
+    }
+
+    // `[3/10] cc a.c`. A `lasting` line stays where it is on a terminal too.
+    pub fn step(&mut self, done: usize, total: usize, what: &[u8], lasting: Bool) with
+        Alloc,
+        Panic,
+        Write,
+    {
+        let line: Buf<u8> = Buf::new();
+        if self.open { line.push(b'\r') };
+        append_fmt(&mut line, f"[{done}/{total}] ");
+        let count = line.len() - if self.open { 1 } else { 0 };
+        self.open = false;
+        match self.columns {
+            Some(n) if !lasting && !self.lent => {
+                put_middle_cut(&mut line, what, n -| count);
+                line.extend_from_str("\x1b[K");
+                self.open = true
+            },
+            columns => {
+                line.extend_from_slice(what);
+                if columns.is_some() { line.extend_from_str("\x1b[K") };
+                line.push(b'\n')
+            },
+        };
+        self.put(&line)
+    }
+
+    // Writes `text` on lines of its own.
+    pub fn say(&mut self, text: &[u8]) with Alloc, Write {
+        if text.is_empty() { return };
+        if self.open {
+            self.open = false;
+            self.put(b"\n")
+        };
+        self.put(text);
+        if !(text is [.., b'\n']) { self.put(b"\n") }
+    }
+
+    // Gives the terminal to a command, until `take_back`.
+    pub fn lend(&mut self) with Alloc, Write {
+        if self.open {
+            self.open = false;
+            self.put(b"\n")
+        };
+        self.lent = true
+    }
+
+    pub fn take_back(&mut self) with Alloc, Write {
+        self.lent = false;
+        let held = replace(&mut self.held, Buf::new());
+        if !held.is_empty() { self.put(&held) }
+    }
+}
+
+// Appends `text`, with `...` for its middle where it takes more than `columns`.
+fn put_middle_cut(out: &mut Buf<u8>, text: &[u8], columns: usize) with Alloc, Panic {
+    if str_width(text) <= columns { return out.extend_from_slice(text) };
+    let half = (columns -| 3) / 2;
+    // Bytes for columns: a character of more bytes leaves the line shorter, and none is cut.
+    let (lo, hi) = (half, text.len() - half);
+    while 0 < lo && text[lo] & 0xC0 == 0x80 { lo -= 1 };
+    while hi < text.len() && text[hi] & 0xC0 == 0x80 { hi += 1 };
+    out.extend_from_slice(&text[..lo]);
+    out.extend_from_str("...");
+    out.extend_from_slice(&text[hi..])
+}
+
+fn shown(columns: Option<usize>, f: fn(&mut Screen) with Write any) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let s = Screen::new(columns);
+    with BufWrite(&mut out) { f(&mut s) };
+    out
+}
+
+fn script(s: &mut Screen) with Alloc, Panic, Write any {
+    s.step(0, 2, b"cc a.c", false);
+    s.step(1, 2, b"cc b.c", false);
+    s.say(b"b.c: a warning");
+    s.step(2, 2, b"link", false)
+}
+
+#[test]
+fn a_terminals_line_is_written_over() with Alloc, Panic {
+    assert_eq(
+        &shown(Some(80), |s| script(s))[..],
+        b"[0/2] cc a.c\x1b[K\r[1/2] cc b.c\x1b[K\nb.c: a warning\n[2/2] link\x1b[K",
+    );
+    assert_eq(
+        &shown(None, |s| script(s))[..],
+        b"[0/2] cc a.c\n[1/2] cc b.c\nb.c: a warning\n[2/2] link\n",
+    )
+}
+
+#[test]
+fn a_long_line_loses_its_middle() with Alloc, Panic {
+    let got = shown(Some(20), |s| s.step(1, 2, b"cc a/very/long/name.c", false));
+    assert_eq(&got[..], b"[1/2] cc a/...ame.c\x1b[K");
+    let got = shown(
+        Some(20),
+        |s| s.step(
+            1,
+            2,
+            "cc \u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}".as_bytes(),
+            false,
+        ),
+    );
+    assert_eq(&got[..], "[1/2] cc \u{e9}...\u{e9}\u{e9}\x1b[K".as_bytes())
+}
+
+#[test]
+fn what_is_said_waits_for_a_lent_terminal() with Alloc, Panic {
+    let got = shown(None, |s| {
+        s.lend();
+        s.step(1, 2, b"a", false);
+        s.take_back();
+        s.step(2, 2, b"b", false)
+    });
+    assert_eq(&got[..], b"[1/2] a\n[2/2] b\n")
+}

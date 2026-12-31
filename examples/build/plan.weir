@@ -1,0 +1,382 @@
+// Which commands are to run, why, and in what order.
+//
+// A command runs when a file it makes is not there, is older than one it needs, was made by another
+// command or by one nobody recorded, and when a file it needs is made again. The last is only
+// likely until that file is there: a rule with `restat = 1` may leave it as it was, and what needs
+// it is then looked at again, when all it needs is settled.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord, Reverse, max};
+use std::fs::{Fs};
+use std::graph::{Edges};
+use std::heap::{BinaryHeap};
+use std::id::{BitSet, IdMap, Table};
+use std::string::{String};
+use manifest::{EdgeId, Key, Manifest, NodeId, PoolId};
+use record::{Record};
+use tree::{MISSING, Tree};
+
+pub enum Why: forget copy {
+    Absent(NodeId),
+    Older { made: NodeId, than: NodeId },
+    // An input changed while the command that read it ran, or since.
+    Outrun { made: NodeId, by: NodeId },
+    Unrecorded(NodeId),
+    Changed(NodeId),
+    Untraced(NodeId),
+    After(NodeId),
+}
+
+impl Why {
+    // It in words, for the user.
+    pub fn words(self, m: &Manifest) -> String with Alloc, Panic {
+        let name = |n| m.path(n);
+        match self {
+            Absent(n) => String::from_fmt(f"{name(n)} is not there"),
+            Older { made, than } => String::from_fmt(f"{name(made)} is older than {name(than)}"),
+            Outrun { made, by } => String::from_fmt(
+                f"{name(by)} changed since {name(made)} was made",
+            ),
+            Unrecorded(n) => String::from_fmt(f"nothing is recorded of how {name(n)} was made"),
+            Changed(n) => String::from_fmt(f"the command that made {name(n)} was another"),
+            Untraced(n) => String::from_fmt(f"what {name(n)} was made from is not recorded"),
+            After(n) => String::from_fmt(f"{name(n)} is made again"),
+        }
+    }
+}
+
+struct Step: forget copy {
+    // Whether it is to run, as far as is known.
+    wanted: Bool = false,
+    // How many of the commands before it are not done.
+    waits: usize = 0,
+    // The time that it takes, and that all which waits for it takes one after the other, in
+    // milliseconds: the longest is started first.
+    own: u64 = 0,
+    rank: u64 = 0,
+}
+
+// A command that may start, the one with the most behind it first, then as the build file has them.
+struct Turn(u64, Reverse<EdgeId>);
+
+impl Eq for Turn = DeriveEq;
+impl Ord for Turn = DeriveOrd;
+
+struct Lane {
+    running: usize,
+    held: BinaryHeap<Turn>,
+}
+
+pub struct Plan {
+    // When each file was written, `None` for one that is out of reach.
+    times: IdMap<NodeId, Option<Int>>,
+    // The files that are made again, or may be.
+    again: BitSet<NodeId>,
+    steps: Table<EdgeId, Step>,
+    // What waits for each command.
+    users: Edges<EdgeId>,
+    ready: BinaryHeap<Turn>,
+    lanes: Table<PoolId, Lane>,
+    // How many commands are to run, those that ended among them.
+    pub total: usize,
+    pub done: usize,
+}
+
+fn name_of(m: &Manifest, e: EdgeId) -> &[u8] with Panic {
+    m.path(m.outs(e)[0])
+}
+
+// The inputs that a depfile named when `e` last ran.
+fn found(m: &Manifest, r: &Record, e: EdgeId) -> &[NodeId] with Panic {
+    match r.made(m.outs(e)[0]) {
+        Some(made) => r.found(made),
+        None => &[],
+    }
+}
+
+impl Plan {
+    // The commands that bring `targets` up to date, or, for the user, why that cannot be.
+    pub fn new(
+        m: &Manifest,
+        r: &Record,
+        tree: &Tree,
+        targets: &[NodeId],
+    ) -> Result<Plan, String> with Alloc portable, Fs, Panic portable {
+        let before: Buf<(EdgeId, EdgeId)> = Buf::new();
+        for e in m.edge_ids() {
+            for &n in m.inputs(e) { if let Some(k) = m.maker(n) { before.push((e, k)) } };
+            for &n in found(m, r, e) {
+                if let Some(k) = m.maker(n) { if k != e { before.push((e, k)) } }
+            }
+        };
+        let needs = Edges::from_pairs(m.edges(), &before);
+        let order = match needs.order() {
+            Ok(all) => all,
+            Err(cycle) => {
+                let why = String::from_str("these need each other: ");
+                for &e in &cycle { why.push_fmt(f"{name_of(m, e)} -> ") };
+                why.push_fmt(&name_of(m, cycle[0]));
+                return Err(why)
+            },
+        };
+        let p = Plan {
+            times: IdMap::new(),
+            again: BitSet::new(),
+            steps: Table::new(),
+            users: needs.reversed(),
+            ready: BinaryHeap::new(),
+            lanes: Table::new(),
+            total: 0,
+            done: 0,
+        };
+        for _ in 0..m.edges() {
+            p.steps.push(Step {});
+        }
+        for _ in 0..m.pools().len() {
+            p.lanes.push(Lane { running: 0, held: BinaryHeap::new() });
+        }
+
+        let roots: Buf<EdgeId> = Buf::new();
+        for &n in targets {
+            match m.maker(n) {
+                Some(e) => roots.push(e),
+                None => if p.look(m, tree, n, None)? == Some(MISSING) {
+                    return Err(String::from_fmt(f"nothing says how to make `{m.path(n)}`"))
+                },
+            }
+        }
+        // What is to be checked beside a command is wanted as a target is.
+        let reached = needs.reached(&roots);
+        loop {
+            let old = roots.len();
+            for e in reached.iter() {
+                for &n in m.checks(e) {
+                    if let Some(k) = m.maker(n) { if !reached.contains(k) { roots.push(k) } }
+                }
+            }
+            if roots.len() == old { break };
+            reached = needs.reached(&roots)
+        }
+
+        let room: Buf<u8> = Buf::new();
+        for &e in &order {
+            if !reached.contains(e) { continue };
+            for &n in m.inputs(e) {
+                if p.look(m, tree, n, Some(e))? == Some(MISSING) && m.maker(n).is_none() {
+                    return Err(
+                        String::from_fmt(
+                            f"`{m.path(n)}`, which `{name_of(m, e)}` needs, is not there, and nothing says how to make it",
+                        ),
+                    )
+                }
+            }
+            for &n in found(m, r, e) {
+                if !p.times.contains_key(n) {
+                    let t = match tree.time(m.path(n)) {
+                        Ok(t) => Some(t),
+                        // Out of reach, or a link that is: taken not to change.
+                        Err(_) => None,
+                    };
+                    p.times.insert(n, t);
+                }
+            }
+            for &n in m.outs(e) {
+                p.look(m, tree, n, Some(e))?;
+            };
+            if p.reason(m, r, e, &mut room).is_none() {
+                p.settle_phony(m, e);
+                continue
+            };
+            for &n in m.outs(e) {
+                p.again.insert(n);
+            };
+            p.settle_phony(m, e);
+            let own = match r.made(m.outs(e)[0]) {
+                Some(made) => made.millis,
+                None => 1,
+            };
+            *p.steps.at_mut(e) = Step { wanted: true, own, rank: own, ..Step {} };
+            if !m.is_phony(e) { p.total += 1 }
+        }
+
+        for &e in order.iter().rev() {
+            let step = *p.steps.at(e);
+            if !step.wanted { continue };
+            for &k in needs.of(e) {
+                if !p.steps.at(k).wanted { continue };
+                p.steps.at_mut(e).waits += 1;
+                let before = p.steps.at_mut(k);
+                before.rank = max(before.rank, before.own + step.rank)
+            }
+        }
+        let first: Buf<EdgeId> = Buf::new();
+        for (e, step) in p.steps.enumerate() {
+            if step.wanted && step.waits == 0 { first.push(e) }
+        };
+        p.release(m, r, first);
+        Ok(p)
+    }
+
+    // The time of `n`, which `by` needs or makes: looked up once.
+    fn look(
+        &mut self,
+        m: &Manifest,
+        tree: &Tree,
+        n: NodeId,
+        by: Option<EdgeId>,
+    ) -> Result<Option<Int>, String> with Alloc portable, Fs, Panic portable {
+        if let Some(&t) = self.times.get(n) { return Ok(t) };
+        let why = match tree.time(m.path(n)) {
+            Ok(t) => {
+                self.times.insert(n, Some(t));
+                return Ok(Some(t))
+            },
+            Err(LeavesDirectory) => String::from_fmt(
+                f"`{m.path(n)}` is outside of this directory: `--outside DIR` lets the build look at what is beneath DIR",
+            ),
+            Err(e) => String::from_fmt(f"{m.path(n)}: {e}"),
+        };
+        if let Some(e) = by { why.push_fmt(f" (for `{name_of(m, e)}`)") };
+        Err(why)
+    }
+
+    // Why `e` is to run, by what is known: `None` when all that it makes is up to date.
+    pub fn reason(
+        &self,
+        m: &Manifest,
+        r: &Record,
+        e: EdgeId,
+        room: &mut Buf<u8>,
+    ) -> Option<Why> with Alloc, Panic {
+        let newest: Option<(Int, NodeId)> = None;
+        for &n in m.needs(e) {
+            if self.again.contains(n) { return Some(After(n)) };
+            let t = self.time_of(n) ?? MISSING;
+            if newest.is_none_or(|(old, _)| old < t) { newest = Some((t, n)) }
+        }
+        for &n in found(m, r, e) {
+            if self.again.contains(n) { return Some(After(n)) };
+            let t = self.time_of(n) ?? continue;
+            if t == MISSING { return Some(Absent(n)) };
+            if newest.is_none_or(|(old, _)| old < t) { newest = Some((t, n)) }
+        }
+        if m.is_phony(e) {
+            // One with inputs is a name for them; one with none, and no file, is always out of date.
+            let absent = m.outs(e).iter().copied().find(|&n| self.time_of(n) == Some(MISSING));
+            return if m.inputs(e).is_empty() { absent.map(|n| Absent(n)) } else { None }
+        };
+        let restat = m.is_set(e, Restat);
+        let generator = m.is_set(e, Generator);
+        let command = m.fingerprint(e, room);
+        for &n in m.outs(e) {
+            let t = self.time_of(n) ?? MISSING;
+            if t == MISSING { return Some(Absent(n)) };
+            let Some(made) = r.made(n) else {
+                if !generator { return Some(Unrecorded(n)) };
+                if let Some((last, than)) = newest && t < last {
+                    return Some(Older { made: n, than })
+                };
+                continue
+            };
+            if !generator && made.command != command { return Some(Changed(n)) };
+            if let Some((last, than)) = newest {
+                // What a `restat` command left as it was is older than its inputs, and good.
+                if !restat && t < last { return Some(Older { made: n, than }) };
+                if made.time < last { return Some(Outrun { made: n, by: than }) }
+            };
+            if !made.traced && m.is_set(e, Depfile) { return Some(Untraced(n)) }
+        }
+        None
+    }
+
+    fn time_of(&self, n: NodeId) -> Option<Int> {
+        *self.times.get(n)?
+    }
+
+    // A name with no file of its own is as new as the newest file it stands for.
+    fn settle_phony(&mut self, m: &Manifest, e: EdgeId) with Alloc, Panic {
+        if !m.is_phony(e) { return };
+        let newest = MISSING;
+        for &n in m.needs(e) { newest = max(newest, self.time_of(n) ?? MISSING) };
+        for &n in m.outs(e) {
+            if self.time_of(n) == Some(MISSING) {
+                self.times.insert(n, Some(newest));
+            }
+        }
+    }
+
+    // Takes in that nothing which is to run stands before the commands `free` any more. Those that
+    // need not run after all, and names, are done at once.
+    fn release(&mut self, m: &Manifest, r: &Record, free: Buf<EdgeId>) with Alloc, Panic {
+        let room: Buf<u8> = Buf::new();
+        while let Some(e) = free.pop() {
+            let stale = self.reason(m, r, e, &mut room).is_some();
+            if stale && !m.is_phony(e) {
+                let turn = Turn(self.steps.at(e).rank, Reverse(e));
+                let lane = m.pool_of(e);
+                let depth = m.pools().at(lane).depth;
+                let lane = self.lanes.at_mut(lane);
+                if 0 < depth && depth <= lane.running {
+                    lane.held.push(turn)
+                } else {
+                    lane.running += 1;
+                    self.ready.push(turn)
+                };
+                continue
+            };
+            if !stale {
+                for &n in m.outs(e) {
+                    self.again.remove(n);
+                };
+                if !m.is_phony(e) { self.total -= 1 }
+            };
+            self.settle_phony(m, e);
+            self.pass(e, &mut free)
+        }
+    }
+
+    // `e` is done: adds to `free` what waited for it alone.
+    fn pass(&mut self, e: EdgeId, free: &mut Buf<EdgeId>) with Alloc, Panic {
+        self.steps.at_mut(e).wanted = false;
+        for &u in self.users.of(e) {
+            let step = self.steps.at_mut(u);
+            if !step.wanted { continue };
+            step.waits -= 1;
+            if step.waits == 0 { free.push(u) }
+        }
+    }
+
+    // The command to start next, if one may.
+    pub fn next(&mut self) -> Option<EdgeId> {
+        let Turn(_, Reverse(e)) = self.ready.pop()?;
+        Some(e)
+    }
+
+    // The command `e`, which `next` gave, is no longer running: its pool has room for another.
+    pub fn leave(&mut self, m: &Manifest, e: EdgeId) with Alloc, Panic {
+        let lane = self.lanes.at_mut(m.pool_of(e));
+        match lane.held.pop() {
+            Some(turn) => self.ready.push(turn),
+            None => lane.running -= 1,
+        }
+    }
+
+    // The command `e` made its files, which have these `times` now.
+    pub fn made(&mut self, m: &Manifest, r: &Record, e: EdgeId, times: &[Int]) with Alloc, Panic {
+        let restat = m.is_set(e, Restat);
+        for &n in m.outs(e), &t in times {
+            let old = self.times.insert(n, Some(t));
+            if restat && old == Some(Some(t)) {
+                self.again.remove(n);
+            }
+        }
+        self.done += 1;
+        let free: Buf<EdgeId> = Buf::new();
+        self.pass(e, &mut free);
+        self.release(m, r, free)
+    }
+
+    // The time that `n` had before `e` ran.
+    pub fn time_before(&self, n: NodeId) -> Int {
+        self.time_of(n) ?? MISSING
+    }
+}
