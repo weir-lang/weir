@@ -428,9 +428,7 @@ impl Checker<'_> {
         };
         // One loan stands for every take of its site still held, so none says where it lies.
         match &lp.route {
-            Some(r)
-                if (vague && !r.by.is_empty() || r.tells()) && flow.origins.is_unheld(l) =>
-            {
+            Some(r) if (vague && !r.by.is_empty() || r.tells()) && flow.origins.is_unheld(l) => {
                 flow.routes.insert(l, r.clone());
             }
             _ => _ = flow.routes.remove(&l),
@@ -2846,7 +2844,8 @@ impl Ctx {
             false
                 if paths_meet(&a.path, &b.path)
                     && !self.apart_below((&a.below, &a.path), (&b.below, &b.path))
-                    && !(a.route.as_ref().zip(b.route.as_ref())).is_some_and(|(a, b)| a.parts(b)) =>
+                    && !(a.route.as_ref().zip(b.route.as_ref()))
+                        .is_some_and(|(a, b)| a.parts(b)) =>
             {
                 return BTreeSet::new();
             }
