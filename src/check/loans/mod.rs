@@ -19,7 +19,7 @@ use super::*;
 /// (`None` where no place lends it).
 enum Suffix {
     NoRc,
-    Holder(Option<LoanPlace>),
+    Holder(Option<Box<LoanPlace>>),
 }
 
 /// The source a `loan_nodes` site's loan is named by (`loan_node`): a borrow of a place,
@@ -361,7 +361,7 @@ impl Checker<'_> {
                         Ty::Boxed(_, u) => (**u).clone(),
                         Ty::Rc(_, _, u) => {
                             if matches!(s, Suffix::NoRc) {
-                                s = Suffix::Holder(lp.clone());
+                                s = Suffix::Holder(lp.clone().map(Box::new));
                             }
                             (**u).clone()
                         }
@@ -389,7 +389,7 @@ impl Checker<'_> {
                 let s = self.rc_suffix(ctx, flow, b);
                 match ty(b) {
                     Some(Ty::Rc(..)) => match s {
-                        Suffix::NoRc => Suffix::Holder(self.loan_place(ctx, flow, b)),
+                        Suffix::NoRc => Suffix::Holder(self.loan_place(ctx, flow, b).map(Box::new)),
                         held => held,
                     },
                     Some(Ty::Boxed(..)) => s,
