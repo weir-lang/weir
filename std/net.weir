@@ -13,7 +13,13 @@
 //! one bounds all it is given to: a connect, its retries, the request and the answer, and each
 //! round of a [`Socket::recv_exact`], however slowly a peer sends. A wait that meets it answers
 //! `TimedOut` and has moved nothing; one that can complete does, however late, so an instant that
-//! has passed tries once:
+//! has passed tries once.
+//!
+//! The instant ends the wait and not the call, under every executor and in simulation: what came is
+//! never withheld for being taken late, so a server that is behind still answers what lies ready,
+//! and an instant long past is how to try without waiting. It does not end a loop of `recv`s whose
+//! peer always has more ready, and such a loop has a bound of its own, on the bytes or by the clock
+//! ([`Instant::left`]), as this one:
 //!
 //! ```weir
 //! use std::buf::{Buf};
@@ -24,7 +30,8 @@
 //! use std::string::{println};
 //! use std::time::{Duration, Instant};
 //!
-//! // The whole of what the peer at `addr` says, if it says it and closes within `limit`.
+//! // The whole of what the peer at `addr` says, at most 64 kB, if it says it and closes within
+//! // `limit`: a flood ends by its size, and a silence by the instant.
 //! fn ask(addr: SocketAddr, limit: Duration) -> Result<Buf<u8>, ErrorKind> with Alloc, Net {
 //!     let until = Some(Instant::after(limit));
 //!     let s = Socket::connect(addr, until)?;
@@ -34,6 +41,7 @@
 //!     loop {
 //!         let n = s.recv(&mut b, until)?;
 //!         if n == 0 { return Ok(said) };
+//!         if 65536 -| said.len() < n { return Err(TooLong) };
 //!         said.extend_from_slice(&b[..n])
 //!     }
 //! }
@@ -402,7 +410,8 @@ impl Socket {
 
     /// Reads into `b`: the count read, 0 at end of stream, at most `b.len()` (a larger answer is
     /// the device's fault, `InputOutputError`). It waits for the first bytes alone. After
-    /// `TimedOut` nothing was read: what comes later is the next `recv`'s. An empty `b` waits too
+    /// `TimedOut` nothing was read: what comes later is the next `recv`'s. What is there is read
+    /// though `until` has passed, so `until` alone does not end a loop. An empty `b` waits too
     /// and then answers 0, which is no end of the stream: a loop that fills a buffer tests first
     /// whether it is full.
     pub fn recv(&self, b: &mut [u8], until: Option<Instant>) -> Result<usize, ErrorKind> with
@@ -537,8 +546,9 @@ impl Socket {
     ///
     /// Closed or dropped while bytes from the peer are unread, or before it stops sending, a
     /// connection is reset, and what was sent last may never reach the peer: an answer to a request
-    /// that was not read whole. To be sure of it, `shutdown(Write)`, then `recv` until 0 or an
-    /// instant, then close.
+    /// that was not read whole. To be sure of it, `shutdown(Write)`, then `recv` until 0, then
+    /// close; and give that loop an instant it tests itself and a count of bytes, or a peer that
+    /// never stops sending holds it for ever.
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
         let Socket { fd } = self;
         kinded(close_errno(fd))
