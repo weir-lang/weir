@@ -887,10 +887,10 @@ const SEARCHED_WORLDS: [Searched; 19] = [
         paths: 582,
         want: &[
             "value 2999",
-            "halt \"durable: the journal could not be synced\"",
-            "halt \"durable: the journal could not be written\"",
             "halt \"durable: the journal could not be read\"",
             "value -1",
+            "halt \"durable: the journal could not be synced\"",
+            "halt \"durable: the journal could not be written\"",
         ],
     },
 ];
