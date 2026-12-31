@@ -159,9 +159,8 @@ pub effect Tasks : Clock default portable migrates cross {
     /// spent either way, as by a `park`. A wake the executor answered is never lost to the
     /// timer: once woken, the task resumes with `true`. A stopped executor cancels the task. On
     /// `weir run`'s and `weir test`'s default path the simulated device completes timers earliest
-    /// deadline first, as a real backend does, its clock moving to each one's deadline, and a
-    /// stop does not cancel a timer already in flight there; `weir explore` also runs the other
-    /// orders.
+    /// deadline first, as a real backend does, its clock moving to each one's deadline; `weir
+    /// explore` also runs the other orders.
     /// `std::sim`'s worlds let no world time pass in a timed park, which cannot wait in their one
     /// `Slots` table of `Unit` continuations (R-FrameAlloc clause 2, R-Device clause 1):
     /// `net_world` answers as the executors do with a deadline of zero, `true` for a key already
@@ -272,7 +271,7 @@ pub effect Tasks : Clock default portable migrates cross {
 /// //> outcome: value 10
 /// //> trace:
 /// ```
-pub effect Fork default cross {
+pub effect Fork default migrates cross {
     /// Starts `f` on the executor its [`Scope`] forwards to. `f` may borrow anything bound
     /// outside the scope's `with`, and has ended when that `with` ends.
     fn fork(f: held fn());
@@ -602,7 +601,7 @@ pub fn join_any<T: owned + portable>(js: &[Join<T>]) -> Option<(usize, T)> with
 /// ```
 pub fn race<T: owned + portable>(js: &[Join<T>]) -> Option<(usize, T)> with
     Tasks,
-    Fork portable cross,
+    Fork portable migrates cross,
     Lock portable,
 {
     let got = join_any(js);
@@ -648,7 +647,7 @@ pub fn race<T: owned + portable>(js: &[Join<T>]) -> Option<(usize, T)> with
 /// ```
 pub fn race_within<T: owned + portable>(d: Duration, js: &[Join<T>]) -> Option<(usize, T)> with
     Tasks,
-    Fork portable cross,
+    Fork portable migrates cross,
     Lock portable,
 {
     let got = first_within(d, js);
@@ -700,14 +699,14 @@ fn first_within<T: owned + portable>(d: Duration, js: &[Join<T>]) -> Option<(usi
 // The most threads that hold a device worker at once (systems.md §11.12 "Limits").
 const MOST_THREADS: usize = 256;
 
-/// The threads an executor asked for `workers` runs: that many, at most 256, the most the runtime
-/// lets hold a device worker at once.
+/// The threads an executor asked for `workers` runs: that many, at least 1, that of its `with`, and
+/// at most 256, the most the runtime lets hold a device worker at once.
 pub fn threads_of(workers: usize) -> usize {
-    if workers < MOST_THREADS { workers } else { MOST_THREADS }
+    if workers == 0 { 1 } else if workers < MOST_THREADS { workers } else { MOST_THREADS }
 }
 
 // Built-in table (systems.md §16.5): per-thread queues natively, work stealing, timers reaped by
-// idle workers; with no workers the table's drop halts.
+// idle workers.
 /// The work-stealing executor, for a program's tasks.
 ///
 /// `workers` threads run ready tasks, each keeping its own queue and stealing the oldest task of
@@ -716,9 +715,8 @@ pub fn threads_of(workers: usize) -> usize {
 /// and no worker is free: a body that computes, or waits in a call of its own, is a task to spawn
 /// (`spawn(|| serve())`). Install it as
 /// `with Pool(slots(), 4, atomic(false)) { … }` (needs the root's `Reactor`, `Sys` and
-/// `Threads`): `slots()` is its task table, `workers` must be at least 1 (with none a spawned
-/// task never runs) and counts threads, not tasks: more than 256 is 256, the most the runtime
-/// holds, and any number of tasks run on them, so a limit on what is open or in flight at once is
+/// `Threads`): `slots()` is its task table, `workers` counts threads, not tasks: 0 is 1,
+/// more than 256 is 256, the most the runtime holds, and any number of tasks run on them, so a limit on what is open or in flight at once is
 /// a [`std::sync::Semaphore`]'s; `stopped` must start unset. [`std::thread::cpu_count`] is how many
 /// workers can compute at once; the workers have the name and the CPUs of the thread of the `with`
 /// ([`std::thread`]), and where the system has fewer threads to give, the pool runs on those it got.
@@ -820,9 +818,11 @@ pub handler Pool(
     fn waker() {
         slot_new(self.s)
     }
+    // In a cancelled scope a wait ends as a sleep does, which the cancel always wins, so that its key
+    // goes back: a long run would else keep a slot for each, and every cancel looks at all of them.
     once fn park(w: Waker) cont k {
         if slot_group_cancelled(self.s) {
-            cancel k
+            slot_submit(self.s, w, k, op_timeout(0))
         } else if self.stopped.load(SeqCst) {
             let x = slot_new(self.s);
             slot_park(self.s, x, k)
@@ -831,7 +831,9 @@ pub handler Pool(
         }
     }
     once fn park_timeout(w: Waker, d: Duration) cont k {
-        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+        if slot_group_cancelled(self.s) {
+            slot_submit(self.s, w, k, op_park_timeout(0))
+        } else if self.stopped.load(SeqCst) {
             cancel k
         } else {
             slot_submit(self.s, w, k, op_park_timeout(d.as_nanos()))

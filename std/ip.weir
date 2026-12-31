@@ -293,6 +293,36 @@ impl Debug for Ipv6Addr {
 /// is not Rust's answer, whose `IpAddr::is_loopback` says no there. [`Ipv6Addr`]'s own tests say
 /// what the IPv6 address itself is. Equality tells `::ffff:1.2.3.4` from `1.2.3.4`; compare
 /// [`IpAddr::to_canonical`] where they should be one.
+///
+/// A filter of what a program may connect to on another's word refuses the unspecified address
+/// too, since a connection to it goes to this host, and the link-local ones:
+///
+/// ```weir
+/// use std::ip::{IpAddr};
+/// use std::string::{println};
+///
+/// fn is_outside(ip: IpAddr) -> Bool {
+///     !(ip.is_loopback()
+///         || ip.is_unspecified()
+///         || ip.is_private()
+///         || ip.is_link_local()
+///         || ip.is_multicast())
+/// }
+///
+/// fn main() with Stdout {
+///     for text in &["93.184.215.14", "::ffff:10.0.0.1", "0.0.0.0", "169.254.169.254"] {
+///         let Some(ip) = IpAddr::parse(text.as_bytes()) else { continue };
+///         println(f"{ip} {is_outside(ip)}")
+///     }
+/// }
+///
+/// //> 93.184.215.14 true
+/// //> ::ffff:10.0.0.1 false
+/// //> 0.0.0.0 false
+/// //> 169.254.169.254 false
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub enum IpAddr: copy forget {
     V4(Ipv4Addr),
     V6(Ipv6Addr),
@@ -453,7 +483,8 @@ impl SocketAddr {
     }
 
     /// The number of the network interface an IPv6 link-local address is on, written after `%`;
-    /// 0 when none is named, and for every IPv4 address.
+    /// 0 when none is named, and for every IPv4 address. It is the pair's, not the `ip`'s: another
+    /// IPv6 address put in `ip` is on the same interface.
     pub const fn scope_id(self) -> u32 {
         match self.ip {
             V4(_) => 0,
@@ -637,13 +668,6 @@ fn groups_at(text: &[u8], at: usize, most: usize) -> Groups {
             let Some(next) = after(text, end, b':') else { break };
             from = next
         };
-        if i < 7 && i + 1 < most {
-            if let Some((ip, past)) = v4_at(text, from) {
-                g[i] = (ip.bits >> 16).wrap::<u16>();
-                g[i + 1] = ip.bits.wrap::<u16>();
-                return Groups { g, n: i + 2, end: past, v4: true }
-            }
-        };
         let v = 0u32;
         let past = from;
         while let Some(d) = hex_at(text, past) {
@@ -652,6 +676,14 @@ fn groups_at(text: &[u8], at: usize, most: usize) -> Groups {
             if past -% from > 4 { break }
         };
         if past == from || past -% from > 4 { break };
+        // The digits were an IPv4 address's first.
+        if text.get(past).copied() == Some(b'.') && i < 7 && i + 1 < most {
+            if let Some((ip, past)) = v4_at(text, from) {
+                g[i] = (ip.bits >> 16).wrap::<u16>();
+                g[i + 1] = ip.bits.wrap::<u16>();
+                return Groups { g, n: i + 2, end: past, v4: true }
+            }
+        };
         g[i] = v.wrap::<u16>();
         end = past;
         i += 1

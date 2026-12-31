@@ -28,7 +28,7 @@ pub(super) enum SlotState {
 pub(super) enum TimerEnd {
     /// Its timer ran out: it answers `false`.
     Due,
-    /// Its timer ran out with a cancel requested: the device chooses between the two.
+    /// Its timer ran out, or did not, with a cancel requested, which wins.
     DueOrCancelled,
     /// A wake came first: it answers `true` and hands on what the wake released.
     Woken(Clock),
@@ -965,11 +965,24 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// Whether a `shield` covers the suspension `c` continues: no cancel may reach it.
     pub(super) fn shielded(&self, c: Id) -> bool {
-        matches!(&self.conts[c].state,
-            ContState::Fresh(fs) if fs.iter().any(|f| matches!(f, K::Shield)))
+        matches!(&self.conts[c].state, ContState::Fresh(fs) if self.in_shield(fs))
     }
 
-    /// Whether `c`, a completion the thread takes from table `t`, is a sleep's whose task was
+    /// Whether what a suspension captures of `frames` runs inside a `shield`: one of its own, or
+    /// one that covers a continuation a clause among them has yet to drive, which the clause's own
+    /// suspension keeps waiting and whose cancel would cancel it (core.md `shield` clause 3).
+    pub(super) fn in_shield(&self, frames: &[K<'p>]) -> bool {
+        frames.iter().any(|f| match f {
+            K::Shield => true,
+            K::Clause {
+                captured: Some(c), ..
+            } => self.shielded(*c),
+            _ => false,
+        })
+    }
+
+    /// Whether `c`, a completion the thread takes from table `t`, is of a sleep or of a timed park
+    /// nobody woke, whose task was
     /// asked to cancel by now: the table's request, its label's or its group's (R-Device
     /// clause 7).
     fn sleep_cancelled(&self, t: Id, c: Id) -> bool {
