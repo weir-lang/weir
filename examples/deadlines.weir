@@ -1,0 +1,147 @@
+// deadlines: a server that lets no client hold it, and a client that gives up in time. Each wait of
+// `std::net` takes the instant it ends at; one instant bounds all that is given it.
+//
+//   weir run examples/deadlines.weir                 a server and three clients, simulated
+//   weir test examples/deadlines.weir                the same code in a world whose link is cut
+//   weir build -O examples/deadlines.weir -o deadlines && ./deadlines    over real sockets
+//
+// The protocol is a line and its answer: `add 2 3`, `5`.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{ReadBuffer};
+use std::ip::{SocketAddr};
+use std::net::{Evented, Listener, Net, Socket};
+use std::sim::{Draws, Network, net_world, node};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+use std::time::{Duration, Instant, sleep};
+
+// How long a client has to send a line whole and to take its answer. A client that sends a byte
+// now and then is as late as a silent one, which a limit on each `recv` would never find.
+const IDLE: Duration = Duration::from_millis(200);
+
+// Accepts until the runtime stops, each connection in a task of its own.
+fn serve(l: &Listener) with Alloc, Net {
+    while let Ok(s) = l.accept(None) {
+        spawn(move(s) || {
+            // The socket closes where the task ends, for whatever reason.
+            let _ = attend(&s);
+        })
+    }
+}
+
+// Answers a client's lines until it closes (`Ok`), is late (`TimedOut`) or fails.
+fn attend(s: &Socket) -> Result<Unit, ErrorKind> with Alloc, Net {
+    let reader = ReadBuffer::new();
+    loop {
+        // A new instant for each line, one for all the reads the line takes.
+        let until = Some(Instant::after(IDLE));
+        let Some(line) = reader.next_line(|b| s.recv(b, until))? else { return Ok(()) };
+        let answer = match sum(line) {
+            Some(n) => String::from_fmt(f"{n}\n"),
+            None => String::from_str("what?\n"),
+        };
+        s.send_all(answer.as_bytes(), until)?
+    }
+}
+
+// `add 2 3` is 5.
+fn sum(line: &[u8]) -> Option<Int> {
+    let (a, b) = line.trim().strip_prefix(b"add ")?.split_once(b' ')?;
+    a.parse_int().ok()?.checked_add(b.parse_int().ok()?)
+}
+
+// The answer to `line`, all of it within `limit`: the connects, however many it takes, the
+// request and the answer.
+fn ask(addr: SocketAddr, line: Str, limit: Duration) -> Result<Buf<u8>, ErrorKind> with Alloc, Net {
+    let until = Instant::after(limit);
+    let s = connect(addr, until)?;
+    s.send_all(line.as_bytes(), Some(until))?;
+    let reader = ReadBuffer::new();
+    match reader.next_line(|b| s.recv(b, Some(until)))? {
+        Some(answer) => Ok(Buf::from_slice(answer.trim())),
+        None => Err(UnexpectedEof),
+    }
+}
+
+// Tries again while nobody listens, waiting longer each time, until it is `until`.
+fn connect(addr: SocketAddr, until: Instant) -> Result<Socket, ErrorKind> with Net {
+    let pause = Duration::from_millis(1);
+    loop {
+        match Socket::connect(addr, Some(until)) {
+            Err(ConnectionRefused) => (),
+            r => return r,
+        };
+        let Some(left) = until.left() else { return Err(TimedOut) };
+        sleep(if pause < left { pause } else { left });
+        pause = pause.saturating_mul(2)
+    }
+}
+
+fn show(what: Str, r: &Result<Buf<u8>, ErrorKind>) with Stdout {
+    match r {
+        Ok(answer) => println(f"{what}: {answer}"),
+        Err(e) => println(f"{what}: {e}"),
+    }
+}
+
+fn main() with Alloc, Panic, Reactor, Stdout, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) {
+        let l = Listener::bind(SocketAddr::loopback(0), 128).expect("a free port");
+        let addr = l.local_addr().expect("its address");
+        spawn(move(l) || serve(&l));
+        show("in time", &ask(addr, "add 2 3\n", Duration::SECOND));
+        // A line without its end: the server hangs up after `IDLE`, long before a minute.
+        show("half a line", &ask(addr, "add 2", Duration::MINUTE));
+        // Nobody is at this address, and each connect is refused at once.
+        let nobody = SocketAddr::v4(127, 0, 0, 1, 1);
+        show("nobody there", &ask(nobody, "add 2 3\n", Duration::from_millis(50)));
+        stop()
+    }
+}
+
+// Of a hundred operations ten cut the link between the two for a second, and the client has half
+// of one: over forty seeds some requests are answered and some late, and none outlasts its limit.
+#[test]
+fn a_cut_link_ends_at_the_deadline() with Alloc, Loopback, Panic {
+    let addr = SocketAddr::loopback(7010);
+    let (late, answered, over) = (atomic(0), atomic(0), atomic(0));
+    for seed in 0..40 {
+        let cut = Duration::SECOND.as_nanos();
+        net_world(0, Draws::Seed(seed), Network { fail: 10, short: 0, latency: 0, cut }, || {
+            spawn(|| {
+                let _ = node(|| { if let Ok(l) = Listener::bind(addr, 8) { serve(&l) } });
+            });
+            spawn(|| {
+                let _ = node(|| {
+                    let start = Instant::now();
+                    let limit = Duration::from_millis(500);
+                    let r = ask(addr, "add 2 3\n", limit);
+                    if start.elapsed() > limit {
+                        let _ = over.fetch_add(1, SeqCst);
+                    };
+                    match r {
+                        Ok(_) => {
+                            let _ = answered.fetch_add(1, SeqCst);
+                        },
+                        Err(TimedOut) => {
+                            let _ = late.fetch_add(1, SeqCst);
+                        },
+                        Err(_) => (),
+                    }
+                });
+            });
+            sleep(Duration::from_secs(3));
+            stop()
+        })
+    };
+    assert_eq(over.load(SeqCst), 0);
+    assert(late.load(SeqCst) > 0, "no request was late");
+    assert(answered.load(SeqCst) > 0, "no request was answered")
+}
+
+//> in time: 5
+//> half a line: unexpected end of file
+//> nobody there: Connection timed out
+//> outcome: value ()
+//> trace:

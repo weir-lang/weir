@@ -3679,6 +3679,16 @@ fn a_full_send_ends_at_its_deadline() {
     run_real_backends(&bin, None, &[], 2, "outcome: value 2\ntrace: \n");
 }
 
+/// The same through `std::net`, under `Evented` and `Blocking`
+/// (`tests/native/net_send_deadline.weir`).
+#[test]
+fn a_full_socket_send_ends_at_its_deadline() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/net_send_deadline.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    let bin = Bin::of(&file_analysis(&path, &src), O2);
+    run_real_backends(&bin, None, &[], 2, "outcome: value ()\ntrace: evented, blocking\n");
+}
+
 /// Deadlines raced with what they wait for (`tests/native/until_race.w`): no byte and no connection
 /// is lost, twice or out of order, on either backend and on the simulated device; and no data race.
 #[test]

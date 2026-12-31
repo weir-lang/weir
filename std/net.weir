@@ -370,12 +370,15 @@ impl Socket {
     /// of a nonempty rest wrote nothing. An empty `b` sends nothing. O(`b.len()`), one `send` per
     /// short count.
     pub fn send_all(&self, b: &[u8], until: Option<Instant>) -> Result<Unit, ErrorKind> with Net {
-        // Each round sends at least one byte, so `b.len()` rounds send all of it.
+        // Each round sends at least one byte, so `b.len()` rounds send all of it. The operation and
+        // not `send`: a round then costs no frame of its own.
+        let end = instant(until);
         let sent = 0usize;
         for _ in 0..b.len() {
             if sent >= b.len() { break };
             let rest = &b[sent..];
-            let k = self.send(rest, until)?;
+            let r = send_errno(&self.fd, rest, end);
+            let k = kinded_count(r, rest.len())?;
             if k == 0 { return Err(WriteZero) };
             sent +%= k
         };
@@ -394,11 +397,13 @@ impl Socket {
         Net,
     {
         // Each round reads at least one byte, so `b.len()` rounds fill it.
+        let end = instant(until);
         let got = 0usize;
         for _ in 0..b.len() {
             if got >= b.len() { break };
             let rest = &mut b[got..];
-            let k = self.recv(rest, until)?;
+            let r = recv_errno(&self.fd, rest, end);
+            let k = kinded_count(r, rest.len())?;
             if k == 0 { return Err(UnexpectedEof) };
             got +%= k
         };

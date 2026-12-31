@@ -1,0 +1,67 @@
+// A send's deadline through `std::net`, under both executors: a peer that reads nothing fills the
+// system's buffers, then a `send` ends with `TimedOut` no sooner than it was told, and a
+// `send_all` too; what the `send`s counted is what the peer then reads. A simulated connection is
+// never full, so this runs on real devices alone.
+use std::ip::{SocketAddr};
+use std::net::{Blocking, Evented, Listener, Net, Socket};
+use std::test::{assert, assert_eq};
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_millis(30);
+
+fn fill_and_drain() with Alloc, Net, Panic {
+    let l = Listener::bind(SocketAddr::loopback(0), 8).expect("a listener");
+    let c = Socket::connect(l.local_addr().expect("its address"), None).expect("a connection");
+    let s = l.accept(None).expect("the connection");
+    let b = [7u8; 16384];
+    let sent = 0usize;
+    // The system may make room once more after a send was late, so two late ones in a row.
+    let late = 0;
+    while late < 2 {
+        let start = Instant::now();
+        match c.send(&b, Some(start.saturating_add(WAIT))) {
+            Ok(n) => {
+                sent += n;
+                late = 0
+            },
+            Err(e) => {
+                assert_eq(e, TimedOut);
+                assert(start.elapsed() >= WAIT, "a send ended early");
+                late += 1
+            },
+        }
+    };
+    assert(sent > 0, "nothing was sent");
+    let until = Some(Instant::now());
+    assert_eq(c.send(&b, until), Err(TimedOut));
+    c.shutdown(Write).expect("the end sent");
+    let got = 0usize;
+    loop {
+        let n = s.recv(&mut b, None).expect("what was sent");
+        if n == 0 { break };
+        got += n
+    };
+    assert_eq(got, sent);
+    // `send_all` ends by one instant though each of its sends could wait anew.
+    let c = Socket::connect(l.local_addr().expect("its address"), None).expect("a connection");
+    let _s = l.accept(None).expect("the connection");
+    let ended = loop {
+        let until = Some(Instant::after(WAIT));
+        if let Err(e) = c.send_all(&b, until) { break e }
+    };
+    assert_eq(ended, TimedOut)
+}
+
+fn main() with Alloc, Panic, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) {
+        fill_and_drain();
+        event("evented")
+    };
+    with Blocking(slots(), atomic(false)) {
+        fill_and_drain();
+        event("blocking")
+    }
+}
+
+//> outcome: value ()
+//> trace: evented, blocking

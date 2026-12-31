@@ -778,7 +778,7 @@ fn world_programs_explore_one_outcome() {
 /// record kept its two refusals (`search_durable_refusals.weir`). A crash at a `close` with
 /// something to bring to the disk leaves each state a crash at a write does, a bit each
 /// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for.
-const SEARCHED_WORLDS: [Searched; 16] = [
+const SEARCHED_WORLDS: [Searched; 18] = [
     Searched {
         path: "tests/std/search_close_crash.weir",
         paths: 22,
@@ -834,6 +834,18 @@ const SEARCHED_WORLDS: [Searched; 16] = [
         path: "tests/std/search_shared_dir_sync.weir",
         paths: 25,
         want: &["value 3", "value 2", "value 1", "value 0"],
+    },
+    Searched {
+        path: "tests/std/search_net_deadline.weir",
+        paths: 12,
+        want: &["value 6", "value 1", "value 2"],
+    },
+    Searched {
+        path: "tests/std/search_net_udp.weir",
+        paths: 7,
+        want: &[
+            "value 12", "value 21", "value 122", "value 1", "value 112", "value 2",
+        ],
     },
     Searched {
         path: "tests/std/search_net_half_close.weir",
