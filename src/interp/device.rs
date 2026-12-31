@@ -761,6 +761,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(self.result_val(result_targs(op), Err(Value::Int(errno))));
         }
         let res: Result<Value<'p>, i64> = match op {
+            _ if self.refuses(op, &args) => Err(super::files::EBADF),
             DeviceOp::Bind
             | DeviceOp::SendTo
             | DeviceOp::RecvFrom

@@ -738,7 +738,8 @@ pub(super) fn polled(d: &Desc, mask: i64) -> i64 {
         Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => POLL_IN | POLL_OUT,
         // What `M::child_polled` answers.
         Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => 0,
-        Desc::Search(_) => 0,
+        // At once: a poll of it is refused (`M::refuses`).
+        Desc::Search(_) => POLL_IN | POLL_OUT,
     };
     has & (mask | POLL_ERR | POLL_HUP)
 }
