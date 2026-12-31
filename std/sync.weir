@@ -1,14 +1,24 @@
 // `Channel`'s core is `unsafe` code, so this module is listed in std's manifest (`unsafe sync`);
 // the review is systems.md §3.8's.
-//! Waiting between tasks, over the executor's keys (`std::task::Tasks`'s `waker`, `park` and
-//! `wake`): a task that waits is parked in its executor's table, never polling, and the task that
-//! wakes it readies it there. Both work under every executor (`std::task::Pool`, `std::net`'s
-//! `Evented` and `Blocking`, `std::sim`'s worlds). Under `weir explore` of a searched world every
-//! park is a scheduling point, and so is the start of every wait (`Tasks.preempt()`), where a
-//! wake-up from another thread can land between a check and the wait that depends on it. A wait
-//! with a deadline, [`Notify::notified_timeout`] and [`Channel::recv_timeout`], parks with
-//! `Tasks::park_timeout`, so the deadline cuts the wait short, and a notification or a value
-//! that races it is taken or left for the next waiter, never lost.
+//! Waiting between tasks: [`Channel`] hands values from task to task, [`Semaphore`] bounds how
+//! many do something at once, [`Watch`] tells tasks that a value changed, and [`Notify`] wakes a
+//! task that waits for a condition of the program's own. (`Mutex`, `Atomic` and `Arc` are the
+//! prelude's; one result of one task is a [`std::task::Join`], and a value made once
+//! [`std::cell::OnceCell`].)
+//!
+//! They stand on the executor's keys (`std::task::Tasks`'s `waker`, `park` and `wake`): a task that
+//! waits is parked in its executor's table, never polling, and the task that wakes it readies it
+//! there. All work under every executor (`std::task::Pool`, `std::net`'s `Evented` and `Blocking`,
+//! `std::sim`'s worlds), one and the same for the tasks that meet at a value: the key of a task that
+//! waits is its own executor's, and a `Pool` inside a `Pool` cannot wake it.
+//!
+//! In a searched world (`std::sim::Draws::Search`) `weir explore` lets another task run at every
+//! park, after each of the program's own atomic operations and critical sections and after each call
+//! of std that made one, so it finds a wake-up that lands between a check and the wait that depends
+//! on it. A wait with a deadline,
+//! [`Notify::notified_timeout`] and [`Channel::recv_timeout`], parks with `Tasks::park_timeout`, so
+//! the deadline cuts the wait short, and a notification or a value that races it is taken or left
+//! for the next waiter, never lost.
 use task::{Tasks};
 use time::{Clock, Duration};
 use deque::{Deque};
@@ -25,6 +35,21 @@ struct Waiters {
     queue: Deque<(usize, Waker)>,
 }
 
+// Takes ticket `t` out of `q`, whose tickets ascend: whether it was there. By halves, since a
+// waiter looks for itself under the lock after every wake, when it is mostly gone.
+fn withdraw<r>(q: &mut Deque<(usize, Waker)> in r, t: usize) -> Bool {
+    let (lo, hi) = (0usize, q.len());
+    // Each step halves `hi - lo`, so 64 steps reach an empty range.
+    for _step in 0..64usize {
+        if hi <= lo { break };
+        let mid = lo +% (hi -% lo) / 2;
+        let Some(&(u, _)) = q.get(mid) else { break };
+        if u == t { return q.remove(mid).is_some() };
+        if u < t { lo = mid +% 1 } else { hi = mid }
+    };
+    false
+}
+
 /// A wake-up one task sends another, as tokio's `Notify`: `notified()` waits for a notification,
 /// `notify_one()` wakes the oldest waiting task or, with none waiting, keeps one notification for
 /// the next `notified()`, which then returns at once, so a notification that comes before the
@@ -32,6 +57,31 @@ struct Waiters {
 /// none. A task cancelled while it waits takes no notification with it: its cleanup leaves the
 /// queue, or, woken already, passes a notification on as `notify_one()` does, so a task that a
 /// `notify_all()` woke and that is then cancelled may wake the next waiter, or leave one kept.
+///
+/// It says that something may have changed, not what: the waiter looks at a state of the program's
+/// own, and waits again while it is not what it wants. Tell of such a state with `notify_one()`,
+/// whose notification is kept; one sent by `notify_all()` between the waiter's look and its wait is
+/// lost, and what many tasks watch is a [`Watch`].
+///
+/// ```weir
+/// use std::sync::{Notify};
+/// use std::task::{Pool};
+///
+/// fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+///     let (left, done) = (atomic(3), Notify::new());
+///     with Pool(slots(), 2, atomic(false)) {
+///         for _ in 0..3 {
+///             spawn(|| { if left.fetch_sub(1, SeqCst) == 1 { done.notify_one() } })
+///         };
+///         while left.load(SeqCst) > 0 { done.notified() };
+///         event("all three")
+///     };
+///     left.load(SeqCst)
+/// }
+///
+/// //> outcome: value 0
+/// //> trace: all three
+/// ```
 pub struct Notify {
     state: Mutex<Waiters>,
     // One past the last ticket a notification took out of the queue, stored under the lock:
@@ -84,11 +134,11 @@ impl Notify {
                 },
                 Some(t) => {
                     park(w) on_abort { self.abandon(t) };
-                    // Taken out of the queue, by a notifier that then woke the task: `popped` says
-                    // so without the lock. Else a cancel of the task's scope may have readied it
-                    // with no notification (`Tasks::park`): still queued, it leaves the queue and
-                    // waits again, cancelled there.
-                    if t < self.popped.load(Acquire) || !self.leave(t) { return }
+                    // Else a cancel of the task's scope readied it with no notification
+                    // (`Tasks::park`): it is cancelled at `yield_now`, which makes no key. One
+                    // that a cancelled `park` was given stays in the executor's table.
+                    if self.was_woken(t) { return };
+                    yield_now()
                 },
             }
         }
@@ -129,7 +179,7 @@ impl Notify {
         let _woken = park_timeout(w, d) on_abort { self.abandon(t) };
         // Gone from the queue, a notifier took its place, and its wake is this task's, whatever
         // the park answered. Still queued, no notification came: the task leaves.
-        if !self.leave(t) { return true };
+        if self.was_woken(t) { return true };
         let left = end -| Clock.now();
         if left <= 0 { return false };
         // The park answered before `d` passed, as a world's does.
@@ -140,24 +190,15 @@ impl Notify {
     // The cleanup of a task cancelled while it waits under ticket `t`: still queued, it leaves
     // the queue; else a notification woke it, which it passes on.
     fn abandon(&self, t: usize) with Tasks, Lock portable {
-        if !self.leave(t) { self.notify_one() }
+        if self.was_woken(t) { self.notify_one() }
     }
 
-    // Leaves the queue under ticket `t`: whether it was still there.
-    fn leave(&self, t: usize) -> Bool with Lock portable {
-        self.state.with_lock(|s| {
-            let found = false;
-            for i in 0..s.queue.len() {
-                if let Some(e) = s.queue.get(i) {
-                    if e.0 == t {
-                        let _ = s.queue.remove(i);
-                        found = true;
-                        break
-                    }
-                }
-            };
-            found
-        })
+    // Whether a notifier took ticket `t` out of the queue; where none did, the ticket leaves it.
+    // `popped` says so without the lock. Its `Release` stores are made under the lock and only
+    // ascend, so a waiter that reads one past its ticket was taken; one that reads an older one
+    // looks in the queue.
+    fn was_woken(&self, t: usize) -> Bool with Lock portable {
+        t < self.popped.load(Acquire) || !self.state.with_lock(|s| withdraw(&mut s.queue, t))
     }
 
     // Takes the kept notification, if there is one.
@@ -170,12 +211,13 @@ impl Notify {
     }
 
     // Queues `w` for the next `notify_one()` or `notify_all()` to wake, after any task waiting
-    // now: `Watch::changed` queues its key before it looks at the version.
-    fn enqueue(&self, w: Waker) with Lock portable, Alloc portable {
+    // now, and answers its ticket: `Watch::changed` queues its key before it looks at the version.
+    fn enqueue(&self, w: Waker) -> usize with Lock portable, Alloc portable {
         self.state.with_lock(|s| {
             let t = s.next;
             s.next +%= 1;
-            s.queue.push_back((t, w))
+            s.queue.push_back((t, w));
+            t
         })
     }
 
@@ -199,9 +241,12 @@ impl Notify {
 
     /// Wakes every task waiting now; keeps no notification. Never waits.
     pub fn notify_all(&self) with Tasks, Lock portable {
-        let n = self.state.with_lock(|s| s.queue.len());
+        // Tickets from `end` on are of tasks that came later, and take the place of one cancelled
+        // meanwhile.
+        let (n, end) = self.state.with_lock(|s| (s.queue.len(), s.next));
         for _i in 0..n {
             let Some(w) = self.state.with_lock(|s| -> Option<Waker> {
+                if s.queue.front()?.0 >= end { return None };
                 let (t, w) = s.queue.pop_front()?;
                 self.popped.store(t +% 1, Release);
                 Some(w)
@@ -227,6 +272,31 @@ struct Current<T> {
 /// notification. A watcher sees the latest value, not every one: two sends before it looks are
 /// one change to it. `send` wakes only the tasks waiting when it is called, so a watcher that
 /// was woken and waits again waits for the next `send`.
+///
+/// Two tasks run until they are told to stop, wherever they are when that is said:
+///
+/// ```weir
+/// use std::sync::{Watch};
+/// use std::task::{Pool, Tasks};
+///
+/// fn until_stopped(stop: &Watch<Bool>) with Alloc portable, Lock portable, Tasks {
+///     let seen = 0;
+///     while !stop.read(&mut seen) { stop.changed(&mut seen) };
+///     event("stopped")
+/// }
+///
+/// fn main() with Alloc, Lock, Reactor, Sys, Threads {
+///     let stop = Watch::new(false);
+///     with Pool(slots(), 2, atomic(false)) {
+///         spawn(|| until_stopped(&stop));
+///         spawn(|| until_stopped(&stop));
+///         stop.send(true)
+///     }
+/// }
+///
+/// //> outcome: value ()
+/// //> trace: stopped, stopped
+/// ```
 pub struct Watch<T> {
     current: Mutex<Current<T>>,
     waiters: Notify,
@@ -301,13 +371,21 @@ impl<T: copy + owned + portable> Watch<T> {
             };
             // The key is made outside the lock, which no operation of the executor may meet.
             let w = waker();
-            self.waiters.enqueue(w);
+            let t = self.waiters.enqueue(w);
             // Queued before the second look: a `send` this look misses stores its version after
-            // it, so its `notify_all()` finds the key queued and wakes it. One the look sees woke
-            // the key already or leaves it queued, a stale key the next `send` wakes in vain;
-            // woken here, `park` gives it back to the executor at once.
-            if self.version() != *seen { wake(w) };
-            park(w)
+            // it, so its `notify_all()` finds the key queued and wakes it. One the look sees may
+            // have come before the key was queued: woken here, `park` gives it back to the executor
+            // at once.
+            let moved = self.version() != *seen;
+            if moved { wake(w) };
+            // The key leaves the queue with its task, cancelled or not: a value that is sent once,
+            // a server's shutdown, would else gather one from every wait that ended before it.
+            park(w) on_abort {
+                let _ = self.waiters.was_woken(t);
+            };
+            // Readied by neither, the task's scope is cancelled, and the task here
+            // (`Notify::notified`).
+            if !self.waiters.was_woken(t) && !moved { yield_now() }
         }
     }
 }
@@ -341,15 +419,29 @@ fn slot(p: usize, n: usize) -> usize {
 
 // A channel's values: a ring of `cap` slots after D. Vyukov's bounded MPMC queue, a lock-free core
 // [from Vyukov's bounded MPMC queue, as in crossbeam's `ArrayQueue`]. Position `p` uses slot
-// `p % cap`, whose sequence word is `p` while the slot is free for the sender of `p`, `p + 1` once
-// that sender has written it, and `p + cap` once the receiver of `p` has moved it out, which frees
-// it for the sender of `p + cap`. `head` is the next position to receive; `tail` is twice the next
+// `p % cap`, whose sequence word is `2p` while the slot is free for the sender of `p`, `2p + 1` once
+// that sender has written it, and `2(p + cap)` once the receiver of `p` has moved it out, which
+// frees it for the sender of `p + cap`; doubled, so that in a ring of one slot the written `p` and
+// the free `p + 1` differ. `head` is the next position to receive; `tail` is twice the next
 // position to send, plus 1 once the channel is closed, so one `compare_exchange` both claims a
 // position and checks for the close. A sender claims `p` by moving `tail` from `2p` to `2p + 2`
-// when slot `p % cap`'s word is `p`, writes the slot and publishes it with a `Release` store of
-// `p + 1`; a receiver claims `p` by moving `head` from `p` to `p + 1` when the word, loaded
-// `Acquire`, is `p + 1`, moves the value out and frees the slot with a `Release` store of
-// `p + cap`. The fields hold that invariant, so only `unsafe` code writes them (R-UnsafeScope
+// when slot `p % cap`'s word is `2p`, writes the slot and publishes it with a `Release` store of
+// `2p + 1`; a receiver claims `p` by moving `head` from `p` to `p + 1` when the word, loaded
+// `Acquire`, is `2p + 1`, moves the value out and frees the slot with a `Release` store of
+// `2(p + cap)`.
+//
+// The orders. A slot's storage passes from hand to hand through its word alone: each side writes
+// or empties the slot before its `Release` store and touches it after an `Acquire` load of the
+// other's. So `head` and `tail`, which only say whose turn it is, are claimed `Relaxed`: a claim
+// that read an old one fails its `compare_exchange` or meets a word that is not its own. An old
+// word may make a full or an empty answer late by some operations of other threads; a task that
+// then waits takes the `Notify`'s lock, and what the other side did before it notified, which takes
+// the same lock, is seen by the look after the wait or is still to notify. The close is told by
+// the same lock to those that wait, and by the `Acquire` loads of `tail` to a receiver and to
+// `is_closed`, which so see what the closing task did first; a sender told of it reads nothing on
+// its word.
+//
+// The fields hold that invariant, so only `unsafe` code writes them (R-UnsafeScope
 // clause 6). `fill` stores `v` through `&`, and the caller must learn that the ring then holds
 // what `v` borrows (R-UnsafeScope clause 4): `stores`, as `std::cell::OnceCell`'s, holds the
 // ring's address in a `Mutex` payload, the storage behind `&` a callee may store into (R-Store
@@ -452,17 +544,27 @@ impl<T> Ring<T> {
         }
     }
 
-    // Whether the slot at `head` holds a value a receiver would take now.
+    // Whether the slot at `head` holds a value a receiver would take now. A word past the one looked
+    // for is that of a value taken since `head` was read, by a `try_recv` that tells nobody of those
+    // behind it: look again. A `false` is of a value not yet written, whose sender will notify.
     fn has_value(&self) -> Bool {
-        let p = (unsafe { &self.head }).load(Relaxed);
-        self.word(p).load(Acquire) == free_word(p) +% 1
+        loop {
+            let p = (unsafe { &self.head }).load(Relaxed);
+            let s = self.word(p).load(Acquire);
+            let want = free_word(p) +% 1;
+            if s <= want { return s == want }
+        }
     }
 
-    // Whether the slot at `tail` is free for a sender to fill now.
+    // Whether the slot at `tail` is free for a sender to fill now; as `has_value`, a word past it is
+    // of a place taken since. A `false` is of a value not yet taken out, whose receiver will notify.
     fn has_room(&self) -> Bool {
-        let t = (unsafe { &self.tail }).load(Relaxed);
-        let p = t >> 1;
-        self.word(p).load(Acquire) == free_word(p)
+        loop {
+            let p = (unsafe { &self.tail }).load(Relaxed) >> 1;
+            let s = self.word(p).load(Acquire);
+            let want = free_word(p);
+            if s <= want { return s == want }
+        }
     }
 
     // Marks the ring closed: no position is claimed from then on.
@@ -537,7 +639,10 @@ impl Debug for RecvTimeoutError = DeriveDebug;
 // The waits are two `Notify`s, `readable` and `writable`. Each send notifies `readable` and each
 // receive `writable`. A `Notify` keeps one notification at most, so a task that finds a value (or
 // room) passes a notification on when more is left, and one that finds the channel closed passes
-// one on too: no task stays parked while what it waits for is there.
+// one on too: no task stays parked while what it waits for is there. So does one that takes a value
+// and finds the channel closed, for its notification may be the only one of both the value and the
+// close: two receivers have found nothing and not queued yet when both come, and one is kept; or
+// the close came while the value was being written, and the receivers it woke found nothing again.
 /// A bounded multi-producer, multi-consumer channel, as Go's buffered channels or Rust's
 /// `std::sync::mpsc::sync_channel` with any number of receivers: one value, lent to the tasks
 /// that send and receive, which may run on any of an executor's threads (`T` is portable).
@@ -553,6 +658,35 @@ impl Debug for RecvTimeoutError = DeriveDebug;
 /// its receiver, or, still buffered when the channel is destroyed (closed or not), by the
 /// channel's destructor, oldest first. `T` is not `linear`: a cancelled sender and a channel
 /// destroyed with values buffered both destroy what they hold.
+///
+/// Two tasks share the work a third hands out, and end once it closes the channel:
+///
+/// ```weir
+/// use std::sync::{Channel};
+/// use std::task::{Pool};
+///
+/// fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+///     let jobs: Channel<Int> = Channel::new(4);
+///     let sum = atomic(0);
+///     with Pool(slots(), 2, atomic(false)) {
+///         for _ in 0..2 {
+///             spawn(|| {
+///                 while let Some(n) = jobs.recv() {
+///                     let _ = sum.fetch_add(n *% n, Relaxed);
+///                 }
+///             })
+///         };
+///         for n in 1..=5 {
+///             let _ = jobs.send(n);
+///         };
+///         jobs.close()
+///     };
+///     sum.load(Relaxed)
+/// }
+///
+/// //> outcome: value 55
+/// //> trace:
+/// ```
 pub struct Channel<T> {
     ring: Ring<T>,
     readable: Notify,
@@ -592,8 +726,7 @@ impl<T: portable + drops {Alloc}> Channel<T> {
         loop {
             match self.ring.take() {
                 Pop::Got(x) => {
-                    self.writable.notify_one();
-                    if self.ring.has_value() { self.readable.notify_one() };
+                    self.received();
                     return Some(x)
                 },
                 Pop::Empty => self.readable.notified(),
@@ -624,8 +757,7 @@ impl<T: portable + drops {Alloc}> Channel<T> {
         loop {
             match self.ring.take() {
                 Pop::Got(x) => {
-                    self.writable.notify_one();
-                    if self.ring.has_value() { self.readable.notify_one() };
+                    self.received();
                     return Ok(x)
                 },
                 Pop::Empty => {
@@ -639,6 +771,13 @@ impl<T: portable + drops {Alloc}> Channel<T> {
                 },
             }
         }
+    }
+
+    // What a receiver that may have been notified does once it has taken a value: it tells of the
+    // room, and passes its notification on where another receiver has something to find.
+    fn received(&self) with Tasks, Lock portable {
+        self.writable.notify_one();
+        if self.ring.has_value() || self.ring.is_closed() { self.readable.notify_one() }
     }
 
     /// Closes the channel and wakes every task waiting on it; values already sent stay to be
@@ -667,8 +806,9 @@ impl<T: portable + drops {Alloc}> Channel<T> {
 
     /// The oldest value sent if one is buffered now, never waiting: `Err(Empty)` when none is
     /// (a sender still writing its value counts as none), `Err(Closed)` once the channel is
-    /// closed and every value sent has been received.
-    pub fn try_recv(&self) -> Result<T, TryRecvError> with Tasks, Lock portable {
+    /// closed and every value sent has been received. It allocates nothing: `Alloc` is for the
+    /// destructor of a value taken when the wake that follows aborts.
+    pub fn try_recv(&self) -> Result<T, TryRecvError> with Tasks, Lock portable, Alloc portable {
         match self.ring.take() {
             Pop::Got(x) => {
                 self.writable.notify_one();
@@ -766,8 +906,9 @@ impl<r> Semaphore in r {
                     park(w) on_abort { self.abandon(t) };
                     // Gone from the queue, a release handed this task its permit. Still queued, a
                     // cancel of the task's scope readied it with none (`Tasks::park`): it leaves
-                    // the queue and waits again, cancelled there.
-                    if !self.leave(t) { return }
+                    // the queue and is cancelled at `yield_now` (`Notify::notified`).
+                    if !self.leave(t) { return };
+                    yield_now()
                 },
             }
         }
@@ -859,8 +1000,10 @@ impl<r> Semaphore in r {
 
     /// Runs `f` holding a permit, and answers what it answered: takes one as
     /// [`Semaphore::acquire_permit`] does, runs `f`, and releases it, on an abort out of `f` too
-    /// (a panic, a cancelled wait), so no permit is lost. `f` and what it performs (`F::E`) are
-    /// held across the wait, so they may move between threads (`portable`).
+    /// (a panic, say), so no permit is lost. `f` cannot wait, as no closure taken by an `Fn` bound
+    /// can: hold a permit across a sleep or a receive with [`Semaphore::acquire_permit`]. `f` and
+    /// what it performs (`F::E`) are held across the wait for the permit, so they may move between
+    /// threads (`portable`).
     pub fn with_permit<R: portable, F: Fn() -> R + portable>(&self, f: F) -> R with
         Tasks,
         Lock portable,
@@ -881,19 +1024,7 @@ impl<r> Semaphore in r {
 
     // Leaves the queue under ticket `t`: whether it was still there.
     fn leave(&self, t: usize) -> Bool with Lock portable {
-        self.state.with_lock(|s| {
-            let found = false;
-            for i in 0..s.queue.len() {
-                if let Some(e) = s.queue.get(i) {
-                    if e.0 == t {
-                        let _ = s.queue.remove(i);
-                        found = true;
-                        break
-                    }
-                }
-            };
-            found
-        })
+        self.state.with_lock(|s| withdraw(&mut s.queue, t))
     }
 }
 

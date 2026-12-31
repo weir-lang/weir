@@ -775,8 +775,11 @@ fn world_programs_explore_one_outcome() {
 /// that of the run whose charge was journaled, which every replay answers: 3 when the charge's
 /// record kept its two refusals (`search_durable_refusals.weir`). A crash at a `close` with
 /// something to bring to the disk leaves each state a crash at a write does, a bit each
-/// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for.
-const SEARCHED_WORLDS: [Searched; 16] = [
+/// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for. A
+/// `Channel` whose value and close come before either of two receivers is queued, their
+/// notifications kept as one, leaves neither waiting (`search_channel_close.weir`): one of its 129
+/// histories did.
+const SEARCHED_WORLDS: [Searched; 17] = [
     Searched {
         path: "tests/std/search_close_crash.weir",
         paths: 22,
@@ -798,6 +801,11 @@ const SEARCHED_WORLDS: [Searched; 16] = [
         path: "tests/std/search_channel.weir",
         paths: 11353,
         want: &["value 66"],
+    },
+    Searched {
+        path: "tests/std/search_channel_close.weir",
+        paths: 129,
+        want: &["value 4"],
     },
     Searched {
         path: "tests/std/search_node_tasks.weir",
@@ -1330,6 +1338,81 @@ fn scope_programs_explore_one_outcome() {
     assert!(fails.is_empty(), "{}", fails.join("\n\n"));
 }
 
+/// What `ring_looks_again_at_a_moved_place` puts after `std::sync`'s own text.
+const RING_BESIDE: &str = "
+// Two values in a ring of two, and a task that takes the first beside one that asks whether there
+// is any: there always is.
+fn a_value_is_seen() -> Int with Alloc, Panic {
+    let ring: Ring<Int> = Ring::new(2);
+    let seen = atomic(1);
+    for v in 0..2 { if let Claimed(p) = ring.claim() { ring.fill(p, v) } };
+    world(0, Draws::Search(2), || {
+        spawn(|| { if !ring.has_value() { seen.store(0, SeqCst) } });
+        spawn(|| {
+            let _ = ring.take();
+        })
+    });
+    seen.load(SeqCst)
+}
+
+// The same of the room in an empty ring of two, beside a task that fills one place.
+fn room_is_seen() -> Int with Alloc, Panic {
+    let ring: Ring<Int> = Ring::new(2);
+    let seen = atomic(1);
+    world(0, Draws::Search(2), || {
+        spawn(|| { if !ring.has_room() { seen.store(0, SeqCst) } });
+        spawn(|| { if let Claimed(p) = ring.claim() { ring.fill(p, 1) } })
+    });
+    seen.load(SeqCst)
+}
+
+fn main() -> Int with Alloc, Panic {
+    a_value_is_seen() * 10 + room_is_seen()
+}
+";
+
+/// `std::sync`'s `Ring`: a receiver that asks whether a value is left while a `try_recv` takes one
+/// of two is told yes, and a sender of the room beside a `try_send`, on every history. Told no, it
+/// passed no notification on and another task slept beside the value: `head` is read, then the word
+/// of the slot it names, which had moved on. A searched world stops no task inside std (src/interp/
+/// pause.rs `Point`), so the module's own text, with nothing `pub` and std's names in full, is the
+/// program explored, in a package that grants it `unsafe`.
+fn ring_looks_again_at_a_moved_place() {
+    let module = std::fs::read_to_string(Path::new(ROOT).join("std/sync.weir")).expect("read std");
+    let mut src = String::from("use std::sim::{Draws, world};\n");
+    for line in module.lines() {
+        let item = line.trim_start();
+        let indent = &line[..line.len() - item.len()];
+        src += &match (item.strip_prefix("use "), item.strip_prefix("pub ")) {
+            (Some(path), _) if indent.is_empty() => format!("use std::{path}\n"),
+            (_, Some(item)) => format!("{indent}{item}\n"),
+            _ => format!("{line}\n"),
+        };
+    }
+    src += RING_BESIDE;
+    let dir = Scratch::new("std-ring");
+    std::fs::write(dir.join("weir.pkg"), "package inside\nunsafe sync\n").expect("write weir.pkg");
+    let path = dir.join("sync.weir");
+    std::fs::write(&path, &src).expect("write the program");
+    let path = path.to_str().expect("a UTF-8 scratch path");
+    let an = Analysis::load(path, &src, &FsLoader, Default::default());
+    let idx = (an.accepted()).unwrap_or_else(|| panic!("std/sync.weir as a program: rejected"));
+    let ex = interp::explore(
+        &idx,
+        "main",
+        Limits::default(),
+        ExploreBudget::paths(1024),
+        Reduction::None,
+        None,
+    );
+    let got: Vec<String> = (ex.outcomes.iter()).map(|(o, ..)| o.to_string()).collect();
+    assert!(
+        ex.exhaustive() && ex.inconclusive == 0 && got == ["value 11"] && ex.paths > 20,
+        "{} paths, outcomes {got:?}",
+        ex.paths
+    );
+}
+
 /// `std::sync::Channel` on `std::task::Pool`'s two workers: `tests/std/pool_channel_explore.weir`
 /// (one producer, two consumers, a channel of one slot) ends in its one outcome on every
 /// interleaving `weir explore` runs under sleep sets, all of them: each value received exactly
@@ -1370,7 +1453,8 @@ struct Timed {
 /// (`tests/std/timed_race_paths.weir`, the paths of each outcome counted, since on some the
 /// value comes between the wait leaving the queue and `recv_timeout`'s last look, which alone
 /// takes it there: without the last look, 11 of the 230 paths that answered 11 at round r14500's
-/// base answer 110; `Pool`'s clauses testing a scope's cancel left 229); a
+/// base answer 110; `Pool`'s clauses testing a scope's cancel left 229, and a wait's look at
+/// `Notify`'s last ticket before its lock made them 232); a
 /// `stop()` landing anywhere among a timed receive, a timed notification wait, the send, the
 /// notify and the wakes loses neither, and a channel closed under a timed receive answers
 /// `Closed`, or `Timeout` where the device ran the timer out first, never a value and never a
@@ -1389,8 +1473,8 @@ const TIMED_WAITS: [Timed; 5] = [
         counted: true,
         want: &[
             "value 1100: 325 paths",
-            "value 110: 361 paths",
-            "value 11: 229 paths",
+            "value 110: 367 paths",
+            "value 11: 232 paths",
         ],
     },
     Timed {
@@ -1863,6 +1947,10 @@ const WHOLE: [(&str, fn()); 26] = [
     (
         "lockfree_program_explores_one_outcome",
         lockfree_program_explores_one_outcome,
+    ),
+    (
+        "ring_looks_again_at_a_moved_place",
+        ring_looks_again_at_a_moved_place,
     ),
     (
         "notify_cancel_tests_explore_to_a_pass",

@@ -76,10 +76,57 @@ pub struct LfmEpoch<K, V>: forget {
 /// A hash map threads share and update concurrently without a lock; it never grows.
 ///
 /// Reads and writes happen inside [`LockFreeMap::pin`], through the [`MapGuard`] it lends, so
-/// a borrowed value cannot outlive the pin. [`MapGuard::remove`] only unlinks an entry; it is
-/// destroyed by a later [`LockFreeMap::collect`] on whichever thread calls it, once every thread
-/// pinned at the time has unpinned (epoch-based reclamation). Keys are hashed with `std::cmp`'s
-/// `Hash`.
+/// a borrowed value cannot outlive the pin. An entry is added and removed whole: its value is
+/// never replaced or lent `&mut`, so what threads change in it is an `Atomic` or a `Mutex`.
+/// [`MapGuard::remove`] only unlinks an entry; it is destroyed by a later
+/// [`LockFreeMap::collect`] on whichever thread calls it, once every thread pinned at the time has
+/// unpinned (epoch-based reclamation), and a map never collected keeps all that was removed until
+/// it is destroyed.
+///
+/// Keys are hashed with `std::cmp`'s `Hash`, the same in every run: whoever chooses the keys can
+/// choose ones that share a bucket, whose entries are walked one by one. For keys a stranger
+/// chooses, or a map that must grow, take a `Mutex` of a [`std::map::HashMap`] made with
+/// `new_randomized`.
+///
+/// Four threads count words; an entry is removed, and gone after the second collect:
+///
+/// ```weir
+/// use std::lockfree::{LockFreeMap};
+/// use std::parallel::{Threaded, for_each};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Panic, Stdout, Threads {
+///     let words = ["a", "b", "a", "c", "a", "b"];
+///     let counts: LockFreeMap<Str, Atomic<u32>> = LockFreeMap::new(64);
+///     with Threaded(atomic(4)) {
+///         for_each(words.len(), |i| {
+///             let Some(&word) = words.get(i) else { return };
+///             counts.pin(|g| {
+///                 // Several threads may add a word; one does.
+///                 let _ = g.insert(word, atomic(0));
+///                 if let Some(n) = g.get(&word) {
+///                     let _ = n.fetch_add(1, Relaxed);
+///                 }
+///             })
+///         })
+///     };
+///     counts.pin(|g| {
+///         for word in ["a", "b", "c"] {
+///             println(f"{word} {g.get(&word).map(|n| n.load(Relaxed)) ?? 0}")
+///         };
+///         println(f"{g.remove(&"c")} {g.contains_key(&"c")}")
+///     });
+///     println(f"{counts.collect()} {counts.collect()}")
+/// }
+///
+/// //> a 3
+/// //> b 2
+/// //> c 1
+/// //> true false
+/// //> 0 1
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct LockFreeMap<K, V>: destruct unsafe portable(K, V) {
     buckets: Ptr<Atomic<Ptr<LfmNode<K, V>>>>,
     mask: usize,
@@ -290,6 +337,9 @@ pub fn lfm_insert<K: Eq + owned + drops {Alloc}, V: owned + drops {Alloc}, r>(
 ) -> Bool with Alloc in r {
     let m = g.map;
     let b = unsafe { ptr_ref(ptr_offset(m.buckets, (h.wrap::<usize>() & m.mask))) };
+    let first = b.load(Acquire);
+    // Looked for before a node is made: a key that is there costs no allocation.
+    if !ptr_is_null(lfm_find(g, h, &k, false)) { return false };
     let fresh: Ptr<LfmNode<K, V> in r> in r = alloc_raw::<LfmNode<K, V> in r>(1usize) on_abort {
         destroy k;
         destroy v
@@ -305,11 +355,12 @@ pub fn lfm_insert<K: Eq + owned + drops {Alloc}, V: owned + drops {Alloc}, r>(
     };
     let n = unsafe { ptr_ref(fresh) };
     loop {
-        let first = b.load(Acquire);
-        if ptr_is_null(lfm_find(g, h, &n.key, false)) {
-            n.next.store(first, Relaxed);
-            if b.compare_exchange(first, fresh, Release, Relaxed).is_ok() { break true }
-        } else {
+        // The head is still the one the walk began after: only a head changes when a key is added,
+        // and what was the head cannot be another node at the same address while this pin lasts.
+        n.next.store(first, Relaxed);
+        if b.compare_exchange(first, fresh, Release, Relaxed).is_ok() { break true };
+        first = b.load(Acquire);
+        if !ptr_is_null(lfm_find(g, h, &n.key, false)) {
             unsafe {
                 destroy_raw(fresh);
                 free_raw(fresh, 1usize);
@@ -396,19 +447,24 @@ impl<K, V> LockFreeMap<K, V> {
         lfm_new(n)
     }
 
-    /// Runs `f` pinned, lending it the [`MapGuard`] every read and write goes through.
+    /// Runs `f` pinned, lending it the [`MapGuard`] every read and write goes through. `f` answers
+    /// nothing: what it finds it copies into a local declared before.
     ///
-    /// `with Alloc` because a thread's first pin may allocate its record. `f` may not suspend
-    /// (`within edges {A}`): a pin held across a suspension would hold back every `collect` meanwhile.
+    /// `with Alloc` because the first pins make a record each, one for each `pin` that is open at
+    /// once, kept for the next until the map is destroyed. `f` may not suspend (`within edges {A}`):
+    /// a pin held across a suspension would hold back every `collect` meanwhile.
     pub fn pin(&self, f: fn(&MapGuard<K, V>) within edges {A}) with Alloc {
         lfm_pin(self, f)
     }
 }
 
 impl<K: drops {Free}, V: drops {Free}> LockFreeMap<K, V> {
-    /// Destroys, on this thread, the removed entries no pinned thread can still reach, and
-    /// answers how many. Call it periodically; an entry removed while some thread stays pinned
-    /// waits for a later call.
+    /// Destroys, on this thread, the removed entries that two epochs have passed since, which no
+    /// pinned thread can still reach, and answers how many. A call moves the epoch on by one, if
+    /// every thread pinned now pinned since the last move: so an entry goes with the second call
+    /// after its removal at the soonest, and none removed since a thread pinned goes while that
+    /// thread stays pinned. Call it periodically, outside `pin`; it walks all the removed entries
+    /// still kept. Never waits.
     pub fn collect(&self) -> usize with Free {
         lfm_collect(self)
     }
@@ -425,8 +481,9 @@ impl<K: Hash + Eq, V> MapGuard<K, V> {
         self.get(k).is_some()
     }
 
-    /// Removes `k`, answering whether it was present; the entry is destroyed by a later
-    /// [`LockFreeMap::collect`].
+    /// Removes `k`, answering whether it was present: of several threads that remove one entry at
+    /// once, one is told `true`. A value lent before stays readable until the pin ends; the entry
+    /// is destroyed by a later [`LockFreeMap::collect`].
     pub fn remove(&self, k: &K) -> Bool {
         lfm_remove(self, hash_of(k), k)
     }
@@ -434,8 +491,9 @@ impl<K: Hash + Eq, V> MapGuard<K, V> {
 
 impl<K: Hash + Eq + owned + drops {Alloc}, V: owned + drops {Alloc}> MapGuard<K, V> {
     /// Adds `k` and `v` unless `k` is present, answering whether it added them; a pair it does
-    /// not add it destroys. `with Alloc` for the new entry. Neither holds a borrow (`owned`):
-    /// the map stores them behind `&self`, where no caller would learn what they borrow.
+    /// not add it destroys, and the value there stays. `with Alloc` for the new entry, of which a key
+    /// that is there needs none. Neither holds a borrow (`owned`): the map stores them behind
+    /// `&self`, where no caller would learn what they borrow.
     pub fn insert(&self, k: K, v: V) -> Bool with Alloc {
         let h = hash_of(&k);
         lfm_insert(self, h, k, v)
