@@ -62,7 +62,8 @@ fn raw_ptr(v: Option<Value<'_>>, op: &str) -> R<(usize, usize)> {
 }
 
 /// The most slots one raw allocation may have, whatever their size: as many value slots as the
-/// memory limit holds, so a request for more ends the run before its handler runs.
+/// memory limit holds. A request for more ends the run where the root or an owner is asked, and
+/// where a handler granted it: one that refuses it has its answer (`Quota`).
 pub(super) const MAX_RAW_SLOTS: usize = MAX_MEMORY / SLOT_BYTES;
 
 /// A `usize` operand: a count, offset or length.
@@ -183,6 +184,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// `MAX_MEMORY` (the program's memory, not the interpreter's slot for each) and which pay for
     /// their making (`pay_bytes`): past the limit, the run ends before they are made.
     pub(super) fn new_raw(&mut self, region: Id, len: usize, elem: usize) -> R<Id> {
+        if len > MAX_RAW_SLOTS {
+            return Err(Stop::Limit(Limit::Memory));
+        }
         self.pay_bytes(SLOT_BYTES * len)?;
         let charged = elem.saturating_mul(len);
         self.mem += charged;
@@ -204,6 +208,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
+    /// Whether instance `i` answers a request for storage by a clause of the program's or std's.
+    fn may_refuse(&self, i: Id) -> bool {
+        matches!(self.insts[i].kind, InstKind::User { .. })
+    }
+
     /// The raw-pointer built-ins, called at `at`, on their evaluated operands, under the `raw`
     /// monitor.
     pub(super) fn raw_op(
@@ -222,7 +231,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             RawOp::AllocRaw => {
                 let at_least = raw_align(&mut vals, 2, name)?;
                 let len = raw_index(vals.pop(), name)?;
-                if len > MAX_RAW_SLOTS {
+                if len > MAX_RAW_SLOTS && !self.may_refuse(caps[0]) {
                     return Err(Stop::Limit(Limit::Memory));
                 }
                 let Some((t, _)) = targs.first() else {
@@ -314,7 +323,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         ),
                     );
                 }
-                if m > MAX_RAW_SLOTS {
+                if m > MAX_RAW_SLOTS && !self.may_refuse(caps[0]) {
                     return Err(Stop::Limit(Limit::Memory));
                 }
                 let Some(st) = self.raw[a].storage else {

@@ -260,6 +260,12 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
         for &(m, h) in &sums[u].holds {
             let (Mover::Callback(_), Token(By::Param(i))) = (m, h) else { continue };
             if !f.clasped.contains(&(u, i)) { f.clasped.push((u, i)) }
+        };
+        if !(f.units[u].is is Unit_::Clause(_, _)) { continue };
+        for &(m, q, why) in &sums[u].whys {
+            // What its handler's fields borrow is the `with`'s to judge.
+            let (Mover::Param(i), Cause::Given(op), true) = (m, why, q != FIELDS) else { continue };
+            if !f.hands.contains(&(u, i, op)) { f.hands.push((u, i, op)) }
         }
     };
     (f, needs, sums)
@@ -654,15 +660,30 @@ impl Judge {
     ) -> Buf<Mover> with Alloc, Panic {
         let Mover::Param(i) = m else { return self.mover(cx, u, m, caps, args) };
         let out: Buf<Mover> = Buf::new();
-        let b = caps[..].get(usize::from(i)).copied() ?? return out;
-        if let Installed(h, _, _) = b {
-            let v = self.f.clause_of(cx, h, op) ?? return out;
-            let s = &self.sums[v];
-            let holds = s.holds.iter().any(|x| x.1 is Behind(_) | Hold::Callback(_))
-                || s.whys.iter().any(|x| x.2 is Cause::Given(_));
-            if !holds { return out }
+        let left: Buf<(By, Name)> = Buf::new();
+        left.push((caps[..].get(usize::from(i)).copied() ?? return out, op));
+        let k = 0usize;
+        while k < left.len() {
+            let (b, op) = left[k];
+            k += 1;
+            let Installed(h, c, _) = b else {
+                self.by_cap(cx, u, b, &mut out);
+                continue
+            };
+            let s = &self.sums[self.f.clause_of(cx, h, op) ?? continue];
+            let caps = Buf::from_slice(check::row::supplies_of(cx, self.f.given_to(u, c)));
+            for &(m, is) in &s.holds {
+                if !(is is Behind(_) | Hold::Callback(_)) { continue };
+                // One of the clause's own `with`s moves it while the caller stands still.
+                for &m in &self.mover(cx, u, m, &caps, &[]) { add(&mut out, m) };
+                self.by_cap(cx, u, b, &mut out)
+            };
+            for &(m, _, why) in &s.whys {
+                let (Mover::Param(i), Cause::Given(op)) = (m, why) else { continue };
+                let b = caps[..].get(usize::from(i)).copied() ?? continue;
+                if !left.iter().any(|x| is_one(x.0, b) && x.1 == op) { left.push((b, op)) }
+            }
         };
-        self.by_cap(cx, u, b, &mut out);
         out
     }
 
@@ -1068,7 +1089,8 @@ impl Judge {
                 let m = self.parameter(cx, u, of) ?? return;
                 for i in 0..p.args.len { given.push((m, i)) }
             },
-            Runs::Fn(_, _) => for (v, caps, _) in &self.callees(cx, u, p) {
+            Runs::Fn(_, _)
+            | Runs::Op(Installed(_, _, _), _, _) => for (v, caps, _) in &self.callees(cx, u, p) {
                 for &(m, q, why) in &self.sums[*v].whys {
                     let Cause::Given(op) = why else { continue };
                     for &m in &self.holders(cx, u, m, op, caps, rows(&self.m.args, p.args)) {

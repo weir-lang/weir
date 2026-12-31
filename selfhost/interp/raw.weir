@@ -217,6 +217,7 @@ fn pointee(c: &Code, t: TyId) -> Option<Layout> with Panic {
 pub fn made(m: &mut Machine, a: AreaId, r: rows_::Raw, len: u64, l: LeaseId) -> Value with
     Watching,
 {
+    if MOST_SLOTS < len { throw(Stopped::Limit(Limit::Memory)) };
     m.pay(len / 512);
     let id = m.regions.raws.push(r);
     let n = usize::try_from(len) ?? MOST;
@@ -307,12 +308,17 @@ fn free(m: &mut Machine, args: &Buf<Value>, caps: &Buf<Value>) -> Next with Watc
     storage::give(m, i, block::unplace(m, l), Value::Unit)
 }
 
+// Whether `i` answers a request for storage by a clause, which has its say before the run's own limit.
+fn may_refuse(m: &Machine, i: InstId) -> Bool with Panic {
+    m.inst(i).of is Of::Handler(_)
+}
+
 // `resize_raw` and, `moves`, `realloc_raw`: the allocation of `n` slots at `p` has `to` of them.
 fn resize(m: &mut Machine, i: InstId, args: &Buf<Value>, may_move: Bool) -> Next with Watching {
     let (n, to) = (index(args[1]), index(args[2]));
     let op = if may_move { builtin::Raw::ReallocRaw } else { builtin::Raw::ResizeRaw };
     let (o, r, l) = whole(m, args[0], n, op);
-    if may_move && MOST_SLOTS < to { throw(Stopped::Limit(Limit::Memory)) };
+    if may_move && MOST_SLOTS < to && !may_refuse(m, i) { throw(Stopped::Limit(Limit::Memory)) };
     let l = m.regions.lease(l);
     let stated = u64::from(r.align).max(aligned(args, 3));
     if stated != u64::from(l.align) {
@@ -378,6 +384,7 @@ fn sized(m: &mut Machine, o: ObjId, len: u64) with Stepping {
 }
 
 fn slots(m: &mut Machine, o: ObjId, len: u64, size: u64) with Stepping {
+    if MOST_SLOTS < len { throw(Stopped::Limit(Limit::Memory)) };
     m.mem.resize(o, usize::try_from(len) ?? MOST, usize::try_from(size) ?? MOST + 1)
 }
 
@@ -575,7 +582,9 @@ pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -
         AllocRaw => {
             let len = index(args[0]);
             let least = aligned(args, 1);
-            if MOST_SLOTS < len { throw(Stopped::Limit(Limit::Memory)) };
+            if MOST_SLOTS < len && !may_refuse(m, through_cap()) {
+                throw(Stopped::Limit(Limit::Memory))
+            };
             let l = Layout { size: of.size *| len, align: of.align.max(least) };
             let r = rows_::Raw { elem: of.size.wrap::<u32>(), align: of.align.wrap::<u32>() };
             return storage::ask(m, through_cap(), l, Then::Raw { of: r, len }, b.scope)
