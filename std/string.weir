@@ -1999,8 +1999,9 @@ handler Room(mut w: &mut [u8], mut len: &mut usize, mut lost: &mut usize) for Fm
     }
 }
 
-/// Writes `x` formatted to standard output: in one write when its text is at most 1 KiB, so
-/// another thread's text does not land inside it, else a run at a time. No allocation.
+/// Writes `x` formatted to standard output, 1 KiB at a time: a text no longer than that, with the
+/// newline [`println`] adds, is one write, so another thread's text does not land inside it. No
+/// allocation.
 pub fn print<T: Display>(x: &T) with Stdout {
     print_text(x, false)
 }
@@ -2028,44 +2029,65 @@ pub fn println<T: Display>(x: &T) with Stdout {
 }
 
 // Formats `x` into a window on the stack and writes it, a newline after it when `nl`, in one
-// write when they fit; else writes each run as it comes.
+// write when they fit; else formats it again and writes the window each time it is full and at the
+// end. Two passes, since a sink that may write costs a short text a tenth more.
 fn print_text<T: Display>(x: &T, nl: Bool) with Stdout {
     let w = [0u8; 1024];
     let n = fit(x, &mut w);
-    if n < w.len() {
-        let m = if nl {
+    if n < w.len() || n == w.len() && !nl {
+        let m = if nl && n < w.len() {
             w[n] = b'\n';
             n +% 1
         } else {
             n
         };
-        if m <= w.len() { Stdout.write_bytes(&w[..m]) }
-    } else {
-        with ToStdout { x.fmt() };
-        if nl { Stdout.write("\n") }
-    }
+        if m <= w.len() { Stdout.write_bytes(&w[..m]) };
+        return
+    };
+    n = 0;
+    with ToStdout(&mut w, &mut n) {
+        x.fmt();
+        if nl { put_str("\n") }
+    };
+    let end = n;
+    if end <= w.len() { Stdout.write_bytes(&w[..end]) }
 }
 
-// `print`'s sink for a text past its window: each run goes to standard output, copied through a
-// chunk on the stack. (Handing `s`'s own bytes to `Stdout` makes the token fail `Display`'s
-// canonical bound, R-Bound, decision 10449.)
-handler ToStdout for Fmt with Stdout {
+// Appends `b`, text, to the `n` bytes `w` holds, as many whole characters as it has room for; how
+// many bytes of `b` they are. A write that ends inside a character is shown as two that are none, by
+// a terminal and in the interpreter's trace.
+fn hold(w: &mut [u8], n: usize, b: &[u8]) -> usize ensures result <= b.len {
+    if w.len() < n { return 0 };
+    let room = &mut w[n..];
+    let k = if b.len() <= room.len() { b.len() } else { floor_char_boundary(b, room.len()) };
+    if room.len() < k || b.len() < k { return 0 };
+    let d = &mut room[..k];
+    let s = &b[..k];
+    if d.len() == s.len() { d.copy_from_slice(s) };
+    k
+}
+
+// `print`'s sink for a text past its window: `*n` bytes of `w` are text not yet written. (Handing
+// `s`'s own bytes to `Stdout` makes the token fail `Display`'s canonical bound, R-Bound, decision
+// 10449.)
+handler ToStdout(mut w: &mut [u8], mut n: &mut usize) for Fmt with Stdout {
     tail fn put(s) {
         let b = s.bytes();
-        let c = [0u8; 256];
-        let i = 0usize;
-        while i < b.len() {
-            copy_window(&mut c, i, 0, b);
-            let n = b.len() -% i;
-            let m = if n < c.len() { n } else { c.len() };
-            Stdout.write_bytes(&c[..m]);
-            i +%= m
+        loop {
+            let k = hold(&mut *self.w, *self.n, b);
+            let n = *self.n +% k;
+            *self.n = n;
+            if k == b.len() { return };
+            b = &b[k..];
+            let w = &*self.w;
+            if n <= w.len() { Stdout.write_bytes(&w[..n]) };
+            *self.n = 0
         }
     }
 }
 
-/// Writes `x` formatted to standard error, as [`print`] writes to standard output: in one
-/// write when its text is at most 1 KiB, else a run at a time. No allocation.
+/// Writes `x` formatted to standard error, as [`print`] writes to standard output: 1 KiB at a
+/// time, and a text no longer than that in one write. No allocation.
 pub fn eprint<T: Display>(x: &T) with Stderr {
     eprint_text(x, false)
 }
@@ -2080,32 +2102,38 @@ pub fn eprintln<T: Display>(x: &T) with Stderr {
 fn eprint_text<T: Display>(x: &T, nl: Bool) with Stderr {
     let w = [0u8; 1024];
     let n = fit(x, &mut w);
-    if n < w.len() {
-        let m = if nl {
+    if n < w.len() || n == w.len() && !nl {
+        let m = if nl && n < w.len() {
             w[n] = b'\n';
             n +% 1
         } else {
             n
         };
-        if m <= w.len() { Stderr.write_bytes(&w[..m]) }
-    } else {
-        with ToStderr { x.fmt() };
-        if nl { Stderr.write("\n") }
-    }
+        if m <= w.len() { Stderr.write_bytes(&w[..m]) };
+        return
+    };
+    n = 0;
+    with ToStderr(&mut w, &mut n) {
+        x.fmt();
+        if nl { put_str("\n") }
+    };
+    let end = n;
+    if end <= w.len() { Stderr.write_bytes(&w[..end]) }
 }
 
 // `eprint`'s sink for a text past its window, as `ToStdout` is `print`'s.
-handler ToStderr for Fmt with Stderr {
+handler ToStderr(mut w: &mut [u8], mut n: &mut usize) for Fmt with Stderr {
     tail fn put(s) {
         let b = s.bytes();
-        let c = [0u8; 256];
-        let i = 0usize;
-        while i < b.len() {
-            copy_window(&mut c, i, 0, b);
-            let n = b.len() -% i;
-            let m = if n < c.len() { n } else { c.len() };
-            Stderr.write_bytes(&c[..m]);
-            i +%= m
+        loop {
+            let k = hold(&mut *self.w, *self.n, b);
+            let n = *self.n +% k;
+            *self.n = n;
+            if k == b.len() { return };
+            b = &b[k..];
+            let w = &*self.w;
+            if n <= w.len() { Stderr.write_bytes(&w[..n]) };
+            *self.n = 0
         }
     }
 }
