@@ -8,6 +8,7 @@
 // goes through a slot, as lowering has it.
 use std::buf::{Buf};
 use std::cmp::{min};
+use std::default::{take};
 use std::rand::{Random, below, chance, choose, coin, index, next_u64};
 use native::cpu::{Feature, LEVELS, NONE};
 use native::mir::{Bin, Build, Case, Cast, Code, FunId, Global, Inst, Label, Lane, Mir, Rep, Rmw, Rt};
@@ -120,7 +121,7 @@ fn width(r: Rep) -> u64 {
 }
 
 fn ones(w: u64) -> u64 {
-    if w < 64 { (1 << w) -% 1 } else { u64::MAX }
+    1u64.unbounded_shl(w) -% 1
 }
 
 // A constant's bits: often one at an end of a width.
@@ -802,7 +803,7 @@ impl Draw {
         let was = self.around;
         self.withs += 1;
         let d = Delim(self.withs * 1000 + self.funs.len().wrap::<u32>());
-        let vals = replace(&mut self.vals, Buf::new());
+        let vals = take(&mut self.vals);
         let spots = self.spots.clone();
         self.spots.retain(|s| s.at is Val::Slot(_) | Val::Global(_));
         let split = self.kinds.pauses is Pauses::Split;
@@ -1116,13 +1117,11 @@ pub fn gaps(r: Rep, ways: u64) -> Mir with Random, Alloc {alloc: tail}, Panic {
         with Build(&mut m);
         let g = Val::Global(global(8, 8));
         for &p in &probes {
-            let to: Buf<Label> = Buf::new();
-            for _ in 0..ways { to.push(label()) };
+            let to: Buf<Label> = (0..ways).iter().map(|_| label()).collect_exact();
             let (other, on) = (label(), label());
-            let cases: Buf<Case> = Buf::new();
-            for x in &row {
-                cases.push(Case { value: x.0, to: to[usize::try_from(x.1).expect("a label")] })
-            };
+            let cases: Buf<Case> = row.iter().map(
+                |x| Case { value: x.0, to: to[usize::try_from(x.1).expect("a label")] },
+            ).collect_exact();
             put(Inst::Store(I64, Val::Bits(p), g, 8));
             switch(r, load(r, g, 1), &cases, other);
             for l in &to, k in 0u64.. {
@@ -1164,8 +1163,7 @@ pub fn knot(count: usize, crowd: u64) -> (Mir, FunId) with Random, Alloc {alloc:
             let sum = bin(Bin::Xor, I64, load(I64, Val::Slot(word), 8), v);
             put(Inst::Store(I64, sum, Val::Slot(word), 8))
         };
-        let blocks: Buf<Label> = Buf::new();
-        for _ in 0..count { blocks.push(label()) };
+        let blocks: Buf<Label> = (0..count).iter().map(|_| label()).collect_exact();
         let out = label();
         let go = |c: Val| match below(4) {
             0 => put(Inst::Jump(of(&blocks))),
@@ -1334,10 +1332,9 @@ pub fn chain(crowd: u64) -> (Mir, FunId) with Random, Alloc {alloc: tail}, Panic
                     }
                 },
                 _ => {
-                    let cases: Buf<Case> = Buf::new();
-                    for value in 0..below(6) + 1 {
-                        cases.push(Case { value, to: if coin() { back } else { next } })
-                    };
+                    let cases: Buf<Case> = (0..below(6) + 1).iter().map(
+                        |value| Case { value, to: if coin() { back } else { next } },
+                    ).collect_exact();
                     let v = load(I64, hot(at), 8);
                     nums.push(v);
                     switch(I64, v, &cases, if coin() { back } else { next })
@@ -1376,8 +1373,7 @@ pub fn tangle(count: usize) -> (Mir, FunId) with Random, Alloc {alloc: tail}, Pa
         put(Inst::Jump(top));
         put(Inst::Label(top));
         let same = load(I64, word, 8);
-        let blocks: Buf<Label> = Buf::new();
-        for _ in 0..count { blocks.push(label()) };
+        let blocks: Buf<Label> = (0..count).iter().map(|_| label()).collect_exact();
         let ask = || match below(5) {
             0 | 1 => test(
                 Test::Eq,

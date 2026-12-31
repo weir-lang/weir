@@ -7,7 +7,9 @@
 // it: `cut` leaves those that neither suspend nor call one that may as they are, and copies none of
 // their code.
 use std::buf::{Buf};
+use std::graph::{Edges};
 use std::id::{BitSet};
+use std::iter::{successors};
 use std::map::{HashMap};
 use native::mir::{Mir, Fun, FunId, Inst, Rep, Val, Slot, Label, Run, Case, Delim, each_use};
 use native::mir::{traded};
@@ -50,8 +52,8 @@ pub struct Work {
     asks: Buf<BitSet<usize>>,
     // Each function's component of the calls that may suspend, and of those no allocator is asked
     // a frame for: where one is, its frame ends every cycle the call is on.
-    comp: Buf<Option<usize>>,
-    kept: Buf<Option<usize>>,
+    comp: Buf<usize>,
+    kept: Buf<usize>,
 }
 
 // The functions of `m` that a suspension may go through, in pieces.
@@ -106,19 +108,12 @@ fn is_special(i: &Inst) -> Bool {
 fn near(m: &Mir, w: &mut Work) -> BitSet<usize> with Alloc, Panic {
     w.special.resize(m.funs.len(), false);
     w.seated.resize(m.funs.len(), false);
-    // The callers of each function: the last call of it, and before each the one before.
-    let calls: Buf<(usize, Option<usize>)> = Buf::new();
-    let last: Buf<Option<usize>> = Buf::new();
-    last.resize(m.funs.len(), None);
+    // Each call, from the function called to the one that calls it.
+    let calls: Buf<(usize, usize)> = Buf::new();
     for f in m.funs.iter(), k in 0usize.. {
         for i in f.code.of(&m.code) {
             if let Inst::Call(_, _, g, _) = *i {
-                let to = &mut last[usize::from(g.0)];
-                let next = *to;
-                // One of the same function is enough.
-                if let Some(c) = next { if calls[c].0 == k { continue } };
-                *to = Some(calls.len());
-                calls.push((k, next));
+                calls.push((usize::from(g.0), k));
                 continue
             };
             if !is_special(i) { continue };
@@ -126,23 +121,9 @@ fn near(m: &Mir, w: &mut Work) -> BitSet<usize> with Alloc, Panic {
             if let Seat(_, g, _) | StepFun(_, g, _, _) = *i { w.seated[usize::from(g.0)] = true }
         }
     };
-    let near: BitSet<usize> = BitSet::new();
-    let work: Buf<usize> = Buf::new();
-    for f in 0..m.funs.len() {
-        if w.special[f] || w.seated[f] {
-            near.insert(f);
-            work.push(f)
-        }
-    };
-    while let Some(f) = work.pop() {
-        let next = last[f];
-        while let Some(c) = next {
-            let (by, before) = calls[c];
-            if near.insert(by) { work.push(by) };
-            next = before
-        }
-    };
-    near
+    let from: Buf<usize> = Buf::new();
+    for f in 0..m.funs.len() { if w.special[f] || w.seated[f] { from.push(f) } };
+    Edges::from_pairs(m.funs.len(), &calls).reached(&from)
 }
 
 fn delim(w: &mut Work, d: Delim) -> usize with Alloc {
@@ -298,71 +279,22 @@ fn reach(w: &mut Work) with Alloc, Panic {
     }
 }
 
-// Numbers the strongly connected components of the calls that may suspend.
-struct Tarjan {
-    index: Buf<Option<usize>>,
-    low: Buf<usize>,
-    stack: Buf<usize>,
-    next: usize,
-    comp: Buf<Option<usize>>,
-    comps: usize,
-    // Whether the calls an allocator is asked a frame for count.
-    all: Bool,
-}
-
-fn components(w: &Work, all: Bool) -> Buf<Option<usize>> with Alloc, Panic {
-    let t = Tarjan {
-        index: Buf::new(),
-        low: Buf::new(),
-        stack: Buf::new(),
-        next: 0,
-        comp: Buf::new(),
-        comps: 0,
-        all,
-    };
-    for _ in &w.funs {
-        t.index.push(None);
-        t.low.push(0);
-        t.comp.push(None)
-    };
-    for f in 0..w.funs.len() { if t.index[f].is_none() { visit(w, &mut t, f) } };
-    let Tarjan { comp, .. } = t;
-    comp
-}
-
-fn visit(w: &Work, t: &mut Tarjan, f: usize) with Alloc, Panic {
-    t.index[f] = Some(t.next);
-    t.low[f] = t.next;
-    t.next += 1;
-    t.stack.push(f);
-    for u in w.of[f].at..w.of[f].at + w.of[f].len {
-        let code = w.pieces[u].code;
+// Each function's strongly connected component of the calls that may suspend, with those an allocator
+// is asked a frame for where `all`.
+fn components(w: &Work, all: Bool) -> Buf<usize> with Alloc, Panic {
+    let calls: Buf<(usize, usize)> = Buf::new();
+    for p in &w.pieces {
         let marked = false;
-        for k in code.at..code.at + code.len {
-            marked |= w.code[k] is Chunk(_, _);
-            let Inst::Call(_, _, g, _) = w.code[k] else { continue };
+        for &i in p.code.of(&w.code) {
+            marked |= i is Chunk(_, _);
+            let Inst::Call(_, _, g, _) = i else { continue };
             let g = usize::from(g.0);
-            let counts = w.asks(g) && (t.all || !marked);
-            marked = false;
-            if !counts { continue };
-            let low = match t.index[g] {
-                None => {
-                    visit(w, t, g);
-                    t.low[g]
-                },
-                Some(_) if t.comp[g].is_some() => continue,
-                Some(i) => i,
-            };
-            if low < t.low[f] { t.low[f] = low }
+            if w.asks(g) && (all || !marked) { calls.push((p.fun, g)) };
+            marked = false
         }
     };
-    if Some(t.low[f]) == t.index[f] {
-        while let Some(g) = t.stack.pop() {
-            t.comp[g] = Some(t.comps);
-            if g == f { break }
-        }
-        t.comps += 1
-    }
+    let of = Edges::from_pairs(w.funs.len(), &calls).components();
+    (0..w.funs.len()).iter().map(|f| of.of(f)).collect_exact()
 }
 
 impl Work {
@@ -435,12 +367,7 @@ impl Work {
 
     // Whether the code of piece `u` stands in that of `of`, or is it.
     pub fn inside(&self, u: usize, of: usize) -> Bool with Panic {
-        let at = Some(u);
-        while let Some(v) = at {
-            if v == of { return true };
-            at = self.pieces[v].around
-        }
-        false
+        successors(Some(u), |v| self.pieces[v].around).any(|v| v == of)
     }
 
     // Where `i`, of function `f`, goes on: past a `with`, wherever its body jumped out to.

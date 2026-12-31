@@ -15,7 +15,7 @@ use std::buf::{Buf};
 use std::cmp::{max};
 use std::id::{DeriveId, Id, Interner};
 use std::map::{HashMap};
-use std::wire::{put_u64_le, put_varint};
+use std::wire::{Prefix, put_prefixed, put_u64_le, put_varint};
 use native::mir::{Export, Fun, FunId, Global, Import, Means, Mir, Rep, Text, Val, Whose, param};
 use opt::quiet::{Quiet, quiet};
 use wasm::bodies::{Bodies, renumbered};
@@ -81,10 +81,6 @@ struct Module {
     // Where what starts as zeros ends, and what lies after it.
     zeros: u32,
     data: Buf<u8>,
-}
-
-fn up(n: u32, align: u32) -> u32 {
-    (n +% align -% 1) & (0 -% align)
 }
 
 // A type's bytes: what a function takes and answers.
@@ -177,9 +173,7 @@ impl Module {
 
     // Lays `b` down at a multiple of `align`.
     fn lay(&mut self, b: &[u8], align: u32) -> u32 with Alloc, Panic {
-        while up(self.data.len().wrap::<u32>(), align) != self.data.len().wrap::<u32>() {
-            self.data.push(0)
-        }
+        self.data.resize(self.data.len().align_up(usize::from(align)), 0);
         let at = self.zeros + self.data.len().wrap::<u32>();
         self.data.extend_from_slice(b);
         at
@@ -239,7 +233,7 @@ impl Module {
 
     // Room for `size` bytes that start as zeros.
     fn room(&mut self, size: u64, align: u64) -> u32 with Panic {
-        let at = up(self.zeros, max(align.wrap::<u32>(), 16));
+        let at = self.zeros.align_up(max(align.wrap::<u32>(), 16));
         self.zeros = at + u32::try_from(size).expect("storage of 4 GB");
         at
     }
@@ -293,7 +287,7 @@ impl Module {
                 }
             }
         };
-        self.zeros = up(self.zeros, 16);
+        self.zeros = self.zeros.align_up(16);
         for m in units {
             for &c in m.imports.iter() {
                 let symbol = m.texts.at(c.symbol).to_buf();
@@ -494,12 +488,11 @@ pub fn module(units: &[Mir], start: FunId, names: Bool) -> Buf<u8> with Alloc {a
 
 // Appends the section `id`: `count` rows of the bytes `rows`.
 fn section(out: &mut Buf<u8>, id: u8, n: usize, rows: &[u8]) with Alloc, Panic {
-    let head: Buf<u8> = Buf::new();
-    put_len(&mut head, n);
     out.push(id);
-    put_len(out, head.len() + rows.len());
-    out.extend_from_slice(&head);
-    out.extend_from_slice(rows)
+    put_prefixed(out, Prefix::Varint, |out| {
+        put_len(out, n);
+        out.extend_from_slice(rows)
+    }).expect("a varint says any length")
 }
 
 fn put_name(out: &mut Buf<u8>, name: &[u8]) with Alloc {
@@ -545,7 +538,7 @@ impl Module {
         b.clear();
         b.push(0);
         let end = self.zeros + self.data.len().wrap::<u32>();
-        put_varint(&mut b, u64::from(up(end, PAGE) / PAGE));
+        put_varint(&mut b, u64::from(end.div_ceil(PAGE)));
         section(&mut out, 5, 1, &b);
 
         b.clear();
