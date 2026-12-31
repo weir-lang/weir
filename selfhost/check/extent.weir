@@ -7,7 +7,7 @@
 // closure that a limited function or type is given, or a call of either. What only the bound of a
 // capability parameter could rule out is asked of the unit's callers (check::supply).
 use std::buf::{Buf};
-use ast::{Foreign, GroundAtom, Kind};
+use ast::{BoundAttr, Foreign, GroundAtom, Kind};
 use check::carry::{NOTHING, NodeId, carries};
 use check::cx::{CapId, Cx};
 use check::decl::{Admits, FnId, HandlerId};
@@ -23,7 +23,7 @@ use check::say_bound::{Asking, Because, because};
 use check::say_supply::{Miss, Site};
 use check::row::{Act, Atom, By, CodeId, Did, Follow, Given_, Unit_, cap_at, charge, destroys, may_diverge, supplies_of};
 use check::supply::{Need, What};
-use check::types::{EffectId, ParamId};
+use check::types::{CapTy, EffectId, ParamId};
 use elab::name;
 use elab::name::{Name};
 use table::{count, rows};
@@ -219,7 +219,12 @@ pub fn holds(cx: &mut Cx, f: &Follow, u: usize, b: By, l: Admits, out: &mut Aske
             true
         },
         Token(n, _) => backs(cx, f, u, n, l, false, out),
-        Own | Frees(_) | Closure(_) | Other => true,
+        // Whoever runs the closure gives it any that its type allows.
+        Closure(k) => {
+            let Some(t) = f.owned_ty(cx, k) else { return true };
+            does(cx, t).is_some_and(|r| is_within(cx, r, l))
+        },
+        Own | Frees(_) | Other => true,
     }
 }
 
@@ -230,6 +235,14 @@ fn charges(cx: &mut Cx, f: &Follow, u: usize, b: By, l: Admits, out: &mut Asked)
 {
     if let Some(e) = f.effect_by(cx, u, b) && !admits_all(cx, l, e) { return false };
     holds(cx, f, u, b, l, out)
+}
+
+// What the clauses of one that is given for `t` may do, by its bound; `None` where that says nothing.
+pub fn does(cx: &mut Cx, t: CapTy) -> Option<Admits> with Alloc, Panic {
+    let bound = cx.types.bound_of(t.bound);
+    if let Some(row) = bound.row { return Some(row_of(cx, row)) };
+    let ends = cx.types.attrs.at(bound.attrs).iter().any(|a| *a is BoundAttr::Terminates);
+    if ends { Some(TERMINATES) } else { None }
 }
 
 fn installed_holds(
@@ -348,6 +361,8 @@ fn finds(cx: &mut Cx, f: &Follow, u: usize, x: &Extent, out: &mut Asked) -> Buf<
             if x.makes(b) || b is By::Token(_, _) { continue };
             // One whose effect the limit excludes is in the residual by name (R-Residual).
             if let Some(e) = f.effect_by(cx, u, b) && !admits_all(cx, l, e) { continue };
+            // What a closure is given for its own is held to the closure's type where it is run.
+            if b is By::Closure(_) && x.alone { continue };
             out.now = Miss::Uses(b);
             if !holds(cx, f, u, b, l, out) { misses(&mut bad, out.now) };
             // What stands behind the owners in its state is run as they are.
