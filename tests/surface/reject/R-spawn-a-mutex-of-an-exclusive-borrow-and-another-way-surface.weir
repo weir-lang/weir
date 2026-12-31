@@ -1,0 +1,71 @@
+// surface-only R-spawn-a-mutex-of-an-exclusive-borrow-and-another-way-surface ❌ R-Spawn: one code writes under the lock what the `&mut` in a mutex points to, another reaches it past no lock: by its name, by the `&mut` it was reborrowed from, or by an `&mut` beside the mutex
+// Of the two each must go through the mutex (R-Spawn clause 21, decision 17175).
+//~ ERROR R-Spawn @22
+//~ ERROR R-Spawn @35
+//~ ERROR R-Spawn @45
+//~ ERROR R-Spawn @53
+//~ ERROR R-Spawn @56
+//~ ERROR R-Spawn @57
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope, Tasks};
+struct P { v: Int }
+struct Mixed { m: Mutex<&mut P>, q: &mut P }
+fn direct() with Lock, Tasks {
+    let s = P { v: 0 };
+    let m = mutex(&mut s);
+    with Scope(open()) {
+        fork(|| {
+            m.with_lock(|y| {
+                y.v = 5
+            })
+        });
+        let _z = s.v;
+    }
+}
+fn through() with Lock, Tasks {
+    let s = P { v: 0 };
+    let r = &mut s;
+    let m = mutex(&mut *r);
+    with Scope(open()) {
+        fork(|| {
+            m.with_lock(|y| {
+                y.v = 5
+            })
+        });
+        let _z = r.v;
+    }
+}
+fn task() with Lock, Tasks {
+    let s = P { v: 0 };
+    let m = mutex(&mut s);
+    with Scope(open()) {
+        fork(|| {
+            let _z = s.v;
+        });
+        m.with_lock(|y| { y.v = 5 })
+    }
+}
+fn mixed() with Lock, Tasks {
+    let s = P { v: 0 };
+    let u = P { v: 1 };
+    let o = Mixed { m: mutex(&mut s), q: &mut u };
+    with Scope(open()) {
+        fork(|| {
+            o.q.v = 5
+        });
+        o.q.v = 6;
+        o.m.with_lock(|y| {
+            y.v = 5
+        })
+    }
+}
+fn main() with Alloc, Lock, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            direct();
+            through();
+            task();
+            mixed()
+        })
+    }
+}

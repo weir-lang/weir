@@ -3,6 +3,7 @@
 //! built-in writing through one, and an instance's clauses entered.
 
 use super::*;
+use crate::check::gates::one_mutex;
 
 impl Checker<'_> {
     /// A write of `place` (`cause` names it) ends every loan of an overlapping place but the
@@ -319,8 +320,8 @@ impl Checker<'_> {
     /// `keep` and those the payloads hold, and is a write of each parameter the borrow reaches,
     /// a handle's payload being no holder here, or that reaches what it writes (R-Footprint).
     /// A shared borrow of the mutex, or of what leads to it, freezes nothing past the lock, so
-    /// it lives on: what is written is reached through the mutex alone. No lock keeps that
-    /// storage from a task that reaches it by another way (`write_beside`).
+    /// it lives on: what is written is reached through the mutex alone. The lock keeps that
+    /// storage from code beside this that reaches it so too, and from no other (`races`).
     pub(in crate::check) fn lock_ends_loans(
         &mut self,
         ctx: &mut Ctx,
@@ -340,12 +341,12 @@ impl Checker<'_> {
         // Not what only its shared borrows lend, which they freeze.
         let loans = ctx.handed_loans(flow, std::slice::from_ref(&held));
         let frozen = ctx.frozen_storage(&loans);
-        let mut landed = self.mut_reach(ctx, flow, holders.clone());
-        landed.retain(|x| !holders.contains(x) && !frozen.contains(x) && !ctx.loan_marker(*x));
+        let landed: BTreeSet<usize> = behind.difference(&frozen).copied().collect();
         let msg = || {
-            "the body run under the lock writes, through what the payload holds, what a cross-thread child captures".to_string()
+            "the body run under the lock writes, through what the payload holds, what a cross-thread child captures; let the mutex own the value (`mutex(v)`), which any number of tasks may lock, and take it back with `replace` in a last `with_lock`".to_string()
         };
-        self.write_beside(ctx, flow, &landed, cause.1, msg);
+        let by = one_mutex(ctx, holders).map(|m| BTreeSet::from([m]));
+        self.write_beside(ctx, flow, (&landed, by.as_ref()), cause.1, msg);
         if ctx.nodes.loans.is_empty() {
             return;
         }
