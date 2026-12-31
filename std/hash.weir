@@ -279,6 +279,19 @@ const H256: [u32; 8] = [
 // FIPS 180-4 §5.3.1; the last three words are unused.
 const H1: [u32; 8] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0, 0, 0, 0];
 
+// One round of FIPS 180-4 §6.2.2, step 3, `x` its constant and word added. Of the eight working
+// variables a round changes two; the others only take the next one's name, which the caller does
+// by the order of its arguments, eight rounds to a turn.
+fn sha256_round(a: u32, b: u32, c: u32, d: &mut u32, e: u32, f: u32, g: u32, h: &mut u32, x: u32) {
+    // The standard's functions in fewer operations: its Σ1 rotates `e` right by 6, 11 and 25,
+    // and 6 + 5 + 14 is 25; Σ0 rotates `a` by 2, 13 and 22.
+    let s1 = ((e.rotate_right(14) ^ e).rotate_right(5) ^ e).rotate_right(6);
+    let t1 = *h +% s1 +% (g ^ e & (f ^ g)) +% x;
+    let s0 = ((a.rotate_right(9) ^ a).rotate_right(11) ^ a).rotate_right(2);
+    *d +%= t1;
+    *h = t1 +% s0 +% (a & b | c & (a | b));
+}
+
 // FIPS 180-4 §6.2.2, steps 1 to 4, over the block whose first 16 words are `w`'s.
 fn sha256_rounds(h: &mut [u32; 8], w: &mut [u32; 80]) {
     for t in 16..64 {
@@ -296,21 +309,19 @@ fn sha256_rounds(h: &mut [u32; 8], w: &mut [u32; 80]) {
     let f = h[5];
     let g = h[6];
     let k = h[7];
-    for t in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ (!e & g);
-        let t1 = k +% s1 +% ch +% K256[t] +% w[t];
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = s0 +% maj;
-        k = g;
-        g = f;
-        f = e;
-        e = d +% t1;
-        d = c;
-        c = b;
-        b = a;
-        a = t1 +% t2;
+    let t = 0;
+    for _turn in 0..8 {
+        // Never so: it proves the indices.
+        if 56 < t { break };
+        sha256_round(a, b, c, &mut d, e, f, g, &mut k, K256[t] +% w[t]);
+        sha256_round(k, a, b, &mut c, d, e, f, &mut g, K256[t + 1] +% w[t + 1]);
+        sha256_round(g, k, a, &mut b, c, d, e, &mut f, K256[t + 2] +% w[t + 2]);
+        sha256_round(f, g, k, &mut a, b, c, d, &mut e, K256[t + 3] +% w[t + 3]);
+        sha256_round(e, f, g, &mut k, a, b, c, &mut d, K256[t + 4] +% w[t + 4]);
+        sha256_round(d, e, f, &mut g, k, a, b, &mut c, K256[t + 5] +% w[t + 5]);
+        sha256_round(c, d, e, &mut f, g, k, a, &mut b, K256[t + 6] +% w[t + 6]);
+        sha256_round(b, c, d, &mut e, f, g, k, &mut a, K256[t + 7] +% w[t + 7]);
+        t += 8;
     }
     h[0] +%= a;
     h[1] +%= b;
@@ -333,23 +344,17 @@ fn sha1_rounds(h: &mut [u32; 8], w: &mut [u32; 80]) {
     let d = h[3];
     let e = h[4];
     for t in 0..80 {
-        let f = if t < 20 {
-            (b & c) | (!b & d)
-        } else if t < 40 || 60 <= t {
-            b ^ c ^ d
-        } else {
-            (b & c) | (b & d) | (c & d)
-        };
-        let k: u32 = if t < 20 {
-            0x5a827999
+        // `Ch`, `Parity`, `Maj` and `Parity` again, each for twenty rounds.
+        let y = if t < 20 {
+            (d ^ b & (c ^ d)) +% 0x5a827999
         } else if t < 40 {
-            0x6ed9eba1
+            (b ^ c ^ d) +% 0x6ed9eba1
         } else if t < 60 {
-            0x8f1bbcdc
+            (b & c | d & (b | c)) +% 0x8f1bbcdc
         } else {
-            0xca62c1d6
+            (b ^ c ^ d) +% 0xca62c1d6
         };
-        let x = a.rotate_left(5) +% f +% e +% k +% w[t];
+        let x = a.rotate_left(5) +% y +% e +% w[t];
         e = d;
         d = c;
         c = b.rotate_left(30);
@@ -366,6 +371,27 @@ fn sha1_rounds(h: &mut [u32; 8], w: &mut [u32; 80]) {
 /// A SHA-256 computation in progress (FIPS 180-4): `update` it with the message in any number
 /// of pieces, then `finish` for the 32-byte digest. A `copy` value of 112 bytes on the stack:
 /// copying it forks the computation, so a common prefix is hashed once.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::hash::{Sha256, eq_ct, sha256};
+/// use std::hex::{Lower};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let h = Sha256::new();
+///     for piece in [b"a", b"bc"] { h.update(piece) };
+///     let text: Buf<u8> = Buf::new();
+///     Lower.encode(&h.finish(), &mut text);
+///     println(&text);
+///     println(&eq_ct(&h.finish(), &sha256(b"abc")))
+/// }
+///
+/// //> ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+/// //> true
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct Sha256: copy forget {
     md: Md,
 }
@@ -447,6 +473,25 @@ pub fn sha1(b: &[u8]) -> [u8; 20] {
 /// HMAC-SHA-256 of `msg` under `key` (RFC 2104, FIPS 198-1): a key longer than a block (64
 /// bytes) is hashed first, a shorter one zero-padded. Check a received tag with [`eq_ct`],
 /// never `==`. Four or more blocks' compression plus the message's; no allocation.
+///
+/// ```weir
+/// use std::hash::{eq_ct, hmac_sha256};
+/// use std::string::{println};
+///
+/// // Whether `tag` is what the holder of `key` signs `body` with.
+/// fn signed(key: &[u8], body: &[u8], tag: &[u8]) -> Bool {
+///     eq_ct(&hmac_sha256(key, body), tag)
+/// }
+///
+/// fn main() with Stdout {
+///     let tag = hmac_sha256(b"secret", b"amount=5");
+///     println(f"{signed(b"secret", b"amount=5", &tag)} {signed(b"secret", b"amount=9", &tag)}")
+/// }
+///
+/// //> true false
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let k = [0u8; 64];
     if 64 < key.len() {
