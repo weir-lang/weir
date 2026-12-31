@@ -31,12 +31,13 @@
 //! An op's number that is a choice has a name here: the flags `OPEN_…` and the instant
 //! [`NO_DEADLINE`] among them. An address is a *record* of bytes, the same for every op: 0 the
 //! family, 4 or 6; 1 zero; 2 and 3 the port, little-endian; from 4 the address's 4 or 16 octets in
-//! order; and for IPv6 at 20 its scope id, a little-endian `u32`. An operand is at least its
-//! family's length, 8 or 24 bytes, and what follows is not read; one that is no such record is
-//! `EINVAL`.
+//! order; and for IPv6 at 20 its scope id, a little-endian `u32`, which only a link-local address
+//! has. An operand is at least its family's length, 8 or 24 bytes, and what follows is not read; one
+//! that is no such record is `EINVAL`. A socket is of its address's family alone: one on `::` takes
+//! nothing that came by IPv4, whatever the host's settings.
 //!
-//! `ENOSYS` (38) answers what no device does yet: an IPv6 record, [`SHARE_PORT`], `op_bind`,
-//! `op_send_to`, `op_recv_from`, `op_set_option`, `op_get_option` and `op_resolve`.
+//! `ENOSYS` (38) answers what no device does yet: `op_bind`, `op_send_to`, `op_recv_from`,
+//! `op_set_option`, `op_get_option` and `op_resolve`.
 //!
 //! `disk_unsynced`, `disk_settle` and `disk_lose` read and settle what the simulated disk has not
 //! made durable, as a crash or a failed sync would leave it (R-Device clause 13); they take
@@ -209,24 +210,25 @@ pub fn op_accept(fd: &Fd, until: Int) -> Result<Fd, Int>;
 /// connections: `Ok` of the listener, or `Err` of an errno.
 ///
 /// `flags` are 0 or [`SHARE_PORT`]; an address a closed connection still holds is bound all the
-/// same, and an IPv6 listener takes no IPv4 connection. Port 0 binds a port the device picks, which `op_sockname` reads back: the
-/// kernel's on a real backend, the lowest free one from 32768 on the simulated network. A
-/// `backlog` below 1 is `Err(22)` (`EINVAL`). On the simulated network, a one-host network on
-/// `127.0.0.0/8`, an open listener on the same port with the same address, or with either on
-/// `0.0.0.0`, is `Err(98)` (`EADDRINUSE`); a real backend answers the kernel's errno. Runners:
-/// `sys_run`, `slot_submit` (R-Device clause 9). `socket(2)`, `bind(2)` and `listen(2)`, Rust's
-/// `TcpListener::bind`.
+/// same. Port 0 binds a port the device picks, which `op_sockname` reads back: the kernel's on a
+/// real backend, the lowest free one from 32768 on the simulated network. A `backlog` below 1 is
+/// `Err(22)` (`EINVAL`). On the simulated network, a one-host network on `127.0.0.0/8` and `::1`,
+/// an open listener on the same port with the same address, or with either on every address of the
+/// family (`0.0.0.0`, `::`), is `Err(98)` (`EADDRINUSE`) unless both share their port; a real
+/// backend answers the kernel's errno. Runners: `sys_run`, `slot_submit` (R-Device clause 9).
+/// `socket(2)`, `bind(2)` and `listen(2)`, Rust's `TcpListener::bind`.
 #[builtin]
 pub fn op_listen(addr: &[u8], backlog: Int, flags: Int) -> Result<Fd, Int>;
 
 /// Connects to the address of record `addr` over TCP: `Ok` of the connection, or `Err` of an
 /// errno, `ETIMEDOUT` once the clock is at `until` ([`NO_DEADLINE`]) or where the kernel gives up.
 ///
-/// A destination of `0.0.0.0` is `127.0.0.1`, as on Linux, and port 0 is `Err(22)`. On the
-/// simulated network it reaches the open listener on the port bound to the address, or to
-/// `0.0.0.0` when the address is the host's, and is `Err(111)` (`ECONNREFUSED`) when there is none or
-/// its backlog is full; its own end takes `127.0.0.1` and the lowest free port from 32768.
-/// `device-fault` fails it with `Err(104)`. Runners: `sys_run`, `sys_run_in`, `slot_submit`
+/// A destination of `0.0.0.0` is `127.0.0.1` and one of `::` is `::1`, as on Linux, and port 0 is
+/// `Err(22)`. On the simulated network it reaches the open listener on the port bound to the
+/// address, or to every address of its family when it is the host's, and of several that share the
+/// port the one the fewest connections reached; it is `Err(111)` (`ECONNREFUSED`) when there is
+/// none or its backlog is full. Its own end takes `127.0.0.1` or `::1` and the lowest free port from
+/// 32768. `device-fault` fails it with `Err(104)`. Runners: `sys_run`, `sys_run_in`, `slot_submit`
 /// (R-Device clause 9). `socket(2)` and `connect(2)`, Rust's `TcpStream::connect`.
 #[builtin]
 pub fn op_connect(addr: &[u8], until: Int) -> Result<Fd, Int>;

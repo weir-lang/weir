@@ -4,7 +4,8 @@ use std::test::{assert_eq, assert_ok};
 use rt::epoll::{Epoll, open};
 use rt::futex::{Futex};
 use rt::net::{Bells, FileOps, IN, Sockets};
-use rt::op::{Address, Answer, Completion, ECANCELED, ECONNREFUSED, ENOTCONN, ETIMEDOUT, Flight};
+use rt::pile::{address};
+use rt::op::{Answer, Completion, ECANCELED, ECONNREFUSED, ENOTCONN, ETIMEDOUT, Flight};
 use rt::op::{Landed, Lent, Request};
 
 // What the kernel is asked and answers. One descriptor's events at a time, 0 for none.
@@ -48,7 +49,7 @@ handler Wire(w: &World) for Sockets {
     fn send(_fd, from_) {
         from_.len.wrap()
     }
-    fn socket() {
+    fn socket(_family, _kind) {
         9
     }
     fn accept(_fd) {
@@ -58,6 +59,9 @@ handler Wire(w: &World) for Sockets {
         EINPROGRESS
     }
     fn bind(_fd, _to) {
+        0
+    }
+    fn set(_fd, _level, _option, _value) {
         0
     }
     fn listen(_fd, _backlog) {
@@ -147,6 +151,11 @@ impl World {
     }
 }
 
+// A connect to 127.0.0.1 at port 80, by the record that `b` keeps.
+fn dial(b: &Buf<u8>) -> Request {
+    Connect(Lent { at: address(b), len: 8 })
+}
+
 fn read(fd: i32) -> Request {
     Recv { fd, into: Lent { at: 0, len: 8 } }
 }
@@ -229,14 +238,14 @@ fn a_connection_refused_or_given_up_closes_its_socket() with Alloc, Panic {
     with NoFiles;
     with NoBell;
     let (p, landed) = (assert_ok(open(4)), Landed::new());
-    let to = Address::of_sockaddr([0x0100_007F_5000_0002, 0]).expect("an address");
-    p.submit(Flight::new(1, Connect(to)), i64::MAX, &mut landed);
+    let to: Buf<u8> = Buf::from_slice(&[4, 0, 80, 0, 127, 0, 0, 1]);
+    p.submit(Flight::new(1, dial(&to)), i64::MAX, &mut landed);
     w.tell(9, 4);
     p.turn(i64::MAX, &mut landed);
     let refused = Completion::new(1, Answer::failed(ECONNREFUSED));
     assert_eq(all(&mut landed), Buf::from_slice(&[refused]));
     assert_eq(w.closes.load(SeqCst), 1);
-    p.submit(Flight::new(2, Connect(to)), i64::MAX, &mut landed);
+    p.submit(Flight::new(2, dial(&to)), i64::MAX, &mut landed);
     p.cancel(2, &mut landed);
     assert_eq(all(&mut landed), Buf::from_slice(&[cancelled(2)]));
     assert_eq(w.closes.load(SeqCst), 2);
@@ -343,9 +352,9 @@ fn a_deadline_ends_a_wait_and_takes_nothing() with Alloc, Panic {
     assert_eq(all(&mut landed), Buf::new());
     assert_eq(w.now.load(SeqCst) - began, 9 * ms);
     // A connection given up at its deadline closes its socket.
-    let to = Address::of_sockaddr([0x0100_007F_5000_0002, 0]).expect("an address");
     w.failed.store(0, SeqCst);
-    p.submit(Flight::new(9, Connect(to)), began + 10 * ms, &mut landed);
+    let to: Buf<u8> = Buf::from_slice(&[4, 0, 80, 0, 127, 0, 0, 1]);
+    p.submit(Flight::new(9, dial(&to)), began + 10 * ms, &mut landed);
     p.turn(i64::MAX, &mut landed);
     assert_eq(all(&mut landed), Buf::from_slice(&[late(9)]));
     assert_eq(w.closes.load(SeqCst), 1);

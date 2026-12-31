@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* Workers in the pool. A thread takes one (weir_dev_attach) before it first submits or waits. */
 #define WEIR_DEV_MAX_WORKERS 256
@@ -315,25 +316,75 @@ static inline int64_t weir_dev_until(int64_t op, int64_t x, int64_t y) {
   return until < 0 ? 0 : until;
 }
 
-/* The socket address of IP `ip` (host order: 127.0.0.1 is 0x7f000001) and port `port` as one
- * integer, and its two parts. */
-static inline int64_t weir_dev_addr(uint32_t ip, uint16_t port) {
-  return (int64_t)ip << 16 | port;
-}
-static inline uint32_t weir_dev_addr_ip(int64_t a) { return (uint32_t)(a >> 16); }
-static inline uint16_t weir_dev_addr_port(int64_t a) { return (uint16_t)a; }
+/* A socket address: its family (WEIR_DEV_ADDR_IPV4 or _IPV6), its octets in order, IPv4's four
+ * first and zeros after, its port and an IPv6 link-local address's scope id, 0 for any other,
+ * whose scope the kernel does not look at either. */
+typedef struct {
+  uint8_t ip[16];
+  uint32_t scope;
+  uint16_t port;
+  uint8_t family;
+} WeirDevAddr;
 
-/* The address record in `buf`'s `len` bytes, into `*addr` as `weir_dev_addr` packs it: 0, or
- * EINVAL for a family that is none or a record cut short of its family's length. */
-static inline int weir_dev_addr_read(const void *buf, uint64_t len, int64_t *addr) {
+/* The bytes of `a`'s record. */
+static inline uint64_t weir_dev_addr_len(const WeirDevAddr *a) {
+  return a->family == WEIR_DEV_ADDR_IPV6 ? WEIR_DEV_ADDR_LEN_V6 : WEIR_DEV_ADDR_LEN;
+}
+
+/* The bytes of `a`'s address. */
+static inline size_t weir_dev_addr_octets(const WeirDevAddr *a) {
+  return a->family == WEIR_DEV_ADDR_IPV6 ? 16 : WEIR_DEV_ADDR_IP_W;
+}
+
+/* The address record in `buf`'s `len` bytes, into `*a`: 0, or EINVAL for a family that is none or
+ * a record cut short of its family's length. */
+static inline int weir_dev_addr_read(const void *buf, uint64_t len, WeirDevAddr *a) {
   const uint8_t *b = (const uint8_t *)buf;
+  *a = (WeirDevAddr){0};
   if (len < WEIR_DEV_ADDR_LEN || b[1] != 0) return EINVAL;
-  if (b[0] == WEIR_DEV_ADDR_IPV6 && len >= WEIR_DEV_ADDR_LEN_V6) return ENOSYS;
-  if (b[0] != WEIR_DEV_ADDR_IPV4) return EINVAL;
-  const uint8_t *ip = b + WEIR_DEV_ADDR_IP, *port = b + WEIR_DEV_ADDR_PORT;
-  *addr = weir_dev_addr((uint32_t)ip[0] << 24 | (uint32_t)ip[1] << 16 | (uint32_t)ip[2] << 8 | ip[3],
-                        (uint16_t)(port[0] | port[1] << 8));
+  a->family = b[0];
+  if (b[0] != WEIR_DEV_ADDR_IPV4 && b[0] != WEIR_DEV_ADDR_IPV6) return EINVAL;
+  if (len < weir_dev_addr_len(a)) return EINVAL;
+  a->port = (uint16_t)(b[WEIR_DEV_ADDR_PORT] | b[WEIR_DEV_ADDR_PORT + 1] << 8);
+  memcpy(a->ip, b + WEIR_DEV_ADDR_IP, weir_dev_addr_octets(a));
+  if (a->ip[0] == 0xfe && (a->ip[1] & 0xc0) == 0x80 && b[0] == WEIR_DEV_ADDR_IPV6) {
+    for (int i = 0; i < WEIR_DEV_ADDR_SCOPE_W; i++)
+      a->scope |= (uint32_t)b[WEIR_DEV_ADDR_SCOPE + i] << (8 * i);
+  }
   return 0;
+}
+
+/* Writes `a`'s record into `buf`: 0, or ERANGE when its `cap` bytes are short of it. */
+static inline int weir_dev_addr_write(void *buf, uint64_t cap, const WeirDevAddr *a) {
+  uint8_t *b = (uint8_t *)buf;
+  uint64_t n = weir_dev_addr_len(a);
+  if (cap < n) return ERANGE;
+  memset(b, 0, n);
+  weir_dev_put_le(b, WEIR_DEV_ADDR_FAMILY, WEIR_DEV_ADDR_FAMILY_W, a->family);
+  weir_dev_put_le(b, WEIR_DEV_ADDR_PORT, WEIR_DEV_ADDR_PORT_W, a->port);
+  memcpy(b + WEIR_DEV_ADDR_IP, a->ip, weir_dev_addr_octets(a));
+  if (a->family == WEIR_DEV_ADDR_IPV6)
+    weir_dev_put_le(b, WEIR_DEV_ADDR_SCOPE, WEIR_DEV_ADDR_SCOPE_W, a->scope);
+  return 0;
+}
+
+/* Whether `a` is its family's address of no host, `0.0.0.0` or `::`: every address of the host to
+ * a socket bound there, the host itself to what is sent there. */
+static inline int weir_dev_addr_any(const WeirDevAddr *a) {
+  static const uint8_t none[16];
+  return memcmp(a->ip, none, sizeof none) == 0;
+}
+
+/* The host's own address of family `family` at `port`: `127.0.0.1` or `::1`. */
+static inline WeirDevAddr weir_dev_addr_loopback(uint8_t family, uint16_t port) {
+  WeirDevAddr a = {{0}, 0, port, family};
+  if (family == WEIR_DEV_ADDR_IPV6) {
+    a.ip[15] = 1;
+  } else {
+    a.ip[0] = 127;
+    a.ip[3] = 1;
+  }
+  return a;
 }
 
 /* The operand domain of op `op` with operands `x`, `y` and first buffer `buf`, the same on every
@@ -346,18 +397,15 @@ static inline int weir_dev_addr_read(const void *buf, uint64_t len, int64_t *add
  * SHUTDOWN `how` other than 0, 1 or 2 (systems.md §27.2); else 0. */
 static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const void *buf,
                                        uint64_t len) {
-  int64_t addr;
+  WeirDevAddr addr;
   int err;
   switch (op) {
   case WEIR_DEV_LISTEN:
     err = weir_dev_addr_read(buf, len, &addr);
-    if (err) return err;
-    if (x < 1 || (y & ~(int64_t)WEIR_DEV_SHARE_PORT)) return EINVAL;
-    return y ? ENOSYS : 0;
+    return err || x < 1 || (y & ~(int64_t)WEIR_DEV_SHARE_PORT) ? EINVAL : 0;
   case WEIR_DEV_CONNECT:
     err = weir_dev_addr_read(buf, len, &addr);
-    if (err) return err;
-    return weir_dev_addr_port(addr) == 0 ? EINVAL : 0;
+    return err || addr.port == 0 ? EINVAL : 0;
   case WEIR_DEV_OPENAT:
     if (!weir_dev_open_flags_ok(x) || (y & ~(int64_t)WEIR_DEV_MODES)) return EINVAL;
     return x & (WEIR_DEV_O_APPEND | WEIR_DEV_O_NOFOLLOW) || y != 0644 ? ENOSYS : 0;

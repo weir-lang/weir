@@ -4,6 +4,7 @@
 //! and the readiness predicate the scheduler reads (`enabled_on`).
 
 use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::*;
 
@@ -39,41 +40,114 @@ pub(super) struct Ask {
     pub(super) until: Option<i64>,
 }
 
-/// An IPv4 socket address, as the record `op_listen` and `op_connect` take states it. A listen on port 0 takes
-/// the lowest free port from `EPHEMERAL_PORT` (systems.md §27.7), which `op_sockname` reads back.
-#[derive(Clone, Copy)]
+/// A socket address, as an address record states it (`AddrField`). A listen on port 0 takes the
+/// lowest free port from `EPHEMERAL_PORT` (systems.md §27.7), which `op_sockname` reads back.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct SockAddr {
-    pub(super) ip: u32,
+    ip: IpAddr,
+    /// An IPv6 link-local address's scope id; 0 for any other, whose scope Linux does not look at.
+    scope: u32,
     pub(super) port: u16,
 }
 
-/// `0.0.0.0`: every address of the host to a listener, the host itself to a connect.
-const ANY: u32 = 0;
-pub(super) const LOOPBACK: u32 = 0x7f00_0001;
-
 impl SockAddr {
-    /// The address record `b` starts with (`AddrField`): `EINVAL` for a family that is none or a
-    /// record cut short of its family's length.
+    /// The address record `b` starts with: `EINVAL` for a family that is none or a record cut
+    /// short of its family's length.
     pub(super) fn of(b: &[u8]) -> Result<SockAddr, i64> {
+        let port = |b: &[u8]| u16::from_le_bytes([b[2], b[3]]);
         match b {
-            [AddrField::IPV4, 0, p0, p1, i0, i1, i2, i3, ..] => Ok(SockAddr {
-                ip: u32::from_be_bytes([*i0, *i1, *i2, *i3]),
-                port: u16::from_le_bytes([*p0, *p1]),
+            [AddrField::IPV4, 0, _, _, a, b1, c, d, ..] => Ok(SockAddr {
+                ip: Ipv4Addr::new(*a, *b1, *c, *d).into(),
+                scope: 0,
+                port: port(b),
             }),
-            [AddrField::IPV6, 0, ..] if b.len() >= AddrField::LEN_V6 => Err(ENOSYS),
+            [AddrField::IPV6, 0, _, _, rest @ ..] => {
+                let (Some(ip), Some(scope)) = (rest.first_chunk::<16>(), rest.get(16..20)) else {
+                    return Err(EINVAL);
+                };
+                let ip = Ipv6Addr::from(*ip);
+                let scope = scope.iter().rev().fold(0, |s, &o| s << 8 | u32::from(o));
+                Ok(SockAddr {
+                    ip: ip.into(),
+                    scope: if ip.is_unicast_link_local() { scope } else { 0 },
+                    port: port(b),
+                })
+            }
             _ => Err(EINVAL),
         }
     }
 
-    /// Whether the simulated host has the address without a listener bound to it: `127.0.0.0/8`.
-    fn is_loopback(self) -> bool {
-        self.ip >> 24 == 127
+    /// Its record, and how many of the bytes that is.
+    pub(super) fn record(self) -> ([u8; AddrField::LEN_V6], usize) {
+        let mut rec = [0u8; AddrField::LEN_V6];
+        let mut put = |f: AddrField, v: &[u8]| {
+            let at = f.span().0;
+            rec[at..at + v.len()].copy_from_slice(v);
+        };
+        put(AddrField::Port, &self.port.to_le_bytes());
+        let len = match self.ip {
+            IpAddr::V4(ip) => {
+                put(AddrField::Family, &[AddrField::IPV4]);
+                put(AddrField::Ip, &ip.octets());
+                AddrField::LEN
+            }
+            IpAddr::V6(ip) => {
+                put(AddrField::Family, &[AddrField::IPV6]);
+                put(AddrField::Ip, &ip.octets());
+                put(AddrField::Scope, &self.scope.to_le_bytes());
+                AddrField::LEN_V6
+            }
+        };
+        (rec, len)
+    }
+
+    /// The same address at `port`.
+    pub(super) fn at(self, port: u16) -> SockAddr {
+        SockAddr { port, ..self }
+    }
+
+    /// The host's own address of this one's family at `port`, `127.0.0.1` or `::1`: what a
+    /// connect's own end takes.
+    pub(super) fn own(self, port: u16) -> SockAddr {
+        SockAddr {
+            ip: match self.ip {
+                IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+            },
+            scope: 0,
+            port,
+        }
+    }
+
+    /// Where what is sent to it arrives: the host itself for `0.0.0.0` or `::`.
+    pub(super) fn reached(self) -> SockAddr {
+        if self.ip.is_unspecified() {
+            self.own(self.port)
+        } else {
+            self
+        }
+    }
+
+    /// Whether the two are of one family, which a socket is of for good (`IPV6_V6ONLY`).
+    fn is_like(self, a: SockAddr) -> bool {
+        self.ip.is_ipv4() == a.ip.is_ipv4()
+    }
+
+    /// How well a socket bound here serves what is sent to `to` (`reached`): 2 on that address, 1
+    /// on every one of the host, which `to` is one of (`127.0.0.0/8` or `::1`), `None` not.
+    fn serves(self, to: SockAddr) -> Option<u8> {
+        if self == to {
+            return Some(2);
+        }
+        let any = self.ip.is_unspecified() && to.ip.is_loopback();
+        (any && self.is_like(to) && self.port == to.port).then_some(1)
     }
 
     /// Whether a bind of `a` shares this address (`EADDRINUSE` between sockets that may not
-    /// share one): the same port, on the same IP or with either on every address.
+    /// share one): the same port of one family, on the same IP or with either on every address.
     fn overlaps(self, a: SockAddr) -> bool {
-        self.port == a.port && (self.ip == a.ip || self.ip == ANY || a.ip == ANY)
+        let any = self.ip.is_unspecified() || a.ip.is_unspecified();
+        self == a || any && self.is_like(a) && self.port == a.port
     }
 }
 
@@ -107,6 +181,10 @@ pub(super) enum Desc {
 #[derive(Clone)]
 pub(super) struct Listener {
     pub(super) addr: SockAddr,
+    /// Whether it lets others that do too listen on its address (`SHARE_PORT`).
+    shares: bool,
+    /// How many connections reached it.
+    reached: u64,
     state: Listen,
     pub(super) label: i64,
 }
@@ -126,9 +204,11 @@ enum Listen {
 
 impl Listener {
     /// A listener on `addr` queueing at most `backlog` connections, made with `label`.
-    pub(super) fn new(addr: SockAddr, backlog: i64, label: i64) -> Self {
+    pub(super) fn new(addr: SockAddr, shares: bool, backlog: i64, label: i64) -> Self {
         Listener {
             addr,
+            shares,
+            reached: 0,
             state: Listen::On {
                 backlog,
                 pending: VecDeque::new(),
@@ -138,23 +218,22 @@ impl Listener {
     }
 
     /// Whether a listener on `a` would share an address with this one (`EADDRINUSE`): a
-    /// listening one on the same port, on the same address or with either on every address.
-    pub(super) fn overlaps(&self, a: SockAddr) -> bool {
-        matches!(self.state, Listen::On { .. }) && self.addr.overlaps(a)
+    /// listening one whose address overlaps, unless both share theirs (`shares`).
+    pub(super) fn overlaps(&self, a: SockAddr, shares: bool) -> bool {
+        matches!(self.state, Listen::On { .. }) && !(self.shares && shares) && self.addr.overlaps(a)
     }
 
-    /// Whether a connect to `to` reaches this listener: listening, bound to that address, or to
-    /// every address when `to` is one of the host's own.
-    fn serves(&self, to: SockAddr) -> bool {
-        matches!(self.state, Listen::On { .. })
-            && self.addr.port == to.port
-            && (self.addr.ip == to.ip || (self.addr.ip == ANY && to.is_loopback()))
+    /// How well a connect to `to` reaches this listener (`SockAddr::serves`), `None` for one that
+    /// was stopped.
+    fn serves(&self, to: SockAddr) -> Option<u8> {
+        matches!(self.state, Listen::On { .. }).then(|| self.addr.serves(to))?
     }
 
     /// A connection's server half, descriptor `c`, waits to be accepted (`serves` said so).
     pub(super) fn queue(&mut self, c: usize) {
         if let Listen::On { pending, .. } = &mut self.state {
             pending.push_back(c);
+            self.reached += 1;
         }
     }
 
@@ -558,16 +637,18 @@ pub(super) struct OpenFile {
 }
 
 impl<'a, 'p, 't> M<'a, 'p, 't> {
-    /// The open listener a connect to `to` reaches, if any, and whether its backlog is full. At
-    /// most one serves an address (`Listener::overlaps`).
-    pub(super) fn listener_serving(&self, mut to: SockAddr) -> Option<(usize, bool)> {
-        if to.ip == ANY {
-            to.ip = LOOPBACK;
-        }
-        (self.fds.iter().enumerate()).find_map(|(i, d)| match d {
-            Desc::Listener(l) if l.serves(to) => Some((i, l.full())),
-            _ => None,
-        })
+    /// The open listener a connect to `to` (`SockAddr::reached`) reaches, if any, and whether its
+    /// backlog is full. Of those that serve it best, more than one where they share the port, it is
+    /// the one the fewest reached, the oldest of equals; the kernel spreads connections over them
+    /// by a hash.
+    pub(super) fn listener_serving(&self, to: SockAddr) -> Option<(usize, bool)> {
+        (self.fds.iter().enumerate())
+            .filter_map(|(i, d)| match d {
+                Desc::Listener(l) => Some((l.serves(to)?, l, i)),
+                _ => None,
+            })
+            .min_by_key(|(serves, l, _)| (std::cmp::Reverse(*serves), l.reached))
+            .map(|(_, l, i)| (i, l.full()))
     }
 
     /// The lowest port from `EPHEMERAL_PORT` no listener and no connection holds: what a listen
@@ -695,11 +776,8 @@ mod tests {
     /// corpus case fills a backlog or closes a listener with a connection waiting.
     #[test]
     fn a_listener_is_full_at_its_backlog() {
-        let addr = SockAddr {
-            ip: LOOPBACK,
-            port: 8080,
-        };
-        let mut l = Listener::new(addr, 2, -1);
+        let addr = SockAddr::of(&[4, 0, 0x90, 0x1f, 127, 0, 0, 1]).expect("a record");
+        let mut l = Listener::new(addr, false, 2, -1);
         assert!(!l.full() && !l.accepts());
         l.queue(3);
         assert!(!l.full() && l.accepts());
@@ -712,7 +790,7 @@ mod tests {
         assert_eq!(l.close().collect::<Vec<_>>(), [5, 7]);
         assert_eq!(m.shut(Shut::Write).map(Vec::from), Ok(vec![]));
         assert_eq!(m.shut(Shut::Read).map(Vec::from), Ok(vec![5, 7]));
-        assert!(!m.serves(addr) && !m.overlaps(addr) && m.accepts());
+        assert!(m.serves(addr).is_none() && !m.overlaps(addr, false) && m.accepts());
         assert_eq!(m.accept(), Err(EINVAL));
         assert_eq!(m.shut(Shut::Write).map(Vec::from), Err(ENOTCONN));
     }

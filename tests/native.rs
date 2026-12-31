@@ -3594,8 +3594,21 @@ fn cancelled_timeout_unwinds_real_backends() {
     }
 }
 
-/// A wait's `until` (R-Device clause 10) on the real backends, by blocking calls and in flight: what
-/// the simulated device answers for the same programs, which end in no order of the clock's.
+/// An IPv6 record on the real backends answers as on the simulated network, where the host has
+/// `::1`.
+#[test]
+fn ipv6_real_backends() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no `::1` on this host");
+        return;
+    }
+    let bin = Bin::build(include_str!("corpus/accept/A-io-ipv6.w"), O2);
+    run_real_backends(&bin, None, &[], 3, "outcome: value 0\ntrace: \n");
+}
+
+/// A wait's `until` (R-Device clause 10) and a shared port on the real backends, by blocking calls
+/// and in flight: what the simulated device answers for the same programs, which end in no order of
+/// the clock's.
 #[test]
 fn until_real_backends() {
     for (src, want) in [
@@ -3606,6 +3619,10 @@ fn until_real_backends() {
         (
             include_str!("corpus/accept/A-io-until-submit.w"),
             "outcome: value 1121\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-share-port.w"),
+            "outcome: value 0\ntrace: \n",
         ),
         (
             include_str!("corpus/accept/A-io-loopback-until.w"),

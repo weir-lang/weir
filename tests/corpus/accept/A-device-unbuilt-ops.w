@@ -1,4 +1,4 @@
-// corpus.md §5.R.8 A-device-unbuilt-ops ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: an IPv6 address record, a listen that shares its port, a new way to open, make, or rename a file. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags, a mode past `0o777`
+// corpus.md §5.R.8 A-device-unbuilt-ops ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: a new way to open, make, or rename a file. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags, a mode past `0o777`
 // World: the simulated network and tree.
 //~ OUTCOME value 0
 fn made[sy: Sys](r: Result<Fd, Int>) -> Int {
@@ -9,7 +9,6 @@ fn done(r: Result<Unit, Int>) -> Int { match r { Ok(u) => 0, Err(e) => e } }
 fn check(got: Int, want: Int, what: Str) -> Unit { if got == want { () } else { event(what) } }
 fn main[sy: Sys]() -> Int {
     let none = 9223372036854775807;
-    let six = b"\x06\x00\x90\x1f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00";
     let four = b"\x04\x00\x90\x1f\x7f\x00\x00\x01";
     let b: Array[24] u8 = array_repeat(0u8, 24);
     let c: Array[24] u8 = array_repeat(0u8, 24);
@@ -32,8 +31,6 @@ fn main[sy: Sys]() -> Int {
             check(done(sys_run[sy](op_set_option(&d, 1, 1))), 38, "set_option");
             check(match sys_run[sy](op_get_option(&d, 1)) { Ok(v) => 0, Err(e) => e }, 38, "get_option");
             check(count(sys_run[sy](op_resolve(b"localhost", array_view_mut(&mut b)))), 38, "resolve");
-            check(made[sy](sys_run[sy](op_listen(six, 4, 0))), 38, "listen six");
-            check(made[sy](sys_run[sy](op_listen(four, 4, 1))), 38, "listen shared");
             check(made[sy](sys_run[sy](op_listen(four, 4, 2))), 22, "listen flags");
             check(made[sy](sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00", 4, 0))), 22, "listen cut");
             check(made[sy](sys_run[sy](op_listen(b"\x05\x00\x90\x1f\x7f\x00\x00\x01", 4, 0))), 22, "listen family");
