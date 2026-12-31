@@ -306,6 +306,8 @@ In a test:
 |---|---|
 | collections | `std::buf::Buf`, `std::map::HashMap`, `std::btree::BTreeMap` (ordered), `std::set::HashSet`, `std::deque::Deque`, `std::heap::BinaryHeap`; `std::cmp::{min, max, Reverse}` |
 | rows named by a number; each distinct value numbered once | `std::id::{Table, IdMap, BitSet, Interner}` |
+| a graph's cycles, order, reach | `std::graph::Edges` |
+| a value out of a field behind `&mut` | `std::default::take` |
 | flags, `--help`, subcommands | a struct and a line for each option: `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli`; a value of your own type, `FromArg` |
 | stdin | `std::io::{read_line, read_line_within, read_to_end}` |
 | bytes from a socket, a file or a test, by the line, by the count, to the end | a source is a closure, `\|b\| socket.recv(b)`, `\|b\| file.read_next(b, &mut at)`, `\|b\| read_slice(data, &mut at, b)`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
@@ -317,7 +319,7 @@ In a test:
 | logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard`; named values for a program to read, `info_with("served", &[field("status", n), text("path", p)])` |
 | random | `std::rand::{Random, below}`, answered by `XoshiroRandom(Xoshiro::seed(1))` |
 | formats | `std::json`, `std::toml`, `std::wire` (binary), `std::regex`, `std::hash` |
-| tests | `std::test::{assert, assert_eq, assert_ok, assert_err, assert_some, expect_panic}` |
+| tests | `std::test::{assert, assert_eq, assert_ok, assert_err, assert_some, expect_panic}`; arguments, `std::env::GivenEnv` |
 
 ## Looking things up
 
