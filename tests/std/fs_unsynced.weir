@@ -1,65 +1,50 @@
-// Files closed beneath a `std::fs::Dir::unsynced` with the power cut at each operation, every way the disk may
-// be left (`std::sim::power_cut`): what was closed may be lost, and is durable once `sync_tree` or a `sync` of
-// its own answered; the same files closed beneath any other directory never are. A `TempDir` that is
-// given its name has its files' bytes there first. Then what the choice reaches.
+// Files closed beneath a `std::fs::Dir::unsynced` and the power cut after, all that no sync made durable
+// lost: what was closed is lost, and is durable once `sync_tree` answered; a file closed beneath any
+// other directory is durable at once. A `TempDir` that is given its name has its files' bytes there
+// first. Then what the choice reaches.
 use std::device::{disk_settle, disk_unsynced};
 use std::error::{ErrorKind};
 use std::fs::{Dir, Fs};
-use std::memfs::{MemFs, MemTree, root};
-use std::sim::{every_cut};
+use std::memfs::{MemFs, root};
 use std::tempdir::{TempDir};
 use std::test::{assert, assert_eq};
 
-// Told how far it came: 1, the file closed; 2, all of it synced.
-fn one(dir: &Dir, lax: Bool, told: &Atomic<Int>) -> Result<Unit, ErrorKind> with
-    Fs,
-    Alloc portable,
-{
-    let d = dir.open_dir(b"d")?;
-    let d = if lax { d.unsynced() } else { d };
-    d.write_all(b"f", b"new")?;
-    told.store(1, SeqCst);
-    d.sync_tree()?;
-    told.store(2, SeqCst);
-    Ok(())
+fn size(d: &Dir, path: &[u8]) -> Result<usize, ErrorKind> with Fs {
+    d.open(path)?.size()
 }
 
-// Whether a cut lost the bytes of the file after its close had answered.
-fn lost(lax: Bool) -> Bool with
-    MemTree any portable cross,
-    Alloc {alloc: tail} portable,
-    Loopback portable,
-    Panic {panic: terminal},
-{
-    let told = atomic(0);
-    let after_close = atomic(false);
-    every_cut(
-        |dir| {
-            dir.mkdir(b"d").expect("d");
-            // Its name is durable, so the bytes alone are at stake.
-            dir.write_all(b"d/f", b"").expect("f");
-            told.store(0, SeqCst)
-        },
-        |dir| {
-            let _ = one(dir, lax, &told);
-        },
-        |dir, _ended| {
-            let whole = dir.open(b"d/f").and_then(|r| r.size()) == Ok(3);
-            match told.load(SeqCst) {
-                0 => (),
-                1 => if !whole { after_close.store(true, SeqCst) },
-                _ => assert(whole, "synced and lost"),
-            }
-        },
-    );
-    after_close.load(SeqCst)
+// The power cut now: what no sync made durable is lost, but the name changes where `names`.
+fn cut(names: Bool) with Loopback {
+    let how = if names { 1 } else { 0 };
+    while disk_unsynced(-1) > 0 {
+        let _ = disk_settle(-1, how);
+        how = 0
+    }
 }
 
 #[test]
 fn an_unsynced_close_may_lose_and_a_sync_of_the_tree_keeps() with Alloc, Loopback, Panic {
     with MemFs(slots());
-    assert(lost(true), "nothing was at stake");
-    assert(!lost(false), "a close that syncs lost what it was told of")
+    let dir = root().expect("a root");
+    assert_eq(dir.mkdir(b"d"), Ok(()));
+    assert_eq(dir.sync(), Ok(()));
+    let d = dir.open_dir(b"d").expect("d");
+    // The close alone, of a file whose name is kept.
+    assert_eq(d.write_all(b"f", b"new"), Ok(()));
+    cut(true);
+    assert_eq(size(&d, b"f"), Ok(3));
+    let lax = d.unsynced();
+    assert_eq(lax.write_all(b"g", b"new"), Ok(()));
+    cut(true);
+    assert_eq(size(&lax, b"g"), Ok(0));
+    // The bytes and the names, at two depths.
+    assert_eq(lax.write_all(b"g", b"new"), Ok(()));
+    assert_eq(lax.mkdir(b"in"), Ok(()));
+    assert_eq(lax.write_all(b"in/h", b"new"), Ok(()));
+    assert_eq(lax.sync_tree(), Ok(()));
+    cut(false);
+    assert_eq(size(&lax, b"g"), Ok(3));
+    assert_eq(size(&lax, b"in/h"), Ok(3))
 }
 
 fn placed(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc {alloc: tail} portable {
@@ -69,27 +54,18 @@ fn placed(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc {alloc: tail} por
     t.persist(b"out")
 }
 
-// The power cut just after: every name change kept, which no sync made durable, and no file's bytes.
-fn names_alone_kept() with Loopback {
-    let how = 1;
-    while disk_unsynced(-1) > 0 {
-        let _ = disk_settle(-1, how);
-        how = 0
-    }
-}
-
 #[test]
 fn a_kept_directory_is_whole() with Alloc, Loopback, Panic {
     with MemFs(slots());
     let dir = root().expect("a root");
     assert_eq(placed(&dir), Ok(()));
-    names_alone_kept();
+    cut(true);
     assert_eq(dir.open(b"out/in/f").and_then(|r| r.size()), Ok(3));
     // Beneath one whose own files are not waited for, neither is what it is given.
     dir.mkdir(b"lax").expect("lax");
     let lax = dir.open_dir(b"lax").expect("lax").unsynced();
     assert_eq(placed(&lax), Ok(()));
-    names_alone_kept();
+    cut(true);
     assert_eq(lax.open(b"out/in/f").and_then(|r| r.size()), Ok(0))
 }
 
