@@ -1,11 +1,101 @@
 //! The host's calls std has no name for: a rename that refuses a taken name or swaps the two, and
-//! blocks taken for a file before it is as long. rt_dev.c makes the same ones.
+//! blocks taken for a file before it is as long. rt_dev.c makes the same ones. And the directories
+//! a run holds open, which std names by path alone.
 
 use std::fs::{File, TryLockError};
 use std::io::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use super::{EAGAIN, Lock, Rename, errno};
+use super::{EAGAIN, Host, Lock, Rename, errno};
+
+/// A directory of the host's a descriptor holds: that one, wherever a rename puts it and whatever
+/// takes its name.
+#[derive(Clone)]
+pub(in crate::interp) struct HeldDir {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    dir: Arc<File>,
+    /// Where no path names an open directory, its path as it was opened.
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    path: Arc<PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+impl HeldDir {
+    pub(super) fn open(p: &Path) -> Result<HeldDir, i64> {
+        let dir = File::open(p).map_err(|e| errno(&e))?;
+        Ok(HeldDir { dir: Arc::new(dir) })
+    }
+
+    /// A path that is the directory for as long as it is held and, on Darwin, not renamed: made for
+    /// each op.
+    pub(super) fn path(&self) -> Result<PathBuf, i64> {
+        sys::path_of(&self.dir).map_err(|e| errno(&e))
+    }
+
+    pub(super) fn metadata(&self) -> Result<std::fs::Metadata, i64> {
+        self.dir.metadata().map_err(|e| errno(&e))
+    }
+
+    pub(super) fn sync(&self) -> Result<(), i64> {
+        self.dir.sync_all().map_err(|e| errno(&e))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+impl HeldDir {
+    pub(super) fn open(p: &Path) -> Result<HeldDir, i64> {
+        let path = Arc::new(p.to_path_buf());
+        Ok(HeldDir { path })
+    }
+
+    pub(super) fn path(&self) -> Result<PathBuf, i64> {
+        Ok(self.path.to_path_buf())
+    }
+
+    pub(super) fn metadata(&self) -> Result<std::fs::Metadata, i64> {
+        std::fs::metadata(&*self.path).map_err(|e| errno(&e))
+    }
+
+    pub(super) fn sync(&self) -> Result<(), i64> {
+        let d = File::open(&*self.path).map_err(|e| errno(&e))?;
+        d.sync_all().map_err(|e| errno(&e))
+    }
+}
+
+/// The host's directories a run was given, held from its start, as natively: no rename of the
+/// program's makes one of their names lead elsewhere.
+#[derive(Clone, Default)]
+pub(in crate::interp) struct HostDirs {
+    cwd: Option<HeldDir>,
+    /// In `Host::dirs`' order; `None` for one that was not there yet.
+    named: Vec<Option<HeldDir>>,
+}
+
+impl HostDirs {
+    /// None where the run reaches no host, or its files through the overlay.
+    pub(in crate::interp) fn hold(world: Option<&Host>) -> HostDirs {
+        match world {
+            Some(h) if h.overlay.is_none() => HostDirs {
+                cwd: HeldDir::open(&h.cwd).ok(),
+                named: h.dirs.iter().map(|(_, p)| HeldDir::open(p).ok()).collect(),
+            },
+            _ => HostDirs::default(),
+        }
+    }
+
+    pub(super) fn cwd(&self) -> Result<HeldDir, i64> {
+        self.cwd.clone().ok_or(super::ENOENT)
+    }
+
+    /// The `i`th named one, `path` when the run began.
+    pub(super) fn named(&self, i: usize, path: &Path) -> Result<HeldDir, i64> {
+        match &self.named[i] {
+            Some(d) => Ok(d.clone()),
+            None => HeldDir::open(path),
+        }
+    }
+}
 
 /// `f`'s length made `len`, its blocks taken first where `reserve`, so a full disk refuses it
 /// whole.
@@ -76,6 +166,11 @@ mod sys {
         safe fn fallocate(fd: c_int, mode: c_int, at: i64, len: i64) -> c_int;
     }
 
+    /// `/proc`'s link to an open file, which is followed to the file itself and not by its name.
+    pub(super) fn path_of(f: &File) -> Result<PathBuf, Error> {
+        Ok(PathBuf::from(format!("/proc/self/fd/{}/.", f.as_raw_fd())))
+    }
+
     const AT_FDCWD: c_int = -100;
     const NOREPLACE: c_uint = 1;
     const EXCHANGE: c_uint = 2;
@@ -117,6 +212,16 @@ mod sys {
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     }
 
+    /// Where the file is now.
+    pub(super) fn path_of(f: &File) -> Result<PathBuf, Error> {
+        let mut b = [0u8; 1024];
+        // SAFETY: the call writes a path of at most `PATH_MAX`, 1024, its NUL included.
+        done(unsafe { fcntl(f.as_raw_fd(), F_GETPATH, b.as_mut_ptr()) })?;
+        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        Ok(super::super::os_path(&b[..n]).to_path_buf())
+    }
+
+    const F_GETPATH: c_int = 50;
     const SWAP: c_uint = 2;
     const EXCL: c_uint = 4;
     const F_PREALLOCATE: c_int = 42;

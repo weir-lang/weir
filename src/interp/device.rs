@@ -662,7 +662,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let f = self.fd_of(&args[0])?;
                 self.close_fd(f).map(|()| Value::Unit)
             }
-            DeviceOp::Cwd => Ok(self.fs_cwd(loopback)),
+            DeviceOp::Cwd => self.fs_cwd(loopback),
             DeviceOp::Preopen => self.fs_preopen(&args[0], loopback)?,
             DeviceOp::Openat => self.fs_open(&args)?,
             DeviceOp::Mkdirat | DeviceOp::Removeat => self.fs_entry_op(op, &args)?,

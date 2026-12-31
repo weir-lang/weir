@@ -23,6 +23,7 @@ mod host;
 mod lease;
 mod meta;
 use disk::synced;
+pub(super) use host::{HeldDir, HostDirs};
 pub(super) use meta::FIRST_INO;
 use meta::{Meta, host_stat};
 
@@ -206,7 +207,7 @@ fn dots(c: &[u8]) -> bool {
     c == b"." || c == b".."
 }
 
-/// A node of the simulated tree. A removed node (no `links`, `linked` false) stays while descriptors name
+/// A node of the simulated tree. A removed node (no `links`) stays while descriptors name
 /// it; a file's bytes count against the run's memory while it is linked or open, and are kept
 /// while an unsynced name change could link it again. Under the host's overlay a node loaded
 /// from the host keeps the host path its contents come from (`host`) until a path first needs
@@ -231,7 +232,8 @@ pub(super) enum FsNode {
     Dir {
         names: BTreeMap<Vec<u8>, usize>,
         parent: usize,
-        linked: bool,
+        /// As a file's; an exchange taken back gives a directory a name before it loses one.
+        links: usize,
         host: Option<PathBuf>,
         failed: bool,
         meta: Meta,
@@ -269,22 +271,47 @@ pub(super) struct Unsynced {
 /// before, so a crash can take the op back. A creation, `mkdir` and `remove` change one entry,
 /// a `rename` two, which a crash takes back together, two directories moving where it `swaps`
 /// the names. `doomed`: a failed sync of a directory it
-/// changed left it, and no later change shares a directory with it (one would revive it,
+/// changed left it, and no later change stands on it (one would revive it,
 /// `note_names`); no sync makes it durable and every crash takes it back. `by`: the label of the
 /// process whose op made it (`op_by`).
 #[derive(Clone)]
 pub(super) struct NameChange {
     edits: Vec<(usize, Vec<u8>, Option<usize>)>,
     moved: Vec<(usize, usize)>,
+    /// The directories the moved ones went beneath, up to the root.
+    over: Vec<usize>,
     swaps: bool,
     doomed: bool,
     by: i64,
 }
 
 impl NameChange {
-    /// Whether it changed an entry of a directory `ds` holds.
-    fn shares(&self, ds: &[usize]) -> bool {
-        self.edits.iter().any(|e| ds.contains(&e.0))
+    /// Whether it changed an entry of directory `d`.
+    fn changed(&self, d: usize) -> bool {
+        self.edits.iter().any(|e| e.0 == d)
+    }
+
+    /// Whether it stands on change `on`, made before it: they changed entries of one directory, or
+    /// it moved a directory beneath one that `on` moved, which would be beneath itself were `on`
+    /// alone taken back.
+    fn stands_on(&self, on: &NameChange) -> bool {
+        self.edits.iter().any(|e| on.changed(e.0))
+            || on.moved.iter().any(|m| self.over.contains(&m.0))
+    }
+}
+
+/// Marks each change of `cs` that `may` be marked and that stands on a marked one, or under one,
+/// and so on from it.
+fn spread(cs: &[NameChange], marked: &mut [bool], may: impl Fn(&NameChange) -> bool) {
+    let mut todo: Vec<usize> = (0..cs.len()).filter(|&i| marked[i]).collect();
+    while let Some(i) = todo.pop() {
+        for (j, c) in cs.iter().enumerate() {
+            let (later, on) = if i < j { (c, &cs[i]) } else { (&cs[i], c) };
+            if !marked[j] && may(c) && later.stands_on(on) {
+                marked[j] = true;
+                todo.push(j);
+            }
+        }
     }
 }
 
@@ -300,7 +327,7 @@ impl FsNode {
         let dir = |at, host, meta| FsNode::Dir {
             names: BTreeMap::new(),
             parent: at,
-            linked: true,
+            links: 1,
             host,
             failed: false,
             meta,
@@ -450,8 +477,8 @@ fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
 /// same rule, an absolute target or one that leaves `root` being `EXDEV`. A path that ends in a
 /// slash or `.`, an operand's or a link target's, keeps a trailing slash, so the call made on the
 /// result checks it is a directory, as Linux's walk does. A component that does not exist ends
-/// the walk's checks there: the call made on the result reports it.
-fn beneath(root: &Path, parts: &[&[u8]], follow: bool) -> Result<PathBuf, i64> {
+/// the walk's checks there: the call made on the result reports it. `create` is `fs_resolve`'s.
+fn beneath(root: &Path, parts: &[&[u8]], follow: bool, create: bool) -> Result<PathBuf, i64> {
     let mut todo: std::collections::VecDeque<Vec<u8>> = parts.iter().map(|p| p.to_vec()).collect();
     let mut at: Vec<Vec<u8>> = Vec::new();
     let mut links = 0;
@@ -469,13 +496,7 @@ fn beneath(root: &Path, parts: &[&[u8]], follow: bool) -> Result<PathBuf, i64> {
             continue;
         }
         if c == b".." {
-            if !at.is_empty() {
-                match std::fs::metadata(path_of(&at)) {
-                    Ok(m) if m.is_dir() => {}
-                    Ok(_) => return Err(ENOTDIR),
-                    Err(e) => return Err(errno(&e)),
-                }
-            }
+            reached(&path_of(&at))?;
             if at.pop().is_none() {
                 return Err(EXDEV);
             }
@@ -483,6 +504,10 @@ fn beneath(root: &Path, parts: &[&[u8]], follow: bool) -> Result<PathBuf, i64> {
             continue;
         }
         dir_needed = false;
+        if create && !todo.is_empty() && todo.iter().all(Vec::is_empty) {
+            reached(&path_of(&at))?;
+            return Err(EISDIR);
+        }
         let mut p = path_of(&at);
         p.push(os_path(&c));
         let is_link = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
@@ -504,6 +529,15 @@ fn beneath(root: &Path, parts: &[&[u8]], follow: bool) -> Result<PathBuf, i64> {
         }
     }
     Ok(with_slash(path_of(&at), dir_needed))
+}
+
+/// That host path `p` is a directory.
+fn reached(p: &Path) -> Result<(), i64> {
+    match std::fs::metadata(p) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(ENOTDIR),
+        Err(e) => Err(errno(&e)),
+    }
 }
 
 /// `p` with a trailing `/` when the path operand had one, so the host call checks it is a
@@ -529,7 +563,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let f = self.fd_of(v)?;
         Ok(match &self.fds[f] {
             Desc::Dir { node, .. } => Ok(DirRef::Sim(*node)),
-            Desc::HostDir(p) => Ok(DirRef::Host(p.clone())),
+            Desc::HostDir(d) => d.path().map(DirRef::Host),
             _ => Err(ENOTDIR),
         })
     }
@@ -537,13 +571,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// `op_cwd()`: the host's working directory when the run has a host and the op is not the
     /// `Loopback` device's (the overlay's `HOST_ROOT` when the host's files are overlaid), else
     /// the simulated tree's root.
-    pub(super) fn fs_cwd(&mut self, loopback: bool) -> Value<'p> {
+    pub(super) fn fs_cwd(&mut self, loopback: bool) -> Result<Value<'p>, i64> {
         let d = match self.left.world {
             Some(h) if !loopback && h.overlay.is_some() => self.dir_desc(HOST_ROOT),
-            Some(h) if !loopback => Desc::HostDir(h.cwd.clone()),
+            Some(_) if !loopback => Desc::HostDir(self.host_dirs.cwd()?),
             _ => self.dir_desc(0),
         };
-        Value::Fd(self.fds.push(d))
+        Ok(Value::Fd(self.fds.push(d)))
     }
 
     /// Whether simulated node `n` holds a failed sync's error no description has reported.
@@ -576,7 +610,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let d = match self.left.world {
             Some(h) if !loopback => match h.dirs.iter().position(|(n, _)| *n == name) {
                 Some(i) if h.overlay.is_some() => self.dir_desc(preopen_node(i)),
-                Some(i) => Desc::HostDir(h.dirs[i].1.clone()),
+                Some(i) => match self.host_dirs.named(i, &h.dirs[i].1) {
+                    Ok(d) => Desc::HostDir(d),
+                    Err(e) => return Ok(Err(e)),
+                },
                 None => return Ok(Err(ENOENT)),
             },
             _ => return Ok(Err(ENOENT)),
@@ -609,7 +646,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 Kind::Dir => FsNode::Dir {
                     names: BTreeMap::new(),
                     parent: d,
-                    linked: true,
+                    links: 1,
                     host: Some(at),
                     failed: false,
                     meta,
@@ -665,8 +702,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// only when `follow` or a slash follows it: its target replaces it, an absolute one being
     /// `EXDEV`, one ending in `/` reaching a directory, and more than `MAX_LINKS` links `ELOOP`.
     /// A missing last component is `Walked::Absent`, `Walked::AbsentDir` when a slash follows.
-    /// A trailing `/` of the operand is a last empty component (`Split::walk`).
-    fn fs_resolve(&mut self, dir: usize, parts: &[&[u8]], follow: bool) -> Result<Walked, i64> {
+    /// A trailing `/` of the operand is a last empty component (`Split::walk`). To a creation
+    /// (`create`) a last name a slash follows, the operand's or a link's, is `EISDIR` once its
+    /// directory is reached, whatever the name holds (Linux's `open_last_lookups`).
+    fn fs_resolve(
+        &mut self,
+        dir: usize,
+        parts: &[&[u8]],
+        follow: bool,
+        create: bool,
+    ) -> Result<Walked, i64> {
         // The components still to walk, the next one last.
         let mut todo: Vec<Cow<'_, [u8]>> = parts.iter().rev().map(|&p| Cow::Borrowed(p)).collect();
         let mut stack = vec![dir];
@@ -689,6 +734,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         return Err(ENOTDIR);
                     };
                     let last = todo.iter().all(|c| c.is_empty());
+                    if create && last && !todo.is_empty() {
+                        return Err(EISDIR);
+                    }
                     let Some(&n) = names.get(name) else {
                         return match (last, todo.is_empty()) {
                             (true, true) => Ok(Walked::Absent(cur, name.to_vec())),
@@ -727,7 +775,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `fs_resolve`'s node, every link followed; a missing last component is `ENOENT` too.
     fn fs_walk(&mut self, dir: usize, parts: &[&[u8]]) -> Result<usize, i64> {
-        match self.fs_resolve(dir, parts, true)? {
+        match self.fs_resolve(dir, parts, true, false)? {
             Walked::At(n) => Ok(n),
             Walked::Absent(..) | Walked::AbsentDir => Err(ENOENT),
         }
@@ -755,8 +803,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     fn linked(&self, n: usize) -> bool {
         match &self.files[n] {
-            FsNode::Dir { linked, .. } => *linked,
-            FsNode::File { links, .. } | FsNode::Link { links, .. } => *links > 0,
+            FsNode::Dir { links, .. } | FsNode::File { links, .. } | FsNode::Link { links, .. } => {
+                *links > 0
+            }
         }
     }
 
@@ -776,27 +825,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// Gives node `n` one name more (`more`) or one fewer: a file nothing holds open counts
     /// against the run's memory exactly while it has one.
     fn name_node(&mut self, n: usize, more: bool) {
-        let count = |links: &mut usize| {
-            *links = if more { *links + 1 } else { *links - 1 };
-            *links == usize::from(more)
-        };
-        match &mut self.files[n] {
-            FsNode::File {
-                bytes,
-                links,
-                opens,
-                ..
-            } => {
-                let crossed = count(links);
-                if crossed && *opens == 0 {
-                    let k = bytes.len();
-                    self.mem = if more { self.mem + k } else { self.mem - k };
-                }
-            }
-            FsNode::Dir { linked, .. } => *linked = more,
-            FsNode::Link { links, .. } => {
-                count(links);
-            }
+        let node = &mut self.files[n];
+        let (FsNode::File { links, .. } | FsNode::Dir { links, .. } | FsNode::Link { links, .. }) =
+            node;
+        *links = if more { *links + 1 } else { *links - 1 };
+        let crossed = *links == usize::from(more);
+        if crossed
+            && let FsNode::File {
+                bytes, opens: 0, ..
+            } = node
+        {
+            let k = bytes.len();
+            self.mem = if more { self.mem + k } else { self.mem - k };
         }
     }
 
@@ -822,37 +862,47 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// Records an op's name changes as unsynced (systems.md §21.14). The directories they change
     /// are written again, so each doomed change sharing a directory with them, or with one so
     /// revived, is unsynced again: a sync may make it durable, as a later write of a directory
-    /// carries the entries a failed writeback left (decision 5416). So no doomed change shares a
-    /// directory with a later one.
+    /// carries the entries a failed writeback left (decision 5416). So is one that moved a directory
+    /// this op moves another beneath. So no change stands on a doomed one.
     fn note_names(
         &mut self,
         edits: Vec<(usize, Vec<u8>, Option<usize>)>,
         moved: Vec<(usize, usize)>,
         swaps: bool,
     ) {
-        let mut dirs: Vec<usize> = edits.iter().map(|e| e.0).collect();
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for c in &mut self.names_unsynced {
-                if c.doomed && c.shares(&dirs) {
-                    c.doomed = false;
-                    dirs.extend(c.edits.iter().map(|e| e.0));
-                    grew = true;
-                }
+        let mut over = Vec::new();
+        for &(n, _) in &moved {
+            let i = usize::from(edits[0].2 == Some(n));
+            let mut at = edits[i].0;
+            over.push(at);
+            while let Some(up) = self.dir_parent(at)
+                && up != at
+            {
+                at = up;
+                over.push(at);
             }
         }
-        // A revived change's directories are written too, beyond the op's own.
-        for &d in &dirs {
-            self.files.note_write(d);
-        }
-        self.names_unsynced.push(NameChange {
+        let cs = &mut self.names_unsynced;
+        cs.push(NameChange {
             edits,
             moved,
+            over,
             swaps,
             doomed: false,
             by: self.op_by,
         });
+        let mut written = vec![false; cs.len()];
+        written[cs.len() - 1] = true;
+        if cs.iter().any(|c| c.doomed) {
+            spread(cs, &mut written, |c| c.doomed);
+        }
+        for (c, _) in cs.iter_mut().zip(written).filter(|(_, w)| *w) {
+            c.doomed = false;
+            // A revived change's directories are written too, beyond the op's own.
+            for e in &c.edits {
+                self.files.note_write(e.0);
+            }
+        }
     }
 
     /// Takes back name changes `cs`, newest last, which no longer belong to `names_unsynced`:
@@ -981,16 +1031,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     fn sim_open(&mut self, dir: usize, s: &Split<'_>, o: Open) -> Result<Desc, i64> {
-        // A creation's trailing slash is `EISDIR` once its directory is reached, whatever the
-        // name holds (Linux's `open_last_lookups`).
-        if o.create && s.slash {
-            self.parent(dir, s)?;
-            return Err(EISDIR);
-        }
-        let n = match self.fs_resolve(dir, &s.walk(), o.follows())? {
+        let n = match self.fs_resolve(dir, &s.walk(), o.follows(), o.create)? {
             Walked::At(n) => n,
-            Walked::Absent(..) | Walked::AbsentDir if !o.create => return Err(ENOENT),
-            Walked::AbsentDir => return Err(EISDIR),
+            Walked::AbsentDir => return Err(ENOENT),
+            Walked::Absent(..) if !o.create => return Err(ENOENT),
             Walked::Absent(p, _) if !self.linked(p) => return Err(ENOENT),
             Walked::Absent(p, name) => {
                 let meta = self.new_meta(o.mode);
@@ -1093,7 +1137,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let n = self.files.push(FsNode::Dir {
             names: BTreeMap::new(),
             parent: p,
-            linked: true,
+            links: 1,
             host: None,
             failed: false,
             meta,
@@ -1145,7 +1189,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 (DirRef::Sim(d), Some(how)) => self.sim_rename(d, &f, &t, how),
                 (DirRef::Host(root), None) => {
                     // A slash after it follows a last link, which stays beneath the root.
-                    let from = beneath(&root, &f.walk(), false)?;
+                    let from = beneath(&root, &f.walk(), false, false)?;
+                    // A name that is not there is told before a second path that leads nowhere.
+                    std::fs::symlink_metadata(&from).map_err(|e| errno(&e))?;
                     let to = host_entry(&root, &t)?;
                     std::fs::hard_link(from, to).map_err(|e| errno(&e))
                 }
@@ -1157,7 +1203,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// Makes `t` one more name of the file or link `f` names, its last link not followed.
     fn sim_link(&mut self, dir: usize, f: &Split<'_>, t: &Split<'_>) -> Result<(), i64> {
-        let Walked::At(n) = self.fs_resolve(dir, &f.walk(), false)? else {
+        let Walked::At(n) = self.fs_resolve(dir, &f.walk(), false, false)? else {
             return Err(ENOENT);
         };
         let p = self.parent(dir, t)?;
@@ -1170,8 +1216,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if matches!(self.files[n], FsNode::Dir { .. }) {
             return Err(EPERM);
         }
-        // Its record is told from here on by what it holds.
-        self.load_for_record(n)?;
         self.enter(p, t.last.to_vec(), n);
         self.name_node(n, true);
         self.stamp_status(n);
@@ -1210,13 +1254,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.stamp_status(n);
     }
 
-    /// Loads what `n` holds where the host's record says how much, before a change drops that
-    /// record.
-    fn load_for_record(&mut self, n: usize) -> Result<(), i64> {
-        self.load_dir(n)?;
-        self.load_file(n, false)
-    }
-
     /// Swaps entry `f` of directory `fp`, which is `n`, and entry `t` of `tp`, which is `o`.
     fn sim_exchange(
         &mut self,
@@ -1228,17 +1265,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             .filter(|&(x, _)| self.dir_parent(x).is_some())
             .collect();
         let is_dir = |x| moved.iter().any(|m| m.0 == x);
-        if t.slash && !is_dir(o) || f.slash && !is_dir(n) {
-            return Err(ENOTDIR);
-        }
         // Neither moves beneath itself.
         if is_dir(n) && self.is_beneath(tp, n) || is_dir(o) && self.is_beneath(fp, o) {
             return Err(EINVAL);
         }
+        if t.slash && !is_dir(o) || f.slash && !is_dir(n) {
+            return Err(ENOTDIR);
+        }
         if n == o {
             return Ok(());
         }
-        self.load_for_record(o)?;
         let edits = vec![
             (fp, f.last.to_vec(), Some(n)),
             (tp, t.last.to_vec(), Some(o)),
@@ -1259,11 +1295,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         how: Rename,
     ) -> Result<(), i64> {
         let fp = self.parent(dir, f)?;
+        // Both directories are reached before either name is looked up, as Linux does it.
+        let tp = self.parent(dir, t)?;
         let Some(&n) = self.names_of(fp)?.and_then(|m| m.get(f.last)) else {
             return Err(ENOENT);
         };
-        self.load_for_record(n)?;
-        let tp = self.parent(dir, t)?;
         let held = self.names_of(tp)?.and_then(|m| m.get(t.last)).copied();
         match (how, held) {
             (Rename::Fresh, Some(_)) => return Err(EEXIST),
@@ -1272,11 +1308,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             _ => {}
         }
         let is_dir = matches!(self.files[n], FsNode::Dir { .. });
-        if !is_dir && (f.slash || t.slash) {
-            return Err(ENOTDIR);
-        }
         if is_dir && self.is_beneath(tp, n) {
             return Err(EINVAL);
+        }
+        // What it is in is no name to give it.
+        if held.is_some_and(|old| self.is_beneath(fp, old)) {
+            return Err(ENOTEMPTY);
+        }
+        if !is_dir && (f.slash || t.slash) {
+            return Err(ENOTDIR);
         }
         match held {
             Some(old) if old == n => return Ok(()),
@@ -1625,28 +1665,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 }
 
 fn host_open(root: &Path, s: &Split<'_>, o: Open) -> Result<Desc, i64> {
-    if o.create && s.slash {
-        // `sim_open`'s rule: `EISDIR` once the directory is reached.
-        return match std::fs::metadata(beneath(root, &s.lead, true)?) {
-            Ok(m) if m.is_dir() => Err(EISDIR),
-            Ok(_) => Err(ENOTDIR),
-            Err(e) => Err(errno(&e)),
-        };
-    }
-    let mut all = s.lead.clone();
-    all.push(s.last);
-    let base = beneath(root, &all, o.follows() || s.slash)?;
-    let p = with_slash(base.clone(), s.slash);
+    let p = beneath(root, &s.walk(), o.follows(), o.create)?;
     match std::fs::symlink_metadata(&p) {
         // `beneath` followed every other.
         Ok(m) if m.is_symlink() => Err(o.refusal()),
         Ok(_) if o.create && o.excl => Err(EEXIST),
         Ok(m) if m.is_dir() && (o.write || o.map) => Err(EISDIR),
-        Ok(m) if m.is_dir() => Ok(Desc::HostDir(base)),
+        Ok(m) if m.is_dir() => HeldDir::open(&p).map(Desc::HostDir),
         Ok(_) if o.dir => Err(ENOTDIR),
         Ok(_) => host_file(&p, o),
         Err(e) if errno(&e) != ENOENT => Err(errno(&e)),
-        Err(_) if !o.create => Err(ENOENT),
+        // A creation makes no directory, which `.` after a name asks for.
+        Err(_) if !o.create || p.as_os_str().as_encoded_bytes().ends_with(b"/") => Err(ENOENT),
         Err(_) => host_file(&p, o),
     }
 }
@@ -1672,9 +1702,11 @@ fn host_file(p: &Path, o: Open) -> Result<Desc, i64> {
     Ok(o.opened(FileRef::Host(file), o.trunc, false))
 }
 
-/// The host path of entry `s`'s last component, its leading components resolved beneath `root`.
+/// The host path of entry `s`'s last component, its leading components resolved beneath `root` to a
+/// directory that is there.
 fn host_entry(root: &Path, s: &Split<'_>) -> Result<PathBuf, i64> {
-    let mut p = beneath(root, &s.lead, true)?;
+    let mut p = beneath(root, &s.lead, true, false)?;
+    reached(&p)?;
     p.push(os_path(s.last));
     Ok(with_slash(p, s.slash))
 }
@@ -1690,8 +1722,12 @@ fn host_mkdir(root: &Path, s: &Split<'_>, mode: u32) -> Result<(), i64> {
 }
 
 fn host_remove(root: &Path, s: &Split<'_>) -> Result<(), i64> {
-    let p = host_entry(root, s)?;
+    let mut p = beneath(root, &s.lead, true, false)?;
+    p.push(os_path(s.last));
     let m = std::fs::symlink_metadata(&p).map_err(|e| errno(&e))?;
+    if s.slash && !m.is_dir() {
+        return Err(ENOTDIR);
+    }
     let r = if m.is_dir() {
         std::fs::remove_dir(&p)
     } else {
