@@ -367,8 +367,14 @@ impl<'p> Driver<'p> {
         if let Some(units) = decls.units.take() {
             d.check_units(prog, units, only, watch.map(|w| w.progress));
         }
-        // What this run could have reused of units it did not check stays reusable.
-        d.memo.kept = std::mem::take(&mut d.reuse).unchecked(&d.view);
+        // What this run could have reused stays reusable: of units it did not check, and, where
+        // it checked some only, of the others too. The check of the whole program that follows
+        // may reach a unit before what it reads, and so read what this run never published.
+        let reuse = std::mem::take(&mut d.reuse);
+        d.memo.kept = match only {
+            Some(_) => reuse.unused(&d.memo.entries),
+            None => reuse.unchecked(&d.view),
+        };
         let diags = d.finish(decls);
         (d, diags)
     }
@@ -800,12 +806,6 @@ impl<'p> Driver<'p> {
         }
     }
 
-    /// Whether `unit`'s check starts from bounds the rounds settled (`settle_bounds`): the memos
-    /// know a check by what it read, not by those.
-    fn settled(&self, unit: Unit<'p>) -> bool {
-        self.view.floors.contains_key(&unit)
-    }
-
     /// Offers `pool`'s workers the checks queued since the last offer that no earlier check
     /// will stand in for, as far as the published summaries decide (`offered`), over `base`,
     /// this round's view, forked from the driver's at the first; with no pool, forgets them.
@@ -881,15 +881,10 @@ impl<'p> Driver<'p> {
         if let Some(entry) = self.replay_last(id) {
             debug_assert!(!offered, "{}: offered, then replayed", self.insts[id].name);
             self.replayed += 1;
-            if !self.settled(unit) {
-                self.memo.entries.push(Arc::clone(&entry));
-            }
+            self.memo.entries.push(Arc::clone(&entry));
             return entry;
         }
-        let settled = self.settled(unit);
-        let reused = (!settled)
-            .then(|| self.reuse.replay(unit, &mut self.view))
-            .flatten();
+        let reused = self.reuse.replay(unit, &mut self.view);
         let entry = match reused {
             Some(e) => {
                 debug_assert!(!offered, "{}: offered, then reused", self.insts[id].name);
@@ -909,6 +904,8 @@ impl<'p> Driver<'p> {
                 Arc::clone(&e.entry)
             }
             None => {
+                // A certificate says nothing of settled bounds (`Checker::certify`).
+                let settled = !self.view.floor(unit).is_empty();
                 let disk = self
                     .disk
                     .as_mut()
@@ -953,9 +950,7 @@ impl<'p> Driver<'p> {
                 ))
             }
         };
-        if !settled {
-            self.memo.entries.push(Arc::clone(&entry));
-        }
+        self.memo.entries.push(Arc::clone(&entry));
         self.insts[id].last = Some(Arc::clone(&entry));
         entry
     }
