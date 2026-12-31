@@ -38,7 +38,7 @@
 // node slot naming the last entry is found again by its key and re-pointed (one more descent).
 use buf::{Buf, BufIntoIter};
 use clone::{Clone};
-use cmp::{Eq, Ord, Order, Less, Equal, Greater};
+use cmp::{Eq, Ord, OrdView, Order, Less, Equal, Greater};
 use debug::{Debug, DeriveDebug};
 use default::{Default};
 use iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
@@ -999,13 +999,11 @@ impl<K, V> BTreeMap<K, V> {
         ValuesMut { m: self, p }
     }
 
-    // No `Borrow`: Rust's `get<Q>(&self, k: &Q) where K: Borrow<Q> + Ord, Q: Ord` looks a `String`
-    // key up by a `&str`; the hashed maps' `std::cmp::KeyView` orders nothing, so the lookup that
-    // needs no `K` takes the comparison, as `binary_search_by` does (decision 10620s).
     /// The value whose key `f` finds, or `None`: `f(k)` answers how the stored key `k` orders
-    /// against the target, consistently with the map's order (`Less` for a key below it), so
-    /// `m.get_by(|k| k.as_bytes().cmp(&key))` looks a `String` key up by the bytes `key` with
-    /// no `String` made. Rust reaches this with `K: Borrow<Q>`. O(log n) calls of `f`.
+    /// against the target, consistently with the map's order (`Less` for a key below it), as
+    /// `binary_search_by` takes it: for a target that is no key's view, a key's text decoded as
+    /// it is compared. A key's own borrowed form is [`BTreeMap::get_view`]'s. O(log n) calls of
+    /// `f`.
     pub fn get_by(&self, f: fn(&K) -> Order) -> Option<&{self} V> {
         let e = find_by(self, f);
         if e < self.entries.len() {
@@ -1039,6 +1037,53 @@ impl<K, V> BTreeMap<K, V> {
         } else {
             None
         }
+    }
+}
+
+// The lookups by a key's view, each a block of its own for the `OrdView` bound (an inherent method
+// takes no `where` on its impl's parameter).
+impl<K: OrdView, V> BTreeMap<K, V> {
+    /// The value for the key viewed as `q`, or `None`: [`BTreeMap::get`] by the key's borrowed
+    /// form (`std::cmp::OrdView`), so a `BTreeMap<String, V>` is looked up by a `&[u8]`, a `Str`'s
+    /// `as_bytes()` among them, with no `String` made. Rust writes it `m.get(q)`, with
+    /// `K: Borrow<Q>`. O(log n) comparisons.
+    ///
+    /// ```weir
+    /// use std::btree::{BTreeMap};
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let ports: BTreeMap<String, u16> = BTreeMap::new();
+    ///     for (name, port) in [("ssh", 22), ("http", 80)] {
+    ///         ports.insert(String::from_str(name), port);
+    ///     }
+    ///     for w in b"http gopher".split(b' ') { println(f"{w} {ports.get_view(w).copied()}") }
+    /// }
+    ///
+    /// //> http Some(80)
+    /// //> gopher None
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn get_view(&self, q: K::View) -> Option<&{self} V> {
+        self.get_by(|k| k.cmp_view(&q))
+    }
+
+    /// A mutable borrow of the value for the key viewed as `q`, or `None`, as
+    /// [`BTreeMap::get_view`] finds it.
+    pub fn get_mut_view(&mut self, q: K::View) -> Option<&{self} mut V> {
+        self.get_mut_by(|k| k.cmp_view(&q))
+    }
+
+    /// The stored key viewed as `q` and its value, or `None`, as [`BTreeMap::get_view`] finds it.
+    pub fn get_key_value_view(&self, q: K::View) -> Option<(&{self} K, &V)> {
+        self.get_key_value_by(|k| k.cmp_view(&q))
+    }
+
+    /// `true` when the map has an entry for the key viewed as `q`, as [`BTreeMap::get_view`]
+    /// finds it.
+    pub fn contains_view(&self, q: K::View) -> Bool {
+        self.get_view(q).is_some()
     }
 }
 
@@ -1394,6 +1439,27 @@ fn fell<K, V, r>(m: &mut BTreeMap<K, V> in r) with Free in r {
     m.root = NIL;
     m.free = NIL;
     m.height = 0;
+}
+
+impl<K: Ord + OrdView, V> BTreeMap<K, V> {
+    /// Removes the entry of the key viewed as `q` and answers it, key and value, or `None`, as
+    /// [`BTreeMap::get_view`] finds it. O(log n) comparisons.
+    pub fn remove_entry_view(&mut self, q: K::View) -> Option<(K, V)> {
+        let (p, hit) = seek_by(self, |k| k.cmp_view(&q));
+        if !hit { return None };
+        take_at(self, p)
+    }
+}
+
+impl<K: Ord + OrdView + drops {Free}, V, r> BTreeMap<K, V> in r {
+    /// Removes the entry of the key viewed as `q` and answers its value, or `None`:
+    /// [`BTreeMap::remove`] by the key's borrowed form. The stored key is destroyed, hence
+    /// `with Free`.
+    pub fn remove_view(&mut self, q: K::View) -> Option<V> with Free in r {
+        let (k, v) = self.remove_entry_view(q)?;
+        destroy k;
+        Some(v)
+    }
 }
 
 impl<K: drops {Alloc}, V: drops {Alloc}, r> BTreeMap<K, V> in r {

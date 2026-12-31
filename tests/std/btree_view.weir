@@ -1,0 +1,79 @@
+// Lookups of a `BTreeMap` by a key's view: `String` and `Buf<u8>` keys by bytes, a struct key by a
+// tuple of its parts. Each answer is that of the lookup by an owned key, over keys present, absent
+// between them, and past both ends; the removals take the entry out, key and value whole.
+use std::btree::{BTreeMap};
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord, OrdView};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+struct Edition {
+    name: String,
+    number: u32,
+}
+
+impl Eq for Edition = DeriveEq;
+
+impl Ord for Edition = DeriveOrd;
+
+impl OrdView for Edition {
+    type View = (&[u8], u32);
+
+    fn cmp_view(&self, v: &(&[u8], u32)) -> Order {
+        self.name.as_bytes().cmp(&v.0).then(self.number.cmp(&v.1))
+    }
+}
+
+fn text(i: u64) -> String with Alloc {
+    String::from_fmt(f"k{i:03}")
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let m: BTreeMap<String, String> = BTreeMap::new();
+    for t in 0..50u64 {
+        m.insert(text(t * 37 % 50 * 2 + 1), text(t));
+    };
+    for i in 0..101u64 {
+        let k = text(i);
+        let q = k.as_bytes();
+        assert_eq(m.get_view(q).cloned(), m.get(&k).cloned());
+        assert_eq(m.contains_view(q), m.contains_key(&k));
+        assert_eq(
+            m.get_key_value_view(q).map(|e| e.0.clone()),
+            m.get_key_value(&k).map(|e| e.0.clone()),
+        );
+    };
+    for q in ["", "a", "k", "k0010", "z"] {
+        assert(!m.contains_view(q.as_bytes()), "a key the map does not hold")
+    };
+    if let Some(v) = m.get_mut_view(b"k051") { v.push('!') };
+    println(f"{m.get_view(b"k051").cloned()}");
+    println(f"{m.remove_view(b"k051")} {m.remove_view(b"k051")}");
+    println(f"{m.remove_entry_view(b"k049").is_some()} {m.remove_entry_view(b"k050").is_none()}");
+    m.check().expect("a well-formed tree");
+    println(f"{m.len()} left");
+
+    let bytes: BTreeMap<Buf<u8>, Int> = BTreeMap::new();
+    bytes.insert(Buf::from_slice(b"\xff"), 1);
+    bytes.insert(Buf::from_slice(b"a"), 2);
+    println(f"{bytes.get_view(b"\xff").copied()} {bytes.get_view(b"b").copied()}");
+
+    let sizes: BTreeMap<Edition, Int> = BTreeMap::new();
+    for n in 0..9u32 {
+        sizes.insert(Edition { name: String::from_str("weir"), number: n }, Int::from(n));
+    };
+    let name = text(1);
+    sizes.insert(Edition { name: text(1), number: 4 }, 40);
+    println(
+        f"{sizes.get_view((name.as_bytes(), 4)).copied()} {sizes.get_view((b"weir", 4)).copied()} {sizes.get_view((b"weir", 9)).copied()}",
+    )
+}
+
+//> Some(k025!)
+//> Some(k025!) None
+//> true true
+//> 48 left
+//> Some(1) None
+//> Some(40) Some(4) None
+//> outcome: value ()
+//> trace:

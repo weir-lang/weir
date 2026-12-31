@@ -1,7 +1,8 @@
 //! Equality, ordering and hashing: [`Eq`], [`Ord`] and [`Hash`], the traits `std::map` and the
 //! sorted collections bound their keys by, with impls for the integers, `Bool`, `char`, `Unit`,
 //! `Box`, `Option`, `Result`, `Buf`, `Str`, `&[u8]` and [`Order`] itself, and named derives
-//! (`impl Eq for Key = DeriveEq;`) for your own types; [`KeyView`] names a key's borrowed form.
+//! (`impl Eq for Key = DeriveEq;`) for your own types; [`KeyView`] and [`OrdView`] name a key's
+//! borrowed form.
 //!
 //! [`min`], [`max`], [`clamp`], [`min_by`] and [`max_by`] pick between values of a `forget` type
 //! (a scalar, a `Str`, a byte view, a `copy` struct): picking between two values that own memory
@@ -185,6 +186,58 @@ pub trait KeyView {
 
     /// `true` when `v` is a view of `self`.
     fn eq_view(&self, v: &Self::View) -> Bool;
+}
+
+/// A key type's one borrowed form, its `View`, by which `std::btree::BTreeMap` looks keys up with
+/// no key made (`get_view`, `contains_view`, `remove_view`): [`KeyView`] for the ordered
+/// collections, a trait of its own since a key they hold need not hash. `String` and `Buf<u8>` are
+/// viewed as `&[u8]`.
+///
+/// The contract: `k.cmp_view(&v)` answers what `k.cmp(&q)` does for a key `q` that `v` views. An
+/// impl that orders otherwise makes a lookup miss, or answer another key it calls `Equal`; it is
+/// never unsafe.
+///
+/// An edition keyed by its name and number, found by the bytes and the number a request holds:
+///
+/// ```weir
+/// use std::btree::{BTreeMap};
+/// use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord, OrdView};
+/// use std::string::{String};
+///
+/// struct Edition {
+///     name: String,
+///     number: u32,
+/// }
+///
+/// impl Eq for Edition = DeriveEq;
+/// impl Ord for Edition = DeriveOrd;
+///
+/// // The fields in the order `DeriveOrd` compares them.
+/// impl OrdView for Edition {
+///     type View = (&[u8], u32);
+///
+///     fn cmp_view(&self, v: &(&[u8], u32)) -> Order {
+///         self.name.as_bytes().cmp(&v.0).then(self.number.cmp(&v.1))
+///     }
+/// }
+///
+/// fn main() -> Int with Alloc {
+///     let sizes: BTreeMap<Edition, Int> = BTreeMap::new();
+///     sizes.insert(Edition { name: String::from_str("weir"), number: 2 }, 40);
+///     let request: &[u8] = b"weir";
+///     if !sizes.contains_view((request, 1)) { event("no edition 1") };
+///     sizes.get_view((request, 2)).copied() ?? 0
+/// }
+///
+/// //> outcome: value 40
+/// //> trace: no edition 1
+/// ```
+pub trait OrdView {
+    /// The borrowed form a key is looked up by.
+    type View;
+
+    /// How `self` compares to the key `v` is a view of.
+    fn cmp_view(&self, v: &Self::View) -> Order;
 }
 
 /// The smaller of `a` and `b` by [`Ord`], `a` when they are equal (Rust's `std::cmp::min`). For
@@ -964,6 +1017,14 @@ impl KeyView for Buf<u8> {
 
     fn eq_view(&self, v: & &[u8]) -> Bool {
         self.as_bytes() == *v
+    }
+}
+
+impl OrdView for Buf<u8> {
+    type View = &[u8];
+
+    fn cmp_view(&self, v: & &[u8]) -> Order {
+        self.as_bytes().cmp(v)
     }
 }
 

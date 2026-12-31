@@ -574,14 +574,15 @@ fn writes(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, feet: &Buf<Foot
         // What the `&mut`s held there lead to: no loan ends that is held there (clause 15).
         let behind: BitSet<Dep> = BitSet::new();
         // One of them may lead to another.
-        for d in &s.base { behind.union_with(&r.u.behind(cx, &only(d))) };
+        let parts: BitSet<Dep> = BitSet::new();
+        for d in &s.base { behind.union_with(&r.u.behind_whole(cx, &only(d), &mut parts)) };
         // What a call answered may lead there itself, and its loan has that in its base.
         behind.union_with(&s.behind);
         keep.union_with(&r.u.loans_of(&of));
         keep.union_with(&r.u.loans_of(&r.u.contents(&s.base)));
         keep.union_with(&others);
         keep.union_with(&through);
-        r.u.writes(cx, &BitSet::new(), &behind, &keep, e)
+        r.u.writes_past(cx, &behind, &parts, &keep, e)
     };
     // The answer of a view waits with it.
     let waits = if let Built(op) = c.what { lends_on(op) } else { false };
@@ -597,14 +598,7 @@ fn writes_locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) 
         if !may_lock_through(cx, c, (i, a.ty)) { continue };
         r.u.lockers.push((e.line, number(i)));
         let there: BitSet<Dep> = BitSet::new();
-        // A borrow of some elements says by its loan alone what storage they are in.
-        let near = a.reach.clone();
-        for l in &a.reach {
-            if let Some(l) = r.u.loan(l) {
-                near.union_with(&l.at.base);
-            }
-        };
-        for d in &near {
+        for d in &r.u.with_elements(&a.reach) {
             if !r.u.is_storage(d) { continue };
             if types_at(cx, r, d).iter().any(|t| holds_locked(cx, *t)) {
                 there.insert(d);
@@ -613,8 +607,9 @@ fn writes_locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) 
         let keep = r.u.loans_of(&a.of);
         keep.union_with(&r.u.loans_of(&r.u.contents(&there)));
         for b in args { keep.union_with(&r.u.pointed_by(&b.of)) };
-        let behind = r.u.behind(cx, &there);
-        r.u.writes(cx, &BitSet::new(), &behind, &keep, e)
+        let parts: BitSet<Dep> = BitSet::new();
+        let behind = r.u.behind_whole(cx, &there, &mut parts);
+        r.u.writes_past(cx, &behind, &parts, &keep, e)
     }
 }
 
@@ -743,7 +738,7 @@ fn handed(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Ch
         };
         let by = r.u.own_exclusive(&a.reach);
         by.union_with(&lost_parts(cx, r, a.v, a.code));
-        r.u.writes(cx, &by, &a.writes, &keep, e);
+        r.u.writes_under(cx, &by, &a.writes, &keep, e);
         if let Some(b) = a.code {
             // What it captured beside the place it assigns, it ends itself.
             if let Some(d) = ends_own(cx, r, b, &a.reach) {
@@ -978,7 +973,18 @@ pub fn written(
     let b = code ?? {
         if !cx.has_mut(t) { return drawn_by(cx, r, t, of) };
         let first = r.u.frontier(cx, Some(t), Taken::Fresh, of);
-        return r.u.mut_reach(cx, first)
+        // An `&mut` among some elements is written through too, and its loan alone says where they lie.
+        let among: BitSet<Dep> = BitSet::new();
+        for d in &first {
+            if let Some(l) = r.u.loan(d) && l.excl && l.at.part.is_some() {
+                among.union_with(&l.at.storage());
+            }
+        };
+        among.difference_with(&first);
+        first.union_with(&among);
+        let out = r.u.mut_reach(cx, first);
+        out.difference_with(&among);
+        return out
     };
     // A closure writes what it assigns, and through the `&mut`s it captured.
     let first: BitSet<Dep> = BitSet::new();
@@ -1360,29 +1366,31 @@ fn stores_in_one(cx: &mut Cx, r: &mut Run, a: &Arg) with Alloc, Panic {
         _ => false,
     };
     let there: BitSet<Dep> = BitSet::new();
+    // It is given what lies there already, though not what an `&mut` there leads to, which the loan that a call
+    // answered may be of too.
+    let own: BitSet<Dep> = BitSet::new();
     if direct {
         let of = r.live(a.v);
         let s = lent(cx, r, a.v, &of);
-        there.union_with(&s.base)
+        there.union_with(&s.base);
+        own.union_with(&s.base);
+        own.difference_with(&s.behind);
     } else {
-        there.union_with(&all_written(cx, r, a))
+        there.union_with(&all_written(cx, r, a));
     };
-    // It is given what lies there already.
-    let own: BitSet<Dep> = BitSet::new();
     if direct {
-        own.union_with(&there);
         there.union_with(&r.u.behind_handed(cx, &own));
     };
     let of = if let Borrow(_, u) = cx.ty(a.ty) { u } else { a.ty };
     stores_between(cx, r, (&there, &a.reach), &own, (of, direct))
 }
 
-// The storage that code given `a` may write, with that which the elements lie in that `a` holds an `&mut` of.
+// The storage that code given `a` may write, with that which its `&mut`s are of, whose loans alone may say so.
 fn all_written(cx: &mut Cx, r: &mut Run, a: &Arg) -> BitSet<Dep> with Alloc, Panic {
     let out = a.writes.clone();
     for d in &r.u.pointed_by(&a.of) {
         let l = r.u.loan(d) ?? continue;
-        if l.excl && l.at.part.is_some() {
+        if l.excl {
             out.union_with(&l.at.base);
         }
     };
@@ -1439,12 +1447,7 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
     if a.v == NONE || cx.ty(a.ty) is Ty::Fn(_) { return };
     let to: Buf<TyId> = Buf::new();
     for p in &positions(cx, a.ty).list { if p.kind is Lock && cx.borrows(p.ty) { to.push(p.ty) } };
-    let there = a.reach.clone();
-    for d in &a.reach {
-        if let Some(l) = r.u.loan(d) {
-            there.union_with(&l.at.storage());
-        }
-    };
+    let there = r.u.with_elements(&a.reach);
     // A type parameter's value may have one in it, which a trait's op hands out to the code.
     let caps: Buf<InstId> = Buf::new();
     match c.what {
@@ -1511,7 +1514,7 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
         lands(cx, r, &into, Some(t), &gained);
         // The code writes by the `&mut`s that the payload holds too.
         if !cx.has_mut(t) { continue };
-        for d in &r.u.behind(cx, &into) {
+        for d in &r.u.behind_handed(cx, &into) {
             if !r.u.is_storage(d) || r.u.web.what(d) is What::Behind(_) { continue };
             let u = r.u.stood(cx, d) ?? continue;
             if cx.borrows(u) { lands(cx, r, &only(d), Some(u), &gained) }
@@ -1643,6 +1646,7 @@ fn clauses_store(cx: &mut Cx, r: &mut Run, there: &BitSet<Dep>, caps: &Buf<InstI
                 to.union_with(&r.behind(c));
             }
         };
+        to = r.u.with_elements(&to);
         for d in &to {
             for &t in &types_at(cx, r, d) {
                 if !cx.borrows(t) { continue };
@@ -1758,6 +1762,7 @@ fn hands_on(cx: &mut Cx, r: &mut Run, caps: &Buf<InstId>, given: &BitSet<Dep>, b
         // What a field borrows is lent as it is, and no state's.
         let there = r.u.reach(&own);
         there.union_with(&r.behind(i));
+        there = r.u.with_elements(&there);
         for &t in &to {
             let hs = all(&of);
             hs.extend_from_slice(below);
@@ -1895,7 +1900,7 @@ fn answer(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Buf<Held> wi
     match c.what {
         Built(Op::Replace | Op::Clone(_)) => {
             let first = args.first() ?? return Buf::new();
-            out.union_with(&r.u.contents(&first.reach));
+            out.union_with(&r.u.contents(&r.u.with_elements(&first.reach)));
         },
         // A handle has itself what lies past it.
         Built(Op::Gen(Get | Set | Free | Live)) => {
@@ -2030,8 +2035,8 @@ fn borrowed(r: &Run, args: &Buf<Arg>, l: Lends, out: &mut BitSet<Dep>) with Allo
             out.union_with(&args[i].reach);
         };
         if bit(l.inner) {
-            let first = r.u.contents(&args[i].reach);
-            out.union_with(&first);
+            let there = r.u.with_elements(&args[i].reach);
+            out.union_with(&r.u.contents(&there));
         }
     }
 }
@@ -2210,9 +2215,23 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
     if at.part.is_some() {
         // Some elements are all it has of the storage they are in (R-Disjoint clause 1).
         let of = at.storage();
+        // What lies behind an `&mut` there is held as any is.
+        of.difference_with(&at.behind);
         let behind = r.u.contents(&of);
         let hs = r.u.of(d);
-        hs.retain(|h| h.end == LIVE && behind.contains(h.of) && !of.contains(h.of));
+        // Nor does it lose what else it holds, as a struct does that a type parameter stands for: any loan that
+        // it was not taken through, and all that such a one is of.
+        let besides: BitSet<Dep> = BitSet::new();
+        for h in &hs {
+            let x = r.u.loan(h.of) ?? continue;
+            if h.end != LIVE || at.through.contains(h.of) { continue };
+            if !excl::meets(&x.at.storage(), &of) {
+                besides.insert(h.of);
+                besides.union_with(&x.at.storage());
+            }
+        };
+        behind.union_with(&r.u.reach(&besides));
+        hs.retain(|h| { h.end == LIVE && behind.contains(h.of) && !of.contains(h.of) });
         r.u.put(d, hs)
     };
     r.u.holds(d, l)
@@ -2225,6 +2244,9 @@ pub fn installs(cx: &mut Cx, r: &mut Run, i: InstId, vs: Span<ValId>, e: End) wi
     let args = operands(cx, r, &vs);
     meets(cx, r, &args, &caps, e.line);
     clauses_store(cx, r, &handed_over(&args), &caps);
+    for a in &args {
+        if a.v != NONE && a.code.is_none() && holds_locked(cx, a.ty) { r.u.locks(cx, &a.reach) }
+    };
     // Its clauses and its `finally` may store one part of a field in another.
     if let Source::Installed(h) = cx.here.trace.insts[i.0].from && cx.feet.is_state_stored(h) {
         for a in &args {

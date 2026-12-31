@@ -1,0 +1,33 @@
+// surface-only R-region-ref-mutex-handed-out-of-an-element ❌ R-RegionRef: a struct in an array holds a borrow of a mutex in a tracked region, and a callee that is lent the element stores in it a borrow of that region (R-RegionRef clause 3, decision 17149)
+//~ ERROR R-RegionRef @31
+//~ UNCHECKED violation object-liveness
+struct Leaf: destruct {
+    d: u8,
+} drop {
+    event("leaf")
+}
+
+struct Node: destruct {
+    peer: Option<&Leaf>,
+} drop {
+    if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } }
+}
+
+struct W<T> {
+    t: T,
+}
+
+fn go(m: &W<&Mutex<Node>>, l: &Leaf) with Lock {
+    m.t.with_lock(|p| {
+        p.peer = Some(l);
+    })
+}
+
+fn main() with Panic, Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    let k = [W { t: &*o }];
+    go(&k[0], &*b);
+    destroy t
+}

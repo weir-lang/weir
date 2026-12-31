@@ -319,7 +319,8 @@ impl Checker<'_> {
     /// `keep` and those the payloads hold, and is a write of each parameter the borrow reaches,
     /// a handle's payload being no holder here, or that reaches what it writes (R-Footprint).
     /// A shared borrow of the mutex, or of what leads to it, freezes nothing past the lock, so
-    /// it lives on: what is written is reached through the mutex alone.
+    /// it lives on: what is written is reached through the mutex alone. No lock keeps that
+    /// storage from a task that reaches it by another way (`write_beside`).
     pub(in crate::check) fn lock_ends_loans(
         &mut self,
         ctx: &mut Ctx,
@@ -330,7 +331,22 @@ impl Checker<'_> {
     ) {
         let behind = self.behind_mut(ctx, flow, holders);
         ctx.note_reaches_all(&(&behind | &flow.reach(mutex)));
-        if behind.is_empty() || ctx.nodes.loans.is_empty() {
+        if behind.is_empty() {
+            return;
+        }
+        let held: BTreeSet<usize> = (holders.iter())
+            .flat_map(|&h| ctx.held_in(flow, h).into_owned())
+            .collect();
+        // Not what only its shared borrows lend, which they freeze.
+        let loans = ctx.handed_loans(flow, std::slice::from_ref(&held));
+        let frozen = ctx.frozen_storage(&loans);
+        let mut landed = self.mut_reach(ctx, flow, holders.clone());
+        landed.retain(|x| !holders.contains(x) && !frozen.contains(x) && !ctx.loan_marker(*x));
+        let msg = || {
+            "the body run under the lock writes, through what the payload holds, what a cross-thread child captures".to_string()
+        };
+        self.write_beside(ctx, flow, &landed, cause.1, msg);
+        if ctx.nodes.loans.is_empty() {
             return;
         }
         let leads = |l: &usize| {
@@ -343,15 +359,7 @@ impl Checker<'_> {
         let keep: BTreeSet<usize> = (flow.origins.held_loans().filter(leads))
             .chain(keep.iter().copied())
             .collect();
-        let held: BTreeSet<usize> = (holders.iter())
-            .flat_map(|&h| ctx.held_in(flow, h).into_owned())
-            .collect();
-        // Not what only its shared borrows lend, which they freeze.
-        let loans = ctx.handed_loans(flow, std::slice::from_ref(&held));
-        let behind: BTreeSet<usize> = behind
-            .difference(&ctx.frozen_storage(&loans))
-            .copied()
-            .collect();
+        let behind: BTreeSet<usize> = behind.difference(&frozen).copied().collect();
         let mut excl = ctx.exclusive_loans(flow, &held);
         excl.retain(|l| !ctx.nodes.loans[l].base.is_disjoint(&behind));
         let (cause, span) = cause;
