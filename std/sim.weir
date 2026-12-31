@@ -340,13 +340,18 @@ const PREEMPT: Int = 25;
 
 // `wake`'s handover from a task's run to `finally`: `NEVER`, the task did not sleep or yield;
 // `YIELDED`, it yielded; `PREEMPTED`, it was preempted; else the time its sleep ends. No world's
-// clock reads one of the three: a sleep ends after the clock's `start`, which may be negative.
+// clock reads one of the three: it starts at `begins(start)`.
 const NEVER: Int = Int::MIN;
 
 const PREEMPTED: Int = Int::MIN + 1;
 
 // The task yielded, so it is due again now.
 const YIELDED: Int = Int::MIN + 2;
+
+// The time a world asked for `start` starts at: that, or the first after the three marks.
+fn begins(start: Int) -> Int {
+    if start <= YIELDED { YIELDED + 1 } else { start }
+}
 
 // A task that yields until another's sleep ends is always due, so a world's time passes too once
 // this many tasks yielded since it last did, and by how much: the device's turn (core.md §4 *Device
@@ -722,13 +727,27 @@ pub fn world<T: drops {Alloc}>(
         Draws::Seed(seed) => {
             with SimRandom(atomic(seed));
             with Sampled;
-            with World(slots(), atomic(start), atomic(NEVER), atomic(0), &stuck, atomic(false));
+            with World(
+                slots(),
+                atomic(begins(start)),
+                atomic(NEVER),
+                atomic(0),
+                &stuck,
+                atomic(false),
+            );
             out = Some(body())
         },
         _ => {
             with SimRandom(atomic(0));
             with Searched(atomic(budget(draws)), kinds(draws));
-            with World(slots(), atomic(start), atomic(NEVER), atomic(0), &stuck, atomic(false));
+            with World(
+                slots(),
+                atomic(begins(start)),
+                atomic(NEVER),
+                atomic(0),
+                &stuck,
+                atomic(false),
+            );
             out = Some(body())
         },
     };
@@ -1621,7 +1640,7 @@ pub fn net_world<T: drops {Alloc}>(
             with Sampled;
             with NetWorld(
                 slots(),
-                atomic(start),
+                atomic(begins(start)),
                 atomic(NEVER),
                 atomic(0),
                 atomic(0),
@@ -1637,7 +1656,7 @@ pub fn net_world<T: drops {Alloc}>(
             with Searched(atomic(budget(draws)), kinds(draws));
             with NetWorld(
                 slots(),
-                atomic(start),
+                atomic(begins(start)),
                 atomic(NEVER),
                 atomic(0),
                 atomic(0),
@@ -2163,7 +2182,7 @@ fn wipe(dir: &Dir, name: &[u8]) with MemTree any, Alloc portable {
 /// outcome, a failed or short op). What a test checks across boots, what was acknowledged,
 /// lives outside the world, captured by `boot`.
 ///
-/// A log that acknowledges a byte once `sync` has made it durable; with no `sync` two of these seeds
+/// A log that acknowledges a byte once `sync` has made it durable; with no `sync` 2 of these 12 seeds
 /// lose one:
 ///
 /// ```weir
@@ -2172,7 +2191,7 @@ fn wipe(dir: &Dir, name: &[u8]) with MemTree any, Alloc portable {
 /// use std::string::{println};
 ///
 /// // One boot of a log of four bytes: whether it finds at least those acknowledged, then the rest,
-/// // each acknowledged once `sync` has made it durable. With no `sync` one seed in three loses one.
+/// // each acknowledged once `sync` has made it durable. With no `sync` some seeds lose one.
 /// fn boot(acked: &Atomic<usize>) -> Bool with MemTree {
 ///     let Ok(dir) = root() else { return true };
 ///     let Ok(log) = dir.open_or_create(b"log") else { return true };
