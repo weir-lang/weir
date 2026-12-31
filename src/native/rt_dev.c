@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -2553,6 +2554,67 @@ int64_t weir_dev_fs_at(const WeirDevOp *op) {
 }
 
 /* The epoll and kqueue backends run READ_AT and WRITE_AT on the pool too. */
+/* Whether the process gave up what its root does not hold (`weir_dev_confine`): the tables and the
+ * modules that a name is looked up by are out of its reach then. */
+static int confined;
+
+/* The errno of `getaddrinfo`'s answer `r`. */
+static int resolve_err(int r) {
+  switch (r) {
+  case EAI_NONAME:
+#if defined(EAI_NODATA) && EAI_NODATA != EAI_NONAME
+  case EAI_NODATA:
+#endif
+#if defined(EAI_ADDRFAMILY)
+  case EAI_ADDRFAMILY:
+#endif
+    return ENOENT;
+  case EAI_AGAIN: return EAGAIN;
+  case EAI_MEMORY: return ENOMEM;
+  case EAI_SYSTEM: return errno;
+  default: return EIO;
+  }
+}
+
+/* RESOLVE by the system's resolver, which orders the addresses and gives up when it does: the
+ * records in `to`, how many in `*val`. `name` has a NUL behind it. */
+static int resolve(const char *name, uint64_t len, uint8_t *to, uint64_t cap, int64_t *val) {
+  if (confined) return ENOSYS;
+  WeirDevAddr own[2];
+  int n = weir_dev_numeric(name, len, own);
+  if (n < 0) return -n;
+  struct addrinfo want = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM}, *all = NULL;
+  int r = n ? 0 : getaddrinfo(name, NULL, &want, &all);
+  if (r) n = weir_dev_localhost(name, len, own); /* a system that does not know it */
+  if (n) {
+    *val = n;
+    return weir_dev_addrs_write(to, cap, own, n);
+  }
+  if (r) return resolve_err(r);
+  int err = 0;
+  n = 0;
+  for (struct addrinfo *a = all; a && !err; a = a->ai_next) {
+    WeirDevAddr at = {0};
+    if (a->ai_family == AF_INET) {
+      at.family = WEIR_DEV_ADDR_IPV4;
+      memcpy(at.ip, &((const struct sockaddr_in *)(const void *)a->ai_addr)->sin_addr, 4);
+    } else if (a->ai_family == AF_INET6) {
+      const struct sockaddr_in6 *six = (const void *)a->ai_addr;
+      at.family = WEIR_DEV_ADDR_IPV6;
+      memcpy(at.ip, &six->sin6_addr, 16);
+      at.scope = six->sin6_scope_id;
+    } else {
+      continue;
+    }
+    uint64_t used = (uint64_t)n * WEIR_DEV_ADDR_LEN_V6;
+    err = weir_dev_addrs_write(to + used, cap - used, &at, 1);
+    n++;
+  }
+  freeaddrinfo(all);
+  *val = n;
+  return err || n ? err : ENOENT;
+}
+
 int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
   int fd = (int)op->fd;
   int err = 0;
@@ -2608,6 +2670,9 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
     break;
   case WEIR_DEV_SYMLINKAT:
     err = fs_symlink(fd, (char *)op->buf, (size_t)op->len, (char *)op->buf2, (size_t)op->len2);
+    break;
+  case WEIR_DEV_RESOLVE:
+    err = resolve((const char *)op->buf, op->len, (uint8_t *)op->buf2, op->len2, val);
     break;
   case WEIR_DEV_CLOSE:
     err = weir_dev_fs_close(fd, op->y != 0);
@@ -4355,6 +4420,7 @@ static int sc_install(int64_t held) {
 #endif
 
 const char *weir_dev_confine(int64_t held) {
+  confined = 1;
 #if defined(__APPLE__)
   /* The driver refuses `--confine` for macOS too; this answers a binary built anyway. */
   (void)held;

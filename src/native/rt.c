@@ -7046,6 +7046,17 @@ static WeirCompletion device_complete(const WeirPending *p) {
         int err = sim_readlink(p, &v);
         return res_of(err, v);
     }
+    case WEIR_DEV_RESOLVE: {
+        // The network's one host is the program's, `localhost`.
+        WeirDevAddr all[2] = {{0}};
+        int n = weir_dev_numeric((const char *)p->b, (uint64_t)p->len, &all[0]);
+        if (n < 0) return res_err(-n);
+        if (n == 0) {
+            n = weir_dev_localhost((const char *)p->b, (uint64_t)p->len, all);
+            if (n == 0) return res_err(ENOENT);
+        }
+        return res_of(weir_dev_addrs_write((void *)p->b2, (uint64_t)p->len2, all, n), n);
+    }
     case WEIR_DEV_SYMLINKAT:
         return res_of(sim_symlink(p), 0);
     case WEIR_DEV_ACCEPT: {

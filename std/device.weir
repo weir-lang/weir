@@ -36,8 +36,6 @@
 //! that is no such record is `EINVAL`. A socket is of its address's family alone: one on `::` takes
 //! nothing that came by IPv4, whatever the host's settings.
 //!
-//! `ENOSYS` (38) answers what no device does yet: `op_resolve`.
-//!
 //! `disk_unsynced`, `disk_settle` and `disk_lose` read and settle what the simulated disk has not
 //! made durable, as a crash or a failed sync would leave it (R-Device clause 13); they take
 //! `Loopback` and are `std::sim`'s crash and sync-failure faults.
@@ -541,11 +539,17 @@ pub fn op_set_option(s: &Fd, opt: Int, v: Int) -> Result<Unit, Int>;
 pub fn op_get_option(s: &Fd, opt: Int) -> Result<Int, Int>;
 
 /// Looks up the addresses of the host `name` and writes them into `b`, a record of 24 bytes each,
-/// zeros after a shorter one, port 0: `Ok` of how many, or `Err` of an errno (`ENOENT` for no such
-/// name, `EAGAIN` where no server answered, `ERANGE` when they do not all fit).
+/// zeros after a shorter one, port 0, the likeliest to be reached first: `Ok` of how many, or `Err`
+/// of an errno (`ENOENT` for no such name, `EAGAIN` where no server could tell, `ERANGE` when they
+/// do not all fit, `EINVAL` for a zero byte in `name`).
 ///
-/// It may take as long as the system's resolver does, and no request ends it. Runners: `sys_run`,
-/// `slot_submit` (R-Device clause 9). `getaddrinfo(3)`, Rust's `ToSocketAddrs`.
+/// An address as text is its own, in the four numbers of IPv4 or the groups of IPv6; another text
+/// that ends in a number or holds a colon is `ENOENT`. Then the host's own table is read, and then
+/// the servers it names are asked. It may take as long as they do, 10 seconds for each silent one as
+/// a rule, on one of the few threads that the file ops share, and no request ends it. A program
+/// built with `--confine` cannot read the table: `ENOSYS`. The simulated network has one host,
+/// `localhost`, at `::1` and `127.0.0.1`. Runners: `sys_run`, `slot_submit` (R-Device clause 9).
+/// `getaddrinfo(3)`, Rust's `ToSocketAddrs`.
 #[builtin]
 pub fn op_resolve(name: &[u8], b: &mut [u8]) -> Result<usize, Int>;
 

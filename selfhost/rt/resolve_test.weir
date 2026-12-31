@@ -1,0 +1,286 @@
+// The look-up of a name, against name servers, tables and a clock that are the test's: servers that
+// are silent, broken or hostile among them.
+use std::buf::{Buf};
+use std::test::{assert_eq, assert_ok};
+use rt::names::{A, Ip, NOENT, word};
+use rt::op::{EAGAIN};
+use rt::resolve::{Names, resolve};
+
+// What a server does with a question.
+enum Way: copy {
+    // Says nothing, or refuses the datagram.
+    Silent,
+    Refuses,
+    // Has no such name; cannot tell.
+    Unknown,
+    Broken,
+    // Has the name, with this octet last in its address, for both families or IPv4 alone.
+    Has(u8),
+    HasFour(u8),
+    // The same by a stream, a datagram having no room.
+    Large(u8),
+    LargeAndSilent,
+    // Sends first an answer with the wrong number, one to another question and noise, each with an
+    // address of the liar's, then the true one.
+    Lied(u8),
+    // Has it for this name alone, and no other.
+    Only(u8, Str),
+}
+
+struct World {
+    hosts: Str,
+    conf: Str,
+    // Server 10.0.0.1, 10.0.0.2 and 10.0.0.3.
+    ways: [Way; 3],
+    now: i64,
+    drawn: u64,
+    // The questions each was sent, and the sockets open.
+    asked: [usize; 3],
+    open: usize,
+    // A socket's server, whether it is a stream, and what waits there.
+    server: [usize; 256],
+    stream: [Bool; 256],
+    waits: Buf<(i32, Buf<u8>)>,
+    made: usize,
+    // The first datagram's name, the last one's.
+    last: Buf<u8>,
+}
+
+const REFUSED: i64 = -111;
+
+const SECOND: i64 = 1_000_000_000;
+
+fn world(ways: [Way; 3]) -> World with Alloc {
+    World {
+        hosts: "127.0.0.1 localhost\n10.1.1.1 near\n",
+        conf: "nameserver 10.0.0.1\nnameserver 10.0.0.2\nnameserver 10.0.0.3\noptions timeout:1\nsearch lan",
+        ways,
+        now: 0,
+        drawn: 0x5555_1111_2222_3333,
+        asked: [0; 3],
+        open: 0,
+        server: [0; 256],
+        stream: [false; 256],
+        waits: Buf::new(),
+        made: 0,
+        last: Buf::new(),
+    }
+}
+
+fn put(m: &mut Buf<u8>, v: u16) with Alloc {
+    m.extend_from_slice(&[(v >> 8).wrap(), v.wrap()])
+}
+
+// The answer to question `q` with `bits`, and an address that ends in `last` where one is given.
+fn reply(q: &[u8], bits: u16, last: Option<u8>) -> Buf<u8> with Alloc, Panic {
+    let m: Buf<u8> = Buf::from_slice(q);
+    let kind = word(q, q.len() - 4).unwrap();
+    store_be(&mut m[..], 2, bits);
+    if let Some(l) = last {
+        store_be(&mut m[..], 6, 1u16);
+        put(&mut m, 0xC00C);
+        put(&mut m, kind);
+        put(&mut m, 1);
+        put(&mut m, 0);
+        put(&mut m, 60);
+        if kind == A {
+            put(&mut m, 4);
+            m.extend_from_slice(&[10, 9, 9, l])
+        } else {
+            put(&mut m, 16);
+            m.extend_from_slice(&[0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, l])
+        }
+    };
+    m
+}
+
+const OK: u16 = 0x8180;
+
+// The name that question `q` asks for.
+fn named(q: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let name: Buf<u8> = Buf::new();
+    let at = 12usize;
+    while q[at] != 0 {
+        if !name.is_empty() { name.push(b'.') };
+        name.extend_from_slice(&q[at + 1..at + 1 + usize::from(q[at])]);
+        at += 1 + usize::from(q[at])
+    };
+    name
+}
+
+handler Play(mut w: &mut World) for Names with Alloc, Panic {
+    fn file(path, to) {
+        to.extend_from_slice(
+            if path == b"/etc/hosts\0" { self.w.hosts.as_bytes() } else { self.w.conf.as_bytes() },
+        )
+    }
+    fn draw() {
+        self.w.drawn += 0x1_0001;
+        self.w.drawn
+    }
+    fn open(server, kind) {
+        let r = [0u8; 24];
+        server.record(&mut r);
+        // Nothing leads to an address of 9.0.0.0/8.
+        if r[4] == 9 { return -101 };
+        let s = self.w.made;
+        self.w.made += 1;
+        self.w.open += 1;
+        self.w.server[s] = if 0 < r[7] { usize::from(r[7]) - 1 } else { 0 };
+        self.w.stream[s] = kind == 1;
+        s.wrap()
+    }
+    fn send(fd, b, _until) {
+        let s = fd.wrap::<usize>();
+        let i = self.w.server[s] % 3;
+        let q = if self.w.stream[s] { &b[2..] } else { b };
+        if !self.w.stream[s] { self.w.asked[i] += 1 };
+        self.w.last = named(q);
+        let four = word(q, q.len() - 4) == Some(A);
+        let say = |m: Buf<u8>| self.w.waits.push((fd, m));
+        match self.w.ways[i] {
+            Silent | Refuses => (),
+            Unknown => say(reply(q, 0x8183, None)),
+            Broken => say(reply(q, 0x8182, None)),
+            Has(l) => say(reply(q, OK, Some(l))),
+            HasFour(l) => say(reply(q, OK, if four { Some(l) } else { None })),
+            Large(l) => if self.w.stream[s] {
+                let m = reply(q, OK, Some(l));
+                let whole: Buf<u8> = Buf::new();
+                put(&mut whole, m.len().wrap());
+                whole.extend_from_slice(&m);
+                say(whole)
+            } else {
+                say(reply(q, OK | 0x0200, None))
+            },
+            LargeAndSilent => if !self.w.stream[s] { say(reply(q, OK | 0x0200, None)) },
+            Lied(l) => {
+                let other = reply(q, OK, Some(66));
+                other[0] ^= 0x40;
+                say(other);
+                let of = reply(q, OK, Some(66));
+                of[13] ^= 1;
+                say(of);
+                say(Buf::from_slice(b"noise"));
+                say(Buf::new());
+                say(reply(q, OK, Some(l)))
+            },
+            Only(l, name) => if &self.w.last[..] == name.as_bytes() {
+                say(reply(q, OK, Some(l)))
+            } else {
+                say(reply(q, 0x8183, None))
+            },
+        };
+        b.len().wrap()
+    }
+    // A stream gives a byte at a time.
+    fn recv(fd, to, until) {
+        let s = fd.wrap::<usize>();
+        let Some(i) = self.w.waits.iter().position(|x| x.0 == fd) else {
+            if self.w.ways[self.w.server[s] % 3] is Refuses { return REFUSED };
+            self.w.now = self.w.now.max(until);
+            return -11
+        };
+        if self.w.stream[s] {
+            to[0] = self.w.waits[i].1.remove(0);
+            if self.w.waits[i].1.is_empty() {
+                self.w.waits.remove(i);
+            };
+            return 1
+        };
+        let (_, m) = self.w.waits.remove(i);
+        let n = m.len().min(to.len());
+        for j in 0..n { to[j] = m[j] };
+        n.wrap()
+    }
+    fn close(_fd) {
+        self.w.open -= 1
+    }
+    fn now() {
+        self.w.now
+    }
+}
+
+// The addresses of `name` in `w`, by what each ends in, IPv6's from 1000 on.
+fn found(w: &mut World, name: &[u8]) -> Result<Buf<i32>, i32> with Alloc, Panic {
+    let all: Buf<Ip> = Buf::new();
+    let r = {
+        with Play(&mut *w);
+        resolve(name, &mut all)
+    };
+    // Whatever became of it, no socket stays open.
+    assert_eq(w.open, 0);
+    r?;
+    let out: Buf<i32> = Buf::new();
+    for r in &all {
+        out.push(if r.0[0] == 4 { i32::from(r.0[7]) } else { 1000 + i32::from(r.0[19]) })
+    };
+    Ok(out)
+}
+
+fn is(ways: [Way; 3], name: &[u8], want: &[i32]) with Alloc, Panic {
+    let w = world(ways);
+    let got = assert_ok(found(&mut w, name));
+    assert_eq(&got[..] == want, true)
+}
+
+#[test]
+fn a_name_is_looked_for_in_the_tables_first() with Alloc, Panic {
+    let ways = [Has(1), Has(2), Has(3)];
+    is(ways, b"near", &[1]);
+    is(ways, b"NEAR.", &[1]);
+    is(ways, b"localhost", &[1]);
+    is(ways, b"a.localhost", &[1001, 1]);
+    is(ways, b"::7", &[1007]);
+    let w = world(ways);
+    assert_eq(found(&mut w, b"1.2.3") is Err(NOENT), true);
+    assert_eq(found(&mut w, b"") is Err(NOENT), true);
+    assert_eq(w.asked[0], 0);
+    // IPv6 comes before IPv4.
+    is(ways, b"far.org", &[1001, 1]);
+    is([HasFour(1), Has(2), Has(3)], b"far.org", &[1])
+}
+
+#[test]
+fn the_next_server_is_asked_where_one_cannot_tell() with Alloc, Panic {
+    is([Silent, Has(2), Has(3)], b"far.org", &[1002, 2]);
+    is([Refuses, Broken, Has(3)], b"far.org", &[1003, 3]);
+    is([LargeAndSilent, Has(2), Has(3)], b"far.org", &[1002, 2]);
+    is([Large(1), Has(2), Has(3)], b"far.org", &[1001, 1]);
+    // One that says there is no such name is believed.
+    let w = world([Unknown, Has(2), Has(3)]);
+    assert_eq(found(&mut w, b"far.org") is Err(NOENT), true);
+    assert_eq(w.asked[1], 0);
+    // Every one is asked twice, for a second each and both families.
+    let w = world([Silent, Silent, Silent]);
+    w.conf = "nameserver 10.0.0.1\nnameserver 10.0.0.2\nnameserver 10.0.0.3\noptions timeout:1";
+    assert_eq(found(&mut w, b"far.org") is Err(EAGAIN), true);
+    assert_eq(w.now, 6 * SECOND);
+    for n in &w.asked { assert_eq(*n, 4) }
+}
+
+#[test]
+fn what_another_says_is_not_heard() with Alloc, Panic {
+    is([Lied(1), Has(2), Has(3)], b"far.org", &[1001, 1])
+}
+
+#[test]
+fn a_short_name_is_looked_for_under_the_domains_first() with Alloc, Panic {
+    let only = |name: Str| [Only(1, name), Broken, Broken];
+    is(only("box.lan"), b"box", &[1001, 1]);
+    is(only("box"), b"box", &[1001, 1]);
+    is(only("a.b.lan"), b"a.b", &[1001, 1]);
+    let w = world(only("box.lan"));
+    assert_eq(found(&mut w, b"box.") is Err(NOENT), true);
+    assert_eq(&w.last[..] == b"box", true);
+    // A name no question has room for is no host's.
+    assert_eq(found(&mut w, b"a..b") is Err(NOENT), true)
+}
+
+#[test]
+fn an_address_nothing_leads_to_comes_last() with Alloc, Panic {
+    let w = world([Silent, Silent, Silent]);
+    w.hosts = "9.0.0.1 many\n10.0.0.2 many\nfd00::3 many\n2001:db8::4 many\n10.0.0.5 many";
+    let got = assert_ok(found(&mut w, b"many"));
+    assert_eq(&got[..] == &[1004i32, 2, 5, 1003, 1][..], true)
+}

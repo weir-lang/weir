@@ -11011,8 +11011,6 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
 
-**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38). An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
-
 **A-disk-close-clean-descriptor** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree (§4 *Device disk*): a close syncs only a descriptor written through since its last successful sync, so closing a clean descriptor of a file leaves another descriptor's writes to it unsynced, as natively, where no `fdatasync` runs; one path
 
 **A-disk-close-failed-sync** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree: a close syncs a descriptor written through since its last successful sync, and that sync, as any, leaves what a failed sync doomed unsynced, so a crash still takes it back; a close after a crash took the writes back has nothing left to make durable; one path
@@ -11077,7 +11075,11 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-ipv6** ✅ An address record of family 6 (24 bytes: its port, its 16 octets, its scope) goes wherever one does: a listener on `::1` is reached there and at `::`, each end's `op_sockname` is a record of 24 bytes, one it does not fit in `ERANGE` (34). The families are apart: a connect to the port at `127.0.0.1` is refused (111), and `::` and `0.0.0.0` listen on one port side by side. A record cut short is `EINVAL` (22)
 
+**A-io-listen-domain** ✅ `op_listen` of unknown flags, of an address record of no family or of one cut short is `EINVAL` (22), and no socket is made
+
 **A-io-options** ✅ `op_set_option` and `op_get_option` name a socket's options by numbers of their own: no delay (1), keep-alive (2, idle seconds, 0 off), the receive and send buffers (3, 4, bytes) and broadcast (5). What is set is what is read, an accepted connection has its listener's, another option or a value none takes is `EINVAL` (22), broadcast, which a stream has not, `EOPNOTSUPP` (95), and a directory `ENOTSOCK` (88)
+
+**A-io-resolve** ✅ `op_resolve` writes a host's addresses, 24 bytes each at port 0, and answers how many. An address as text is its own; `localhost` has at least one, a loopback; what looks like an address and is none has no host (2), a name with a NUL in it is `EINVAL` (22), and one record's room is too little for two and none for one (34)
 
 **A-io-share-port** ✅ `op_listen` with `SHARE_PORT` (1) takes an address that others hold with it, and connections spread over them: of 16 each listener accepts some and together all. One listener that does not share, first or second, keeps the address to itself (`EADDRINUSE`, 98)
 
