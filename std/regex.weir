@@ -5,6 +5,40 @@
 //! and `*`, `+`, `?` and `{n,m}` are greedy unless written lazy. The search never backtracks:
 //! it is linear in the haystack for a given pattern.
 //!
+//! A pattern is compiled once, `Regex::new`, and searched with beside a cache, which holds what
+//! the searches write. A `\` of the pattern is `\\` in a literal, `b"\\d+"`:
+//!
+//! ```weir
+//! use std::regex::{Matches, Regex};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Panic, Stdout {
+//!     let re = Regex::new(b"([a-z]+)=([0-9]+)").expect("a pattern");
+//!     let cache = re.cache();
+//!     let text = b"width=80 height=24";
+//!     if let Some(m) = re.find(&mut cache, text) { println(f"{m:?} {m.as_bytes(text)}") };
+//!     let groups = re.capture_locations();
+//!     let it = Matches::new();
+//!     while it.next_captures(&re, &mut cache, text, &mut groups).is_some() {
+//!         let (Some(k), Some(v)) = (groups.get_match(1), groups.get_match(2)) else { continue };
+//!         println(f"{k.as_bytes(text)} is {v.as_bytes(text)}")
+//!     };
+//!     // The error of a pattern a user typed says where it is wrong.
+//!     let typed = b"[a-z";
+//!     if let Err(e) = Regex::new(typed) { println(&e.show(typed)) }
+//! }
+//!
+//! //> Match(0..8) width=80
+//! //> width is 80
+//! //> height is 24
+//! //> regex parse error:
+//! //>     [a-z
+//! //>     ^
+//! //> error: unclosed character class
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
 //! A haystack is any bytes, UTF-8 or not, and every offset a search answers is a byte offset.
 //! Unicode classes (`.`, `\w`, `\p{Greek}`, a literal `é`) match only well-formed UTF-8, so a
 //! byte that starts no sequence matches none of them; under `(?-u)` a class is over bytes, and
@@ -37,17 +71,27 @@
 //! taken to keep what it is handed; [`CaptureLocations`] holds offsets, and the haystack and
 //! group names are passed where needed; `shortest_match` answers the earliest end the search
 //! sees, where the crate's depends on which of its engines runs; the DFA caches have a fixed
-//! size, so a pattern whose DFA needs more states than they hold runs on the Pike VM. A pattern
-//! is bytes and must be UTF-8; replacements append to a buffer the caller hands in.
+//! size, so a pattern whose DFA needs more states than they hold runs on the Pike VM; a pattern
+//! of thousands of groups is refused ([`ErrorKind::CompiledTooBig`]) where the crate's caches
+//! would take gigabytes; a group under `{0}` is counted, and never matches, where the crate
+//! forgets it. A pattern is bytes and must be UTF-8; replacements append to a buffer the caller
+//! hands in.
+//!
+//! A pattern from a stranger is safe to compile and to search with: what it takes is bounded by
+//! the pattern's length, [`SIZE_LIMIT`] and the haystack's, and nothing panics. Bound the
+//! pattern's length too, as compiling takes up to a millisecond for each class of a few bytes
+//! (`[\pL&&\w]`). One search is linear in the haystack; a walk over all its matches is a search
+//! for each, which a pattern that must read to the end of the haystack to rule a longer match out
+//! (`.*[^A-Z]|[A-Z]` over capitals) makes quadratic.
 use buf::{Buf};
 use bytes::{find, find_byte, is_ascii_alphanumeric, range};
 use char::{};
 use clone::{Clone, DeriveClone};
-use cmp::{Eq};
-use debug::{Debug};
+use cmp::{DeriveEq, Eq};
+use debug::{Debug, DeriveDebug};
 use num::{};
 use option::{};
-use string::{String, Display, Fmt, put_str, put_utf8_lossy};
+use string::{Display, Fmt, put_char, put_str, put_utf8_lossy};
 use unicode::{is_alphabetic, is_alphanumeric, is_whitespace};
 use ucd::{Class, ClassError, class, class_by_value, fold_orbit, fold_overlaps, is_word_char, next_folded, perl_digit, perl_space, perl_word};
 use scan;
@@ -58,78 +102,113 @@ use utf8::{char_at, valid_up_to};
 // ── Errors ──────────────────────────────────────────────────────────────────────────────────
 
 /// What kind of error [`Regex::new`] met (the regex crate's `Error` variants).
-pub enum ErrorKind: copy {
+pub enum ErrorKind: copy forget {
     /// The pattern is not valid syntax, names a class that does not exist, or is not UTF-8.
     Syntax,
-    /// The compiled program would exceed this many bytes ([`SIZE_LIMIT`]).
+    /// The compiled program would exceed this many bytes ([`SIZE_LIMIT`]), or its groups are so
+    /// many that a [`Cache`] would set aside more than 1 GiB for where they match.
     CompiledTooBig(usize),
 }
 
-impl Eq for ErrorKind {
-    fn eq(&self, other: &ErrorKind) -> Bool {
-        match (*self, *other) {
-            (Syntax, Syntax) => true,
-            (CompiledTooBig(a), CompiledTooBig(b)) => a == b,
-            _ => false,
-        }
-    }
-}
+impl Eq for ErrorKind = DeriveEq;
 
-/// A pattern that did not compile: its kind and the regex crate's message, which `Display`
-/// writes: `regex parse error:`, the pattern, a `^` under the culprit and the reason, or
-/// `Compiled regex exceeds size limit of 10485760 bytes.`.
-pub struct Error {
-    kind: ErrorKind,
-    msg: String,
+impl Debug for ErrorKind = DeriveDebug;
+
+/// Why a pattern did not compile, and where: `Display` writes the regex crate's reason and the
+/// place, `unclosed character class at line 1 column 4`, and [`Error::show`] the crate's whole
+/// message, which quotes the pattern. It owns nothing, so a result of it is taken by `expect` or
+/// `ok`, and `?` puts it in a variant of a program's own error, `from Pattern(regex::Error)`.
+pub struct Error: copy forget {
+    kind: ErrKind,
+    span: Span,
+    // The earlier place a duplicate repeats.
+    aux: Option<Span>,
 }
 
 impl Error {
     /// The kind of error.
     pub fn kind(&self) -> ErrorKind {
-        self.kind
+        if let TooBig = self.kind { CompiledTooBig(SIZE_LIMIT) } else { Syntax }
     }
 
-    /// The message, as `Display` writes it.
-    pub fn message(&self) -> &[u8] {
-        self.msg.as_bytes()
+    /// The line of the pattern the fault is in, from 1; 0 when it has no place, the pattern being
+    /// too big.
+    pub fn line(&self) -> usize {
+        self.span.start.line
+    }
+
+    /// The column of the fault's first character, from 1, in characters as the crate's message
+    /// counts them; 0 when it has no place.
+    pub fn column(&self) -> usize {
+        self.span.start.column
+    }
+
+    /// The error beside `pattern`, the one that did not compile, as a value to print: the regex
+    /// crate's message word for word, `regex parse error:`, the pattern, a `^` under the culprit
+    /// and the reason, or `Compiled regex exceeds size limit of 10485760 bytes.`.
+    ///
+    /// ```weir
+    /// use std::regex::{Regex};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let typed = b"[0-9]+(";
+    ///     if let Err(e) = Regex::new(typed) {
+    ///         println(&e);
+    ///         println(&e.show(typed))
+    ///     }
+    /// }
+    ///
+    /// //> unclosed group at line 1 column 7
+    /// //> regex parse error:
+    /// //>     [0-9]+(
+    /// //>           ^
+    /// //> error: unclosed group
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn show(self, pattern: &[u8]) -> Shown {
+        Shown { e: self, pat: pattern }
     }
 }
 
 impl Display for Error {
     fn fmt(&self) with Fmt {
-        put_utf8_lossy(self.msg.as_bytes())
-    }
-}
-
-impl Debug for Error {
-    /// The regex crate's `Debug`: `Syntax(`, the message between two rules of `~`, `)`; or
-    /// `CompiledTooBig(10485760)`.
-    fn debug(&self) with Fmt {
-        match self.kind {
-            Syntax => {
-                put_str("Syntax(\n");
-                put_rule();
-                put_str("\n");
-                put_utf8_lossy(self.msg.as_bytes());
-                put_str("\n");
-                put_rule();
-                put_str("\n)")
-            },
-            CompiledTooBig(n) => {
-                put_str("CompiledTooBig(");
-                n.fmt();
-                put_str(")")
-            },
+        put_reason(self.kind);
+        if self.line() != 0 {
+            put_str(" at line ");
+            self.line().fmt();
+            put_str(" column ");
+            self.column().fmt()
         }
     }
 }
 
-fn put_rule() with Fmt {
-    put_str("~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~")
+/// As `std::json`'s: `Error("unclosed group", line: 1, column: 7)`.
+impl Debug for Error {
+    fn debug(&self) with Fmt {
+        put_str("Error(\"");
+        put_reason(self.kind);
+        put_str("\", line: ");
+        self.line().fmt();
+        put_str(", column: ");
+        self.column().fmt();
+        put_str(")")
+    }
+}
+
+/// An [`Error`] beside its pattern, made by [`Error::show`].
+pub struct Shown: copy forget {
+    e: Error,
+    pat: &[u8],
 }
 
 /// The regex crate's default `size_limit`: 10 MiB of compiled program.
 pub const SIZE_LIMIT: usize = 10485760;
+
+// The most bytes the Pike VM's capture slots may have room for: two lists of a slot pair a group,
+// for every state (`Threads`). Past some 3,300 groups of one character, or 250 of `\w+`.
+const SLOTS_LIMIT: usize = 1 << 30;
 
 /// The regex crate's default `nest_limit`: how deeply groups, repetitions and classes nest.
 pub const NEST_LIMIT: u32 = 250;
@@ -147,6 +226,15 @@ struct Span: copy {
     end: Position,
 }
 
+// The place of an error that has none.
+const NOWHERE: Position = Position { offset: 0, line: 0, column: 0 };
+
+const TOO_BIG: Error = Error {
+    kind: TooBig,
+    span: Span { start: NOWHERE, end: NOWHERE },
+    aux: None,
+};
+
 const ORIGIN: Position = Position { offset: 0, line: 1, column: 1 };
 
 fn span(start: Position, end: Position) -> Span {
@@ -158,7 +246,8 @@ fn splat(p: Position) -> Span {
 }
 
 // regex-syntax's `ast::ErrorKind` and `hir::ErrorKind`, those this engine can raise; `NotUtf8`
-// is this module's, for a pattern that is not UTF-8 (a `&str` in Rust).
+// is this module's, for a pattern that is not UTF-8 (a `&str` in Rust), and `TooBig` is the
+// compiler's.
 enum ErrKind: copy {
     CaptureLimitExceeded,
     ClassEscapeInvalid,
@@ -198,17 +287,11 @@ enum ErrKind: copy {
     UnicodePropertyNotFound,
     UnicodePropertyValueNotFound,
     NotUtf8,
+    TooBig,
 }
 
-// A syntax error: its kind, where, and the earlier span a duplicate repeats.
-struct SynErr: copy {
-    kind: ErrKind,
-    span: Span,
-    aux: Option<Span>,
-}
-
-fn err(span: Span, kind: ErrKind) -> SynErr {
-    SynErr { kind, span, aux: None }
+fn err(span: Span, kind: ErrKind) -> Error {
+    Error { kind, span, aux: None }
 }
 
 fn err_text(k: ErrKind) -> Str {
@@ -259,11 +342,25 @@ fn err_text(k: ErrKind) -> Str {
         UnicodePropertyNotFound => "Unicode property not found",
         UnicodePropertyValueNotFound => "Unicode property value not found",
         NotUtf8 => "pattern is not valid UTF-8",
+        TooBig => "Compiled regex exceeds size limit of ",
     }
 }
 
-fn push_repeat<r>(out: &mut String in r, c: char, n: usize) with Alloc in r {
-    for _ in 0..n { out.push(c) }
+// The reason of `k`: `err_text`, with the number some of them say.
+fn put_reason(k: ErrKind) with Fmt {
+    put_str(err_text(k));
+    if let NestLimitExceeded(n) = k {
+        n.fmt();
+        put_str(")")
+    };
+    if let TooBig = k {
+        SIZE_LIMIT.fmt();
+        put_str(" bytes.")
+    }
+}
+
+fn put_repeat(c: char, n: usize) with Fmt {
+    for _ in 0..n { put_char(c) }
 }
 
 // The end of the line of `pat` that starts at `start`: the next `\n`, or the end.
@@ -273,94 +370,91 @@ fn line_end(pat: &[u8], start: usize) -> usize {
     i
 }
 
-// regex-syntax's `Formatter`: the message the regex crate's `Error::Syntax` holds. The lines are
+// regex-syntax's `Formatter`: the message of the regex crate's `Error`. The lines are
 // Rust's `str::lines` (a `\r` before each `\n` dropped, no empty line after a final `\n`), and a
 // pattern of more than one line numbers them.
-fn format_error<r>(pat: &[u8], e: &SynErr) -> String in r with Alloc in r {
-    let out: String in r = String::new();
-    let line_count: usize = 0;
-    let at: usize = 0;
-    while at < pat.len() {
-        line_count +%= 1;
-        at = line_end(pat, at) +% 1;
-    }
-    let ends_nl = ends_with_newline(pat);
-    if ends_nl { line_count +%= 1 };
-    let width: usize = 0;
-    if line_count > 1 {
-        let n = line_count;
-        while n > 0 {
-            width +%= 1;
-            n /= 10;
+impl Display for Shown {
+    fn fmt(&self) with Fmt {
+        let (e, pat) = (self.e, self.pat);
+        if let TooBig = e.kind { return put_reason(e.kind) };
+        let line_count: usize = 0;
+        let at: usize = 0;
+        while at < pat.len() {
+            line_count +%= 1;
+            at = line_end(pat, at) +% 1;
         }
-    };
-    // The spans in Rust's derived order: the earlier first.
-    let first = e.span;
-    let second = e.aux;
-    if let Some(a) = e.aux {
-        if span_less(&a, &e.span) {
-            first = a;
-            second = Some(e.span);
-        }
-    };
-    let multi = line_count > 1;
-    out.push_str("regex parse error:\n");
-    if multi {
-        push_repeat(&mut out, '~', 79);
-        out.push('\n');
-    };
-    let start: usize = 0;
-    let line: usize = 1;
-    while start < pat.len() {
-        let end = line_end(pat, start);
-        let last = end -% 1;
-        let text_end = if end > start && last < pat.len() && pat[last] == b'\r' {
-            last
-        } else {
-            end
-        };
-        if width > 0 {
-            let digits: usize = 1;
-            let n = line / 10;
+        let ends_nl = ends_with_newline(pat);
+        if ends_nl { line_count +%= 1 };
+        let width: usize = 0;
+        if line_count > 1 {
+            let n = line_count;
             while n > 0 {
-                digits +%= 1;
+                width +%= 1;
                 n /= 10;
             }
-            push_repeat(&mut out, ' ', width -| digits);
-            out.push_fmt(&line);
-            out.push_str(": ");
-        } else {
-            out.push_str("    ");
         };
-        if start <= text_end <= pat.len() { out.push_utf8_lossy(&pat[start..text_end]) };
-        out.push('\n');
-        let pos: usize = 0;
-        let any = note_line(&mut out, first, line, width, &mut pos, false);
-        let any2 = match second {
-            Some(s) => note_line(&mut out, s, line, width, &mut pos, any),
-            None => any,
+        // The spans in Rust's derived order: the earlier first.
+        let first = e.span;
+        let second = e.aux;
+        if let Some(a) = e.aux {
+            if span_less(&a, &e.span) {
+                first = a;
+                second = Some(e.span);
+            }
         };
-        if any2 { out.push('\n') };
-        start = end +% 1;
-        line +%= 1;
+        let multi = line_count > 1;
+        put_str("regex parse error:\n");
+        if multi {
+            put_repeat('~', 79);
+            put_char('\n');
+        };
+        let start: usize = 0;
+        let line: usize = 1;
+        while start < pat.len() {
+            let end = line_end(pat, start);
+            let text_end = if start < end && end < pat.len() && pat[end - 1] == b'\r' {
+                end - 1
+            } else {
+                end
+            };
+            if width > 0 {
+                let digits: usize = 1;
+                let n = line / 10;
+                while n > 0 {
+                    digits +%= 1;
+                    n /= 10;
+                }
+                put_repeat(' ', width -| digits);
+                line.fmt();
+                put_str(": ");
+            } else {
+                put_str("    ");
+            };
+            if start <= text_end <= pat.len() { put_utf8_lossy(&pat[start..text_end]) };
+            put_char('\n');
+            let pos: usize = 0;
+            let any = note_line(first, line, width, &mut pos, false);
+            let any2 = match second {
+                Some(s) => note_line(s, line, width, &mut pos, any),
+                None => any,
+            };
+            if any2 { put_char('\n') };
+            start = end +% 1;
+            line +%= 1;
+        }
+        if multi {
+            put_repeat('~', 79);
+            put_char('\n');
+            let printed = note_multi(first, false);
+            let printed2 = match second {
+                Some(s) => note_multi(s, printed),
+                None => printed,
+            };
+            if printed2 { put_char('\n') };
+        };
+        put_str("error: ");
+        put_reason(e.kind)
     }
-    if multi {
-        push_repeat(&mut out, '~', 79);
-        out.push('\n');
-        let printed = note_multi(&mut out, first, false);
-        let printed2 = match second {
-            Some(s) => note_multi(&mut out, s, printed),
-            None => printed,
-        };
-        if printed2 { out.push('\n') };
-    };
-    out.push_str("error: ");
-    out.push_str(err_text(e.kind));
-    if let NestLimitExceeded(n) = e.kind {
-        out.push_fmt(&n);
-        out.push(')');
-    };
-    out
 }
 
 fn ends_with_newline(pat: &[u8]) -> Bool {
@@ -370,40 +464,33 @@ fn ends_with_newline(pat: &[u8]) -> Bool {
 
 // The `^` notes of one-line span `s` under line `line`; `any` says whether this line has
 // notes already. Answers whether it has now.
-fn note_line<r>(
-    out: &mut String in r,
-    s: Span,
-    line: usize,
-    width: usize,
-    pos: &mut usize,
-    any: Bool,
-) -> Bool with Alloc in r {
+fn note_line(s: Span, line: usize, width: usize, pos: &mut usize, any: Bool) -> Bool with Fmt {
     if s.start.line != s.end.line || s.start.line != line { return any };
-    if !any { push_repeat(out, ' ', if width == 0 { 4 } else { 2 +| width }) };
+    if !any { put_repeat(' ', if width == 0 { 4 } else { 2 +| width }) };
     while *pos < s.start.column -| 1 {
-        out.push(' ');
+        put_char(' ');
         *pos +%= 1;
     }
     let len = s.end.column -| s.start.column;
     let n = if len < 1 { 1 } else { len };
-    push_repeat(out, '^', n);
+    put_repeat('^', n);
     *pos +%= n;
     true
 }
 
 // The `on line … through line …` note of a span over several lines.
-fn note_multi<r>(out: &mut String in r, s: Span, printed: Bool) -> Bool with Alloc in r {
+fn note_multi(s: Span, printed: Bool) -> Bool with Fmt {
     if s.start.line == s.end.line { return printed };
-    if printed { out.push('\n') };
-    out.push_str("on line ");
-    out.push_fmt(&s.start.line);
-    out.push_str(" (column ");
-    out.push_fmt(&s.start.column);
-    out.push_str(") through line ");
-    out.push_fmt(&s.end.line);
-    out.push_str(" (column ");
-    out.push_fmt(&(s.end.column -| 1));
-    out.push_str(")");
+    if printed { put_char('\n') };
+    put_str("on line ");
+    s.start.line.fmt();
+    put_str(" (column ");
+    s.start.column.fmt();
+    put_str(") through line ");
+    s.end.line.fmt();
+    put_str(" (column ");
+    (s.end.column -| 1).fmt();
+    put_str(")");
     true
 }
 
@@ -834,7 +921,7 @@ impl<r> Parser in r {
     }
 
     // The whole pattern (regex-syntax's `parse_with_comments`).
-    fn parse(&mut self) -> Result<u32, SynErr> with Alloc in r {
+    fn parse(&mut self) -> Result<u32, Error> with Alloc in r {
         let concat = self.new_concat();
         loop {
             self.bump_space();
@@ -880,7 +967,7 @@ impl<r> Parser in r {
         self.new_concat()
     }
 
-    fn push_group(&mut self, concat: ConcatState) -> Result<ConcatState, SynErr> with Alloc in r {
+    fn push_group(&mut self, concat: ConcatState) -> Result<ConcatState, Error> with Alloc in r {
         let open = self.span_char();
         self.bump();
         self.bump_space();
@@ -928,7 +1015,7 @@ impl<r> Parser in r {
         self.new_concat()
     }
 
-    fn next_capture_index(&mut self, s: Span) -> Result<u32, SynErr> {
+    fn next_capture_index(&mut self, s: Span) -> Result<u32, Error> {
         let Some(i) = self.capture_index.checked_add(1) else {
             return Err(err(s, CaptureLimitExceeded))
         };
@@ -936,7 +1023,7 @@ impl<r> Parser in r {
         Ok(i)
     }
 
-    fn pop_group(&mut self, group_concat: ConcatState) -> Result<ConcatState, SynErr> with
+    fn pop_group(&mut self, group_concat: ConcatState) -> Result<ConcatState, Error> with
         Alloc in r,
     {
         let here = self.span_char();
@@ -970,7 +1057,7 @@ impl<r> Parser in r {
         Ok(prior)
     }
 
-    fn pop_group_end(&mut self, concat: ConcatState) -> Result<u32, SynErr> with Alloc in r {
+    fn pop_group_end(&mut self, concat: ConcatState) -> Result<u32, Error> with Alloc in r {
         let end = self.pos;
         let last = self.finish_concat(concat, end, false);
         let root = match self.groups.pop() {
@@ -991,7 +1078,7 @@ impl<r> Parser in r {
 
     // The item a repetition operator applies to, popped, and its node; an error when there is
     // none.
-    fn repeated_item(&mut self, concat: ConcatState) -> Result<(u32, Node), SynErr> {
+    fn repeated_item(&mut self, concat: ConcatState) -> Result<(u32, Node), Error> {
         if self.items.len() <= concat.base { return Err(err(self.span_here(), RepetitionMissing)) };
         let Some(sub) = self.items.pop() else {
             return Err(err(self.span_here(), RepetitionMissing))
@@ -1008,7 +1095,7 @@ impl<r> Parser in r {
         concat: ConcatState,
         min: u32,
         max: u32,
-    ) -> Result<Unit, SynErr> with Alloc in r {
+    ) -> Result<Unit, Error> with Alloc in r {
         let (sub, n) = self.repeated_item(concat)?;
         let greedy = true;
         if self.bump() && self.char() == '?' {
@@ -1020,7 +1107,7 @@ impl<r> Parser in r {
         Ok(())
     }
 
-    fn parse_counted_repetition(&mut self, concat: ConcatState) -> Result<Unit, SynErr> with
+    fn parse_counted_repetition(&mut self, concat: ConcatState) -> Result<Unit, Error> with
         Alloc in r,
     {
         let start = self.pos;
@@ -1062,7 +1149,7 @@ impl<r> Parser in r {
         Ok(())
     }
 
-    fn parse_capture_name(&mut self, index: u32) -> Result<Unit, SynErr> with Alloc in r {
+    fn parse_capture_name(&mut self, index: u32) -> Result<Unit, Error> with Alloc in r {
         if self.is_eof() { return Err(err(self.span_here(), GroupNameUnexpectedEof)) };
         let start = self.pos;
         loop {
@@ -1085,7 +1172,7 @@ impl<r> Parser in r {
                     && n.end <= self.pat.len()
                     && &self.pat[n.start..n.end] == name
                 {
-                    return Err(SynErr { kind: GroupNameDuplicate, span: s, aux: Some(n.span) })
+                    return Err(Error { kind: GroupNameDuplicate, span: s, aux: Some(n.span) })
                 }
             }
         };
@@ -1094,7 +1181,7 @@ impl<r> Parser in r {
     }
 
     // The flags of `(?flags)` or `(?flags:`: on, off and how many items (flags and `-`).
-    fn parse_flags(&mut self) -> Result<(u8, u8, usize), SynErr> {
+    fn parse_flags(&mut self) -> Result<(u8, u8, usize), Error> {
         let on: u8 = 0;
         let off: u8 = 0;
         let count: usize = 0;
@@ -1106,7 +1193,7 @@ impl<r> Parser in r {
             if self.char() == '-' {
                 last_was_negation = Some(self.span_char());
                 if negated {
-                    return Err(SynErr {
+                    return Err(Error {
                         kind: FlagRepeatedNegation,
                         span: self.span_char(),
                         aux: Some(neg_span),
@@ -1120,7 +1207,7 @@ impl<r> Parser in r {
                 let bit = self.parse_flag()?;
                 let k = flag_index(bit);
                 if (on | off) & bit != 0 {
-                    return Err(SynErr {
+                    return Err(Error {
                         kind: FlagDuplicate,
                         span: self.span_char(),
                         aux: Some(firsts[k & 7]),
@@ -1136,7 +1223,7 @@ impl<r> Parser in r {
         Ok((on, off, count))
     }
 
-    fn parse_flag(&self) -> Result<u8, SynErr> {
+    fn parse_flag(&self) -> Result<u8, Error> {
         match self.char() {
             'i' => Ok(FLAG_I),
             'm' => Ok(FLAG_M),
@@ -1149,7 +1236,7 @@ impl<r> Parser in r {
         }
     }
 
-    fn parse_primitive(&mut self) -> Result<Prim, SynErr> with Alloc in r {
+    fn parse_primitive(&mut self) -> Result<Prim, Error> with Alloc in r {
         let s = self.span_char();
         match self.char() {
             '\\' => self.parse_escape(),
@@ -1172,7 +1259,7 @@ impl<r> Parser in r {
         }
     }
 
-    fn parse_escape(&mut self) -> Result<Prim, SynErr> with Alloc in r {
+    fn parse_escape(&mut self) -> Result<Prim, Error> with Alloc in r {
         let start = self.pos;
         if !self.bump() { return Err(err(span(start, self.pos), EscapeUnexpectedEof)) };
         let c = self.char();
@@ -1228,7 +1315,7 @@ impl<r> Parser in r {
     fn maybe_parse_special_word_boundary(
         &mut self,
         wb_start: Position,
-    ) -> Result<Option<AssertKind>, SynErr> {
+    ) -> Result<Option<AssertKind>, Error> {
         let start = self.pos;
         if !self.bump_and_bump_space() {
             return Err(err(span(wb_start, self.pos), SpecialWordOrRepetitionUnexpectedEof))
@@ -1259,7 +1346,7 @@ impl<r> Parser in r {
         Err(err(span(start_contents, end), SpecialWordBoundaryUnrecognized))
     }
 
-    fn parse_hex(&mut self) -> Result<Prim, SynErr> {
+    fn parse_hex(&mut self) -> Result<Prim, Error> {
         let digits: usize = match self.char() {
             'x' => 2,
             'u' => 4,
@@ -1269,7 +1356,7 @@ impl<r> Parser in r {
         if self.char() == '{' { self.parse_hex_brace() } else { self.parse_hex_digits(digits) }
     }
 
-    fn parse_hex_digits(&mut self, digits: usize) -> Result<Prim, SynErr> {
+    fn parse_hex_digits(&mut self, digits: usize) -> Result<Prim, Error> {
         let start = self.pos;
         let v: u32 = 0;
         for i in 0..digits {
@@ -1289,7 +1376,7 @@ impl<r> Parser in r {
         Ok(Prim { ast: Literal(c, kind), span: span(start, end) })
     }
 
-    fn parse_hex_brace(&mut self) -> Result<Prim, SynErr> {
+    fn parse_hex_brace(&mut self) -> Result<Prim, Error> {
         let brace_pos = self.pos;
         let start = self.span_char().end;
         let v: u64 = 0;
@@ -1311,7 +1398,7 @@ impl<r> Parser in r {
     }
 
     // A decimal (regex-syntax's `parse_decimal`): whitespace around it is skipped.
-    fn parse_decimal(&mut self) -> Result<u32, SynErr> {
+    fn parse_decimal(&mut self) -> Result<u32, Error> {
         while !self.is_eof() && is_whitespace(self.char()) {
             self.bump();
         }
@@ -1333,7 +1420,7 @@ impl<r> Parser in r {
     }
 
     // A bracketed class, `[` to its `]`.
-    fn parse_set_class(&mut self) -> Result<u32, SynErr> with Alloc in r {
+    fn parse_set_class(&mut self) -> Result<u32, Error> with Alloc in r {
         let union = self.new_concat();
         loop {
             self.bump_space();
@@ -1373,7 +1460,7 @@ impl<r> Parser in r {
         }
     }
 
-    fn parse_set_class_range(&mut self) -> Result<u32, SynErr> with Alloc in r {
+    fn parse_set_class_range(&mut self) -> Result<u32, Error> with Alloc in r {
         let p1 = self.parse_set_class_item()?;
         self.bump_space();
         if self.is_eof() { return Err(self.unclosed_class_error()) };
@@ -1392,14 +1479,14 @@ impl<r> Parser in r {
     }
 
     // `Primitive::into_class_set_item`: an assertion or a dot is no class item.
-    fn class_set_item(&mut self, p: Prim) -> Result<u32, SynErr> with Alloc in r {
+    fn class_set_item(&mut self, p: Prim) -> Result<u32, Error> with Alloc in r {
         match p.ast {
             Literal(_, _) | Perl(_, _) | Unicode(_, _, _, _, _, _) => Ok(self.add(p.ast, p.span)),
             _ => Err(err(p.span, ClassEscapeInvalid)),
         }
     }
 
-    fn parse_set_class_item(&mut self) -> Result<Prim, SynErr> with Alloc in r {
+    fn parse_set_class_item(&mut self) -> Result<Prim, Error> with Alloc in r {
         if self.char() == '\\' { return self.parse_escape() };
         let s = self.span_char();
         let c = self.char();
@@ -1407,7 +1494,7 @@ impl<r> Parser in r {
         Ok(Prim { ast: Literal(c, Plain), span: s })
     }
 
-    fn push_class_open(&mut self, parent: ConcatState) -> Result<ConcatState, SynErr> with
+    fn push_class_open(&mut self, parent: ConcatState) -> Result<ConcatState, Error> with
         Alloc in r,
     {
         let start = self.pos;
@@ -1436,7 +1523,7 @@ impl<r> Parser in r {
 
     // At a `]`: closes the innermost class. `Some(union)` is the enclosing class's union to go
     // on with; `None` means the outermost class closed, its node on top of `items`.
-    fn pop_class(&mut self, nested: ConcatState) -> Result<Option<ConcatState>, SynErr> with
+    fn pop_class(&mut self, nested: ConcatState) -> Result<Option<ConcatState>, Error> with
         Alloc in r,
     {
         let item = self.finish_concat(nested, self.pos, true);
@@ -1450,7 +1537,7 @@ impl<r> Parser in r {
         if self.classes.len() < 1 { Ok(None) } else { Ok(Some(parent)) }
     }
 
-    fn unclosed_class_error(&self) -> SynErr {
+    fn unclosed_class_error(&self) -> Error {
         let i = self.classes.len();
         while i > 0 {
             i -%= 1;
@@ -1524,7 +1611,7 @@ impl<r> Parser in r {
         for j in 0..w { self.text.push(b[j]) }
     }
 
-    fn parse_unicode_class(&mut self) -> Result<Prim, SynErr> with Alloc in r {
+    fn parse_unicode_class(&mut self) -> Result<Prim, Error> with Alloc in r {
         let negated = self.char() == 'P';
         if !self.bump_and_bump_space() { return Err(err(self.span_here(), EscapeUnexpectedEof)) };
         if self.char() == '{' {
@@ -1606,7 +1693,7 @@ impl<r> Parser in r {
 
     // regex-syntax's `NestLimiter`: every node but a leaf adds one level. Iterative, with the
     // depth of each node on a stack, so a deep pattern costs no native stack.
-    fn check_nest(&mut self, root: u32) -> Result<Unit, SynErr> with Alloc in r {
+    fn check_nest(&mut self, root: u32) -> Result<Unit, Error> with Alloc in r {
         let stack: Buf<(u32, u32)> in r = Buf::new();
         stack.push((root, 0));
         while let Some((id, depth)) = stack.pop() {
@@ -1649,11 +1736,11 @@ impl<r> Parser in r {
 }
 
 // `specialize_err`: an empty count in a counted repetition says so.
-fn repetition_decimal(r: Result<u32, SynErr>) -> Result<u32, SynErr> {
+fn repetition_decimal(r: Result<u32, Error>) -> Result<u32, Error> {
     match r {
         Err(e) => {
             match e.kind {
-                DecimalEmpty => Err(SynErr { kind: RepetitionCountDecimalEmpty, ..e }),
+                DecimalEmpty => Err(Error { kind: RepetitionCountDecimalEmpty, ..e }),
                 _ => Err(e),
             }
         },
@@ -1998,7 +2085,7 @@ impl<r> Builder in r {
     }
 
     // An AST node to HIR (regex-syntax's `TranslatorI`), the flags changing as it goes.
-    fn tr(&mut self, p: &Parser in r, id: u32) -> Result<u32, SynErr> with Alloc in r {
+    fn tr(&mut self, p: &Parser in r, id: u32) -> Result<u32, Error> with Alloc in r {
         let n = p.node(id);
         match n.ast {
             Empty => Ok(self.add(Eps)),
@@ -2146,7 +2233,7 @@ impl<r> Builder in r {
 
     // A literal (`ast_literal_to_scalar` and `case_fold_char`): a scalar, or under `(?-u)` a
     // byte for `\xNN` past ASCII.
-    fn tr_literal(&mut self, c: char, kind: LitKind) -> Result<u32, SynErr> with Alloc in r {
+    fn tr_literal(&mut self, c: char, kind: LitKind) -> Result<u32, Error> with Alloc in r {
         let u = u32::from(c);
         if !self.on(FLAG_UNICODE) && 0x7F < u <= 0xFF {
             if let HexByte = kind {
@@ -2248,7 +2335,7 @@ impl<r> Builder in r {
     }
 
     // `\p{…}` (`hir_unicode_class`), folded under `i`, then negated.
-    fn unicode_set(&self, p: &Parser in r, n: Node) -> Result<Buf<u64> in r, SynErr> with
+    fn unicode_set(&self, p: &Parser in r, n: Node) -> Result<Buf<u64> in r, Error> with
         Alloc in r,
     {
         let Unicode(shape, negated, na, nl, va, vl) = n.ast else {
@@ -2304,7 +2391,7 @@ impl<r> Builder in r {
 
     // A class item's literal: its scalar, or under `(?-u)` its byte (`class_literal_byte`),
     // which a scalar past ASCII is not.
-    fn class_literal(&self, c: char, kind: LitKind, s: Span) -> Result<u32, SynErr> {
+    fn class_literal(&self, c: char, kind: LitKind, s: Span) -> Result<u32, Error> {
         let u = u32::from(c);
         if self.on(FLAG_UNICODE) || u <= 0x7F { return Ok(u) };
         if let HexByte = kind { if u <= 0xFF { return Ok(u) } };
@@ -2312,7 +2399,7 @@ impl<r> Builder in r {
     }
 
     // The set a class item stands for.
-    fn class_set(&self, p: &Parser in r, id: u32) -> Result<Buf<u64> in r, SynErr> with Alloc in r {
+    fn class_set(&self, p: &Parser in r, id: u32) -> Result<Buf<u64> in r, Error> with Alloc in r {
         let n = p.node(id);
         match n.ast {
             Literal(c, kind) => {
@@ -2901,8 +2988,8 @@ impl<r> Comp in r {
     // that class's own exit, so no node of this class can find it.
     fn make_cache(&mut self) with Alloc in r {
         if self.keys.len() < CACHE_SLOTS {
-            self.keys = filled_u64(CACHE_SLOTS, 0);
-            self.vals = filled32(CACHE_SLOTS, 0);
+            self.keys = filled(CACHE_SLOTS, 0);
+            self.vals = filled(CACHE_SLOTS, 0);
         }
     }
 
@@ -3286,15 +3373,10 @@ fn word_flag(u: u32) -> u8 {
 
 // ── The program ─────────────────────────────────────────────────────────────────────────────
 
-fn filled32<r>(n: usize, x: u32) -> Buf<u32> in r with Alloc in r {
-    let b: Buf<u32> in r = Buf::with_capacity(n);
-    for _ in 0..n { if b.len() < b.cap { b.push_within_capacity(x) } else { break } }
-    b
-}
-
-fn filled_usize<r>(n: usize, x: usize) -> Buf<usize> in r with Alloc in r {
-    let b: Buf<usize> in r = Buf::with_capacity(n);
-    for _ in 0..n { if b.len() < b.cap { b.push_within_capacity(x) } else { break } }
+// `n` copies of `x`.
+fn filled<T: copy + owned, r>(n: usize, x: T) -> Buf<T> in r with Alloc in r {
+    let b: Buf<T> in r = Buf::with_capacity(n);
+    let _ = b.try_resize(n, x);
     b
 }
 
@@ -3469,6 +3551,11 @@ impl SparseSet {
     // Adds `x`; whether it was new.
     fn insert(&mut self, x: u32) -> Bool {
         if self.contains(x) { return false };
+        self.add(x)
+    }
+
+    // Adds `x`, which is not in the set; false when it is no state of the program.
+    fn add(&mut self, x: u32) -> Bool {
         let xi = usize::from(x);
         let k = self.len;
         if xi >= self.sparse.len() || k >= self.dense.len() { return false };
@@ -3484,7 +3571,7 @@ impl SparseSet {
 }
 
 fn sparse_set<r>(n: usize) -> SparseSet in r with Alloc in r {
-    SparseSet { dense: filled32(n, 0), sparse: filled32(n, 0), len: 0 }
+    SparseSet { dense: filled(n, 0), sparse: filled(n, 0), len: 0 }
 }
 
 // A stack of NFA states (with a value beside each, for the Pike VM's slot restores) whose
@@ -3520,7 +3607,7 @@ impl Stack {
 
 fn stack_for<r>(nfa: &Nfa) -> Stack in r with Alloc in r {
     let n = nfa.states.len() *| 2 +| nfa.alts.len() +| 2;
-    Stack { ids: filled32(n, 0), vals: filled_usize(n, 0), len: 0 }
+    Stack { ids: filled(n, 0), vals: filled(n, 0), len: 0 }
 }
 
 // ── The lazy DFA ────────────────────────────────────────────────────────────────────────────
@@ -3952,11 +4039,11 @@ fn dfa_for<r>(nfa: &Nfa, classes: &ByteClasses, which: u8, tag_start: Bool) -> D
         wide,
         quit: uword && !wide,
         // Each state is expanded once, pushing at most its ways on.
-        stack: filled32(n *| 2 +| nfa.alts.len() +| 2, 0),
-        mark: filled32(n, 0),
+        stack: filled(n *| 2 +| nfa.alts.len() +| 2, 0),
+        mark: filled(n, 0),
         stamp: 0,
-        next: filled32(n, 0),
-        hold: filled32(if wide { n } else { 0 }, 0),
+        next: filled(n, 0),
+        hold: filled(if wide { n } else { 0 }, 0),
     }
 }
 
@@ -3994,7 +4081,7 @@ fn dfa_room<r>(nfa: &Nfa, classes: &ByteClasses, which: u8, tag_start: Bool) -> 
 
 // Fills `b` with zeros to its capacity.
 fn zero_to_cap(b: &mut Buf<u32>) {
-    while b.len() < b.cap { b.push_within_capacity(0) }
+    let _ = b.try_resize(b.cap, 0);
 }
 
 fn push(stack: &mut Buf<u32>, sp: usize, x: u32) -> usize {
@@ -4719,10 +4806,61 @@ impl Dfa {
 
 // ── The Pike VM ─────────────────────────────────────────────────────────────────────────────
 
-// One step's threads: the NFA states in priority order, and each one's capture slots.
+// One step's threads: the NFA states in priority order, and the capture slots of each one that
+// holds a thread (`is_thread`), a row each in that order. The rows have room for every state, but
+// are made only as far as a step had threads: a program of many groups has more slots for its
+// states than a search ever fills (`(a)` 2,000 times, 384 MB).
 struct Threads {
     set: SparseSet,
     slots: Buf<usize>,
+    // Where the next thread's row starts.
+    top: usize,
+}
+
+impl Threads {
+    fn clear(&mut self) {
+        self.set.clear();
+        self.top = 0;
+    }
+
+    // Gives the thread just added to `set` the slots `from`, in a row of its own.
+    fn add_row(&mut self, from: &[usize]) {
+        let row = self.top;
+        let to = row +% from.len();
+        self.top = to;
+        if self.slots.len() < to { self.widen(to) };
+        if row <= to <= self.slots.len() {
+            for x in &mut self.slots[row..to], i in 0.. { if i < from.len() { *x = from[i] } }
+        }
+    }
+
+    // The row of `n` slots at `row`.
+    fn row(&self, row: usize, n: usize) -> &[usize] {
+        let to = row +% n;
+        if row <= to <= self.slots.len() { &self.slots[row..to] } else { &self.slots[..0] }
+    }
+
+    // Makes the rows up to slot `to`, the first time a step has so many threads.
+    #[inline(never)]
+    fn widen(&mut self, to: usize) {
+        let _ = self.slots.try_resize(to, NONE);
+    }
+}
+
+// The first `n` slots of `b`.
+fn first_slots(b: &Buf<usize>, n: usize) -> &[usize] {
+    if n <= b.len() { &b[..n] } else { &b[..] }
+}
+
+// Writes `from` over the first slots of `to`.
+fn copy_slots(from: &[usize], to: &mut Buf<usize>) {
+    for &x in from, i in 0.. { if i < to.len() { to[i] = x } }
+}
+
+// Whether a state holds a thread between two bytes, one that reads a byte or matches; every
+// other is passed through on the way to one.
+fn is_thread(s: State) -> Bool {
+    s.kind == S_RANGE || s.kind == S_SPARSE || s.kind == S_MATCH
 }
 
 // The Pike VM's cache (regex-automata's `pikevm::Cache`): two thread lists, the slots being
@@ -4749,10 +4887,10 @@ fn pike_for<r>(nfa: &Nfa, groups: usize) -> Pike in r with Alloc in r {
     let n = nfa.states.len();
     let per = groups *| 2;
     let p: Pike in r = Pike {
-        a: Threads { set: sparse_set(n), slots: filled_usize(n *| per, NONE) },
-        b: Threads { set: sparse_set(n), slots: filled_usize(n *| per, NONE) },
-        scratch: filled_usize(per, NONE),
-        out: filled_usize(per, NONE),
+        a: Threads { set: sparse_set(n), slots: Buf::with_capacity(n *| per), top: 0 },
+        b: Threads { set: sparse_set(n), slots: Buf::with_capacity(n *| per), top: 0 },
+        scratch: filled(per, NONE),
+        out: filled(per, NONE),
         stack: stack_for(nfa),
         per,
         first: FirstBytes { bits: [0; 4], every: false },
@@ -4863,7 +5001,6 @@ fn closure<t>(
     stack: &mut Stack,
     scratch: &mut Buf<usize>,
     looks: &mut Looks,
-    per: usize,
     active: usize,
     hay: &[u8],
     at: usize,
@@ -4874,12 +5011,8 @@ fn closure<t>(
         loop {
             if !list.set.insert(x) { break };
             let st = state_at(&nfa.states, x);
-            if st.kind == S_RANGE || st.kind == S_SPARSE || st.kind == S_MATCH {
-                let row = usize::from(x) *% per;
-                for i in 0..active {
-                    let k = row +% i;
-                    if k < list.slots.len() && i < scratch.len() { list.slots[k] = scratch[i] }
-                }
+            if is_thread(st) {
+                list.add_row(first_slots(scratch, active));
                 break
             } else if st.kind == S_LOOK {
                 if !looks.holds(st.a.wrap::<u8>(), hay, at) { break };
@@ -4936,7 +5069,6 @@ fn pike_step<t>(
     out: &mut Buf<usize>,
     stack: &mut Stack,
     looks: &mut Looks,
-    per: usize,
     active: usize,
     hay: &[u8],
     at: usize,
@@ -4946,53 +5078,43 @@ fn pike_step<t>(
     if cur.set.len == 0 && !seed { return Stop };
     if seed {
         for i in 0..active { if i < scratch.len() { scratch[i] = NONE } }
-        closure(nfa, cur, stack, scratch, looks, per, active, hay, at, nfa.start);
+        closure(nfa, cur, stack, scratch, looks, active, hay, at, nfa.start);
     };
-    nxt.set.clear();
+    nxt.clear();
     let b = if at < end && at < hay.len() { hay[at] } else { 0 };
     let can_read = at < end && at < hay.len();
+    // The threads' rows, in their order.
+    let rows: usize = 0;
     for t in 0..cur.set.len {
         let sid = cur.set.at(t);
         let st = state_at(&nfa.states, sid);
-        let row = usize::from(sid) *% per;
+        let row = rows;
         if st.kind == S_MATCH {
-            for i in 0..active {
-                let k = row +% i;
-                if k < cur.slots.len() && i < out.len() { out[i] = cur.slots[k] }
-            }
+            copy_slots(cur.row(row, active), out);
             return Matched
         };
-        let target = if !can_read {
-            NO_TARGET
-        } else if st.kind == S_RANGE {
-            if u32::from(b) >= st.a & 0xFF && u32::from(b) <= st.a >> 8 & 0xFF {
+        let target = if st.kind == S_RANGE {
+            if can_read && u32::from(b) >= st.a & 0xFF && u32::from(b) <= st.a >> 8 & 0xFF {
                 st.b
             } else {
                 NO_TARGET
             }
         } else if st.kind == S_SPARSE {
-            sparse_target(nfa, st, b)
+            if can_read { sparse_target(nfa, st, b) } else { NO_TARGET }
         } else {
-            NO_TARGET
+            continue
         };
+        rows = row +% active;
         // A state already in `nxt` came there by a thread ranked higher; one that reads a byte
         // or matches takes this thread's slots as they are (`closure` with no empty way).
         if target != NO_TARGET && !nxt.set.contains(target) {
             let next = state_at(&nfa.states, target);
-            if next.kind == S_RANGE || next.kind == S_SPARSE || next.kind == S_MATCH {
-                let _ = nxt.set.insert(target);
-                let to = usize::from(target) *% per;
-                for i in 0..active {
-                    let k = row +% i;
-                    let j = to +% i;
-                    if k < cur.slots.len() && j < nxt.slots.len() { nxt.slots[j] = cur.slots[k] }
-                }
+            if is_thread(next) {
+                let _ = nxt.set.add(target);
+                nxt.add_row(cur.row(row, active));
             } else {
-                for i in 0..active {
-                    let k = row +% i;
-                    if k < cur.slots.len() && i < scratch.len() { scratch[i] = cur.slots[k] }
-                }
-                closure(nfa, nxt, stack, scratch, looks, per, active, hay, at +% 1, target);
+                copy_slots(cur.row(row, active), scratch);
+                closure(nfa, nxt, stack, scratch, looks, active, hay, at +% 1, target);
             }
         }
     }
@@ -5031,8 +5153,8 @@ fn pike_search<t>(
     earliest: Bool,
     active: usize,
 ) -> Option<usize> {
-    p.a.set.clear();
-    p.b.set.clear();
+    p.a.clear();
+    p.b.clear();
     p.looks = Looks { at: start, known: 0, held: 0 };
     let found: Option<usize> = None;
     let at = start;
@@ -5052,7 +5174,6 @@ fn pike_search<t>(
                 &mut p.out,
                 &mut p.stack,
                 &mut p.looks,
-                p.per,
                 active,
                 hay,
                 at,
@@ -5068,7 +5189,6 @@ fn pike_search<t>(
                 &mut p.out,
                 &mut p.stack,
                 &mut p.looks,
-                p.per,
                 active,
                 hay,
                 at,
@@ -5305,9 +5425,9 @@ fn onepass_for<r>(nfa: &Nfa, classes: &ByteClasses, groups: usize) -> Option<One
     let blank = &blank[..len];
     // Row 0, every byte dead, is no state's: a transition's next row 0 says none.
     let b: OnePassBuilder in r = OnePassBuilder {
-        table: filled_u64(stride, OP_DEAD),
+        table: filled(stride, OP_DEAD),
         stride,
-        rows: filled32(n, 0),
+        rows: filled(n, 0),
         todo: Buf::new(),
         stack: Buf::new(),
         seen: sparse_set(n),
@@ -5617,7 +5737,7 @@ fn keep_first<r>(s: &Seq in r, k: usize, merge: Bool) -> Seq in r with Alloc in 
 // prefixes of the lengths kept ones span.
 fn minimize<r>(s: &Seq in r, keep: usize) -> Seq in r with Alloc in r {
     let out: Seq in r = seq_new(s.finite);
-    let table: Buf<u32> in r = filled32(pow2_at_least(s.len() +| 1), 0);
+    let table: Buf<u32> in r = filled(pow2_at_least(s.len() +| 1), 0);
     let hashes: Buf<u64> in r = Buf::with_capacity(s.len());
     let mask = table.len() -% 1;
     // The shortest and longest kept literal (none yet: the empty range).
@@ -8443,17 +8563,6 @@ impl<r> Builder in r {
     }
 }
 
-fn too_big<r>() -> Error in r with Alloc in r {
-    let m: String in r = String::from_str("Compiled regex exceeds size limit of ");
-    m.push_fmt(&SIZE_LIMIT);
-    m.push_str(" bytes.");
-    Error { kind: CompiledTooBig(SIZE_LIMIT), msg: m }
-}
-
-fn syntax_error<r>(pat: &[u8], e: &SynErr) -> Error in r with Alloc in r {
-    Error { kind: Syntax, msg: format_error(pat, e) }
-}
-
 fn empty_nfa<r>() -> Nfa in r with Alloc in r {
     Nfa { states: Buf::new(), trans: Buf::new(), alts: Buf::new(), start: 0, looks: 0 }
 }
@@ -8471,12 +8580,6 @@ fn new_comp<r>(reverse: Bool) -> Comp in r with Alloc in r {
         copies: Buf::new(),
         copy_of: Buf::new(),
     }
-}
-
-fn filled_u64<r>(n: usize, x: u64) -> Buf<u64> in r with Alloc in r {
-    let b: Buf<u64> in r = Buf::with_capacity(n);
-    for _ in 0..n { if b.len() < b.cap { b.push_within_capacity(x) } else { break } }
-    b
 }
 
 // Compiles `h` and a match state after it; `Err` past SIZE_LIMIT.
@@ -8720,10 +8823,10 @@ impl CaptureLocations {
 impl<r> Regex in r {
     /// Compiles `pattern`, UTF-8 text (a `String`'s or a `Str`'s bytes), as
     /// `regex::bytes::Regex::new` does: the regex crate's syntax and default options (Unicode on,
-    /// size limit [`SIZE_LIMIT`], nest limit [`NEST_LIMIT`]). The error's message is the regex
-    /// crate's, word for word; a pattern that is not UTF-8 is a syntax error at its first bad
+    /// size limit [`SIZE_LIMIT`], nest limit [`NEST_LIMIT`]). The error says what is wrong and
+    /// where, and beside the pattern ([`Error::show`]) is the regex crate's message; a pattern that is not UTF-8 is a syntax error at its first bad
     /// byte. A search needs a [`Cache`] of the regex's besides ([`Regex::cache`]).
-    pub fn new(pattern: &[u8]) -> Result<Regex in r, Error in r> with Alloc in r {
+    pub fn new(pattern: &[u8]) -> Result<Regex in r, Error> with Alloc in r {
         Regex::with_engine(pattern, OnePassDfa)
     }
 
@@ -8731,14 +8834,14 @@ impl<r> Regex in r {
     /// [`CaptureEngine`]'s order, as regex-automata's `meta::Config::onepass` turns the one-pass
     /// DFA off. Every choice answers the same matches and groups: this is for measuring an
     /// engine and for testing one against another.
-    pub fn with_engine(pattern: &[u8], first: CaptureEngine) -> Result<Regex in r, Error in r> with
+    pub fn with_engine(pattern: &[u8], first: CaptureEngine) -> Result<Regex in r, Error> with
         Alloc in r,
     {
         let ok = valid_up_to(pattern);
         if ok < pattern.len() {
             let p = position_of(pattern, ok);
             let q = Position { offset: p.offset +% 1, line: p.line, column: p.column +% 1 };
-            return Err(syntax_error(pattern, &err(span(p, q), NotUtf8)))
+            return Err(err(span(p, q), NotUtf8))
         };
         let p: Parser in r = Parser {
             pat: pattern,
@@ -8756,7 +8859,7 @@ impl<r> Regex in r {
         };
         let root = match p.parse() {
             Ok(x) => x,
-            Err(e) => return Err(syntax_error(pattern, &e)),
+            Err(e) => return Err(e),
         };
         let b: Builder in r = Builder {
             flags: FLAG_UNICODE,
@@ -8770,7 +8873,7 @@ impl<r> Regex in r {
         };
         let h = match b.tr(&p, root) {
             Ok(x) => x,
-            Err(e) => return Err(syntax_error(pattern, &e)),
+            Err(e) => return Err(e),
         };
         let h = b.add(Cap(0, h));
         // What each class costs compiled, at least, to refuse a program far over the limit
@@ -8785,10 +8888,10 @@ impl<r> Regex in r {
                 costs.push(if n < 2 { STATE_BYTES } else { STATE_BYTES *| 2 +| TRANS_BYTES *| n });
             }
             let probe: Comp in r = new_comp(false);
-            if probe.cost(&b, &costs, h) > SIZE_LIMIT { return Err(too_big()) };
+            if probe.cost(&b, &costs, h) > SIZE_LIMIT { return Err(TOO_BIG) };
         };
-        let Ok(fwd) = compile_nfa(&b, h, false) else { return Err(too_big()) };
-        let Ok(rev) = compile_nfa(&b, h, true) else { return Err(too_big()) };
+        let Ok(fwd) = compile_nfa(&b, h, false) else { return Err(TOO_BIG) };
+        let Ok(rev) = compile_nfa(&b, h, true) else { return Err(TOO_BIG) };
         let groups = usize::from(p.capture_index) +% 1;
         let anchored = b.anchored(h);
         // What a search looks for first (regex-automata's `meta::strategy::new`): nothing for a
@@ -8869,7 +8972,7 @@ impl<r> Regex in r {
             *class = count.wrap::<u8>();
             if ends { count +%= 1 }
         }
-        let names: Buf<(u32, u32)> in r = filled_pairs(groups);
+        let names: Buf<(u32, u32)> in r = filled(groups, (0, 0));
         for i in 0..p.names.len() {
             let n = p.names[i];
             let g = usize::from(n.index);
@@ -8901,6 +9004,9 @@ impl<r> Regex in r {
             },
             PikeVm => None,
         };
+        // Said here, as an error: the allocation in `cache` that fails can only abort.
+        let per = if onepass.is_some() { 1 } else { groups };
+        if automata && prog.fwd.states.len() *| per *| 32 > SLOTS_LIMIT { return Err(TOO_BIG) };
         let pat: Buf<u8> in r = Buf::with_capacity(pattern.len());
         pat.extend_from_slice(pattern);
         // FNV-1a over the pattern, then the engine.
@@ -8915,7 +9021,7 @@ impl<r> Regex in r {
 
     /// An empty set of capture locations for this regex, for [`Regex::captures_read`].
     pub fn capture_locations<s>(&self) -> CaptureLocations in s with Alloc in s {
-        CaptureLocations { slots: filled_usize(self.prog.groups *| 2, NONE) }
+        CaptureLocations { slots: filled(self.prog.groups *| 2, NONE) }
     }
 
     /// The capture groups of the leftmost-first match in `hay`, in a new
@@ -8927,7 +9033,7 @@ impl<r> Regex in r {
         hay: &[u8],
     ) -> Option<CaptureLocations in s> with Alloc in s {
         let locs: CaptureLocations in s = CaptureLocations {
-            slots: filled_usize(self.prog.groups *| 2, NONE),
+            slots: filled(self.prog.groups *| 2, NONE),
         };
         let _ = self.captures_read(cache, &mut locs, hay)?;
         Some(locs)
@@ -8963,7 +9069,7 @@ impl<r> Regex in r {
             Folded => dfa_for(&none, &prog.classes, NFA_REV, false),
         };
         let inner: Dfa in s = dfa_for(&prog.inner_rev, &prog.classes, NFA_INNER, false);
-        let saved: Buf<usize> in s = filled_usize(
+        let saved: Buf<usize> in s = filled(
             if self.onepass.is_some() { prog.groups *| 2 } else { 0 },
             NONE,
         );
@@ -8979,12 +9085,6 @@ impl<r> Regex in r {
 
 fn at_usize(b: &Buf<usize>, i: usize) -> usize {
     if i < b.len() { b[i] } else { NONE }
-}
-
-fn filled_pairs<r>(n: usize) -> Buf<(u32, u32)> in r with Alloc in r {
-    let b: Buf<(u32, u32)> in r = Buf::with_capacity(n);
-    for _ in 0..n { if b.len() < b.cap { b.push_within_capacity((0, 0)) } else { break } }
-    b
 }
 
 impl Regex {
@@ -9585,7 +9685,7 @@ fn replace_n<s, t>(
 ) with Alloc in s {
     let expands = find_byte(replacement, b'$').is_some();
     let locs: CaptureLocations in s = CaptureLocations {
-        slots: filled_usize(if expands { re.prog.groups *| 2 } else { 2 }, NONE),
+        slots: filled(if expands { re.prog.groups *| 2 } else { 2 }, NONE),
     };
     let it = Matches::new();
     let last: usize = 0;
@@ -9625,13 +9725,16 @@ fn cap_ref(rep: &[u8], d: usize) -> (usize, usize, usize) {
     (i, j, j)
 }
 
-// `name` as a group number, as Rust's `usize::from_str` reads it: ASCII digits with no sign,
-// none on overflow.
+// `name` as a group number, as Rust's `usize::from_str` reads it: ASCII digits, a `+` before
+// them or none (`${+1}`); none on overflow.
 fn parse_index(name: &[u8]) -> Option<usize> {
-    if name.len() == 0 { return None };
+    let digits = match name {
+        [b'+', rest @ ..] => rest,
+        _ => name,
+    };
+    if digits.len() == 0 { return None };
     let v: usize = 0;
-    for i in 0..name.len() {
-        let c = name[i];
+    for &c in digits {
         if c < b'0' || c > b'9' { return None };
         v = v.checked_mul(10)?.checked_add(usize::from(c -% b'0'))?;
     }
@@ -9749,7 +9852,7 @@ impl Matches {
 /// searched as a set of literals whose search can watch for the NUL, each search tests the bytes
 /// it reads for a 0 beside its candidates, so the haystack is read once; else the first pull
 /// finds the NUL (`std::scan::find`) and every pull searches the haystack up to it, look-around
-/// seeing its end there (decision 14320). Every pull takes the same haystack, from a start at or
+/// seeing its end there. Every pull takes the same haystack, from a start at or
 /// after the last one's, the bytes between them holding no NUL (a grep starts each search after
 /// the line of the last match, whose end it found). It holds no borrow, as [`Matches`] holds
 /// none, so the cache stays free between pulls.
