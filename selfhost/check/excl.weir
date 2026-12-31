@@ -6,6 +6,7 @@ use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{BitSet};
 use std::map::{HashMap};
 use ast::{Mutability};
+use check::kind::{parts_of};
 use check::cx::{Cx, LocalId, Self_, Shared};
 use check::feet::{Wrote};
 use check::into;
@@ -611,10 +612,46 @@ impl Lending {
         out
     }
 
-    // `of`, and the storage of each loan among them that is of some elements: who holds one has no other sign
-    // of that (R-Disjoint clause 1).
+    // All that a value holding `from` comes to, what ended included: what lies among elements that it has a
+    // loan of too.
+    pub fn whole(&self, from: &[Held]) -> Buf<Held> with Alloc, Panic {
+        let out = self.web.whole(&self.now, from);
+        let seen: BitSet<Dep> = BitSet::new();
+        let i = 0usize;
+        while i < out.len() {
+            let h = out[i];
+            i += 1;
+            if h.end != LIVE { continue };
+            let l = self.loan(h.of) ?? continue;
+            if l.at.part.is_none() { continue };
+            for d in &l.at.storage() {
+                if !seen.insert(d) { continue };
+                for k in &self.web.whole(&self.now, &self.of(d)) {
+                    if !out.contains(k) { out.push(*k) }
+                }
+            }
+        };
+        out
+    }
+
+    // `of`, all that a value leads to, and what it leads to past each loan among them that is of some elements:
+    // who holds one has no other sign of that (R-Disjoint clause 1).
     pub fn with_elements(&self, of: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
         let out = of.clone();
+        let left = self.elements(of);
+        while !left.is_empty() {
+            left.difference_with(&out);
+            let more = self.reach(&left);
+            more.difference_with(&out);
+            out.union_with(&more);
+            left = self.elements(&more)
+        };
+        out
+    }
+
+    // The storage of each loan of elements among `of`.
+    fn elements(&self, of: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        let out: BitSet<Dep> = BitSet::new();
         for d in of {
             if let Some(l) = self.loan(d) && l.at.part.is_some() {
                 out.union_with(&l.at.storage());
@@ -790,13 +827,16 @@ impl Lending {
         s
     }
 
-    // The type at `path` below storage of type `t`; `None` past a step no field is.
+    // The type at `path` below storage of type `t`, an array's elements having no step of their own; `None` past
+    // one that no type tells.
     pub fn at_path(&self, cx: &mut Cx, t: TyId, path: &[At]) -> Option<TyId> with Alloc, Panic {
         let t = t;
-        for a in path {
+        for a in path, i in 0usize.. {
             match a {
                 Any => break,
-                Field(f) => t = into::field(cx, t, *f)?,
+                Field(f) => t = into::field(cx, one_of(cx, t), *f)?,
+                // Some of the elements may be a slice of them.
+                Elements if i + 1 < path.len => t = stored_in(cx, one_of(cx, t))?,
                 _ => return None,
             }
         };
@@ -934,7 +974,8 @@ impl Lending {
             }
         };
         let own = self.own_in(&of, from);
-        let through = through.clone();
+        let came = through;
+        let through = came.clone();
         through.union_with(&own);
         through.union_with(&self.exclusive(&self.above(&own)));
         // One held below is the value's own too where its type may point there: a callee may have
@@ -951,6 +992,20 @@ impl Lending {
             };
             if fits {
                 mine.insert(d);
+            }
+        };
+        // A shared one that holds loans of others too, as what a call answered may, points by its own type.
+        if !mutable && any.is_some() && mine.len() > 1 {
+            let fit: BitSet<Dep> = BitSet::new();
+            for d in &mine {
+                if self.lies(cx, d, any) {
+                    fit.insert(d);
+                }
+            };
+            // Nor was it taken through those of others.
+            if !fit.is_empty() {
+                mine = fit;
+                through = came.clone()
             }
         };
         mine = self.top(&mine);
@@ -2053,7 +2108,7 @@ impl Lending {
         if let What::Loan(i) = self.web.what(d) { self.loans[i].reserved = reserved && excl };
         let behind = !reserved && cx.has_mut(t);
         if behind && !excl {
-            let more = self.behind(cx, &s.base);
+            let more = self.behind_all(cx, &s.base);
             let of = self.loan(d).expect("it was taken").at.clone();
             of.behind.union_with(&more);
             self.lends(d, &of, excl)
@@ -2312,11 +2367,12 @@ impl Lending {
 
     // `at` says where in one of the elements it goes on, whose step it takes first where it has not.
     pub fn enters(&self, cx: &mut Cx, at: &mut Spot) with Alloc, Panic {
-        if at.part.is_none() || at.path.is_empty() { return };
-        if at.path.last() is Some(At::Elements | At::Any) { return };
+        if at.part.is_none() || at.path.last() is Some(At::Elements | At::Any) { return };
         for x in &at.base {
-            let t = self.stood(cx, x).and_then(|t| self.at_path(cx, t, &at.path));
-            if t.is_some_and(|t| is_buffer(cx, t)) { return at.goes(At::Elements) }
+            let t = self.stood(cx, x) ?? continue;
+            if self.at_path(cx, t, &at.path).is_some_and(|t| is_buffer(cx, one_of(cx, t))) {
+                return at.goes(At::Elements)
+            }
         }
     }
 
@@ -2415,6 +2471,22 @@ impl Lending {
         let s = self.stood(cx, d) ?? return true;
         self.pointing.reaches(cx, t, s)
     }
+}
+
+// The type of an element of an array or a slice of type `t`, at any depth; `t` where it is none.
+fn one_of(cx: &Cx, t: TyId) -> TyId with Panic {
+    let t = t;
+    while let Ty::Array(_, u) | Ty::Slice(u) = cx.ty(t) { t = u };
+    t
+}
+
+// The type of the elements of a buffer of type `t`.
+fn stored_in(cx: &mut Cx, t: TyId) -> Option<TyId> with Alloc, Panic {
+    let t = t;
+    while let Ty::Borrow(_, u) | Ty::Boxed(_, u) = cx.ty(t) { t = u };
+    let us: Buf<TyId> = Buf::new();
+    parts_of(&cx.prog, &mut cx.types, t, &mut us);
+    us.iter().find_map(|u| if let Ptr(_, e) = cx.ty(*u) { Some(e) } else { None })
 }
 
 // Whether the elements lent out of a value of type `t` lie behind a raw pointer that it holds, in no field

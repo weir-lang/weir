@@ -13,6 +13,7 @@ use check::entering::{all_reached, lent_by, reached};
 use check::deferred;
 use check::feet;
 use check::feet::{Parts};
+use check::kind::{parts_of};
 use check::holds::{borrowed, may_be, may_borrow, pointees, positions};
 use check::handing::{stores_within};
 use check::into;
@@ -22,7 +23,7 @@ use check::nodes::{listed, may_lie, node_of, reads_own, shows_borrow, whole};
 use check::origin;
 use check::origin::{Act, Callee, InstId, NONE, REPLACED, ValId};
 use check::path::{Place, SELF, is_inline};
-use check::types::{ERROR, EffectId, Region, Ty, TyId};
+use check::types::{ERROR, EffectId, ParamId, Region, Ty, TyId};
 use check::unowned;
 use elab::name;
 use elab::name::{Name};
@@ -661,7 +662,21 @@ fn is_past(cx: &mut Cx, u: TyId, t: TyId) -> Bool with Alloc, Panic {
         Rc(_, _, w) | Ref(_, w) | Gen(_, w) | Boxed(_, w) => w,
         _ => return false,
     };
-    may_lie(cx, u, w) || is_past(cx, u, w)
+    in_place(cx, u, w) || is_past(cx, u, w)
+}
+
+// Whether a value of type `u` may lie in one of type `t` itself, past no handle.
+fn in_place(cx: &mut Cx, u: TyId, t: TyId) -> Bool with Alloc, Panic {
+    if may_be(cx, u, t) { return true };
+    match cx.ty(t) {
+        Rc(_, _, _) | Ref(_, _) | Gen(_, _) | Boxed(_, _) => return false,
+        Array(_, e) | Slice(e) => return in_place(cx, u, e),
+        Named(_, _, _) => (),
+        _ => return may_lie(cx, u, t),
+    };
+    let parts: Buf<TyId> = Buf::new();
+    parts_of(&cx.prog, &mut cx.types, t, &mut parts);
+    parts.iter().any(|p| in_place(cx, u, *p))
 }
 
 // What `v` leads to may come to hold the rest of what it brings, by its `parts`.
@@ -686,9 +701,13 @@ fn between(cx: &mut Cx, s: &Nodes, v: ValId, parts: Parts, line: u32, out: &mut 
     if let Ty::Borrow(_, u) = cx.ty(cx.here.trace.val(v).0) {
         // The borrow itself is not stored where it leads.
         for x in &s.of(Node::Val(v)) {
-            let is_it = x.own
+            let is_it = x.own && !(x.node is Node::Local(_))
                 || match x.node {
-                    Local(l) => is_past(cx, u, cx.local_of(l).ty),
+                    // What an answer leads to besides may lie there too.
+                    Local(l) => {
+                        let t = cx.local_of(l).ty;
+                        x.own && in_place(cx, u, t) || is_past(cx, u, t)
+                    },
                     // What a parameter's own parts bring its callers are told.
                     Behind(_) => true,
                     _ => false,
@@ -755,8 +774,15 @@ fn handed_out(
             if o.ended.is_some() { continue };
             let held = cx.local_of(l).ty;
             if let (Behind(_), Ty::Borrow(_, u)) = (o.node, cx.ty(held)) { held = u };
-            let held = opaque_at(cx, o.node, held) ?? continue;
-            for &ty in &elided(cx, caps, held) {
+            // What a local's own borrows lead to is a node of its own.
+            let ps = positions(cx, held);
+            let params = if o.node is Behind(_) {
+                unowned::led_params(cx, held)
+            } else {
+                if !ps.opaque { continue };
+                unowned::params(cx, held)
+            };
+            for &ty in &elided(cx, caps, &params) {
                 let of: Buf<Origin> = Buf::new();
                 for &w in vs {
                     if w == v || cx.ty(cx.here.trace.val(w).0) is Ty::Fn(_) { continue };
@@ -773,24 +799,9 @@ fn handed_out(
     }
 }
 
-// Storage of type `held` that `n` is, if a type parameter's value lies in it; else, of what a parameter by
-// value leads to by its borrows, which `n` is then, one where such a value lies.
-fn opaque_at(cx: &mut Cx, n: Node, held: TyId) -> Option<TyId> with Alloc, Panic {
-    let ps = positions(cx, held);
-    if ps.opaque { return Some(held) };
-    if !(n is Behind(_)) { return None };
-    let to = borrowed(cx, held) ?? return None;
-    for i in 0..cx.types.tys(to).len {
-        let u = cx.types.tys(to)[i];
-        let ps = positions(cx, u);
-        if ps.opaque { return Some(u) }
-    };
-    None
-}
-
 // The payloads of the mutexes that ops of the traits among `caps`, whose types declare no origins, hand
-// out of a borrow of a type parameter's value in `held` (R-HandOut clause 7).
-fn elided(cx: &mut Cx, caps: &Buf<InstId>, held: TyId) -> Buf<TyId> with Alloc, Panic {
+// out of a borrow of a value of one of the type parameters `held` (R-HandOut clause 7).
+fn elided(cx: &mut Cx, caps: &Buf<InstId>, held: &Buf<ParamId>) -> Buf<TyId> with Alloc, Panic {
     let out: Buf<TyId> = Buf::new();
     for &i in caps {
         let of = cx.here.trace.insts[i.0].of ?? continue;
@@ -803,7 +814,7 @@ fn elided(cx: &mut Cx, caps: &Buf<InstId>, held: TyId) -> Buf<TyId> with Alloc, 
             let lends = false;
             for q in 0..o.params.count() {
                 let t = cx.types.at(rows(&cx.prog.params, o.params)[q].ty, &at);
-                lends |= cx.borrows(t) && shares_param(cx, held, t)
+                lends |= cx.borrows(t) && names_one(cx, held, t)
             };
             if !lends { continue };
             let ret = cx.types.at(o.ret, &at);
@@ -817,9 +828,14 @@ fn elided(cx: &mut Cx, caps: &Buf<InstId>, held: TyId) -> Buf<TyId> with Alloc, 
 
 // Whether `u` names a type parameter that a value of `t` may borrow by.
 fn shares_param(cx: &mut Cx, t: TyId, u: TyId) -> Bool with Alloc, Panic {
+    let ps = unowned::params(cx, t);
+    names_one(cx, &ps, u)
+}
+
+// Whether `u` names one of the type parameters `ps`.
+fn names_one(cx: &mut Cx, ps: &Buf<ParamId>, u: TyId) -> Bool with Alloc, Panic {
     let l = cx.types.list(&[u]);
-    for &p in &unowned::params(cx, t) { if mentions(cx, l, p) { return true } };
-    false
+    ps.iter().any(|p| mentions(cx, l, *p))
 }
 
 // Function `f` may store what another of `vs` reaches where one leads that it takes as a type parameter's
@@ -975,7 +991,6 @@ fn stores_in(
                 };
                 continue
             };
-            if o.ty != ERROR && !may_lie(cx, p.ty, o.ty) { continue };
             if p.kind is Mut && to.near.as_ref().is_some_and(|ns| !ns.contains(&o.node)) {
                 continue
             };
@@ -991,15 +1006,17 @@ fn stores_in(
                 };
                 if shared { continue }
             };
-            // What a parameter leads to is of what its type may point to.
-            if o.ty == ERROR && let Behind(l) = o.node && origin::is_local(l) {
-                let to = pointees(cx, cx.local_of(l).ty);
-                let any = to.is_none();
+            // What a parameter leads to is of what its type may point to, and what lies behind a borrow of some of
+            // it is of the same node.
+            let any = o.ty == ERROR || may_lie(cx, p.ty, o.ty);
+            if let Behind(l) = o.node && origin::is_local(l) && any == (o.ty == ERROR) {
+                let to = pointees(cx, if any { cx.local_of(l).ty } else { o.ty });
+                any = to.is_none();
                 for i in 0..to.map(|l| cx.types.tys(l).len) ?? 0 {
                     any = any || may_lie(cx, p.ty, cx.types.tys(to ?? break)[i])
-                };
-                if !any { continue }
+                }
             };
+            if !any { continue };
             let of = Buf::from_slice(from);
             out.push(Gain { to: o.node, ty: p.ty, of, line, handle: None });
             if !(p.kind is Lock) { continue };

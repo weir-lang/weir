@@ -480,6 +480,8 @@ struct LowerMark {
     names: (u32, u32, u32),
     /// Pending closure literals and the closure counter (`drop_fn_closures`).
     closures: (usize, u32),
+    /// The closure-trait bounds noted: one noted since names a type variable that is undone.
+    fn_bounds: usize,
 }
 
 pub struct BodyLowerer<'a> {
@@ -1671,6 +1673,7 @@ impl<'a> BodyLowerer<'a> {
             made: self.made.len(),
             names: (self.next_h, self.next_p, self.next_b),
             closures: (self.fn_closures.len(), self.next_c),
+            fn_bounds: self.fn_bounds.len(),
         }
     }
 
@@ -1688,6 +1691,7 @@ impl<'a> BodyLowerer<'a> {
         (self.next_h, self.next_p, self.next_b) = m.names;
         self.drop_fn_closures(m.closures.0);
         self.next_c = m.closures.1;
+        self.fn_bounds.truncate(m.fn_bounds);
         self.nodes = m.nodes;
         self.caps.restore(m.moved);
     }
