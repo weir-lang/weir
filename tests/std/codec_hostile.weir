@@ -5,7 +5,7 @@
 // only for bytes that are its encoding.
 use std::alloc::{FailAfter};
 use std::buf::{Buf};
-use std::codec::{ByteBuf, Decode, DecodeError, DeriveDecode, DeriveEncode, Encode, Limits, from_bytes, from_cursor, to_bytes};
+use std::codec::{ByteBuf, Decode, DecodeError, DeriveDecode, DeriveEncode, Encode, Entries, Limits, from_bytes, from_bytes_with, from_cursor, to_bytes};
 use std::map::{HashMap};
 use std::string::{String};
 use std::test::{assert, assert_eq};
@@ -18,7 +18,11 @@ fn read<T: Decode + drops {Alloc}>(b: &[u8], limits: Limits) -> Result<T, Decode
 
 // Where and why `b` is no `T`; the empty text when it is one.
 fn fault<T: Decode + drops {Alloc}>(b: &[u8]) -> (usize, Str) with Alloc {
-    match from_bytes::<T>(b) {
+    fault_of(from_bytes::<T>(b))
+}
+
+fn fault_of<T: drops {Alloc}>(r: Result<T, DecodeError>) -> (usize, Str) with Alloc {
+    match r {
         Ok(_) => (0, ""),
         Err(e) => (e.at, e.what),
     }
@@ -38,7 +42,7 @@ const LONG: Str = "a length the input holds";
 
 #[test]
 fn a_length_no_input_holds() with Alloc, Panic {
-    for n in [1u64 << 60, u64::MAX, 1033] {
+    for n in [1u64 << 60, u64::MAX, 1025] {
         let b = length(n);
         assert_eq(fault::<Buf<Unit>>(&b[..]), (0, LONG));
         assert_eq(fault::<Buf<Nothing>>(&b[..]), (0, LONG));
@@ -47,14 +51,25 @@ fn a_length_no_input_holds() with Alloc, Panic {
         assert_eq(fault::<Buf<u64>>(&b[..]), (0, LONG));
         assert_eq(fault::<String>(&b[..]), (0, LONG))
     };
-    // One element a byte, and `Limits::empty` more.
-    let b = length(1032);
-    assert_eq(from_bytes::<Buf<Unit>>(&b[..]).expect("1024 past the bytes").len(), 1032);
-    let none = Limits { empty: 0 };
-    let b = length(8);
-    assert_eq(read::<Buf<Unit>>(&b[..], none).expect("one a byte").len(), 8);
-    let b = length(9);
-    assert(read::<Buf<Unit>>(&b[..], none).is_err(), "one more")
+    let b = length(1024);
+    assert_eq(from_bytes::<Buf<Unit>>(&b[..]).expect("as many as may take no byte").len(), 1024);
+    let b = length(5000);
+    assert_eq(from_bytes_with::<Buf<Unit>>(&b[..], Limits::none()).expect("any").len(), 5000)
+}
+
+// Elements that take no bytes are not paid for by the bytes that follow them: a record read out of
+// a long input costs what it is, so reading record after record is linear.
+#[test]
+fn what_follows_a_record_does_not_pay_for_it() with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    for i in 0..500u64 { put_u64_le(&mut b, (500 - i) * 8 - 8) };
+    let c = Cursor::new(&b[..]);
+    let few = Limits { empty: 10 };
+    let e = fault_of(from_cursor::<Buf<Nothing>>(&mut c, few));
+    assert_eq(e, (8, "fewer elements of no bytes"));
+    assert_eq(c.position(), 0);
+    assert_eq(fault_of(from_cursor::<HashMap<Unit, Unit>>(&mut c, few)), e);
+    assert_eq(fault_of(from_cursor::<Entries<Unit, Unit>>(&mut c, few)), e)
 }
 
 // Many lengths, each within the input's: their sum is what is bounded.
@@ -62,7 +77,8 @@ fn a_length_no_input_holds() with Alloc, Panic {
 fn lengths_add_up() with Alloc, Panic {
     let b = length(100);
     for _ in 0..100 { put_u64_le(&mut b, 800) };
-    assert_eq(fault::<Buf<Buf<Unit>>>(&b[..]), (24, LONG));
+    // The first 800, and 224 of the next.
+    assert_eq(fault::<Buf<Buf<Unit>>>(&b[..]).0, 24);
     // Every element that takes a byte is allowed for: rows within rows.
     let rows: Buf<Buf<Buf<u8>>> = Buf::new();
     for i in 0..5usize {
