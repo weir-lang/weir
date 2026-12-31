@@ -25,6 +25,21 @@ struct Waiters {
     queue: Deque<(usize, Waker)>,
 }
 
+// Takes ticket `t` out of `q`, whose tickets ascend: whether it was there. By halves, since a
+// waiter looks for itself under the lock after every wake, when it is mostly gone.
+fn withdraw<r>(q: &mut Deque<(usize, Waker)> in r, t: usize) -> Bool {
+    let (lo, hi) = (0usize, q.len());
+    // Each step halves `hi - lo`, so 64 steps reach an empty range.
+    for _step in 0..64usize {
+        if hi <= lo { break };
+        let mid = lo +% (hi -% lo) / 2;
+        let Some(&(u, _)) = q.get(mid) else { break };
+        if u == t { return q.remove(mid).is_some() };
+        if u < t { lo = mid +% 1 } else { hi = mid }
+    };
+    false
+}
+
 /// A wake-up one task sends another, as tokio's `Notify`: `notified()` waits for a notification,
 /// `notify_one()` wakes the oldest waiting task or, with none waiting, keeps one notification for
 /// the next `notified()`, which then returns at once, so a notification that comes before the
@@ -84,11 +99,11 @@ impl Notify {
                 },
                 Some(t) => {
                     park(w) on_abort { self.abandon(t) };
-                    // Taken out of the queue, by a notifier that then woke the task: `popped` says
-                    // so without the lock. Else a cancel of the task's scope may have readied it
-                    // with no notification (`Tasks::park`): still queued, it leaves the queue and
-                    // waits again, cancelled there.
-                    if t < self.popped.load(Acquire) || !self.leave(t) { return }
+                    // Else a cancel of the task's scope readied it with no notification
+                    // (`Tasks::park`): it is cancelled at `yield_now`, which makes no key. One
+                    // that a cancelled `park` was given stays in the executor's table.
+                    if self.was_woken(t) { return };
+                    yield_now()
                 },
             }
         }
@@ -129,7 +144,7 @@ impl Notify {
         let _woken = park_timeout(w, d) on_abort { self.abandon(t) };
         // Gone from the queue, a notifier took its place, and its wake is this task's, whatever
         // the park answered. Still queued, no notification came: the task leaves.
-        if !self.leave(t) { return true };
+        if self.was_woken(t) { return true };
         let left = end -| Clock.now();
         if left <= 0 { return false };
         // The park answered before `d` passed, as a world's does.
@@ -140,24 +155,15 @@ impl Notify {
     // The cleanup of a task cancelled while it waits under ticket `t`: still queued, it leaves
     // the queue; else a notification woke it, which it passes on.
     fn abandon(&self, t: usize) with Tasks, Lock portable {
-        if !self.leave(t) { self.notify_one() }
+        if self.was_woken(t) { self.notify_one() }
     }
 
-    // Leaves the queue under ticket `t`: whether it was still there.
-    fn leave(&self, t: usize) -> Bool with Lock portable {
-        self.state.with_lock(|s| {
-            let found = false;
-            for i in 0..s.queue.len() {
-                if let Some(e) = s.queue.get(i) {
-                    if e.0 == t {
-                        let _ = s.queue.remove(i);
-                        found = true;
-                        break
-                    }
-                }
-            };
-            found
-        })
+    // Whether a notifier took ticket `t` out of the queue; where none did, the ticket leaves it.
+    // `popped` says so without the lock. Its `Release` stores are made under the lock and only
+    // ascend, so a waiter that reads one past its ticket was taken; one that reads an older one
+    // looks in the queue.
+    fn was_woken(&self, t: usize) -> Bool with Lock portable {
+        t < self.popped.load(Acquire) || !self.state.with_lock(|s| withdraw(&mut s.queue, t))
     }
 
     // Takes the kept notification, if there is one.
@@ -170,12 +176,13 @@ impl Notify {
     }
 
     // Queues `w` for the next `notify_one()` or `notify_all()` to wake, after any task waiting
-    // now: `Watch::changed` queues its key before it looks at the version.
-    fn enqueue(&self, w: Waker) with Lock portable, Alloc portable {
+    // now, and answers its ticket: `Watch::changed` queues its key before it looks at the version.
+    fn enqueue(&self, w: Waker) -> usize with Lock portable, Alloc portable {
         self.state.with_lock(|s| {
             let t = s.next;
             s.next +%= 1;
-            s.queue.push_back((t, w))
+            s.queue.push_back((t, w));
+            t
         })
     }
 
@@ -301,13 +308,21 @@ impl<T: copy + owned + portable> Watch<T> {
             };
             // The key is made outside the lock, which no operation of the executor may meet.
             let w = waker();
-            self.waiters.enqueue(w);
+            let t = self.waiters.enqueue(w);
             // Queued before the second look: a `send` this look misses stores its version after
-            // it, so its `notify_all()` finds the key queued and wakes it. One the look sees woke
-            // the key already or leaves it queued, a stale key the next `send` wakes in vain;
-            // woken here, `park` gives it back to the executor at once.
-            if self.version() != *seen { wake(w) };
-            park(w)
+            // it, so its `notify_all()` finds the key queued and wakes it. One the look sees may
+            // have come before the key was queued: woken here, `park` gives it back to the executor
+            // at once.
+            let moved = self.version() != *seen;
+            if moved { wake(w) };
+            // The key leaves the queue with its task, cancelled or not: a value that is sent once,
+            // a server's shutdown, would else gather one from every wait that ended before it.
+            park(w) on_abort {
+                let _ = self.waiters.was_woken(t);
+            };
+            // Readied by neither, the task's scope is cancelled, and the task here
+            // (`Notify::notified`).
+            if !self.waiters.was_woken(t) && !moved { yield_now() }
         }
     }
 }
@@ -774,8 +789,9 @@ impl<r> Semaphore in r {
                     park(w) on_abort { self.abandon(t) };
                     // Gone from the queue, a release handed this task its permit. Still queued, a
                     // cancel of the task's scope readied it with none (`Tasks::park`): it leaves
-                    // the queue and waits again, cancelled there.
-                    if !self.leave(t) { return }
+                    // the queue and is cancelled at `yield_now` (`Notify::notified`).
+                    if !self.leave(t) { return };
+                    yield_now()
                 },
             }
         }
@@ -889,19 +905,7 @@ impl<r> Semaphore in r {
 
     // Leaves the queue under ticket `t`: whether it was still there.
     fn leave(&self, t: usize) -> Bool with Lock portable {
-        self.state.with_lock(|s| {
-            let found = false;
-            for i in 0..s.queue.len() {
-                if let Some(e) = s.queue.get(i) {
-                    if e.0 == t {
-                        let _ = s.queue.remove(i);
-                        found = true;
-                        break
-                    }
-                }
-            };
-            found
-        })
+        self.state.with_lock(|s| withdraw(&mut s.queue, t))
     }
 }
 
