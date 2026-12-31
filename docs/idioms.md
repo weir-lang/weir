@@ -124,6 +124,14 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `v.reverse(); while let Some(x) = v.pop() { … }` to take each element in order; `reverse`, `truncate`, `reverse` to drop the first ones | `for x in v.into_iter() { … }`; `v.remove_range(0, n)` | 34 |
 | a second `Buf` for a body whose length is written before it | `put_prefixed(&mut out, Prefix::Varint, \|out\| …)` (`std::wire`) | 34 |
 | `if n < 64 { 1 << n } else { 0 }`, `(at + align - 1) & !(align - 1)` | `1u64.unbounded_shl(n)`, `at.align_up(align)`, which panics where `align` is no power of two | 34 |
+| `t[(x & 7).wrap::<usize>()]`, `let (i, j) = (x & 7, y & 7);`, `min(n, b.len())` before an index | `t[x.wrap::<usize>() & 7]`, a `let` each, `if n < b.len() { n } else { b.len() }`: the bound goes with the last step and the one name | 4 |
+| `F: Fn(&[u8]) -> T` for a callback that reads a file, sleeps or receives | `f: fn(&[u8]) -> T`; under `F: Fn` nothing may wait | 23 |
+| an `Fs` of the row used in a parallel loop's item or in a task; `std::net::Evented` in a program with files and no sockets | `with Blocking;` (`std::fs`) the first line of the item or the task | 35 |
+| a child after another; a thread by hand for each child | a `fork` a child under a `Pool` of as many threads as children are to run at once | 36 |
+| `Alloc portable, Fs local portable` on each `pub fn` of a module over files | `pub row Files = Alloc portable, Fs local portable;`, then `with Files` | 37 |
+| `each(&self.a, \|x\| self.b.add(x))`, `let l = &mut self.rows[i]; l.a.extend_from_slice(&l.b)` | a `for` over `self.a`; a function given `&self.a` and `&mut self.b`; a method of the row | 38 |
+| `fn next(text: &[u8], at: &mut usize) -> &[u8]`, whose answer holds `at` borrowed too | `-> &{text} [u8]` | 38 |
+| `Rc` and `Weak` for parents and children, `Option<Box<Node>>` for a graph | a `Table<NodeId, Node>` that owns the nodes, links by `NodeId` | 39 |
 
 ## 1. One case: `let … else`, `if let`, `?`, `??`, a method
 
@@ -305,6 +313,17 @@ fn main() -> usize {
 //> outcome: value 2
 //> trace:
 ```
+
+The bound is on the value that indexes, under the name that indexes:
+
+| Kept | Lost |
+|---|---|
+| `t[x.wrap::<usize>() & 7]` | `t[(x & 7).wrap::<usize>()]`: no fact follows a conversion |
+| `let i = x & 7; let j = y & 7;` | `let (i, j) = (x & 7, y & 7);`: nor a tuple |
+| `let k = if n < b.len() { n } else { b.len() };`, `if k > b.len() { k = b.len() };` | `min(n, b.len())`, `b.len() -\| n` |
+| `t[x % 8]`, `t[b >> 5]` for a `u8` into 8 | `t[k *% 4]` for a `k` below 8: bind the product and test it |
+
+`b.get_range(lo, hi)` answers an `Option` and asks for no fact: `b.get_range(0, n) ?? b` is the first `n` bytes, or all of them.
 
 With `Panic` in scope the surface elaborates an index to its checked form. For the index built-ins that have a proved form, an element of a byte view or an array (`byte_at[Panic]`, `array_get[Panic]`) and a byte view's part `&b[..n]`, native code computes an index the facts prove in range as the proved form, with no compare and no panic path (core.md §1.3): in `fn count(b: &[u8]) -> u64 with Panic`, `b[i]` under `for i in 0..b.len()` has no bounds test in `weir build -O --emit-llvm` (its one `weir_rt_fatal` is the overflow of `t += 1`), while `b[i]` in a function that knows nothing of `i` keeps its `weir_rt_fatal_bounds`. An element of a `Buf<T>` or of another slice `&[T]` under `Panic` is std's checked getter (`get_checked`), which compares the index itself though the facts prove it: `weir build -O` usually removes that compare, and `-O0`, which `weir test --native` builds, keeps it. The same loop with no `Panic` in the row checks and calls no getter that tests, so keep a hot loop over a `Buf` or a `&[T]` in a function without `Panic`.
 
@@ -1582,6 +1601,67 @@ fn main() with Alloc, Panic, Stdout {
 
 A generic function may pass its callbacks on unchanged, `solve(input, parse, part1)`. What does not check yet: a function that adapts a callback by wrapping it in a closure of its own, `|b| { let r: Result<T, BadInput> = Ok(parse(b)); r }` to hand a parser that cannot fail where a fallible one is taken, is refused (R-Store at the call, R-Canon at `parse(b)`), so give such a caller a parser that answers the `Result` itself.
 
+### When the callback waits
+
+Nothing may wait under `F: Fn`: no file or socket, no `sleep`, no channel, in a callback of your own or of an iterator's `map` and `filter`. The refusal is R-Canon, which advises a `for` loop, or R-Bound, which asks for `Fs any`, with an R-Loan of "an S edge" beside it. Where no loop can stand, since the callback is an argument, the parameter is `f: fn(A) -> R`. What the closure performs then stays with the function that writes it: neither `joined` nor `framed` below has `Fs` in its row.
+
+| | `F: Fn(A) -> R` | `f: fn(A) -> R` |
+|---|---|---|
+| may wait | no | yes |
+| may be kept in a struct, answered | yes | no, it lasts for the call |
+| may write what it captures | yes | yes |
+| the row of the function that calls it | `F::E` | nothing; `f: fn(A) with Write` for an effect the function supplies |
+
+A function that waits itself between two calls of `f`, as one that tries again after a `sleep` does, says `with Clock local` (or `Fs local`): it goes on in the thread it started in, so `f` need not be `portable`, which R-Migrate asks otherwise.
+
+A callback handed on is written `|name| read(name)`. The bare `read` does as well in many places, but is R-Envelope-Decl in a `pub fn` where something alive owns memory, and that message does not say this.
+
+```weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::string::{println};
+
+// `read` may wait: it is a `fn` parameter, and its caller's `Fs` does not show here.
+pub fn joined(
+    names: &[&[u8]],
+    read: fn(&[u8]) -> Result<Buf<u8>, ErrorKind>,
+) -> Result<Buf<u8>, ErrorKind> with Alloc {
+    let all: Buf<u8> = Buf::new();
+    for name in names { all.extend_from_slice(&read(*name)?) };
+    Ok(all)
+}
+
+// Hands `read` on. `all` owns memory, so not `joined(part, read)` but a closure that calls it.
+pub fn framed(
+    names: &[&[u8]],
+    read: fn(&[u8]) -> Result<Buf<u8>, ErrorKind>,
+) -> Result<Buf<u8>, ErrorKind> with Alloc {
+    let all = Buf::from_slice(b"<");
+    all.extend_from_slice(&joined(names, |name| read(name))?);
+    all.push(b'>');
+    Ok(all)
+}
+
+fn page(dir: &Dir) -> Result<Buf<u8>, ErrorKind> with Alloc, Fs local {
+    framed(&[b"head", b"body"], |name| dir.read_all(name))
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"head", b"a").expect("head written");
+    dir.write_all(b"body", b"bc").expect("body written");
+    println(f"{page(&dir).expect("a page")}");
+    println(f"{framed(&[b"x"], |name| Ok(Buf::from_slice(name))):?}")
+}
+//> <abc>
+//> Ok(b"<x>")
+//> outcome: value ()
+//> trace:
+```
+
 ## 24. A callback that can fail answers a `Result`
 
 A callback that can fail answers `Result<T, E>`, and the function that calls it reads the answer with `match` or passes it on with `?`. A `Throw<E>` in the callback's row does not reach that function: under `P: Fn`, the throw is part of `P::E`, which the function's caller supplies, so a `catch(|| parse(b))` the function writes around the call never sees it, and the error lands in the caller's handler instead (a `catch` in `main` around the call of `solve`). With a `fn(&[u8]) -> T with Throw<E>` parameter the function can catch it, but every caller's row repeats the `Throw<E>` (§23), and `catch(|| parse(b))` with a borrowed argument is refused today (R-Loan), leaving a `handler` of the function's own. The `Result` says in the type what can go wrong.
@@ -1677,6 +1757,8 @@ perf annotate --stdio w.fn_paths.1
 ```
 
 The `jb` under `right + up` is the overflow check `Panic` asks for, its panic path out of line. `weir test --native` builds at `-O0`: time a hot path in a `weir build -O` binary, not in a native test (§6).
+
+An `enum` that is `copy` is copied whole by `let op = code[pc]; match op { … }`: its tag and every operand are taken apart before the jump. `match &code[pc] { Add { to, .. } => … *to … }` loads in each arm the operands that arm uses. In a machine of five instructions the borrow took a third fewer instructions, 10.0 against 14.8 thousand million, and yet a sixth more cycles. So write the copy, which reads better, and try the borrow where a profile shows the `match`, by cycles. In a `match` on a pair of values a last arm `(x, y) => slow(x, y)` rebuilds both; `_ => slow(regs[a], regs[b])` does not (8% of the instructions of such an addition, no difference in cycles).
 
 Three shapes cost a vector kernel at `-O` whatever its source says: an `i1` vector (a compare's result) live across blocks or joined by a shuffle is taken apart a lane at a time at the x86-64 baseline (thousands of `movzbl`/`pinsrb`), so keep lane values and compare once; a call anywhere in a hot loop's hit path can make LLVM spill and reload the loop's vectors every iteration, even when the path never runs, so move the hit's work out of the loop; and two 32-lane `to_bits` joined into a `u64` (`lo | hi << 32`) can become a `<64 x i1>`, which x86 without AVX-512 builds a lane at a time, so test each half. Where instructions, not cycles, are the question, `valgrind --tool=callgrind --dump-instr=yes --dump-line=yes` of a build with `-g` at two round counts gives, by their difference, each Weir line's instructions per round.
 
@@ -2048,6 +2130,8 @@ Do not hint by habit: LLVM inlines small functions unasked, and Rust's reason to
 
 A variant whose payload needs names to be read has them: `Move { by: Int, times: Int }`, not `Move(Int, Int)` with a comment, and not a struct declared only to be `Move`'s payload, which gives the arm a second name to unwrap and the reader a second declaration to find. One field whose type says what it is needs no name (`Num(Int)`, `Add(Box<Expr>, Box<Expr>)`). A payload stays a struct where something beyond the variant takes it whole: a function's parameter, a second variant, or a box around it, which keeps a large variant from sizing every value of the enum (`If(Box<IfExpr>)`).
 
+A variant is written bare where one `enum` in scope has the name. A pattern looks it up in the type it matches; an expression does not, so with `Nil` in `Op` and in `Value`, `Nil =>` is read and `xs[i] = Nil` is S-Name, wanting `Value::Nil`. A type's name wins too: `Int(3)` is the built-in type, and a `struct Table` hides a variant `Table`. A program with several enums, tokens, a tree, instructions and values, gives each names of its own before the first line: `Integer` and not `Int`, `LoadNil` beside `Nil`.
+
 A value like another but for a field or two is `..base`. The literal then says what changes, and a field added later is carried over instead of failing every copy written by hand.
 
 ```weir
@@ -2238,6 +2322,515 @@ fn main() with Alloc, Panic, Stdout {
 //> line 7: 1
 //> [(3, "b"), (3, "c")]
 //> Some(1)
+//> outcome: value ()
+//> trace:
+```
+
+## 35. Many files, read on many threads
+
+A thread that reads a file waits for the kernel, so the files are shared out among threads and each makes its own system calls. Which of three shapes:
+
+| The program | Write |
+|---|---|
+| has a list of files, and can show the answers a batch at a time | `std::parallel::map` over the list. No executor, no channel, and the answers are in the order of the list |
+| shows answers while it still finds files | tasks under `std::task::Pool` with a `std::sync::Channel` between them: one walks and sends paths, some tens to a message, the others receive, read and send what they made |
+| waits for sockets too | `std::net::Evented`, whose `Net` in a row serves files as well. For files alone it costs more: each open, read and close is a trip through the reactor |
+
+In the first two the item or the task begins `with Blocking;`, `std::fs`'s handler of one system call an operation, and the row of the function around it has `Sys`. The `Fs` of that function's own row is refused there, R-Envelope in the loop and R-Held in a task: it may be one whose operations wait on an executor, which the loop has not and the task cannot know to be its own. A `Dir` opened outside is borrowed by all of them.
+
+The work on one file is a function `with Alloc, Fs local` (§37). A test runs it over `MemFs`, with no thread.
+
+```weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, Walk, cwd};
+use std::memfs::{MemFs, root};
+use std::parallel::{Parallel, Threaded, map};
+use std::scan::{count};
+use std::string::{eprintln, println};
+use std::test::{assert_eq, assert_ok};
+use std::thread::{cpu_count};
+
+// The files beneath `at` whose names end in `end`.
+fn files(dir: &Dir, at: &[u8], end: &[u8]) -> Result<Buf<Buf<u8>>, ErrorKind> with Alloc, Fs local {
+    let found: Buf<Buf<u8>> = Buf::new();
+    let walk = Walk::new(at);
+    while let Some(e) = walk.next(dir)? {
+        if e.kind.is_file() && e.path.ends_with(end) { found.push(Buf::from_slice(e.path)) }
+    };
+    Ok(found)
+}
+
+// The work on one file. It names `Fs`, so a test runs it over files in memory.
+fn lines(dir: &Dir, path: &[u8]) -> Result<usize, ErrorKind> with Alloc, Fs local {
+    Ok(count(&dir.read_all(path)?, 0, b'\n'))
+}
+
+// The answers are in the order of `paths`, however many threads there are.
+fn all_lines(dir: &Dir, paths: &[Buf<u8>]) -> Buf<Result<usize, ErrorKind>> with
+    Alloc portable,
+    Panic,
+    Parallel,
+    Sys portable,
+{
+    map(paths.len(), |i| {
+        with Blocking;
+        match paths.get(i) {
+            Some(path) => lines(dir, path),
+            None => Err(NotFound),
+        }
+    })
+}
+
+fn main() -> ExitCode with Alloc, Panic, Stderr, Stdout, Sys, Threads {
+    with Blocking;
+    with Threaded(atomic(cpu_count()));
+    let dir = cwd().expect("a working directory");
+    let paths = files(&dir, b".", b".md").expect("the files listed");
+    let status = ExitCode::SUCCESS;
+    // A thousand at a time, so that the first answers show before the last file is read.
+    for some in paths.chunks(1000) {
+        for path in some, n in &all_lines(&dir, some) {
+            match n {
+                Ok(n) => println(f"{n} {path}"),
+                Err(e) => {
+                    eprintln(f"{path}: {e}");
+                    status = ExitCode::FAILURE
+                },
+            }
+        }
+    };
+    status
+}
+
+#[test]
+fn counts_lines() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.create_dir_all(b"docs/old").expect("docs");
+    dir.write_all(b"docs/old/a.md", b"1\n2\n").expect("a written");
+    dir.write_all(b"docs/b.txt", b"1\n").expect("b written");
+    let found = assert_ok(files(&dir, b"docs", b".md"));
+    assert_eq(lines(&dir, &found[0]), Ok(2));
+    assert_eq(found.len(), 1);
+    assert_eq(&found[0][..], b"docs/old/a.md")
+}
+//> outcome: exit 0
+//> trace:
+```
+
+`all_lines` has `Sys portable` in its row since its items run on other threads. An item answers its value, a `Result` where it may fail, and the code after the loop prints: what items print themselves comes in any order.
+
+The second shape, a search that prints what it finds while the walk goes on. `Lanes` stands outside the `with`, and every task borrows it. The last task that can send closes `texts`, which ends the loop of the body:
+
+```weir
+use std::buf::{Buf};
+use std::fs::{Blocking, Dir, Fs, Walk, cwd};
+use std::io::{StdoutWrite, write_all};
+use std::string::{String, append_fmt};
+use std::sync::{Channel};
+use std::task::{Pool, Tasks};
+use std::thread::{cpu_count};
+
+// What the tasks hand each other: 32 paths at a time, and the lines found in them.
+struct Lanes {
+    runs: Channel<Buf<Buf<u8>>>,
+    texts: Channel<Buf<u8>>,
+    // The tasks that may still send a text; the last one closes `texts`.
+    left: Atomic<usize>,
+}
+
+impl Lanes {
+    fn walk(&self, dir: &Dir) with Alloc, Fs local, Lock, Tasks {
+        let walk = Walk::new(b".");
+        let run: Buf<Buf<u8>> = Buf::new();
+        loop {
+            match walk.next(dir) {
+                Ok(Some(e)) => if e.kind.is_file() { run.push(Buf::from_slice(e.path)) },
+                Ok(None) => break,
+                // A directory that cannot be read: the walk goes on after it.
+                Err(e) => {
+                    let line = String::from_fmt(f"{walk.path()}: {e}\n");
+                    let _ = self.texts.send(line.into_bytes());
+                },
+            };
+            if run.len() == 32 && self.runs.send(replace(&mut run, Buf::new())).is_err() { break }
+        };
+        let _ = self.runs.send(run);
+        self.runs.close();
+        self.done()
+    }
+
+    fn search(&self, dir: &Dir, word: &[u8]) with Alloc, Fs local, Lock, Panic, Tasks {
+        while let Some(run) = self.runs.recv() {
+            let text: Buf<u8> = Buf::new();
+            for path in &run { look(dir, path, word, &mut text) };
+            if self.texts.send(text).is_err() { break }
+        };
+        self.done()
+    }
+
+    fn done(&self) with Lock, Tasks {
+        if self.left.fetch_sub(1, SeqCst) == 1 { self.texts.close() }
+    }
+}
+
+// The lines of one file that hold `word`.
+fn look(dir: &Dir, path: &[u8], word: &[u8], out: &mut Buf<u8>) with Alloc, Fs local, Panic {
+    match dir.read_all(path) {
+        Ok(text) => for line in text.lines(), n in 1.. {
+            if line.find(word).is_some() { append_fmt(out, f"{path}:{n}: {line}\n") }
+        },
+        Err(e) => append_fmt(out, f"{path}: {e}\n"),
+    }
+}
+
+fn main() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    with Blocking;
+    with StdoutWrite;
+    let dir = cwd().expect("a working directory");
+    let jobs = cpu_count();
+    let lanes = Lanes { runs: Channel::new(64), texts: Channel::new(64), left: atomic(jobs + 1) };
+    with Pool(slots(), jobs + 1, atomic(false)) {
+        spawn(|| {
+            with Blocking;
+            lanes.walk(&dir)
+        });
+        for _ in 0..jobs {
+            spawn(|| {
+                with Blocking;
+                lanes.search(&dir, b"TODO")
+            })
+        };
+        while let Some(text) = lanes.texts.recv() {
+            let _ = write_all(&text);
+        }
+    }
+}
+
+//> outcome: value ()
+//> trace:
+```
+
+The lines of a run stay together and the runs come in any order. To keep the order of the walk, number the runs and hold a text back until those before it are written, as examples/find/ordered.weir does.
+
+## 36. Several programs at once
+
+A task that waits for a child holds its thread, so a `Pool` of `jobs` threads runs `jobs` children at once and keeps the others waiting. As in §35 the handlers stand in the task, here two: `std::fs::Blocking` and `std::command::Blocking`.
+
+```weir
+use std::buf::{Buf};
+use std::command::{Blocking, Command, ExitStatus, Program, search_path};
+use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+use std::error::{ErrorKind};
+use std::fs;
+use std::fs::{Dir, cwd};
+use std::string::{println};
+use std::task::{Pool, Scope};
+
+// Runs `cc -c FILE` for each of `files`, at most `jobs` at once: how each ended, in their order.
+fn compile(
+    cc: &Program,
+    dir: &Dir,
+    files: &[&[u8]],
+    jobs: usize,
+) -> Buf<Result<ExitStatus, ErrorKind>> with Alloc, Lock, Panic, Reactor, Sys, Threads {
+    let room: Buf<Result<ExitStatus, ErrorKind>> = Buf::new();
+    room.resize(files.len(), Err(Interrupted));
+    let ends = mutex(room);
+    with Pool(slots(), jobs, atomic(false)) {
+        with Scope(open());
+        for &file in files, i in 0.. {
+            fork(|| {
+                with fs::Blocking;
+                with Blocking;
+                let ran = Command::new(b"cc").args(&[b"-c", file]).output(cc, dir, 1 << 16, None);
+                let end = ran.map(|o| o.status);
+                ends.with_lock(|all| { all[i] = end })
+            })
+        }
+    };
+    ends.with_lock(|all| replace(all, Buf::new()))
+}
+
+fn main() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    with fs::Blocking;
+    with Blocking;
+    let dir = cwd().expect("a directory");
+    dir.mkdir(b"bin").expect("a directory of programs");
+    make(&dir);
+    let cc = search_path().expect("a search path").find(b"cc").expect("cc on PATH");
+    println(f"{compile(&cc, &dir, &[b"a.c", b"b.c", b"c.c"], 2):?}")
+}
+
+// A compiler for this example: under `weir run` a program is a script of the simulated device.
+fn make(dir: &Dir) with Sys {
+    if let Ok(f) = sys_run(op_openat(dir.fd(), b"bin/cc", OPEN_WRITE | OPEN_CREATE, 0o755)) {
+        let _ = sys_run(op_write_at(&f, b"#!sim\nout ok\nexit 1\n", 0));
+        let _ = sys_run(op_close(f));
+    }
+}
+//> [Ok(Code(1)), Ok(Code(1)), Ok(Code(1))]
+//> outcome: value ()
+//> trace:
+```
+
+Under `weir run` a program is a script of the simulated device; `main` writes one, and a real program has only `search_path`.
+
+What a child wrote leaves its `Output` by a pattern, `Ok(Output { stdout, .. }) => stdout`.
+
+Two things about a function that installs an executor, as `compile` does:
+
+- **What it answers.** `compile`'s result leaves through a `Mutex` made before the `with`. Where the `with` itself answers a value that owns memory, `with Pool(…) { total(xs) }` with a `Buf` for its answer, the row says `Alloc {alloc: tail}`, an allocator that does not fail; so does the row of each `pub fn` that calls it. Without it the refusal is S-Unwind, "bind the call that may abort before moving", and no binding helps.
+- **What it cannot delegate.** A helper with `Fork` in its row may start a task that computes, not one that waits: R-Held, since no row says that the helper's `Net` or `Clock` is the executor behind its `Fork`. Keep the `fork` where the scope is opened, and give the task's body a function of its own.
+
+## 37. The row of a function over files
+
+| Who runs it | A private function | A `pub fn` |
+|---|---|---|
+| one thread, or a task or a parallel item that has its own `Blocking` | `Alloc, Fs local` | `Alloc portable, Fs local portable` |
+| tasks of `std::net`'s executors, `Net` in the caller's row | `Alloc, Fs` | `Alloc portable, Fs`, and `portable` after whatever else it uses |
+
+The first line is right for nearly every program of files: the only thing it gives up is a caller with `Net`, which is R-Bound at the call.
+
+**`local`** says that the function goes on in the thread it started in. A bare `Fs` may be served by an executor that moves a waiting task to another thread, so everything held across a read must be able to move: `BufWrite`, which writes through a `&mut`, is not, and R-Bound asks for `Write: portable`, which nothing can give. `Fs local` ends that.
+
+**`portable`** after an effect says that its handler may serve several threads, which std's file operations ask of `Alloc` and `Fs`. A private function's words are worked out from its body. A `pub fn` is checked against its signature alone and has to say them, so what passed becomes R-Bound when `pub` is added. The `help:` line has the right word, a word at a time. Name the row and the words are said once (in the functions that use all of it: one that only writes files has `Fs local portable` alone, or R-UnusedCap); where a message about a named row offers `Files local portable`, change the entry within `Files`.
+
+```weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::io::{BufWrite, Write, write_fmt};
+use std::memfs::{MemFs, root};
+use std::string::{print};
+
+// What a `pub fn` over files uses, said once.
+pub row Files = Alloc portable, Fs local portable;
+
+pub fn sizes(dir: &Dir) -> Result<Unit, ErrorKind> with Files, Write {
+    for entry in &dir.read_dir()? {
+        let name = entry.file_name();
+        write_fmt(f"{name}: {size(dir, name)?}\n")?
+    };
+    Ok(())
+}
+
+// Private: the plain words.
+fn size(dir: &Dir, name: &[u8]) -> Result<usize, ErrorKind> with Alloc, Fs local {
+    Ok(dir.read_all(name)?.len())
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"one").expect("a written");
+    dir.write_all(b"b", b"three").expect("b written");
+    let out: Buf<u8> = Buf::new();
+    with BufWrite(&mut out) { sizes(&dir).expect("the sizes") };
+    print(&out)
+}
+
+//> a: 3
+//> b: 5
+//> outcome: value ()
+//> trace:
+```
+
+More words come from the messages:
+
+- `Alloc {alloc: tail} portable`, in a function that calls itself and reads files, and in every `pub` caller: its frames are taken from the `Alloc`, which must not fail there.
+- `Net portable migrates cross inside(Alloc)` beside `Alloc {alloc: tail} portable`, in a `pub fn` that starts tasks under `Net`: the tasks allocate, so the `Alloc` must outlive the executor.
+- `Throw<Error> migrates`, in a `pub fn` that a `catch` calls, where `Error` owns memory. An error of numbers and `ErrorKind`s needs nothing.
+- `f: fn(usize) with Write any`, a callback handed a `Write` whose body calls a `pub fn`: `pub` supplies the `any`, a callback's type has to write it.
+
+## 38. Two fields of one struct at once
+
+The checker follows fields through a loop and through the arguments of one call. It does not follow them through a closure, nor through a `let` that borrows an element of a `Buf`.
+
+| | |
+|---|---|
+| `for x in &self.a { self.b.add(x) }`, and `self.note(x)` where `note` writes other fields than `a` | accepted |
+| `join(&self.a, &mut self.b)`, `self.b.extend(self.a.iter().copied())` | accepted |
+| `each(&self.a, \|x\| self.b.add(x))`, `self.a.retain(\|x\| self.b.has(x))`, `self.a.sort_by(…)` with `self.b` in the closure | R-Loan, in a `let` for each field and in `let S { a, b } = self;` too |
+| `let l = &mut self.rows[i]; l.a.extend_from_slice(&l.b)` | R-Loan |
+| `for x in self.view() { self.b.add(x) }`, `view` a method that answers `&self.a` | R-Loan: `view` borrows all of `self`. Name the field |
+
+For what is refused, in this order: a `for` loop in place of the closure; a free function that takes the two fields, with the closure inside it; a method of the element, `self.rows[i].join()`; a number the closure counts in a local, stored after the call; and `let a = take(&mut self.a);` (`std::default`), the work, `self.a = a`, where the call needs all of `self`.
+
+```weir
+use std::buf::{Buf};
+use std::string::{println};
+
+struct Team {
+    wins: Buf<u32>,
+    losses: Buf<u32>,
+}
+
+impl Team {
+    // Two fields of the element: a method of it, not a `let` in `League`.
+    fn swap_sides(&mut self) {
+        swap(&mut self.wins, &mut self.losses)
+    }
+
+    fn total(&self) -> u32 with Panic {
+        self.wins.iter().copied().sum()
+    }
+}
+
+struct League {
+    teams: Buf<Team>,
+    totals: Buf<u32>,
+    // The numbers of the teams, the best first.
+    order: Buf<usize>,
+    changes: usize,
+}
+
+// The closure reads one list while the call writes the other: a function given both.
+fn sort_by_total(order: &mut Buf<usize>, totals: &[u32]) with Panic {
+    order.sort_by(|a, b| totals[*b] < totals[*a])
+}
+
+impl League {
+    fn note(&mut self, total: u32) with Alloc, Panic {
+        self.totals.push(total);
+        self.changes += 1
+    }
+
+    fn count(&mut self) with Alloc, Panic {
+        self.totals.clear();
+        // The loop holds `teams`; `note` writes other fields.
+        for team in &self.teams { self.note(team.total()) }
+    }
+
+    fn rank(&mut self) with Panic {
+        sort_by_total(&mut self.order, &self.totals)
+    }
+
+    fn turn(&mut self, i: usize) with Panic {
+        self.teams[i].swap_sides()
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let teams: Buf<Team> = Buf::new();
+    teams.push(Team { wins: Buf::from_slice(&[1, 2]), losses: Buf::from_slice(&[9]) });
+    teams.push(Team { wins: Buf::from_slice(&[4]), losses: Buf::from_slice(&[0]) });
+    let l = League { teams, totals: Buf::new(), order: Buf::from_slice(&[0, 1]), changes: 0 };
+    l.count();
+    l.rank();
+    println(f"{l.order:?} after {l.changes}");
+    l.turn(0);
+    l.count();
+    l.rank();
+    println(f"{l.order:?} after {l.changes}")
+}
+
+//> [1, 0] after 2
+//> [0, 1] after 4
+//> outcome: value ()
+//> trace:
+```
+
+**What an answer borrows.** A function that takes two references and answers one is taken to have borrowed both, and the refusal comes at a later use, R-Loan or R-Escape, where nothing speaks of the signature. `&{text} [u8]` says which: `text` alone. Write it for each helper of a parser that takes a text and a place, and for `fn entry(db: &mut Db, key: &[u8]) -> &{db} mut Entry`; in a method, `&{self} T`. Without it below, the second call of `word` ends `first`.
+
+```weir
+use std::string::{println};
+
+// The next word of `text` from `at` on, which moves past it. The word borrows `text` alone.
+fn word(text: &[u8], at: &mut usize) -> &{text} [u8] {
+    let rest = text.get_range(*at, text.len()) ?? b"";
+    let end = rest.find_byte(b' ') ?? rest.len();
+    *at = *at +| end +| 1;
+    rest.get_range(0, end) ?? rest
+}
+
+fn main() with Stdout {
+    let at = 0;
+    let first = word(b"let there be", &mut at);
+    let second = word(b"let there be", &mut at);
+    println(f"{second} {first}")
+}
+
+//> there let
+//> outcome: value ()
+//> trace:
+```
+
+## 39. Objects that point to one another
+
+Ownership is a tree. Choose by what the links do:
+
+| The objects | Write |
+|---|---|
+| a tree that is built, read and dropped, its depth bounded | an `enum` of `Box` and `Buf` |
+| a tree only ever read in order, such as a document | one `Buf` of nodes in the order they open, each with the index after its last descendant: a pass is a loop, and to skip a node is an assignment |
+| links up, across or round: a DOM, a graph, the objects of an interpreter | a `Table<NodeId, Node>` (`std::id`) that owns the nodes; a link is a `NodeId`, which is `copy` |
+| parts shared and never changed | `Rc<T>`; a cycle of them is never freed |
+| all made in one phase and gone with it | either of the first two in an `arena()` (§33) |
+
+A walk of a `Box` tree is a recursion, and a recursion a hundred thousand levels deep can end the stack, `halt "stack overflow"`. Where the input decides the depth, let the parser refuse more than some hundreds, or take a form with places and keep the walk's own list, as `size` does.
+
+A place borrows nothing, so a method holds one while it changes the table, which it could not do with a `&Node`. In return the checker does not know a wrong place. A node that is taken out leaves its row: assign an empty node there, which drops what the old one owned, and keep the row's number in a `Buf` of free ones. A place kept from before then names the next node in that row, so take links out with the node, or keep a count beside each row and in each link and compare them.
+
+```weir
+use std::buf::{Buf};
+use std::id::{DeriveId, Id, Table};
+use std::string::{String, println};
+
+// A place in `Tree::nodes`: `copy`, so links may go up, down and round.
+struct NodeId(pub u32): copy;
+
+impl Id for NodeId = DeriveId;
+
+struct Node {
+    name: String,
+    parent: Option<NodeId>,
+    children: Buf<NodeId>,
+}
+
+struct Tree {
+    nodes: Table<NodeId, Node>,
+}
+
+impl Tree {
+    fn add(&mut self, parent: Option<NodeId>, name: Str) -> NodeId with Alloc, Panic {
+        let node = Node { name: String::from_str(name), parent, children: Buf::new() };
+        let id = self.nodes.push(node);
+        if let Some(p) = parent { self.nodes.at_mut(p).children.push(id) };
+        id
+    }
+
+    // The names from the root down to `id`.
+    fn path(&self, id: NodeId) -> String with Alloc, Panic {
+        let node = self.nodes.at(id);
+        let text = node.parent.map(|p| self.path(p)) ?? String::new();
+        text.push_fmt(f"/{node.name}");
+        text
+    }
+
+    // How many nodes are beneath `id`, itself among them. No depth of tree can end the stack.
+    fn size(&self, id: NodeId) -> usize with Alloc, Panic {
+        let todo = Buf::from_slice(&[id]);
+        let n = 0;
+        while let Some(id) = todo.pop() {
+            n += 1;
+            todo.extend_from_slice(&self.nodes.at(id).children)
+        };
+        n
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let tree = Tree { nodes: Table::new() };
+    let root = tree.add(None, "src");
+    let check = tree.add(Some(root), "check");
+    let loans = tree.add(Some(check), "loans");
+    tree.add(Some(root), "main");
+    println(f"{tree.path(loans)} {tree.size(root)}")
+}
+
+//> /src/check/loans 4
 //> outcome: value ()
 //> trace:
 ```

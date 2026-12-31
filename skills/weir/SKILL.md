@@ -17,7 +17,7 @@ metadata:
 
 # Weir
 
-- **Effects.** Allocating, panicking, printing, files, sockets, time, tasks and errors are effects. A function's *row*, after `with`, lists exactly those it performs. A *handler* answers an effect's operations. `main`'s row takes what the system provides; `with` installs the rest.
+- **Effects.** Allocating, panicking, printing, files, sockets, time, tasks and errors are effects. A function's *row*, after `with`, lists exactly those it performs. A *handler* answers them. `main`'s row takes what the system provides; `with` installs the rest.
 - **Ownership.** One owner, moves, `&` and `&mut` that exclude each other, no written lifetimes.
 - **Facts.** `xs[i]` and `a + b` need `Panic` in the row only where no test, loop bound or pattern before them proves them.
 
@@ -25,14 +25,14 @@ metadata:
 
 1. List what the program must do: inputs, exact output, each error, the empty and extreme cases.
 2. Read, before the first line, what governs the world the program touches.
-   - Files, arguments, standard input: `weir doc std::fs`, then `std::env`, `std::io`; so too any module of the table below.
-   - Sockets, tasks, threads or timers: [references/tasks-and-network.md](references/tasks-and-network.md).
-   - Text to parse, a tree, a container of your own, an arena, an allocator: [references/memory.md](references/memory.md).
-   - Tests of code that reads, writes, waits or connects: [references/testing.md](references/testing.md).
+   - Files, arguments, standard input: `weir doc std::fs`, then `std::env`, `std::io`.
+   - Sockets, tasks, timers; files or programs on many threads: [references/tasks-and-network.md](references/tasks-and-network.md).
+   - Text to parse, a tree, a graph, a container of your own, an arena, an allocator: [references/memory.md](references/memory.md).
+   - Tests of code that reads, writes, waits, connects or must survive a power cut: [references/testing.md](references/testing.md).
 3. Choose the data as said below, then write the program.
 4. `weir check --format short main.weir` (`--lib` with no `main`). Repair the first error of each kind, apply `help:` lines, check again.
 5. If the message does not say what to write, look under "When stuck", then at the end of `weir explain R-Loan`.
-6. Read the task again, sentence by sentence. Name the `#[test]` or the run that shows each, and write what is missing, the hostile case first: a number past the range, several mistakes in one input, no input, a line without end, a peer that stops reading. A test calls the function `main` calls, never a copy of its wiring, and compares the exit status too. `weir test main.weir`.
+6. Read the task again. Name the `#[test]` or the run that shows each, and write what is missing, the hostile case first: a number past the range, no input, a line without end, a peer that stops reading. A test calls the function `main` calls, never a copy of its wiring, and compares the exit status too. `weir test main.weir`.
 7. Run it as its user will, `weir run main.weir -- args < input`, and read every line of output and the exit status against the task. `weir run` limits steps and simulates the network: build a server or a long computation, `weir build -O main.weir -o main`.
 8. `weir fmt --write main.weir`, then `weir check`: no warning is left. Report what you did not run.
 
@@ -43,9 +43,10 @@ Where the compiler and this page disagree, believe the compiler.
 - **A struct with `&mut self` methods owns what it works on**: `tokens: Buf<Token>`, not a `&[Token]` or a `&[u8]` beside fields that grow. Each call on such a borrow is R-Loan or R-Escape.
 - **Text** is taken apart by a function, `lex(text) -> Buf<Token>`, whose tokens may hold `text: &[u8]`. What the methods of the parser answer holds places and numbers: a tree is an `enum` of `Box` and `Buf`.
 - **Names** met again and again are numbered by a map local to that function, `HashMap<&[u8], usize>`, or an `Interner` where later code asks for the name again.
-- **What was seen** is a `HashSet`, which keeps the order of insertion: no `Buf` and `contains`.
+- **What was seen** is a `HashSet`, in the order of insertion.
 - **Links** in a list or a graph are `Option<usize>` into one `Buf` that owns the nodes. `Panic` is right for that indexing in private code.
 - **Errors** own nothing: an enum with positions.
+- **Variants**: no name that another `enum` or a type has, `Integer` and not `Int`; else every expression wants `Value::Nil`.
 - **What a handler or a task produced** leaves through a local declared outside its `with`: a `&mut` in the handler, an `Atomic`, `Mutex` or `Join` for a task. What the body itself made is the `with`'s value, `let n = with Pool(…) { … };`; under `Pool`, `Evented` and `MemFs` a value takes `Panic`, since a body that `stop()` cancelled has none.
 
 ## Syntax
@@ -145,15 +146,15 @@ fn main() with Alloc, Panic, Stdout {
 //> trace:
 ```
 
-Also: `const LIMITS: [u32; 2] = [2, 3];`, `loop { break v }`, `while let Some(x) = it.next()`, `let Some(x) = o else { return };`, `match &v[..] { [b'-', rest @ ..] => …, [b'0'..=b'9', ..] | b"x" => …, _ => … }`, `x is Some(b'0'..=b'9')`, `0 <= i < n`, `for i in (0..n).iter().rev()`, `for x in a, y in b` over two slices of one length, `&v[a..b]`, `trait Size { fn size(&self) -> usize; }`, `b'x'` a byte, `destroy x;` to end a value early. A literal may run over lines; no `\` joins them.
+Also: `const LIMITS: [u32; 2] = [2, 3];`, `while let Some(x) = it.next()`, `let Some(x) = o else { return };`, `match &v[..] { [b'-', rest @ ..] => …, [b'0'..=b'9', ..] | b"x" => …, _ => … }`, `0 <= i < n`, `for i in (0..n).iter().rev()`, `for x in a, y in b` over two slices of one length, `&v[a..b]`, `trait Size { fn size(&self) -> usize; }`, `b'x'` a byte, `destroy x;` to end a value early.
 
-In a pattern `&` stands before a name or a variant, `Some(&x)`, `&Some(x)`: `for &x in &xs` and `|&x|` copy once, where `*x` would clutter the body. `is Some(2)` and `{:?}` want `.copied()` on an `Option<&Int>`. `for x in &c` is for std's collections; for a type of yours, or a map behind a `&`, `for x in c.iter()`.
+In a pattern `&` stands before a name or a variant, `Some(&x)`, `&Some(x)`: `for &x in &xs` and `|&x|` copy once, where `*x` would clutter the body. `is Some(2)` and `{:?}` want `.copied()` on an `Option<&Int>`. `for x in &c` is for std's collections; else `for x in c.iter()`.
 
 `v[i]` copies a `copy` element, `&v[i]` borrows any; `v.as_slice().get(i)` answers an `Option<&T>` (of one element, no range), where a `Buf`'s own `get` wants a proof. A value leaves a box by `Box::into_inner(b)`, an `Option` field by `.take()`. A container is `impl<T: owned + drops {Alloc}> Stack<T> { … }`.
 
 Conversions: `u64::from(x)` where every value fits, `u8::try_from(x)` an `Option`, `x.wrap::<Int>()` the low bits, `n.nearest::<f64>()`. `Int` is 64 bits, signed; `len()` is a `usize`.
 
-Text: a literal is a `Str`, built text a `String`, from `String::from_str("…")` or `String::from_fmt(f"…")`. A part of either is bytes, `&[u8]`, through `s.as_bytes()`, with methods to split, trim and parse (no import). `&buf` passes a `Buf<u8>` as `&[u8]`. A width known at run time: `s.push_padded(&n, width, ' ')`.
+Text: a literal is a `Str`, built text a `String`, from `String::from_str("…")` or `String::from_fmt(f"…")`. A part of either is bytes, `&[u8]`, through `s.as_bytes()`, with methods to split, trim and parse. `&buf` passes a `Buf<u8>` as `&[u8]`. A width known at run time: `s.push_padded(&n, width, ' ')`.
 
 ### Effects, handlers, errors, cleanup
 
@@ -207,7 +208,7 @@ fn main() with Alloc, Stdout {
 
 `r?` returns the `Err` where the function's result is a `Result`, and throws it anywhere else, a `catch` closure included. There write the type: `let r: Result<Int, Error> = catch(|| …);`.
 
-A boxed closure is `Box<dyn Fn(A) -> R>`, the only `dyn`: else an enum, a type parameter or an effect. Shared ownership is `rc(x)`, `arc(x)`; shared change is `atomic(x)` for an integer or `Bool`, else `mutex(x)` with `m.with_lock(|v| …)` and `Lock` in the row.
+A boxed closure is `Box<dyn Fn(A) -> R>`, the only `dyn`: else an enum, a type parameter or an effect. Shared ownership is `rc(x)`, `arc(x)`; shared change `atomic(x)` for an integer or `Bool`, else `mutex(x)`, `m.with_lock(|v| …)` and `Lock` in the row.
 
 `use geometry::{area};` reads `geometry.weir`. A `pub fn` is checked against its signature alone, so its row may need more words: the message gives them.
 
@@ -298,7 +299,7 @@ In a test:
 
 - The row is `with Alloc, Panic` at least.
 - `assert_eq(a, b)`, never `assert(a == b, …)`. It takes both and wants `Eq` and `Debug`; `assert_ok` and `expect` want `Debug` of the error, and `expect` one that owns nothing. A list is compared whole, `assert_eq(xs, Buf::from_slice(&[1, 2]))`.
-- Bind what owns memory before you read a field: `let o = assert_ok(options(args)); assert_eq(o.top, 3)`.
+- Bind an owner before you read a field: `let o = assert_ok(options(args)); assert_eq(o.top, 3)`.
 
 ## Where std keeps things
 
@@ -307,16 +308,16 @@ In a test:
 | collections | `std::buf::Buf`, `std::map::HashMap`, `std::btree::BTreeMap` (ordered), `std::set::HashSet`, `std::deque::Deque`, `std::heap::BinaryHeap`; `std::cmp::{min, max, Reverse}` |
 | rows named by a number; each distinct value numbered once | `std::id::{Table, IdMap, BitSet, Interner}` |
 | a value out of a field behind `&mut` | `std::default::take` |
-| flags, `--help`, subcommands | a struct and a line for each option: `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli` |
+| flags, `--help`, subcommands | `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli` |
 | stdin | `std::io::{read_line, read_line_within, read_to_end}` |
-| bytes from a socket or a file, by the line, by the count, to the end | a source is a closure, `\|b\| socket.recv(b)`, `\|b\| file.read_next(b, &mut at)`, in a test `read_slice`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
-| many small writes to a socket, to a file | `std::io::WriteBuffer`, `std::fs::BufferedWriter` |
+| bytes from a socket or a file, by the line or the count | a source is a closure, `\|b\| socket.recv(b)`, `\|b\| file.read_next(b, &mut at)`, in a test `read_slice`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
+| many small writes | `std::io::WriteBuffer`, `std::fs::BufferedWriter` |
 | a file as text; of a bounded size; too large to hold | `dir.read_to_string(p)`, `dir.read_all_within(p, max)`, `std::fs::LineBlocks` |
-| a file several append to; one writer at a time | `dir.append(p)`; `std::filelock::lock` |
+| a file appended to; locked | `dir.append(p)`; `std::filelock::lock` |
 | a tree walked, removed; a directory for a while | `std::fs::Walk`, `dir.remove_dir_all(p)`, `std::tempdir::TempDir` |
-| another program run; a loop on several threads | `std::command::{Command, search_path}`; `std::parallel` |
+| another program run; a loop on several threads | `std::command::{Command, search_path}`; `std::parallel::{map, Threaded}` |
 | time | `std::time::{Clock, Duration, Instant, sleep}` |
-| logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard`; with named values, `info_with` |
+| logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard` |
 | random | `std::rand::{Random, below}`, answered by `XoshiroRandom(Xoshiro::seed(1))` |
 | formats | `std::json`, `std::toml`, `std::wire` (binary), `std::regex`, `std::hash` |
 | tests | `std::test::{assert, assert_eq, assert_ok, assert_err, assert_some, expect_panic}`; arguments, `std::env::GivenEnv` |
@@ -331,18 +332,19 @@ In a test:
 - `+%` or `+|` only to silence R-OverflowFact: a total that wraps or sticks is a wrong answer. A count is `+=`, with `Panic` in the row; a sum over input is `checked_add`, and a message.
 - `Panic` in a `pub` row only for `v[i]`: test the index, or give the helper that finds it `ensures`.
 - A `Result` that private helpers only pass on by `?`: put `Throw<E>` in their rows and `catch` it once.
-- A `String` built only to print or to look up: a report is an `impl Display`, and `m.get_view(bytes)` finds a `String` key. `StdoutWrite` and a socket send at each call: format many lines into one `Buf`, `with BufWrite(&mut out) { … }`, and send it once.
+- A `String` built only to print: a report is an `impl Display`. `StdoutWrite` and a socket send at each call: format many lines into one `Buf`, `with BufWrite(&mut out) { … }`, and send it once.
 - `{e:?}` for a user: write `{e}`. A wrong argument is an error, never the default.
-- Seconds or nanoseconds in an `Int`: `Instant`, `const IDLE: Duration = Duration::from_secs(5);`.
+- Seconds in an `Int`: `Duration::from_secs(5)`, `Instant`.
 
 ## When stuck
 
-- **R-EntryFact or R-OverflowFact although you tested it.** Facts are kept for plain locals: `let n = self.left; if n == 0 { return }; self.left = n - 1`. They are lost out of a tuple, after `is_empty()` (compare `len()` or match `[first, ..]`), after `while n < len && p(xs[n]) { n += 1 }`, for a `Buf` that a call was given `&mut` (go through `buf.as_slice()`), and for a digit matched by a range (`c -% b'0'` is right there). Else use `Panic`.
-- **R-Loan or R-Escape at `put(&mut self.a, &self.b)`.** `put` takes `&Buf<T>` or `&mut Buf<T>`, not a slice. If it does, some field is a borrow: own it.
+- **R-EntryFact or R-OverflowFact although you tested it.** Facts are kept for plain locals: `let n = self.left; if n == 0 { return }; self.left = n - 1`. They are lost out of a tuple, a `min`, a conversion (`x.wrap::<usize>() & 7`, the mask last), after `is_empty()` (compare `len()` or match `[first, ..]`), after `while n < len && p(xs[n]) { n += 1 }`, for a `Buf` that a call was given `&mut` (go through `buf.as_slice()`), and for a digit matched by a range (`c -% b'0'` is right there). Else use `Panic`.
+- **R-Loan or R-Escape at two fields of `self`.** One is in a closure: write a `for` loop, or a function given both fields. After `let l = &mut self.rows[i]`: a method of the row. Else some field is a borrow: own it.
+- **R-Loan at the answer of a function given two references.** It borrows both, unless it says which: `-> &{text} [u8]`, `-> &{self} mut T`.
 - **R-Store or R-ShapeStable at a call given a borrow and an `&mut`.** The callee might keep the borrow: pass a place or a number, or return the result and store it in the caller.
 - **Many errors around a type parameter `T`.** `T: owned + drops {Alloc}` on every `impl` and every helper.
 - **R-Home, or no `Alloc` serving a region.** Name the region: references/memory.md.
 - **R-Migrate.** Code that waits may go on in another thread, so what it holds is `portable`: `F: Fn(Int) -> Int + portable`, `T: portable`; a callback that waits itself is `f: fn(Int) -> Int portable with Net`.
-- **R-Bound asking for `portable`.** A handler with a field it writes, such as `BufWrite`, is not. A function that uses files and starts no task says `Fs local` in its row. A handler around tasks holds an `&Atomic<Int>` and is `: shared for Hits`. Draw `Random` first, in `main`, and pass the result in: `let m = with OsRandom([0; 256], 0) { HashMap::new_randomized() };`.
-- **R-HandOut or R-Canon.** A clause lent out its handler's state: return a copy. A closure lent out its argument, or may panic: write a `for` loop. In a hole a box is `{**b}`, an array `{&a[..]:?}`.
-- **A third try at one error.** Show it alone in a few lines; change the data.
+- **R-Bound asking for `portable`.** A handler with a field it writes, such as `BufWrite`, is not. A function that uses files and starts no task says `Alloc, Fs local` in its row; a `pub` one `Alloc portable, Fs local portable`. A handler around tasks holds an `&Atomic<Int>` and is `: shared for Hits`. Draw `Random` first, in `main`, and pass the result in: `let m = with OsRandom([0; 256], 0) { HashMap::new_randomized() };`.
+- **R-HandOut or R-Canon.** A clause lent out its handler's state: return a copy. A closure lent out its argument, or may panic: write a `for` loop. One that waits (a file, `sleep`) is taken as `f: fn(A) -> R`, not `F: Fn`. In a hole a box is `{**b}`, an array `{&a[..]:?}`.
+- **A third try at one error.** Change the data.
