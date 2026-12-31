@@ -6,6 +6,7 @@ use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{BitSet};
 use std::map::{HashMap};
 use ast::{Mutability};
+use check::terms;
 use check::kind::{parts_of};
 use check::cx::{Cx, LocalId, Self_, Shared};
 use check::feet::{Wrote};
@@ -837,6 +838,11 @@ impl Lending {
                 Field(f) => t = into::field(cx, one_of(cx, t), *f)?,
                 // Some of the elements may be a slice of them.
                 Elements if i + 1 < path.len => t = stored_in(cx, one_of(cx, t))?,
+                Payload(v, k) => {
+                    t = one_of(cx, t);
+                    while let Ty::Borrow(_, u) | Ty::Boxed(_, u) = cx.ty(t) { t = u };
+                    t = terms::payload_at(cx, t, *v, *k)?
+                },
                 _ => return None,
             }
         };
@@ -2210,7 +2216,13 @@ impl Lending {
                 around.union_with(&l.at.base);
             }
         };
-        let written = self.behind(cx, &s.base);
+        // Of elements that an `&mut` there leads to, its loan alone says where they lie, though another there was
+        // taken through it.
+        let parts: BitSet<Dep> = BitSet::new();
+        let written = self.behind_whole(cx, &s.base, &mut parts);
+        parts.difference_with(&reached);
+        parts.difference_with(&frozen);
+        direct.union_with(&parts);
         written.difference_with(&around);
         written.difference_with(&frozen);
         self.strikes(cx, &direct, &written, &keep, &BitSet::new(), e)
