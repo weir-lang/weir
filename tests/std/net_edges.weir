@@ -1,0 +1,160 @@
+// Operands at their edges, under both executors: what each socket operation answers to a port, a
+// size, a view or an instant that is the first or last it takes, or just past it. The cases of Go's
+// net/timeout_test.go and udpsock_test.go and Rust's net/{tcp,udp}/tests.rs the other `net_`
+// programs have not.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::ip::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Blocking, Evented, Listener, Net, Shutdown, Socket, UdpSocket, resolve};
+use std::test::{assert, assert_eq};
+use std::time::{Duration, Instant};
+
+const PORT: u16 = 18681;
+
+const HERE: SocketAddr = SocketAddr::loopback(PORT);
+
+const NO_PORT: SocketAddr = SocketAddr::loopback(0);
+
+// Before any clock began: a deadline subtracted from a small `now`.
+fn before_time() -> Option<Instant> with Net {
+    Some(Instant::now().saturating_sub(Duration::MAX))
+}
+
+fn soon() -> Option<Instant> with Net {
+    Some(Instant::after(Duration::from_millis(20)))
+}
+
+fn listeners(l: &Listener) with Alloc, Net, Panic {
+    assert(Listener::bind(HERE, 8) is Err(AddrInUse), "bound twice");
+    assert(Listener::bind(NO_PORT, 0) is Err(InvalidInput), "a backlog of 0");
+    assert(Listener::bind(NO_PORT, -1) is Err(InvalidInput), "a backlog below 0");
+    assert(Listener::bind(NO_PORT, Int::MAX).is_ok(), "a backlog past any host's");
+    assert(Socket::connect(NO_PORT, None) is Err(InvalidInput), "connected to port 0");
+    assert(l.accept(before_time()) is Err(TimedOut), "nothing to accept");
+    // An unspecified address is this host.
+    let c = Socket::connect(SocketAddr::any(PORT), before_time()).expect("a connection");
+    assert_eq(c.peer_addr(), Ok(HERE));
+    let _ = l.accept(before_time()).expect("the connection");
+}
+
+// No bytes asked for, none sent, and instants no clock shows.
+fn streams(l: &Listener) with Alloc, Net, Panic {
+    let c = Socket::connect(HERE, Some(Instant::after(Duration::MAX))).expect("a connection");
+    let s = l.accept(None).expect("the connection");
+    let b = [0u8; 8];
+    let none = [0u8; 0];
+    assert_eq(s.recv(&mut b, before_time()), Err(TimedOut));
+    assert_eq(s.recv(&mut none, soon()), Err(TimedOut));
+    assert_eq(s.recv_exact(&mut none, None), Ok(()));
+    assert_eq(c.send(b"", None), Ok(0));
+    assert_eq(c.send_all(b"", None), Ok(()));
+    c.send_all(b"abc", before_time()).expect("sent");
+    // 0 for an empty view, and the bytes are still there.
+    assert_eq(s.recv(&mut none, soon()), Ok(0));
+    assert_eq(s.recv(&mut b, Some(Instant::after(Duration::MAX))), Ok(3));
+    // Ended by its own end, by the peer's, and a send after the first.
+    c.shutdown(Shutdown::Write).expect("shut");
+    assert_eq((c.shutdown(Shutdown::Write), c.send(b"x", None)), (Ok(()), Err(BrokenPipe)));
+    assert_eq((s.recv(&mut b, None), s.recv(&mut b, None)), (Ok(0), Ok(0)));
+    assert_eq(s.recv_exact(&mut b, None), Err(UnexpectedEof));
+    s.send_all(b"yet", None).expect("the other direction is open");
+    assert_eq(c.recv(&mut b, None), Ok(3))
+}
+
+fn options(l: &Listener) with Alloc, Net, Panic {
+    let c = Socket::connect(HERE, None).expect("a connection");
+    let _s = l.accept(None).expect("the connection");
+    // A span that is none still asks once a second.
+    for d in [Duration::from_secs(-5), Duration::ZERO, Duration::from_secs(32767)] {
+        assert_eq(c.set_keepalive(Some(d)), Ok(()))
+    };
+    assert_eq(c.set_keepalive(Some(Duration::from_millis(32_767_001))), Err(InvalidInput));
+    for (n, r) in &[
+        (0usize, Err(InvalidInput)),
+        (1, Ok(())),
+        (0x7fffffff, Ok(())),
+        (0x80000000, Err(InvalidInput)),
+        (usize::MAX, Err(InvalidInput)),
+    ] { assert_eq((c.set_recv_buffer(*n), c.set_send_buffer(*n)), (*r, *r)) };
+    c.set_nodelay(true).expect("set");
+    c.set_nodelay(false).expect("set");
+    assert_eq(c.nodelay(), Ok(false))
+}
+
+fn datagrams() with Alloc, Net, Panic {
+    let a = UdpSocket::bind(NO_PORT).expect("a socket");
+    let me = a.local_addr().expect("an address");
+    assert_eq(a.send_to(b"x", NO_PORT, None), Err(InvalidInput));
+    let six = SocketAddr::new(V6(Ipv6Addr::LOCALHOST), me.port);
+    assert_eq(a.send_to(b"x", six, None), Err(AddrFamilyNotSupported));
+    let everyone = SocketAddr::v4(255, 255, 255, 255, 9);
+    assert_eq(a.send_to(b"x", everyone, None), Err(PermissionDenied));
+    // An IPv4-mapped address is IPv4, whose socket alone sends to it.
+    let mapped = SocketAddr::new(V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), me.port);
+    let b = UdpSocket::bind(SocketAddr::new(V6(Ipv6Addr::LOCALHOST), 0)).expect("a socket");
+    assert_eq(b.send_to(b"x", mapped, None), Err(AddrFamilyNotSupported));
+    a.send_to(b"mapped", mapped, None).expect("sent");
+    let got = [0u8; 8];
+    let d = a.recv_from(&mut got, None).expect("a datagram");
+    assert_eq((d.from, d.len), (me, 6));
+    // To itself, at the unspecified address too; no room is a cut one, but for an empty one.
+    a.send_to(b"one", me, None).expect("sent");
+    a.send_to(b"", SocketAddr::any(me.port), before_time()).expect("sent");
+    let none = [0u8; 0];
+    let d = a.recv_from(&mut none, before_time()).expect("a datagram");
+    assert_eq((d.from, d.len, d.cut), (me, 0, true));
+    let d = a.recv_from(&mut none, None).expect("the empty one");
+    assert_eq((d.from, d.len, d.cut), (me, 0, false));
+    assert(a.recv_from(&mut none, before_time()) is Err(TimedOut), "nothing more");
+    // The longest.
+    let most = [7u8; 65508];
+    assert_eq(a.send_to(&most, me, None), Err(MessageTooLong));
+    a.send_to(&most[..65507], me, None).expect("sent");
+    let d = a.recv_from(&mut most, None).expect("the longest");
+    assert_eq((d.len, d.cut), (65507, false))
+}
+
+fn names() with Alloc, Net, Panic {
+    let out: Buf<SocketAddr> = Buf::from_slice(&[HERE]);
+    for (name, e) in &[
+        (b"", NotFound),
+        (b".", NotFound),
+        (b"localhost\0.example", InvalidInput),
+        // C reads these as addresses, and `[::1]` is one only with its port.
+        (b"127.1", NotFound),
+        (b"0x7f000001", NotFound),
+        (b"2130706433", NotFound),
+        (b"[::1]", NotFound),
+    ] {
+        assert_eq(resolve(*name, 1, &mut out, None), Err(*e));
+        assert_eq((out.len(), out[0]), (1, HERE))
+    };
+    for name in &[b"LocalHost", b"localhost.", b"a.localhost"] {
+        out.clear();
+        resolve(*name, 1, &mut out, None).expect("this host");
+        for a in &out { assert(a.ip.is_loopback(), "this host") }
+    }
+}
+
+fn all() with Alloc, Net, Panic {
+    let l = Listener::bind(HERE, 8).expect("a listener");
+    listeners(&l);
+    streams(&l);
+    options(&l);
+    datagrams();
+    names()
+}
+
+fn main() with Alloc, Panic, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) {
+        all();
+        event("evented done")
+    };
+    with Blocking(slots(), atomic(false)) {
+        all();
+        event("blocking done")
+    }
+}
+
+//> outcome: value ()
+//> trace: evented done, blocking done
