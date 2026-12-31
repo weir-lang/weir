@@ -1,0 +1,208 @@
+// `put_prefixed`, onto a `Buf` and into a caller's bytes: every prefix around bodies on both sides
+// of what it can say, against the length and the body written in order; nested; a body that fails,
+// aborts or meets a refused allocation leaves what was there.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::result::{catch};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, Full, Prefix, TooLong, WriteCursor, WriteError, put_bytes, put_prefixed, put_u8, put_uint_be, put_uint_le, put_varint};
+
+const PREFIXES: [Prefix; 10] = [U8, U16Le, U16Be, U24Le, U24Be, U32Le, U32Be, U64Le, U64Be, Varint];
+
+// The length `n` as `p` writes it, or `None`.
+fn length(p: Prefix, n: usize) -> Option<Buf<u8>> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let v = u64::from(n);
+    let most = match p {
+        U8 => 255u64,
+        U16Le | U16Be => 65535,
+        _ => u64::MAX,
+    };
+    if v > most { return None };
+    match p {
+        U8 => put_u8(&mut out, v.wrap::<u8>()),
+        U16Le => put_uint_le(&mut out, v, 2),
+        U16Be => put_uint_be(&mut out, v, 2),
+        U24Le => put_uint_le(&mut out, v, 3),
+        U24Be => put_uint_be(&mut out, v, 3),
+        U32Le => put_uint_le(&mut out, v, 4),
+        U32Be => put_uint_be(&mut out, v, 4),
+        U64Le => put_uint_le(&mut out, v, 8),
+        U64Be => put_uint_be(&mut out, v, 8),
+        Varint => put_varint(&mut out, v),
+    };
+    Some(out)
+}
+
+// `n` bytes that no shift of them equals.
+fn body(n: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::with_capacity(n);
+    for i in 0..n { b.push((i *% 7 +% i / 256).wrap::<u8>()) };
+    b
+}
+
+#[test]
+fn every_prefix_says_its_body() with Alloc, Panic {
+    for n in [0usize, 1, 127, 128, 255, 256, 300] {
+        let b = body(n);
+        for p in PREFIXES {
+            let out: Buf<u8> = Buf::from_slice(b"hd");
+            let room = [0u8; 320];
+            let w = WriteCursor::new(&mut room);
+            assert_eq(w.put_slice(b"hd"), Ok(()));
+            let r = put_prefixed(&mut out, p, |out| {
+                out.extend_from_slice(&b[..]);
+                5
+            });
+            let s = w.put_prefixed(p, |w| {
+                w.put_slice(&b[..])?;
+                Ok(5)
+            });
+            let want: Buf<u8> = Buf::from_slice(b"hd");
+            if let Some(len) = length(p, n) {
+                assert_eq(r, Ok(5));
+                assert_eq(s, Ok(5));
+                want.extend_from_slice(&len[..]);
+                want.extend_from_slice(&b[..])
+            } else {
+                assert_eq(r, Err(TooLong));
+                assert_eq(s, Err(TooLong))
+            };
+            assert(&out[..] == &want[..], "the Buf's bytes");
+            assert(w.written() == &want[..], "the caller's bytes")
+        }
+    }
+}
+
+// Two bytes past what two bytes say; and a varint of three bytes.
+#[test]
+fn long_bodies() with Alloc, Panic {
+    let b = body(256);
+    for _ in 0..6 {
+        let twice = Buf::from_slice(&b[..]);
+        b.extend_from_slice(&twice[..])
+    };
+    let out: Buf<u8> = Buf::new();
+    let r = put_prefixed(&mut out, U16Le, |out| for _ in 0..4 { out.extend_from_slice(&b[..]) });
+    assert_eq(r, Err(TooLong));
+    assert_eq(out.len(), 0);
+    assert_eq(put_prefixed(&mut out, Varint, |out| out.extend_from_slice(&b[..])), Ok(()));
+    let want: Buf<u8> = Buf::new();
+    put_bytes(&mut want, &b[..]);
+    assert(&out[..] == &want[..], "a body moved up by two bytes")
+}
+
+fn nest(out: &mut Buf<u8>, depth: usize) with Alloc {
+    put_u8(out, depth.wrap::<u8>());
+    if 0 < depth {
+        let _ = put_prefixed(out, Varint, |out| nest(out, depth -% 1));
+        put_u8(out, 0xff)
+    }
+}
+
+#[test]
+fn bodies_nest() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    nest(&mut out, 60);
+    let c = Cursor::new(&out[..]);
+    for d in (0..=60usize).iter().rev() {
+        assert_eq(c.get_u8(), Some(d.wrap::<u8>()));
+        if d == 0 { break };
+        let n = c.get_varint().expect("a length");
+        let (_, s) = c.sub(n.wrap::<usize>()).expect("a body");
+        assert_eq(c.rest(), b"\xff");
+        c = s
+    };
+    assert(c.is_empty(), "the innermost ends")
+}
+
+// The caller's bytes at every length: whole, or as they were.
+#[test]
+fn a_full_cursor_keeps_its_position() with Alloc, Panic {
+    let b = body(130);
+    for n in 0..140usize {
+        for p in [U8, U32Be, Varint] {
+            let room = [0u8; 140];
+            let w = WriteCursor::new(&mut room[..n]);
+            let r = w.put_prefixed(p, |w| w.put_slice(&b[..]));
+            let whole = 130 + length(p, 130).expect("a length").len();
+            assert_eq(r, if whole <= n { Ok(()) } else { Err(Full) });
+            assert_eq(w.position(), if whole <= n { whole } else { 0 })
+        }
+    }
+}
+
+#[test]
+fn a_failed_body_is_taken_back() with Alloc, Panic {
+    let room = [0u8; 16];
+    let w = WriteCursor::new(&mut room);
+    assert_eq(w.put_u8(1), Ok(()));
+    let r: Result<Unit, WriteError> = w.put_prefixed(U8, |w| {
+        w.put_u8(2)?;
+        Err(TooLong)
+    });
+    assert_eq(r, Err(TooLong));
+    assert_eq(w.position(), 1);
+    // A body that throws.
+    let out: Buf<u8> = Buf::from_slice(b"kept");
+    let r: Result<Unit, Str> = catch(|| {
+        let _: Result<Unit, WriteError> = put_prefixed(&mut out, U32Le, |out| {
+            put_u8(out, 1);
+            throw("no")
+        });
+    });
+    assert_eq(r, Err("no"));
+    assert_eq(&out[..], b"kept");
+    let room = [b'.'; 8];
+    let w = WriteCursor::new(&mut room);
+    let r: Result<Unit, Str> = catch(|| {
+        let _: Result<Unit, WriteError> = w.put_prefixed(U16Be, |w| {
+            w.put_slice(b"abc")?;
+            throw("no")
+        });
+    });
+    assert_eq(r, Err("no"));
+    assert_eq(w.written(), b"")
+}
+
+// A body that cuts what it was given, into the length's room or past it: an empty body, its length
+// where the bytes then end.
+#[test]
+fn a_body_that_shortens_is_empty() with Alloc, Panic {
+    for p in PREFIXES {
+        for left in 0..6usize {
+            let out: Buf<u8> = Buf::from_slice(b"kept");
+            assert_eq(put_prefixed(&mut out, p, |out| out.truncate(left)), Ok(()));
+            let want = Buf::from_slice(&b"kept"[..left.min(4)]);
+            want.extend_from_slice(&length(p, 0).expect("a length")[..]);
+            if left <= 4 { assert_eq(out, want) } else { assert(out.len() >= 5, "no less") }
+        }
+    }
+}
+
+// Each allocation refused in turn, the last the one that makes room for a varint's second byte: the
+// bytes before are all that is left.
+#[test]
+fn a_refused_allocation_is_taken_back() with Alloc, Panic {
+    let b = body(200);
+    let refused = 0;
+    loop {
+        let out: Buf<u8> = Buf::from_slice(b"kept");
+        let done = with FailAfter(refused) {
+            let r = put_prefixed(&mut out, Varint, |out| {
+                for &x in &b { out.push(x) };
+                out.shrink_to_fit()
+            });
+            Some(r.is_ok())
+        };
+        if done == Some(true) { break };
+        assert_eq(&out[..], b"kept");
+        refused += 1
+    };
+    assert(refused > 3, "allocations were refused")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

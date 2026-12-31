@@ -1,0 +1,123 @@
+// `JsonOptions`: a key an object has twice, anywhere in the text, found when asked for and at its
+// place, against a reference that compares every pair; and the depth. With no option set a struct
+// reads the first of two, `std::json` and `Entries` see both.
+use std::buf::{Buf};
+use std::codec::{Decode, DecodeError, DeriveDecode, Entries, Ignored, JsonIndex, JsonOptions, from_json, from_json_with, to_bytes, to_json, from_bytes};
+use std::json::{Json};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+const UNIQUE: JsonOptions = JsonOptions { unique_keys: true };
+
+fn read<T: Decode + drops {Alloc}>(b: &[u8], o: JsonOptions) -> Result<T, DecodeError> with Alloc {
+    let ix = JsonIndex::new();
+    from_json_with(&mut ix, b, o)
+}
+
+// The place of the repeated key `b` is refused for, if it is.
+fn repeated(b: &[u8]) -> Option<usize> with Alloc, Panic {
+    match read::<Ignored>(b, UNIQUE) {
+        Ok(_) => None,
+        Err(e) => {
+            assert_eq(e.what, "a key its object does not hold yet");
+            Some(e.at)
+        },
+    }
+}
+
+#[test]
+fn keys_are_compared_within_their_object() with Alloc, Panic {
+    let same: [(&[u8], Option<usize>); 14] = [
+        (b"1", None),
+        (b"{}", None),
+        (b"[\"a\",\"a\"]", None),
+        (b"{\"a\":1}", None),
+        (b"{\"a\":1,\"a\":1}", Some(7)),
+        (b"{\"a\":1,\"b\":2,\"a\":1}", Some(13)),
+        (b"{\"a\":\"a\",\"b\":\"a\"}", None),
+        (b"{\"a\":{\"a\":1}}", None),
+        (b"{\"a\":{\"b\":1},\"b\":{\"a\":1}}", None),
+        (b"[{\"a\":1},{\"a\":1}]", None),
+        (b"{\"x\":[{\"a\":1,\"a\":2}],\"x\":1}", Some(13)),
+        // Escapes: the keys, not their spelling.
+        (b"{\"a\":1,\"\\u0061\":1}", Some(7)),
+        (b"{\"\\n\":1,\"\\\\n\":1}", None),
+        (b"{\"\\u00e9\":1,\"\xc3\xa9\":1}", Some(12)),
+    ];
+    for &(text, want) in &same { assert_eq(repeated(text), want) }
+}
+
+// Objects of up to seven keys drawn from 16, each checked against every pair.
+#[test]
+fn drawn_objects() with Alloc, Panic {
+    let s: u64 = 3;
+    let found = 0;
+    for round in 0..24usize {
+        let text: Buf<u8> = Buf::from_slice(b"{");
+        let keys: Buf<(u64, usize)> = Buf::new();
+        for i in 0..round % 8 {
+            s = s *% 6364136223846793005 +% 1442695040888963407;
+            let k = s >> 60;
+            if 0 < i { text.push(b',') };
+            keys.push((k, text.len()));
+            text.extend_from_slice(b"\"k");
+            text.push(b'a' +% k.wrap::<u8>());
+            text.extend_from_slice(b"\":{\"k\":1}")
+        };
+        text.push(b'}');
+        let want: Option<usize> = None;
+        for (i, x) in keys.iter().enumerate() {
+            for y in &keys[..i] { if x.0 == y.0 && want.is_none() { want = Some(x.1) } }
+        };
+        if want.is_some() { found += 1 };
+        assert_eq(repeated(&text[..]), want)
+    };
+    assert(2 < found && found < 20, "both kinds drawn")
+}
+
+struct Two {
+    a: u8,
+    b: Option<u8>,
+}
+
+impl Decode for Two = DeriveDecode;
+
+#[test]
+fn a_struct_reads_the_first() with Alloc, Panic {
+    let t = b"{\"a\":1,\"b\":2,\"a\":3,\"b\":4}";
+    let x = from_json::<Two>(t).expect("two keys twice");
+    assert_eq((x.a, x.b), (1, Some(2)));
+    assert(read::<Two>(t, UNIQUE).is_err(), "refused when asked");
+    assert(read::<Two>(b"{\"b\":2,\"a\":1}", UNIQUE).is_ok(), "each once");
+    let j = from_json::<Json>(t).expect("a value");
+    assert_eq(j.get(b"a").and_then(|v| v.as_u64()), Some(3));
+    let e = from_json::<Entries<String, u8>>(t).expect("entries");
+    assert_eq(to_json(&e), Buf::from_slice(t));
+    let b = to_bytes(&e);
+    let again = from_bytes::<Entries<String, u8>>(&b[..]).expect("the binary");
+    assert_eq(to_json(&again), Buf::from_slice(t))
+}
+
+#[test]
+fn depth_is_the_callers() with Alloc, Panic {
+    let nested = |n: usize| {
+        let b: Buf<u8> = Buf::new();
+        for _ in 0..n { b.push(b'[') };
+        for _ in 0..n { b.push(b']') };
+        b
+    };
+    for depth in [1usize, 2, 60] {
+        let o = JsonOptions { depth };
+        assert(read::<Ignored>(&nested(depth)[..], o).is_ok(), "as deep as allowed");
+        let e = read::<Ignored>(&nested(depth + 1)[..], o).expect_err("one deeper");
+        assert_eq((e.at, e.what), (depth, "less nesting"))
+    };
+    assert(from_json::<Ignored>(&nested(128)[..]).is_ok(), "the default");
+    assert(from_json::<Ignored>(&nested(129)[..]).is_err(), "past the default");
+    assert(from_json::<Json>(&nested(2000)[..]).is_err(), "far past it")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

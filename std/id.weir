@@ -62,16 +62,17 @@
 //!
 //! An id is a number and carries no proof: a table cannot know that an id it is handed is one of
 //! its own, and not another table's of the same type or one from before a [`Table::truncate`]. So
-//! what reads a row by an id asks for `Panic`, as `v[i]` does.
+//! [`Table::at`] asks for `Panic`, as `v[i]` does; [`Table::get`] answers an `Option`, for an id
+//! that came from outside, out of a file or a request.
 use buf::{Buf, BufIter};
 use clone::{Clone};
 use cmp::{Eq, Hash, Hasher, KeyView};
 use debug::{Debug};
-use iter::{Iterator};
+use iter::{ExactSizeIterator, Iterator, RangeInclusive};
 use map::{HashMap, MapKeys};
 use option::{};
 use scan::{bits};
-use slice::{};
+use slice::{IterMut};
 use string::{Fmt, put_str};
 
 /// A type whose values are numbered from 0: an integer, or a type over one that names the rows of
@@ -183,6 +184,11 @@ impl<I, T> Table<I, T> {
         self.rows.iter()
     }
 
+    /// A cursor over the rows, each to change in place, in the order of their ids.
+    pub fn iter_mut(&mut self) -> IterMut<T> {
+        self.rows[..].iter_mut()
+    }
+
     /// The rows as a slice, where a range of them is wanted.
     pub fn as_slice(&self) -> &[T] {
         &self.rows[..]
@@ -204,6 +210,22 @@ impl<I: Id, T> Table<I, T> {
     /// The row `i` names, to change in place, or a `panic` when there is none.
     pub fn at_mut(&mut self, i: I) -> &{self} mut T with Panic {panic: raise} {
         &mut self.rows[i.index()]
+    }
+
+    /// The row `i` names, or `None`: for an id read from outside, which may be anything.
+    pub fn get(&self, i: I) -> Option<&{self} T> {
+        self.rows[..].get(i.index())
+    }
+
+    /// The row `i` names, to change in place, or `None`.
+    pub fn get_mut(&mut self, i: I) -> Option<&{self} mut T> {
+        self.rows[..].get_mut(i.index())
+    }
+
+    /// The rows `i` and `j` name, in that order, to change one by what the other holds, or both;
+    /// `None` when they are one row or either names none. Keep the pair whole, `p.0` and `p.1`.
+    pub fn get_pair_mut(&mut self, i: I, j: I) -> Option<(&{self} mut T, &mut T)> {
+        self.rows[..].get_pair_mut(i.index(), j.index())
     }
 
     /// The id the next [`Table::push`] answers, for a row that names itself or one made before
@@ -228,6 +250,17 @@ impl<I: Id, T: drops {Alloc}, r> Table<I, T> in r {
     /// An empty table; it allocates nothing until the first [`Table::push`].
     pub fn new() -> Table<I, T> in r with Alloc in r {
         Table { rows: Buf::new() }
+    }
+
+    /// An empty table with room for `n` rows, allocated now.
+    pub fn with_capacity(n: usize) -> Table<I, T> in r with Alloc in r {
+        Table { rows: Buf::with_capacity(n) }
+    }
+
+    /// Makes room for `n` rows more, so that many [`Table::push`]es allocate nothing. Refused the
+    /// memory, the table is as it was.
+    pub fn reserve(&mut self, n: usize) with Alloc in r {
+        self.rows.reserve(n)
     }
 
     /// Adds `x` and answers its id. A `panic` when `I` has no more: at 2^32 rows for one over a
@@ -274,6 +307,12 @@ impl<I: Id, T> Iterator for Rows<I, T> {
     }
 }
 
+impl<I, T> ExactSizeIterator for Rows<I, T> {
+    fn len(&self) -> usize {
+        self.rows.len().saturating_sub(self.at)
+    }
+}
+
 /// The iterator [`Table::ids`] and [`Interner::ids`] return.
 pub struct Ids<I>: forget copy {
     at: usize,
@@ -291,10 +330,30 @@ impl<I: Id> Iterator for Ids<I> {
     }
 }
 
+impl<I> ExactSizeIterator for Ids<I> {
+    fn len(&self) -> usize {
+        self.end.saturating_sub(self.at)
+    }
+}
+
 /// A `V` for some ids: [`HashMap`]'s operations at an array's price, where the ids are dense, as
 /// a [`Table`]'s are. It takes room for every id up to the greatest it has held.
 pub struct IdMap<I, V> {
     at: Buf<Option<V>>,
+    // How many of them are `Some`.
+    held: usize,
+}
+
+impl<I, V> IdMap<I, V> {
+    /// How many ids map to something. O(1).
+    pub fn len(&self) -> usize {
+        self.held
+    }
+
+    /// `true` when no id maps to anything. O(1).
+    pub fn is_empty(&self) -> Bool {
+        self.held == 0
+    }
 }
 
 impl<I: Id, V> IdMap<I, V> {
@@ -318,7 +377,10 @@ impl<I: Id, V> IdMap<I, V> {
     /// Takes out what `i` maps to, or answers `None`.
     pub fn remove(&mut self, i: I) -> Option<V> {
         let k = i.index();
-        if k < self.at.len() { replace(&mut self.at[k], None) } else { None }
+        if self.at.len() <= k { return None };
+        let v = replace(&mut self.at[k], None);
+        if v.is_some() { self.held -%= 1 };
+        v
     }
 
     /// Each id that maps to something, with it, in the order of the ids. O(the greatest id).
@@ -330,7 +392,7 @@ impl<I: Id, V> IdMap<I, V> {
 impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
     /// An empty map; it allocates nothing until the first [`IdMap::insert`].
     pub fn new() -> IdMap<I, V> in r with Alloc in r {
-        IdMap { at: Buf::new() }
+        IdMap { at: Buf::new(), held: 0 }
     }
 
     /// Maps `i` to `v` and answers what it mapped to before, or `None`. Amortised O(1), and O(n)
@@ -341,9 +403,12 @@ impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
             self.at.reserve((k - self.at.len()).saturating_add(1)) on_abort { destroy v };
             for _ in self.at.len()..k { self.at.push(None) };
             self.at.push(Some(v));
+            self.held +%= 1;
             return None
         };
-        replace(&mut self.at[k], Some(v))
+        let old = replace(&mut self.at[k], Some(v));
+        if old.is_none() { self.held +%= 1 };
+        old
     }
 }
 
@@ -352,14 +417,32 @@ impl<I, V: copy + owned, r> IdMap<I, V> in r {
     /// room for.
     pub fn copy_from(&mut self, o: &IdMap<I, V>) with Alloc in r {
         self.at.clear();
-        self.at.extend_from_slice(&o.at)
+        self.held = 0;
+        self.at.extend_from_slice(&o.at);
+        self.held = o.held
     }
 }
 
 impl<I, V: drops {Free}, r> IdMap<I, V> in r {
     /// Destroys every value and keeps the memory.
     pub fn clear(&mut self) with Free in r {
-        self.at.clear()
+        self.at.clear();
+        self.held = 0
+    }
+}
+
+impl<I: Id, V: drops {Free}, r> IdMap<I, V> in r {
+    /// Keeps the ids `keep` accepts with what they map to, and destroys the other values, in the
+    /// order of the ids. O(the greatest id).
+    pub fn retain(&mut self, keep: fn(I, &V) -> Bool) with Free in r {
+        for k in 0..self.at.len() {
+            if k >= self.at.len() { return };
+            let Some(v) = &self.at[k] else { continue };
+            let Some(i) = I::of(k) else { return };
+            if keep(i, v) { continue };
+            self.held -%= 1;
+            self.at[k] = None
+        }
     }
 }
 
@@ -427,6 +510,14 @@ fn bit(k: usize) -> u64 {
     1u64 << s
 }
 
+// The bits of the `w`th word that stand for the numbers `lo..=hi`.
+fn span(w: usize, lo: usize, hi: usize) -> u64 {
+    if hi < lo || hi / 64 < w || w < lo / 64 { return 0 };
+    let from = if w == lo / 64 { !0u64 << (lo.wrap::<u32>() & 63) } else { !0 };
+    let to = if w == hi / 64 { !0u64 >> (63 -% (hi.wrap::<u32>() & 63) & 63) } else { !0 };
+    from & to
+}
+
 impl<I> BitSet<I> {
     /// `true` when it has no members. O(1).
     pub fn is_empty(&self) -> Bool {
@@ -444,6 +535,15 @@ impl<I> BitSet<I> {
     pub fn is_subset(&self, o: &BitSet<I>) -> Bool {
         if self.first & !o.first != 0 || o.rest.len() < self.rest.len() { return false };
         for i in 0..self.rest.len() { if self.rest[i] & !o.rest[i] != 0 { return false } };
+        true
+    }
+
+    /// Whether no member of this set is one of `o`. It stops at the first word they share.
+    pub fn is_disjoint(&self, o: &BitSet<I>) -> Bool {
+        if self.first & o.first != 0 { return false };
+        for i in 0..self.rest.len() {
+            if i < o.rest.len() && self.rest[i] & o.rest[i] != 0 { return false }
+        };
         true
     }
 
@@ -556,6 +656,34 @@ impl<I: Id, r> BitSet<I> in r {
     }
 }
 
+impl<I: Id + copy + forget, r> BitSet<I> in r {
+    /// Adds every id from the range's start to its end, both among them, 64 a step:
+    /// `s.insert_range(b'a'..=b'z')`. A range whose end is before its start adds none. As the ends
+    /// are ids, there is none to add that `I` cannot name.
+    pub fn insert_range(&mut self, ids: RangeInclusive<I>) with Alloc in r {
+        let (lo, hi) = (ids.start.index(), ids.end.index());
+        if hi < lo { return };
+        let last = hi / 64;
+        if self.rest.len() < last { self.rest.resize_with(last, || 0) };
+        self.first |= span(0, lo, hi);
+        for w in lo / 64..last +% 1 {
+            if 0 < w && w - 1 < self.rest.len() { self.rest[w - 1] |= span(w, lo, hi) }
+        }
+    }
+
+    /// Takes out every id from the range's start to its end, both among them, 64 a step. A range
+    /// whose end is before its start takes out none.
+    pub fn remove_range(&mut self, ids: RangeInclusive<I>) {
+        let (lo, hi) = (ids.start.index(), ids.end.index());
+        self.first &= !span(0, lo, hi);
+        for w in lo / 64..self.rest.len() +% 1 {
+            if hi / 64 < w { break };
+            if 0 < w && w - 1 < self.rest.len() { self.rest[w - 1] &= !span(w, lo, hi) }
+        };
+        self.trim()
+    }
+}
+
 /// The iterator [`BitSet::iter`] returns.
 pub struct BitSetIter<I>: forget {
     rest: &Buf<u64>,
@@ -636,6 +764,11 @@ impl<I: Id + copy, T: Hash + Eq + drops {Alloc}, r> Interner<I, T> in r {
     /// secrets, as [`HashMap::new`]'s.
     pub fn new() -> Interner<I, T> in r with Alloc in r {
         Interner { ids: HashMap::new() }
+    }
+
+    /// One with room for `n` values, allocated now.
+    pub fn with_capacity(n: usize) -> Interner<I, T> in r with Alloc in r {
+        Interner { ids: HashMap::with_capacity(n) }
     }
 
     /// The id of `v`: the one its equal was given, and `v` is destroyed, else the next. One hash
@@ -782,7 +915,7 @@ impl<I, T: Clone> Clone for Table<I, T> {
 
 impl<I, V: Clone> Clone for IdMap<I, V> {
     fn clone(&self) -> IdMap<I, V> with Alloc {
-        IdMap { at: self.at.clone() }
+        IdMap { at: self.at.clone(), held: self.held }
     }
 }
 

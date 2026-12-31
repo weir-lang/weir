@@ -864,6 +864,10 @@ const MEANT_UNUSED: &[(&str, &[&str])] = &[
         &["S-UnusedItem: function `full_range`"],
     ),
     (
+        "tests/std/float_exponents.weir",
+        &["S-UnusedItem: function `long`"],
+    ),
+    (
         "tests/std/hash_sha.weir",
         &["S-UnusedItem: function `million`"],
     ),

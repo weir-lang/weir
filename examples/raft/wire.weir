@@ -5,7 +5,7 @@
 // u32 count then each entry, a snapshot's data a u32 length then its bytes.
 use std::buf::{Buf};
 use std::test::{assert, assert_eq};
-use std::wire::{Cursor, put_u8, put_u32_le, put_u64_le};
+use std::wire::{Cursor, U32Le, put_prefixed, put_u8, put_u32_le, put_u64_le};
 use types::{Msg, Body, NodeId, Term, Index, Entry, Session, Snapshot, VoteReq, VoteResp, AppendReq, AppendResp, SnapReq, SnapResp, MAX_NODES, Set, copy_bytes};
 use entry::{put_entry, get_entry};
 
@@ -20,61 +20,53 @@ fn put_bool(out: &mut Buf<u8>, v: Bool) with Alloc {
 
 /// Appends `m` to `out` as one frame.
 pub fn put_msg(m: &Msg, out: &mut Buf<u8>) with Alloc {
-    let start = out.len;
-    // The length, written once the body is.
-    put_u32_le(out, 0);
-    put_u8(out, m.from.v);
-    put_u8(out, m.to.v);
-    put_u64_le(out, m.term.v);
-    match &m.body {
-        Body::RequestVote(r) => {
-            put_u8(out, 0);
-            put_u64_le(out, r.last_index.v);
-            put_u64_le(out, r.last_term.v);
-        },
-        Body::Voted(r) => {
-            put_u8(out, 1);
-            put_bool(out, r.granted);
-        },
-        Body::AppendEntries(r) => {
-            put_u8(out, 2);
-            put_u64_le(out, r.prev_index.v);
-            put_u64_le(out, r.prev_term.v);
-            put_u32_le(out, r.entries.len.wrap::<u32>());
-            for e in &r.entries {
-                put_entry(e, out);
-            }
-            put_u64_le(out, r.commit.v);
-            put_u64_le(out, r.probe);
-        },
-        Body::Appended(r) => {
-            put_u8(out, 3);
-            put_bool(out, r.ok);
-            put_u64_le(out, r.last.v);
-            put_u64_le(out, r.probe);
-        },
-        Body::InstallSnapshot(r) => {
-            put_u8(out, 4);
-            put_u64_le(out, r.snap.last_index.v);
-            put_u64_le(out, r.snap.last_term.v);
-            put_u32_le(out, r.snap.data.len.wrap::<u32>());
-            out.extend_from_slice(r.snap.data.as_bytes());
-            put_u64_le(out, r.probe);
-        },
-        Body::Installed(r) => {
-            put_u8(out, 5);
-            put_u64_le(out, r.last_index.v);
-            put_u64_le(out, r.probe);
-        },
-    }
-    let body = (out.len -% start -% FRAME_HEADER).wrap::<u32>();
-    let all = out.as_bytes_mut();
-    if start <= all.len() {
-        let header = &mut all[start..];
-        if header.len() >= FRAME_HEADER {
-            store_le(header, 0usize, body);
+    // Only a body past 4 GiB fails, which no log this node keeps can make.
+    let _ = put_prefixed(out, U32Le, |out| {
+        put_u8(out, m.from.v);
+        put_u8(out, m.to.v);
+        put_u64_le(out, m.term.v);
+        match &m.body {
+            Body::RequestVote(r) => {
+                put_u8(out, 0);
+                put_u64_le(out, r.last_index.v);
+                put_u64_le(out, r.last_term.v);
+            },
+            Body::Voted(r) => {
+                put_u8(out, 1);
+                put_bool(out, r.granted);
+            },
+            Body::AppendEntries(r) => {
+                put_u8(out, 2);
+                put_u64_le(out, r.prev_index.v);
+                put_u64_le(out, r.prev_term.v);
+                put_u32_le(out, r.entries.len.wrap::<u32>());
+                for e in &r.entries {
+                    put_entry(e, out);
+                }
+                put_u64_le(out, r.commit.v);
+                put_u64_le(out, r.probe);
+            },
+            Body::Appended(r) => {
+                put_u8(out, 3);
+                put_bool(out, r.ok);
+                put_u64_le(out, r.last.v);
+                put_u64_le(out, r.probe);
+            },
+            Body::InstallSnapshot(r) => {
+                put_u8(out, 4);
+                put_u64_le(out, r.snap.last_index.v);
+                put_u64_le(out, r.snap.last_term.v);
+                put_u32_le(out, r.snap.data.len.wrap::<u32>());
+                out.extend_from_slice(r.snap.data.as_bytes());
+                put_u64_le(out, r.probe);
+            },
+            Body::Installed(r) => {
+                put_u8(out, 5);
+                put_u64_le(out, r.last_index.v);
+                put_u64_le(out, r.probe);
+            },
         }
-    }
+    });
 }
 
 /// The length of the frame starting at `b[0]`, header included, once its header is complete;
