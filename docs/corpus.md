@@ -13041,6 +13041,12 @@ Borrows handed together whose place paths are apart meet only through what they 
 
 **R-loan-store-over-ended-elsewhere** ❌ R-Loan clause 28: `r` may point at `h` or `k`, so a store through it replaces neither's borrow for certain: `h.m` may still be the borrow of `h.n` the write ended
 
+**A-loan-two-muts-of-one-value** ✅ R-Loan clause 30: the two `&mut`s of one value are used in turn: read by field, behind an `&mut`, handed on together, moved out, joined from two branches and bound by a pattern (value 31)
+
+**R-loan-two-muts-of-one-value-that-may-be-one** ❌ R-Loan: one field twice; the other field once the first `&mut` was put there; a value of its own given to the name between; a branch that went by the other field (R-Loan clause 30)
+
+**A-loan-value-by-value-beside-a-shared-loan** ✅ R-Loan: a value made from the `&mut` of `s` is handed on by value: what only the shared borrow `s` holds beside it lends is not written, so that borrow lives on (value 9)
+
 #### S.4 Two-way exclusivity (R-Loan clause 14; decisions 7180-7196, 7200)
 
 Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes (classes H1-H6), accepted at `bd8dc47bf` with frozen-referent firing and now R-Loan: a shared borrow of a place ends a live `&mut` of an overlapping place (T1), or, for H4, the write past two handles ends the shared loan it goes through. Each `R-loan-use-ends-reborrow-*` is its reborrow form, `w = &*m` held across a use of `m` (T3). Each has an accepted neighbour differing in one thing: the shared borrow taken after the `&mut`'s last use, a reborrow read before the write, the place read directly, a distinct field or local, a two-phase operand, storage past a handle.

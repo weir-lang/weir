@@ -4097,7 +4097,9 @@ impl<'p> Checker<'p> {
             // Each value moved out is what lay at its field: of the place taken apart, or, of a
             // value no name has, of one that stands under the first of them.
             if let (MatchMode::Value, Some(v), Some(&(first, _))) = (mode, vdecl, parts.first())
-                && parts.iter().any(|&(id, _)| self.has_mut_borrow(ctx.locals[id].ty()))
+                && parts
+                    .iter()
+                    .any(|&(id, _)| self.has_mut_borrow(ctx.locals[id].ty()))
             {
                 let whole = (self.route(ctx, &arm_flow, scrutinee))
                     .unwrap_or_else(|| super::loanstate::Route::to(first));

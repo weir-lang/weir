@@ -19,7 +19,7 @@ use super::*;
 /// (`None` where no place lends it).
 enum Suffix {
     NoRc,
-    Holder(Option<LoanPlace>),
+    Holder(Option<Box<LoanPlace>>),
 }
 
 /// The source a `loan_nodes` site's loan is named by (`loan_node`): a borrow of a place,
@@ -361,7 +361,7 @@ impl Checker<'_> {
                         Ty::Boxed(_, u) => (**u).clone(),
                         Ty::Rc(_, _, u) => {
                             if matches!(s, Suffix::NoRc) {
-                                s = Suffix::Holder(lp.clone());
+                                s = Suffix::Holder(lp.clone().map(Box::new));
                             }
                             (**u).clone()
                         }
@@ -389,7 +389,7 @@ impl Checker<'_> {
                 let s = self.rc_suffix(ctx, flow, b);
                 match ty(b) {
                     Some(Ty::Rc(..)) => match s {
-                        Suffix::NoRc => Suffix::Holder(self.loan_place(ctx, flow, b)),
+                        Suffix::NoRc => Suffix::Holder(self.loan_place(ctx, flow, b).map(Box::new)),
                         held => held,
                     },
                     Some(Ty::Boxed(..)) => s,
@@ -428,9 +428,7 @@ impl Checker<'_> {
         };
         // One loan stands for every take of its site still held, so none says where it lies.
         match &lp.route {
-            Some(r)
-                if (vague && !r.by.is_empty() || r.tells()) && flow.origins.is_unheld(l) =>
-            {
+            Some(r) if (vague && !r.by.is_empty() || r.tells()) && flow.origins.is_unheld(l) => {
                 flow.routes.insert(l, r.clone());
             }
             _ => _ = flow.routes.remove(&l),
@@ -2846,7 +2844,8 @@ impl Ctx {
             false
                 if paths_meet(&a.path, &b.path)
                     && !self.apart_below((&a.below, &a.path), (&b.below, &b.path))
-                    && !(a.route.as_ref().zip(b.route.as_ref())).is_some_and(|(a, b)| a.parts(b)) =>
+                    && !(a.route.as_ref().zip(b.route.as_ref()))
+                        .is_some_and(|(a, b)| a.parts(b)) =>
             {
                 return BTreeSet::new();
             }

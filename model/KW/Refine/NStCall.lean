@@ -348,7 +348,7 @@ theorem nstep_armB (hB : NStB p n) {l : Nat} {sty : CTy}
   have hm := hwa.mute
   refine qs_bind' (by fr_tac)
     (fun _ => fr_bind (fr_chkBlock _ _) fun _ => by fr_tac)
-    (qs_mono (hA.binders _ a hm) fun ids s1 ⟨hs1, _, _⟩ _ _ => ?_)
+    (qs_mono (hA.binders _ a hm (hwa.prog ▸ hwa.mutFree.prog)) fun ids s1 ⟨hs1, _, _⟩ _ _ => ?_)
   have hnm := hA.names vd? a
   generalize D vd? a = ds at *
   have hbD : binds (declsSt sOwner ds a).ctx = (declsPs a.ctx.locals.size ds).reverse ++ binds a.ctx :=
@@ -432,7 +432,7 @@ theorem nstK_match_arms (hCE : CtlE p n) (hE : NStE p n) (hCB : CtlB p n) (hB : 
   unfold Check.chkMatch
   have hgx : GSyn s x := hgs.sub rfl (by gpart) (by gpart)
   refine qs_bind' (fr_matchScrut _ (fr_chkExpr' n) _ _) (fun _ => by fr_tac)
-    (qs_matchScrut (fr_chkExpr' n x) (qs_mono (qs_and (hCE x s (w2T hwx) hwi hgx)
+    (qs_matchScrut (hwi.prog ▸ hwi.mutFree.prog) (fr_chkExpr' n x) (qs_mono (qs_and (hCE x s (w2T hwx) hwi hgx)
       (hE x hkx s hp hwx hax hwi hq hgx)) fun ix s1 ⟨⟨hc1, hw1, _, hst1⟩, hnx⟩ => ?_))
   intro _ _
   dsimp only
