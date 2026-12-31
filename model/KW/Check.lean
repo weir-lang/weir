@@ -6704,14 +6704,16 @@ is typed `&mut ()`, `writerEndsLoans`), but for `keep` and the loans taken throu
 made through the state (an op result lending what a field points to) is the receiver's. Only the
 state's own loans count (`ownExclusive`): not the outer ones they refine (a field `&mut *q` refines
 `q`'s loan), nor those held in the storage one of them lends (state holding `&mut t0` reaches the
-`&mut n` in `t0`, and a borrow `&*t0` beside the instance is the code's own; decision 9080). -/
+`&mut n` in `t0`, and a borrow `&*t0` beside the instance is the code's own; decision 9080). One
+ended since still says which it refines (decision 17139). -/
 def instanceEndsLoans (node : Nat) (keep : List Nat) (line : Nat) : M Unit := do
   let p ← prog
   let c ← getCtx
   if c.loans.isEmpty then return
   let f ← getFlow
-  let all := ownExclusive c f (f.reach [node])
-  let outer := all.flatMap fun l => ((c.loans.lookup l).map (·.via)).getD []
+  let held := f.reach [node]
+  let all := ownExclusive c f held
+  let outer := (all ++ held.filterMap c.endedLoan).flatMap fun l => ((c.loans.lookup l).map (·.via)).getD []
   let fields := all.filter (!outer.contains ·)
   let through := (c.loans.filter fun (_, ln) => ln.via.any fields.contains).map (·.1)
   let written := heldWrites p c f node
@@ -7333,6 +7335,17 @@ def opDepsOf (ci : CapInfo) (r : OpRes) : M (List Nat) := do
       out := out ++ (ci.state.orElse fun _ => ci.node).toList
     out := out ++ found
   return uniq out
+
+/-- What an op result of capability `ci` that code handed it answers with may borrow of the instance
+(`instance_lends`, R-HandOut clause 3, decision 17136): over all its ops, by its clauses where they are
+known here; else its state and those of its Δ_inst (decision 122). -/
+def instanceLends (p : Program) (ci : CapInfo) : M (List Nat) := do
+  match ci.results, effectDecl p ci.sig.effect with
+  | some m, some e =>
+    let mut out := []
+    for od in e.ops do out := out ++ (← opDepsOf ci ((m.lookup od.name).getD {}))
+    return uniq out
+  | _, _ => return (ci.state.orElse fun _ => ci.node).toList ++ (← statesOf (ci.reach.map (·.1)))
 
 /-- Whether an op of `c`'s effect may hand out a borrow of its handler's instance (`effect_lends`, read at `OpProvider::Handler`). -/
 def capLends (p : Program) (c : CapInfo) : Bool :=
@@ -10903,12 +10916,10 @@ def chkKind : Nat → Expr → M Info
       entryEnds p here (pure oss) l
       let loans1 ← entryCheck here oss l
       let loans2 ← summaryLoans sum.loans got l
-      -- An op result of a capability argument depends on its state, or on the state of one in
-      -- its Δ_inst (decision 122).
-      let mut borrowed := sum.borrowsCaps.filterMap fun j =>
-        got[j]?.bind fun c => c.state.orElse fun _ => c.node
+      -- An op result of a capability argument depends on what its instance lends.
+      let mut borrowed := []
       for j in sum.borrowsCaps do
-        if let some c := got[j]? then borrowed := borrowed ++ (← statesOf (c.reach.map (·.1)))
+        if let some c := got[j]? then borrowed := borrowed ++ (← instanceLends p c)
       pointCheck (chkBlock n) here s!"call `{f}`" l
       handedConflict here (tys.zip oss |>.map fun (t, o) => (hasMutBorrow p t, o)) s!"call `{f}`" l
       -- What the arguments hand besides their origins (`cross_args`): the owners of the regions
