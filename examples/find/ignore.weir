@@ -1,0 +1,262 @@
+// The rules of a `.gitignore`: which paths beneath its directory a walk passes over.
+//
+//   weir test examples/find/ignore.weir
+//
+// A line is a shell pattern. `!` before it brings back what an earlier line left out, and the last
+// line that matches decides. One with a `/` before its end is matched with the path from the file's
+// directory on, any other with the name alone, and one that ends in `/` with directories only.
+use std::buf::{Buf};
+use std::test::{assert_eq};
+
+pub enum Verdict: copy {
+    Ignore,
+    Keep,
+}
+
+// Most lines are a name or an ending, which a compare decides.
+enum Shape {
+    Exact(Buf<u8>),
+    Ending(Buf<u8>),
+    Glob(Buf<u8>),
+}
+
+struct Rule {
+    shape: Shape,
+    verdict: Verdict,
+    whole_path: Bool,
+    only_dirs: Bool,
+}
+
+pub struct Rules {
+    rules: Buf<Rule>,
+    // How much of a path names the directory the rules are of, its last `/` included.
+    base: usize,
+}
+
+impl Rules {
+    pub fn new(base: usize) -> Rules with Alloc {
+        Rules { rules: Buf::new(), base }
+    }
+
+    // The rules of a file's text. A line that is no pattern, `[a` say, matches nothing, as in git.
+    pub fn parse(text: &[u8], base: usize) -> Rules with Alloc {
+        let all = Rules::new(base);
+        for line in text.lines() { if !line.starts_with(b"#") { all.add(line) } };
+        all
+    }
+
+    pub fn add(&mut self, line: &[u8]) with Alloc {
+        let line = without_trailing_spaces(line);
+        let (verdict, line) = match line {
+            [b'!', rest @ ..] => (Keep, rest),
+            _ => (Ignore, line),
+        };
+        let (only_dirs, line) = match line {
+            [rest @ .., b'/'] => (true, rest),
+            _ => (false, line),
+        };
+        let whole_path = line.find_byte(b'/').is_some();
+        let line = line.strip_prefix(b"/") ?? line;
+        if line.is_empty() { return };
+        self.rules.push(Rule { shape: shape(line), verdict, whole_path, only_dirs })
+    }
+
+    // What the rules say of `path`, whose last component is `name`: `None` when no line matches.
+    pub fn verdict(&self, path: &[u8], name: &[u8], is_dir: Bool) -> Option<Verdict> {
+        let beneath = path.get_range(self.base, path.len()) ?? return None;
+        for rule in self.rules.iter().rev() {
+            if rule.only_dirs && !is_dir { continue };
+            let text = if rule.whole_path { beneath } else { name };
+            let hit = match &rule.shape {
+                Exact(b) => text == b.as_bytes(),
+                Ending(b) => text.ends_with(b),
+                Glob(p) => path_matches(p, text),
+            };
+            if hit { return Some(rule.verdict) }
+        };
+        None
+    }
+}
+
+// Spaces at the end of a line are not of the pattern, unless a `\` stands before one.
+fn without_trailing_spaces(line: &[u8]) -> &[u8] {
+    while let [rest @ .., b' '] = line {
+        if rest.ends_with(b"\\") { return line };
+        line = rest
+    };
+    line
+}
+
+fn shape(line: &[u8]) -> Shape with Alloc {
+    let plain = |b: &[u8]| b.find_any(b"*?[\\").is_none();
+    if plain(line) { return Exact(Buf::from_slice(line)) };
+    if let [b'*', rest @ ..] = line && plain(rest) && rest.find_byte(b'/').is_none() {
+        return Ending(Buf::from_slice(rest))
+    };
+    Glob(Buf::from_slice(line))
+}
+
+// The first component of a path or pattern, and what is after its `/`.
+fn cut(path: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match path.split_once(b'/') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (path, None),
+    }
+}
+
+// Whether the pattern `p` matches all of `path`: a component each, `**` any number of them.
+fn path_matches(p: &[u8], path: &[u8]) -> Bool {
+    // What follows the last `**` met, and where in the path it was tried last.
+    let back: Option<(&[u8], &[u8])> = None;
+    loop {
+        let (part, after) = cut(p);
+        if part == b"**" {
+            p = after ?? return true;
+            back = Some((p, path));
+            continue
+        };
+        let (name, below) = cut(path);
+        if name_matches(part, name) {
+            match (after, below) {
+                (None, None) => return true,
+                (Some(a), Some(b)) => {
+                    p = a;
+                    path = b;
+                    continue
+                },
+                _ => (),
+            }
+        };
+        // The `**` takes one component more. An earlier one need not: it could gain nothing.
+        let (then, tried) = back ?? return false;
+        p = then;
+        path = cut(tried).1 ?? return false;
+        back = Some((p, path))
+    }
+}
+
+// Whether the pattern `p`, which holds no `/`, matches all of `name`, a byte at a time as in git: a `?`
+// is no `é`.
+fn name_matches(p: &[u8], name: &[u8]) -> Bool {
+    let back: Option<(&[u8], &[u8])> = None;
+    loop {
+        if let [b'*', rest @ ..] = p {
+            p = rest;
+            back = Some((p, name));
+            continue
+        };
+        match name {
+            [] => if p.is_empty() { return true },
+            [c, after @ ..] => if let Some(rest) = byte_matches(p, *c) {
+                p = rest;
+                name = after;
+                continue
+            },
+        };
+        let (then, tried) = back ?? return false;
+        let [_, after @ ..] = tried else { return false };
+        p = then;
+        name = after;
+        back = Some((p, name))
+    }
+}
+
+// What is left of the pattern `p` where its first part, no `*`, matches `c`.
+fn byte_matches(p: &[u8], c: u8) -> Option<&[u8]> {
+    match p {
+        [b'?', rest @ ..] => Some(rest),
+        [b'[', set @ ..] => set_matches(set, c),
+        _ => {
+            let (x, rest) = literal(p)?;
+            if x == c { Some(rest) } else { None }
+        },
+    }
+}
+
+// `byte_matches` of a set, `p` what is after its `[`. One with no `]` matches nothing.
+fn set_matches(p: &[u8], c: u8) -> Option<&[u8]> {
+    let (wanted, p) = match p {
+        [b'!' | b'^', rest @ ..] => (false, rest),
+        _ => (true, p),
+    };
+    let found = false;
+    loop {
+        let (low, rest) = literal(p)?;
+        let (high, rest) = match rest {
+            [b'-', b']', ..] => (low, rest),
+            [b'-', more @ ..] => literal(more)?,
+            _ => (low, rest),
+        };
+        found |= low <= c <= high;
+        // A `]` that stands first is a member.
+        if let [b']', rest @ ..] = rest { return if found == wanted { Some(rest) } else { None } };
+        p = rest
+    }
+}
+
+// The byte a pattern begins with, or the one after its `\`.
+fn literal(p: &[u8]) -> Option<(u8, &[u8])> {
+    match p {
+        [b'\\', c, rest @ ..] => Some((*c, rest)),
+        [b'\\'] | [] => None,
+        [c, rest @ ..] => Some((*c, rest)),
+    }
+}
+
+fn ignored(rules: &Rules, path: &[u8], is_dir: Bool) -> Bool {
+    let name = match path.rsplit_once(b'/') {
+        Some((_, name)) => name,
+        None => path,
+    };
+    rules.verdict(path, name, is_dir) is Some(Ignore)
+}
+
+fn check(line: &[u8], hits: &[&[u8]], misses: &[&[u8]]) with Alloc, Panic {
+    let rules = Rules::parse(line, 0);
+    for &path in hits { assert_eq((path, ignored(&rules, path, false)), (path, true)) };
+    for &path in misses { assert_eq((path, ignored(&rules, path, false)), (path, false)) }
+}
+
+#[test]
+fn a_line_matches_names_or_paths() with Alloc, Panic {
+    check(b"target", &[b"target", b"a/target"], &[b"targets", b"target.rs"]);
+    check(b"*.o", &[b"a.o", b"x/a.o", b".o"], &[b"a.oo"]);
+    check(b"/a.o", &[b"a.o"], &[b"x/a.o"]);
+    check(b"doc/*.txt", &[b"doc/a.txt"], &[b"doc/x/a.txt", b"x/doc/a.txt"]);
+    check(b"**/doc/a", &[b"doc/a", b"x/y/doc/a"], &[b"doc/b"]);
+    check(b"doc/**", &[b"doc/a", b"doc/x/a"], &[b"doc", b"x/doc/a"]);
+    check(b"a/**/b", &[b"a/b", b"a/x/y/b"], &[b"a/bb"]);
+    check(b"**/a/*/**/b*c", &[b"a/a/x/bxbc", b"x/a/y/z/bc"], &[b"a/bc", b"a/x/bcb"])
+}
+
+#[test]
+fn a_line_is_read_as_git_reads_it() with Alloc, Panic {
+    check(b"# a comment\n\n   \n/\n", &[], &[b"# a comment", b"", b" ", b"/"]);
+    check(b"\\#a", &[b"#a"], &[b"\\#a"]);
+    check(b"\\!a", &[b"!a"], &[b"a"]);
+    check(b"a  \r\n", &[b"a"], &[b"a  "]);
+    check(b"a\\ ", &[b"a "], &[b"a"]);
+    check(b"a\\*b", &[b"a*b"], &[b"axb"]);
+    check(b"a**b", &[b"ab", b"axyb"], &[]);
+    check(b"[^a]x", &[b"bx"], &[b"ax"]);
+    check(b"[a", &[], &[b"[a", b"a"]);
+    check(b"[]a-c]x", &[b"]x", b"bx"], &[b"dx", b"-x"]);
+    check(b"[a-]", &[b"a", b"-"], &[b"b"]);
+    check(b"?.c", &[b"a.c"], &[b"ab.c", b".c", b"\xc3\xa9.c"])
+}
+
+#[test]
+fn the_last_line_that_matches_decides() with Alloc, Panic {
+    check(b"*.log\n!keep.log\n", &[b"a.log"], &[b"keep.log"]);
+    check(b"!keep.log\n*.log\n", &[b"keep.log"], &[]);
+    let rules = Rules::parse(b"build/\n", 0);
+    assert_eq(ignored(&rules, b"build", true), true);
+    assert_eq(ignored(&rules, b"build", false), false)
+}
+
+#[test]
+fn a_file_below_the_root_speaks_of_its_directory() with Alloc, Panic {
+    let rules = Rules::parse(b"/a\n", b"src/".len());
+    assert_eq(ignored(&rules, b"src/a", false), true);
+    assert_eq(ignored(&rules, b"src/x/a", false), false)
+}

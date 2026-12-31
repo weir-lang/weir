@@ -1,0 +1,300 @@
+// find: the lines of files that match a pattern, in the manner of ripgrep.
+//
+//   weir build -O examples/find/find.weir -o find && ./find -n 'fn \w+' std
+//   weir run examples/find/find.weir -- --help
+//   weir test examples/find/find.weir
+//
+// It walks the directories it is given, or the working directory, past what `.gitignore` and
+// `.ignore` files leave out (in a git repository or not, but none above the working directory), past
+// hidden files and past those that hold a NUL byte, and searches the files on several threads. What it prints is in the order of the paths, the same at every run. Its
+// status is 0 when a line was found, 1 when none was and 2 when something could not be read.
+use std::buf::{Buf};
+use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, from_env, misuse, opt, parse};
+use std::default::{take};
+use std::error::{BrokenPipe};
+use std::fs::{Blocking, cwd, named};
+use std::io::{SharedBufWrite, StdoutWrite, Write};
+use std::regex::{Error};
+use std::string::{String, eprintln};
+use std::task::{Pool};
+use std::tempdir::{TempDir};
+use std::test::{assert_eq};
+use lines::{Count, Lines, Matcher, Matching, Name, Style};
+use ordered::{Ordered};
+use search::{Search};
+use tree::{Filter};
+
+enum When: copy {
+    Auto,
+    Always,
+    Never,
+}
+
+impl FromArg for When = DeriveChoice;
+
+struct Find {
+    pattern: Buf<u8>,
+    paths: Buf<Buf<u8>>,
+    ignore_case: Bool,
+    smart_case: Bool,
+    fixed_strings: Bool,
+    word_regexp: Bool,
+    invert_match: Bool,
+    line_number: Bool,
+    count: Bool,
+    files_with_matches: Bool,
+    after_context: Option<usize>,
+    before_context: Option<usize>,
+    context: usize,
+    heading: Bool,
+    color: When,
+    glob: Buf<Buf<u8>>,
+    hidden: Bool,
+    no_ignore: Bool,
+    text: Bool,
+    threads: usize,
+}
+
+impl Args for Find = DeriveArgs;
+
+impl Options for Find {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 20] = [
+            arg("pattern", "PATTERN", "a regular expression, in the syntax of Rust's regex crate"),
+            arg("paths", "PATH", "files and directories; the working directory when none"),
+            flag("ignore-case", "letters match in either case").short('i'),
+            flag("smart-case", "so too, but only when PATTERN has no capital").short('S'),
+            flag("fixed-strings", "PATTERN is a text, no expression").short('F'),
+            flag("word-regexp", "matches are whole words").short('w'),
+            flag("invert-match", "show the lines that do not match").short('v'),
+            flag("line-number", "show line numbers, as on a terminal").short('n'),
+            flag("count", "show how many lines of each file match").short('c'),
+            flag("files-with-matches", "show only the files' names").short('l'),
+            opt("after-context", "N", "show N lines after each match").short('A'),
+            opt("before-context", "N", "show N lines before each match").short('B'),
+            opt("context", "N", "show N lines on both sides").short('C').or("0"),
+            flag("heading", "a file's name above its lines, as on a terminal"),
+            opt("color", "WHEN", "color names, numbers and matches").or("auto"),
+            opt("glob", "GLOB", "only files that match GLOB, or none that do after a !").short('g'),
+            flag("hidden", "search hidden files too"),
+            flag("no-ignore", "read no .gitignore and no .ignore"),
+            flag("text", "search files that hold a NUL byte as any other").short('a'),
+            opt("threads", "N", "search N files at once").short('j').or("8"),
+        ];
+        &OPTS
+    }
+}
+
+// What the options ask for: a search and the place of its output.
+struct Plan {
+    search: Search,
+    out: Ordered,
+}
+
+fn planned(o: &Find, terminal: Bool) -> Result<Plan, Error> with Alloc {
+    let capital = String::from_utf8_lossy(&o.pattern).chars().any(|c| c.is_uppercase());
+    let how = Matching {
+        ignore_case: o.ignore_case || o.smart_case && !capital,
+        literal: o.fixed_strings,
+        words: o.word_regexp,
+        invert: o.invert_match,
+    };
+    let style = Style {
+        show: if o.files_with_matches { Name } else if o.count { Count } else { Lines },
+        numbers: o.line_number || terminal,
+        heading: o.heading || terminal,
+        color: match o.color {
+            Auto => terminal,
+            Always => true,
+            Never => false,
+        },
+        before: o.before_context ?? o.context,
+        after: o.after_context ?? o.context,
+    };
+    let matcher = Matcher::new(&o.pattern, how)?;
+    let filter = Filter::new(o.hidden, !o.no_ignore);
+    for g in &o.glob { filter.glob(g) };
+    let search = Search {
+        matcher,
+        style,
+        filter,
+        text: o.text,
+        threads: o.threads,
+        failed: atomic(false),
+    };
+    Ok(Plan { search, out: Ordered::new(style.between(), terminal) })
+}
+
+impl Plan {
+    // Writes what is left, once every search has ended, and answers the program's status.
+    fn finish(&mut self) -> ExitCode with Alloc, Stderr, Write {
+        if let Err(e) = self.out.flush() && e != BrokenPipe {
+            eprintln(f"find: standard output: {e}");
+            return ExitCode::from(2)
+        };
+        if self.search.failed.load(Relaxed) {
+            ExitCode::from(2)
+        } else if self.out.any() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode with
+    Alloc,
+    Env,
+    Exit,
+    Lock,
+    Panic,
+    Reactor,
+    Stderr,
+    Stdout,
+    Sys,
+    Terminal,
+    Threads,
+{
+    let o: Find = from_env("find", "print the lines of files that match a pattern");
+    if o.threads == 0 { misuse(&o, "find", "--threads is at least 1") };
+    let plan = match planned(&o, Terminal.stdout()) {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln(f"find: {e}");
+            return ExitCode::from(2)
+        },
+    };
+    with Blocking;
+    with StdoutWrite;
+    with Pool(slots(), o.threads, atomic(false)) {
+        if o.paths.is_empty() {
+            match cwd() {
+                Ok(dir) => plan.search.under(&mut plan.out, &dir, b"", b"", false),
+                Err(e) => plan.search.problem(b"", b".", e),
+            }
+        };
+        let alone = o.paths.len() == 1;
+        for path in &o.paths {
+            match named(path) {
+                Ok((dir, rest)) => {
+                    let prefix = path.strip_suffix(rest) ?? path;
+                    plan.search.under(&mut plan.out, &dir, prefix, rest, alone)
+                },
+                Err(e) => plan.search.problem(b"", path, e),
+            }
+        }
+    };
+    plan.finish()
+}
+
+const TREE: [(&[u8], &[u8]); 7] = [
+    (b".gitignore", b"out\n"),
+    (b"a/one", b"x foo\nbar\n"),
+    (b"a/two", b"foo\n"),
+    (b"b", b"none\n"),
+    (b"bin", b"foo\n\0foo\n"),
+    (b"c", b"\nfoo"),
+    (b"out/foo", b"foo\n"),
+];
+
+// What the command line `line` prints of `paths` in `TREE`, and its status.
+fn printed(line: &[Str], paths: &[&[u8]]) -> (Buf<u8>, u8) with
+    Alloc,
+    Lock,
+    Panic,
+    Reactor,
+    Stderr,
+    Sys,
+    Threads,
+{
+    let Ok(o) = parse::<Find>("find", "", line) else { panic("the options are refused") };
+    let Ok(plan) = planned(&o, false) else { panic("the pattern is refused") };
+    let empty: Buf<u8> = Buf::new();
+    let out = mutex(empty);
+    with Blocking;
+    let home = TempDir::new(&cwd().expect("a directory")).expect("a directory of the test's");
+    let dir = home.dir();
+    for (path, text) in &TREE {
+        if let Some((parent, _)) = path.split_once(b'/') {
+            dir.create_dir_all(parent).expect("a directory")
+        };
+        dir.write_all(*path, *text).expect("a file")
+    };
+    with SharedBufWrite(&out);
+    with Pool(slots(), o.threads, atomic(false)) {
+        for path in paths { plan.search.under(&mut plan.out, dir, b"", *path, paths.len() == 1) }
+    };
+    let code = plan.finish().code;
+    (out.with_lock(|o| take(o)), code)
+}
+
+#[test]
+fn output_is_in_the_order_of_the_paths() with Alloc, Lock, Panic, Reactor, Stderr, Sys, Threads {
+    let (out, code) = printed(&["-j2", "-n", "foo"], &[b""]);
+    assert_eq(&out[..], b"a/one:1:x foo\na/two:1:foo\nc:2:foo\n");
+    assert_eq(code, 0)
+}
+
+#[test]
+fn context_is_set_apart_between_files() with Alloc, Lock, Panic, Reactor, Stderr, Sys, Threads {
+    let (out, code) = printed(&["-j2", "-C1", "foo"], &[b"a", b"c"]);
+    assert_eq(&out[..], b"a/one:x foo\na/one-bar\n--\na/two:foo\n--\nc-\nc:foo\n");
+    assert_eq(code, 0)
+}
+
+#[test]
+fn a_file_alone_is_shown_without_its_name() with Alloc, Lock, Panic, Reactor, Stderr, Sys, Threads {
+    let (out, code) = printed(&["foo"], &[b"c"]);
+    assert_eq(&out[..], b"foo\n");
+    assert_eq(code, 0)
+}
+
+#[test]
+fn what_is_named_is_searched_though_ignored() with
+    Alloc,
+    Lock,
+    Panic,
+    Reactor,
+    Stderr,
+    Sys,
+    Threads,
+{
+    let (out, code) = printed(&["-j2", "foo"], &[b"c", b"out"]);
+    assert_eq(&out[..], b"c:foo\nout/foo:foo\n");
+    assert_eq(code, 0)
+}
+
+#[test]
+fn a_binary_file_that_is_named_is_said_to_match() with
+    Alloc,
+    Lock,
+    Panic,
+    Reactor,
+    Stderr,
+    Sys,
+    Threads,
+{
+    let (out, code) = printed(&["foo"], &[b"bin"]);
+    assert_eq(&out[..], b"binary file matches (found a NUL at byte 4)\n");
+    assert_eq(code, 0)
+}
+
+#[test]
+fn nothing_found_is_status_1() with Alloc, Lock, Panic, Reactor, Stderr, Sys, Threads {
+    let (out, code) = printed(&["-j2", "nowhere"], &[b""]);
+    assert_eq(&out[..], b"");
+    assert_eq(code, 1)
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_status_2() with Alloc, Lock, Panic, Reactor, Stderr, Sys, Threads {
+    let (out, code) = printed(&["foo"], &[b"c", b"gone"]);
+    assert_eq(&out[..], b"c:foo\n");
+    assert_eq(code, 2)
+}
+
+// `weir run examples/find/find.weir` with no pattern prints:
+//> outcome: exit 2
+//> trace: stderr:find: missing PATTERN
+//> usage: find [options] PATTERN [PATH]...
+//> `find --help` says more
