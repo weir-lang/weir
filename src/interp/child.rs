@@ -427,14 +427,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return false;
         }
         let now = self.device_clock[0];
-        let from = std::time::Instant::now();
-        let some = host::wait(&fds, until.map(|u| u.saturating_sub(now)));
-        if some {
-            let took = i64::try_from(from.elapsed().as_nanos()).unwrap_or(i64::MAX);
-            let then = now.saturating_add(took).min(until.unwrap_or(i64::MAX));
-            self.clock_to(then);
-        }
-        some
+        let Some(took) = host::wait(&fds, until.map(|u| u.saturating_sub(now))) else {
+            return false;
+        };
+        self.clock_to(now.saturating_add(took).min(until.unwrap_or(i64::MAX)));
+        true
     }
 
     fn host_fds(&self, ask: Ask, to: &mut Vec<(i32, i64)>) {

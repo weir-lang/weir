@@ -7,6 +7,10 @@ pub(in super::super) use linux::{HostChild, HostPipe, wait};
 pub(in super::super) use none::{HostChild, HostPipe, wait};
 
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the playground's engine is not Linux: it starts no child"
+)]
 mod linux {
     use std::ffi::{OsStr, c_int, c_long, c_short, c_ulong};
     use std::fs::File;
@@ -60,9 +64,9 @@ mod linux {
     /// Asked of a child's own pipe for its input: the end of one is no record of the child.
     const BYTES: i64 = 1 | 1 << 32;
 
-    /// Waits until one of `fds` has an event, for at most `ns` nanoseconds, `None` for ever.
-    /// Whether one has.
-    pub(in super::super::super) fn wait(fds: &[(RawFd, i64)], ns: Option<i64>) -> bool {
+    /// Waits until one of `fds` has an event, for at most `ns` nanoseconds, `None` for ever. How
+    /// long it took, `None` where none has.
+    pub(in super::super::super) fn wait(fds: &[(RawFd, i64)], ns: Option<i64>) -> Option<i64> {
         let mut p: Vec<PollFd> = (fds.iter())
             .map(|&(fd, events)| PollFd {
                 fd,
@@ -72,20 +76,20 @@ mod linux {
             .collect();
         // Rounded up, so that a deadline has passed once this says that none came.
         let begun = std::time::Instant::now();
+        let spent = || i64::try_from(begun.elapsed().as_nanos()).unwrap_or(i64::MAX);
         loop {
             let ms = ns.map_or(-1, |n| {
-                let spent = i64::try_from(begun.elapsed().as_nanos()).unwrap_or(i64::MAX);
-                c_int::try_from((n - spent).max(0).saturating_add(999_999) / 1_000_000)
+                c_int::try_from((n - spent()).max(0).saturating_add(999_999) / 1_000_000)
                     .unwrap_or(c_int::MAX)
             });
             // SAFETY: `p` holds as many as it is told.
             let n = unsafe { poll(p.as_mut_ptr(), p.len() as c_ulong, ms) };
             if n == 0 {
-                return false;
+                return None;
             }
             if n < 0 {
                 if Error::last_os_error().kind() != ErrorKind::Interrupted {
-                    return false;
+                    return None;
                 }
                 continue;
             }
@@ -94,7 +98,7 @@ mod linux {
                     continue;
                 }
                 if events != BYTES || p.got & 1 != 0 {
-                    return true;
+                    return Some(spent());
                 }
                 // The kernel skips one below 0.
                 p.fd = -1;
@@ -251,7 +255,7 @@ mod linux {
         }
 
         pub(in super::super::super) fn ready(&self) -> bool {
-            self.ended.is_some() || wait(&self.fds().collect::<Vec<_>>(), Some(0))
+            self.ended.is_some() || wait(&self.fds().collect::<Vec<_>>(), Some(0)).is_some()
         }
 
         /// Sees whether it ended, and leaves it to be waited for: its number is its own till then.
@@ -349,8 +353,8 @@ mod none {
     #[derive(Clone)]
     pub(in super::super::super) enum HostPipe {}
 
-    pub(in super::super::super) fn wait(_: &[(i32, i64)], _: Option<i64>) -> bool {
-        false
+    pub(in super::super::super) fn wait(_: &[(i32, i64)], _: Option<i64>) -> Option<i64> {
+        None
     }
 
     impl HostPipe {
