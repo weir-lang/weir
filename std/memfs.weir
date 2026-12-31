@@ -8,7 +8,7 @@
 //! it calls `with Fs` reaches only the directories it is handed, as under `std::fs`'s executors.
 use fs::{Fs, Dir};
 use error::{ErrorKind, kinded};
-use device::{RENAME_REPLACE, op_close, op_cwd, op_fstat, op_list, op_mkdirat, op_openat, op_read_at, op_readlinkat, op_removeat, op_renameat, op_size, op_statat, op_symlinkat, op_sync, op_write_at};
+use device::{op_close, op_cwd, op_fstat, op_linkat, op_list, op_lock, op_mkdirat, op_openat, op_read_at, op_readlinkat, op_removeat, op_renameat, op_set_size, op_size, op_statat, op_symlinkat, op_sync, op_write_at};
 use sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
 
 /// [`std::fs::Fs`] plus a way in: the root directory of the in-memory tree.
@@ -33,9 +33,9 @@ pub handler MemFs(s: Slots<Unit, once>): shared cross for MemTree with Loopback 
         let w = slot_new(self.s);
         slot_submit(self.s, w, k, op_cwd())
     }
-    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) cont k {
         let w = slot_new(self.s);
-        slot_submit(self.s, w, k, op_openat(dir, path, flags, 0o644))
+        slot_submit(self.s, w, k, op_openat(dir, path, flags, mode))
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
         let w = slot_new(self.s);
@@ -53,17 +53,25 @@ pub handler MemFs(s: Slots<Unit, once>): shared cross for MemTree with Loopback 
         let w = slot_new(self.s);
         slot_submit(self.s, w, k, op_size(f))
     }
-    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+    once fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) cont k {
         let w = slot_new(self.s);
-        slot_submit(self.s, w, k, op_mkdirat(dir, path, 0o755))
+        slot_submit(self.s, w, k, op_mkdirat(dir, path, mode))
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
         let w = slot_new(self.s);
         slot_submit(self.s, w, k, op_removeat(dir, path))
     }
-    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) cont k {
         let w = slot_new(self.s);
-        slot_submit(self.s, w, k, op_renameat(dir, from, to, RENAME_REPLACE))
+        slot_submit(self.s, w, k, op_renameat(dir, from, to, how))
+    }
+    once fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_linkat(dir, from, to))
+    }
+    once fn set_len_errno(f: &Fd, len: usize, reserve: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_set_size(f, len, reserve))
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
         let w = slot_new(self.s);
@@ -88,6 +96,11 @@ pub handler MemFs(s: Slots<Unit, once>): shared cross for MemTree with Loopback 
     once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
         let w = slot_new(self.s);
         slot_submit(self.s, w, k, op_symlinkat(dir, original, link))
+    }
+    linear fn lock_errno(f: &Fd, how: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_lock(f, how));
+        ()
     }
     linear fn close_errno(fd: Fd) cont k {
         let w = slot_new(self.s);

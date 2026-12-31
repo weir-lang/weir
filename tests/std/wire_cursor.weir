@@ -1,0 +1,118 @@
+// `Cursor`'s moves beside its fixed widths: `rest`, a bounded `sub` cursor, `align`
+// and the byte-counted numbers, each against the slice it stands for over every position of a
+// short input, a failed one leaving the cursor where it was.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, Short, put_uint_be, put_uint_le, put_varint};
+
+const TEXT: &[u8] = b"ab\0\0c\0defgh\0";
+
+// A cursor over `TEXT` with `p` bytes read.
+fn at(p: usize) -> Cursor with Panic {
+    let c = Cursor::new(TEXT);
+    c.take(p).expect("a position inside");
+    c
+}
+
+#[test]
+fn rest_is_what_no_read_took() with Alloc, Panic {
+    for p in 0..=TEXT.len() {
+        let c = at(p);
+        assert_eq(c.rest(), &TEXT[p..]);
+        assert_eq(c.position(), p);
+    }
+}
+
+fn sub_bounds(text: &[u8]) with Alloc, Panic {
+    for p in 0..=text.len() {
+        for n in 0..text.len() + 2 {
+            let c = Cursor::new(text);
+            c.take(p).expect("a position inside");
+            match c.sub(n) {
+                Some((bytes, s)) => {
+                    assert(p + n <= text.len(), "a record past the input");
+                    assert_eq(bytes, &text[p..p + n]);
+                    assert_eq(c.position(), p + n);
+                    assert_eq(s.rest(), &text[p..p + n]);
+                    // Its places are the whole input's, and it ends where the record does.
+                    assert_eq(s.position(), p);
+                    assert(s.take(n + 1).is_none(), "a read past the record");
+                    assert(s.take(n).is_some() && s.get_u8().is_none(), "the record's end");
+                    assert_eq(s.position(), p + n)
+                },
+                None => {
+                    assert(p + n > text.len(), "a record inside refused");
+                    assert_eq(c.position(), p)
+                },
+            }
+        }
+    };
+    assert(Cursor::new(text).sub(usize::MAX).is_none(), "a length that wraps")
+}
+
+#[test]
+fn sub_bounds_its_reads() with Alloc, Panic {
+    sub_bounds(TEXT)
+}
+
+// A length inside a record that says more than the record holds is `Short`, though the input goes
+// on; and the record's cursor and its parent's are read side by side.
+#[test]
+fn a_nested_length_stays_in_its_record() with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    put_varint(&mut b, 3);
+    b.extend_from_slice(b"\x05hi after");
+    let c = Cursor::new(&b[..]);
+    let n = c.get_varint().expect("a length");
+    let (_, s) = c.sub(n.wrap::<usize>()).expect("a record");
+    assert_eq(s.get_bytes(), Err(Short));
+    assert_eq(c.get_u8(), Some(b' '));
+    assert_eq(s.get_u8(), Some(5));
+    assert_eq(c.take(5).expect("the rest"), b"after");
+    assert_eq(s.rest(), b"hi")
+}
+
+#[test]
+fn align_reaches_a_multiple() with Alloc, Panic {
+    for p in 0..=TEXT.len() {
+        for n in 1..TEXT.len() + 3 {
+            let c = at(p);
+            let to = p.next_multiple_of(n);
+            match c.align(n) {
+                Some(pad) => {
+                    assert_eq(pad, &TEXT[p..to]);
+                    assert_eq(c.position(), to)
+                },
+                None => {
+                    assert(to > TEXT.len(), "a multiple inside refused");
+                    assert_eq(c.position(), p)
+                },
+            }
+        }
+    }
+}
+
+#[test]
+fn counted_widths() with Alloc, Panic {
+    let v = 0x8182838485868788u64;
+    for n in 0..=8usize {
+        let low = if n == 8 { v } else { v & (1u64 << (n * 8).wrap::<u32>()) - 1 };
+        let (le, be): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+        put_uint_le(&mut le, v, n);
+        put_uint_be(&mut be, v, n);
+        assert_eq(le.len(), n);
+        be.reverse();
+        assert_eq(&be[..], &le[..]);
+        for (k, b) in le.iter().enumerate() {
+            assert_eq(u64::from(*b), v >> (k * 8).wrap::<u32>() & 255)
+        };
+        let c = Cursor::new(&le[..]);
+        assert_eq(c.get_uint_le(n), Some(low));
+        assert(c.is_empty(), "every byte read");
+        be.reverse();
+        let c = Cursor::new(&be[..]);
+        assert_eq(c.get_uint_be(n), Some(low));
+        assert_eq(c.get_uint_be(1), None);
+        assert_eq(c.position(), n)
+    }
+}

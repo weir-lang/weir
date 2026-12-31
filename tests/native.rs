@@ -1151,6 +1151,24 @@ fn alloc_handler_owning_iter_differential() {
     );
 }
 
+/// `Deque`s of elements of no size at the greatest capacity (`tests/native/deque_no_size.weir`): a
+/// ring past the last power of two lost elements in `append`. Native alone: so many slots are past
+/// what the interpreter holds.
+#[test]
+fn deque_no_size_counts_its_elements() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/deque_no_size.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    let an = file_analysis(&path, &src);
+    let ir = native::emit_llvm(&typed(&an), EmitOpts::new(an.sources()))
+        .expect("inside the slice")
+        .ir;
+    for opts in [O0, O2] {
+        let out = Bin::compile(&ir, opts).run(Device::Sim, &[]);
+        let got = String::from_utf8_lossy(&out.stdout);
+        assert!(got.starts_with("outcome: value 100\n"), "{got}");
+    }
+}
+
 /// Derived impls (comptime C2, systems.md §12.8, §12.13): `canon` installations as static
 /// frames, unrolled field and variant loops, reflected fields and names (as the program wrote
 /// them, a module's and a shared variant's included: decision 8970), by-borrow variant
@@ -1247,9 +1265,9 @@ fn iterator_differential() {
 }
 
 /// Mutable iteration (research/lending-iteration.md): `iter_mut()`'s lending cursor over a
-/// `Buf`, a slice and an array, the counted `for x in &d` / `&mut d` over an indexable `Deque`
-/// with its `for_each_mut`, and the `Deque` and `HashMap` cursors with `for (k, v) in &mut m`
-/// match the interpreter at both opt levels.
+/// `Buf`, a slice and an array, the counted `for x in &d` / `&mut d` over an indexable `Deque`,
+/// and the `Deque` and `HashMap` cursors with `for (k, v) in &mut m` match the interpreter at
+/// both opt levels.
 #[test]
 fn iter_mut_differential() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface/accept");

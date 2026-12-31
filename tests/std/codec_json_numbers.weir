@@ -1,7 +1,7 @@
 // std::codec's JSON reader on numbers, which it reads in one pass, grammar and digits together
 // (decision 7510): each text decoded as an `f64` and as an `f32`, at the end of the input and
 // inside an array, gives the bits std::bytes's `parse_f64` and `parse_f32` give it (themselves
-// held to Rust's by tests/std/float_parse.weir), printed as hex; past 19 significant digits, at
+// held to Rust's by tests/std/float_parse.weir), printed as hex, but one past its type is refused; past 19 significant digits, at
 // the formats' limits and at exact halfway points. Each malformed number fails with its message
 // and position, and integers at their widths' ends.
 use std::buf::{Buf};
@@ -15,20 +15,39 @@ fn say(e: &DecodeError) with Alloc, Stdout {
     s.println()
 }
 
-// 0 when `t` reads as std::bytes reads it, alone and as `[t,t]`; its bits printed.
+// Whether a read of the number whose bits are `want`, infinite where its type holds it not, is
+// right: the bits, or a refusal of an infinity.
+fn right<T: forget>(
+    got: Result<T, DecodeError>,
+    bits: fn(&T) -> u64,
+    want: u64,
+    finite: Bool,
+) -> Bool {
+    match got {
+        Ok(v) => finite && bits(&v) == want,
+        Err(e) => !finite && e.what == "a number in range",
+    }
+}
+
+// 0 when `t` reads as std::bytes reads it, alone and as `[t,t]`, but is refused where that is an
+// infinity; std::bytes's bits printed.
 fn num(t: &[u8]) -> Int with Alloc, Stdout {
     let (Ok(want64), Ok(want32)) = (parse_f64(t), parse_f32(t)) else { return 1 };
-    let (Ok(a), Ok(b)) = (from_json::<f64>(t), from_json::<f32>(t)) else { return 1 };
+    let w = want64.to_bits();
+    let v = want32.to_bits();
     let arr: Buf<u8> = Buf::new();
     arr.extend_from_str("[");
     arr.extend_from_slice(t);
     arr.extend_from_str(",");
     arr.extend_from_slice(t);
     arr.extend_from_str("]");
-    let Ok((c, d)) = from_json::<(f64, f32)>(arr.as_bytes()) else { return 1 };
-    let w = want64.to_bits();
-    let v = want32.to_bits();
-    if a.to_bits() != w || c.to_bits() != w || b.to_bits() != v || d.to_bits() != v { return 1 };
+    let arr = arr.as_bytes();
+    let (f64s, f32s) = (want64.is_finite(), want32.is_finite());
+    let ok = right(from_json::<f64>(t), |x| x.to_bits(), w, f64s)
+        && right(from_json::<f32>(t), |x| u64::from(x.to_bits()), u64::from(v), f32s)
+        && right(from_json::<(f64, f64)>(arr), |x| x.1.to_bits(), w, f64s)
+        && right(from_json::<(f32, f32)>(arr), |x| u64::from(x.1.to_bits()), u64::from(v), f32s);
+    if !ok { return 1 };
     let s = String::new();
     s.push_utf8_lossy(t);
     s.push_fmt(f" {w:x} {v:x}");

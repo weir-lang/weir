@@ -1,0 +1,94 @@
+// What `Table`, `IdMap` and `Interner` do beside `id_model.weir`'s operations: a row asked for by
+// an id from outside; an `IdMap`'s count through insertions, refusals, removals, `retain`, `clear`
+// and copies; and room made before it is used, after which nothing is allocated.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::id::{IdMap, Interner, Table};
+use std::iter::{Iterator};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_some};
+
+fn text(n: usize) -> String with Alloc {
+    String::from_fmt(&n)
+}
+
+#[test]
+fn rows_by_any_id() with Alloc, Panic {
+    let t: Table<u8, String> = Table::new();
+    for n in 0..3 {
+        t.push(text(n));
+    };
+    assert(t.get(2).is_some_and(|x| *x == text(2)), "the last");
+    assert(t.get(3).is_none() && t.get(255).is_none(), "no such row");
+    if let Some(x) = t.get_mut(1) { x.push('!') };
+    assert(t.get_mut(3).is_none(), "nor to change");
+    if let Some(p) = t.get_pair_mut(2, 0) {
+        p.1.push('9');
+        *p.0 = p.1.clone()
+    };
+    assert(t.get_pair_mut(1, 1).is_none() && t.get_pair_mut(0, 3).is_none(), "no two rows");
+    for x in t.iter_mut() { x.push('.') };
+    let all: Buf<String> = t.iter().map(|x| x.clone()).collect();
+    assert_eq(all, Buf::from_iter(["09.", "1!.", "09."].iter().map(|s| String::from_str(*s))))
+}
+
+#[test]
+fn a_map_counts() with Alloc, Panic {
+    let m: IdMap<u32, String> = IdMap::new();
+    assert(m.is_empty(), "nothing yet");
+    for i in [7u32, 3, 7, 100] {
+        m.insert(i, text(1));
+    };
+    assert_eq(m.len(), 3);
+    let x = text(2);
+    assert((with FailAfter(0) { Some(m.insert(200, x)) }).is_none(), "it needs memory");
+    assert_eq(m.len(), 3);
+    assert(m.remove(8).is_none() && m.remove(500).is_none(), "not there");
+    assert(m.remove(3).is_some() && m.remove(3).is_none(), "taken once");
+    assert_eq(m.len(), 2);
+    assert_eq(m.clone().len(), 2);
+    for i in 0..50u32 {
+        m.insert(i, text(usize::from(i)));
+    };
+    let seen: Buf<u32> = Buf::new();
+    m.retain(|i, x| {
+        seen.push(i);
+        i == 100 || x.as_bytes().len() == 1 && i % 2 == 0
+    });
+    assert(seen.is_sorted() && seen.len() == 51, "each once, in order");
+    assert_eq(m.iter().map(|(i, _)| i).collect(), Buf::from_slice(&[0, 2, 4, 6, 8, 100]));
+    assert_eq(m.len(), 6);
+    m.clear();
+    assert(m.is_empty() && m.iter().next().is_none(), "empty again");
+    let (a, b): (IdMap<u32, u8>, IdMap<u32, u8>) = (IdMap::new(), IdMap::new());
+    a.insert(9, 1);
+    b.insert(1, 1);
+    b.insert(2, 1);
+    a.copy_from(&b);
+    assert_eq(a.len(), 2)
+}
+
+#[test]
+fn room_made_ahead() with Alloc, Panic {
+    let t: Table<u32, usize> = Table::with_capacity(5);
+    let names: Interner<u32, usize> = Interner::with_capacity(5);
+    assert_some(
+        with FailAfter(0) {
+            for n in 0..5 {
+                t.push(n);
+                names.id(n * 9);
+            };
+            Some(())
+        },
+    );
+    t.reserve(20);
+    assert_some(
+        with FailAfter(0) {
+            for n in 0..20 {
+                t.push(n);
+            };
+            Some(())
+        },
+    );
+    assert_eq((t.len(), names.len()), (25, 5))
+}

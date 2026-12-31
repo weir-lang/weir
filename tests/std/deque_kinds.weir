@@ -1,0 +1,103 @@
+// What a `Deque` may hold: linear elements, which only `try_push_*`, `append`, `split_off` and
+// `drain` handle; borrows; and `Unit`, which takes no storage. And what it is destroyed as: each
+// element once, front to back, where the ring wraps too.
+use std::deque::{Deque};
+use std::iter::{Iterator};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+struct Ticket: linear {
+    n: Int,
+}
+
+struct Loud: forget {
+    n: Int,
+} drop {
+    if self.n == 1 { event("1") } else if self.n == 2 { event("2") } else { event("3") }
+}
+
+fn tickets() -> Deque<Ticket> with Alloc, Panic {
+    let d: Deque<Ticket> = Deque::new();
+    d.reserve(3);
+    for n in 1..6 {
+        // Four slots: the fifth is handed back.
+        if let Err(t) = if n % 2 == 0 {
+            d.try_push_front(Ticket { n })
+        } else {
+            d.try_push_back(Ticket { n })
+        } {
+            let Ticket { n } = t;
+            assert_eq(n, 5)
+        }
+    }
+    d
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let d = tickets();
+    let e = tickets();
+    d.append(&mut e);
+    assert_eq(d.len(), 8);
+    d.rotate_left_checked(3);
+    d.swap_checked(0, 7);
+    if let Some(t) = d.back_mut() { t.n = 9 };
+    let tail = d.split_off_checked(5);
+    d.drain(|t| {
+        let Ticket { n } = t;
+        println(f"kept {n}")
+    });
+    tail.drain(|t| {
+        let Ticket { n } = t;
+        println(f"split off {n}")
+    });
+    e.drain(|t| {
+        let Ticket { .. } = t;
+    });
+
+    // Borrows of what outlives the deque.
+    let words = [b"one", b"two", b"three"];
+    let seen: Deque<&[u8]> = Deque::with_capacity(2);
+    for w in &words { seen.push_front(*w) };
+    if let Some(w) = seen.front_mut() { *w = &words[1][1..] };
+    println(f"{seen:?}");
+
+    let units: Deque<Unit> = Deque::new();
+    for _ in 0..9 { units.push_back(()) };
+    for _ in 0..3 {
+        units.pop_front();
+    };
+    units.push_front(());
+    units.rotate_left_checked(2);
+    assert_eq(units.iter().count(), 7);
+    assert_eq(units.make_contiguous().len(), 7);
+    units.shrink_to_fit();
+    assert(units.into_iter().rev().count() == 7, "each is counted once");
+
+    // Slots 1 2 3 0 of four, so the last is at the start of the storage.
+    let d: Deque<Loud> = Deque::with_capacity(4);
+    d.push_back(Loud { n: 3 });
+    d.pop_front();
+    for n in 1..4 { d.push_back(Loud { n }) };
+    d.push_back(Loud { n: 1 });
+    event("dropped");
+    destroy d;
+    event("in part");
+    let d: Deque<Loud> = Deque::new();
+    for n in 1..4 { d.push_back(Loud { n }) };
+    let it = d.into_iter();
+    it.next();
+    event("the rest");
+    destroy it
+}
+
+//> kept 1
+//> kept 4
+//> kept 2
+//> kept 1
+//> kept 3
+//> split off 4
+//> split off 2
+//> split off 9
+//> [b"wo", b"two", b"one"]
+//> outcome: value ()
+//> trace: 3, dropped, 1, 2, 3, 1, in part, 1, the rest, 2, 3

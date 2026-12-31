@@ -1,0 +1,211 @@
+// `std::fs`'s creation options, lengths and names, the same function under `std::fs::Blocking` and
+// `Evented` over the working directory and under `std::memfs`: permissions of files and directories
+// made, `write_atomic` and `copy` keeping them; `set_len` both ways and with its room taken;
+// `hard_link`, `rename_new` and `exchange` with each of their refusals.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Create, Dir, Evented, Existing, Fs, Permissions, cwd};
+use std::memfs::{MemFs, root};
+use std::string::{println};
+use std::tempdir::{TempDir};
+use std::test::{assert, assert_eq};
+
+fn mode(dir: &Dir, path: &[u8]) -> Result<u32, ErrorKind> with Fs {
+    Ok(dir.symlink_metadata(path)?.permissions().mode())
+}
+
+// What `path` holds is `want`.
+fn holds(dir: &Dir, path: &[u8], want: &[u8]) -> Result<Unit, ErrorKind> with
+    Fs,
+    Alloc portable,
+    Panic,
+{
+    assert(dir.read_all(path)? == Buf::from_slice(want), "what the file holds");
+    Ok(())
+}
+
+// 0o700 and below, which no usual umask takes from.
+fn modes(d: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    let own = Permissions::from_mode(0o600);
+    let w = d.create_with(b"key", Create { existing: Existing::Refuse, permissions: own })?;
+    w.write_all(b"first")?;
+    w.close()?;
+    assert_eq(mode(d, b"key"), Ok(0o600));
+    assert(
+        d.create_with(b"key", Create { existing: Existing::Refuse }).map(
+            |w| w.close(),
+        ) is Err(AlreadyExists),
+        "taken",
+    );
+    // It stands there: emptied, or kept, with its own permissions.
+    d.create_with(b"key", Create { existing: Existing::Keep })?.close()?;
+    holds(d, b"key", b"first")?;
+    d.create_with(b"key", Create { permissions: Permissions::from_mode(0o644) })?.close()?;
+    holds(d, b"key", b"")?;
+    assert_eq(mode(d, b"key"), Ok(0o600));
+    let bad = d.create_with(b"bad", Create { permissions: Permissions::from_mode(0o4755) });
+    assert(bad.map(|w| w.close()) is Err(InvalidInput), "more than a creation takes");
+    assert_eq(d.try_exists(b"bad"), Ok(false));
+    d.mkdir_with(b"mine", Permissions::from_mode(0o700))?;
+    assert_eq(mode(d, b"mine"), Ok(0o700));
+    // Replaced whole, through a link too, and copied.
+    d.write_atomic(b"key", b"second")?;
+    assert_eq(mode(d, b"key"), Ok(0o600));
+    d.symlink(b"key", b"to_key")?;
+    d.write_atomic(b"to_key", b"third")?;
+    assert_eq(mode(d, b"key"), Ok(0o600));
+    holds(d, b"key", b"third")?;
+    assert_eq(d.copy(b"key", d, b"copy"), Ok(5));
+    assert_eq(mode(d, b"copy"), Ok(0o600));
+    // Over a file more people may read, a new one, at the end of the link; over another, in place.
+    for (old, kept) in [(0o644, false), (0o600, true)] {
+        d.create_with(b"open", Create { permissions: Permissions::from_mode(old) })?.close()?;
+        d.hard_link(b"open", b"old_name")?;
+        d.symlink(b"open", b"to_open")?;
+        assert_eq(d.copy(b"key", d, b"to_open"), Ok(5));
+        assert_eq(mode(d, b"open")? & 0o077, 0);
+        assert(d.symlink_metadata(b"to_open")?.is_symlink(), "the link stays");
+        let same = d.metadata(b"open")?.same_file(d.metadata(b"old_name")?);
+        assert_eq(same, kept);
+        for n in &[b"open", b"old_name", b"to_open"] { d.remove(*n)? }
+    };
+    d.write_atomic(b"new", b"n")?;
+    assert_eq(mode(d, b"new")? & 0o600, 0o600);
+    Ok(())
+}
+
+fn lengths(d: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    let w = d.create(b"f")?;
+    w.write_all(b"abcdef")?;
+    w.set_len(4)?;
+    assert_eq(w.size(), Ok(4));
+    assert_eq(w.position(), 6);
+    // The cursor stays: what lies between the end and it reads as zeros.
+    w.write_all(b"g")?;
+    w.set_len_allocated(9)?;
+    w.close()?;
+    holds(d, b"f", b"abcd\0\0g\0\0")?;
+    let w = d.open_rw(b"f")?;
+    w.set_len_allocated(2)?;
+    w.set_len(0)?;
+    w.close()?;
+    holds(d, b"f", b"")
+}
+
+fn names(d: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    d.write_all(b"a", b"A")?;
+    d.write_all(b"b", b"B")?;
+    d.symlink(b"nowhere", b"dangling")?;
+    assert_eq(d.rename_new(b"a", b"b"), Err(AlreadyExists));
+    assert_eq(d.rename_new(b"a", b"dangling"), Err(AlreadyExists));
+    assert_eq(d.rename_new(b"none", b"c"), Err(NotFound));
+    assert_eq(d.rename_new(b"a", b"../c"), Err(LeavesDirectory));
+    d.rename_new(b"a", b"c")?;
+    assert_eq(d.try_exists(b"a"), Ok(false));
+    holds(d, b"c", b"A")?;
+    // Two names of one file: a write through either is both's, and it outlives one.
+    d.hard_link(b"c", b"a")?;
+    assert_eq(d.hard_link(b"c", b"b"), Err(AlreadyExists));
+    assert_eq(d.hard_link(b"none", b"x"), Err(NotFound));
+    assert_eq(d.hard_link(b"c", b"/x"), Err(LeavesDirectory));
+    assert(d.metadata(b"a")?.same_file(d.metadata(b"c")?), "one file");
+    assert_eq(d.metadata(b"a")?.nlink(), 2);
+    d.write_all(b"a", b"AA")?;
+    holds(d, b"c", b"AA")?;
+    d.write_atomic(b"a", b"alone")?;
+    holds(d, b"c", b"AA")?;
+    d.hard_link(b"dangling", b"dangling2")?;
+    assert(d.symlink_metadata(b"dangling2")?.is_symlink(), "the link itself");
+    // A file for a directory with what is in it.
+    d.create_dir_all(b"dir/in")?;
+    assert_eq(d.hard_link(b"dir", b"dir2"), Err(NotPermitted));
+    d.exchange(b"dir", b"b")?;
+    holds(d, b"dir", b"B")?;
+    assert(d.metadata(b"b/in")?.is_dir(), "the directory");
+    assert_eq(d.exchange(b"b", b"none"), Err(NotFound));
+    assert_eq(d.exchange(b"b", b"b/in"), Err(InvalidInput));
+    assert_eq(d.exchange(b"b", b"../b"), Err(LeavesDirectory));
+    Ok(())
+}
+
+fn all(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc {alloc: tail} portable, Panic {
+    for part in 0..3 {
+        let t = TempDir::new(dir)?;
+        assert_eq(mode(dir, t.name()), Ok(0o700));
+        match part {
+            0 => modes(t.dir())?,
+            1 => lengths(t.dir())?,
+            _ => names(t.dir())?,
+        };
+        t.close()?
+    };
+    Ok(())
+}
+
+fn main() with Alloc, Panic, Reactor, Stdout, Sys {
+    with Blocking;
+    let dir = cwd().expect("the working directory");
+    println(f"{all(&dir):?}");
+    with Evented(slots()) { println(f"{all(&dir):?}") }
+}
+
+// A file system where a new file, one with no bytes yet, is of another group.
+handler OtherGroup: shared strict cross for Fs with Fs portable, Alloc portable {
+    fn fd_metadata_errno(f, b) {
+        let n = fd_metadata_errno(f, b)?;
+        // The record's length and its group.
+        if 40 <= b.len() && b[32] == 0 { b[16] = 7 };
+        Ok(n)
+    }
+    ..Fs
+}
+
+fn narrowed(d: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    for (was, own, other) in [
+        (0o640, 0o640, 0o600),
+        (0o664, 0o664, 0o644),
+        (0o604, 0o604, 0o600),
+        (0o755, 0o755, 0o755),
+    ] {
+        for (moves, want) in [(false, own), (true, other)] {
+            let how = Create {
+                existing: Existing::Refuse,
+                permissions: Permissions::from_mode(was),
+            };
+            let w = d.create_with(b"f", how)?;
+            w.write_all(b"x")?;
+            w.close()?;
+            if moves {
+                with OtherGroup;
+                d.copy(b"f", d, b"g")?;
+                d.write_atomic(b"f", b"y")?
+            } else {
+                d.copy(b"f", d, b"g")?;
+                d.write_atomic(b"f", b"y")?
+            };
+            assert_eq(mode(d, b"g"), Ok(want));
+            assert_eq(mode(d, b"f"), Ok(want));
+            assert_eq(d.names()?.len(), 2);
+            d.remove(b"f")?;
+            d.remove(b"g")?
+        }
+    };
+    Ok(())
+}
+
+#[test]
+fn another_group_gets_what_everyone_had() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(narrowed(&root().expect("a root")), Ok(()))
+}
+
+#[test]
+fn in_memory() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(all(&root().expect("a root")), Ok(()))
+}
+
+//> Ok(())
+//> Ok(())
+//> outcome: value ()
+//> trace:

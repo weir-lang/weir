@@ -1,0 +1,224 @@
+// `std::graph` against what its comments say, by a table of which node reaches which: graphs of up
+// to 4 nodes, taken evenly from all there are, and random ones of up to 12. Of the components: one
+// number where two nodes reach each other, a lesser one for what is only reached, their nodes parted
+// among them. Of the order: each node after what it leads to; or a cycle, whose steps are edges,
+// where there is one.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::graph::{Edges};
+use std::test::{assert, assert_eq, expect_panic};
+
+// Of the 512 graphs of 3 nodes and the 65,536 of 4, the steps from one judged to the next: with 1 and 1
+// all are, natively in a few seconds.
+const OF_THREE: usize = 13;
+const OF_FOUR: usize = 2003;
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    fn below(&mut self, n: usize) -> usize with Panic {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33).wrap::<usize>() % n
+    }
+}
+
+fn judge(n: usize, pairs: &[(u32, u32)]) with Alloc, Panic {
+    let g = Edges::from_pairs(n, pairs);
+    assert_eq((g.nodes(), g.len()), (n, pairs.len()));
+    // By row and column: whether an edge, then whether a path, goes there.
+    let edge: Buf<Bool> = Buf::new();
+    edge.resize(n * n, false);
+    for &(a, b) in pairs { edge[usize::from(a) * n + usize::from(b)] = true };
+    let reach = edge.clone();
+    for k in 0..n {
+        for i in 0..n {
+            if !reach[i * n + k] { continue };
+            for j in 0..n { if reach[k * n + j] { reach[i * n + j] = true } }
+        }
+    };
+    let ok = true;
+    let c = g.components();
+    let place: Buf<usize> = Buf::new();
+    place.resize(n, n);
+    let order = g.order();
+    match &order {
+        Ok(all) => {
+            assert_eq(all.len(), n);
+            for &v in all, i in 0.. { place[v] = i }
+        },
+        Err(cycle) => {
+            assert(!cycle.is_empty(), "a cycle has a node");
+            for i in 0..cycle.len() {
+                let next = if i + 1 < cycle.len() { cycle[i + 1] } else { cycle[0] };
+                ok &= edge[usize::from(cycle[i]) * n + usize::from(next)];
+                for j in 0..i { ok &= cycle[i] != cycle[j] }
+            }
+        },
+    };
+    let acyclic = true;
+    for i in 0..n {
+        let v = i.wrap::<u32>();
+        let mine = c.of(v);
+        ok &= c.on_cycle(v) == reach[i * n + i];
+        acyclic &= !reach[i * n + i];
+        for j in 0..n {
+            let its = c.of(j.wrap::<u32>());
+            let (to, back) = (reach[i * n + j], reach[j * n + i]);
+            ok &= (mine == its) == (i == j || to && back);
+            ok &= !to || its <= mine;
+            if order.is_ok() && to { ok &= place[j] < place[i] }
+        }
+    };
+    assert_eq(order.is_ok(), acyclic);
+    let count = 0;
+    for k in 0..c.len() {
+        ok &= !c.members(k).is_empty();
+        for &v in c.members(k) {
+            ok &= c.of(v) == k;
+            count += 1
+        }
+    };
+    assert_eq(count, n);
+    assert(ok, "it is not as the table says");
+    for i in 0..n {
+        let from = [i.wrap::<u32>()];
+        let met = g.reached(&from);
+        for j in 0..n { ok &= met.contains(j.wrap::<u32>()) == (i == j || reach[i * n + j]) }
+    };
+    assert(ok, "another set reached")
+}
+
+// The graph of `n` nodes whose edges are the bits of `m`.
+fn numbered(n: usize, m: usize) -> Buf<(u32, u32)> with Alloc, Panic {
+    let pairs: Buf<(u32, u32)> = Buf::new();
+    for a in 0..n {
+        for b in 0..n {
+            if m >> (a * n + b).wrap::<u32>() & 1 == 1 {
+                pairs.push((a.wrap::<u32>(), b.wrap::<u32>()))
+            }
+        }
+    }
+    pairs
+}
+
+#[test]
+fn up_to_three_nodes() with Alloc, Panic {
+    judge(0, &[]);
+    for m in 0..2 { judge(1, &numbered(1, m)) };
+    for m in 0..16 { judge(2, &numbered(2, m)) };
+    let m = 0;
+    while m < 512 {
+        judge(3, &numbered(3, m));
+        m += OF_THREE
+    }
+}
+
+#[test]
+fn of_four_nodes() with Alloc, Panic {
+    let m = 0;
+    while m < 65536 {
+        judge(4, &numbered(4, m));
+        m += OF_FOUR
+    }
+}
+
+#[test]
+fn random_ones() with Alloc, Panic {
+    let g = Lcg { s: 3 };
+    for _ in 0..7 {
+        let n = 5 + g.below(8);
+        let pairs: Buf<(u32, u32)> = Buf::new();
+        for _ in 0..g.below(2 * n) {
+            pairs.push((g.below(n).wrap::<u32>(), g.below(n).wrap::<u32>()))
+        };
+        judge(n, &pairs)
+    }
+}
+
+#[test]
+fn edges_keep_the_order_of_their_pairs() with Alloc, Panic {
+    let g = Edges::from_pairs(4, &[(2usize, 3), (0, 1), (2, 2), (0, 0), (2, 3)]);
+    assert_eq(Buf::from_slice(g.of(0)), Buf::from_slice(&[1, 0]));
+    assert(g.of(1).is_empty() && g.of(3).is_empty(), "none leaves them");
+    assert_eq(Buf::from_slice(g.of(2)), Buf::from_slice(&[3, 2, 3]));
+    let g = Edges::from_pairs(4, &[(2u8, 0u8), (0, 2), (3, 0), (1, 0)]).reversed();
+    assert_eq(g.of(0), &[1u8, 2, 3]);
+    assert_eq(g.of(2), &[0u8]);
+    assert(g.of(1).is_empty(), "none leads to it")
+}
+
+// One long chain: nothing here is as deep as it is long.
+#[test]
+fn a_chain() with Alloc, Panic {
+    let pairs: Buf<(u32, u32)> = Buf::new();
+    for i in 0..200u32 { pairs.push((i, i + 1)) };
+    let g = Edges::from_pairs(201, &pairs);
+    assert_eq(g.components().len(), 201);
+    pairs.push((200, 0));
+    let g = Edges::from_pairs(201, &pairs);
+    assert_eq(g.components().len(), 1);
+    match g.order() {
+        Ok(_) => assert(false, "the last leads to the first"),
+        Err(all) => assert_eq(all.len(), 201),
+    }
+}
+
+// What is wrong with a graph is said where it is made, each by its own message.
+#[test]
+fn no_such_graph() with Alloc, Panic {
+    let nowhere = "an edge of a graph is from one of its nodes to another";
+    assert_eq(
+        expect_panic(|| {
+            Edges::from_pairs(2, &[(2u32, 0u32)]);
+        }),
+        nowhere,
+    );
+    assert_eq(
+        expect_panic(|| {
+            Edges::from_pairs(2, &[(0u32, 2u32)]);
+        }),
+        nowhere,
+    );
+    assert_eq(
+        expect_panic(|| {
+            Edges::from_pairs(0, &[(0u32, 0u32)]);
+        }),
+        nowhere,
+    );
+    let many = "a graph has fewer than 2^31 nodes, and no more than its id type has numbers";
+    assert_eq(
+        expect_panic(|| {
+            Edges::from_pairs(257, &[(0u8, 1u8)]);
+        }),
+        many,
+    );
+    assert_eq(
+        expect_panic(|| {
+            Edges::from_pairs(1 << 31, &[(0usize, 1usize)]);
+        }),
+        many,
+    );
+    // As many as there are numbers.
+    let g = Edges::from_pairs(256, &[(0u8, 255u8), (255, 0)]);
+    assert_eq(g.components().len(), 255);
+    assert_eq(g.reversed().of(0), &[255u8]);
+    // A node that is none, handed to it.
+    let g = Edges::from_pairs(2, &[(0u32, 1u32)]);
+    expect_panic(|| {
+        g.reached(&[2]);
+    });
+    expect_panic(|| {
+        g.of(2);
+    });
+    expect_panic(|| {
+        g.components().of(2);
+    });
+    // Each allocation refused in turn, nothing is left behind.
+    let k = 0;
+    while (with FailAfter(k) {
+        Some(Edges::from_pairs(3, &[(0u32, 1u32), (1, 0), (2, 1)]).order().is_err())
+    }).is_none() { k += 1 };
+    assert(3 < k, "it allocates")
+}

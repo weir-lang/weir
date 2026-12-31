@@ -8,7 +8,7 @@ use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
 use std::string::{ToBuf};
 use std::test::{assert_eq};
-use std::wire::{put_u32_le, put_u64_le};
+use std::wire::{put_sleb128, put_u32_le, put_u64_le, put_varint};
 
 // The type of a value of the machine.
 pub enum Ty: forget copy {
@@ -189,29 +189,9 @@ pub fn code_of(t: Ty) -> u8 {
     0x7F -% t.ordinal().wrap::<u8>()
 }
 
-// Appends `n` as the format has numbers without a sign.
-pub fn put_leb(out: &mut Buf<u8>, n: u64) with Alloc {
-    let n = n;
-    while 0x80 <= n {
-        out.push(n.wrap::<u8>() | 0x80);
-        n >>= 7
-    }
-    out.push(n.wrap::<u8>())
-}
-
+// Appends `n` as the format has a count.
 pub fn put_len(out: &mut Buf<u8>, n: usize) with Alloc {
-    put_leb(out, u64::from(n))
-}
-
-fn put_signed(out: &mut Buf<u8>, n: i64) with Alloc {
-    let n = n;
-    loop {
-        let low = n.wrap::<u8>() & 0x7F;
-        n >>= 7;
-        // The last byte's sixth bit is the sign.
-        if n == 0 && low & 0x40 == 0 || n == -1 && low & 0x40 != 0 { return out.push(low) };
-        out.push(low | 0x80)
-    }
+    put_varint(out, u64::from(n))
 }
 
 // Appends the bytes of `i`.
@@ -252,11 +232,11 @@ pub fn encode(out: &mut Buf<u8>, i: Ins) with Alloc {
         GlobalSet(n) => numbered(out, 0x24, n),
         Const32(n) => {
             out.push(0x41);
-            put_signed(out, i64::from(n))
+            put_sleb128(out, i64::from(n))
         },
         Const64(n) => {
             out.push(0x42);
-            put_signed(out, n)
+            put_sleb128(out, n)
         },
         Bits32(n) => {
             out.push(0x43);
@@ -304,7 +284,7 @@ pub fn encode(out: &mut Buf<u8>, i: Ins) with Alloc {
 
 fn numbered(out: &mut Buf<u8>, code: u8, n: u32) with Alloc {
     out.push(code);
-    put_leb(out, u64::from(n))
+    put_varint(out, u64::from(n))
 }
 
 // One that opens a block of no value.
@@ -332,8 +312,8 @@ fn access(out: &mut Buf<u8>, a: Access, store: Bool, at: u32, align: u32) with A
     out.push(code);
     // More than its own size is no hint.
     let known = align.trailing_zeros().wrap::<u32>();
-    put_leb(out, u64::from(if known < size { known } else { size }));
-    put_leb(out, u64::from(at))
+    put_varint(out, u64::from(if known < size { known } else { size }));
+    put_varint(out, u64::from(at))
 }
 
 #[test]

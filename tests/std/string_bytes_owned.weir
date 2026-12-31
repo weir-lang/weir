@@ -1,0 +1,34 @@
+// A `String`'s storage crosses to a `Buf<u8>` and back with no copy: every conversion runs where
+// the first allocation aborts, the capacity goes with the bytes, and bytes that are not UTF-8 come
+// back in the buffer they came in, beside the place they stop, ready to be mended and tried again.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::string::{FromUtf8Error, String, println};
+use std::test::{assert_eq, assert_ok};
+
+fn main() -> Int with Alloc, Panic, Stdout {
+    let s = String::with_capacity(64);
+    s.push_str("naïve");
+    let raw = (with FailAfter(0) { Some(s.into_bytes()) }).expect("no allocation");
+    assert_eq(raw.capacity(), 64);
+    // Cuts `ï`, two bytes from 2.
+    raw.truncate(3);
+    let e = match with FailAfter(0) { Some(String::from_utf8(raw)) } {
+        Some(Err(e)) => e,
+        _ => panic("three bytes, the last of them a lead byte"),
+    };
+    println(f"{e} {e.error.valid_up_to()} {e.bytes:?} {e:?}");
+    let FromUtf8Error { bytes: mended, .. } = e;
+    mended.push(0xaf);
+    assert_eq(mended.capacity(), 64);
+    let s = assert_ok(String::from_utf8(mended));
+    s.println();
+    assert_eq(s.capacity(), 64);
+    let none: Buf<u8> = Buf::new();
+    assert_ok(String::from_utf8(none)).into_bytes().len().wrap::<Int>()
+}
+
+//> incomplete utf-8 byte sequence from index 2 2 b"na\xc3" FromUtf8Error { bytes: b"na\xc3", error: Utf8Error { valid_up_to: 2, error_len: None } }
+//> naï
+//> outcome: value 0
+//> trace:

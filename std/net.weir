@@ -25,7 +25,7 @@ use error::{ErrorKind, InputOutputError, kinded, kinded_count};
 use cmp::{Eq, DeriveEq};
 use debug::{Debug, DeriveDebug};
 use string::{Display, Fmt, put_str};
-use device::{NO_DEADLINE, RENAME_REPLACE, op_accept, op_close, op_connect, op_fstat, op_list, op_listen, op_mkdirat, op_now, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_timeout, op_write_at, sys_run, sys_run_in, sys_try};
+use device::{NO_DEADLINE, op_accept, op_close, op_connect, op_fstat, op_linkat, op_list, op_listen, op_lock, op_mkdirat, op_now, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_set_size, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_timeout, op_write_at, sys_run, sys_run_in, sys_try};
 use sched::{slot_cancel_all, slot_done, slot_drop, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
 
 // The address record the ops of `Net` take and `local_addr_errno` and `peer_addr_errno` write, one `const` per field of
@@ -611,12 +611,12 @@ pub handler Evented(
             }
         }
     }
-    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(dir, path, flags, 0o644))
+            slot_submit(self.s, w, k, op_openat(dir, path, flags, mode))
         }
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
@@ -651,12 +651,12 @@ pub handler Evented(
             slot_submit(self.s, w, k, op_size(f))
         }
     }
-    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+    once fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_mkdirat(dir, path, 0o755))
+            slot_submit(self.s, w, k, op_mkdirat(dir, path, mode))
         }
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
@@ -667,12 +667,28 @@ pub handler Evented(
             slot_submit(self.s, w, k, op_removeat(dir, path))
         }
     }
-    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_renameat(dir, from, to, RENAME_REPLACE))
+            slot_submit(self.s, w, k, op_renameat(dir, from, to, how))
+        }
+    }
+    once fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_linkat(dir, from, to))
+        }
+    }
+    once fn set_len_errno(f: &Fd, len: usize, reserve: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_set_size(f, len, reserve))
         }
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
@@ -746,6 +762,11 @@ pub handler Evented(
             let w = slot_new(self.s);
             slot_submit(self.s, w, k, op_symlinkat(dir, original, link))
         }
+    }
+    linear fn lock_errno(f: &Fd, how: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_lock(f, how));
+        ()
     }
     linear fn close_errno(fd: Fd) cont k {
         let w = slot_new(self.s);
@@ -959,11 +980,11 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
             None => Err(125),
         }
     }
-    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int) {
+    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_openat(dir, path, flags, 0o644))
+            sys_run(op_openat(dir, path, flags, mode))
         }
     }
     tail fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) {
@@ -990,11 +1011,11 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
             sys_run(op_size(f))
         }
     }
-    tail fn mkdir_errno(dir: &Fd, path: &[u8]) {
+    tail fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_mkdirat(dir, path, 0o755))
+            sys_run(op_mkdirat(dir, path, mode))
         }
     }
     tail fn remove_errno(dir: &Fd, path: &[u8]) {
@@ -1004,11 +1025,25 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
             sys_run(op_removeat(dir, path))
         }
     }
-    tail fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) {
+    tail fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_renameat(dir, from, to, RENAME_REPLACE))
+            sys_run(op_renameat(dir, from, to, how))
+        }
+    }
+    tail fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            Err(125)
+        } else {
+            sys_run(op_linkat(dir, from, to))
+        }
+    }
+    tail fn set_len_errno(f: &Fd, len: usize, reserve: Int) {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            Err(125)
+        } else {
+            sys_run(op_set_size(f, len, reserve))
         }
     }
     tail fn list_errno(dir: &Fd, b: &mut [u8], at: usize) {
@@ -1073,6 +1108,9 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
         } else {
             sys_run(op_symlinkat(dir, original, link))
         }
+    }
+    tail fn lock_errno(f: &Fd, how: Int) {
+        sys_run(op_lock(f, how))
     }
     tail fn close_errno(fd: Fd) {
         sys_run(op_close(fd))

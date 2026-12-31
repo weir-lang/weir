@@ -1,0 +1,529 @@
+// `std::fs`'s operations over whole trees under `std::memfs`: `Dir::copy`, `Dir::remove_dir_all`,
+// `Walk` and `TempDir`. A tree deeper than a path the kernel takes is walked and removed with at
+// most `NEAR_DIRS` descriptors and three more open; a link is never followed, one put in a listed directory's place
+// while the tree is removed included; and with every operation failing in turn, a removal reports it
+// and a second one ends it, and nothing outside the tree is touched.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs, NEAR_DIRS, Walk};
+use std::memfs::{MemFs, root};
+use std::sim::{failing};
+use std::string::{String, println};
+use std::tempdir::{TempDir};
+use std::test::{assert, assert_eq};
+
+// Counts the descriptors open at once, from those it sees opened, and the most there were.
+handler Open(now: &Atomic<Int>, most: &Atomic<Int>): shared strict cross for Fs with
+    Fs portable,
+    Alloc portable,
+{
+    fn open_errno(dir, path, flags, mode) {
+        let r = open_errno(dir, path, flags, mode);
+        if r.is_ok() {
+            let n = self.now.fetch_add(1, SeqCst) +% 1;
+            let _ = self.most.fetch_max(n, SeqCst);
+        };
+        r
+    }
+    fn close_errno(fd) {
+        let _ = self.now.fetch_add(-1, SeqCst);
+        close_errno(fd)
+    }
+    ..Fs
+}
+
+// `t` with files, links in and out of it, empty and nested directories; `kept` beside it.
+fn plant(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    dir.create_dir_all(b"kept/in")?;
+    dir.write_all(b"kept/in/f", b"1")?;
+    dir.create_dir_all(b"t/a/b/c")?;
+    dir.create_dir_all(b"t/e")?;
+    dir.create_dir_all(b"t/z/y")?;
+    dir.write_all(b"t/a/b/f", b"2")?;
+    dir.write_all(b"t/a/g", b"3")?;
+    dir.write_all(b"t/h", b"4")?;
+    dir.write_all(b"t/z/y/f", b"5")?;
+    dir.symlink(b"../../kept", b"t/a/out")?;
+    dir.symlink(b"..", b"t/a/up")?;
+    dir.symlink(b"none", b"t/dangling")
+}
+
+// The paths beneath `path`, each with its kind's letter, in the order walked.
+fn listed(dir: &Dir, path: &[u8]) -> Result<String, ErrorKind> with Fs, Alloc portable {
+    let out = String::new();
+    let w = Walk::new(path);
+    while let Some(e) = w.next(dir)? {
+        let k = if e.kind.is_dir() { "d" } else if e.kind.is_symlink() { "l" } else { "f" };
+        out.push_fmt(f"{e.path}:{k}{e.depth} ")
+    };
+    Ok(out)
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    plant(&dir).expect("planted");
+    println(&listed(&dir, b"t").expect("walked"));
+    println(&listed(&dir, b"").expect("walked").byte_len());
+    assert_eq(dir.remove_dir_all(b"t/a/"), Ok(()));
+    println(&listed(&dir, b"").expect("walked"))
+}
+
+#[test]
+fn a_removal_leaves_the_rest() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    plant(&dir).expect("planted");
+    for p in &[b"", b".", b"t/..", b"/"] { assert_eq(dir.remove_dir_all(*p), Err(InvalidInput)) };
+    assert_eq(dir.remove_dir_all(b"t/h"), Err(NotADirectory));
+    assert_eq(dir.remove_dir_all(b"no"), Err(NotFound));
+    assert_eq(dir.remove_dir_all(b"../t"), Err(LeavesDirectory));
+    // The link alone, not what it names.
+    assert_eq(dir.remove_dir_all(b"t/a/out"), Ok(()));
+    assert_eq(dir.remove_dir_all(b"t"), Ok(()));
+    assert_eq(
+        listed(&dir, b"").expect("walked"),
+        String::from_str("kept:d1 kept/in:d2 kept/in/f:f3 "),
+    )
+}
+
+#[test]
+fn a_removal_that_failed_is_made_again() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let n = 0;
+    loop {
+        dir.create_dir_all(b"t/a/b").expect("a tree");
+        dir.write_all(b"t/a/f", b"1").expect("a file");
+        dir.write_all(b"kept", b"2").expect("beside it");
+        dir.symlink(b"../kept", b"t/l").expect("a link to it");
+        let (got, failed) = failing(n, 5, || dir.remove_dir_all(b"t"));
+        if !failed {
+            assert_eq(got, Ok(()));
+            break
+        };
+        // A close that fails has nothing to say of a directory only listed.
+        if got.is_ok() {
+            assert_eq(dir.try_exists(b"t"), Ok(false))
+        } else {
+            assert_eq(got, Err(InputOutputError));
+            assert_eq(dir.remove_dir_all(b"t"), Ok(()))
+        };
+        n += 1
+    };
+    assert_eq(listed(&dir, b"").expect("walked"), String::from_str("kept:f1 "));
+    assert(12 < n, "it was tried")
+}
+
+// Puts a link to `kept` in the place of `t/a` once `after` operations have passed.
+handler Swap(top: &Dir, left: &Atomic<Int>): shared strict cross for Fs with
+    Fs portable,
+    Alloc portable,
+{
+    fn open_errno(dir, path, flags, mode) {
+        if self.left.fetch_add(-1, SeqCst) == 0 {
+            let _ = self.top.rename(b"t/a", b"moved");
+            let _ = self.top.symlink(b"../kept", b"t/a");
+        };
+        open_errno(dir, path, flags, mode)
+    }
+    ..Fs
+}
+
+#[test]
+fn a_link_in_a_directorys_place_is_not_followed() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    // What `t/a/b` would be through the link.
+    dir.create_dir_all(b"kept/b").expect("kept");
+    dir.write_all(b"kept/b/f", b"1").expect("its file");
+    let refused = 0;
+    for after in 0..8 {
+        dir.create_dir_all(b"t/a/b/c").expect("a tree");
+        dir.write_all(b"t/a/b/f", b"2").expect("a file");
+        let left = atomic(after);
+        let got = with Swap(&dir, &left) { dir.remove_dir_all(b"t") };
+        if let Err(e) = got {
+            assert(e is LeavesDirectory | NotADirectory | NotFound, "not the directory listed");
+            if e == NotADirectory { refused += 1 }
+        };
+        assert_eq(dir.try_exists(b"kept/b/f"), Ok(true));
+        for p in &[b"t", b"moved"] {
+            if dir.try_exists(*p) == Ok(true) { dir.remove_dir_all(*p).expect("cleared") }
+        }
+    };
+    assert(0 < refused, "another directory was known for what it is")
+}
+
+// Makes `deep` levels of two directories each beneath `d`, their names 90 letters long.
+fn branch(d: &Dir, deep: Int) with Fs, Alloc, Panic {
+    if deep == 0 { return };
+    for c in &[b'a', b'b'] {
+        let name = [*c; 90];
+        d.mkdir(&name).expect("made");
+        branch(&d.open_dir(&name).expect("opened"), deep - 1)
+    }
+}
+
+// The paths beneath `d` as a plain recursion lists them, each after `at`.
+fn plain(d: &Dir, at: &[u8], out: &mut Buf<u8>) with Fs, Alloc portable, Panic {
+    for e in &d.read_dir().expect("listed") {
+        let p: Buf<u8> = Buf::from_slice(at);
+        p.push(b'/');
+        p.extend_from_slice(e.file_name());
+        out.extend_from_slice(&p);
+        plain(&d.open_dir(e.file_name()).expect("opened"), &p, out)
+    }
+}
+
+// Paths long enough that directories are kept open on the way, in a tree whose walk leaves and
+// enters at every depth.
+#[test]
+fn a_walk_is_the_plain_recursion() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.mkdir(b"t").expect("t");
+    let t = dir.open_dir(b"t").expect("t opened");
+    branch(&t, 4);
+    let (want, got): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    plain(&t, b"t", &mut want);
+    let w = Walk::new(b"t");
+    while let Some(e) = w.next(&dir).expect("walked") { got.extend_from_slice(e.path) };
+    assert(got == want, "the same paths, in the same order");
+    assert_eq(dir.remove_dir_all(b"t"), Ok(()))
+}
+
+// Another program that writes a file into `t/a` each time its removal is tried.
+handler Busy(top: &Dir, tries: &Atomic<Int>): shared strict cross for Fs with
+    Fs portable,
+    Alloc portable,
+{
+    fn remove_errno(dir, path) {
+        if path == b"a" && self.tries.fetch_add(1, SeqCst) < 20 {
+            let _ = self.top.write_all(b"t/a/f", b"");
+        };
+        remove_errno(dir, path)
+    }
+    ..Fs
+}
+
+#[test]
+fn a_directory_filled_again_ends_the_removal() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.create_dir_all(b"t/a").expect("a tree");
+    let tries = atomic(0);
+    assert_eq(with Busy(&dir, &tries) { dir.remove_dir_all(b"t") }, Err(DirectoryNotEmpty));
+    assert_eq(tries.load(SeqCst), 2)
+}
+
+// 21 directories of 200 letters, one in the other, beneath `deep`, with a file in the last: 4,230
+// bytes of path.
+fn dig(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    let name = [b'n'; 200];
+    dir.mkdir(b"deep")?;
+    let d = dir.open_dir(b"deep")?;
+    for _i in 0..21 {
+        d.mkdir(&name)?;
+        d = d.open_dir(&name)?
+    };
+    d.write_all(b"file", b"x")
+}
+
+#[test]
+fn a_tree_past_the_longest_path() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dig(&dir).expect("dug");
+    let (now, most) = (atomic(0), atomic(0));
+    {
+        with Open(&now, &most);
+        let w = Walk::new(b"deep");
+        let (n, longest) = (0, 0usize);
+        while let Some(e) = w.next(&dir).expect("walked") {
+            n += 1;
+            longest = longest.max(e.path.len())
+        };
+        assert_eq(n, 22);
+        assert_eq(longest, 4 + 21 * 201 + 5);
+        destroy w;
+        assert_eq(now.load(SeqCst), 0);
+        assert_eq(dir.remove_dir_all(b"deep"), Ok(()))
+    };
+    assert_eq(now.load(SeqCst), 0);
+    assert(most.load(SeqCst) <= 3 + NEAR_DIRS.wrap::<Int>(), "descriptors");
+    assert_eq(dir.names().expect("names").len(), 0)
+}
+
+// A walk that meets a directory it cannot read names it and goes on after it.
+#[test]
+fn a_walk_goes_on_past_an_error() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    plant(&dir).expect("planted");
+    let w = Walk::new(b"t");
+    let seen = 0;
+    loop {
+        match w.next(&dir) {
+            Ok(None) => break,
+            Ok(Some(e)) => {
+                seen += 1;
+                // Gone before its turn to be entered.
+                if e.path == b"t/a/b" { dir.remove_dir_all(b"t/a/b").expect("removed") }
+            },
+            Err(e) => {
+                assert_eq(e, NotFound);
+                assert(w.path() == b"t/a/b", "the directory it was");
+                seen += 100
+            },
+        }
+    };
+    // a, a/b, a/g, a/out, a/up, dangling, e, h, z, z/y, z/y/f
+    assert_eq(seen, 111);
+    let none = Walk::new(b"no");
+    assert(none.next(&dir) is Err(NotFound), "no such directory");
+    assert(none.next(&dir) is Ok(None), "and nothing after it")
+}
+
+// Reads at most seven bytes at a time, each second read interrupted, and none of a file of no size,
+// as of a FIFO (`ESPIPE`, 29).
+handler Sevens(turn: &Atomic<Int>): shared strict cross for Fs with Fs portable, Alloc portable {
+    fn read_at_errno(f, b, off) {
+        if size_errno(f) == Ok(0) { return Err(29) };
+        if self.turn.fetch_add(1, SeqCst) % 2 == 0 { return Err(4) };
+        let n = if b.len() < 7 { b.len() } else { 7 };
+        read_at_errno(f, &mut b[..n], off)
+    }
+    ..Fs
+}
+
+#[test]
+fn a_copy_is_whole_and_never_of_itself() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let big: Buf<u8> = Buf::from_slice(b"seven bytes a read, however long the file is");
+    dir.write_all(b"f", &big).expect("f");
+    dir.write_all(b"g", &[b'z'; 100]).expect("g");
+    dir.symlink(b"f", b"l").expect("l");
+    dir.mkdir(b"d").expect("d");
+    {
+        dir.write_all(b"pipe", b"").expect("what cannot be read");
+        let turn = atomic(0);
+        with Sevens(&turn);
+        assert_eq(dir.copy(b"pipe", &dir, b"g"), Err(NotSeekable));
+        assert_eq(dir.copy(b"pipe", &dir, b"new"), Err(NotSeekable));
+        assert_eq(dir.read_all(b"g").expect("g").len(), 100);
+        assert_eq(dir.copy(b"f", &dir, b"g"), Ok(big.len()));
+        let d = dir.open_dir(b"d").expect("d");
+        assert_eq(dir.copy(b"l", &d, b"f"), Ok(big.len()))
+    };
+    assert(dir.read_all(b"g") == Ok(big.clone()), "the longer file replaced");
+    assert(dir.read_all(b"d/f") == Ok(big.clone()), "beneath another directory");
+    assert_eq(dir.copy(b"f", &dir, b"l"), Err(InvalidInput));
+    assert_eq(dir.copy(b"f", &dir, b"./f"), Err(InvalidInput));
+    assert_eq(dir.copy(b"d", &dir, b"new"), Err(IsADirectory));
+    assert_eq(dir.copy(b"no", &dir, b"new"), Err(NotFound));
+    assert_eq(dir.try_exists(b"new"), Ok(false));
+    assert(dir.read_all(b"f") == Ok(big), "the source as it was")
+}
+
+fn long(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    let w = dir.create(b"f")?;
+    w.set_len(70000)?;
+    w.close()
+}
+
+#[test]
+fn a_copy_that_fails_leaves_its_source() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    // Longer than one read of a copy.
+    long(&dir).expect("f");
+    dir.symlink(b"f", b"l").expect("l");
+    for n in 0..8 {
+        let (got, failed) = failing(n, 5, || dir.copy(b"f", &dir, b"l"));
+        // The close of the target is last, its error of no account.
+        assert(got == Err(InvalidInput) || failed && got == Err(InputOutputError), "no copy");
+        assert_eq(dir.metadata(b"f").expect("f").len(), 70000)
+    }
+}
+
+// The walk is in `t/a/x` when a link to `private` takes the place of `t/a`: the names left to it, `y`
+// among them, are what `t/a` held.
+fn moved_under(dir: &Dir, start: &[u8]) -> Result<Int, ErrorKind> with Fs, Alloc portable, Panic {
+    dir.create_dir_all(b"t/a/x/deep")?;
+    dir.create_dir_all(b"t/a/y")?;
+    dir.create_dir_all(b"private/y")?;
+    dir.write_all(b"private/y/secret", b"")?;
+    let refused = 0;
+    let w = Walk::new(start);
+    loop {
+        match w.next(dir) {
+            Ok(Some(e)) => {
+                assert(!e.path.ends_with(b"secret"), "through the link");
+                if e.path.ends_with(b"a/x/deep") {
+                    dir.rename(b"t/a", b"old")?;
+                    dir.symlink(b"../private", b"t/a")?
+                }
+            },
+            Ok(None) => return Ok(refused),
+            Err(NotADirectory) => refused += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[test]
+fn a_walk_stays_in_the_tree_it_listed() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let n = moved_under(&dir, b"t").expect("walked");
+    assert(n <= 1, "one directory gone")
+}
+
+#[test]
+fn a_walk_may_start_at_a_link() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.create_dir_all(b"t/a/x/deep").expect("t");
+    dir.create_dir_all(b"t/b").expect("t/b");
+    dir.symlink(b"t", b"l").expect("l");
+    let want = String::from_str("l/a:d1 l/a/x:d2 l/a/x/deep:d3 l/b:d1 ");
+    assert_eq(listed(&dir, b"l").expect("walked"), want)
+}
+
+// Another program of the directory puts its own at the name of a temporary one, or a link there
+// before it is opened.
+handler Meddles(how: Int): shared strict cross for Fs with Fs portable, Alloc portable {
+    fn mkdir_errno(dir, path, mode) {
+        mkdir_errno(dir, path, mode)?;
+        if self.how == 0 { return Ok(()) };
+        rename_errno(dir, path, b"gone", 0)?;
+        symlink_errno(dir, b"public", path)
+    }
+    ..Fs
+}
+
+fn scratch(dir: &Dir, how: Int) -> Result<Unit, ErrorKind> with Fs, Alloc {alloc: tail} portable {
+    let t = TempDir::new(dir)?;
+    t.dir().create_dir_all(b"a/b")?;
+    t.dir().write_all(b"f", b"x")?;
+    if how == 0 { return Ok(()) };
+    dir.exchange(t.name(), b"precious")?;
+    if how == 1 { return Ok(()) };
+    if how == 2 { return t.close() };
+    t.persist(b"out")
+}
+
+#[test]
+fn a_temporary_directory_knows_its_own() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.mkdir(b"public").expect("public");
+    {
+        with Meddles(1);
+        assert(scratch(&dir, 0).is_err(), "through a link")
+    };
+    assert_eq(dir.open_dir(b"public").expect("public").names().expect("its names").len(), 0);
+    for how in 1..4 {
+        dir.create_dir_all(b"precious").expect("precious");
+        dir.write_all(b"precious/only", b"copy").expect("its file");
+        assert_eq(scratch(&dir, how), if how == 1 { Ok(()) } else { Err(NotFound) });
+        assert_eq(dir.read_all(b".tmp-0000/only").expect("still there").len(), 4);
+        // Emptied, wherever its name went.
+        assert_eq(dir.open_dir(b"precious").expect("it").names().expect("its names").len(), 0);
+        dir.remove_dir_all(b".tmp-0000").expect("cleared");
+        dir.remove(b"precious").expect("cleared")
+    }
+}
+
+fn left(dir: &Dir, how: Int) -> Result<Int, ErrorKind> with
+    Fs,
+    Alloc {alloc: tail} portable,
+    Panic,
+{
+    let t = TempDir::new(dir)?;
+    let u = TempDir::new(dir)?;
+    assert(t.name() == b".tmp-0000" && u.name() == b".tmp-0001", "a name each");
+    t.dir().create_dir_all(b"a/b")?;
+    t.dir().write_all(b"a/b/f", b"1")?;
+    if how == 1 { return Err(Other) };
+    if how == 2 { return t.close().map(|_| 2) };
+    if how == 3 {
+        // Refused, still temporary; then kept.
+        assert_eq(t.persist(b"full"), Err(DirectoryNotEmpty));
+        t.persist(b"out")?;
+        assert_eq(t.persist(b"again"), Err(NotFound));
+        return t.close().map(|_| 3)
+    };
+    Ok(0)
+}
+
+#[test]
+fn a_temporary_directory_removes_itself() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.create_dir_all(b"full/x").expect("full");
+    assert_eq(left(&dir, 0), Ok(0));
+    assert_eq(left(&dir, 1), Err(Other));
+    assert_eq(left(&dir, 2), Ok(2));
+    assert_eq(listed(&dir, b"").expect("walked"), String::from_str("full:d1 full/x:d2 "));
+    assert_eq(left(&dir, 3), Ok(3));
+    assert(dir.read_all(b"out/a/b/f") == Ok(Buf::from_slice(b"1")), "kept");
+    assert_eq(dir.names().expect("names").len(), 2)
+}
+
+// Refuses the allocation after the first `left`, then grants the rest.
+handler Refuse(left: &Atomic<Int>): shared cross for Alloc in up -> Option<Bool> with
+    up: Alloc portable,
+{
+    fallible fn alloc(l: Layout) {
+        if self.left.fetch_add(-1, SeqCst) == 0 { abort(None) } else { up.alloc(l) }
+    }
+    fn free(m: Mem) {
+        up.free(m)
+    }
+    fn resize(m: &mut Mem, l: Layout) {
+        up.resize(m, l)
+    }
+}
+
+#[test]
+fn a_walk_an_allocation_ended_goes_on() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.create_dir_all(b"t/a/b").expect("a tree");
+    dir.write_all(b"t/a/b/f", b"").expect("a file");
+    dir.write_all(b"t/c", b"").expect("another");
+    let refused = 0;
+    for n in 0..12 {
+        let left = atomic(n);
+        let out: Buf<u8> = Buf::new();
+        let w = Walk::new(b"t");
+        loop {
+            let more = with Refuse(&left) {
+                match w.next(&dir) {
+                    Ok(None) => Some(false),
+                    Ok(Some(_)) => Some(true),
+                    Err(_) => Some(false),
+                }
+            };
+            match more {
+                Some(true) => {
+                    out.extend_from_slice(w.path());
+                    out.push(b' ')
+                },
+                Some(false) => break,
+                None => refused += 1,
+            }
+        };
+        assert(&out[..] == b"t/a t/a/b t/a/b/f t/c ", "every entry once")
+    };
+    assert(2 < refused, "some were refused")
+}
+
+//> t/a:d1 t/a/b:d2 t/a/b/c:d3 t/a/b/f:f3 t/a/g:f2 t/a/out:l2 t/a/up:l2 t/dangling:l1 t/e:d1 t/h:f1 t/z:d1 t/z/y:d2 t/z/y/f:f3
+//> 160
+//> kept:d1 kept/in:d2 kept/in/f:f3 t:d1 t/dangling:l2 t/e:d2 t/h:f2 t/z:d2 t/z/y:d3 t/z/y/f:f4
+//> outcome: value ()
+//> trace:

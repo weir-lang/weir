@@ -3,7 +3,8 @@
 //! `Buf` (empty), and the derive [`DeriveDefault`] for your own structs (`impl Default for Config
 //! = DeriveDefault;`, each field its default). `String`, `Deque`, `HashMap`, `HashSet`,
 //! `BinaryHeap`, `BTreeMap` and `BTreeSet` implement it, empty, in their own modules.
-//! `Option::unwrap_or_default` and `Result::unwrap_or_default` call it.
+//! `Option::unwrap_or_default` and `Result::unwrap_or_default` call it, and [`take`] leaves it
+//! where it moves a value out.
 //!
 //! An empty `Buf` reserves nothing, but `Box`'s default allocates and the empty value of a
 //! container type a program defines may, so `default`'s row carries `Alloc`, as `Clone::clone`'s
@@ -20,6 +21,39 @@ use buf::{Buf};
 pub trait Default {
     /// The default value, allocated (if at all) by the `Alloc` in scope.
     fn default() -> Self with Alloc;
+}
+
+/// Moves the value out of `*p` and leaves its type's default there (Rust's `mem::take`): the way
+/// to own what a field holds behind a `&mut`. The default is made first, so one that finds no
+/// memory leaves `*p` as it was. `replace(p, v)` leaves a value of your choosing instead, and
+/// needs no `Alloc`; an `Option` has `take` of its own.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::default::{take};
+/// use std::string::{joined, println};
+///
+/// struct Batch {
+///     lines: Buf<Int>,
+/// }
+///
+/// fn next(b: &mut Batch) -> Buf<Int> with Alloc {
+///     take(&mut b.lines)
+/// }
+///
+/// fn main() with Alloc, Stdout {
+///     let b = Batch { lines: Buf::from_slice(&[1, 2]) };
+///     let sent = next(&mut b);
+///     b.lines.push(3);
+///     println(f"{joined(&sent, " ")}, {joined(&b.lines, " ")}");
+/// }
+///
+/// //> 1 2, 3
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn take<T: Default>(p: &mut T) -> T with Alloc {
+    replace(p, T::default())
 }
 
 /// Derived `Default` (Rust's `#[derive(Default)]` on a struct): each field its own default, in

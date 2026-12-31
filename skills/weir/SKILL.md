@@ -307,8 +307,13 @@ In a test:
 | collections | `std::buf::Buf`, `std::map::HashMap`, `std::btree::BTreeMap` (ordered), `std::set::HashSet`, `std::deque::Deque`, `std::heap::BinaryHeap`; `std::cmp::{min, max, Reverse}` |
 | rows named by a number; each distinct value numbered once | `std::id::{Table, IdMap, BitSet, Interner}` |
 | flags, `--help`, subcommands | a struct and a line for each option: `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli`; a value of your own type, `FromArg` |
-| stdin | `std::io::{read_line, read_to_end}` |
+| stdin | `std::io::{read_line, read_line_within, read_to_end}` |
+| bytes from a socket, a file or a test, by the line, by the count, to the end | a source is a closure, `\|b\| socket.recv(b)`, `\|b\| file.read_next(b, &mut at)`, `\|b\| read_slice(data, &mut at, b)`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
+| many small writes to a socket, to a file | `std::io::WriteBuffer`, `std::fs::BufferedWriter` |
+| a file as text; one of a bounded size | `dir.read_to_string(p)`, `dir.read_all_within(p, max)` |
 | a file too large to hold | `std::fs::LineBlocks` |
+| a log several write; a file with permissions; one writer at a time | `dir.append(p)`, `dir.create_with(p, Create { permissions: Permissions::from_mode(0o600) })`, `std::filelock::lock(dir, p, Exclusive, until)` (a plain program: `with std::time::BlockingClock;`) |
+| a tree walked, removed; a directory for the time of a function | `std::fs::Walk`, `dir.remove_dir_all(p)`, `std::tempdir::TempDir::new(dir)` |
 | time | `std::time::{Clock, Duration, Instant, sleep}` |
 | logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard`; named values for a program to read, `info_with("served", &[field("status", n), text("path", p)])` |
 | random | `std::rand::{Random, below}`, answered by `XoshiroRandom(Xoshiro::seed(1))` |

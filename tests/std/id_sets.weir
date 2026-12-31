@@ -1,0 +1,117 @@
+// `BitSet`'s operations on ranges and pairs of sets, against the same said a number at a
+// time: every range between the ends of its words and their neighbours, over an empty set, one of
+// scattered members and a full one, and each pair of such sets.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::iter::{Iterator};
+use std::test::{assert, assert_eq};
+
+const ENDS: [usize; 6] = [0, 63, 64, 65, 127, 200];
+
+const NEAR: [usize; 14] = [0, 1, 2, 61, 62, 63, 64, 65, 66, 127, 128, 129, 198, 199];
+
+fn id(k: usize) -> u32 with Panic {
+    u32::try_from(k).expect("a small number")
+}
+
+// Those of `0..top` of which `keep` is true.
+fn those(top: usize, keep: fn(usize) -> Bool) -> BitSet<u32> with Alloc, Panic {
+    let s: BitSet<u32> = BitSet::new();
+    for k in 0..top {
+        if keep(k) {
+            s.insert(id(k));
+        }
+    }
+    s
+}
+
+fn some() -> Buf<BitSet<u32>> with Alloc, Panic {
+    let all: Buf<BitSet<u32>> = Buf::new();
+    all.push(BitSet::new());
+    all.push(those(170, |k| k * k % 7 == 2));
+    all.push(those(64, |_| true));
+    all.push(those(192, |_| true));
+    all.push(those(140, |k| k == 3 || k == 64 || k == 139));
+    all
+}
+
+#[test]
+fn ranges() with Alloc, Panic {
+    for s in &some() {
+        // How many of its members are below each number.
+        let below: Buf<usize> = Buf::new();
+        let count = 0usize;
+        for k in 0..202u32 {
+            below.push(count);
+            if s.contains(k) { count += 1 }
+        };
+        for &lo in &ENDS {
+            for &hi in &ENDS {
+                let (more, less) = (s.clone(), s.clone());
+                more.insert_range(id(lo)..=id(hi));
+                less.remove_range(id(lo)..=id(hi));
+                let ok = true;
+                // The numbers at each word's ends: the counts hold those between to it.
+                for &k in &NEAR {
+                    let (was, is) = (below[k] < below[k + 1], lo <= k && k <= hi);
+                    ok &= more.contains(k.wrap::<u32>()) == (was || is);
+                    ok &= less.contains(k.wrap::<u32>()) == (was && !is)
+                };
+                assert(ok, "another set than the model's");
+                let (width, own) = if lo <= hi {
+                    (hi + 1 - lo, below[hi + 1] - below[lo])
+                } else {
+                    (0, 0)
+                };
+                assert_eq((more.len(), less.len()), (count + width - own, count - own));
+                // One content is one value, whatever it once had.
+                more.remove_range(0..=1000);
+                assert(more.is_empty() && more == BitSet::new::<u32>(), "nothing left")
+            }
+        }
+    }
+}
+
+// To where the numbers of the id type end and no further: none but an id can be asked for.
+#[test]
+fn ranges_to_the_last_id() with Alloc, Panic {
+    let s: BitSet<u8> = BitSet::new();
+    s.insert_range(250..=255);
+    s.insert_range(9..=5);
+    assert_eq((s.len(), s.iter().count()), (6, 6));
+    assert_eq(s.iter().last(), Some(255));
+    s.insert_range(0..=255);
+    assert_eq((s.len(), s.iter().count()), (256, 256));
+    s.remove_range(9..=5);
+    s.remove_range(1..=254);
+    assert_eq(s.iter().collect(), Buf::from_slice(&[0, 255]));
+    s.remove_range(0..=255);
+    assert(s.is_empty(), "nothing left")
+}
+
+#[test]
+fn pairs() with Alloc, Panic {
+    for a in &some() {
+        for b in &some() {
+            let both = a.clone();
+            both.intersect_with(b);
+            assert_eq(a.is_disjoint(b), both.is_empty())
+        }
+    }
+}
+
+// A range refused the words it needs has added none of what needed none.
+#[test]
+fn a_refused_range() with Alloc, Panic {
+    let s: BitSet<u32> = BitSet::new();
+    s.insert(3);
+    assert(
+        (with FailAfter(0) {
+            s.insert_range(0..=100);
+            Some(())
+        }).is_none(),
+        "it needs a word",
+    );
+    assert(s.len() == 1 && s.contains(3), "refused, it changed")
+}
