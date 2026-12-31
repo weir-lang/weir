@@ -8117,7 +8117,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-loop-origin-backedge** ❌ R-Escape
 
-**R-loop-reborrow-own-loan** ❌ R-Loan, R-Escape: `s = &mut *q` in a loop takes its loan through the previous iteration's, the same loan node; the write `*q` still ends `w`'s loan `&y` whether the loop settles in two passes, three, or from a warm start
+**R-loop-reborrow-own-loan** ❌ R-Loan: `s = &mut *q` in a loop takes its loan through the previous iteration's, the same loan node; the write `*q` still ends `w`'s loan `&y` whether the loop settles in two passes, three, or from a warm start
 
 **R-loop-reinit-abort** ❌ W-ExplicitDrop
 
