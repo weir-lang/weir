@@ -2079,6 +2079,7 @@ impl<'p> Checker<'p> {
             t.clone(),
         ];
         let what = "`replace`";
+        self.takes_fixed(what, &t, span);
         let a = self.check_args(ctx, flow, &pts, ArgTypes::Checked, args, span, what, &[]);
         self.forget_handed(ctx, flow, (&args[0], &pts[0]), &Footprint::All);
         // It returns what `p` pointed to: what the arguments reach here (R-Escape clause 1), but
@@ -2101,6 +2102,16 @@ impl<'p> Checker<'p> {
             }
         }
         ExprInfo::new(t, a.eff).with_origins(origins)
+    }
+
+    /// R-NoMove: the built-in `what` takes a value of type `t` out of its place.
+    pub(super) fn takes_fixed(&mut self, what: &str, t: &Ty, span: Span) {
+        if self.is_fix(t) {
+            let msg = format!(
+                "{what} takes a value out of its place, and `{t}` is `fix`; it cannot be moved after construction"
+            );
+            self.err(Rule::NoMove, span, msg);
+        }
     }
 
     /// What `replace`'s first operand, or either of `swap`'s, points to: the type of the place
@@ -2149,6 +2160,7 @@ impl<'p> Checker<'p> {
             self.err(Rule::Type, span, msg);
             return ExprInfo::of(Ty::Error);
         }
+        self.takes_fixed("`swap`", &t, span);
         let pt = Ty::Borrow(Mutability::Mut, Box::new(t), None);
         let pts = [pt.clone(), pt];
         let reported = self.diags.len();
@@ -2212,6 +2224,7 @@ impl<'p> Checker<'p> {
                 return ExprInfo::new(Ty::Error, eff);
             }
         };
+        self.takes_fixed("`unbox`", &t, span);
         let mut payload = ExprInfo::new(t, Eff::default()).with_origins(info.origins);
         payload.owner = info.owner;
         payload.value_gets = info.value_gets;

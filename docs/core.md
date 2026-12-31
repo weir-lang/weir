@@ -708,7 +708,7 @@ Sources: M0 design.
 
 Sources: decisions 93, 109, 128, 153.
 
-**R-NoMove.** A `fix` value cannot be moved after it is constructed: neither a local nor a field `finally` or drop glue moves out of `self`.
+**R-NoMove.** A `fix` value cannot be moved after it is constructed: neither a local nor a field `finally` or drop glue moves out of `self`, nor what `replace`, `swap`, `array_replace` or `unbox` takes out of its place.
 
 Sources: M0 design, decision 821.
 
