@@ -390,7 +390,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 ..
             }) => h.metadata().map(|m| host_stat(&m)).map_err(|e| errno(&e)),
             Desc::HostDir(d) => d.metadata().map(|m| host_stat(&m)),
-            Desc::Listener(_) | Desc::Conn(_) => Ok(Stat::socket()),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => Ok(Stat::socket()),
             Desc::Child(..)
             | Desc::Proc(_)
             | Desc::HostChild(_)

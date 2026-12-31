@@ -310,7 +310,7 @@ In a test:
 | a value out of a field behind `&mut` | `std::default::take` |
 | flags, `--help`, subcommands | a struct and a line for each option: `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli`; a value of your own type, `FromArg` |
 | stdin | `std::io::{read_line, read_line_within, read_to_end}` |
-| bytes from a socket, a file or a test, by the line, by the count, to the end | a source is a closure, `\|b\| socket.recv(b)`, `\|b\| file.read_next(b, &mut at)`, `\|b\| read_slice(data, &mut at, b)`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
+| bytes from a socket, a file or a test, by the line, by the count, to the end | a source is a closure, `\|b\| socket.recv(b, until)`, `\|b\| file.read_next(b, &mut at)`, `\|b\| read_slice(data, &mut at, b)`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
 | many small writes to a socket, to a file | `std::io::WriteBuffer`, `std::fs::BufferedWriter` |
 | a file as text; one of a bounded size | `dir.read_to_string(p)`, `dir.read_all_within(p, max)` |
 | a file too large to hold | `std::fs::LineBlocks` |

@@ -5,7 +5,8 @@
 // to the task, which is cancelled at its next suspension, and a cancelled one leaves them in the
 // socket, where the body reads them; none is lost. Each `#[test]` ends in one outcome on every
 // path `weir explore` runs of its `Search` world (tests/std.rs `scope_cancel_tests_explore_to_a_pass`).
-use std::net::{Addr, Net, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 use std::task::{Scope};
 use std::test::{assert_eq};
@@ -15,9 +16,9 @@ const RACED: u16 = 18602;
 
 // A connection to the world's own listener: the client's end and the accepted one.
 fn pair(port: u16) -> Option<(Socket, Socket)> with Net {
-    let Ok(l) = Listener::bind(Addr::loopback(port), 8) else { return None };
-    let Ok(c) = Socket::connect(Addr::loopback(port)) else { return None };
-    let Ok(a) = l.accept() else { return None };
+    let Ok(l) = Listener::bind(SocketAddr::loopback(port), 8) else { return None };
+    let Ok(c) = Socket::connect(SocketAddr::loopback(port), None) else { return None };
+    let Ok(a) = l.accept(None) else { return None };
     Some((c, a))
 }
 
@@ -31,7 +32,7 @@ fn quiet(draws: Draws) -> Int with Alloc, Loopback, Panic {
             fork(|| {
                 let b = [0u8; 4];
                 {
-                    let _ = a.recv(&mut b);
+                    let _ = a.recv(&mut b, None);
                 } on_abort {
                     let _ = cleaned.fetch_add(1, SeqCst);
                 }
@@ -53,19 +54,19 @@ fn raced(draws: Draws) -> Int with Alloc, Loopback, Panic {
         with Scope(open()) {
             fork(|| {
                 let b = [0u8; 4];
-                if let Ok(n) = a.recv(&mut b) {
+                if let Ok(n) = a.recv(&mut b, None) {
                     let _ = taken.fetch_add(n.wrap::<Int>(), SeqCst);
                 };
                 yield_now()
             });
             yield_now();
-            let _ = c.send(b"hi");
+            let _ = c.send(b"hi", None);
             cancel_scope()
         };
         let t = taken.load(SeqCst);
         if t < 2 {
             let b = [0u8; 4];
-            if let Ok(n) = a.recv(&mut b) { return t +% n.wrap::<Int>() }
+            if let Ok(n) = a.recv(&mut b, None) { return t +% n.wrap::<Int>() }
         };
         t
     })

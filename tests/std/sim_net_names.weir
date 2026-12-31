@@ -1,0 +1,144 @@
+// Names in `net_world`: `Network`'s `hosts` as `/etc/hosts` writes them, `localhost`, addresses in
+// text, and `connect_host`, which tries a name's addresses in turn, all by one instant.
+use std::buf::{Buf};
+use std::ip::{SocketAddr};
+use std::net::{Listener, Net, Socket, resolve};
+use std::sim::{Draws, Network, net_world, node};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+use std::time::{Duration, Instant, sleep};
+
+const PORT: u16 = 18675;
+
+const HOSTS: Str = "# address name..
+127.0.0.2 db db.test
+127.0.0.3\tcache  db
+
+::1 six
+not-an-address db
+127.0.0.4";
+
+fn show(name: Str) with Alloc, Net, Stdout {
+    let addrs: Buf<SocketAddr> = Buf::new();
+    let r = resolve(name.as_bytes(), PORT, &mut addrs, None);
+    println(f"{name:?}: {r:?} {addrs:?}")
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    let net = Network { fail: 0, short: 0, latency: 0, cut: 0, hosts: HOSTS };
+    net_world(0, Draws::Seed(1), net, || {
+        for name in &["db", "db.test", "cache", "six", "DB", "nowhere", "", "127.0.0.9", "::2"] {
+            show(*name)
+        };
+        // Nobody listens at the first of `db`'s two addresses.
+        let _l = Listener::bind(SocketAddr::v4(127, 0, 0, 3, PORT), 4).expect("a listener");
+        let s = Socket::connect_host(b"db", PORT, None).expect("a connection");
+        println(f"{s.peer_addr():?}");
+        assert(Socket::connect_host(b"db.test", PORT, None) is Err(ConnectionRefused), "refused")
+    })
+}
+
+// A name with more addresses than the first room holds is asked again.
+#[test]
+fn many_addresses() with Alloc, Loopback, Panic {
+    let hosts = "127.0.1.0 n\n127.0.1.1 n\n127.0.1.2 n\n127.0.1.3 n\n127.0.1.4 n\n127.0.1.5 n\n127.0.1.6 n\n127.0.1.7 n\n127.0.1.8 n\n127.0.1.9 n\n127.0.1.10 n\n127.0.1.11 n\n127.0.1.12 n\n127.0.1.13 n\n127.0.1.14 n\n127.0.1.15 n\n127.0.1.16 n\n127.0.1.17 n";
+    let net = Network { fail: 0, short: 0, latency: 0, cut: 0, hosts };
+    net_world(0, Draws::Seed(1), net, || {
+        let addrs: Buf<SocketAddr> = Buf::from_slice(&[SocketAddr::any(1)]);
+        resolve(b"n", PORT, &mut addrs, None).expect("addresses");
+        assert_eq(addrs.len(), 19);
+        for i in 0..18u8 {
+            assert_eq(addrs[usize::from(i) + 1], SocketAddr::v4(127, 0, 1, i, PORT))
+        }
+    })
+}
+
+// A look-up that takes too long ends at the deadline, and nothing is tried after it.
+#[test]
+fn a_late_look_up() with Alloc, Loopback, Panic {
+    let late = atomic(0);
+    for seed in 0..10 {
+        let net = Network { fail: 0, short: 0, latency: 100, cut: 0 };
+        net_world(0, Draws::Seed(seed), net, || {
+            let start = Instant::now();
+            let until = Instant::after(Duration::from_nanos(50));
+            let addrs: Buf<SocketAddr> = Buf::new();
+            let r = resolve(b"localhost", PORT, &mut addrs, Some(until));
+            let took = start.elapsed().as_nanos();
+            if r is Err(TimedOut) {
+                let _ = late.fetch_add(1, SeqCst);
+                assert_eq((took, addrs.len()), (50, 0));
+                let r = Socket::connect_host(b"localhost", PORT, Some(until));
+                assert(r is Err(TimedOut), "late too")
+            } else {
+                assert(took <= 50, "not late, and after the deadline")
+            }
+        })
+    };
+    assert(late.load(SeqCst) > 0, "none was late")
+}
+
+// The first of a name's two addresses is behind a cut link, and answers nothing: it takes half of
+// the client's second, and the other takes the connection.
+#[test]
+fn a_silent_address_leaves_the_next_its_share() with Alloc, Loopback, Panic {
+    let (second, whole) = (atomic(0), atomic(0));
+    for seed in 0..8 {
+        let cut = Duration::MINUTE.as_nanos();
+        let net = Network { fail: 30, short: 0, latency: 0, cut, hosts: HOSTS };
+        net_world(0, Draws::Seed(seed), net, || {
+            let there = SocketAddr::v4(127, 0, 0, 3, PORT);
+            spawn(|| {
+                let _ = node(|| {
+                    let _l = Listener::bind(there, 64);
+                    sleep(Duration::MINUTE)
+                });
+            });
+            // Its own connects are what the link is cut at, so it is the one cut off.
+            spawn(|| {
+                let _ = node(|| {
+                    let _l = Listener::bind(SocketAddr::v4(127, 0, 0, 2, PORT), 64);
+                    for _ in 0..3 {
+                        let _ = Socket::connect(
+                            there,
+                            Some(Instant::after(Duration::from_nanos(9))),
+                        );
+                    };
+                    sleep(Duration::MINUTE)
+                });
+            });
+            sleep(Duration::from_millis(1));
+            spawn(|| {
+                let _ = node(|| {
+                    let start = Instant::now();
+                    let until = Some(Instant::after(Duration::SECOND));
+                    let r = Socket::connect_host(b"db", PORT, until);
+                    let took = start.elapsed();
+                    if r.is_ok() && took == Duration::from_millis(500) {
+                        let _ = second.fetch_add(1, SeqCst);
+                    };
+                    if took > Duration::SECOND {
+                        let _ = whole.fetch_add(1, SeqCst);
+                    }
+                });
+            });
+            sleep(Duration::from_secs(3));
+            stop()
+        })
+    };
+    assert(second.load(SeqCst) > 0, "the second address was never reached");
+    assert_eq(whole.load(SeqCst), 0)
+}
+
+//> "db": Ok(()) [127.0.0.2:18675, 127.0.0.3:18675]
+//> "db.test": Ok(()) [127.0.0.2:18675]
+//> "cache": Ok(()) [127.0.0.3:18675]
+//> "six": Ok(()) [[::1]:18675]
+//> "DB": Err(NotFound) []
+//> "nowhere": Err(NotFound) []
+//> "": Err(NotFound) []
+//> "127.0.0.9": Ok(()) [127.0.0.9:18675]
+//> "::2": Ok(()) [[::2]:18675]
+//> Ok(127.0.0.3:18675)
+//> outcome: value ()
+//> trace:

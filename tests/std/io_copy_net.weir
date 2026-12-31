@@ -7,7 +7,8 @@
 use std::error::{ErrorKind};
 use std::fs::{Dir, Fs};
 use std::io::{ReadBuffer, WriteBuffer, copy};
-use std::net::{Addr, Listener, Net, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Listener, Net, Socket};
 use std::sim::{Disk, Draws, Network, disk_faults, disk_root, net_world};
 use std::string::{println};
 use std::test::{assert};
@@ -20,16 +21,16 @@ const TEXT: Str = "a file of some length, longer than one read of it brings";
 fn answer(s: &Socket, dir: &Dir) -> Result<Unit, ErrorKind> with net: Net, disk: Fs {
     let f = dir.open(b"f")?;
     let w = WriteBuffer::new();
-    w.write_fmt(f"length {f.size()?}\n", |b| s.send(b))?;
-    w.finish(|b| s.send(b))?;
+    w.write_fmt(f"length {f.size()?}\n", |b| s.send(b, None))?;
+    w.finish(|b| s.send(b, None))?;
     let at = 0usize;
-    let _ = copy(1000, |b| f.read_next(b, &mut at), |b| s.send(b), &mut [0u8; 16])?;
+    let _ = copy(1000, |b| f.read_next(b, &mut at), |b| s.send(b, None), &mut [0u8; 16])?;
     Ok(())
 }
 
 fn body(s: &Socket) -> Result<Bool, ErrorKind> with Net {
     let r = ReadBuffer::new();
-    let from = |b: &mut [u8]| s.recv(b);
+    let from = |b: &mut [u8]| s.recv(b, None);
     let Some(line) = r.next_line(from)? else { return Err(UnexpectedEof) };
     let digits = line.strip_prefix(b"length ") ?? return Err(InvalidData);
     let n = digits.trim_end().parse_usize().ok() ?? return Err(InvalidData);
@@ -43,12 +44,12 @@ fn exchange(seed: Int, fail: Int) -> Str with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(seed), Network { fail: 0, short: 60, latency: 0, cut: 0 }, || {
         let dir = disk_root().expect("the disk");
         dir.write_all(b"f", TEXT.as_bytes()).expect("f");
-        let l = Listener::bind(Addr::loopback(PORT), 8).expect("a listener");
+        let l = Listener::bind(SocketAddr::loopback(PORT), 8).expect("a listener");
         spawn(move(l, dir) || {
-            let Ok(s) = l.accept() else { return () };
+            let Ok(s) = l.accept(None) else { return () };
             let _ = disk_faults(Disk { fail, short: 50, full: 0, crash: 0 }, || answer(&s, &dir));
         });
-        let s = Socket::connect(Addr::loopback(PORT)).expect("a connection");
+        let s = Socket::connect(SocketAddr::loopback(PORT), None).expect("a connection");
         match body(&s) {
             Ok(true) => "whole",
             Err(UnexpectedEof) => "cut",

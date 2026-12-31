@@ -1378,7 +1378,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 .map_err(|e| errno(&e))
                 .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)),
             Desc::Dir { .. } | Desc::HostDir(_) => Err(EISDIR),
-            Desc::Listener(_) | Desc::Conn(_) => Err(ESPIPE),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => Err(ESPIPE),
             Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => Err(ESPIPE),
             Desc::Search(_) => Err(ESPIPE),
             Desc::Closed => return ill("a size of a closed descriptor"),
@@ -1617,7 +1617,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             },
             Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(EISDIR)),
             Desc::Closed => return ill("a lock of a closed descriptor"),
-            Desc::Listener(_) | Desc::Conn(_) => return Ok(Err(EINVAL)),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => return Ok(Err(EINVAL)),
             Desc::Child(..)
             | Desc::Proc(_)
             | Desc::HostChild(_)

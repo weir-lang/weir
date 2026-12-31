@@ -21,7 +21,7 @@ use super::read::lex::{Sym, Token, TokenKind};
 /// `Debug`, `Display`, `Encode` and `Decode` impls of std's types in their own modules, with
 /// what only they reach, so a program that shows, encodes and decodes none of them loads
 /// neither `std::debug`, `std::string` nor `std::codec` for them; and the text helpers of
-/// `std::time`, `std::fs` and `std::net` over `std::bytes` and `std::scan`, `write_fmt` in
+/// `std::time` and `std::fs` over `std::bytes` and `std::scan`, `write_fmt` in
 /// `std::fs`, `std::fs`'s `Metadata` times over `std::calendar`, `arg_string` in `std::env`,
 /// the assertions in `std::test`, and `Result`'s `unwrap`, `expect`, `unwrap_err` and
 /// `expect_err`, which show what they drop by its `Debug` text.
@@ -53,13 +53,13 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("heap", "string"),
     ("hex", "debug"),
     ("hex", "string"),
+    ("ip", "debug"),
+    ("ip", "string"),
     ("log", "debug"),
     ("map", "codec"),
     ("map", "debug"),
     ("map", "string"),
-    ("net", "bytes"),
     ("net", "debug"),
-    ("net", "string"),
     ("path", "debug"),
     ("path", "string"),
     ("percent", "debug"),
@@ -1208,8 +1208,8 @@ mod tests {
             (
                 format!("use std::net::{{Evented}};\n{}", main("0")),
                 &[
-                    "default", "device", "error", "fs", "net", "option", "result", "sched",
-                    "task", "time",
+                    "buf", "default", "device", "error", "fs", "ip", "net", "option", "result",
+                    "sched", "task", "time",
                 ],
             ),
         ];

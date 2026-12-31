@@ -31,12 +31,10 @@
 //! An op's number that is a choice has a name here: the flags `OPEN_…` and the instant
 //! [`NO_DEADLINE`] among them. An address is a *record* of bytes, the same for every op: 0 the
 //! family, 4 or 6; 1 zero; 2 and 3 the port, little-endian; from 4 the address's 4 or 16 octets in
-//! order; and for IPv6 at 20 its scope id, a little-endian `u32`. An operand is at least its
-//! family's length, 8 or 24 bytes, and what follows is not read; one that is no such record is
-//! `EINVAL`.
-//!
-//! `ENOSYS` (38) answers what no device does yet: an IPv6 record, [`SHARE_PORT`], `op_bind`,
-//! `op_send_to`, `op_recv_from`, `op_set_option`, `op_get_option` and `op_resolve`.
+//! order; and for IPv6 at 20 its scope id, a little-endian `u32`, which only a link-local address
+//! has. An operand is at least its family's length, 8 or 24 bytes, and what follows is not read; one
+//! that is no such record is `EINVAL`. A socket is of its address's family alone: one on `::` takes
+//! nothing that came by IPv4, whatever the host's settings.
 //!
 //! `disk_unsynced`, `disk_settle` and `disk_lose` read and settle what the simulated disk has not
 //! made durable, as a crash or a failed sync would leave it (R-Device clause 13); they take
@@ -89,11 +87,11 @@ pub const SHARE_PORT: Int = 1;
 
 /// Of [`op_set_option`]'s options: 1 sends small writes at once (`TCP_NODELAY`).
 pub const OPTION_NO_DELAY: Int = 1;
-/// Seconds a connection is idle before the kernel probes its peer, 0 for never.
+/// Seconds a connection is idle before the kernel probes its peer, at most 32767, 0 for never.
 pub const OPTION_KEEP_ALIVE: Int = 2;
-/// Bytes of the receive buffer, which the kernel may round.
+/// Bytes of the receive buffer, 1 or more, which the kernel may round or cut to its most.
 pub const OPTION_RECV_BUFFER: Int = 3;
-/// Bytes of the send buffer, which the kernel may round.
+/// Bytes of the send buffer, 1 or more, which the kernel may round or cut to its most.
 pub const OPTION_SEND_BUFFER: Int = 4;
 /// 1 lets a UDP socket send to a broadcast address.
 pub const OPTION_BROADCAST: Int = 5;
@@ -238,24 +236,25 @@ pub fn op_accept(fd: &Fd, until: Int) -> Result<Fd, Int>;
 /// connections: `Ok` of the listener, or `Err` of an errno.
 ///
 /// `flags` are 0 or [`SHARE_PORT`]; an address a closed connection still holds is bound all the
-/// same, and an IPv6 listener takes no IPv4 connection. Port 0 binds a port the device picks, which `op_sockname` reads back: the
-/// kernel's on a real backend, the lowest free one from 32768 on the simulated network. A
-/// `backlog` below 1 is `Err(22)` (`EINVAL`). On the simulated network, a one-host network on
-/// `127.0.0.0/8`, an open listener on the same port with the same address, or with either on
-/// `0.0.0.0`, is `Err(98)` (`EADDRINUSE`); a real backend answers the kernel's errno. Runners:
-/// `sys_run`, `slot_submit` (R-Device clause 9). `socket(2)`, `bind(2)` and `listen(2)`, Rust's
-/// `TcpListener::bind`.
+/// same. Port 0 binds a port the device picks, which `op_sockname` reads back: the kernel's on a
+/// real backend, the lowest free one from 32768 on the simulated network. A `backlog` below 1 is
+/// `Err(22)` (`EINVAL`). On the simulated network, a one-host network on `127.0.0.0/8` and `::1`,
+/// an open listener on the same port with the same address, or with either on every address of the
+/// family (`0.0.0.0`, `::`), is `Err(98)` (`EADDRINUSE`) unless both share their port; a real
+/// backend answers the kernel's errno. Runners: `sys_run`, `slot_submit` (R-Device clause 9).
+/// `socket(2)`, `bind(2)` and `listen(2)`, Rust's `TcpListener::bind`.
 #[builtin]
 pub fn op_listen(addr: &[u8], backlog: Int, flags: Int) -> Result<Fd, Int>;
 
 /// Connects to the address of record `addr` over TCP: `Ok` of the connection, or `Err` of an
 /// errno, `ETIMEDOUT` once the clock is at `until` ([`NO_DEADLINE`]) or where the kernel gives up.
 ///
-/// A destination of `0.0.0.0` is `127.0.0.1`, as on Linux, and port 0 is `Err(22)`. On the
-/// simulated network it reaches the open listener on the port bound to the address, or to
-/// `0.0.0.0` when the address is the host's, and is `Err(111)` (`ECONNREFUSED`) when there is none or
-/// its backlog is full; its own end takes `127.0.0.1` and the lowest free port from 32768.
-/// `device-fault` fails it with `Err(104)`. Runners: `sys_run`, `sys_run_in`, `slot_submit`
+/// A destination of `0.0.0.0` is `127.0.0.1` and one of `::` is `::1`, as on Linux, and port 0 is
+/// `Err(22)`. On the simulated network it reaches the open listener on the port bound to the
+/// address, or to every address of its family when it is the host's, and of several that share the
+/// port the one the fewest connections reached; it is `Err(111)` (`ECONNREFUSED`) when there is
+/// none or its backlog is full. Its own end takes `127.0.0.1` or `::1` and the lowest free port from
+/// 32768. `device-fault` fails it with `Err(104)`. Runners: `sys_run`, `sys_run_in`, `slot_submit`
 /// (R-Device clause 9). `socket(2)` and `connect(2)`, Rust's `TcpStream::connect`.
 #[builtin]
 pub fn op_connect(addr: &[u8], until: Int) -> Result<Fd, Int>;
@@ -522,7 +521,8 @@ pub fn op_sockname(s: &Fd, peer: Int, b: &mut [u8]) -> Result<usize, Int>;
 /// Opens a UDP socket bound to the address of record `addr`: `Ok` of it, or `Err` of an errno.
 ///
 /// `flags` are 0 or [`SHARE_PORT`]; without it a port another socket holds is `EADDRINUSE`. Port 0
-/// binds one the device picks, which `op_sockname` reads back. Runners: `sys_run`, `slot_submit`
+/// binds one the device picks, which `op_sockname` reads back: on the simulated network the lowest
+/// from 32768 that no UDP socket holds, whose ports are not a listener's. Runners: `sys_run`, `slot_submit`
 /// (R-Device clause 9). `socket(2)` and `bind(2)`, Rust's `UdpSocket::bind`.
 #[builtin]
 pub fn op_bind(addr: &[u8], flags: Int) -> Result<Fd, Int>;
@@ -531,7 +531,12 @@ pub fn op_bind(addr: &[u8], flags: Int) -> Result<Fd, Int>;
 /// length, whole, or `Err` of an errno (`EMSGSIZE` for one too long, `ETIMEDOUT` once the clock is
 /// at `until`, [`NO_DEADLINE`]).
 ///
-/// `Ok` says it left, not that anyone receives it. Runners: `sys_run`, `sys_try`, `sys_run_in`,
+/// `Ok` says it left, not that anyone receives it. The most it takes is 65507 bytes by IPv4 and
+/// 65527 by IPv6; an address of the other family than `s`'s is `EAFNOSUPPORT`, and
+/// `255.255.255.255` `EACCES` without [`OPTION_BROADCAST`]. A destination of `0.0.0.0` or `::` is the
+/// host itself. On the simulated network it is queued at once at the socket bound to the address, or
+/// to every address of its family, and is lost where there is none; under `Loopback`
+/// `std::sched::slot_short_at` loses it, doubles it or has it overtake. Runners: `sys_run`, `sys_try`, `sys_run_in`,
 /// `slot_submit` (R-Device clause 9). `sendto(2)`, Rust's `UdpSocket::send_to`.
 #[builtin]
 pub fn op_send_to(s: &Fd, b: &[u8], addr: &[u8], until: Int) -> Result<usize, Int>;
@@ -540,8 +545,8 @@ pub fn op_send_to(s: &Fd, b: &[u8], addr: &[u8], until: Int) -> Result<usize, In
 /// `Ok` of the datagram's own length, or `Err` of an errno (`ETIMEDOUT` once the clock is at
 /// `until`, [`NO_DEADLINE`]).
 ///
-/// A length past `b`'s says the datagram was cut to fit, and its rest is lost. `from` takes 24
-/// bytes; a shorter one is `ERANGE`, before anything is received. Runners: `sys_run`, `sys_try`,
+/// Each comes whole, one of no bytes too, whose length is 0. A length past `b`'s says the datagram
+/// was cut to fit, and its rest is lost. `from` takes 24 bytes; a shorter one is `ERANGE`, before anything is received. Runners: `sys_run`, `sys_try`,
 /// `sys_run_in`, `slot_submit` (R-Device clause 9). `recvfrom(2)` with `MSG_TRUNC`, Rust's
 /// `UdpSocket::recv_from`, which does not tell a cut one.
 #[builtin]
@@ -550,7 +555,10 @@ pub fn op_recv_from(s: &Fd, b: &mut [u8], from: &mut [u8], until: Int) -> Result
 /// Sets option `opt` of socket `s`, an `OPTION_…` constant, to `v`: `Ok(())`, or `Err` of an errno
 /// (`EINVAL` for another option or a value it has not, `EOPNOTSUPP` for one this socket has not).
 ///
-/// Runners: `sys_run`, `slot_submit` (R-Device clause 9). `setsockopt(2)`.
+/// A listener or a connection has all but `OPTION_BROADCAST`, and a connection starts with those of
+/// the listener that accepted it; a UDP socket has the buffers and `OPTION_BROADCAST`. The simulated
+/// network keeps them and answers them back, and they change nothing there. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `setsockopt(2)`.
 #[builtin]
 pub fn op_set_option(s: &Fd, opt: Int, v: Int) -> Result<Unit, Int>;
 
@@ -561,13 +569,21 @@ pub fn op_set_option(s: &Fd, opt: Int, v: Int) -> Result<Unit, Int>;
 pub fn op_get_option(s: &Fd, opt: Int) -> Result<Int, Int>;
 
 /// Looks up the addresses of the host `name` and writes them into `b`, a record of 24 bytes each,
-/// zeros after a shorter one, port 0: `Ok` of how many, or `Err` of an errno (`ENOENT` for no such
-/// name, `EAGAIN` where no server answered, `ERANGE` when they do not all fit).
+/// zeros after a shorter one, port 0, the likeliest to be reached first: `Ok` of how many, or `Err`
+/// of an errno (`ENOENT` for no such name, `EAGAIN` where no server could tell, `ERANGE` when they
+/// do not all fit, `EINVAL` for a zero byte in `name`).
 ///
-/// It may take as long as the system's resolver does, and no request ends it. Runners: `sys_run`,
-/// `slot_submit` (R-Device clause 9). `getaddrinfo(3)`, Rust's `ToSocketAddrs`.
+/// An address as text is its own, in the four numbers of IPv4 or the groups of IPv6; another text
+/// that ends in a number, or holds a colon or two dots in a row, is `ENOENT`. `localhost` and the names under it are `::1`
+/// and `127.0.0.1`. For those nobody is asked, and a program built with `--confine` has no others:
+/// `ENOSYS`. For another name the host's own table is read, and then the servers it names are asked.
+///
+/// It is over at `until` ([`NO_DEADLINE`] for none), with `ETIMEDOUT`, and 30 seconds after it was
+/// asked for whatever the servers do, with `EAGAIN`; no request ends it before. A few run at a time,
+/// and more wait their turn within that time; no other op waits for them. The simulated network has no host but `localhost`. Runners: `sys_run`, `slot_submit`
+/// (R-Device clause 9). `getaddrinfo(3)`, Rust's `ToSocketAddrs`.
 #[builtin]
-pub fn op_resolve(name: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+pub fn op_resolve(name: &[u8], b: &mut [u8], until: Int) -> Result<usize, Int>;
 
 /// Runs the program that file `prog` holds, in directory `cwd`: `Ok` of a child descriptor once it
 /// runs, or `Err` of the errno that kept it from it (`EACCES` for a file that may not be executed,

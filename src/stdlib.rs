@@ -87,6 +87,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("id.iface", include_str!("../std/id.iface")),
     ("io.weir", include_str!("../std/io.weir")),
     ("io.iface", include_str!("../std/io.iface")),
+    ("ip.weir", include_str!("../std/ip.weir")),
+    ("ip.iface", include_str!("../std/ip.iface")),
     ("iter.weir", include_str!("../std/iter.weir")),
     ("iter.iface", include_str!("../std/iter.iface")),
     ("json.weir", include_str!("../std/json.weir")),

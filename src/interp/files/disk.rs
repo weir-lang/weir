@@ -98,7 +98,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }) => h.sync_data().map_err(|e| errno(&e)),
             Desc::Dir { .. } => unreachable!("a directory is synced above"),
             Desc::HostDir(d) => d.sync(),
-            Desc::Listener(_) | Desc::Conn(_) => Err(EINVAL),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => Err(EINVAL),
             Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => Err(EINVAL),
             Desc::Search(_) => Err(EINVAL),
             Desc::Closed => return ill("a sync of a closed descriptor"),

@@ -8,11 +8,11 @@ use std::raw::{ptr_addr};
 use rt::door::{Door};
 use rt::epoll::{Epoll, Poller};
 use rt::futex::{Futex};
-use rt::net::{Bells, FileOps, IN, Sockets, answered, attempt, last, received, sent};
+use rt::net::{Bells, FileOps, IN, Sockets, answered, attempt, last, recv_any, send_any};
 use rt::op::{Answer, Completion, EAGAIN, EALREADY, EINTR, EINVAL, EMFILE, ENFILE, ENOMEM, ENOSYS};
-use rt::op::{ACCEPT, CLOSE, EPERM, Flight, Landed, Op, READ_AT, RECV, Request, SEND, STATAT};
+use rt::op::{ACCEPT, CLOSE, EPERM, Flight, Landed, Op, READ_AT, RECV, RECV_FROM, Request, SEND, SEND_TO, STATAT};
 use rt::op::{WRITE_AT, is_file};
-use rt::pool::{Crew, here, post, started};
+use rt::pool::{Crew, Lookup, here, post, started};
 use rt::sys::{At, Heap, bytes, halt};
 use rt::uring::{Ring, Uring};
 
@@ -113,6 +113,7 @@ impl Worker {
         FileOps,
         Futex,
         Heap,
+        Lookup,
         Sockets,
         Uring,
     {
@@ -279,6 +280,7 @@ export "C" fn weir_dev_submit(at: i32, key: u64, op: &Op) with
     FileOps,
     Futex,
     Heap,
+    Lookup,
     Sockets,
     Uring,
 {
@@ -359,6 +361,15 @@ export "C" fn weir_dev_backend() -> usize {
     name.0
 }
 
+// As C's: -1 for a failure, which errno says.
+export "C" fn weir_dev_close(fd: i32) -> i32 with Sockets {
+    if close(fd) < 0 { -1 } else { 0 }
+}
+
+export "C" fn weir_dev_closes(fd: i32) -> u32 with Sockets {
+    closes(fd)
+}
+
 // ── Ops with no worker ──
 
 // 1 done, 0 failed, -1 cancelled, `val` its value or errno.
@@ -366,18 +377,24 @@ fn given(a: Answer, val: &mut i64) -> i32 {
     if a.give(val) { 1 } else { 0 }
 }
 
-// What most of a program's ops are: one of the file system's that the device takes as it is, and never
-// waits. `None` for any other, or one refused.
-fn at_a_file(op: &Op) -> Option<Answer> with FileOps, Heap {
+// What most of a program's ops are: one that the device takes as it is and that never waits. `None` for any other, or one refused.
+fn taken(op: &Op) -> Option<Answer> with FileOps, Futex, Heap, Lookup, Sockets {
     match op.code {
         READ_AT | WRITE_AT if 0 <= op.x => {
             let n = move_at(op);
             if n is INTERRUPTED | NOT_YET { None } else { Some(Answer::of(n)) }
         },
         CLOSE => Some(Answer::failed(end(op.fd.wrap(), if op.y != 0 { 1 } else { 0 }))),
+        // A socket's, with no deadline and nothing to wait for.
+        RECV if op.x == i64::MAX => at_a_socket(recv(op.descriptor(), op.lent())),
+        SEND if op.x == i64::MAX => at_a_socket(send(op.descriptor(), op.lent())),
         STATAT => None,
         code => if is_file(code) { Some(here(op)) } else { None },
     }
+}
+
+fn at_a_socket(n: i64) -> Option<Answer> {
+    if n is INTERRUPTED | NOT_YET { None } else { Some(Answer::of(n)) }
 }
 
 const INTERRUPTED: i64 = -4;
@@ -387,8 +404,8 @@ const NOT_YET: i64 = -11;
 // Runs `op` on the calling thread, which sleeps until it is over, its deadline is there or `stop`, a
 // descriptor or below 0, has something to read. It is tried before each sleep and once more after a
 // stop or the deadline, so an op that is over by then has its answer.
-fn run(op: &Op, val: &mut i64, stop: i32) -> i32 with FileOps, Futex, Heap, Sockets {
-    if let Some(a) = at_a_file(op) { return given(a, val) };
+fn run(op: &Op, val: &mut i64, stop: i32) -> i32 with FileOps, Futex, Heap, Lookup, Sockets {
+    if let Some(a) = taken(op) { return given(a, val) };
     let r = match Request::read(op) {
         Ok(File) => return given(here(op), val),
         Ok(Timer(ns)) => return slept(ns, val, stop),
@@ -442,7 +459,13 @@ fn slept(ns: i64, val: &mut i64, stop: i32) -> i32 with Futex, Sockets {
     if 0 < n { -1 } else { given(Answer::of(n), val) }
 }
 
-export "C" fn weir_dev_run(op: &Op, val: &mut i64) -> i64 with FileOps, Futex, Heap, Sockets {
+export "C" fn weir_dev_run(op: &Op, val: &mut i64) -> i64 with
+    FileOps,
+    Futex,
+    Heap,
+    Lookup,
+    Sockets,
+{
     i64::from(run(op, val, -1))
 }
 
@@ -450,6 +473,7 @@ export "C" fn weir_dev_run_in(op: &Op, val: &mut i64, stop: i32) -> i32 with
     FileOps,
     Futex,
     Heap,
+    Lookup,
     Sockets,
 {
     run(op, val, stop)
@@ -468,14 +492,21 @@ export "C" fn weir_dev_cancel_fd_close(fd: i32) with Sockets {
     Sockets.close(fd);
 }
 
-// Tries a RECV, SEND or ACCEPT once, whatever its deadline: 1 done, -1 failed, 0 where it would wait.
+// Tries a socket's op once, whatever its deadline: 1 done, -1 failed, 0 where it would wait.
 export "C" fn weir_dev_try(op: &Op, val: &mut i64) -> i32 with FileOps, Sockets {
     let (fd, lent) = (op.descriptor(), op.lent());
-    if let Err(e) = Request::read(op) { return given(Answer::failed(e), val) -% 1 };
+    let r = match Request::read(op) {
+        Ok(r) => r,
+        Err(e) => return given(Answer::failed(e), val) -% 1,
+    };
+    if op.code is SEND_TO | RECV_FROM {
+        let Ended(a) = attempt(&mut r) else { return 0 };
+        return if a.give(val) { 1 } else { -1 }
+    };
     loop {
         let r = match op.code {
-            RECV => received(fd, lent, i64::MAX),
-            SEND => sent(fd, lent),
+            RECV => recv_any(fd, lent, i64::MAX),
+            SEND => send_any(fd, lent),
             ACCEPT => accept(fd),
             _ => 0 -% i64::from(EINVAL),
         };

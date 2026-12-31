@@ -6,7 +6,8 @@
 // `send_all`, its error is the send's `ConnectionReset`, and the client's `recv_exact` meets end
 // of stream first. Each world is one network history, so `weir explore` finds one path.
 use std::error::{ErrorKind};
-use std::net::{Addr, Net, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 use std::test::{assert, assert_eq};
 
@@ -26,17 +27,19 @@ enum Script: copy {
 // Accepts one connection on `l`, which it owns, plays `script` on it and closes both; the
 // outcome of its send is an event.
 fn server(l: Listener, script: Script) with Net portable {
-    match l.accept() {
+    match l.accept(None) {
         Ok(s) => {
             match script {
-                Whole => match s.send_all(message()) {
+                Whole => match s.send_all(message(), None) {
                     Ok(_) => event("sent"),
                     Err(ConnectionReset) => event("send reset"),
                     Err(_) => event("send failed"),
                 },
                 Cut(n) => {
                     let m = message();
-                    if n <= m.len() { if s.send_all(&m[..n]).is_err() { event("cut failed") } }
+                    if n <= m.len() {
+                        if s.send_all(&m[..n], None).is_err() { event("cut failed") }
+                    }
                 },
             }
         },
@@ -47,11 +50,11 @@ fn server(l: Listener, script: Script) with Net portable {
 // Connects and reads the 24-byte message with `recv_exact`: the bytes that match the message's
 // prefix (24 when it came whole), and the error when it did not.
 fn client(port: u16) -> (usize, Option<ErrorKind>) with Net portable {
-    let Ok(s) = Socket::connect(Addr::loopback(port)) else {
+    let Ok(s) = Socket::connect(SocketAddr::loopback(port), None) else {
         return (0, Some(ErrorKind::ConnectionRefused))
     };
     let b = [0u8; 24];
-    let r = s.recv_exact(&mut b).err();
+    let r = s.recv_exact(&mut b, None).err();
     let same = 0usize;
     let m = message();
     while same < b.len() && same < m.len() && b[same] == m[same] { same +%= 1 };
@@ -64,7 +67,7 @@ fn exchange(seed: Int, net: Network, script: Script) -> (usize, Option<ErrorKind
     Panic,
 {
     net_world(0, Draws::Seed(seed), net, || {
-        match Listener::bind(Addr::loopback(PORT), 8) {
+        match Listener::bind(SocketAddr::loopback(PORT), 8) {
             Ok(l) => {
                 spawn(move(l) || server(l, script));
                 let r = client(PORT);

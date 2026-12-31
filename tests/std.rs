@@ -494,20 +494,20 @@ fn next_addr(f: AddrField) -> Option<AddrField> {
     match f {
         AddrField::Family => Some(AddrField::Port),
         AddrField::Port => Some(AddrField::Ip),
-        // `Addr` is an IPv4 one, which has no scope.
-        AddrField::Ip | AddrField::Scope => None,
+        AddrField::Ip => Some(AddrField::Scope),
+        AddrField::Scope => None,
     }
 }
 
 /// std decodes the device's records by one `const` per field (`STAT_<FIELD>` in std/fs.weir,
-/// `ADDR_<FIELD>` in std/net.weir), each the offset `syntax::StatField::span` and
+/// `ADDR_<FIELD>` in std/ip.weir), each the offset `syntax::StatField::span` and
 /// `syntax::AddrField::span` give, the one statement of both layouts (systems.md §27.2, §27.3);
-/// the lengths and the IPv4 family byte likewise. A width the decoder reads wrong shows as a
-/// wrong value in tests/std/fs_metadata.weir and net_half_close.weir.
+/// the lengths and the family bytes likewise. A width the decoder reads wrong shows as a
+/// wrong value in tests/std/fs_metadata.weir and ip_values.weir.
 fn record_layouts_match_the_device() {
     let read = |p: &str| std::fs::read_to_string(Path::new(ROOT).join(p)).expect("read std");
     let fs = consts(&read("std/fs.weir"));
-    let net = consts(&read("std/net.weir"));
+    let ip = consts(&read("std/ip.weir"));
     let mut wrong = Vec::new();
     let mut check = |set: &BTreeMap<String, usize>, name: String, want: usize| {
         if set.get(&name) != Some(&want) {
@@ -527,11 +527,13 @@ fn record_layouts_match_the_device() {
     let mut a = Some(AddrField::Family);
     while let Some(field) = a {
         let name = format!("ADDR_{}", screaming(&format!("{field:?}")));
-        check(&net, name, field.span().0);
+        check(&ip, name, field.span().0);
         a = next_addr(field);
     }
-    check(&net, "ADDR_LEN".into(), AddrField::LEN);
-    check(&net, "ADDR_IPV4".into(), usize::from(AddrField::IPV4));
+    check(&ip, "ADDR_LEN".into(), AddrField::LEN);
+    check(&ip, "ADDR_LEN_V6".into(), AddrField::LEN_V6);
+    check(&ip, "ADDR_IPV4".into(), usize::from(AddrField::IPV4));
+    check(&ip, "ADDR_IPV6".into(), usize::from(AddrField::IPV6));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -776,7 +778,7 @@ fn world_programs_explore_one_outcome() {
 /// record kept its two refusals (`search_durable_refusals.weir`). A crash at a `close` with
 /// something to bring to the disk leaves each state a crash at a write does, a bit each
 /// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for.
-const SEARCHED_WORLDS: [Searched; 16] = [
+const SEARCHED_WORLDS: [Searched; 19] = [
     Searched {
         path: "tests/std/search_close_crash.weir",
         paths: 22,
@@ -832,6 +834,28 @@ const SEARCHED_WORLDS: [Searched; 16] = [
         path: "tests/std/search_shared_dir_sync.weir",
         paths: 25,
         want: &["value 3", "value 2", "value 1", "value 0"],
+    },
+    Searched {
+        path: "tests/std/search_net_deadline.weir",
+        paths: 12,
+        want: &["value 6", "value 1", "value 2"],
+    },
+    Searched {
+        path: "tests/std/search_net_reorder.weir",
+        paths: 7,
+        want: &["value 123", "value 132", "value 213"],
+    },
+    Searched {
+        path: "tests/std/search_net_udp.weir",
+        paths: 7,
+        want: &[
+            "value 12",
+            "value 21",
+            "value 122",
+            "value 1",
+            "value 112",
+            "value 2",
+        ],
     },
     Searched {
         path: "tests/std/search_net_half_close.weir",

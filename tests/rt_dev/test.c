@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -88,18 +89,20 @@ static WeirDevOp op_of(int64_t code) {
   return o;
 }
 
-/* Gives `o` the address `a` (`weir_dev_addr`) as its record, which stays for the whole test. */
-static void at_addr(WeirDevOp *o, int64_t a) {
-  static uint8_t recs[64][WEIR_DEV_ADDR_LEN];
+/* The IPv4 address `ip` (127.0.0.1 is 0x7f000001) at `port`. */
+static WeirDevAddr v4(uint32_t ip, uint16_t port) {
+  WeirDevAddr a = {.port = port, .family = WEIR_DEV_ADDR_IPV4};
+  for (int i = 0; i < 4; i++) a.ip[i] = (uint8_t)(ip >> (24 - 8 * i));
+  return a;
+}
+
+/* Gives `o` the address `a` as its record, which stays for the whole test. */
+static void at_addr(WeirDevOp *o, WeirDevAddr a) {
+  static uint8_t recs[64][WEIR_DEV_ADDR_LEN_V6];
   static int next;
-  uint8_t *b = recs[next++ % 64];
-  uint32_t ip = weir_dev_addr_ip(a);
-  b[0] = WEIR_DEV_ADDR_IPV4;
-  b[1] = 0;
-  weir_dev_put_le(b, WEIR_DEV_ADDR_PORT, 2, weir_dev_addr_port(a));
-  for (int i = 0; i < 4; i++) b[WEIR_DEV_ADDR_IP + i] = (uint8_t)(ip >> (24 - 8 * i));
-  o->buf = b;
-  o->len = WEIR_DEV_ADDR_LEN;
+  o->buf = recs[next++ % 64];
+  o->len = weir_dev_addr_len(&a);
+  weir_dev_addr_write(o->buf, o->len, &a);
 }
 
 /* Closes an op's fd as a program does, through the device: a close that bypasses it leaves a
@@ -921,7 +924,7 @@ static int64_t must(const WeirDevOp *o, const char *what) {
 static int64_t listener(int64_t backlog, WeirDevOp *con) {
   static uint8_t rec[WEIR_DEV_ADDR_LEN];
   WeirDevOp l = op_of(WEIR_DEV_LISTEN);
-  at_addr(&l, weir_dev_addr(INADDR_LOOPBACK, 0));
+  at_addr(&l, v4(INADDR_LOOPBACK, 0));
   l.x = backlog;
   int64_t fd = must(&l, "listen");
   WeirDevOp name = op_of(WEIR_DEV_SOCKNAME);
@@ -929,7 +932,7 @@ static int64_t listener(int64_t backlog, WeirDevOp *con) {
   name.buf = rec;
   name.len = sizeof rec;
   must(&name, "sockname");
-  int64_t at = 0;
+  WeirDevAddr at;
   weir_dev_addr_read(rec, sizeof rec, &at);
   *con = op_of(WEIR_DEV_CONNECT);
   at_addr(con, at);
@@ -1474,6 +1477,185 @@ static void child_checks(int way) {
 }
 #endif
 
+/* The system's resolver, the harness's own: `hang` answers once `resolver_ends`, `two` has two
+ * addresses, any other name none. */
+static int resolver_ends, resolver_asked, resolver_back;
+
+int getaddrinfo(const char *name, const char *service, const struct addrinfo *want, struct addrinfo **out) {
+  (void)service;
+  (void)want;
+  __atomic_fetch_add(&resolver_asked, 1, __ATOMIC_SEQ_CST);
+  if (strcmp(name, "hang") == 0) {
+    while (!__atomic_load_n(&resolver_ends, __ATOMIC_SEQ_CST)) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    __atomic_fetch_add(&resolver_back, 1, __ATOMIC_SEQ_CST);
+  } else if (strcmp(name, "two") != 0) {
+    return EAI_NONAME;
+  }
+  struct {
+    struct addrinfo info;
+    struct sockaddr_in at;
+  } *all = calloc(2, sizeof *all);
+  for (int i = 0; i < 2; i++) {
+    all[i].at.sin_family = AF_INET;
+    all[i].at.sin_addr.s_addr = htonl(0x0a000001 + (uint32_t)i);
+    all[i].info.ai_family = AF_INET;
+    all[i].info.ai_addr = (struct sockaddr *)&all[i].at;
+    all[i].info.ai_next = i ? NULL : &all[1].info;
+  }
+  *out = &all[0].info;
+  return 0;
+}
+
+void freeaddrinfo(struct addrinfo *all) { free(all); }
+
+static WeirDevOp look_of(const char *name, uint8_t *to, uint64_t cap) {
+  WeirDevOp o = op_of(WEIR_DEV_RESOLVE);
+  o.buf = (void *)name;
+  o.len = strlen(name);
+  o.buf2 = to;
+  o.len2 = cap;
+  o.x = INT64_MAX;
+  return o;
+}
+
+static void look_is(const char *name, uint64_t cap, int ok, int64_t val, int first) {
+  uint8_t to[48];
+  memset(to, 0x5a, sizeof to);
+  WeirDevOp o = look_of(name, to, cap);
+  int64_t v = 0;
+  int r = (int)weir_dev_run(&o, &v);
+  CHECK(r == ok && v == val, "look-up of %s: ok=%d val=%ld", name, r, (long)v);
+  CHECK(to[0] == first, "look-up of %s wrote %d first", name, to[0]);
+}
+
+/* A look-up ends when it is said to, whatever the resolver does; a file op waits for none; and a
+ * resolver that comes back late writes to nobody. */
+static void test_look_ups(void) {
+  static uint8_t to[8][48];
+  memset(to, 0x5a, sizeof to);
+  int64_t began = weir_dev_now();
+  for (int i = 0; i < 8; i++) {
+    WeirDevOp o = look_of("hang", to[i], 48);
+    submit(0, 700 + (uint64_t)i, &o);
+  }
+  WeirDevOp cwd = op_of(WEIR_DEV_CWD);
+  submit(0, 710, &cwd);
+  WeirDevCqe c = wait_key(0, 710);
+  CHECK(c.ok == 1 && weir_dev_now() - began < WEIR_DEV_LOOK_NS / 2, "a file op beside look-ups took %ld ns",
+        (long)(weir_dev_now() - began));
+  if (c.ok) dev_close_fd(c.val);
+  for (int i = 0; i < 8; i++) {
+    c = wait_key(0, 700 + (uint64_t)i);
+    CHECK(c.ok == 0 && c.val == EAGAIN, "a look-up that hangs: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  }
+  int64_t took = weir_dev_now() - began;
+  CHECK(took >= WEIR_DEV_LOOK_NS && took < 5 * WEIR_DEV_LOOK_NS, "eight look-ups that hang took %ld ns", (long)took);
+  /* A deadline before that ends one, whether a thread had it or, with four at work, none. */
+  for (int i = 0; i < 6; i++) {
+    WeirDevOp o = look_of("hang", to[i], 48);
+    if (i > 3) o.x = weir_dev_now() + WEIR_DEV_LOOK_NS / 4;
+    submit(0, 730 + (uint64_t)i, &o);
+  }
+  began = weir_dev_now();
+  for (int i = 4; i < 6; i++) {
+    c = wait_key(0, 730 + (uint64_t)i);
+    CHECK(c.ok == 0 && c.val == ETIMEDOUT, "a look-up with a deadline: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  }
+  CHECK(weir_dev_now() - began < WEIR_DEV_LOOK_NS * 3 / 4, "a look-up went past its deadline");
+  for (int i = 0; i < 4; i++) wait_key(0, 730 + (uint64_t)i);
+  /* The threads that hang are not waited for. */
+  look_is("two", 48, 1, 2, 4);
+  look_is("hang", 48, 0, EAGAIN, 0x5a);
+  int back = resolver_asked - 1;
+  __atomic_store_n(&resolver_ends, 1, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&resolver_back, __ATOMIC_SEQ_CST) < back) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+  look_is("two", 48, 1, 2, 4);
+  for (int i = 0; i < 8; i++) CHECK(to[i][0] == 0x5a, "a late resolver wrote to look-up %d", i);
+  look_is("two", 47, 0, ERANGE, 0x5a);
+  look_is("none", 48, 0, ENOENT, 0x5a);
+  int asked = __atomic_load_n(&resolver_asked, __ATOMIC_SEQ_CST);
+  look_is("localhost", 48, 1, 2, 6);
+  look_is("a.LocalHost.", 48, 1, 2, 6);
+  look_is("localhost..", 48, 0, ENOENT, 0x5a);
+  look_is("127.0.0.1", 24, 1, 1, 4);
+  look_is("0X7f000001", 48, 0, ENOENT, 0x5a);
+  look_is("127.1", 48, 0, ENOENT, 0x5a);
+  CHECK(__atomic_load_n(&resolver_asked, __ATOMIC_SEQ_CST) == asked, "a name of the host's own was asked for");
+}
+
+/* RECV_FROM of a connection takes nothing of it, and RECV of a socket of datagrams leaves the next
+ * one to be found. */
+static void test_kinds(void) {
+  uint8_t got[8] = {0}, by[WEIR_DEV_ADDR_LEN_V6], at[WEIR_DEV_ADDR_LEN_V6];
+  int64_t v = 0;
+  WeirDevOp l = op_of(WEIR_DEV_LISTEN);
+  at_addr(&l, v4(0x7f000001, 0));
+  l.x = 4;
+  CHECK(weir_dev_run(&l, &v) == 1, "listen: errno %ld", (long)v);
+  int64_t lfd = v;
+  WeirDevOp n = op_of(WEIR_DEV_SOCKNAME);
+  n.fd = lfd;
+  n.buf = at;
+  n.len = sizeof at;
+  CHECK(weir_dev_run(&n, &v) == 1, "sockname: errno %ld", (long)v);
+  WeirDevOp o = op_of(WEIR_DEV_CONNECT);
+  o.buf = at;
+  o.len = WEIR_DEV_ADDR_LEN;
+  CHECK(weir_dev_run(&o, &v) == 1, "connect: errno %ld", (long)v);
+  int64_t cfd = v;
+  o = op_of(WEIR_DEV_ACCEPT);
+  o.fd = lfd;
+  CHECK(weir_dev_run(&o, &v) == 1, "accept: errno %ld", (long)v);
+  int64_t sfd = v;
+  CHECK(write((int)cfd, "abcdef", 6) == 6, "write: errno %d", errno);
+  o = op_of(WEIR_DEV_RECV_FROM);
+  o.fd = sfd;
+  o.x = INT64_MAX;
+  o.buf = got;
+  o.len = 3;
+  o.buf2 = by;
+  o.len2 = sizeof by;
+  CHECK(weir_dev_run(&o, &v) == 0 && v == EINVAL, "recv_from of a connection: %ld", (long)v);
+  o = op_of(WEIR_DEV_RECV);
+  o.fd = sfd;
+  o.buf = got;
+  o.len = sizeof got;
+  CHECK(weir_dev_run(&o, &v) == 1 && v == 6 && memcmp(got, "abcdef", 6) == 0, "its bytes after: %ld", (long)v);
+  dev_close_fd(cfd);
+  dev_close_fd(sfd);
+  dev_close_fd(lfd);
+
+  WeirDevOp b = op_of(WEIR_DEV_BIND);
+  at_addr(&b, v4(0x7f000001, 0));
+  CHECK(weir_dev_run(&b, &v) == 1, "bind: errno %ld", (long)v);
+  int64_t ufd = v;
+  n.fd = ufd;
+  CHECK(weir_dev_run(&n, &v) == 1, "sockname: errno %ld", (long)v);
+  o.fd = ufd;
+  o.len = 4;
+  submit(0, 720, &o);
+  weir_dev_reap(0, stash, 0, 0); /* waits: the socket is registered */
+  for (int i = 0; i < 2; i++) {
+    WeirDevOp s = op_of(WEIR_DEV_SEND_TO);
+    s.fd = ufd;
+    s.x = INT64_MAX;
+    s.buf = (void *)"xy";
+    s.len = 2;
+    s.buf2 = at;
+    s.len2 = WEIR_DEV_ADDR_LEN;
+    CHECK(weir_dev_run(&s, &v) == 1, "send_to: errno %ld", (long)v);
+  }
+  WeirDevCqe c = wait_key(0, 720);
+  CHECK(c.ok == 1 && c.val == 2, "the first datagram: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  int64_t due = weir_dev_now() + 2000000000; /* at which it would be found all the same */
+  o.x = due;
+  submit(0, 721, &o);
+  c = wait_key(0, 721);
+  CHECK(c.ok == 1 && c.val == 2, "the second datagram: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  CHECK(weir_dev_now() < due, "the second datagram was found at its deadline alone");
+  dev_close_fd(ufd);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "leave-group")) { /* a child of `child_checks` */
     setpgid(0, (pid_t)atoi(argv[2]));
@@ -1556,7 +1738,7 @@ int main(int argc, char **argv) {
 #else
   int port = 0;
 #endif
-  int64_t lo = weir_dev_addr(INADDR_LOOPBACK, (uint16_t)port);
+  WeirDevAddr lo = v4(INADDR_LOOPBACK, (uint16_t)port);
   WeirDevOp l = op_of(WEIR_DEV_LISTEN);
   at_addr(&l, lo);
   l.x = 8;
@@ -1565,7 +1747,7 @@ int main(int argc, char **argv) {
   CHECK(c.ok == 1, "listen: errno %ld", (long)c.val);
   int64_t lfd = c.val;
 #ifdef __APPLE__
-  lo = weir_dev_addr(INADDR_LOOPBACK, bound_port((int)lfd));
+  lo = v4(INADDR_LOOPBACK, bound_port((int)lfd));
 #endif
 
   WeirDevOp acc = op_of(WEIR_DEV_ACCEPT);
@@ -1981,9 +2163,9 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
   /* XNU silently drops SYNs to bound but unconnected sockets. The connected client's local
    * port is reserved, but a SYN from a fresh peer matches no connection and gets a reset. */
-  at_addr(&far, weir_dev_addr(INADDR_LOOPBACK, bound_port((int)cfd)));
+  at_addr(&far, v4(INADDR_LOOPBACK, bound_port((int)cfd)));
 #else
-  at_addr(&far, weir_dev_addr(INADDR_LOOPBACK + 1, (uint16_t)port));
+  at_addr(&far, v4(INADDR_LOOPBACK + 1, (uint16_t)port));
 #endif
   submit(1, 90, &far);
   c = wait_key(1, 90);
@@ -1999,9 +2181,9 @@ int main(int argc, char **argv) {
   CHECK(c.ok == 1, "close the loopback listener: errno %ld", (long)c.val);
   WeirDevOp la = op_of(WEIR_DEV_LISTEN);
 #ifdef __APPLE__
-  at_addr(&la, weir_dev_addr(INADDR_ANY, 0));
+  at_addr(&la, v4(INADDR_ANY, 0));
 #else
-  at_addr(&la, weir_dev_addr(INADDR_ANY, (uint16_t)port));
+  at_addr(&la, v4(INADDR_ANY, (uint16_t)port));
 #endif
   la.x = 8;
   submit(0, 92, &la);
@@ -2010,8 +2192,8 @@ int main(int argc, char **argv) {
   int64_t afd = c.val;
 #ifdef __APPLE__
   /* BSD permits more specific binds with SO_REUSEADDR, but not two identical listeners. */
-  at_addr(&l, weir_dev_addr(INADDR_ANY, bound_port((int)afd)));
-  at_addr(&con, weir_dev_addr(INADDR_LOOPBACK, bound_port((int)afd)));
+  at_addr(&l, v4(INADDR_ANY, bound_port((int)afd)));
+  at_addr(&con, v4(INADDR_LOOPBACK, bound_port((int)afd)));
 #endif
   submit(0, 93, &l);
   c = wait_key(0, 93);
@@ -2097,6 +2279,9 @@ int main(int argc, char **argv) {
   CHECK(seen == OVF && bad == 0, "overflow: seen %d of %d, %d bad", seen, OVF, bad);
   close(ofd);
   unlink(opath);
+
+  test_kinds();
+  test_look_ups();
 
   if (failures) printf("FAILED %d\n", failures);
   else printf("ok\n");

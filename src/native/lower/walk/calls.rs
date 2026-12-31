@@ -619,10 +619,9 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     Ok((Some(has), Ty::Bool))
                 }
                 RootEffect::Threads => self.lower_threads_op(op_name, arg_ops, op_ret, span),
-                RootEffect::Lock
-                | RootEffect::Reactor
-                | RootEffect::Sys
-                | RootEffect::Loopback => Err(outside(format_args!("root `{eff}`"), span)),
+                RootEffect::Lock | RootEffect::Reactor | RootEffect::Sys | RootEffect::Loopback => {
+                    Err(outside(format_args!("root `{eff}`"), span))
+                }
             },
             CapId::ArenaAlloc(_) | CapId::PoolAlloc(_) | CapId::ArenaFree(_) => {
                 self.lower_storage_op(&cb.id, cb.ptr, op_name, arg_ops, op_ret, span)

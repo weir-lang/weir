@@ -131,7 +131,9 @@ fn fault(m: &Machine, op: Builtin, args: &[Value]) -> Option<i64> with Stepping,
 
 fn fails_with(op: Builtin) -> Option<i64> {
     match op.op {
-        builtin::Op::Device(Recv | Send | Accept | Connect | Poll) => Some(ECONNRESET),
+        builtin::Op::Device(Recv | Send | Accept | Connect | Poll | SendTo | RecvFrom) => {
+            Some(ECONNRESET)
+        },
         builtin::Op::Device(ReadAt | WriteAt) => Some(EIO),
         _ => None,
     }
@@ -458,6 +460,28 @@ fn timed(m: &Machine, t: BoardId) -> Buf<usize> with Stepping {
     out
 }
 
+// The `n`th of those. A world asks for each in turn, so the place of the last is kept, and all of them
+// cost one walk.
+fn next_timed(m: &mut Machine, t: BoardId, n: Option<usize>) -> Option<usize> with Stepping {
+    let n = n?;
+    let (k, from) = match m.device.timed {
+        Some((of, k, i)) if of == t && k <= n => (k, i),
+        _ => (0, 0),
+    };
+    for i in from..m.device.flights.len() {
+        let f = m.device.flights[i];
+        if f.table != t || !f.loopback || request::given_until(f.op.op, m.kept(f.args)).is_none() {
+            continue
+        };
+        if k == n {
+            m.device.timed = Some((t, n, i));
+            return Some(i)
+        };
+        k += 1
+    };
+    None
+}
+
 // Whether anything is in flight under table `t`.
 pub fn flies(m: &Machine, t: BoardId) -> Bool {
     m.device.flights.iter().any(|f| f.table == t)
@@ -522,6 +546,7 @@ enum Way: forget copy {
 // Takes the operation at place `i` off those in flight, to end as `how` says: on whose behalf, and
 // what becomes of it.
 fn takes(m: &mut Machine, i: usize, how: End) -> (Flight, For, Way) with Watching, Choose {
+    m.device.timed = None;
     let f = m.device.flights.remove(i);
     Watch.reaches(m, Shared::Device);
     Watch.reaches(m, Shared::Table(f.table));
@@ -675,7 +700,7 @@ pub fn slot(
             }
         },
         Timed => count(timed(m, t).len()),
-        UntilAt => match nth_timed(m) {
+        UntilAt => match next_timed(m, t, usize::try_from(int(b, args[1]))) {
             Some(i) => {
                 let f = m.device.flights[i];
                 request::given_until(f.op.op, m.kept(f.args)) ?? i64::MAX
@@ -742,6 +767,7 @@ fn submits(m: &mut Machine, t: BoardId, b: Builtin, args: &Buf<Value>, loopback:
     let id = m.device.launched;
     m.device.launched += 1;
     synced(m, Sync::Launched(id));
+    m.device.timed = None;
     m.device.flights.push(Flight {
         id,
         table: t,
@@ -843,7 +869,14 @@ fn whole(m: &Machine, f: Flight) -> i64 with Stepping {
         builtin::Op::Device(Send) => {
             m.device.sim.send_room(request::handle(m, args[0]), request::room(args[1]))
         },
+        builtin::Op::Device(Poll) if args[1] is Value::Int(1)
+            && m.device.sim.is_held(request::handle(m, args[0])) => { return -3 },
         builtin::Op::Device(Accept | Connect | Poll) => None,
+        // A datagram goes whole, and a world misplaces it instead (`slot_short_at`).
+        builtin::Op::Device(SendTo) => return -2,
+        // Nothing but what a world held back is there.
+        builtin::Op::Device(RecvFrom) if 24 <= request::room(args[2])
+            && m.device.sim.is_held(request::handle(m, args[0])) => { return -3 },
         _ => return -1,
     };
     count(n ?? 0)
@@ -861,6 +894,13 @@ fn label(m: &mut Machine, f: Flight, peer: Bool) -> i64 with Watching {
             let to = request::view(m, args[0]);
             match catch(|| Addr::of_record(&to)) {
                 Ok(to) => m.device.sim.serving_label(to),
+                Err(_) => -1,
+            }
+        },
+        builtin::Op::Device(SendTo) => {
+            let to = request::view(m, args[2]);
+            match catch(|| Addr::of_record(&to)) {
+                Ok(to) => m.device.sim.bound_label(to),
                 Err(_) => -1,
             }
         },

@@ -1,0 +1,65 @@
+// Streams over IPv6 and ports with several listeners, under both executors. An IPv6 listener takes
+// no IPv4 connection, whatever the host's settings, so both families may have one port.
+use std::ip::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{Blocking, Evented, Listener, Net, Socket};
+use std::test::{assert, assert_eq};
+
+const PORT: u16 = 18674;
+
+const SHARED: u16 = 18677;
+
+fn families() with Alloc, Net, Panic {
+    let here = SocketAddr::new(V6(Ipv6Addr::LOCALHOST), PORT);
+    let any = SocketAddr::new(V6(Ipv6Addr::UNSPECIFIED), PORT);
+    let l = Listener::bind(any, 8).expect("a listener");
+    assert_eq(l.local_addr(), Ok(any));
+    let r = Socket::connect(SocketAddr::loopback(PORT), None);
+    assert(r is Err(ConnectionRefused), "no IPv4 at an IPv6 listener");
+    let l4 = Listener::bind(SocketAddr::any(PORT), 8).expect("a listener of the other family");
+    let c = Socket::connect(here, None).expect("a connection");
+    let s = l.accept(None).expect("the connection");
+    assert_eq(c.peer_addr(), Ok(here));
+    assert_eq(s.peer_addr(), c.local_addr());
+    c.send_all(b"over six", None).expect("sent");
+    let b = [0u8; 8];
+    s.recv_exact(&mut b, None).expect("received");
+    assert_eq(&b[..], b"over six");
+    // An IPv4-mapped address is the IPv4 one, on both sides of the connection.
+    let mapped = SocketAddr::parse(b"[::ffff:127.0.0.1]:18674").expect("an address");
+    let c = Socket::connect(mapped, None).expect("a connection over IPv4");
+    let s = l4.accept(None).expect("the connection");
+    assert_eq((c.peer_addr(), s.peer_addr()), (Ok(SocketAddr::loopback(PORT)), c.local_addr()));
+    // No listener has it as its own.
+    assert(Listener::bind(mapped, 8) is Err(InvalidInput), "bound to a mapped address");
+    // A zone names an interface of this host: 1 is the loopback one.
+    assert(Socket::connect_host(b"::1%1", PORT, None).is_ok(), "an address with its zone")
+}
+
+fn shared_port() with Net, Panic {
+    let addr = SocketAddr::loopback(SHARED);
+    {
+        let _a = Listener::bind_shared(addr, 8).expect("a listener");
+        let _b = Listener::bind_shared(addr, 8).expect("a second one");
+        // Every one of them must have asked to share.
+        assert(Listener::bind(addr, 8) is Err(AddrInUse), "one that does not share");
+        let _c = Socket::connect(addr, None).expect("a connection");
+    };
+    let _alone = Listener::bind(addr, 8).expect("a listener once they are gone");
+    assert(Listener::bind_shared(addr, 8) is Err(AddrInUse), "beside one that does not share")
+}
+
+fn main() with Alloc, Panic, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) {
+        families();
+        shared_port();
+        event("evented done")
+    };
+    with Blocking(slots(), atomic(false)) {
+        families();
+        shared_port();
+        event("blocking done")
+    }
+}
+
+//> outcome: value ()
+//> trace: evented done, blocking done

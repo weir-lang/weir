@@ -698,7 +698,7 @@ impl DeviceOp {
             DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Cwd | DeviceOp::SearchPath => &[],
             DeviceOp::Preopen => &[P::Buf],
             DeviceOp::Getrandom => &[P::BufMut],
-            DeviceOp::Resolve => &[P::Buf, P::BufMut],
+            DeviceOp::Resolve => &[P::Buf, P::BufMut, P::Int],
             DeviceOp::Removeat | DeviceOp::FindProgram => &[P::FdRef, P::Buf],
             DeviceOp::Mkdirat => &[P::FdRef, P::Buf, P::Int],
             DeviceOp::Renameat => &[P::FdRef, P::Buf, P::Buf, P::Int],

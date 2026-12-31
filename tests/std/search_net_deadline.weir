@@ -1,0 +1,61 @@
+// A deadline meets a partition: node 1 answers a request with its byte plus one, node 2 asks and
+// waits at most 20 ticks, where a cut lasts 30. Outcome: 6 when it is answered; 1 when the link
+// was cut and the request ended at its deadline, 10 ticks before the cut healed; 2 when a plain
+// failure ended it at once. Under `Search(1)` `weir explore` meets all three, and no path on which
+// the request outlasts its deadline (3).
+use std::ip::{SocketAddr};
+use std::error::{ErrorKind};
+use std::net::{Listener, Net, Socket};
+use std::sim::{Draws, Network, net_world, node};
+use std::time::{Duration, Instant};
+
+const HERE: SocketAddr = SocketAddr::loopback(7461);
+
+fn server() with Net {
+    let Ok(l) = Listener::bind(HERE, 4) else { return };
+    let b = [0u8; 1];
+    while let Ok(s) = l.accept(None) {
+        if s.recv_exact(&mut b, None).is_ok() {
+            b[0] = b[0] +% 1;
+            let _ = s.send_all(&b, None);
+        }
+    }
+}
+
+fn ask(x: u8, until: Instant) -> Result<Int, ErrorKind> with Net {
+    let s = Socket::connect(HERE, Some(until))?;
+    let b = [x; 1];
+    s.send_all(&b, Some(until))?;
+    s.recv_exact(&mut b, Some(until))?;
+    Ok(Int::from(b[0]))
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let out = atomic(0);
+    net_world(0, Draws::Search(1), Network { fail: 1, short: 0, latency: 0, cut: 30 }, || {
+        spawn(|| {
+            let _ = node(|| server());
+        });
+        spawn(|| {
+            let _ = node(|| {
+                sleep(1);
+                let start = Instant::now();
+                let r = ask(5, start.saturating_add(Duration::from_nanos(20)));
+                let took = start.elapsed().as_nanos();
+                let v = match r {
+                    Ok(v) => v,
+                    Err(TimedOut) if took == 20 => 1,
+                    Err(_) if took == 0 => 2,
+                    Err(_) => 3,
+                };
+                out.store(v, SeqCst)
+            });
+        });
+        sleep(200);
+        stop()
+    });
+    out.load(SeqCst)
+}
+
+//> outcome: value 6
+//> trace:

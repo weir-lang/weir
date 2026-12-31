@@ -4,17 +4,20 @@
 // which owns it (`move(l)`) and closes it when done; the client connects, sends
 // `ping` and `pong` and moves its `Socket` into a reader task, which sleeps, reads the echo and
 // drops the socket, whose glue closes it.
-use std::net::{Addr, Net, Evented, Blocking, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Evented, Blocking, Socket, Listener};
 use std::time::{Clock};
 
 const PORT: u16 = 18301;
 
 // Accepts one connection on `l`, which it owns, echoes eight bytes, then closes both.
 fn server(l: Listener) with Net {
-    match l.accept() {
+    match l.accept(None) {
         Ok(s) => {
             let b = [0u8; 8];
-            if s.recv_exact(&mut b).is_err() || s.send_all(&b).is_err() { event("server failed") }
+            if s.recv_exact(&mut b, None).is_err() || s.send_all(&b, None).is_err() {
+                event("server failed")
+            }
         },
         Err(_) => event("accept failed"),
     }
@@ -29,15 +32,15 @@ fn pause(d: Int) with Clock {
 fn reader(s: Socket) with Net {
     pause(1000);
     let b = [0u8; 8];
-    let ok = s.recv_exact(&mut b).is_ok();
+    let ok = s.recv_exact(&mut b, None).is_ok();
     if ok && b[1] == b'i' && b[5] == b'o' { event("echoed ping pong") } else { event("short") }
 }
 
 // Connects, sends `ping` and `pong`, and hands the connection to a reader task.
 fn client(port: u16) with Net {
-    match Socket::connect(Addr::loopback(port)) {
+    match Socket::connect(SocketAddr::loopback(port), None) {
         Ok(s) => {
-            if s.send_all(b"pingpong").is_ok() {
+            if s.send_all(b"pingpong", None).is_ok() {
                 spawn(move(s) || -> Unit { reader(s) })
             } else {
                 event("send failed")
@@ -49,7 +52,7 @@ fn client(port: u16) with Net {
 
 // Opens the listener, starts the client, then the server, which the listener moves into.
 fn start(port: u16) with Net {
-    match Listener::bind(Addr::loopback(port), 8) {
+    match Listener::bind(SocketAddr::loopback(port), 8) {
         Ok(l) => {
             spawn(|| -> Unit { client(port) });
             spawn(move(l) || -> Unit { server(l) })

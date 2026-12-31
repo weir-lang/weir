@@ -242,7 +242,8 @@ pub fn slot_enabled<T>(s: &mut Slots<T, once>) -> Int with Loopback;
 pub fn slot_reap_at<T>(s: &mut Slots<T, once>, i: Int) -> Int with Loopback;
 
 /// Completes the `i`th entry [`slot_enabled`] counts with `Err(e)` when its op has a fault
-/// (`recv`, `send`, `accept`, `connect`, `poll`, `read_at`, `write_at`; R-Device clause 9),
+/// (`recv`, `send`, `accept`, `connect`, `poll`, `send_to`, `recv_from`, `read_at`, `write_at`;
+/// R-Device clause 9),
 /// any other op as [`slot_reap_at`]; answers as `slot_reap_at`.
 ///
 /// In `finally` only (R-Par clause 11), with the root's `Loopback`: fault injection chosen by
@@ -254,6 +255,12 @@ pub fn slot_fail_at<T>(s: &mut Slots<T, once>, i: Int, e: Int) -> Int with Loopb
 /// of the `m > 1` bytes its byte op could move (`r` any `Int`), any other op as
 /// [`slot_reap_at`]; answers as `slot_reap_at`.
 ///
+/// An `op_send_to` it misplaces, by `r mod 3`: 0 loses the datagram, 1 doubles it, 2 holds it
+/// back: it stays apart where it goes, and joins the queue there right behind the next datagram
+/// that comes, those held back before it first. Its sender hears `Ok` of its length each time. While
+/// a socket has none but such, an `op_recv_from` or a poll for reading counts among
+/// [`slot_enabled`]'s all the same, marked by [`slot_bytes_at`]; completed, it has the oldest.
+///
 /// In `finally` only (R-Par clause 11), with the root's `Loopback`; no `device-short` choice
 /// (R-Device clause 12).
 #[builtin]
@@ -262,7 +269,10 @@ pub fn slot_short_at<T>(s: &mut Slots<T, once>, i: Int, r: Int) -> Int with Loop
 /// Answers the bytes the `i`th entry [`slot_enabled`] counts would move whole if it is a `recv`
 /// or `send`, 0 for another socket op or a wait, -1 when it is neither (no network fault
 /// applies; a file op's faults are a disk's, R-Device clauses 9, 13) or `i` is not below the
-/// count.
+/// count. A datagram goes whole or not at all: -2 for an `op_send_to`, which [`slot_short_at`]
+/// misplaces instead, and -1 for an `op_recv_from`. -3 marks an `op_recv_from`, or an `op_poll` for
+/// reading alone, of a socket that has datagrams and each held back: a simulator completes it when
+/// nothing else is due, so that what was held back comes late, and not never.
 ///
 /// In `finally` only (R-Par clause 11), with the root's `Loopback`. Changes nothing: a
 /// simulator reads it to choose between [`slot_reap_at`], [`slot_short_at`] and
@@ -273,11 +283,11 @@ pub fn slot_bytes_at<T>(s: &mut Slots<T, once>, i: Int) -> Int with Loopback;
 /// Answers a label of the `i`th entry [`slot_enabled`] counts: with `peer` false, the label it
 /// carries (its submitter's); with `peer` true, the label of the socket its op reaches (a
 /// connection's peer for a `recv`, `send` or `poll`, the listener's for a connection not yet
-/// accepted, the listener a `connect` names).
+/// accepted, the listener a `connect` names, the socket bound where a `send_to` goes).
 ///
-/// Answers -1 for any other op, a peer that closed, a `connect` no listener serves, or `i` not
-/// below the count. A socket carries the label of the `Loopback` completion that made it
-/// (`listen`, `connect`, `accept`), -1 when none did. In `finally` only (R-Par clause 11), with
+/// Answers -1 for any other op, a peer that closed, a `connect` or a `send_to` that reaches no
+/// socket, or `i` not below the count. A socket carries the label of the `Loopback` completion that
+/// made it (`listen`, `connect`, `accept`, `bind`), -1 when none did. In `finally` only (R-Par clause 11), with
 /// the root's `Loopback`; changes nothing (R-Device clause 14). A simulator uses it to cut or
 /// delay the traffic between two processes.
 #[builtin]
