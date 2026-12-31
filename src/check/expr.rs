@@ -4097,7 +4097,9 @@ impl<'p> Checker<'p> {
             // Each value moved out is what lay at its field: of the place taken apart, or, of a
             // value no name has, of one that stands under the first of them.
             if let (MatchMode::Value, Some(v), Some(&(first, _))) = (mode, vdecl, parts.first())
-                && parts.iter().any(|&(id, _)| self.has_mut_borrow(ctx.locals[id].ty()))
+                && parts
+                    .iter()
+                    .any(|&(id, _)| self.has_mut_borrow(ctx.locals[id].ty()))
             {
                 let whole = (self.route(ctx, &arm_flow, scrutinee))
                     .unwrap_or_else(|| super::loanstate::Route::to(first));
@@ -4881,7 +4883,10 @@ impl Ctx {
     /// shared loan a range took (`element_loan`): what depends on it depends on the shared loans
     /// it refines, each of storage the range lies in, which every write that would end it ends.
     /// Not one refining an `&mut`'s loan, which a write through that `&mut` leaves, nor one
-    /// refining none.
+    /// refining none. What holds an exclusive one, or a reborrow through it, holds the loans that
+    /// refines, of the whole that the call was lent: no name holds those besides, and one that a
+    /// range beside this one ended is held again, as this one was not. Where it was, what holds
+    /// it ends with the iteration.
     fn widen_iteration_elements(&self, back: &mut Flow, n0: usize) {
         let element = |x: usize| x >= n0 && self.locals[x].kind == LocalKind::Element;
         if back.dead || !(n0..self.locals.len()).any(element) {
@@ -4893,9 +4898,17 @@ impl Ctx {
                 .filter(|l| x >= n0 && !l.base.is_empty() && l.base.iter().all(|&b| element(b)))
                 .map(|l| &l.via)
                 .filter(|via| !via.is_empty() && via.iter().all(|&v| shared(v).is_some()))
+                .or_else(|| {
+                    (self.nodes.loans.get(&x))
+                        .filter(|l| l.excl && !l.base.is_empty() && !l.via.is_empty())
+                        .filter(|l| l.base.iter().all(|&b| element(b)))
+                        .map(|l| &l.via)
+                })
         };
         for h in 0..n0 {
-            if !(back.origins(h).iter()).any(|&x| element(x) || refined(x).is_some()) {
+            let of = back.origins(h);
+            let ended = |&x: &usize| self.ended_loan(x).is_some_and(|l| refined(l).is_some());
+            if !of.iter().any(|&x| element(x) || refined(x).is_some()) || of.iter().any(ended) {
                 continue;
             }
             let (mut out, mut seen) = (BTreeSet::new(), BTreeSet::new());
