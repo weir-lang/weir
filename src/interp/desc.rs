@@ -107,9 +107,8 @@ pub(super) enum Desc {
     /// A process of the host's, which its close ends.
     HostChild(child::host::HostChild),
     HostPipe(child::host::HostPipe),
-    /// `op_search_path`: what finds programs, in the host's directories or, `None`, in the
-    /// simulated tree's `bin`.
-    Search(Option<std::sync::Arc<Vec<std::fs::File>>>),
+    /// `op_search_path`: what finds programs.
+    Search(Programs),
     Closed,
 }
 
@@ -589,6 +588,15 @@ pub(super) struct OpenFile {
     /// A `MAP` open's snapshot (R-Path clause 6): a byte array of the file's bytes at the
     /// open, which `map_bytes` views and its close ends.
     pub(super) snapshot: Option<Id>,
+}
+
+/// Where a search path finds its programs.
+#[derive(Clone)]
+pub(super) enum Programs {
+    /// In the host's directories that `PATH` names.
+    Host(std::sync::Arc<Vec<std::fs::File>>),
+    /// In `bin` of this directory of the simulated tree.
+    Sim(usize),
 }
 
 impl OpenFile {
