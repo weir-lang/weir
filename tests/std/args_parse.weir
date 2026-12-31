@@ -3,9 +3,10 @@
 // with a following value, an option given twice, a value that looks like an option, `--`, `-`,
 // the empty argument, bytes that are not UTF-8, optional values, typed values, and each error's
 // exact text, the parser going on after one. Each case prints its arguments, then what it read.
-use std::args::{Long, Parser, Short, Value};
+use std::args::{Error, Long, Parser, Short, Value};
 use std::buf::{Buf};
 use std::string::{println};
+use std::test::{assert_eq};
 
 // The arguments `xs`, owned, as a process would hand them over.
 fn argv(xs: &[&[u8]]) -> Buf<Buf<u8>> with Alloc {
@@ -82,6 +83,28 @@ fn strict(xs: &[&[u8]]) with Alloc, Stdout {
             Long(n) if n.is("quiet") => println("quiet"),
             _ => println(f"error: {a.unexpected()}"),
         }
+    }
+}
+
+// What an error keeps of a value longer than 64 bytes: a character is not cut, and bytes that are
+// none are kept as they are.
+#[test]
+fn an_excerpt_ends_between_characters() with Alloc, Panic {
+    for (unit, kept) in [
+        (&b"\x80"[..], 64),
+        (b"\xff\x80", 64),
+        (b"\xc3\xa9", 64),
+        (b"\xe2\x82\xac", 63),
+        (b"\xf0\x9f\x98\x80", 64),
+        (b"a\xf0\x9f\x98\x80", 61),
+    ] {
+        let v: Buf<u8> = Buf::new();
+        for _ in 0..70 { v.extend_from_slice(unit) };
+        let p = Parser::new(argv(&[b"--jobs", &v[..]]));
+        let Ok(Some(_)) = p.next() else { panic("no option") };
+        let Err(Error::InvalidValue(_, e, _)) = p.value_usize() else { panic("a number") };
+        assert_eq(e.bytes().len(), kept);
+        assert_eq(e.bytes(), &v[..kept])
     }
 }
 
