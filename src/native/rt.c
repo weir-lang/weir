@@ -7422,7 +7422,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
         return res_ok(desc_dir(fs_root()));
     case WEIR_DEV_PREOPEN:
         // The simulated world is handed no directory but its root (R-Path clause 3).
-        return res_err(ENOENT);
+        return res_err(EACCES);
     case WEIR_DEV_OPENAT: {
         int err = sim_open(p, &v);
         return res_of(err, v);

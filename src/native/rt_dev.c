@@ -2878,8 +2878,9 @@ static int open_directory(const char *p, size_t n, int flags) {
 }
 
 /* PREOPEN: a new descriptor of the directory handed under `name`, by `--dir` or as the directory
- * part of a path an argument names, or ENOENT. A new open directory, not a `dup` sharing the held
- * one's offset, which LIST rewinds (`g_list_locks`). */
+ * part of a path an argument names, or the open's errno; EACCES for any other name, found without
+ * asking the kernel, so it says nothing of what is there. A new open directory, not a `dup`
+ * sharing the held one's offset, which LIST rewinds (`g_list_locks`). */
 static int fs_preopen(const char *name, size_t n, int64_t *val) {
   for (size_t i = 0; i < g_npreopens; i++) {
     if (g_preopens[i].n == n && memcmp(g_preopens[i].name, name, n) == 0) {
@@ -2899,7 +2900,7 @@ static int fs_preopen(const char *name, size_t n, int64_t *val) {
       return 0;
     }
   }
-  return ENOENT;
+  return EACCES;
 }
 
 #if !defined(__APPLE__)

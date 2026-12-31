@@ -75,6 +75,11 @@ impl Handed {
         let held = working();
         self.named = Some(new Row { name, held, next: self.named.take() })
     }
+
+    // Hands on `name`, where there is no directory: it opens as `ENOENT`, not as a name not handed.
+    pub fn hand_nothing(&mut self, name: Buf<u8>) with Sys, Alloc {
+        self.named = Some(new Row { name, held: None, next: self.named.take() })
+    }
 }
 
 fn working() -> Option<Held> with Sys {
@@ -221,6 +226,7 @@ fn give_up(rows: &mut Option<Box<Row>>, n: u32) -> Option<Held> {
 }
 
 const ENOENT: Int = 2;
+const EACCES: Int = 13;
 // The flags of `op_openat` that open a directory, to read.
 const TO_LIST: Int = 33;
 const TO_READ: Int = 1;
@@ -285,7 +291,7 @@ pub handler Process(
         let opened = match op {
             Cwd | Preopen => {
                 let n = files.find(if op is Preopen { Some(a) } else { None });
-                match files.root(n ?? return Some(Err(ENOENT.wrap::<i64>()))) {
+                match files.root(n ?? return Some(Err(EACCES.wrap::<i64>()))) {
                     Some(d) => sys_run(op_openat(d, b".", TO_LIST, 0o644)),
                     None => Err(ENOENT),
                 }
@@ -372,7 +378,7 @@ pub handler Process(
             Some(f) if f.overlay => f,
             _ => return None,
         };
-        let n = files.find(name) ?? return Some(Err(ENOENT.wrap::<i64>()));
+        let n = files.find(name) ?? return Some(Err(EACCES.wrap::<i64>()));
         let key = Buf::from_slice(String::from_fmt(f"{n}").as_bytes());
         if self.reached.read.get(&key).is_none() {
             let r = match files.root(n) {
