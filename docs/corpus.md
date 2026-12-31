@@ -7323,7 +7323,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-store-lock-callback-aborts-past-guard** ❌ R-Escape: a lock's callback stores a borrow of `x` in `p` and aborts through a guard to a `with` around, after which `p` is read
 
-**R-store-op-puts-behind-local-of-param** ❌ R-Escape, R-Loan: `gc` copies the `&T` it is lent to a local and hands the op `&mut` of that; the clause, to which `T` is a mutex, stores there what outlives the `with`
+**R-store-op-puts-behind-local-of-param** ❌ R-Loan: `gc` copies the `&T` it is lent to a local and hands the op `&mut` of that; the clause, to which `T` is a mutex, stores there what outlives the `with`
 
 **A-store-replace-whole-param** ✅ `replace` of a parameter whole, by a struct that holds an `&mut` the caller lent
 
@@ -7757,7 +7757,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-loan-of-a-result-that-is-one-of-two** ✅ R-Loan: `w` is one of two parameters lent `&mut`, one field of it is lent and the other written (value 1)
 
-**R-loan-op-handed-what-the-state-reserves** ❌ R-Loan, R-Escape: `viaop` is handed a borrow through `h.t` and one through `h.w` in one struct, and hands it to an op that may keep both
+**R-loan-op-handed-what-the-state-reserves** ❌ R-Loan: `viaop` is handed a borrow through `h.t` and one through `h.w` in one struct, and hands it to an op that may keep both
 
 **R-loan-op-stores-its-argument-in-another** ❌ R-Loan: an op's clause stores its second argument in its first, and what the second lent is written afterwards
 
@@ -8485,9 +8485,9 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-store-keep-drop-glue-generic-owned** ✅ R-store-keep-drop-glue-generic-mutex with `D<T: owned>` and the clause storing the element's value into a `Mutex[Int]`: nothing behind `&T` can be handed a borrow, so the glue leaves none in `*self.xs` (decision 13030)
 
-**R-store-keep-generic-mutex-grow** ❌ R-ShapeStable, R-Loan: a generic `tie<T>` handed `&Buf<T>` performs a `keep` op on two of its elements, whose clause stores one into the other's `Mutex`; the caller then grows the buffer and reads the stored borrow
+**R-store-keep-generic-mutex-grow** ❌ R-ShapeStable: a generic `tie<T>` handed `&Buf<T>` performs a `keep` op on two of its elements, whose clause stores one into the other's `Mutex`; the caller then grows the buffer and reads the stored borrow
 
-**R-store-keep-generic-mutex-third-mut** ❌ R-ShapeStable, R-Store, R-Loan: R-store-keep-generic-mutex-grow with a third op parameter `c: &mut Option<&Int>`, so the perform crosses its arguments through a writable one too
+**R-store-keep-generic-mutex-third-mut** ❌ R-ShapeStable, R-Store: R-store-keep-generic-mutex-grow with a third op parameter `c: &mut Option<&Int>`, so the perform crosses its arguments through a writable one too
 
 **A-store-keep-generic-owned** ✅ R-store-keep-generic-mutex-grow's `tie` with `T: owned`, the `keep` clause storing the element's value, not a borrow of it, into the other's `Mutex[Int]`: nothing behind `&T` can be handed a borrow, so `tie` leaves none in `*xs`
 
@@ -10197,7 +10197,7 @@ Every function is checked once, reachable or not, under bounds on its capability
 
 **R-bound-onabort-helper** ❌ R-Bound
 
-**R-bound-once-result-deps** ❌ R-Escape, R-Escape
+**R-bound-once-result-deps** ❌ R-Escape
 
 **R-bound-spawn-dispatch** ❌ R-Bound
 
