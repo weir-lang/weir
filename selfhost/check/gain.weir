@@ -4,6 +4,7 @@
 use std::buf::{Buf};
 use ast::{Mutability, RegionClass};
 use builtin::{Op};
+use check::tied::{may_borrow_lent};
 use check::canon::{is_trait, mentions};
 use check::carry::{carries};
 use check::cx::{Cx, Source};
@@ -584,7 +585,12 @@ impl Gain {
         if o.node is Node::Region(_) && cx.types.has_regions(self.ty) { return true };
         // Nor does an owner borrow what backs it.
         if o.node is Node::Inst(_) && carries(cx, self.ty).held { return true };
-        cx.borrows(self.ty) && (cx.types.has_error(o.ty) || may_borrow(cx, self.ty, o.ty))
+        if !cx.borrows(self.ty) { return false };
+        // What an `&mut` in a lock's payload leads to is lent while that is (W-ClosureBorrow clause 4).
+        let payload = o.node is Behind(_) && !o.exclusive && !o.deep;
+        cx.types.has_error(o.ty)
+            || may_borrow(cx, self.ty, o.ty)
+            || payload && may_borrow_lent(cx, self.ty, o.ty)
     }
 }
 

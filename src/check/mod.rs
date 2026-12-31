@@ -39,6 +39,7 @@ mod facts;
 mod factstate;
 mod flow;
 mod footprint;
+mod gates;
 mod handlers;
 mod holders;
 mod publish;
