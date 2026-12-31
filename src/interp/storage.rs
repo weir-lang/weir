@@ -314,6 +314,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let Some(l) = self.raw[a].storage else {
             return ill("`resize_raw` of an allocation on no storage");
         };
+        if len > super::raw::MAX_RAW_SLOTS {
+            return Err(Stop::Limit(Limit::Memory));
+        }
         let size = len.saturating_mul(self.raw[a].elem);
         let leased =
             (self.raw[l.block].block.as_ref()).is_some_and(|k| k.leases.contains(&(l.off, l.size)));
@@ -329,7 +332,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         raw.charged = charged;
         raw.len = len;
         raw.slots.split_off(&len);
-        self.mem = (self.mem - before).saturating_add(charged);
+        self.mem = self.mem - before + charged;
         self.within_memory()
     }
 

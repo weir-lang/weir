@@ -184,7 +184,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// `MAX_MEMORY` (the program's memory, not the interpreter's slot for each) and which pay for
     /// their making (`pay_bytes`): past the limit, the run ends before they are made.
     pub(super) fn new_raw(&mut self, region: Id, len: usize, elem: usize) -> R<Id> {
-        self.pay_bytes(SLOT_BYTES.saturating_mul(len))?;
+        if len > MAX_RAW_SLOTS {
+            return Err(Stop::Limit(Limit::Memory));
+        }
+        self.pay_bytes(SLOT_BYTES * len)?;
         let charged = elem.saturating_mul(len);
         self.mem += charged;
         self.within_memory()?;
