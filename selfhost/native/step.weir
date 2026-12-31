@@ -18,8 +18,8 @@ use std::id::{Id};
 use native::frame::{Plan, Part, Place, VarId, align_of, param_at, plan, size_of};
 use native::mir::{Mir, Build, Code, FunId, Inst, Rep, Reg, Val, Slot, Label, Run, Case, Rt};
 use native::mir::{Bin, Test, Delim, STATE, SLOT, LINK, STEP, ASK, EXIT, SIZE, GROUP};
-use native::mir::{SHIELDED, RESUME, CANCEL, CHUNK, CHUNK_ALIGN, ask_of, bytes, is_ask, load, mapped};
-use native::mir::{offset, past, test, traded, written};
+use native::mir::{COVERED, SHIELDED, RESUME, CANCEL, CHUNK, CHUNK_ALIGN, ask_of, bytes, is_ask, load, mapped};
+use native::mir::{bin, offset, past, test, traded, written};
 use native::pieces::{Piece, Work, cut};
 use place::{NOWHERE};
 use refuse::{Refuse, refuse};
@@ -116,6 +116,8 @@ struct Of: forget copy {
 struct At: forget copy {
     block: u32,
     shields: u32,
+    // The address of the byte that says so as the code runs, if one does.
+    covers: Option<Val>,
     // The next of the places it goes on from.
     resume: u32,
     // The backing the next call's frame is a chunk of.
@@ -157,7 +159,7 @@ fn rebuilt(m: &mut Mir, w: &Work, plans: &[Option<Plan>], u: usize) with
                 first: 0,
             };
             let of = if steps { entered(of) } else { called_plainly(of) };
-            let at = At { block: p.starts(u), shields: 0, resume: 0, chunk: None };
+            let at = At { block: p.starts(u), shields: 0, covers: None, resume: 0, chunk: None };
             for &i in x.code.of(&w.code), &p in x.code.of(&w.places) {
                 Code.at(p);
                 one(of, &mut at, i)
@@ -322,6 +324,7 @@ fn one(o: Of, at: &mut At, i: Inst) with Alloc, Panic, Code {
         },
         Fresh(_) | Lent(_, _) | Over(_, _, _) => (),
         Shield(on) => { if on { at.shields += 1 } else { at.shields -= 1 } },
+        Covers(v) => at.covers = if v is Val::Null { None } else { Some(v) },
         Inst::Close => (),
         Inst::Call(v, u, g, args) => {
             let to = usize::from(g.0);
@@ -454,7 +457,12 @@ fn seated(w: &Work, f: usize, q: Val, args: &Buf<Val>) with Panic, Code {
 
 // Notes where the piece goes on from, and what a `shield` around says of the ask `a`.
 fn pause(o: Of, at: At, a: Val) with Panic, Code {
-    if at.shields != 0 { put(Inst::Store(Rep::I8, Val::Bits(1), past(a, SHIELDED), 1)) };
+    if at.shields != 0 {
+        put(Inst::Store(Rep::I8, Val::Bits(1), past(a, SHIELDED), 1))
+    } else if let Some(v) = at.covers {
+        let (of, covered) = (past(a, SHIELDED), load(Rep::I8, past(value(o, at, v), COVERED), 1));
+        put(Inst::Store(Rep::I8, bin(Bin::Or, Rep::I8, load(Rep::I8, of, 1), covered), of, 1))
+    };
     if o.piece.of.is_none() && o.p.stateless { return };
     let n = u64::from(at.resume) + 1;
     put(Inst::Store(Rep::I32, Val::Bits(n), past(Val::Param(0), STATE), 4))

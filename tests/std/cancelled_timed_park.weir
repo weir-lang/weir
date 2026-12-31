@@ -1,0 +1,41 @@
+// A task its scope cancels in a timed park ends there, whatever is left of its time: on the simulated
+// device, whose clock would else pass to the park's deadline, as on a real one. So does one that
+// reaches a timed park, or a park, once its scope is cancelled. 5 ms go by, not 60 s.
+use std::net::{Blocking, Evented};
+use std::task::{Pool, Scope, Tasks};
+use std::time::{Clock, Duration, sleep};
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+// The tasks that went on after a wait, and whether a minute went by.
+fn cancelled() -> (Int, Bool) with Clock, Tasks {
+    let after = atomic(0);
+    let start = Clock.now();
+    with Scope(open()) {
+        fork(|| {
+            let _ = park_timeout(waker(), MINUTE);
+            let _ = after.fetch_add(1, SeqCst);
+        });
+        sleep(Duration::from_millis(5));
+        cancel_scope();
+        fork(|| {
+            let _ = park_timeout(waker(), MINUTE);
+            let _ = after.fetch_add(1, SeqCst);
+        });
+        fork(|| {
+            park(waker());
+            let _ = after.fetch_add(1, SeqCst);
+        })
+    };
+    (after.load(SeqCst), Clock.now() -% start >= 60_000_000_000)
+}
+
+fn main() -> Bool with Alloc, Panic, Reactor, Sys, Threads {
+    let p = with Pool(slots(), 2, atomic(false)) { cancelled() };
+    let e = with Evented(slots(), 2, atomic(false)) { cancelled() };
+    let b = with Blocking(slots(), atomic(false)) { cancelled() };
+    p == (0, false) && e == (0, false) && b == (0, false)
+}
+
+//> outcome: value true
+//> trace:

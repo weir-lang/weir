@@ -55,6 +55,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             held_capture: None,
             in_clause: false,
             in_shield: false,
+            covered: None,
             clause_suspends: false,
             drive_site: None,
             par_branch: false,
@@ -1280,6 +1281,35 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         }
     }
 
+    /// Where the capabilities `bind_frame_caps` marked for `inst.covered` alone are bound.
+    pub(super) fn covered_caps(&self, inst: &Inst) -> Vec<(usize, usize)> {
+        let own = |id: &CapId| {
+            let mut caps = inst.caps.iter().enumerate();
+            caps.any(|(i, c)| c == id && !inst.shielded.contains(&i))
+        };
+        let mut out = Vec::new();
+        for (i, scope) in self.cap_scopes.iter().enumerate() {
+            for (j, (_, b)) in scope.iter().enumerate() {
+                if b.shielded && own(&b.id) {
+                    out.push((i, j));
+                }
+            }
+        }
+        out
+    }
+
+    /// A clause drives continuation `k` on and does more after: what a covered one suspends on
+    /// from here is its own (`HandlerInst::covered`).
+    pub(super) fn uncover(&mut self, k: &str) {
+        if self.shields.is_empty()
+            && let Some((_, caps)) = self.covered.take_if(|(own, _)| *own == k)
+        {
+            for (i, j) in caps {
+                self.cap_scopes[i][j].1.shielded = false;
+            }
+        }
+    }
+
     /// Binds each Δ_inst capability of `decl`, instantiated as `caps`, to its pointer in the
     /// handler frame `frame` behind `self_lid`: what a clause or `finally` performs through.
     /// Those `shielded` lists (by index) were supplied inside a `shield` the `with` is in, so a
@@ -1298,7 +1328,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let fplace = self.frame_field_place(self_lid, frame, HField::Cap(&cp.name))?;
             let tmp = self.temp_local(MirTy::Ptr, Rvalue::Use(Operand::Place(fplace)));
             let at = Operand::local(tmp, MirTy::Ptr);
-            self.bind_cap(&cp.name, cid.clone(), at, inst.shielded.contains(&i));
+            let shielded = inst.shielded.contains(&i) || inst.covered && self.cx.cap_suspends(cid);
+            self.bind_cap(&cp.name, cid.clone(), at, shielded);
         }
         self.bind_arena_regs(inst.arena_regs.iter().cloned());
         if !inst.pools.is_empty() {
