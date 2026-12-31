@@ -1392,6 +1392,8 @@ fn deferred_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, at: usize) with Ch
                 && !cx.here.trace.rows[lo..at].iter().any(
                     |r| if let Act::Binds(m, _) = r.act { m == l } else { false },
                 ),
+            // Whoever runs the closure may end what it lends it as the closure returns.
+            Behind(l) => l.0 >= cx.here.trace.insts[i.0].locals,
             State(j) | Inst(j) => j != i
                 && is_installed(cx, j)
                 && made_at(cx, j).is_some_and(|r| made < r),
@@ -1438,12 +1440,15 @@ fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) wi
                 j != i && given && cx.here.self_ is Self_::State(_, _)
                     || is_installed(cx, j) && cx.here.trace.insts[j.0].owner.is_none()
             },
-            // No bound can name what a parameter that is no borrow itself leads to, nor a closure's what its
-            // own leads to.
+            // No bound can name what a parameter that is no borrow itself leads to, nor what a closure's own
+            // leads to; what a clause was lent ends with its perform, a callback's with the call.
             Behind(l) => if inner {
                 cx.local_of(l).depth >= own || !admits(cx, i, o.node)
             } else {
-                !(cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) | Ty::Fn(_))
+                let lent = cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _);
+                cx.local_of(l).depth != 0
+                    || lent && cx.here.self_ is Self_::State(_, _)
+                    || !lent && !(cx.ty(cx.local_of(l).ty) is Ty::Fn(_))
             },
             // One that a value here owns ends with that.
             Region(r) => {
