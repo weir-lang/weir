@@ -1,0 +1,161 @@
+// `std::glob::Pattern::matches_with` against a plain reading of the module's rules: a `*` tried at every length,
+// a `**` at every whole component, over every pattern of a few pieces and every short text of `a`, `.` and
+// `/`, under each of the four ways separators and leading dots may be literal. Then texts and patterns
+// made to cost a matcher that tries a place twice more than the run's steps.
+use std::buf::{Buf};
+use std::glob::{MatchOptions, Pattern, PatternError};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+const PIECES: [&[u8]; 6] = [b"a", b".", b"/", b"?", b"*", b"**/"];
+
+const LETTERS: [u8; 3] = [b'a', b'.', b'/'];
+
+fn at(b: &[u8], i: usize) -> u8 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+// Whether the pattern `p` from `i` on matches the text `t` from `j` on.
+fn plain(p: &[u8], i: usize, t: &[u8], j: usize, o: MatchOptions) -> Bool {
+    if p.len() <= i { return j == t.len() };
+    // Whether no wildcard takes the character at `k`.
+    let hidden = |k: usize| {
+        o.require_literal_leading_dot && at(t, k) == b'.' && (k == 0 || at(t, k -% 1) == b'/')
+    };
+    let slash = |k: usize| o.require_literal_separator && at(t, k) == b'/';
+    if at(p, i) == b'*' && at(p, i +% 1) == b'*' {
+        // Any number of components, each with its separator but one that ends the text.
+        let k = j;
+        loop {
+            if plain(p, i +% 3, t, k, o) { return true };
+            loop {
+                if hidden(k) { return false };
+                if t.len() <= k { return plain(p, i +% 3, t, k, o) };
+                k +%= 1;
+                if at(t, k -% 1) == b'/' { break }
+            }
+        }
+    };
+    if at(p, i) == b'*' {
+        let k = j;
+        loop {
+            if plain(p, i +% 1, t, k, o) { return true };
+            if t.len() <= k || hidden(k) || slash(k) { return false };
+            k +%= 1
+        }
+    };
+    if t.len() <= j { return false };
+    let one = if at(p, i) == b'?' { !hidden(j) && !slash(j) } else { at(p, i) == at(t, j) };
+    one && plain(p, i +% 1, t, j +% 1, o)
+}
+
+// The text numbered `n` of those of `len` letters.
+fn text(n: usize, len: usize) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for _ in 0..len {
+        out.push(LETTERS[n % 3]);
+        n /= 3
+    };
+    out
+}
+
+// Each pattern of `count` pieces, one in `stride` from the `from`th on, over every text of up to `most` letters.
+fn agree(count: usize, from: usize, stride: usize, most: usize) with Alloc, Panic {
+    let all = 1usize;
+    for _ in 0..count { all *= 6 };
+    let n = from;
+    let tried = 0;
+    while n < all {
+        let p: Buf<u8> = Buf::new();
+        let rest = n;
+        for _ in 0..count {
+            p.extend_from_slice(PIECES[rest % 6]);
+            rest /= 6
+        };
+        n += stride;
+        // `**` beside a letter or a `*` is no pattern.
+        let made: Result<Pattern, PatternError> = Pattern::new(&p);
+        let Ok(pattern) = made else { continue };
+        for len in 0..=most {
+            let texts = 1usize;
+            for _ in 0..len { texts *= 3 };
+            for k in 0..texts {
+                let t = text(k, len);
+                for how in 0..4 {
+                    let o = MatchOptions {
+                        require_literal_separator: how & 1 != 0,
+                        require_literal_leading_dot: how & 2 != 0,
+                    };
+                    if pattern.matches_with(&t, o) != plain(&p, 0, &t, 0, o) {
+                        assert_eq(String::from_fmt(f"{p} against {t}, {how}"), String::new())
+                    };
+                    tried += 1
+                }
+            }
+        }
+    };
+    assert(100 < tried, "it was tried")
+}
+
+#[test]
+fn short_patterns_match_what_they_say() with Alloc, Panic {
+    agree(1, 0, 1, 2);
+    agree(2, 1, 3, 2)
+}
+
+#[test]
+fn three_pieces() with Alloc, Panic {
+    agree(3, 4, 17, 3)
+}
+
+#[test]
+fn four_pieces() with Alloc, Panic {
+    agree(4, 100, 211, 3)
+}
+
+fn made(p: &[u8]) -> Pattern with Alloc, Panic {
+    let r: Result<Pattern, PatternError> = Pattern::new(p);
+    r.expect("a pattern")
+}
+
+// Ten stars over eighty letters, stopped by a separator, a leading dot or the end: tried once a place.
+#[test]
+fn a_hostile_text_costs_its_length() with Alloc, Panic {
+    let t: Buf<u8> = Buf::new();
+    t.resize(80, b'a');
+    let literal = MatchOptions {
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    };
+    let dots = MatchOptions { require_literal_leading_dot: true };
+    let p = made(b"*a*a*a*a*a*a*a*a*a*b");
+    assert(!p.matches(&t), "no b");
+    t.extend_from_slice(b"/.b");
+    assert(p.matches(&t), "a b at the end");
+    assert(!p.matches_with(&t, literal), "not past the separator");
+    assert(!p.matches_with(&t, dots), "not past the dot");
+    // An earlier star still takes a longer part where a later one was stopped.
+    assert(made(b"*.*b").matches_with(b"a./.b", dots), "the second dot");
+    assert(made(b"**/*.x/**/y").matches_with(b"a.x/.x/y", literal), "the second name");
+}
+
+// As many `**` over as many components, a hidden one at the end.
+#[test]
+fn hostile_components_cost_their_number() with Alloc, Panic {
+    let (p, t): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    for _ in 0..10 { p.extend_from_slice(b"**/a/") };
+    p.extend_from_slice(b"**/b");
+    for _ in 0..30 { t.extend_from_slice(b"a/") };
+    t.extend_from_slice(b".b/b");
+    let o = MatchOptions { require_literal_leading_dot: true };
+    assert(!made(&p).matches_with(&t, o), "not past the hidden one");
+    assert(made(&p).matches(&t), "past it")
+}
+
+fn main() with Alloc, Panic {
+    let o = MatchOptions {};
+    assert_eq(made(b"**/a*").matches_with(b"b/ab", o), plain(b"**/a*", 0, b"b/ab", 0, o))
+}
+
+//> outcome: value ()
+//> trace:
