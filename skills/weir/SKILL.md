@@ -312,6 +312,7 @@ In a test:
 | many small writes to a socket, to a file | `std::io::WriteBuffer`, `std::fs::BufferedWriter` |
 | a file as text; one of a bounded size | `dir.read_to_string(p)`, `dir.read_all_within(p, max)` |
 | a file too large to hold | `std::fs::LineBlocks` |
+| a log several write; a file with permissions; one writer at a time | `dir.append(p)`, `dir.create_with(p, Create { permissions: Permissions::from_mode(0o600) })`, `std::filelock::lock(f.fd(), Exclusive, until)` |
 | a tree walked, removed; a directory for the time of a function | `std::fs::Walk`, `dir.remove_dir_all(p)`, `std::tempdir::TempDir::new(dir)` |
 | time | `std::time::{Clock, Duration, Instant, sleep}` |
 | logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard`; named values for a program to read, `info_with("served", &[field("status", n), text("path", p)])` |
