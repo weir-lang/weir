@@ -476,6 +476,16 @@ fn decode_at(b: &[u8], i: usize) -> Option<(char, usize)> {
     Some((unsafe { char::from_u32_unchecked(c) }, w))
 }
 
+// `decode_at` where the lead byte at `i`, `b0`, is not ASCII: what the iterators call past their own
+// test for ASCII, which is small enough for a loop over the characters to take in.
+fn decode_multi(b: &[u8], i: usize, b0: u32) -> (u32, usize) {
+    let c = cont_bits(b, i +% 1);
+    if b0 < 224 { return ((b0 & 31) << 6 | c, 2) };
+    let c = c << 6 | cont_bits(b, i +% 2);
+    if b0 < 240 { return ((b0 & 15) << 12 | c, 3) };
+    ((b0 & 7) << 18 | c << 6 | cont_bits(b, i +% 3), 4)
+}
+
 // Writes the UTF-8 encoding of scalar value `c` right-aligned in `e`, its last byte at 3, and
 // answers where its lead byte is (3 for ASCII, 0 for four bytes).
 fn encode_tail(c: u32, e: &mut [u8; 4]) -> usize {
@@ -509,9 +519,12 @@ impl Iterator for Chars {
     type Item = char;
 
     fn next(&mut self) -> Option<char> {
-        let (c, w) = decode_at(self.b, self.i)?;
-        self.i +%= w;
-        Some(c)
+        let (b, i) = (self.b, self.i);
+        if i >= b.len() { return None };
+        let b0 = u32::from(b[i]);
+        let (c, w) = if b0 < 128 { (b0, 1usize) } else { decode_multi(b, i, b0) };
+        self.i = i +% w;
+        Some(unsafe { char::from_u32_unchecked(c) })
     }
 }
 
@@ -525,10 +538,12 @@ impl Iterator for CharIndices {
     type Item = (usize, char);
 
     fn next(&mut self) -> Option<(usize, char)> {
-        let i = self.i;
-        let (c, w) = decode_at(self.b, i)?;
+        let (b, i) = (self.b, self.i);
+        if i >= b.len() { return None };
+        let b0 = u32::from(b[i]);
+        let (c, w) = if b0 < 128 { (b0, 1usize) } else { decode_multi(b, i, b0) };
         self.i = i +% w;
-        Some((i, c))
+        Some((i, unsafe { char::from_u32_unchecked(c) }))
     }
 }
 
@@ -827,20 +842,46 @@ impl<r> String in r {
     /// is appended whole, so an allocation that aborts leaves the text of a prefix of `b`.
     pub fn push_utf8_lossy(&mut self, b: &[u8]) with Alloc in r {
         let n = b.len();
+        if n == 0 { return };
+        // One character past ASCII.
+        if 2 <= n <= 4 && seq_at(b, 0) == n { return self.push_run(b) };
         self.bytes.reserve(n);
         let i = 0usize;
+        // A few bytes of ASCII, as a word is, cost less one by one.
+        while i < n && i < 8 && b[i] < 128 {
+            self.bytes.push(b[i]);
+            i += 1
+        };
         while i < n {
-            let w = seq_at(b, i);
+            // A run of whole characters is copied at once. It is read a character at a time until
+            // it is long enough to pay for a call of the vector check.
+            let from = i;
+            let w = 0usize;
+            while i < n {
+                w = seq_at(b, i);
+                if w == 0 { break };
+                i +%= w;
+                if 128 <= i -% from && i < n {
+                    i +%= utf8_prefix(&b[i..]);
+                    break
+                }
+            };
+            if from < i <= n { self.push_run(&b[from..i]) };
             if w == 0 {
                 self.push('\u{FFFD}');
-                i +%= subpart_at(b, i);
-            } else {
-                let e = i +% w;
-                for k in i..e {
-                    if k < n { self.bytes.push(b[k]) on_abort { self.unpush(k -% i) } }
-                };
-                i = e;
+                i +%= subpart_at(b, i)
             }
+        }
+    }
+
+    // `push_valid` of what is often a character or two, for which a call of the copy costs more.
+    fn push_run(&mut self, b: &[u8]) with Alloc in r {
+        match b {
+            [x, y, z] => self.push_valid(&[*x, *y, *z]),
+            [x] => self.bytes.push(*x),
+            [x, y] => self.push_valid(&[*x, *y]),
+            [x, y, z, t] => self.push_valid(&[*x, *y, *z, *t]),
+            _ => self.push_valid(b),
         }
     }
 
@@ -852,25 +893,18 @@ impl<r> String in r {
             self.bytes.push(c.wrap::<u8>());
         } else if c < 2048 {
             self.bytes.push((192 | c >> 6).wrap::<u8>());
-            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort { self.unpush(1) };
-        } else if c < 65536 {
-            self.bytes.push((224 | c >> 12).wrap::<u8>());
-            self.bytes.push((128 | c >> 6 & 63).wrap::<u8>()) on_abort { self.unpush(1) };
-            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort { self.unpush(2) };
-        } else {
-            self.bytes.push((240 | c >> 18).wrap::<u8>());
-            self.bytes.push((128 | c >> 12 & 63).wrap::<u8>()) on_abort { self.unpush(1) };
-            self.bytes.push((128 | c >> 6 & 63).wrap::<u8>()) on_abort { self.unpush(2) };
-            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort { self.unpush(3) };
-        }
-    }
-
-    // Drops the last `k` bytes, at most three: the part of a character an aborted `push` wrote.
-    fn unpush(&mut self, k: usize) {
-        for _ in 0..3 {
-            if k > 0 {
+            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort {
                 let _ = self.bytes.pop();
-                k -%= 1
+            };
+        } else {
+            // An array of each length, so that its copy is a store and no call.
+            let (x, y, z) = (c >> 12 & 63, c >> 6 & 63, c & 63);
+            let (y, z) = ((128 | y).wrap::<u8>(), (128 | z).wrap::<u8>());
+            if c < 65536 {
+                self.bytes.extend_from_slice(&[(224 | x).wrap::<u8>(), y, z])
+            } else {
+                let lead = (240 | c >> 18).wrap::<u8>();
+                self.bytes.extend_from_slice(&[lead, (128 | x).wrap::<u8>(), y, z])
             }
         }
     }
@@ -1086,7 +1120,17 @@ impl<r> String in r {
     /// one allocation of its length first, more where a mapping grows the text.
     pub fn to_lowercase(&self) -> String in r with Alloc in r {
         let out: String in r = String::with_capacity(self.bytes.len());
-        for c in self.chars() { for d in to_lowercase(c) { out.push(d) } };
+        let b = self.as_bytes();
+        let i = 0usize;
+        // All of a text that is ASCII.
+        while i < b.len() && b[i] < 128 {
+            out.bytes.push(ascii_lower(b[i]));
+            i += 1
+        };
+        while let Some((c, w)) = decode_at(b, i) {
+            for d in to_lowercase(c) { out.push(d) };
+            i +%= w
+        };
         out
     }
 
@@ -1094,7 +1138,16 @@ impl<r> String in r {
     /// (Rust's `str::to_uppercase`): `ß` becomes `SS`.
     pub fn to_uppercase(&self) -> String in r with Alloc in r {
         let out: String in r = String::with_capacity(self.bytes.len());
-        for c in self.chars() { for d in to_uppercase(c) { out.push(d) } };
+        let b = self.as_bytes();
+        let i = 0usize;
+        while i < b.len() && b[i] < 128 {
+            out.bytes.push(ascii_upper(b[i]));
+            i += 1
+        };
+        while let Some((c, w)) = decode_at(b, i) {
+            for d in to_uppercase(c) { out.push(d) };
+            i +%= w
+        };
         out
     }
 
