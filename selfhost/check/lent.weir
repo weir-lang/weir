@@ -1027,8 +1027,8 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             let hs = r.of(v);
             used(cx, r, Who::Arg(0), &hs, line);
             let of = r.live(v);
-            let m = r.u.with_elements(&of);
-            let holds = r.u.contents(&m);
+            let m = r.u.reach(&of);
+            let holds = r.u.contents_apart(&m);
             holds.difference_with(&r.u.above(&holds));
             let of = into::referent(cx, cx.here.trace.val(v).0);
             let of = if let Some(Ty::Mutex(u)) = of.map(|t| cx.ty(t)) { Some(u) } else { None };
@@ -1373,7 +1373,7 @@ fn hands_code(cx: &Cx, at: u32) -> Bool with Panic {
 
 // Whether what `from` comes to holds one that a write ended.
 fn is_lost(r: &Run, from: &[Held]) -> Bool with Alloc, Panic {
-    r.u.web.whole(&r.u.now, from).iter().any(|h| {
+    r.u.web.whole_apart(&r.u.now, from).iter().any(|h| {
         h.end != LIVE && !(r.u.web.end_of(h.end).how is How::Moved)
     })
 }
@@ -1450,7 +1450,7 @@ fn origins(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, borrow: Bool) -> Buf<Hel
     if own_field(cx, p.root).is_some() { out.push(Held { of: r.dep(What::Own), end: LIVE }) };
     // Past a second borrow it is of what lies among the elements that the first one leads to.
     let past = rows(&cx.here.trace.steps, p.steps).iter().filter(|s| s is Star | Frozen).count();
-    let all = if past > 1 { r.u.whole(&of) } else { r.u.web.whole(&r.u.now, &of) };
+    let all = if past > 1 { r.u.whole(&of) } else { r.u.web.whole_apart(&r.u.now, &of) };
     for h in &all { if !out.contains(h) { out.push(*h) } };
     out
 }
@@ -1735,7 +1735,7 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
             let d = r.dep(What::Behind(number(k)));
             there.union_with(&r.u.live(d));
         };
-        for d in &r.u.with_elements(&r.u.reach(&there)) {
+        for d in &r.u.reach(&there) {
             let of = match r.u.web.what(d) {
                 Slot(x) => LocalId(x),
                 Behind(k) => r.u.stands[k].of,
@@ -1765,7 +1765,7 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
 fn guards(cx: &mut Cx, r: &mut Run, l: LocalId, at: usize, line: u32, there: Bool) with Checking {
     if there && cx.here.trace.on_aborts.is_empty() { return };
     let d = r.dep(slot(l));
-    for h in &r.u.web.whole(&r.u.now, &r.u.of(d)) {
+    for h in &r.u.web.whole_apart(&r.u.now, &r.u.of(d)) {
         if h.end == LIVE { continue };
         let e = r.u.web.end_of(h.end);
         if !(e.how is How::Written) { continue };
@@ -1890,7 +1890,7 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         // A write through what holds a loan it ends uses that loan (R-Loan clause 22).
         // What ended in the place itself is replaced.
         let own = r.u.of(root);
-        for h in &r.u.web.whole(&r.u.now, &own) {
+        for h in &r.u.web.whole_apart(&r.u.now, &own) {
             if h.end != LIVE && r.u.web.end_of(h.end).row == e.row && !own.contains(h) {
                 own.push(*h)
             }
@@ -2180,8 +2180,9 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
     r.u.web.clears(&mut r.u.now, lent);
     let e = End { how: How::Moved, row, line };
     for d in &over { r.u.web.ends(&mut r.u.now, d, e, &BitSet::new()) };
+    // The mutex, or the storage of the elements that it is one of.
     let m = r.live(of.mutex);
-    let m = r.u.with_elements(&m);
+    for d in &m.clone() { for h in r.u.web.around(d) { m.insert(h.of) } };
     let t = into::referent(cx, cx.here.trace.val(of.mutex).0) ?? return;
     let into: BitSet<Dep> = BitSet::new();
     for d in &m {
