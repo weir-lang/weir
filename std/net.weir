@@ -520,15 +520,20 @@ pub handler Evented(
     fn waker() {
         slot_new(self.s)
     }
+    // Ends in a cancelled scope as `Pool`'s does, its key given back.
     once fn park(w: Waker) cont k {
-        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+        if slot_group_cancelled(self.s) {
+            slot_submit(self.s, w, k, op_timeout(0))
+        } else if self.stopped.load(SeqCst) {
             cancel k
         } else {
             slot_park(self.s, w, k)
         }
     }
     once fn park_timeout(w: Waker, d: Duration) cont k {
-        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+        if slot_group_cancelled(self.s) {
+            slot_submit(self.s, w, k, op_park_timeout(0))
+        } else if self.stopped.load(SeqCst) {
             cancel k
         } else {
             slot_submit(self.s, w, k, op_park_timeout(d.as_nanos()))
@@ -866,9 +871,10 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
     fn waker() {
         slot_new(self.s)
     }
+    // Ends in a cancelled scope as `Pool`'s does, its key given back.
     once fn park(w: Waker) cont k {
         if slot_group_cancelled(self.s) {
-            cancel k
+            slot_submit(self.s, w, k, op_timeout(0))
         } else if self.stopped.load(SeqCst) {
             let x = slot_new(self.s);
             slot_park(self.s, x, k)
@@ -877,7 +883,9 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
         }
     }
     once fn park_timeout(w: Waker, d: Duration) cont k {
-        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+        if slot_group_cancelled(self.s) {
+            slot_submit(self.s, w, k, op_park_timeout(0))
+        } else if self.stopped.load(SeqCst) {
             cancel k
         } else {
             slot_submit(self.s, w, k, op_park_timeout(d.as_nanos()))

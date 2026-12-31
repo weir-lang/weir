@@ -394,11 +394,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Some(TimerEnd::Due | TimerEnd::Woken(_)) => false,
             None => e.once && e.cancel,
         };
-        // A sleep's completion carries nothing a cancel would lose, so the request wins.
-        let cancelled = requested
-            && (!enabled
-                || e.op == DeviceOp::Timeout
-                || (!e.loopback && self.choose(Choice::DeviceCancel)));
+        // The end of a sleep, or of a timed park nobody woke, carries nothing a cancel would lose,
+        // so the request wins.
+        let idle = e.op == DeviceOp::Timeout
+            || matches!(timer, Some(TimerEnd::Due | TimerEnd::DueOrCancelled));
+        let cancelled =
+            requested && (!enabled || idle || (!e.loopback && self.choose(Choice::DeviceCancel)));
         let fault = match finish {
             _ if cancelled => None,
             Finish::Fail(errno) => e.op.fault().and(Some(errno)),
@@ -456,7 +457,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             state: ContState::Fresh(vec![K::Complete {
                 k: e.k,
                 v: done,
-                sleep: e.once && e.op == DeviceOp::Timeout,
+                sleep: e.once && idle,
             }]),
             inst,
             clock: Vec::new(),
