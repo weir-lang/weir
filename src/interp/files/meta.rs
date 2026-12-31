@@ -165,18 +165,21 @@ pub(in crate::interp) struct Meta {
     accessed: i64,
     changed: i64,
     modified: i64,
+    /// Its permissions, as whoever made it asked for them.
+    mode: u32,
     host: Option<Box<Stat>>,
 }
 
 impl Meta {
-    /// A node made at `now` with inode number `ino`: all four times `now`.
-    pub(super) fn made(ino: u64, now: i64) -> Meta {
+    /// A node made at `now` with inode number `ino` and permissions `mode`: all four times `now`.
+    pub(super) fn made(ino: u64, now: i64, mode: u32) -> Meta {
         Meta {
             ino,
             born: now,
             accessed: now,
             changed: now,
             modified: now,
+            mode,
             host: None,
         }
     }
@@ -189,6 +192,7 @@ impl Meta {
             accessed: s.times[0],
             changed: s.times[2],
             modified: s.times[1],
+            mode: s.mode & 0o7777,
             host: Some(Box::new(s)),
         }
     }
@@ -199,8 +203,8 @@ impl Meta {
         self.touch(now);
     }
 
-    /// The run changed the node's status at `now`, not its contents: a name of it removed or
-    /// moved (Linux stamps the inode's change time at `unlink` and `rename`).
+    /// The run changed the node's status at `now`, not its contents: a name of it made, removed or
+    /// moved (Linux stamps the inode's change time at `link`, `unlink` and `rename`).
     fn touch(&mut self, now: i64) {
         self.changed = now;
         self.host = None;
@@ -211,11 +215,12 @@ impl Meta {
 pub(in crate::interp) const FIRST_INO: u64 = 2;
 
 impl<'a, 'p, 't> M<'a, 'p, 't> {
-    /// A fresh inode number for a node the run makes now, and the wall clock now.
-    pub(super) fn new_meta(&mut self) -> Meta {
+    /// A fresh inode number for a node the run makes now with permissions `mode`, and the wall
+    /// clock now.
+    pub(super) fn new_meta(&mut self, mode: u32) -> Meta {
         let ino = self.inodes[0];
         self.inodes[0] = ino + 1;
-        Meta::made(ino, self.wall_clock())
+        Meta::made(ino, self.wall_clock(), mode)
     }
 
     /// Simulated node `n`'s kind byte in a listing: its record's type, read without the rest.
@@ -252,16 +257,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Simulated node `n`'s record: the host's while the overlay keeps it, else the
-    /// simulation's, as files and directories are made under §11.13's fixed modes, no umask. A
+    /// simulation's, with the permissions it was made with, no umask. A
     /// node no name links any more counts no link, as Linux's open but unlinked inode.
     fn record(&self, n: usize) -> Stat {
         let (meta, kind, size, nlink) = match &self.files[n] {
             FsNode::File {
-                bytes,
-                meta,
-                linked,
-                ..
-            } => (meta, FileKind::File, bytes.len(), usize::from(*linked)),
+                bytes, meta, links, ..
+            } => (meta, FileKind::File, bytes.len(), *links),
             FsNode::Dir {
                 names,
                 meta,
@@ -274,19 +276,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let links = if *linked { 2 + subdirs } else { 0 };
                 (meta, FileKind::Dir, 0, links)
             }
-            FsNode::Link { target, meta } => (meta, FileKind::Link, target.len(), 1),
+            FsNode::Link {
+                target,
+                links,
+                meta,
+            } => (meta, FileKind::Link, target.len(), *links),
         };
         if let Some(h) = &meta.host {
             return (**h).clone();
         }
-        let perm = match kind {
-            FileKind::Dir => 0o755,
-            FileKind::Link => 0o777,
-            _ => 0o644,
-        };
         let size = size as u64;
         Stat {
-            mode: kind.mode() | perm,
+            mode: kind.mode() | meta.mode,
             nlink: u32::try_from(nlink).unwrap_or(u32::MAX),
             uid: 0,
             gid: 0,
@@ -454,13 +455,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if s.slash {
             return Err(ENOENT);
         }
-        let meta = self.new_meta();
-        let n = self.files.push(FsNode::Link { target, meta });
-        if let FsNode::Dir { names, .. } = &mut self.files[p] {
-            names.insert(s.last.to_vec(), n);
-        }
-        self.stamp(p);
-        self.note_names(vec![(p, s.last.to_vec(), None)], None);
+        let meta = self.new_meta(0o777);
+        let n = self.files.push(FsNode::Link {
+            target,
+            links: 1,
+            meta,
+        });
+        self.enter(p, s.last.to_vec(), n);
         Ok(())
     }
 }

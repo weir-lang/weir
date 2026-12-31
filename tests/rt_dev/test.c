@@ -238,6 +238,14 @@ static void link_checks(int dfd, int64_t ffd, int64_t sock) {
   submit(0, 73, &fs);
   FS_ERR(wait_key(0, 73), ERANGE, "fstat into 127 bytes");
   FS_OK(fs_op(74, WEIR_DEV_REMOVEAT, dfd, "lnk", NULL, 0), "removeat lnk");
+  /* What no file is has neither a length to set nor a lock, whatever the kernel's calls say. */
+  FS_ERR(fs_op(75, WEIR_DEV_LOCK, sock, NULL, NULL, 1), EINVAL, "lock a socket");
+  FS_ERR(fs_op(76, WEIR_DEV_SET_SIZE, sock, NULL, NULL, 1), EINVAL, "set_size of a socket");
+  WeirDevOp sz = op_of(WEIR_DEV_SET_SIZE);
+  sz.fd = sock;
+  sz.x = sz.y = 1;
+  submit(0, 77, &sz);
+  FS_ERR(wait_key(0, 77), EINVAL, "reserve for a socket");
   /* SHUTDOWN and SOCKNAME (systems.md §27.2, §27.7) as blocking calls: their operand domain, the
    * record of a connected socket's own address, ERANGE, ENOTSOCK on a directory. */
   WeirDevOp sh = op_of(WEIR_DEV_SHUTDOWN);

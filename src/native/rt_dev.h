@@ -337,17 +337,15 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
     if (weir_dev_addr_port(addr) == 0) return EINVAL;
     return x == INT64_MAX ? 0 : ENOSYS;
   case WEIR_DEV_OPENAT:
-    if (!weir_dev_open_flags_ok(x) || (y & ~(int64_t)WEIR_DEV_MODES)) return EINVAL;
-    return x & (WEIR_DEV_O_APPEND | WEIR_DEV_O_NOFOLLOW) || y != 0644 ? ENOSYS : 0;
+    return !weir_dev_open_flags_ok(x) || (y & ~(int64_t)WEIR_DEV_MODES) ? EINVAL : 0;
   case WEIR_DEV_MKDIRAT:
-    if (x & ~(int64_t)WEIR_DEV_MODES) return EINVAL;
-    return x != 0755 ? ENOSYS : 0;
+    return x & ~(int64_t)WEIR_DEV_MODES ? EINVAL : 0;
   case WEIR_DEV_RENAMEAT:
-    if (x < WEIR_DEV_RENAME_REPLACE || x > WEIR_DEV_RENAME_EXCHANGE) return EINVAL;
-    return x ? ENOSYS : 0;
-  case WEIR_DEV_LINKAT:
+    return x < WEIR_DEV_RENAME_REPLACE || x > WEIR_DEV_RENAME_EXCHANGE ? EINVAL : 0;
   case WEIR_DEV_SET_SIZE:
+    return x < 0 || y < 0 || y > 1 ? EINVAL : 0;
   case WEIR_DEV_LOCK:
+    return x < WEIR_DEV_LOCK_NONE || x > WEIR_DEV_LOCK_EXCLUSIVE ? EINVAL : 0;
   case WEIR_DEV_BIND:
   case WEIR_DEV_SEND_TO:
   case WEIR_DEV_RECV_FROM:

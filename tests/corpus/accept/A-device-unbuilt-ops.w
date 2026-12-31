@@ -1,6 +1,7 @@
-// corpus.md §5.R.8 A-device-unbuilt-ops ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: a wait with a deadline, an IPv6 address record, a listen that shares its port, a new way to open, make, or rename a file. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags, a mode past `0o777`
+// corpus.md §5.R.8 A-device-unbuilt-ops ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: a wait with a deadline, an IPv6 address record, a listen that shares its port. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
 // World: the simulated network and tree.
 //~ OUTCOME value 0
+//~ TRACE
 fn made[sy: Sys](r: Result<Fd, Int>) -> Int {
     match r { Ok(f) => { sys_run[sy](op_close(f)); 0 }, Err(e) => e }
 }
@@ -15,17 +16,6 @@ fn main[sy: Sys]() -> Int {
     let c: Array[24] u8 = array_repeat(0u8, 24);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            check(done(sys_run[sy](op_linkat(&d, b"f", b"g"))), 38, "linkat");
-            check(done(sys_run[sy](op_set_size(&d, 1, 0))), 38, "set_size");
-            check(done(sys_run[sy](op_lock(&d, 1))), 38, "lock");
-            check(made[sy](sys_run[sy](op_openat(&d, b"f", 134, 0o644))), 38, "openat append");
-            check(made[sy](sys_run[sy](op_openat(&d, b"f", 257, 0o644))), 38, "openat nofollow");
-            check(made[sy](sys_run[sy](op_openat(&d, b"f", 6, 0o600))), 38, "openat mode");
-            check(made[sy](sys_run[sy](op_openat(&d, b"f", 6, 0o1000))), 22, "openat mode domain");
-            check(done(sys_run[sy](op_mkdirat(&d, b"d", 0o700))), 38, "mkdirat mode");
-            check(done(sys_run[sy](op_mkdirat(&d, b"d", 0o1000))), 22, "mkdirat mode domain");
-            check(done(sys_run[sy](op_renameat(&d, b"f", b"g", 1))), 38, "renameat how");
-            check(done(sys_run[sy](op_renameat(&d, b"f", b"g", 3))), 22, "renameat how domain");
             check(made[sy](sys_run[sy](op_bind(four, 0))), 38, "bind");
             check(count(sys_run[sy](op_send_to(&d, b"x", four, none))), 38, "send_to");
             check(count(sys_run[sy](op_recv_from(&d, array_view_mut(&mut b), array_view_mut(&mut c), none))), 38, "recv_from");
