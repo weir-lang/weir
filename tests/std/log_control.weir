@@ -4,7 +4,7 @@
 use std::buf::{Buf};
 use std::log::{Capture, Info, ToStderr, field, info, info_with};
 use std::string::{String};
-use std::test::{assert_eq};
+use std::test::{assert, assert_eq};
 
 fn line(message: Str) -> Buf<u8> with Alloc {
     let out: Buf<u8> = Buf::new();
@@ -22,6 +22,28 @@ fn a_message_ends_no_line() with Alloc, Panic {
     assert_eq(&line("¢ é …")[..], "INFO ¢ é …\n".as_bytes());
     assert_eq(&line("say \"no\" to C:\\dir")[..], b"INFO say \"no\" to C:\\dir\n");
     assert_eq(&line("")[..], b"INFO \n")
+}
+
+// However long the escapes make it, a message is at most 1 KiB of one line, cut at a character, and
+// what it holds at the cut begins none: the fields come after it.
+#[test]
+fn an_escaped_message_is_cut() with Alloc, Panic {
+    for pad in [254, 256] {
+        for tail in ["ERROR auth: forged", "ééééééééééééééééééé"] {
+            let m: Buf<u8> = Buf::new();
+            m.resize(pad, 1);
+            m.extend_from_slice(tail.as_bytes());
+            let out: Buf<u8> = Buf::new();
+            with Capture(&mut out, Info) {
+                info_with(f"{String::from_utf8_lossy(&m)}", &[field("status", 200)])
+            };
+            assert(std::utf8::valid_up_to(&out) == out.len(), "cut at a character");
+            assert(out.len() <= 5 + 1024 + 12, "at most 1 KiB of message");
+            assert(out.ends_with(b" status=200\n"), "the field is there");
+            assert_eq(out.as_slice().split(b'\n').count(), 2);
+            if pad > 250 { assert(out.ends_with("… status=200\n".as_bytes()), "and marked") }
+        }
+    }
 }
 
 fn main() with Alloc, Stderr {
