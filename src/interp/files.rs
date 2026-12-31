@@ -29,7 +29,7 @@ use meta::{Meta, host_stat};
 
 pub(super) const ENOENT: i64 = 2;
 pub(super) const EBADF: i64 = 9;
-const EPERM: i64 = 1;
+pub(super) const EPERM: i64 = 1;
 pub(super) const EAGAIN: i64 = 11;
 const EEXIST: i64 = 17;
 const EOPNOTSUPP: i64 = 95;
@@ -430,7 +430,7 @@ impl Desc {
 }
 
 /// Where a directory descriptor's paths resolve.
-enum DirRef {
+pub(super) enum DirRef {
     Sim(usize),
     Host(PathBuf),
 }
@@ -559,7 +559,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Where the directory operand `v` resolves its paths; `ENOTDIR` for any other descriptor.
-    fn dir_arg(&self, v: &Value<'p>) -> R<Result<DirRef, i64>> {
+    pub(super) fn dir_arg(&self, v: &Value<'p>) -> R<Result<DirRef, i64>> {
         let f = self.fd_of(v)?;
         Ok(match &self.fds[f] {
             Desc::Dir { node, .. } => Ok(DirRef::Sim(*node)),
@@ -778,6 +778,20 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         match self.fs_resolve(dir, parts, true, false)? {
             Walked::At(n) => Ok(n),
             Walked::Absent(..) | Walked::AbsentDir => Err(ENOENT),
+        }
+    }
+
+    /// The program `name` of the simulated system's own directory, `bin` at the tree's root, opened.
+    pub(super) fn sim_program(&mut self, name: &[u8]) -> Result<usize, i64> {
+        let n = self.fs_walk(0, &[b"bin", name])?;
+        self.load_file(n, false)?;
+        let runs = self.permissions(n) & 0o111 != 0;
+        match &mut self.files[n] {
+            FsNode::File { opens, .. } if runs => {
+                *opens += 1;
+                Ok(n)
+            }
+            _ => Err(super::child::EACCES),
         }
     }
 
@@ -1365,6 +1379,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)),
             Desc::Dir { .. } | Desc::HostDir(_) => Err(EISDIR),
             Desc::Listener(_) | Desc::Conn(_) => Err(ESPIPE),
+            Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => Err(ESPIPE),
+            Desc::Search(_) => Err(ESPIPE),
             Desc::Closed => return ill("a size of a closed descriptor"),
         };
         Ok(n.map(bytes::usize_val))
@@ -1602,6 +1618,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(EISDIR)),
             Desc::Closed => return ill("a lock of a closed descriptor"),
             Desc::Listener(_) | Desc::Conn(_) => return Ok(Err(EINVAL)),
+            Desc::Child(..)
+            | Desc::Proc(_)
+            | Desc::HostChild(_)
+            | Desc::HostPipe(_)
+            | Desc::Search(_) => return Ok(Err(EINVAL)),
         };
         let refused = (self.fds.iter().enumerate()).any(|(i, d)| {
             i != f

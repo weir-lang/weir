@@ -13,8 +13,8 @@ use std::num::{};
 use rt::block::{block_giving, block_on, deadlock, device_turn, is_woken, may_be_chosen, pump_idle};
 use rt::block::{gives_way, is_turn_due, turn_beside};
 use rt::due::{keep_no_more, keep_on, note, take, tell};
-use rt::flight::{How, complete, each_loopback, is_all_simulated, is_cancelled, is_faultable, list};
-use rt::flight::{reap_listed, submit_loose, take_loopback, wake_reapers};
+use rt::flight::{How, complete, each_loopback, each_timed, is_all_simulated, is_cancelled, is_faultable};
+use rt::flight::{list, reap_listed, submit_loose, take_loopback, until_of, wake_reapers};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::group::{};
 use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, SEND, TIMEOUT, WRITE_AT, Working, is_timer};
@@ -834,7 +834,7 @@ fn complete_at(t: usize, n: i64, how: How) -> i64 with Working {
     let t = table(t);
     if *in_par() != 0 { my_shard(t).get().none_inflight = -1 };
     enter();
-    let i = take_loopback(t, n);
+    let i = take_loopback(t, n, how is How::End(_));
     if let Some(i) = i { complete(t, i, how) };
     leave();
     if i.is_some() { 1 } else { 0 }
@@ -863,18 +863,33 @@ export "C" fn weir_rt_slot_bytes_at(t: usize, n: i64) -> i64 with Futex, Host {
     })
 }
 
-// The waits in flight that have a deadline: no simulated one has yet, so there is none to count, to
-// ask or to end.
-export "C" fn weir_rt_slot_timed(_t: usize) -> i64 {
-    0
+// How many of the waits in flight have a deadline, able to complete or not.
+export "C" fn weir_rt_slot_timed(t: usize) -> i64 with Futex {
+    let n = 0i64;
+    enter();
+    each_timed(table(t), |_, _| {
+        n +%= 1;
+        true
+    });
+    leave();
+    n
 }
 
-export "C" fn weir_rt_slot_until_at(_t: usize, _n: i64) -> i64 {
-    i64::MAX
+// The deadline of the `n`th of those, as its op was given it.
+export "C" fn weir_rt_slot_until_at(t: usize, n: i64) -> i64 with Futex {
+    let until = i64::MAX;
+    enter();
+    each_timed(table(t), |i, p| {
+        if i == n { until = until_of(p) };
+        i < n
+    });
+    leave();
+    until
 }
 
-export "C" fn weir_rt_slot_end_at(_t: usize, _n: i64, _e: i64) -> i64 {
-    0
+// Ends it with error `e`, having moved nothing.
+export "C" fn weir_rt_slot_end_at(t: usize, n: i64, e: i64) -> i64 with Working {
+    complete_at(t, n, How::End(e))
 }
 
 // The label of the `n`th, or of the socket its op reaches (`peer`), -1 where it reaches none.

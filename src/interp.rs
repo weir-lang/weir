@@ -67,6 +67,7 @@ mod arith;
 mod array;
 mod builtin;
 mod bytes;
+mod child;
 mod constant;
 mod desc;
 mod device;
@@ -104,7 +105,7 @@ mod weak;
 use crate::coins::Space;
 pub(crate) use constant::eval_const;
 use desc::{Desc, Finish, InFlight, OpenFile};
-use device::{SysCall, device_operand};
+use device::{Blocked, SysCall, device_operand};
 use drop::{DropCaps, RcDrop, SelfField, destroy_caps};
 use env::*;
 pub use explain::{Deviation, Explained};
@@ -1316,6 +1317,8 @@ enum Mode<'p> {
     Ret(Value<'p>),
     Unwind(Box<Unwind<'p>>),
     Exit(Box<Exit<'p>>),
+    /// A device call that blocked, its operands evaluated: it is tried again as it stands.
+    Again(Box<Blocked<'p>>),
 }
 
 // Every turn moves a step's result and pushes or pops a frame: past 96 bytes a frame's moves
@@ -1458,8 +1461,8 @@ struct M<'a, 'p, 't> {
     /// Simulated threads; `sims[cur_sim]` is the running one, whose stack is `k`.
     sims: Tracked<Sim<'p>>,
     cur_sim: usize,
-    /// The sleeping thread `load` resumed at its deadline, and that deadline: its re-evaluated
-    /// `op_timeout` completes (`timer_pending`).
+    /// The sleeping thread `load` resumed at its deadline, and that deadline: its device call,
+    /// tried again, completes (`waits`).
     woke: Option<(usize, i64)>,
     groups: Tracked<ParGroup>,
     /// The simulated device's descriptors; a `Value::Fd` indexes them.
@@ -1478,9 +1481,9 @@ struct M<'a, 'p, 't> {
     op_by: i64,
     /// The simulated device's clock (`op_now`), one element: the latest deadline of the timers
     /// completed so far on this path, so a path's clock is its own timer history; sleepers'
-    /// deadlines count from it too (`SimState::Sleep`).
+    /// deadlines count from it too (`SimState::sleeps`).
     device_clock: Tracked<i64>,
-    /// How many simulated threads sleep out a deadline (`SimState::Sleep`), one element: a reap
+    /// How many simulated threads sleep out a deadline (`SimState::sleeps`), one element: a reap
     /// reads it before it orders its timers against their deadlines (`M::next_wake`).
     sleepers: Tracked<usize>,
     /// Which order this path's device completes enabled entries in, one element: `None` until
@@ -2165,6 +2168,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     None => return ill(format!("`{}` outside any enclosing target", x.name())),
                     Some(f) => self.exit(f, x)?,
                 },
+                Mode::Again(b) => {
+                    self.tick()?;
+                    self.span = b.call.span;
+                    self.cur_expr = Some(b.call);
+                    self.sys_wait(*b)?
+                }
             };
             // Most turns owe nothing: the owed frees are read, not taken (a copy and a store).
             if self.owing.is_some()
@@ -3789,13 +3798,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
             Then::Sys(op, e, SysCall::Run) => {
                 self.cur_expr = Some(e);
-                self.sys_run(op, vals.into_vec(), &env)
+                self.sys_wait(Blocked::new(e, op, vals.into_vec(), None))
             }
             Then::Sys(op, _, SysCall::Try) => self.sys_try(op, vals.into_vec()),
             Then::Sys(op, e, SysCall::In(table)) => {
                 self.cur_expr = Some(e);
                 let t = self.table_at(table, &env)?;
-                self.sys_run_in(t, op, vals.into_vec(), &env)
+                self.sys_wait(Blocked::new(e, op, vals.into_vec(), Some(t)))
             }
         }
     }

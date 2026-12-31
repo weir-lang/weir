@@ -35,8 +35,8 @@
 //! family's length, 8 or 24 bytes, and what follows is not read; one that is no such record is
 //! `EINVAL`.
 //!
-//! `ENOSYS` (38) answers what no device does yet: a deadline, an IPv6 record, [`SHARE_PORT`],
-//! `op_bind`, `op_send_to`, `op_recv_from`, `op_set_option`, `op_get_option` and `op_resolve`.
+//! `ENOSYS` (38) answers what no device does yet: an IPv6 record, [`SHARE_PORT`], `op_bind`,
+//! `op_send_to`, `op_recv_from`, `op_set_option`, `op_get_option` and `op_resolve`.
 //!
 //! `disk_unsynced`, `disk_settle` and `disk_lose` read and settle what the simulated disk has not
 //! made durable, as a crash or a failed sync would leave it (R-Device clause 13); they take
@@ -44,7 +44,9 @@
 
 /// No deadline, as the `until` of an op that waits. Another `until` is the instant of
 /// [`op_now`]'s clock at which the wait ends with `Err(110)` (`ETIMEDOUT`), nothing transferred;
-/// an op that can complete by then does, whatever its `until`, so 0 tries once.
+/// an op that can complete by then does, whatever its `until`, so 0 tries once. What came too late
+/// is there for the next op: no byte and no connection is lost to a deadline. The wait may end a
+/// little after its instant, and never before it; on epoll and kqueue, up to a millisecond after.
 pub const NO_DEADLINE: Int = Int::MAX;
 
 /// Of [`op_openat`]'s flags: to read.
@@ -96,9 +98,22 @@ pub const OPTION_SEND_BUFFER: Int = 4;
 /// 1 lets a UDP socket send to a broadcast address.
 pub const OPTION_BROADCAST: Int = 5;
 
-/// A raw descriptor: a socket, a listener, an open file or a directory, made only by an op's
-/// completion (`op_accept`, `op_listen`, `op_connect`, `op_bind`, `op_openat`, `op_cwd`,
-/// `op_preopen`).
+/// Of [`op_spawn`]'s record, a stream of the child: the one this process has.
+pub const STREAM_INHERIT: u8 = 0;
+/// Empty to read, and dropped when written (`/dev/null`).
+pub const STREAM_NULL: u8 = 1;
+/// A pipe, whose other end the child descriptor holds.
+pub const STREAM_PIPE: u8 = 2;
+/// The input alone: the bytes at the record's end, as a file the child reads from its start.
+pub const STREAM_BYTES: u8 = 3;
+/// Of [`op_spawn`]'s flags: the child leads a process group of its own, which [`op_kill`] and the
+/// close reach whole, and which a terminal's signals do not.
+pub const SPAWN_GROUP: u8 = 1;
+
+/// A raw descriptor: a socket, a listener, an open file, a directory, a child process or its pipe,
+/// made only by an op's completion (`op_accept`, `op_listen`, `op_connect`, `op_bind`,
+/// `op_openat`, `op_cwd`, `op_preopen`, `op_spawn`, `op_child_pipe`, `op_search_path`,
+/// `op_find_program`).
 ///
 /// `Fd` is `linear` and not `copy`: it is closed explicitly by `op_close`, which consumes it and
 /// answers the close's error, and a path that loses one is rejected rather than closing it behind
@@ -163,6 +178,19 @@ pub fn sys_run_in<T, U>(t: &mut Slots<U, once>, op: T) -> Option<T> with Sys;
 /// may be short of `b`'s length; under `weir explore` the `device-short` choice makes it so, and
 /// `device-fault` fails it with `Err(104)` (`ECONNRESET`). Runners: `sys_run`, `sys_try`,
 /// `sys_run_in`, `slot_submit` (R-Device clause 9). `recv(2)`.
+///
+/// Of a child's pipe ([`op_child_pipe`]) it is `read(2)`: 0 once every process that had the other
+/// end closed it.
+///
+/// Of a child descriptor ([`op_spawn`]) it answers what came next of the child, a record whose
+/// first byte is its kind and whose length is the count: 1 the bytes after it are the child's
+/// output, 2 its errors, from a pipe nobody took; 0 the child ended, and two bytes, little-endian,
+/// are its status, 0 to 255 what it exited with, else 256 and the signal that killed it, and 128
+/// more where it left a core. The end comes after all the pipes held as the child ended, and every
+/// later receive answers it again; what a process the child left behind writes after that is not
+/// read, so none holds the end back. A `b` under three bytes is `EINVAL`. From `until` on, one that
+/// runs answers `ETIMEDOUT` whatever it wrote, which stays to be read, so that one that writes on
+/// and on is late too; `sys_try` answers what is there.
 #[builtin]
 pub fn op_recv(fd: &Fd, b: &mut [u8], until: Int) -> Result<usize, Int>;
 
@@ -172,6 +200,9 @@ pub fn op_recv(fd: &Fd, b: &mut [u8], until: Int) -> Result<usize, Int>;
 /// The count may be short of `b`'s length (`device-short` under `weir explore`), so a caller
 /// loops until all is sent; `device-fault` fails it with `Err(104)`. Runners: `sys_run`,
 /// `sys_try`, `sys_run_in`, `slot_submit` (R-Device clause 9). `send(2)`.
+///
+/// Of a child's pipe ([`op_child_pipe`]) it is `write(2)`: `EPIPE` once no process has the other
+/// end.
 #[builtin]
 pub fn op_send(fd: &Fd, b: &[u8], until: Int) -> Result<usize, Int>;
 
@@ -256,8 +287,10 @@ pub fn op_close(fd: Fd) -> Result<Unit, Int>;
 /// Waits until socket `fd` is ready for what `mask` asks: `Ok` of the events ready, or `Err` of
 /// an errno, `ETIMEDOUT` once the clock is at `until` ([`NO_DEADLINE`]).
 ///
-/// `mask` is `POLLIN` (1), `POLLOUT` (4) or both (5); 0 or any other bit is `EINVAL`. Readiness
-/// of one descriptor, for code that drives its socket itself; `device-fault` fails it with
+/// `mask` is `POLLIN` (1), `POLLOUT` (4) or both (5); 0 or any other bit is `EINVAL`. The events may
+/// hold `POLLERR` (8) and `POLLHUP` (16) unasked: an error on the socket, and a connection over in
+/// both directions. The end of the stream is `POLLIN`, as a connection waiting at a listener is.
+/// Readiness of one descriptor, for code that drives its socket itself; `device-fault` fails it with
 /// `Err(104)`. Runners: `sys_run`, `sys_run_in`, `slot_submit` (R-Device clause 9). `poll(2)` on
 /// one descriptor.
 #[builtin]
@@ -535,6 +568,72 @@ pub fn op_get_option(s: &Fd, opt: Int) -> Result<Int, Int>;
 /// `slot_submit` (R-Device clause 9). `getaddrinfo(3)`, Rust's `ToSocketAddrs`.
 #[builtin]
 pub fn op_resolve(name: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+
+/// Runs the program that file `prog` holds, in directory `cwd`: `Ok` of a child descriptor once it
+/// runs, or `Err` of the errno that kept it from it (`EACCES` for a file that may not be executed,
+/// `ENOEXEC` for one that is no program, `EPERM` in a confined program, `ENOSYS` where no device
+/// starts one: macOS, and Linux before 5.11).
+///
+/// `spec` records the rest: a byte of flags ([`SPAWN_GROUP`]); a byte each for the input, the output
+/// and the errors ([`STREAM_INHERIT`], [`STREAM_NULL`], [`STREAM_PIPE`], [`STREAM_BYTES`]); how
+/// many arguments, a little-endian `u32`, at least the one the program is called by; how many
+/// variables, another; the arguments, then the variables, `NAME=VALUE`, each with a NUL after it;
+/// then the input's bytes. Any other record is `EINVAL`.
+///
+/// The child has those streams, that environment, the default action of every signal, and nothing
+/// else of this process: no other descriptor, but the program's own where it is a script (`#!`),
+/// whose interpreter opens it by that number. [`op_recv`] of the child descriptor answers what it
+/// writes and how it ends. [`op_close`] ends it: the child is killed if it still runs, with the
+/// rest of the group it leads, and reaped before the close completes. One that this process may no
+/// longer signal (`EPERM`: it became another user's) runs on, is not waited for, and is reaped by
+/// the first start or close of another child after its end. Of the children a program ends or halts
+/// with, each is killed; a signal that kills the program leaves them running.
+///
+/// The simulated device plays a script: a file with an execute bit whose first line is `#!sim` and
+/// each later one a step (docs/systems.md §28.1). Runners: `sys_run`, `slot_submit` (R-Device
+/// clause 9). `clone(2)` and `execveat(2)`, Rust's `Command::spawn`.
+#[builtin]
+pub fn op_spawn(prog: &Fd, cwd: &Fd, spec: &[u8]) -> Result<Fd, Int>;
+
+/// Opens the program's search path: a descriptor of the directories that `PATH` named as the program
+/// started, or `Err` of an errno, `EPERM` in a confined program, `ENOSYS` where no child is started.
+///
+/// [`op_find_program`] finds programs by it, and no other op does anything with it but
+/// [`op_close`]: it is no directory. `PATH` is read once. An entry that is empty or no absolute
+/// path is left out, as it would be another directory wherever the program stands, and so is one
+/// that cannot be opened. The simulated world's search path is the directory `bin` at the root of
+/// its tree. Runners: `sys_run`, `slot_submit` (R-Device clause 9, R-Path clause 11).
+#[builtin]
+pub fn op_search_path() -> Result<Fd, Int>;
+
+/// Finds program `name` in the search path `path` ([`op_search_path`]): `Ok` of the first file of
+/// that name that this process may run, or `Err` of an errno, `ENOENT` where no directory has the
+/// name, `EACCES` where none that has it has a program, `EINVAL` for a `name` that is empty, `.`
+/// or `..`, or has a `/` or a NUL in it, and for another descriptor.
+///
+/// The system follows the links there, wherever they lead. The descriptor is for [`op_spawn`]
+/// alone: no op reads the file by it (`open(2)`'s `O_PATH`), and a program that may be run and not
+/// read is found too. Runners: `sys_run`, `slot_submit` (R-Device clause 9).
+#[builtin]
+pub fn op_find_program(path: &Fd, name: &[u8]) -> Result<Fd, Int>;
+
+/// Takes this side's end of the pipe that is child `c`'s input (`stream` 0), output (1) or errors
+/// (2): `Ok` of it once, or `Err(22)` (`EINVAL`) where there is none or it was taken.
+///
+/// [`op_recv`] and [`op_send`] serve it, and it outlives the child descriptor. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9).
+#[builtin]
+pub fn op_child_pipe(c: &Fd, stream: Int) -> Result<Fd, Int>;
+
+/// Sends `signal`, 1 to 64, to child `c`, and to the whole group it leads: `Ok(())`, or `Err` of an
+/// errno, `ESRCH` (3) once the child ended.
+///
+/// The number is the system's, of Linux on the simulated device. It reaches this child or none: a
+/// child that ended keeps its number until its descriptor closes. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `pidfd_send_signal(2)` or `kill(2)`, Rust's `Child::kill`
+/// for `SIGKILL`.
+#[builtin]
+pub fn op_kill(c: &Fd, signal: Int) -> Result<Unit, Int>;
 
 /// A timed park: completes `true` when the submitting key is woken first, `false` once `d`
 /// nanoseconds have passed.

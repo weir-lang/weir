@@ -10809,6 +10809,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-loopback-timed-none** ✅ On the root's `Loopback` a table whose ops in flight have no deadline has no timed wait: `slot_timed[lb](self.s)` answers 0, `slot_until_at[lb](self.s, 0)` the `Int` maximum, which is no deadline, and `slot_end_at[lb](self.s, 0, 110)` 0, ending nothing, so the listen in flight completes as ever (R-Device clause 11)
 
+**A-io-loopback-until** ✅ On the root's `Loopback` a deadline is the program's to keep (R-Device clause 11): `slot_timed[lb](self.s)` counts the waits in flight that have one, enabled or not, in submission order, `slot_until_at[lb](self.s, i)` answers the `i`th's as its op was given it, past or not, and `slot_end_at[lb](self.s, i, e)` ends it with `Err(e)`, moving nothing, an enabled one too, whose byte is the next receive's. The device ends none by itself: with nothing enabled `slot_enabled` answers 0 whatever the deadlines, and an index at the count ends nothing
+
 **A-io-now-timer-history** ✅ R-Sys clause 2, R-Device clause 10: an executor reads the clock with `sys_run[sy](op_now())` in a `tail` clause while timeouts it submitted are in flight; the simulated clock is the path's timer history, the latest deadline of the timers completed so far whatever their order (§4 device clock), so it never goes back and a task that slept `d` reads at least `d` more
 
 **R-io-op-arity** ❌ W-Arity, R-Linear: `op_timeout` takes one argument, and a `slot_submit` operand with two is rejected; the unchecked run halts ill-formed at the submit
@@ -11005,9 +11007,11 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-choice-operand** ❌ W-Type, W-Arity: `choice` takes one `Int`, the number of answers; a `Bool` count and a call with two counts are rejected
 
+**A-device-child** ✅ A child descriptor answers its records in the order of their instants, its outputs' bytes and then its end, again and again; the pipe handed out has its bytes and its end; a signal after the end is `ESRCH` (3), a record cut short, a stream that is no pipe and signal 0 are `EINVAL` (22), a file with no execute bit is `EACCES` (13), one that is no program `ENOEXEC` (8), a send to a child `ENOTSOCK` (88) and a receive past its deadline `ETIMEDOUT` (110)
+
 **A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
 
-**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: a wait with a deadline, an IPv6 address record, a listen that shares its port. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
+**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: an IPv6 address record, a listen that shares its port. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
 
 **A-disk-close-clean-descriptor** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree (§4 *Device disk*): a close syncs only a descriptor written through since its last successful sync, so closing a clean descriptor of a file leaves another descriptor's writes to it unsynced, as natively, where no `fdatasync` runs; one path
 
@@ -11032,6 +11036,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-disk-sync-reports-failure** ✅ R-Device clause 13 on the root's `Loopback` tree: `disk_lose[lb](f, how)` leaves an error the next `op_sync` through each descriptor of `f`'s file or directory open at the failure reports, `Err(5)`, changing nothing else, as Linux's errseq reports a writeback error once to each open file description; a descriptor opened before any reported it owes it too, one opened after does not; the sync after it succeeds, and what was doomed stays doomed; a crash settling the file or the directory's names takes the node's error, not a descriptor's; one path
 
 **A-env-exit-root** ✅ W-Root clause 4: in the simulated world the root's `Env` has no argument, no variable, no listed variable and no program name (`Err(2)`), a name holding `=` is `EINVAL`, and the root's `Exit.exit(3)` unwinds `main` through its guard before the run ends `exit 3`
+
+**A-env-search-path** ✅ W-Root clause 4: the environment opens nothing: in the simulated world the root's `Env` has no `PATH` (`Err(2)`), and `op_search_path` answers all the same, by the device's own search path (R-Path clause 11), which has no program there (`ENOENT`, 2)
 
 **A-exit-code-caught** ✅ W-Root clause 4: a handler of `Exit` catches an exit as any `raise` (its clause's value is the `with`'s), and `main` returning `ExitCode` ends the run `exit <code>`, the normal path to a status
 
@@ -11061,6 +11067,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-fs-preopen-sim** ✅ R-Path clause 3: `op_preopen(name)` opens a directory the root was handed by name; the simulated world is handed none, so every name answers `ENOENT`, under `Sys` and under `Loopback`, and `op_cwd` stays the one directory there
 
+**A-fs-search-path-sim** ✅ R-Path clause 11: `op_find_program` finds in the search path, `bin` of the simulated tree, a program to run, by a link too; a file with no execute bit is `EACCES` (13), a name no directory has `ENOENT` (2), one that is no single component `EINVAL` (22), as is a directory descriptor in the search path's place. The program is not read by its descriptor (`EBADF`, 9), and the search path is no directory (`ENOTDIR`, 20)
+
 **R-fs-statat-path-short** ❌ R-Path: `op_statat(&d, &f, &mut rec)` gives the directory, the path and the buffer but leaves out `follow`; a path op written with fewer operands than it takes is R-Path whichever it left out (R-Path clause 1, whose list holds `op_statat`)
 
 **A-fs-symlink-long-sim** ✅ `op_symlinkat` on the simulated tree refuses a target of `PATH_MAX` (4096) bytes or more with `ENAMETOOLONG`, as `symlink(2)` does, so no link is made that `op_readlinkat` could not read back; a target of 4095 bytes is made and read back whole.
@@ -11070,6 +11078,12 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-fs-tree-sim** ✅ R-Path on the simulated tree: a directory made, a file created, written, sized, closed with its error observed, listed in byte order, renamed into the directory, read back there, removed; each errno edge answers as Linux does
 
 **R-held-task-callee-throw-outside** ❌ R-Held: a task calls a function that throws through the handler outside it
+
+**A-io-until-run** ✅ A wait's `until` (R-Device clause 10) under `sys_run`: with nothing to complete it an `op_recv`, `op_accept` or `op_poll` answers `ETIMEDOUT` (110) once the clock is at the deadline, not before, and one whose deadline is past does at once; an op that can complete does whatever its deadline, one past included, and what a timed-out wait left waits for the next: no byte and no connection is lost. `sys_try` never waits, so it answers `None` whatever the deadline
+
+**A-io-until-submit** ✅ R-Device clause 10, §4 device clock: an `op_recv` in flight until 1 ms, beside a sleep of 1 ms after which another task sends it a byte. At the same instant either comes first: the byte (10), or the deadline, which moves nothing, so the byte is the next `op_recv`'s (21). A wait asked to cancel before its deadline is cancelled and not timed out (its guard adds 100), and an `op_accept` beside it times out (`Err(110)`) with the clock at its deadline
+
+**A-io-until-threads** ✅ R-Device clause 10, R-Sys clause 7: a deadline of a blocking call is on the device's one clock, as a sleep on another thread is. A `sys_run` receive until 2 ms and a sibling that sends at 2 ms meet at that instant, so either comes first, and the byte is this receive's (1) or the next one's (2); a `sys_run_in` receive until 1 ms, before the byte, times out (10) while its siblings wait, and one in a table whose cancel is requested answers `None` (100), its deadline a minute off or not
 
 **A-par-branch-throw-caught-inside** ✅ R-par-branch-throw-outside's fix: each branch installs the handler it throws through
 

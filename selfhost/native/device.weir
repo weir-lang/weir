@@ -58,6 +58,11 @@ fn code(d: Device) -> u64 {
         SetOption => 35,
         GetOption => 36,
         Resolve => 37,
+        Spawn => 38,
+        ChildPipe => 39,
+        Kill => 40,
+        SearchPath => 41,
+        FindProgram => 42,
     }
 }
 
@@ -70,10 +75,13 @@ fn answer(cx: &mut Cx, idx: &Index, d: Device) -> TyId with Alloc, Panic {
         Device::SendTo | Device::RecvFrom | Device::Resolve => USIZE,
         Device::Poll | Device::GetOption => INT,
         Device::Openat | Device::Cwd | Device::Preopen => cx.types.of(Ty::Fd),
+        Device::Spawn | Device::ChildPipe => cx.types.of(Ty::Fd),
+        Device::SearchPath | Device::FindProgram => cx.types.of(Ty::Fd),
         Device::Accept | Device::Listen | Device::Connect | Device::Bind => cx.types.of(Ty::Fd),
         Device::Close | Device::Mkdirat | Device::Removeat | Device::Renameat => UNIT,
         Device::Sync | Device::Symlinkat | Device::Shutdown => UNIT,
         Device::Linkat | Device::SetSize | Device::Lock | Device::SetOption => UNIT,
+        Device::Kill => UNIT,
         // A clock alone, and nothing: no `Result`.
         Device::Now | Device::Realtime => return INT,
         Device::Timeout | Device::Getrandom => return UNIT,
@@ -108,7 +116,8 @@ fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val;
         Callee::Op(Op::Sys(Sys::ParkTimeout)) => (PARK_TIMEOUT, BOOL),
         _ => cx.refuse(idx, "a device op, in", cx.here.unit),
     };
-    // Buffers and integers come in the order written.
+    // Buffers and integers come in the order written, and a second descriptor as a buffer of no
+    // length does.
     let z = Val::Bits(0);
     let all = [Val::Bits(number), Val::Null, Val::Null, z, Val::Null, z, z, z];
     let (b, n) = (2usize, 6usize);
@@ -118,7 +127,14 @@ fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val;
         if o.ty == NEVER || !live() { return None };
         match cx.types.get(o.ty) {
             // The one borrow that is no view is the descriptor's.
-            Ty::Borrow(_, t) if t == cx.types.of(Ty::Fd) => all[1] = o.val,
+            Ty::Borrow(_, t) if t == cx.types.of(Ty::Fd) => {
+                if i == 0 {
+                    all[1] = o.val
+                } else {
+                    all[b] = o.val;
+                    b += 2
+                }
+            },
             Ty::Borrow(_, _) => {
                 all[b] = first(o.val);
                 all[b + 1] = second(o.val);

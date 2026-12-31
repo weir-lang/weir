@@ -25,6 +25,19 @@ impl Op {
     pub fn lent(&self) -> Lent {
         Lent { at: self.buf, len: self.len }
     }
+
+    // The instant of the monotonic clock its wait ends at, `i64::MAX` for none (rt_dev.h
+    // `weir_dev_until`).
+    pub fn until(&self) -> i64 {
+        let until = match self.code {
+            RECV | SEND | ACCEPT | CONNECT | SEND_TO | RECV_FROM => self.x,
+            POLL => self.y,
+            _ => return i64::MAX,
+        };
+        // One before the clock's start has passed as the start has.
+        if until < 0 { 0 } else { until }
+    }
+
     // As C reads it.
     pub fn words(&self) -> [u64; 8] {
         [
@@ -110,6 +123,16 @@ pub const GET_OPTION: i64 = 36;
 
 pub const RESOLVE: i64 = 37;
 
+pub const SPAWN: i64 = 38;
+
+pub const CHILD_PIPE: i64 = 39;
+
+pub const KILL: i64 = 40;
+
+pub const SEARCH_PATH: i64 = 41;
+
+pub const FIND_PROGRAM: i64 = 42;
+
 pub const EPERM: i32 = 1;
 
 pub const EINTR: i32 = 4;
@@ -139,6 +162,8 @@ pub const ETIME: i32 = 62;
 pub const EAFNOSUPPORT: i32 = 97;
 
 pub const ENOTCONN: i32 = 107;
+
+pub const ETIMEDOUT: i32 = 110;
 
 pub const EALREADY: i32 = 114;
 
@@ -207,7 +232,8 @@ impl Address {
 
 // What an op asks for.
 pub enum Request: forget copy {
-    Recv { fd: i32, into: Lent },
+    // `until`: as the op was given it, which a child's reads (rt::children).
+    Recv { fd: i32, into: Lent, until: i64 },
     Send { fd: i32, from: Lent },
     ReadAt { fd: i32, into: Lent, at: i64 },
     WriteAt { fd: i32, from: Lent, at: i64 },
@@ -223,7 +249,7 @@ pub enum Request: forget copy {
     Close { fd: i32, sync: Bool },
     Shutdown { fd: i32, how: i32 },
     Name { fd: i32, peer: Bool, into: Lent },
-    // One of the file system's, which are the other part's (src/native/rt_dev.c).
+    // One of the file system's or of the children's, which are the other part's (src/native/rt_dev.c).
     File,
 }
 
@@ -236,10 +262,9 @@ impl Request {
     pub fn read(op: &Op) -> Result<Request, i32> {
         let (fd, lent, x) = (op.descriptor(), op.lent(), op.x);
         Ok(match op.code {
-            // What no part of this runtime does yet: a wait that ends by itself, and the ops after it.
-            RECV | SEND | ACCEPT if x != i64::MAX => return Err(ENOSYS),
+            // What no part of this runtime does yet.
             BIND | SEND_TO | RECV_FROM | SET_OPTION | GET_OPTION | RESOLVE => return Err(ENOSYS),
-            RECV => Recv { fd, into: lent },
+            RECV => Recv { fd, into: lent, until: x },
             SEND => Send { fd, from: lent },
             // The kernel would take -1 for the file's own position.
             READ_AT if 0 <= x => ReadAt { fd, into: lent, at: x },
@@ -248,7 +273,6 @@ impl Request {
             CONNECT => {
                 let to = Address::read(lent)?;
                 if to.port == 0 { return Err(EINVAL) };
-                if x != i64::MAX { return Err(ENOSYS) };
                 Connect(to)
             },
             LISTEN => {
@@ -260,10 +284,7 @@ impl Request {
                 Listen { on, backlog: (if x < most { x } else { most }).wrap() }
             },
             // Any other bit would change how the descriptor is registered for its other ops.
-            POLL if x != 0 && x & !POLLED == 0 => {
-                if op.y != i64::MAX { return Err(ENOSYS) };
-                Poll { fd, events: x.wrap() }
-            },
+            POLL if x != 0 && x & !POLLED == 0 => Poll { fd, events: x.wrap() },
             TIMEOUT | PARK_TIMEOUT => Timer(x),
             CLOSE => Close { fd, sync: op.y != 0 },
             SHUTDOWN if 0 <= x <= 2 => Shutdown { fd, how: x.wrap() },
@@ -279,13 +300,14 @@ impl Request {
     }
 }
 
-// Whether op `code` is a file system's, which runs as a call that blocks.
+// Whether op `code` is a file system's, or a child's, which runs as a call that blocks.
 pub fn is_file(code: i64) -> Bool {
     0 <= code < 64 && FILES >> (code.wrap::<u64>() & 63) & 1 == 1
 }
 
-// A bit for the code of each: OPENAT, CWD to PREOPEN, SYNC, STATAT to SYMLINKAT, LINKAT to LOCK.
-const FILES: u64 = 1 << 6 | 0x7F << 12 | 1 << 20 | 0xF << 22 | 7 << 29;
+// A bit for the code of each: OPENAT, CWD to PREOPEN, SYNC, STATAT to SYMLINKAT, LINKAT to LOCK, SPAWN
+// to FIND_PROGRAM.
+const FILES: u64 = 1 << 6 | 0x7F << 12 | 1 << 20 | 0xF << 22 | 7 << 29 | 31 << 38;
 
 // Which of a file op's two buffers are paths: they are copied, with a NUL after, where the rest are
 // the device's to write.
@@ -447,6 +469,11 @@ fn the_files_ops_are_those_named() with Free, Panic {
         LINKAT,
         SET_SIZE,
         LOCK,
+        SPAWN,
+        CHILD_PIPE,
+        KILL,
+        SEARCH_PATH,
+        FIND_PROGRAM,
     ];
     for code in -1..70 { std::test::assert_eq(is_file(code), files[..].contains(&code)) }
 }

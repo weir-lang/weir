@@ -28,6 +28,7 @@ pub const ENOENT: Refused = Refused::Errno(2);
 pub const EIO: Refused = Refused::Errno(5);
 pub const EBADF: Refused = Refused::Errno(9);
 pub const EAGAIN: Refused = Refused::Errno(11);
+pub const EACCES: Refused = Refused::Errno(13);
 pub const EEXIST: Refused = Refused::Errno(17);
 pub const EXDEV: Refused = Refused::Errno(18);
 pub const ENOTDIR: Refused = Refused::Errno(20);
@@ -418,6 +419,11 @@ impl Tree {
         if self.rows.at(n).source.is_some() { throw(Refused::Away(n)) }
     }
 
+    // Whether whoever may run `n` can: any of its permissions lets one.
+    pub fn runs(&self, n: NodeId) -> Bool with Panic {
+        self.rows.at(n).mode & 0o111 != 0
+    }
+
     pub fn is_dir(&self, n: NodeId) -> Bool with Panic {
         self.rows.at(n).node is Node::Dir { .. }
     }
@@ -639,6 +645,21 @@ impl Tree {
                 Opened::Dir(n)
             },
         }
+    }
+
+    // The program `name` of the system's own directory, `bin` at the root, opened.
+    pub fn program(&mut self, name: &[u8]) -> NodeId with Alloc, Panic, Throw<Refused> {
+        if name is b"" | b"." | b".." || name.contains(&b'/') || name.contains(&0) {
+            throw(EINVAL)
+        };
+        let path: Buf<u8> = Buf::from_slice(b"bin/");
+        path.extend_from_slice(name);
+        let n = self.walk(self.root(), &path, true);
+        if !self.runs(n) { throw(EACCES) };
+        self.here(n);
+        let File(f) = &mut self.rows.at_mut(n).node else { throw(EACCES) };
+        f.opens += 1;
+        n
     }
 
     // A descriptor of file `n` closes.

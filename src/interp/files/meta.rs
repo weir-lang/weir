@@ -261,6 +261,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
+    /// The permissions of simulated node `n`.
+    pub(in crate::interp) fn permissions(&self, n: usize) -> u32 {
+        self.record(n).mode & 0o777
+    }
+
     /// Simulated node `n`'s record: the host's while the overlay keeps it, else the
     /// simulation's, with the permissions it was made with, no umask. A
     /// node no name links any more counts no link, as Linux's open but unlinked inode.
@@ -386,6 +391,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }) => h.metadata().map(|m| host_stat(&m)).map_err(|e| errno(&e)),
             Desc::HostDir(d) => d.metadata().map(|m| host_stat(&m)),
             Desc::Listener(_) | Desc::Conn(_) => Ok(Stat::socket()),
+            Desc::Child(..)
+            | Desc::Proc(_)
+            | Desc::HostChild(_)
+            | Desc::HostPipe(_)
+            | Desc::Search(_) => Ok(Stat::socket()),
             Desc::Closed => return ill("a stat of a closed descriptor"),
         };
         match found {

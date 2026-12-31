@@ -9,12 +9,13 @@ use std::num::{};
 use rt::due::{applied};
 use rt::flags::{at_once, in_par, is_real};
 use rt::futex::{Futex};
-use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, Host, LISTEN, PARK_TIMEOUT, POLL, READ_AT, Working};
-use rt::host::{RECV, SEND, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT, is_timer};
+use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, ETIMEDOUT, Host, LISTEN, PARK_TIMEOUT, POLL};
+use rt::host::{READ_AT, RECV, RECV_FROM, SEND, SEND_TO, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT};
+use rt::host::{Working, is_timer};
 use rt::op::{is_file};
 use rt::label::{label_of};
 use rt::shard::{QUIET, my_shard, notify, notify_quiet, ready};
-use rt::slots::{BATCH, Completion, DEVICE, DONE, Finished, Frame, INFLIGHT, JOIN, LOCK, NEXT, Pending};
+use rt::slots::{BATCH, Completion, DONE, Finished, Frame, INFLIGHT, JOIN, LOCK, NEXT, Pending};
 use rt::slots::{REAP, RUN_IN, RunIn, SLEEP, Sleep, Slot, Table, Tag, Waiter, done_at};
 use rt::slots::{mine, my_waiter, own_cqes, own_finished, own_val, pend_at, shared, slot};
 use rt::sys::{At};
@@ -151,17 +152,15 @@ pub fn is_over(w: &Waiter) -> Bool with Host {
             };
             moved || is_any_ready(t) || w.choice.load(SeqCst) != 0
         },
-        DEVICE => sim_enabled(w.of),
         RUN_IN => {
             let r: At<RunIn> = At(w.of);
             let r = r.get();
-            is_cancelled(r.table)
-                || (if r.ran.is_none() { sim_enabled(r.p) } else { r.ran.get().done })
+            is_cancelled(r.table) || r.ran.get().done
         },
         _ => {
             let z: At<Sleep> = At(w.of);
             let z = z.get();
-            z.due || !z.table.is_none() && is_cancelled(z.table)
+            z.due || !z.table.is_none() && is_cancelled(z.table) || z.p != 0 && sim_enabled(z.p)
         },
     }
 }
@@ -180,7 +179,7 @@ pub fn wake_all() with Futex, Host {
 }
 
 // The earliest deadline of a simulated sleep that still waits, or -1.
-pub fn next_sleep() -> i64 {
+pub fn next_sleep() -> i64 with Host {
     let at = -1i64;
     if *in_par() == 0 { return at };
     for w in all_waiters() {
@@ -189,13 +188,22 @@ pub fn next_sleep() -> i64 {
     at
 }
 
-// When `w` is due, if it is a sleep that still waits.
-pub fn sleeps(w: At<Waiter>) -> Option<i64> {
+// When `w` is due, if it still waits for a deadline of the simulated device's clock.
+pub fn sleeps(w: At<Waiter>) -> Option<i64> with Host {
     let w = w.get();
-    if w.kind != SLEEP { return None };
+    if w.kind != SLEEP || is_over(w) { return None };
     let z: At<Sleep> = At(w.of);
     let z = z.get();
-    if z.due || !z.table.is_none() && is_cancelled(z.table) { None } else { Some(z.until) }
+    let until = ends(z);
+    if z.p != 0 && until == i64::MAX { None } else { Some(until) }
+}
+
+// When time ends the wait `z`, `i64::MAX` for never: at its deadline, or as the simulated child it
+// waits for does something before, which may change while it waits.
+pub fn ends(z: &Sleep) -> i64 with Host {
+    if z.p == 0 { return z.until };
+    let comes = sim_comes(z.p);
+    if comes < z.until { comes } else { z.until }
 }
 
 // ── The list ──
@@ -257,14 +265,46 @@ fn is_asked(s: &Slot) -> Bool {
     s.once != 0 && s.cancel.load(Relaxed) != 0
 }
 
+// The deadline op `p` was given, its last operand, as it is; `i64::MAX` for none, or of an op that
+// takes none (R-Device clause 10).
+pub fn until_of(p: &Pending) -> i64 {
+    match p.op {
+        RECV | SEND | ACCEPT | CONNECT | SEND_TO | RECV_FROM => p.x,
+        POLL => p.y,
+        _ => i64::MAX,
+    }
+}
+
+// Whether `s` is a wait that the program ends by its deadline: one of the loopback network's that has
+// one, able to complete or not.
+fn is_timed(s: &Slot) -> Bool {
+    s.loopback.load(Relaxed) != 0 && until_of(&s.pend) != i64::MAX
+}
+
+// When time completes op `s` of the simulated device: a timer's end, or that of a wait for what is
+// not there yet. `None`: it completes now, or no time completes it, as a wait with no deadline or one
+// of the loopback network's, whose time is the program's. A simulated child does what it does next at
+// an instant of its own, on either.
+fn due(s: At<Slot>) -> Option<i64> with Host {
+    let at = s.get();
+    if is_timer(at.pend.op) { return if at.woken != 0 { None } else { Some(at.pend.y) } };
+    let until = if at.loopback.load(Relaxed) != 0 { i64::MAX } else { until_of(&at.pend) };
+    let comes = sim_comes(pend_at(s));
+    if comes < until { until = comes };
+    if until == i64::MAX || is_asked(at) { return None };
+    if sim_enabled(pend_at(s)) { None } else { Some(if until < 0 { 0 } else { until }) }
+}
+
 // Whether op `s`, listed, completes now; `wake` is `next_sleep`, since sleeps and timers fall due in
 // one order.
 fn completes(s: At<Slot>, wake: i64) -> Bool with Host {
     let at = s.get();
     if is_asked(at) { return true };
     if !is_simulated(at) { return at.woken != 0 || clock() >= at.pend.y };
-    sim_enabled(pend_at(s))
-        && (!is_timer(at.pend.op) || at.woken != 0 || wake < 0 || at.pend.y <= wake)
+    match due(s) {
+        Some(d) => wake < 0 || d <= wake,
+        None => sim_enabled(pend_at(s)),
+    }
 }
 
 fn is_any_ready(t: At<Table>) -> Bool with Host {
@@ -296,14 +336,29 @@ pub fn each_loopback(t: At<Table>, f: fn(i64, At<Slot>) -> Bool with Host) with 
     }
 }
 
-// Takes the `n`th of those off the list.
-pub fn take_loopback(t: At<Table>, n: i64) -> Option<usize> with Host {
+// The `Loopback` waits that have a deadline, numbered so, in the order they were submitted.
+pub fn each_timed(t: At<Table>, f: fn(i64, &Pending) -> Bool) {
+    let n = 0i64;
+    for (_, s) in listed(t) {
+        if !is_timed(s.get()) { continue };
+        if !f(n, &s.get().pend) { return };
+        n +%= 1
+    }
+}
+
+// Takes the `n`th of `each_loopback`'s off the list, or of `each_timed`'s.
+pub fn take_loopback(t: At<Table>, n: i64, timed: Bool) -> Option<usize> with Host {
     let before: Option<usize> = None;
     let left = n;
     let wake = next_sleep();
     if n < 0 { return None };
     for (i, s) in listed(t) {
-        if s.get().loopback.load(Relaxed) != 0 && completes(s, wake) {
+        let counts = if timed {
+            is_timed(s.get())
+        } else {
+            s.get().loopback.load(Relaxed) != 0 && completes(s, wake)
+        };
+        if counts {
             if left == 0 {
                 unlist(t, before, i);
                 return Some(i)
@@ -326,17 +381,12 @@ fn take_first(t: At<Table>, turn: Bool) -> Option<usize> with Host {
     let before: Option<usize> = None;
     let wake = if turn { -1 } else { next_sleep() };
     for (i, s) in listed(t) {
-        if !(turn && is_early(s.get())) && completes(s, wake) {
-            let s = s.get();
-            let due = if is_simulated(s) && is_timer(s.pend.op) && s.woken == 0 {
-                s.pend.y
-            } else {
-                -1
-            };
-            if best.is_none() || due < best_due {
+        if !(turn && is_early(s)) && completes(s, wake) {
+            let at = if is_simulated(s.get()) { due(s) ?? -1 } else { -1 };
+            if best.is_none() || at < best_due {
                 best = Some((before, i));
-                best_due = due;
-                if due < 0 { break }
+                best_due = at;
+                if at < 0 { break }
             }
         };
         before = Some(i)
@@ -347,9 +397,10 @@ fn take_first(t: At<Table>, turn: Bool) -> Option<usize> with Host {
 }
 
 // Whether the simulated device's own turn leaves `s` in flight.
-fn is_early(s: &Slot) -> Bool with Host {
-    s.loopback.load(Relaxed) != 0
-        || is_timer(s.pend.op) && s.woken == 0 && !is_asked(s) && sim_clock() < s.pend.y
+fn is_early(s: At<Slot>) -> Bool with Host {
+    if s.get().loopback.load(Relaxed) != 0 { return true };
+    if is_asked(s.get()) { return false };
+    if let Some(d) = due(s) { sim_clock() < d } else { false }
 }
 
 // What a turn of the simulated device moves its clock on by, in nanoseconds: the interpreter's too.
@@ -384,11 +435,12 @@ pub fn wake_reapers() with Futex, Host {
 // ── The simulated device's ──
 
 // How an op ends: as the device has it, or on the loopback network as the program says: with an
-// error, or having moved fewer bytes, by a draw.
+// error, having moved fewer bytes, by a draw, or, a wait, with an error in place of its deadline.
 pub enum How: forget copy {
     Device,
     Fail(i64),
     Short(i64),
+    End(i64),
 }
 
 // Whether a fault can befall op `op`.
@@ -403,6 +455,11 @@ pub fn complete(t: At<Table>, i: usize, how: How) with Working {
     let op = s.pend.op;
     let loopback = s.loopback.load(Relaxed) != 0;
     t.get().inflight.fetch_sub(1, SeqCst);
+    // The child it waits for does something before its deadline: that is now.
+    let comes = sim_comes(pend_at(at));
+    if comes != i64::MAX && !(how is How::End(_)) && !is_asked(s) {
+        if loopback || comes <= until_of(&s.pend) { sim_clock_to(comes) }
+    };
     // A wake that answered `true` is never undone. An op that could complete now is cancelled where
     // the next coin says so, but not the program's own.
     let cancels = is_asked(s)
@@ -431,6 +488,16 @@ fn run_simulated(t: At<Table>, at: At<Slot>, how: How) with Host {
         s.done = Completion::err(e);
         return
     };
+    if let How::End(e) = how {
+        s.done = Completion::err(e);
+        return
+    };
+    // Nothing came by its deadline.
+    if !is_timer(s.pend.op) && !sim_enabled(pend_at(at)) {
+        sim_clock_to(until_of(&s.pend));
+        s.done = Completion::err(ETIMEDOUT);
+        return
+    };
     if s.pend.op == PARK_TIMEOUT {
         if s.woken == 0 { sim_clock_to(s.pend.y) };
         s.done = Completion::ok(i64::from(s.woken));
@@ -451,9 +518,9 @@ fn run_simulated(t: At<Table>, at: At<Slot>, how: How) with Host {
     s.pend.len = whole
 }
 
-// Where no thread can run, the device completes the listed timer that is due before `wake`, a
-// sleep's deadline, or the earliest where `wake` is negative. But not the program's own. Of equals
-// the oldest table's is first, and in it the first submitted. Whether there was one.
+// Where no thread can run, the device completes the listed timer, or the wait at its deadline, that is
+// due before `wake`, a sleep's, or the earliest where `wake` is negative. But not the program's own. Of
+// equals the oldest table's is first, and in it the first submitted. Whether there was one.
 pub fn fire_timer(wake: i64) -> Bool with Working {
     let best: Option<(At<Table>, Option<usize>, usize)> = None;
     let best_due = if wake < 0 { i64::MAX } else { wake };
@@ -462,15 +529,13 @@ pub fn fire_timer(wake: i64) -> Bool with Working {
         let before: Option<usize> = None;
         for (i, at) in listed(t) {
             let s = at.get();
-            let timer = is_timer(s.pend.op)
-                && is_simulated(s)
-                && s.woken == 0
-                && s.loopback.load(Relaxed) == 0;
-            if timer
-                && (s.pend.y < best_due || wake < 0 && best.is_none() && s.pend.y == best_due)
+            let its = is_simulated(s) && s.loopback.load(Relaxed) == 0;
+            if its
+                && let Some(d) = due(at)
+                && (d < best_due || wake < 0 && best.is_none() && d == best_due)
             {
                 best = Some((t, before, i));
-                best_due = s.pend.y
+                best_due = d
             };
             before = Some(i)
         }

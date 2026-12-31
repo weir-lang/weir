@@ -90,14 +90,15 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         Ok(Lowered::of(Some(Operand::Unit), Ty::Unit))
     }
 
-    /// A device op's operands in the runtime's shape: the `FdRef`'s address (`a`), each buffer
+    /// A device op's operands in the runtime's shape: the first `FdRef`'s address (`a`), each buffer
     /// operand's address and byte length in order (`b`, `len`, then `b2`, `len2`: a path, a second
-    /// path or a buffer), the integer operands (`x`, `y`), missing ones filled in.
+    /// path, a buffer, or a second `FdRef`'s address with no length), the integer operands (`x`,
+    /// `y`), missing ones filled in.
     /// `None`: an operand diverges. Every lowering of a device op comes here, so this is where
     /// the op's class joins the program's root authority (systems.md §26.2).
     fn device_operands(&mut self, op: DeviceOp, oargs: &'p [Expr]) -> Res<Option<[Operand; 7]>> {
         self.cx.authority.add(op);
-        let mut fd = Operand::NullPtr;
+        let mut fd = None;
         let mut bufs = Vec::new();
         let mut ints = Vec::new();
         for (p, e) in op.params().iter().zip(oargs) {
@@ -112,7 +113,8 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 return Ok(None);
             };
             match p {
-                DeviceParam::FdRef => fd = v,
+                DeviceParam::FdRef if fd.is_none() => fd = Some(v),
+                DeviceParam::FdRef => bufs.push((v, Operand::Int(0))),
                 DeviceParam::Fd | DeviceParam::Int | DeviceParam::Off => ints.push(v),
                 DeviceParam::Buf | DeviceParam::BufMut => unreachable!("buffers lowered above"),
             }
@@ -124,6 +126,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         let mut ints = ints.into_iter();
         let x = ints.next().unwrap_or(Operand::Int(0));
         let y = ints.next().unwrap_or(Operand::Int(0));
+        let fd = fd.unwrap_or(Operand::NullPtr);
         Ok(Some([fd, b, len, b2, len2, x, y]))
     }
 

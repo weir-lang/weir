@@ -51,6 +51,11 @@ enum {
   WEIR_DEV_SET_OPTION = 35,
   WEIR_DEV_GET_OPTION = 36,
   WEIR_DEV_RESOLVE = 37,
+  WEIR_DEV_SPAWN = 38,
+  WEIR_DEV_CHILD_PIPE = 39,
+  WEIR_DEV_KILL = 40,
+  WEIR_DEV_SEARCH_PATH = 41,
+  WEIR_DEV_FIND_PROGRAM = 42,
 };
 
 /* The metadata record STATAT and FSTAT write (systems.md §27.3): each field's name, byte offset
@@ -116,7 +121,8 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
 #define WEIR_DEV_SIM_WALL_EPOCH_NS INT64_C(1000000000000000000)
 
 /* Operands by op. Result on success is `val` with ok=1.
- *   RECV, SEND          fd, buf, len, x=until bytes transferred (RECV 0 = EOF); may be short
+ *   RECV, SEND          fd, buf, len, x=until bytes transferred (RECV 0 = EOF); may be short. RECV of
+ *                                             a child descriptor: its next record's length
  *   READ_AT, WRITE_AT   fd, buf, len, x=off   bytes transferred; an fd that cannot seek: ESPIPE
  *   ACCEPT              fd=listener, x=until  new fd (nonblocking, cloexec)
  *   CWD                 (none)                the working directory, opened as a directory
@@ -154,6 +160,13 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *   GET_OPTION          fd, x=option          its value
  *   RESOLVE             buf/len=name, buf2/len2=out  how many WEIR_DEV_ADDR_LEN_V6-byte records
  *                                             it wrote
+ *   SPAWN               fd=program, x=directory, buf/len=record (below)  a child descriptor, once
+ *                                             the program runs
+ *   CHILD_PIPE          fd=child, x=stream    this side's end of its pipe, once; EINVAL
+ *   KILL                fd=child, x=signal    0, or ESRCH once it ended
+ *   SEARCH_PATH         (none)                a descriptor of the directories PATH named
+ *   FIND_PROGRAM        fd=search path, buf/len=name  the first program of that name there, open to
+ *                                             be run alone; ENOENT, EACCES, EINVAL for a path
  *   REALTIME            (none)                CLOCK_REALTIME in ns, saturating (weir_dev_realtime;
  *                                             never submitted)
  *   STATAT              fd=dir, buf/len=path, buf2/len2=record, x=follow (1 the last link
@@ -169,7 +182,9 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *                                             woken one `true` whatever the timer answers
  * An address is a record (WEIR_DEV_ADDR_FIELDS) of its family's length or longer, read by
  * `weir_dev_addr_read`. `until` is the instant of NOW's clock a wait ends at with ETIMEDOUT,
- * INT64_MAX for none.
+ * INT64_MAX for none (`weir_dev_until`). An op that can complete when it is submitted, or when its
+ * deadline is seen, does: it is tried once more before it answers ETIMEDOUT, and then it moved
+ * nothing. A cancel that comes first answers ECANCELED.
  * A path is bytes, resolved beneath `fd` (R-Path, systems.md §11.13): NUL is EINVAL, empty ENOENT,
  * absolute EXDEV, a final `.` or `..` of MKDIRAT, REMOVEAT, RENAMEAT, LINKAT or SYMLINKAT EINVAL, checked
  * lexically before any call. A record (STATAT, FSTAT, SOCKNAME) is written into a buffer shorter
@@ -203,6 +218,20 @@ enum {
   /* A last link is not followed: ELOOP. */
   WEIR_DEV_O_NOFOLLOW = 256,
 };
+
+/* SPAWN's record: a byte of flags, a byte for each standard stream, how many arguments and how many
+ * variables as little-endian u32s (WEIR_DEV_SPEC_HEAD bytes), each of them ended by a NUL, then the
+ * bytes of a STREAM_BYTES input. */
+#define WEIR_DEV_SPEC_HEAD 12
+/* Its flag: the child leads a process group of its own. */
+#define WEIR_DEV_SPAWN_GROUP 1
+/* A stream: this process's, /dev/null, a pipe, and of the input the record's bytes. */
+enum { WEIR_DEV_STREAM_INHERIT = 0, WEIR_DEV_STREAM_NULL = 1, WEIR_DEV_STREAM_PIPE = 2, WEIR_DEV_STREAM_BYTES = 3 };
+
+/* RECV of a child descriptor answers a record: a byte, 1 or 2, and that output's next bytes, or 0
+ * and how the child ended, a little-endian u16: what it exited with, or 256 and its signal, and 128
+ * more with a core. The least a RECV's buffer holds, and the length of the last: */
+#define WEIR_DEV_CHILD_RECORD 3
 
 /* RENAMEAT's `how`: replaces a taken `to`, refuses it (EEXIST), or swaps the two names. */
 enum { WEIR_DEV_RENAME_REPLACE = 0, WEIR_DEV_RENAME_NOREPLACE = 1, WEIR_DEV_RENAME_EXCHANGE = 2 };
@@ -260,7 +289,9 @@ static inline int weir_dev_file_op(int64_t op) {
          op == WEIR_DEV_LIST || op == WEIR_DEV_PREOPEN || op == WEIR_DEV_SYNC ||
          op == WEIR_DEV_STATAT || op == WEIR_DEV_FSTAT || op == WEIR_DEV_READLINKAT ||
          op == WEIR_DEV_SYMLINKAT || op == WEIR_DEV_LINKAT || op == WEIR_DEV_SET_SIZE ||
-         op == WEIR_DEV_LOCK || op == WEIR_DEV_RESOLVE;
+         op == WEIR_DEV_LOCK || op == WEIR_DEV_RESOLVE || op == WEIR_DEV_SPAWN ||
+         op == WEIR_DEV_CHILD_PIPE || op == WEIR_DEV_KILL || op == WEIR_DEV_SEARCH_PATH ||
+         op == WEIR_DEV_FIND_PROGRAM;
 }
 
 /* Which of a file op's buffers are paths, which a pool job copies (rt_dev.c `pool_post`): 1 for
@@ -287,6 +318,31 @@ static inline int weir_dev_paths(int64_t op) {
 /* The poll events a POLL may ask for: POLLIN (1) and POLLOUT (4), as poll.h and epoll number
  * them. */
 #define WEIR_DEV_POLL_EVENTS 0x5
+
+/* POLLIN, POLLOUT, POLLERR and POLLHUP, and the two of them a POLL answers unasked. */
+enum { WEIR_DEV_POLLIN = 1, WEIR_DEV_POLLOUT = 4, WEIR_DEV_POLLERR = 8, WEIR_DEV_POLLHUP = 16 };
+#define WEIR_DEV_POLL_UNASKED (WEIR_DEV_POLLERR | WEIR_DEV_POLLHUP)
+
+/* The instant of NOW's clock at which the wait of `op` ends with ETIMEDOUT, its `until` operand:
+ * INT64_MAX for none, and for an op that has no such operand. One before the clock's start has
+ * passed as the start has. */
+static inline int64_t weir_dev_until(int64_t op, int64_t x, int64_t y) {
+  int64_t until = INT64_MAX;
+  switch (op) {
+  case WEIR_DEV_RECV:
+  case WEIR_DEV_SEND:
+  case WEIR_DEV_ACCEPT:
+  case WEIR_DEV_CONNECT:
+  case WEIR_DEV_SEND_TO:
+  case WEIR_DEV_RECV_FROM:
+    until = x;
+    break;
+  case WEIR_DEV_POLL:
+    until = y;
+    break;
+  }
+  return until < 0 ? 0 : until;
+}
 
 /* The socket address of IP `ip` (host order: 127.0.0.1 is 0x7f000001) and port `port` as one
  * integer, and its two parts. */
@@ -322,10 +378,6 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
   int64_t addr;
   int err;
   switch (op) {
-  case WEIR_DEV_RECV:
-  case WEIR_DEV_SEND:
-  case WEIR_DEV_ACCEPT:
-    return x == INT64_MAX ? 0 : ENOSYS;
   case WEIR_DEV_LISTEN:
     err = weir_dev_addr_read(buf, len, &addr);
     if (err) return err;
@@ -334,8 +386,7 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
   case WEIR_DEV_CONNECT:
     err = weir_dev_addr_read(buf, len, &addr);
     if (err) return err;
-    if (weir_dev_addr_port(addr) == 0) return EINVAL;
-    return x == INT64_MAX ? 0 : ENOSYS;
+    return weir_dev_addr_port(addr) == 0 ? EINVAL : 0;
   case WEIR_DEV_OPENAT:
     return !weir_dev_open_flags_ok(x) || (y & ~(int64_t)WEIR_DEV_MODES) ? EINVAL : 0;
   case WEIR_DEV_MKDIRAT:
@@ -357,8 +408,7 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
   case WEIR_DEV_WRITE_AT:
     return x < 0 ? EINVAL : 0;
   case WEIR_DEV_POLL:
-    if (x == 0 || (x & ~(int64_t)WEIR_DEV_POLL_EVENTS) != 0) return EINVAL;
-    return y == INT64_MAX ? 0 : ENOSYS;
+    return x == 0 || (x & ~(int64_t)WEIR_DEV_POLL_EVENTS) != 0 ? EINVAL : 0;
   case WEIR_DEV_STATAT:
   case WEIR_DEV_SOCKNAME:
     return x != 0 && x != 1 ? EINVAL : 0;
@@ -438,8 +488,8 @@ void weir_dev_cancel_fd_close(int fd);
  * after a request, so a completion ready by then wins; a TIMEOUT waits on `cancel_fd` alone. */
 int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd);
 
-/* One non-blocking attempt at RECV, SEND or ACCEPT, from any thread, with no worker. Returns 1 done
- * (*val the result), -1 failed (*val the errno), 0 would block (EAGAIN). */
+/* One non-blocking attempt at RECV, SEND or ACCEPT, from any thread, with no worker, whatever its
+ * `until`. Returns 1 done (*val the result), -1 failed (*val the errno), 0 would block (EAGAIN). */
 int weir_dev_try(const WeirDevOp *op, int64_t *val);
 
 /* NOW: the CLOCK_MONOTONIC time in nanoseconds, from any thread, with no worker. */
@@ -506,6 +556,9 @@ int weir_dev_table_shared(void);
 /* Called before a thread's CPUs are set (`Threads.pin_errno`): the first time it keeps those the
  * process started with, which the file pool's threads run on. Any thread may call it. */
 void weir_dev_keep_cpus(void);
+/* Kills every child whose descriptor is open, for a run that ends without closing them. Waits for
+ * nothing; async-signal-safe. */
+void weir_dev_children_end(void);
 
 /* `weir build --confine` (docs/systems.md §26): pins the real backend to epoll, then
  * PR_SET_NO_NEW_PRIVS, the Landlock domain and the seccomp filter for the root authority `held`

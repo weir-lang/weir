@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 
+use super::child::{self, Proc};
 use super::*;
 
 /// The errnos the device answers with, as Linux numbers them.
@@ -19,6 +20,27 @@ pub(super) const ENOTSOCK: i64 = 88;
 pub(super) const EADDRNOTAVAIL: i64 = 99;
 pub(super) const ENOTCONN: i64 = 107;
 pub(super) const ECONNRESET: i64 = 104;
+pub(super) const ETIMEDOUT: i64 = 110;
+
+/// The events `op_poll` may ask for, `POLLIN` and `POLLOUT` (any other mask is `EINVAL`, decision
+/// 560), and those it answers unasked, `POLLERR` and `POLLHUP`.
+const POLL_IN: i64 = 0x1;
+const POLL_OUT: i64 = 0x4;
+const POLL_ERR: i64 = 0x8;
+const POLL_HUP: i64 = 0x10;
+
+/// What a device op waits for (R-Device clause 10): its descriptor (its first operand, if it has
+/// one), the events a poll asks for, and the instant of the device clock its wait ends at, `None`
+/// for none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Ask {
+    pub(super) op: DeviceOp,
+    pub(super) fd: Option<usize>,
+    pub(super) mask: i64,
+    /// It waits for a simulated child, which comes to it by the clock alone (`M::comes`).
+    pub(super) child: bool,
+    pub(super) until: Option<i64>,
+}
 
 /// An IPv4 socket address, as the record `op_listen` and `op_connect` take states it. A listen on port 0 takes
 /// the lowest free port from `EPHEMERAL_PORT` (systems.md §27.7), which `op_sockname` reads back.
@@ -78,6 +100,16 @@ pub(super) enum Desc {
     },
     /// A directory of the host's file system, held open: what becomes of its name is nothing to it.
     HostDir(files::HeldDir),
+    /// A simulated process (`op_spawn`), which no `Value::Fd` names: the next names it.
+    Proc(Proc),
+    /// The child descriptor of simulated process `.0`, or a pipe's end of it.
+    Child(usize, child::Of),
+    /// A process of the host's, which its close ends.
+    HostChild(child::host::HostChild),
+    HostPipe(child::host::HostPipe),
+    /// `op_search_path`: what finds programs, in the host's directories or, `None`, in the
+    /// simulated tree's `bin`.
+    Search(Option<std::sync::Arc<Vec<std::fs::File>>>),
     Closed,
 }
 
@@ -160,6 +192,15 @@ impl Listener {
         match &self.state {
             Listen::On { pending, .. } => !pending.is_empty(),
             Listen::Stopped => true,
+        }
+    }
+
+    /// What a poll finds of it (Linux's `inet_csk_listen_poll`; a stopped one is a closed socket).
+    fn events(&self) -> i64 {
+        match &self.state {
+            Listen::On { pending, .. } if pending.is_empty() => 0,
+            Listen::On { .. } => POLL_IN,
+            Listen::Stopped => POLL_OUT | POLL_HUP,
         }
     }
 
@@ -315,6 +356,26 @@ impl Conn {
         }
     }
 
+    /// What a poll finds of it (Linux's `tcp_poll`): input once a receive answers, output always,
+    /// since nothing here is ever full, a hang-up once both directions ended, and the error of a
+    /// reset until a receive takes it.
+    fn events(&self) -> i64 {
+        let input = self.unread() > 0 || self.at_eof();
+        let ended = match self.link {
+            Link::Up {
+                shut_read,
+                shut_write,
+                incoming,
+            } => shut_write && (shut_read || incoming != Incoming::Open),
+            Link::Refused | Link::Reset => true,
+        };
+        let error = matches!(self.link, Link::Refused);
+        [(input, POLL_IN), (ended, POLL_HUP), (error, POLL_ERR)]
+            .iter()
+            .filter(|(has, _)| *has)
+            .fold(POLL_OUT, |all, (_, event)| all | event)
+    }
+
     /// Its peer's address; `ENOTCONN` once the connection is over.
     pub(super) fn remote(&self) -> Result<SockAddr, i64> {
         if self.over() {
@@ -443,12 +504,14 @@ impl Shut {
 /// A device op in flight, as `slot_submit` queued it. `cancel` is a request that a `once`
 /// op's `device-cancel` choice may grant. A `loopback` entry is the simulated network's
 /// (submitted with the root's `Loopback`): it delivers full counts, as `weir run` does. `due` is
-/// a timer's deadline, the device clock at its submit plus its delay (§4 *Device clock*).
+/// a timer's deadline, the device clock at its submit plus its delay (§4 *Device clock*); a wait's
+/// is its `ask`'s.
 #[derive(Clone)]
 pub(super) struct InFlight<'p> {
     pub(super) slot: usize,
     pub(super) k: Id,
     pub(super) op: DeviceOp,
+    pub(super) ask: Ask,
     pub(super) args: Vec<Value<'p>>,
     pub(super) strand: usize,
     pub(super) once: bool,
@@ -460,12 +523,14 @@ pub(super) struct InFlight<'p> {
 /// How `complete_inflight` completes an entry: as the device chooses (the `device-fault` and,
 /// off the loopback network, `device-short` choices), or as the program names it on the
 /// loopback network (R-Device clause 12): `Fail(e)`, `slot_fail_at`'s errno for a faultable op;
-/// `Short(r)`, `slot_short_at`'s draw for a byte op.
+/// `Short(r)`, `slot_short_at`'s draw for a byte op; `End(e)`, `slot_end_at`'s errno for a wait
+/// with a deadline, which then moves nothing.
 #[derive(Clone, Copy)]
 pub(super) enum Finish {
     Device,
     Fail(i64),
     Short(i64),
+    End(i64),
 }
 
 /// A file a descriptor opened, of the simulated tree or the host's, and the access it was
@@ -524,6 +589,22 @@ pub(super) struct OpenFile {
     pub(super) snapshot: Option<Id>,
 }
 
+impl OpenFile {
+    /// Program `file`, open to be run and for nothing else.
+    pub(super) fn to_run(file: FileRef) -> OpenFile {
+        OpenFile {
+            file,
+            read: false,
+            write: false,
+            append: false,
+            lock: Lock::None,
+            dirty: false,
+            failed: false,
+            snapshot: None,
+        }
+    }
+}
+
 impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The open listener a connect to `to` reaches, if any, and whether its backlog is full. At
     /// most one serves an address (`Listener::overlaps`).
@@ -570,13 +651,53 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// Whether `op` on the descriptor `fd` (its first operand, if it has one) completes now: an
-    /// `accept` needs a queued connection or a stopped listener, a `recv` needs bytes or a closed
-    /// peer. Every other op completes at once.
-    pub(super) fn enabled_on(&self, op: DeviceOp, fd: Option<usize>) -> bool {
-        match (op, fd.map(|f| &self.fds[f])) {
+    /// What `op` on `args` waits for.
+    pub(super) fn ask(&self, op: DeviceOp, args: &[Value<'p>]) -> R<Ask> {
+        let int = |v: Option<&Value<'p>>| match v {
+            Some(&Value::Int(n)) => Ok(n),
+            _ => ill(format!("`{}` takes an `Int`", op.name())),
+        };
+        let until = match op.kind() {
+            // The last operand (R-Device clause 10), the `Int` maximum for none.
+            DeviceKind::Socket | DeviceKind::Wait => {
+                Some(int(args.last())?).filter(|&u| u != i64::MAX)
+            }
+            DeviceKind::Timer
+            | DeviceKind::Parked
+            | DeviceKind::FileAccess
+            | DeviceKind::Prompt
+            | DeviceKind::AtCall => None,
+        };
+        let fd = self.fd_arg(args);
+        Ok(Ask {
+            op,
+            fd,
+            child: matches!(op, DeviceOp::Recv | DeviceOp::Poll)
+                && fd.is_some_and(|f| matches!(self.fds[f], Desc::Child(..))),
+            mask: if op == DeviceOp::Poll {
+                int(args.get(1))?
+            } else {
+                0
+            },
+            // The clock starts at 0: an instant before it has passed as that has.
+            until: until.map(|u| u.max(0)),
+        })
+    }
+
+    /// Whether the op of `ask` completes now, its deadline aside: an `accept` needs a queued
+    /// connection or a stopped listener, a `recv` bytes or a closed peer, a `poll` an event it
+    /// asks for. Every other op completes at once, and so does one the device refuses.
+    pub(super) fn enabled_on(&self, ask: Ask) -> bool {
+        match (ask.op, ask.fd.map(|f| &self.fds[f])) {
+            (
+                DeviceOp::Recv | DeviceOp::Send | DeviceOp::Poll,
+                Some(Desc::Child(..) | Desc::HostChild(_) | Desc::HostPipe(_)),
+            ) => self.child_enabled(ask),
             (DeviceOp::Accept, Some(Desc::Listener(l))) => l.accepts(),
             (DeviceOp::Recv, Some(Desc::Conn(cn))) => cn.unread() > 0 || cn.at_eof(),
+            (DeviceOp::Poll, Some(d)) => !poll_mask_ok(ask.mask) || polled(d, ask.mask) != 0,
+            // A sleep on the calling thread, until its deadline (`Ask::sleep`).
+            (DeviceOp::Timeout, None) => ask.until.is_none(),
             _ => true,
         }
     }
@@ -588,6 +709,38 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             _ => None,
         }
     }
+}
+
+impl Ask {
+    /// What a sleep on the calling thread until `until` waits for: that alone.
+    pub(super) fn sleep(until: i64) -> Ask {
+        Ask {
+            op: DeviceOp::Timeout,
+            fd: None,
+            child: false,
+            mask: 0,
+            until: Some(until),
+        }
+    }
+}
+
+/// Whether a poll may ask for the events `mask`.
+pub(super) fn poll_mask_ok(mask: i64) -> bool {
+    mask != 0 && mask & !(POLL_IN | POLL_OUT) == 0
+}
+
+/// Which of the events `mask` descriptor `d` has now, or an error or a hang-up, which a poll
+/// answers unasked. A file or a directory is always ready, as to `poll(2)`.
+pub(super) fn polled(d: &Desc, mask: i64) -> i64 {
+    let has = match d {
+        Desc::Listener(l) => l.events(),
+        Desc::Conn(cn) => cn.events(),
+        Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => POLL_IN | POLL_OUT,
+        // What `M::child_polled` answers.
+        Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => 0,
+        Desc::Search(_) => 0,
+    };
+    has & (mask | POLL_ERR | POLL_HUP)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use std::buf::{Buf};
 use std::num::{};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{ACCEPT, CLOSE, EAGAIN, EMFILE, ENFILE, ENOMEM, FSTAT, Host, LIST, MKDIRAT, OPENAT};
-use rt::host::{GET_OPTION, LINKAT, LOCK, RECV_FROM, SEND_TO, SET_OPTION, SET_SIZE};
+use rt::host::{CHILD_PIPE, FIND_PROGRAM, GET_OPTION, KILL, LINKAT, LOCK, RECV_FROM, SEND_TO, SET_OPTION, SET_SIZE, SPAWN};
 use rt::host::{POLL, READLINKAT, READ_AT, RECV, REMOVEAT, RENAMEAT, SEND, SHUTDOWN, SIZE, SOCKNAME};
 use rt::host::{STATAT, SYMLINKAT, SYNC, TRUNCATED, WORKERS, WRITE_AT, WRITING};
 use rt::slots::{DevOp, Pending, Ran, Table, mine, own_op, shared};
@@ -338,6 +338,21 @@ fn owes(fd: i64) -> Bool with Alloc, Futex {
 // `p` for the real device, at an address of this thread's.
 pub fn crossing(p: &Pending) -> usize with Alloc, Futex {
     let to = own_op();
+    if p.op == SPAWN {
+        // The directory, its second descriptor, came where a first buffer does.
+        let dir = *At::<i64>(p.b).get();
+        *to.get() = DevOp {
+            op: SPAWN,
+            fd: p.fd(),
+            buf: p.b2,
+            len: p.len2,
+            x: dir,
+            y: 0,
+            buf2: 0,
+            len2: 0,
+        };
+        return to.0
+    };
     let fd = match p.op {
         RECV
         | SEND
@@ -363,6 +378,9 @@ pub fn crossing(p: &Pending) -> usize with Alloc, Futex {
         | RECV_FROM
         | SET_OPTION
         | GET_OPTION
+        | CHILD_PIPE
+        | KILL
+        | FIND_PROGRAM
         | SHUTDOWN
         | SOCKNAME => p.fd(),
         CLOSE => p.x,

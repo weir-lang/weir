@@ -72,7 +72,7 @@ let s:builtins = [
       \ 'op_removeat', 'op_renameat', 'op_size', 'op_list', 'op_getrandom', 'op_sync', 'op_realtime',
       \ 'op_statat', 'op_fstat', 'op_readlinkat', 'op_symlinkat', 'op_shutdown', 'op_sockname', 'op_park_timeout',
       \ 'op_linkat', 'op_set_size', 'op_lock', 'op_bind', 'op_send_to', 'op_recv_from',
-      \ 'op_set_option', 'op_get_option', 'op_resolve',
+      \ 'op_set_option', 'op_get_option', 'op_resolve', 'op_spawn', 'op_child_pipe', 'op_kill', 'op_search_path', 'op_find_program',
       \ 'bytes_len', 'byte_at', 'byte_set', 'byte_get', 'byte_put', 'slice', 'slice_mut',
       \ 'str_len', 'str_byte', 'str_bytes', 'put_str', 'put_bytes', 'copy_bytes', 'load_be', 'load_le', 'store_be', 'store_le',
       \ 'str_load_be', 'str_load_le', 'bytes_align_offset', 'map_bytes',

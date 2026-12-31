@@ -8,7 +8,7 @@ use std::raw::{ptr_addr};
 use rt::door::{Door};
 use rt::epoll::{Epoll, Poller};
 use rt::futex::{Futex};
-use rt::net::{Bells, FileOps, IN, Sockets, answered, attempt};
+use rt::net::{Bells, FileOps, IN, Sockets, answered, attempt, last, received, sent};
 use rt::op::{Answer, Completion, EAGAIN, EALREADY, EINTR, EINVAL, EMFILE, ENFILE, ENOMEM, ENOSYS};
 use rt::op::{ACCEPT, CLOSE, EPERM, Flight, Landed, Op, READ_AT, RECV, Request, SEND, STATAT};
 use rt::op::{WRITE_AT, is_file};
@@ -125,19 +125,25 @@ impl Worker {
             Err(e) => return self.landed.back(key, Answer::failed(e)),
         };
         let f = Flight::new(key, r);
-        if (r is File | Close { sync: true, .. }) { return post(f, op, door, &mut self.landed) };
+        // The close of a child waits for its end.
+        let waits = match r {
+            File => true,
+            Close { fd, sync } => sync || child(fd) != 0,
+            _ => false,
+        };
+        if waits { return post(f, op, door, &mut self.landed) };
         match &mut self.engine {
-            OnRing(ring) => ring.submit(f, &mut self.landed),
+            OnRing(ring) => ring.submit(f, op.until(), &mut self.landed),
             // epoll takes no file, which is always ready to it, however long the disk needs.
             OnEpoll(_) if (r is ReadAt { .. } | WriteAt { .. }) => {
                 post(f, op, door, &mut self.landed)
             },
-            OnEpoll(p) => p.submit(f, &mut self.landed),
+            OnEpoll(p) => p.submit(f, op.until(), &mut self.landed),
             Off => self.landed.end(f, Answer::failed(ENOSYS)),
         }
     }
 
-    fn cancel(&mut self, key: u64) with Alloc, Sockets, Uring {
+    fn cancel(&mut self, key: u64) with Alloc, FileOps, Sockets, Uring {
         match &mut self.engine {
             OnRing(ring) => ring.cancel(key, &mut self.landed),
             OnEpoll(p) => p.cancel(key, &mut self.landed),
@@ -281,7 +287,7 @@ export "C" fn weir_dev_submit(at: i32, key: u64, op: &Op) with
 }
 
 // Asks for the end of the op under `key`; one that is answered already stays as it is.
-export "C" fn weir_dev_cancel(at: i32, key: u64) with Alloc, Sockets, Uring {
+export "C" fn weir_dev_cancel(at: i32, key: u64) with Alloc, FileOps, Sockets, Uring {
     let (w, _) = owned(at);
     w.cancel(key)
 }
@@ -378,9 +384,9 @@ const INTERRUPTED: i64 = -4;
 
 const NOT_YET: i64 = -11;
 
-// Runs `op` on the calling thread, which sleeps until it is over or `stop`, a descriptor or below
-// 0, has something to read. It is tried before each sleep and once more after a stop, so an op
-// that is over by then has its answer.
+// Runs `op` on the calling thread, which sleeps until it is over, its deadline is there or `stop`, a
+// descriptor or below 0, has something to read. It is tried before each sleep and once more after a
+// stop or the deadline, so an op that is over by then has its answer.
 fn run(op: &Op, val: &mut i64, stop: i32) -> i32 with FileOps, Futex, Heap, Sockets {
     if let Some(a) = at_a_file(op) { return given(a, val) };
     let r = match Request::read(op) {
@@ -389,8 +395,10 @@ fn run(op: &Op, val: &mut i64, stop: i32) -> i32 with FileOps, Futex, Heap, Sock
         Ok(r) => r,
         Err(e) => return given(Answer::failed(e), val),
     };
+    let until = op.until();
     let asked = false;
-    loop {
+    let over = until != i64::MAX && until <= now();
+    while !over {
         let (fd, events) = match attempt(&mut r) {
             Ended(a) => return given(a, val),
             Waits { fd, events } => (fd, events),
@@ -400,20 +408,25 @@ fn run(op: &Op, val: &mut i64, stop: i32) -> i32 with FileOps, Futex, Heap, Sock
             return -1
         };
         let fds = [fd, events.wrap(), stop, IN.wrap()];
-        let n = woken(&mut fds, None);
+        let n = woken(&mut fds, until);
         if n < 0 {
             abandon(&r);
             return given(Answer::of(n), val)
         };
+        over = n == 0;
         asked = stop >= 0 && fds[3].wrap::<u32>() >> 16 & IN != 0
     }
+    given(last(&mut r), val)
 }
 
-// Polls again where a signal ended it.
-fn woken(fds: &mut [i32; 4], ns: Option<i64>) -> i64 with Sockets {
+// Polls until `until`, for ever where it is `i64::MAX`, again where a signal ended it; 0 once the
+// clock is there.
+fn woken(fds: &mut [i32; 4], until: i64) -> i64 with Futex, Sockets {
     loop {
-        let n = poll(fds, ns);
-        if n != 0 -% i64::from(EINTR) || ns.is_some() { return n }
+        let left = if until == i64::MAX { None } else { Some(until -| now()) };
+        if let Some(ns) = left && ns <= 0 { return 0 };
+        let n = poll(fds, left);
+        if n != 0 && n != 0 -% i64::from(EINTR) { return n }
     }
 }
 
@@ -425,13 +438,8 @@ fn abandon(r: &Request) with Sockets {
 
 fn slept(ns: i64, val: &mut i64, stop: i32) -> i32 with Futex, Sockets {
     let end = if ns <= 0 { 0 } else { now() +| ns };
-    loop {
-        let left = if ns <= 0 { 0 } else { end -| now() };
-        if left <= 0 { return given(Answer::of(0), val) };
-        let n = woken(&mut [-1, 0, stop, IN.wrap()], Some(left));
-        if 0 < n { return -1 };
-        if n < 0 && n != 0 -% i64::from(EINTR) { return given(Answer::of(n), val) }
-    }
+    let n = woken(&mut [-1, 0, stop, IN.wrap()], end);
+    if 0 < n { -1 } else { given(Answer::of(n), val) }
 }
 
 export "C" fn weir_dev_run(op: &Op, val: &mut i64) -> i64 with FileOps, Futex, Heap, Sockets {
@@ -460,14 +468,14 @@ export "C" fn weir_dev_cancel_fd_close(fd: i32) with Sockets {
     Sockets.close(fd);
 }
 
-// Tries a RECV, SEND or ACCEPT once: 1 done, -1 failed, 0 where it would wait.
-export "C" fn weir_dev_try(op: &Op, val: &mut i64) -> i32 with Sockets {
+// Tries a RECV, SEND or ACCEPT once, whatever its deadline: 1 done, -1 failed, 0 where it would wait.
+export "C" fn weir_dev_try(op: &Op, val: &mut i64) -> i32 with FileOps, Sockets {
     let (fd, lent) = (op.descriptor(), op.lent());
     if let Err(e) = Request::read(op) { return given(Answer::failed(e), val) -% 1 };
     loop {
         let r = match op.code {
-            RECV => recv(fd, lent),
-            SEND => send(fd, lent),
+            RECV => received(fd, lent, i64::MAX),
+            SEND => sent(fd, lent),
             ACCEPT => accept(fd),
             _ => 0 -% i64::from(EINVAL),
         };

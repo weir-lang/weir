@@ -2,9 +2,9 @@
 // `weir build --confine` has the kernel hold it to (docs/systems.md §26).
 //
 // It holds more than it may use, never less: an op lowered in any instance `main` reaches counts,
-// on a path that never runs or over a simulated network too. Starting a process, io_uring and
-// changes of a file's metadata are never held, since no root capability gives them; threads,
-// clocks, entropy and descriptors it was given are never refused.
+// on a path that never runs or over a simulated network too. Starting a process (EPERM), io_uring
+// and changes of a file's metadata are never held, since no root capability gives them; threads,
+// clocks, entropy and descriptors it was given or made are never refused.
 use std::string::{Display, Fmt, put_str};
 use builtin::{Device};
 
@@ -26,9 +26,7 @@ impl Authority {
     // It with what `d` needs.
     pub fn with(self, d: Device) -> Authority {
         match d {
-            Listen | Connect | Accept | Recv | Send | Shutdown | Sockname => {
-                Authority { net: true, ..self }
-            },
+            Listen | Connect | Accept | Shutdown | Sockname => { Authority { net: true, ..self } },
             Bind | SendTo | RecvFrom | SetOption | GetOption | Resolve => {
                 Authority { net: true, ..self }
             },
@@ -50,6 +48,8 @@ impl Authority {
             | Linkat
             | SetSize
             | Lock => { Authority { files: true, ..self } },
+            // A socket to receive from is made only by an operation that needs the network.
+            Recv | Send | Spawn | ChildPipe | Kill | SearchPath | FindProgram => self,
             Close | Device::Poll | Timeout | Now | Realtime | Getrandom => self,
         }
     }

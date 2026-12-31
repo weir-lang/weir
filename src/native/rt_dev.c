@@ -36,12 +36,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
@@ -68,6 +70,7 @@
 #define WAKE_KEY ((UINT64_C(1) << 63) | 1)
 #define DEADLINE_KEY ((UINT64_C(1) << 63) | 3)
 #define CANCEL_TAG ((UINT64_C(1) << 63) | 2)
+#define LINK_TAG ((UINT64_C(1) << 63) | 4)
 #define EP_WAKE UINT64_MAX
 
 enum { BACKEND_NONE, BACKEND_URING, BACKEND_EPOLL, BACKEND_KQUEUE };
@@ -88,11 +91,12 @@ enum { RD_IN = POLLIN, RD_OUT = POLLOUT, RD_ERR = POLLERR, RD_HUP = POLLHUP, RD_
 #endif
 
 /* Kinds of pending entry. K_STEP: a readiness-backend op (epoll, kqueue) waiting on an fd. K_TIMER:
- * a readiness-backend TIMEOUT, on its worker's deadline heap (no fd: a timer still runs when
- * descriptors run out).
- * K_UCONNECT and K_UTIMEOUT: io_uring ops whose completion needs the entry (the socket, the
- * timespec the kernel still reads). Every other io_uring op needs no entry. */
-enum { K_STEP = 1, K_TIMER, K_UCONNECT, K_UTIMEOUT };
+ * a readiness-backend TIMEOUT (no fd: a timer still runs when descriptors run out).
+ * K_UCONNECT, K_UTIMEOUT and K_UOP: io_uring ops whose completion needs the entry (the socket, the
+ * timespec the kernel still reads, the operands of a POLL or of an op with a deadline). K_UCHILD: a
+ * RECV or SEND of a child's descriptor or pipe, whose wait is a poll. Every other io_uring op needs
+ * no entry. */
+enum { K_STEP = 1, K_TIMER, K_UCONNECT, K_UTIMEOUT, K_UOP, K_UCHILD };
 
 typedef struct Entry Entry;
 struct Entry {
@@ -103,14 +107,17 @@ struct Entry {
   uint32_t wait;        /* RD_ events the entry waits for */
   int started;          /* CONNECT: socket made and connect issued */
   int linked;           /* on its fd's wait list */
+  int timed;            /* on the worker's deadline heap; io_uring: a linked timeout ends it */
+  int asked;            /* io_uring: its cancel was requested */
   Entry *hnext;         /* key bucket chain */
   Entry *wnext, *wprev; /* the fd's wait list */
-  Entry *fnext;         /* free list */
+  Entry *fnext;         /* free list; io_uring: `again` */
   struct sockaddr_in sa;
   struct timespec ts;
-  int64_t due;          /* K_TIMER: CLOCK_MONOTONIC deadline, ns */
-  uint64_t seq;         /* K_TIMER: submission order, which breaks deadline ties */
-  uint32_t heap_at;     /* K_TIMER: index in the worker's timer heap */
+  /* On the worker's deadline heap (`timed`): */
+  int64_t due;          /* CLOCK_MONOTONIC deadline, ns */
+  uint64_t seq;         /* submission order, which breaks deadline ties */
+  uint32_t heap_at;     /* index in the heap */
 };
 
 /* An fd's registration on one worker's epoll set or kqueue: edge-triggered and kept between ops, so
@@ -151,6 +158,7 @@ typedef struct {
 #if defined(__linux__)
   Uring u;        /* io_uring backend */
 #endif
+  Entry *again;   /* io_uring: K_UCHILD entries to wait again */
   int wake_armed; /* io_uring: a READ on efd is in the ring */
   int woke;       /* a wake completed since the last reap returned */
   struct timespec deadline_ts; /* io_uring: the absolute IORING_OP_TIMEOUT a bounded reap armed */
@@ -176,7 +184,8 @@ typedef struct {
 #else
   struct kevent ev[64];
 #endif
-  /* readiness timers: a binary min-heap of K_TIMER entries by (due, seq) */
+  /* the readiness backends' deadlines, a TIMEOUT's or a wait's: a binary min-heap of `timed`
+   * entries by (due, seq) */
   Entry **timers;
   uint32_t ntimers, timer_cap;
   uint64_t timer_seq;
@@ -234,6 +243,14 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val);
 int weir_dev_fs_close(int fd, int sync);
 /* One READ_AT or WRITE_AT: the bytes moved, or -errno. */
 int64_t weir_dev_fs_at(const WeirDevOp *op);
+/* Whether `fd` is a child descriptor or the end of a child's pipe: 0 for neither. */
+int weir_dev_child(int fd);
+/* One RECV or SEND of such a descriptor, which never blocks: what it answers, or -errno, -EAGAIN
+ * where it would wait and -ENOTSOCK for any other. */
+int64_t weir_dev_child_io(const WeirDevOp *op);
+/* Whether an RECV of the child `fd` that found it ready to read would be answered: the end of a pipe
+ * of its is no record. */
+int weir_dev_child_ready(int fd);
 /* Closes `fd` and counts it closed; how often a descriptor of its number was. */
 int weir_dev_close(int fd);
 uint32_t weir_dev_closes(int fd);
@@ -261,6 +278,15 @@ uint8_t rt_dev_tsan(void) {
 #endif
   return 0;
 }
+
+/* Starts a process in this one's memory, which waits until it runs its program or ends: `run(with)`
+ * on the stack that ends at `stack`, its pidfd at `*to`. Its number, or an errno below 0. */
+#if defined(__linux__)
+int64_t rt_process_start(char *stack, int *to, int (*run)(void *), void *with) {
+  int r = clone(run, stack, CLONE_VM | CLONE_VFORK | 0x1000 | SIGCHLD, with, to);
+  return r < 0 ? -errno : r;
+}
+#endif
 #endif
 
 #if defined(WEIR_DEV_REACTOR)
@@ -661,12 +687,14 @@ static int watch_missing(Worker *w, int fd, uint32_t need) {
 }
 
 /* What an attempt learned about the fd's readiness: EAGAIN found `e->wait` missing, and a recv that
- * filled less than its buffer drained the socket (a later arrival raises a new edge). */
+ * filled less than its buffer drained the socket (a later arrival raises a new edge). A child's
+ * record is as short as it is, whatever else there is to read. */
 static void watch_learn(Worker *w, const Entry *e, int r, int64_t val) {
   if (e->fd < 0 || (uint32_t)e->fd >= w->wcap) return;
   Watch *wt = &w->watch[e->fd];
   if (r == 0) wt->ready &= ~e->wait;
-  else if (r == 1 && e->op.op == WEIR_DEV_RECV && (uint64_t)val < e->op.len) wt->ready &= ~(uint32_t)RD_IN;
+  else if (r == 1 && e->op.op == WEIR_DEV_RECV && (uint64_t)val < e->op.len && !weir_dev_child(e->fd))
+    wt->ready &= ~(uint32_t)RD_IN;
 }
 
 static void timer_remove(Worker *w, Entry *e);
@@ -675,7 +703,7 @@ static void timer_remove(Worker *w, Entry *e);
  * nothing. */
 static void retire(Worker *w, Entry *e) {
   if (e->linked) wl_unlink(w, e);
-  if (e->kind == K_TIMER) timer_remove(w, e);
+  if (e->timed && e->kind <= K_TIMER) timer_remove(w, e);
   hash_remove(w, e);
   entry_free(w, e);
 }
@@ -2092,12 +2120,653 @@ static int fs_datasync(int fd) {
 #endif
 }
 
+/* ---- children (systems.md §28.1) ----
+ *
+ * SPAWN answers a child descriptor: on Linux an epoll instance over the child's pidfd and this
+ * side's ends of the pipes nobody took, so one readiness wait on it, by any backend, waits for
+ * whatever comes next of the child. RECV of it (`child_next`) reads the pipes and asks for the
+ * end; nothing reaps the child before CLOSE does, so its number and its group's name no other
+ * process meanwhile. A cell of `g_child_of` says what a descriptor is: a child, or the end of a
+ * pipe CHILD_PIPE handed out, which RECV and SEND read and write. */
+
+/* What `weir_dev_child` answers. */
+enum { CHILD_NONE, CHILD_PROCESS, CHILD_END };
+
+#if defined(__linux__)
+#ifndef CLONE_PIDFD
+#define CLONE_PIDFD 0x1000
+#endif
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC 4
+#endif
+/* `waitid`'s P_PIDFD, which <sys/wait.h> has since glibc 2.36. */
+#define CHILD_P_PIDFD ((idtype_t)3)
+
+typedef struct Child Child;
+struct Child {
+  pthread_mutex_t lock;
+  int fd, pidfd;
+  pid_t pid;
+  int pipe[3];    /* this side's ends that nobody took; -1 */
+  int group;      /* it leads a process group of its own */
+  int ended;
+  int status;     /* once ended: as its record has it */
+  int left[3];    /* once ended: the bytes each output's pipe held then and still holds */
+  int turn;       /* the output read first next, 1 or 2 */
+  Child *next, **at;
+};
+
+/* A child whose close may not kill it (EPERM: it is another user's by now) and does not wait: each
+ * later start and close reaps those that ended since, under `g_child_lock`. */
+typedef struct ChildLeft ChildLeft;
+struct ChildLeft {
+  int pidfd;
+  ChildLeft *next;
+};
+
+/* The cell of a pipe's end. */
+static Child g_child_end;
+/* The cell of a descriptor that finds programs. */
+static Child g_search_path;
+
+enum { CHILD_CHUNK = 4096, CHILD_CHUNKS = 1 << 16 };
+static Child **g_child_of[CHILD_CHUNKS];
+/* The children not closed, under `g_child_lock`, as every change of a cell is. */
+static Child *g_children;
+static ChildLeft *g_children_left;
+static pthread_mutex_t g_child_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Starts between their check of `g_child_halting` and their place in `g_children` (atomic). */
+static int g_child_starts;
+/* 1 once the process ends (atomic): no child is started any more. */
+static int g_child_halting;
+/* 1 once the process started one (atomic): until then no descriptor is looked up. */
+static int g_child_any;
+/* 1 in a confined program, whose filter refuses it a process. */
+static int g_child_refused;
+
+/* What the cell of `fd` holds. */
+static Child *cell_at(int fd) {
+  if (!__atomic_load_n(&g_child_any, __ATOMIC_ACQUIRE) || fd < 0) return NULL;
+  uint32_t c = (uint32_t)fd / CHILD_CHUNK;
+  Child **p = c < CHILD_CHUNKS ? __atomic_load_n(&g_child_of[c], __ATOMIC_ACQUIRE) : NULL;
+  return p ? __atomic_load_n(&p[(uint32_t)fd % CHILD_CHUNK], __ATOMIC_ACQUIRE) : NULL;
+}
+
+static Child *child_at(int fd) {
+  Child *c = cell_at(fd);
+  return c == &g_search_path ? NULL : c;
+}
+
+int weir_dev_child(int fd) {
+  const Child *c = child_at(fd);
+  return !c ? CHILD_NONE : c == &g_child_end ? CHILD_END : CHILD_PROCESS;
+}
+
+/* Under `g_child_lock`. */
+static void child_set(int fd, Child *c) {
+  uint32_t i = (uint32_t)fd / CHILD_CHUNK;
+  if (i >= CHILD_CHUNKS) fatal("fd past the child table", 0);
+  Child **p = g_child_of[i];
+  if (!p) {
+    p = xcalloc(CHILD_CHUNK, sizeof *p);
+    __atomic_store_n(&g_child_of[i], p, __ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&p[(uint32_t)fd % CHILD_CHUNK], c, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_child_any, 1, __ATOMIC_RELEASE);
+}
+
+/* SPAWN's record (rt_dev.h), its strings where they lie in it. */
+typedef struct {
+  char **argv, **envp;
+  const uint8_t *input;
+  size_t ninput;
+} ChildSpec;
+
+static uint32_t child_u32(const uint8_t *b) {
+  return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+/* Reads the `n` bytes at `b` into `*s`, whose `argv` the caller frees: 0, or EINVAL. */
+static int child_spec(uint8_t *b, size_t n, ChildSpec *s) {
+  if (n < WEIR_DEV_SPEC_HEAD || (b[0] & ~WEIR_DEV_SPAWN_GROUP) || b[1] > WEIR_DEV_STREAM_BYTES ||
+      b[2] > WEIR_DEV_STREAM_PIPE || b[3] > WEIR_DEV_STREAM_PIPE)
+    return EINVAL;
+  size_t nargs = child_u32(b + 4), nvars = child_u32(b + 8), at = WEIR_DEV_SPEC_HEAD;
+  /* Each string has its NUL at least. */
+  if (nargs == 0 || nargs + nvars > n - at) return EINVAL;
+  char **v = xcalloc(nargs + nvars + 2, sizeof *v);
+  for (size_t i = 0; i < nargs + nvars; i++) {
+    const uint8_t *end = memchr(b + at, 0, n - at);
+    if (!end) {
+      free(v);
+      return EINVAL;
+    }
+    v[i < nargs ? i : i + 1] = (char *)b + at;
+    at = (size_t)(end - b) + 1;
+  }
+  if (b[1] != WEIR_DEV_STREAM_BYTES && at != n) {
+    free(v);
+    return EINVAL;
+  }
+  *s = (ChildSpec){v, v + nargs + 1, b + at, n - at};
+  return 0;
+}
+
+/* What the new process is told, in the memory it shares until it runs its program, and the errno
+ * it leaves there. */
+typedef struct {
+  const ChildSpec *spec;
+  int prog, cwd, streams[3]; /* a stream's descriptor; -1: this process's own */
+  int group, script;
+  int err;
+} ChildStart;
+
+/* ThreadSanitizer is in no process that shares its memory with another: there the new process has a copy
+ * of it, but for the page `ChildStart` is in, and its code is not instrumented. */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define CHILD_COPIED 1
+#endif
+#endif
+#ifndef CHILD_COPIED
+#define CHILD_COPIED 0
+#endif
+
+/* `fd`, or a copy of it past the standard streams, which the new process is about to replace. */
+__attribute__((no_sanitize("thread"))) static int child_above(int fd) {
+  return fd < 0 || fd > 2 ? fd : (int)syscall(__NR_fcntl, fd, F_DUPFD_CLOEXEC, 3);
+}
+
+/* The new process while the thread that made it is held (CLONE_VFORK): system calls alone, with every
+ * signal blocked. */
+__attribute__((no_sanitize("thread"))) static int child_main(void *arg) {
+  ChildStart *s = arg;
+  /* The kernel's `struct sigaction` of a default action. An ignored signal would stay ignored in
+   * the program, SIGPIPE above all. */
+  static const uint64_t normal[8];
+  const uint64_t none = 0;
+  for (int sig = 1; sig <= 64; sig++) {
+    if (sig != SIGKILL && sig != SIGSTOP) syscall(__NR_rt_sigaction, sig, normal, NULL, sizeof none);
+  }
+  int prog = child_above(s->prog), cwd = child_above(s->cwd), streams[3];
+  int ok = prog >= 0 && cwd >= 0 && (!s->group || syscall(__NR_setpgid, 0, 0) == 0);
+  for (int i = 0; ok && i < 3; i++) ok = (streams[i] = child_above(s->streams[i])) >= 0 || s->streams[i] < 0;
+  for (int i = 0; ok && i < 3; i++) ok = streams[i] < 0 || syscall(__NR_dup3, streams[i], i, 0) >= 0;
+  if (ok && syscall(__NR_fchdir, cwd) == 0) {
+    if (syscall(__NR_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC) < 0) {
+      if (errno == EINVAL) errno = ENOSYS; /* before Linux 5.11 */
+    } else if (!s->script || syscall(__NR_fcntl, prog, F_SETFD, 0) == 0) {
+      syscall(__NR_rt_sigprocmask, SIG_SETMASK, &none, NULL, sizeof none);
+      syscall(__NR_execveat, prog, "", s->spec->argv, s->spec->envp, AT_EMPTY_PATH);
+    }
+  }
+  s->err = errno;
+  for (;;) syscall(__NR_exit_group, 127);
+}
+
+#define CHILD_STACK 65536
+
+/* How long a program that is open for writing is tried again, in milliseconds. A process between its
+ * clone and its exec has the descriptors of every thread here, the one through which another thread
+ * just wrote and closed a program among them. */
+#define CHILD_BUSY_MS 200
+
+/* The most a process that ends waits for each of the two, in milliseconds. */
+#define CHILD_END_MS 500
+
+/* Starts the process, which runs its program once this returns 0. */
+static int child_clone(const ChildStart *start, Child *c) {
+  /* What it is told at the start of its stack. */
+  char *stack = mmap(NULL, CHILD_STACK, PROT_READ | PROT_WRITE,
+                     (CHILD_COPIED ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS, -1, 0);
+  if (stack == MAP_FAILED) return errno;
+  ChildStart *s = (ChildStart *)(void *)stack;
+  *s = *start;
+  const uint64_t all = ~UINT64_C(0);
+  uint64_t old;
+  int err;
+  for (int waited = 0;; waited += 2) {
+    s->err = 0;
+    syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, sizeof all);
+#if CHILD_COPIED
+    c->pid = (pid_t)syscall(__NR_clone, CLONE_VFORK | CLONE_PIDFD | SIGCHLD, NULL, &c->pidfd, NULL, NULL);
+    if (c->pid == 0) child_main(s);
+#else
+    c->pid = clone(child_main, stack + CHILD_STACK, CLONE_VM | CLONE_VFORK | CLONE_PIDFD | SIGCHLD, s, &c->pidfd);
+#endif
+    err = c->pid < 0 ? errno : s->err;
+    syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, sizeof old);
+    if (err && c->pid >= 0) {
+      while (waitid(CHILD_P_PIDFD, (id_t)c->pidfd, NULL, WEXITED) < 0 && errno == EINTR) {}
+      close(c->pidfd);
+    }
+    if (err) c->pidfd = -1;
+    if (err != ETXTBSY || waited >= CHILD_BUSY_MS || __atomic_load_n(&g_child_halting, __ATOMIC_SEQ_CST)) break;
+    nanosleep(&(struct timespec){0, 2000000}, NULL);
+  }
+  munmap(stack, CHILD_STACK);
+  return err;
+}
+
+/* A file in memory that holds the `n` bytes at `b`, to be read from its start; -1 and errno. */
+static int child_input(const uint8_t *b, size_t n) {
+  int fd = memfd_create("input", MFD_CLOEXEC);
+  if (fd < 0) return -1;
+  size_t at = 0;
+  while (at < n) {
+    ssize_t w = pwrite(fd, b + at, n - at, (off_t)at);
+    if (w > 0) {
+      at += (size_t)w;
+    } else if (w == 0 || errno != EINTR) {
+      int err = w ? errno : EIO;
+      close(fd);
+      errno = err;
+      return -1;
+    }
+  }
+  return fd;
+}
+
+static int child_watch(const Child *c, int fd) {
+  struct epoll_event e = {.events = EPOLLIN};
+  return epoll_ctl(c->fd, EPOLL_CTL_ADD, fd, &e) < 0 ? errno : 0;
+}
+
+/* Sends `sig` to child `c` and to the group it leads, which the child itself may have left. A group's
+ * leader that ended keeps the group's number until it is reaped, so nothing else is reached. 0, or the
+ * errno of the child's own. */
+static int child_signal(const Child *c, int sig) {
+  int own = !c->group || getpgid(c->pid) != c->pid;
+  if (c->group && kill(-c->pid, sig) < 0 && !own) return errno;
+  return own && syscall(__NR_pidfd_send_signal, c->pidfd, sig, NULL, 0) < 0 ? errno : 0;
+}
+
+/* Reaps those of `g_children_left` that ended. Under `g_child_lock`. */
+static void child_sweep(void) {
+  for (ChildLeft **at = &g_children_left; *at;) {
+    ChildLeft *l = *at;
+    siginfo_t si = {0};
+    if (waitid(CHILD_P_PIDFD, (id_t)l->pidfd, &si, WEXITED | WNOHANG) == 0 && si.si_pid == 0) {
+      at = &l->next;
+      continue;
+    }
+    *at = l->next;
+    close(l->pidfd);
+    free(l);
+  }
+}
+
+/* Has the kernel forget child `c`, sent SIGKILL with the answer `err`: at once, or, where it may not be
+ * killed, once it ended by itself. */
+static void child_reap(Child *c, int err) {
+  if (err != EPERM) {
+    while (waitid(CHILD_P_PIDFD, (id_t)c->pidfd, NULL, WEXITED) < 0 && errno == EINTR) {}
+    return;
+  }
+  ChildLeft *l = xcalloc(1, sizeof *l);
+  l->pidfd = c->pidfd;
+  c->pidfd = -1;
+  pthread_mutex_lock(&g_child_lock);
+  l->next = g_children_left;
+  g_children_left = l;
+  pthread_mutex_unlock(&g_child_lock);
+}
+
+static void child_free(Child *c) {
+  for (int i = 0; i < 3; i++) {
+    if (c->pipe[i] >= 0) close(c->pipe[i]);
+  }
+  if (c->pidfd >= 0) close(c->pidfd);
+  pthread_mutex_destroy(&c->lock);
+  free(c);
+}
+
+/* A process that has its children's ends ignored is told of none. */
+static void child_heed(void) {
+  struct sigaction a;
+  if (sigaction(SIGCHLD, NULL, &a) == 0 && (a.sa_handler == SIG_IGN || (a.sa_flags & SA_NOCLDWAIT))) {
+    memset(&a, 0, sizeof a);
+    sigaction(SIGCHLD, &a, NULL);
+  }
+}
+
+/* Whether program `fd` is a script, whose interpreter opens it by its number. One open to be run alone
+ * is read through a descriptor of its own; where that may not be it is none, as no interpreter could. */
+static int child_script(int fd) {
+  char head[2], path[32];
+  ssize_t n = pread(fd, head, 2, 0);
+  if (n < 0 && errno == EBADF) {
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f < 0) return errno != EACCES;
+    n = pread(f, head, 2, 0);
+    close(f);
+  }
+  return n == 2 && head[0] == '#' && head[1] == '!';
+}
+
+static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
+  ChildSpec spec;
+  if (g_child_refused) return EPERM;
+  int err = child_spec(b, n, &spec);
+  if (err) return err;
+  __atomic_add_fetch(&g_child_starts, 1, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&g_child_halting, __ATOMIC_SEQ_CST)) {
+    __atomic_sub_fetch(&g_child_starts, 1, __ATOMIC_SEQ_CST);
+    free(spec.argv);
+    return EAGAIN;
+  }
+  child_heed();
+  Child *c = xcalloc(1, sizeof *c);
+  *c = (Child){.fd = -1, .pidfd = -1, .pipe = {-1, -1, -1}, .group = b[0] & WEIR_DEV_SPAWN_GROUP, .turn = 1};
+  pthread_mutex_init(&c->lock, NULL);
+  ChildStart s = {.spec = &spec, .prog = prog, .cwd = cwd, .streams = {-1, -1, -1}, .group = c->group};
+  s.script = child_script(prog);
+  c->fd = epoll_create1(EPOLL_CLOEXEC);
+  if (c->fd < 0) err = errno;
+  for (int i = 0; !err && i < 3; i++) {
+    int p[2];
+    switch (b[1 + i]) {
+    case WEIR_DEV_STREAM_NULL:
+      if ((s.streams[i] = open("/dev/null", (i ? O_WRONLY : O_RDONLY) | O_CLOEXEC)) < 0) err = errno;
+      break;
+    case WEIR_DEV_STREAM_BYTES:
+      if ((s.streams[i] = child_input(spec.input, spec.ninput)) < 0) err = errno;
+      break;
+    case WEIR_DEV_STREAM_PIPE:
+      if (pipe2(p, O_CLOEXEC) < 0) {
+        err = errno;
+        break;
+      }
+      c->pipe[i] = p[i ? 0 : 1];
+      s.streams[i] = p[i ? 1 : 0];
+      /* This side's end alone: the flag is the open file's, and each end is its own. */
+      if (fcntl(c->pipe[i], F_SETFL, O_NONBLOCK) < 0) err = errno;
+      if (!err && i) err = child_watch(c, c->pipe[i]);
+      break;
+    default:
+      break;
+    }
+  }
+  if (!err) err = child_clone(&s, c);
+  for (int i = 0; i < 3; i++) {
+    if (s.streams[i] >= 0) close(s.streams[i]);
+  }
+  free(spec.argv);
+  if (!err && (err = child_watch(c, c->pidfd))) child_reap(c, child_signal(c, SIGKILL));
+  if (err) {
+    __atomic_sub_fetch(&g_child_starts, 1, __ATOMIC_SEQ_CST);
+    if (c->fd >= 0) close(c->fd);
+    child_free(c);
+    return err;
+  }
+  pthread_mutex_lock(&g_child_lock);
+  c->at = &g_children;
+  c->next = g_children;
+  if (c->next) c->next->at = &c->next;
+  g_children = c;
+  child_set(c->fd, c);
+  child_sweep();
+  pthread_mutex_unlock(&g_child_lock);
+  __atomic_sub_fetch(&g_child_starts, 1, __ATOMIC_SEQ_CST);
+  *val = c->fd;
+  return 0;
+}
+
+/* Whether `c`, whose lock is held, ended, which this leaves the kernel to remember. As it is first
+ * seen, what its pipes hold is all of its own output; a process it left behind may still write. */
+static int child_ended(Child *c) {
+  siginfo_t si = {0};
+  if (c->ended) return 1;
+  if (waitid(CHILD_P_PIDFD, (id_t)c->pidfd, &si, WEXITED | WNOHANG | WNOWAIT) < 0 || si.si_pid == 0) return 0;
+  c->ended = 1;
+  c->status = si.si_code == CLD_EXITED ? si.si_status & 255 : 256 + si.si_status + (si.si_code == CLD_DUMPED ? 128 : 0);
+  for (int i = 1; i < 3; i++) {
+    if (c->pipe[i] < 0 || ioctl(c->pipe[i], FIONREAD, &c->left[i]) < 0) c->left[i] = 0;
+  }
+  return 1;
+}
+
+/* RECV of child `c`: the next record of it in the `n` bytes at `b`, its length, or -EAGAIN. From
+ * `until` on one that runs is late whatever it wrote: a child that writes on and on would never be. */
+static int64_t child_next(Child *c, uint8_t *b, size_t n, int64_t until) {
+  if (n < WEIR_DEV_CHILD_RECORD) return -EINVAL;
+  pthread_mutex_lock(&c->lock);
+  int64_t r = 0;
+  if (until != INT64_MAX && until <= weir_dev_now() && !child_ended(c)) {
+    pthread_mutex_unlock(&c->lock);
+    return -ETIMEDOUT;
+  }
+  for (int again = 1; !r && again;) {
+    for (int k = 0; !r && k < 2; k++) {
+      int i = k ? 3 - c->turn : c->turn;
+      size_t most = n - 1;
+      if (c->ended && (size_t)c->left[i] < most) most = (size_t)c->left[i];
+      while (c->pipe[i] >= 0) {
+        ssize_t got = most ? read(c->pipe[i], b + 1, most) : 0;
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 && errno == EAGAIN && !c->ended) break;
+        if (got > 0) {
+          if (c->ended) c->left[i] -= (int)got;
+          c->turn = 3 - i;
+          b[0] = (uint8_t)i;
+          r = got + 1;
+          break;
+        }
+        /* Its end; the epoll instance forgets a closed pipe by itself. */
+        close(c->pipe[i]);
+        c->pipe[i] = -1;
+      }
+    }
+    if (r) break;
+    if (c->ended) {
+      b[0] = 0;
+      weir_dev_put_le(b, 1, 2, (uint64_t)c->status);
+      r = WEIR_DEV_CHILD_RECORD;
+    } else {
+      again = child_ended(c);
+    }
+  }
+  pthread_mutex_unlock(&c->lock);
+  return r ? r : -EAGAIN;
+}
+
+int64_t weir_dev_child_io(const WeirDevOp *op) {
+  int fd = (int)op->fd;
+  Child *c = child_at(fd);
+  if (!c || (c != &g_child_end && op->op != WEIR_DEV_RECV)) return -ENOTSOCK;
+  if (c != &g_child_end) return child_next(c, op->buf, (size_t)op->len, op->x);
+  ssize_t n;
+  do {
+    n = op->op == WEIR_DEV_RECV ? read(fd, op->buf, (size_t)op->len) : write(fd, op->buf, (size_t)op->len);
+  } while (n < 0 && errno == EINTR);
+  return n < 0 ? -errno : n;
+}
+
+int weir_dev_child_ready(int fd) {
+  Child *c = child_at(fd);
+  if (!c || c == &g_child_end) return 1;
+  pthread_mutex_lock(&c->lock);
+  struct pollfd p[3] = {{c->pipe[1], POLLIN, 0}, {c->pipe[2], POLLIN, 0}, {c->pidfd, POLLIN, 0}};
+  poll(p, 3, 0);
+  int r = c->ended || ((p[0].revents | p[1].revents | p[2].revents) & POLLIN);
+  /* A pipe at its end is no record, and would keep the instance ready. */
+  for (int i = 0; i < 2; i++) {
+    if (!(p[i].revents & POLLHUP) || (p[i].revents & POLLIN)) continue;
+    close(c->pipe[i + 1]);
+    c->pipe[i + 1] = -1;
+  }
+  pthread_mutex_unlock(&c->lock);
+  return r;
+}
+
+static int child_pipe(int fd, int64_t stream, int64_t *val) {
+  Child *c = child_at(fd);
+  if (!c || c == &g_child_end || stream < 0 || stream > 2) return EINVAL;
+  pthread_mutex_lock(&c->lock);
+  int p = c->pipe[stream];
+  if (p >= 0) {
+    if (stream) epoll_ctl(c->fd, EPOLL_CTL_DEL, p, NULL);
+    c->pipe[stream] = -1;
+  }
+  pthread_mutex_unlock(&c->lock);
+  if (p < 0) return EINVAL;
+  pthread_mutex_lock(&g_child_lock);
+  child_set(p, &g_child_end);
+  pthread_mutex_unlock(&g_child_lock);
+  *val = p;
+  return 0;
+}
+
+/* The directories PATH named, each open for its names alone, once one asked for them; under
+ * `g_child_lock` until then. */
+static int *g_search;
+static size_t g_nsearch;
+static int g_searched;
+
+/* SEARCH_PATH. An entry that is no absolute path is none: it would be another directory wherever the
+ * program stands. One that cannot be opened is none either. */
+static int search_path(int64_t *val) {
+  if (g_child_refused) return EPERM;
+  pthread_mutex_lock(&g_child_lock);
+  const char *all = getenv("PATH");
+  for (const char *p = g_searched ? NULL : all; p;) {
+    const char *end = strchrnul(p, ':');
+    char path[PATH_MAX];
+    if (*p == '/' && (size_t)(end - p) < sizeof path) {
+      memcpy(path, p, (size_t)(end - p));
+      path[end - p] = 0;
+      int fd = open(path, O_PATH | O_DIRECTORY | O_CLOEXEC);
+      if (fd >= 0) {
+        g_search = xrealloc(g_search, (g_nsearch + 1) * sizeof *g_search);
+        g_search[g_nsearch++] = fd;
+      }
+    }
+    p = *end ? end + 1 : NULL;
+  }
+  g_searched = 1;
+  /* A descriptor that can do nothing: no read or write of it waits, and no name is beneath it. */
+  int fd = open("/dev/null", O_PATH | O_CLOEXEC), err = fd < 0 ? errno : 0;
+  if (!err) child_set(fd, &g_search_path);
+  pthread_mutex_unlock(&g_child_lock);
+  *val = fd;
+  return err;
+}
+
+/* FIND_PROGRAM: `name` in the first of those directories that has a file of that name this process may
+ * run, by whatever links the system follows. The descriptor (O_PATH) reads nothing. */
+static int find_program(int fd, const char *name, size_t n, int64_t *val) {
+  char s[NAME_MAX + 1];
+  if (g_child_refused) return EPERM;
+  if (cell_at(fd) != &g_search_path || n == 0 || memchr(name, '/', n) || memchr(name, 0, n) ||
+      (name[0] == '.' && (n == 1 || (n == 2 && name[1] == '.'))))
+    return EINVAL;
+  if (n > NAME_MAX) return ENOENT;
+  memcpy(s, name, n);
+  s[n] = 0;
+  int err = ENOENT;
+  for (size_t i = 0; i < g_nsearch; i++) {
+    int f = openat(g_search[i], s, O_PATH | O_CLOEXEC);
+    struct stat st;
+    if (f < 0) continue;
+    if (fstat(f, &st) == 0 && S_ISREG(st.st_mode) &&
+        syscall(__NR_faccessat2, f, "", X_OK, AT_EACCESS | AT_EMPTY_PATH) == 0) {
+      *val = f;
+      return 0;
+    }
+    close(f);
+    err = EACCES;
+  }
+  return err;
+}
+
+static int child_kill(int fd, int64_t sig) {
+  Child *c = child_at(fd);
+  if (!c || c == &g_child_end || sig < 1 || sig > 64) return EINVAL;
+  pthread_mutex_lock(&c->lock);
+  int r = child_ended(c) ? ESRCH : child_signal(c, (int)sig);
+  pthread_mutex_unlock(&c->lock);
+  return r;
+}
+
+/* Before the close of `fd`: a child is ended, and `fd` no longer one. */
+static void child_close(int fd) {
+  Child *c = cell_at(fd);
+  if (!c) return;
+  int err = 0;
+  pthread_mutex_lock(&g_child_lock);
+  child_set(fd, NULL);
+  if (c != &g_child_end && c != &g_search_path) {
+    /* Killed while a halt still finds it. */
+    err = child_signal(c, SIGKILL);
+    *c->at = c->next;
+    if (c->next) c->next->at = c->at;
+  }
+  child_sweep();
+  pthread_mutex_unlock(&g_child_lock);
+  if (c == &g_child_end || c == &g_search_path) return;
+  child_reap(c, err);
+  child_free(c);
+}
+
+void weir_dev_children_end(void) {
+  __atomic_store_n(&g_child_halting, 1, __ATOMIC_SEQ_CST);
+  /* What has begun to start comes to the list or to nothing, and a thread has the lock for a moment. A
+   * fault's handler may stand on the one that does either: no wait here is for ever. */
+  int waited = 0, held = 0;
+  const struct timespec ms = {0, 1000000};
+  for (; __atomic_load_n(&g_child_starts, __ATOMIC_SEQ_CST) && waited < CHILD_END_MS; waited++) nanosleep(&ms, NULL);
+  if (!__atomic_load_n(&g_child_any, __ATOMIC_ACQUIRE)) return;
+  for (; !(held = pthread_mutex_trylock(&g_child_lock) == 0) && waited < 2 * CHILD_END_MS; waited++) nanosleep(&ms, NULL);
+  if (!held) return;
+  for (const Child *c = g_children; c; c = c->next) child_signal(c, SIGKILL);
+  pthread_mutex_unlock(&g_child_lock);
+}
+#else
+/* macOS starts no child: what it would take is docs/systems.md §28.1's. */
+int weir_dev_child(int fd) {
+  (void)fd;
+  return CHILD_NONE;
+}
+static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
+  (void)prog, (void)cwd, (void)b, (void)n, (void)val;
+  return ENOSYS;
+}
+int64_t weir_dev_child_io(const WeirDevOp *op) {
+  (void)op;
+  return -ENOTSOCK;
+}
+int weir_dev_child_ready(int fd) {
+  (void)fd;
+  return 1;
+}
+static int child_pipe(int fd, int64_t stream, int64_t *val) {
+  (void)fd, (void)stream, (void)val;
+  return EINVAL;
+}
+static int child_kill(int fd, int64_t sig) {
+  (void)fd, (void)sig;
+  return EINVAL;
+}
+static void child_close(int fd) { (void)fd; }
+static int search_path(int64_t *val) {
+  (void)val;
+  return ENOSYS;
+}
+static int find_program(int fd, const char *name, size_t n, int64_t *val) {
+  (void)fd, (void)name, (void)n, (void)val;
+  return ENOSYS;
+}
+void weir_dev_children_end(void) {}
+#endif
+
 /* CLOSE (decisions 4137, 4155, 4508), every descriptor's: under `sync` (a write through it that no
  * sync covers, rt.c's `fd_sync_take`) its data is brought to the device first (`fs_datasync`),
  * then it is closed; the first error of the two. A close interrupted by a signal has still closed
  * on Linux and Darwin, so EINTR is no error. */
 int weir_dev_fs_close(int fd, int sync) {
   int err = map_close(fd);
+  child_close(fd);
   if (sync && fs_datasync(fd) < 0 && !err) err = errno;
   if (weir_dev_close(fd) < 0 && errno != EINTR && !err) err = errno;
   return err;
@@ -2484,6 +3153,21 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
   case WEIR_DEV_SIZE:
     err = fs_size(fd, val);
     break;
+  case WEIR_DEV_SPAWN:
+    err = child_spawn(fd, (int)op->x, (uint8_t *)op->buf, (size_t)op->len, val);
+    break;
+  case WEIR_DEV_CHILD_PIPE:
+    err = child_pipe(fd, op->x, val);
+    break;
+  case WEIR_DEV_KILL:
+    err = child_kill(fd, op->x);
+    break;
+  case WEIR_DEV_SEARCH_PATH:
+    err = search_path(val);
+    break;
+  case WEIR_DEV_FIND_PROGRAM:
+    err = find_program(fd, (const char *)op->buf, (size_t)op->len, val);
+    break;
   case WEIR_DEV_LIST:
     err = fs_list(fd, (uint8_t *)op->buf, op->len, (uint64_t)op->x, val);
     break;
@@ -2544,7 +3228,8 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
  * and WRITE_AT (decision 4134). Called once the worker is ready, so the backend is chosen. */
 static int pooled(const WeirDevOp *op) {
   if (weir_dev_file_op(op->op)) return 1;
-  if (op->op == WEIR_DEV_CLOSE) return op->y != 0;
+  /* A child's close waits for it to end. */
+  if (op->op == WEIR_DEV_CLOSE) return op->y != 0 || weir_dev_child((int)op->fd);
   return backend() != BACKEND_URING && (op->op == WEIR_DEV_READ_AT || op->op == WEIR_DEV_WRITE_AT);
 }
 
@@ -2795,6 +3480,15 @@ static int connect_step(Entry *e, int64_t *val) {
   return 1;
 }
 
+/* RECV or SEND of `op`'s descriptor once the kernel said it is no socket (ENOTSOCK): as recv(2)
+ * answers, where it is a child's (`weir_dev_child_io`). */
+static ssize_t child_step(const WeirDevOp *op) {
+  int64_t n = weir_dev_child_io(op);
+  if (n >= 0) return (ssize_t)n;
+  errno = (int)-n;
+  return -1;
+}
+
 /* One attempt at any op except TIMEOUT. Returns 1 done (*val the result), -1 failed (*val errno),
  * 0 would block (e->wait the RD_ events to wait for, e->fd the fd). */
 static int step(Entry *e, int64_t *val) {
@@ -2806,10 +3500,12 @@ static int step(Entry *e, int64_t *val) {
     switch (op->op) {
     case WEIR_DEV_RECV:
       n = recv(fd, op->buf, (size_t)op->len, 0);
+      if (n < 0 && errno == ENOTSOCK) n = child_step(op);
       need = RD_IN;
       break;
     case WEIR_DEV_SEND:
       n = send(fd, op->buf, (size_t)op->len, MSG_NOSIGNAL);
+      if (n < 0 && errno == ENOTSOCK) n = child_step(op);
       need = RD_OUT;
       break;
     case WEIR_DEV_READ_AT:
@@ -2833,6 +3529,9 @@ static int step(Entry *e, int64_t *val) {
           *val = EBADF;
           return -1;
         }
+        if ((p.revents & POLLIN) && weir_dev_child(fd) && !weir_dev_child_ready(fd)) n = 0;
+      }
+      if (n > 0) {
         *val = p.revents;
         return 1;
       }
@@ -2968,14 +3667,23 @@ static void timer_remove(Worker *w, Entry *e) {
   timer_sift(w, i);
 }
 
+/* Puts `e` on the deadline heap, due at `due`. */
+static void timer_add(Worker *w, Entry *e, int64_t due) {
+  if (w->ntimers == w->timer_cap) {
+    w->timer_cap = w->timer_cap ? 2 * w->timer_cap : 64;
+    w->timers = xrealloc(w->timers, w->timer_cap * sizeof *w->timers);
+  }
+  e->timed = 1;
+  e->due = due;
+  e->seq = w->timer_seq++;
+  timer_place(w, w->ntimers++, e);
+  timer_sift(w, e->heap_at);
+}
+
 static void ep_timer(Worker *w, uint64_t key, const WeirDevOp *op) {
   if (op->x <= 0) {
     cq_push(w, key, 1, 0);
     return;
-  }
-  if (w->ntimers == w->timer_cap) {
-    w->timer_cap = w->timer_cap ? 2 * w->timer_cap : 64;
-    w->timers = xrealloc(w->timers, w->timer_cap * sizeof *w->timers);
   }
   Entry *e = entry_alloc(w);
   e->key = key;
@@ -2983,22 +3691,38 @@ static void ep_timer(Worker *w, uint64_t key, const WeirDevOp *op) {
   e->op = *op;
   e->fd = -1;
   int64_t now = weir_dev_now();
-  e->due = op->x > INT64_MAX - now ? INT64_MAX : now + op->x;
-  e->seq = w->timer_seq++;
   hash_insert(w, e);
-  timer_place(w, w->ntimers++, e);
-  timer_sift(w, e->heap_at);
+  timer_add(w, e, op->x > INT64_MAX - now ? INT64_MAX : now + op->x);
 }
 
-/* Completes every timer whose deadline has passed, earliest first. */
+/* The one try more an op gets once its deadline is there: `step`'s answer, ETIMEDOUT where it would
+ * still block. A CONNECT's socket is closed then. One begun only now gets a second look: a
+ * connection to this host is made by the time connect(2) returns, which says EINPROGRESS. */
+static int step_last(Entry *e, int64_t *val) {
+  int fresh = e->op.op == WEIR_DEV_CONNECT && !e->started;
+  int r = step(e, val);
+  if (r == 0 && fresh) r = step(e, val);
+  if (r != 0) return r;
+  if (e->op.op == WEIR_DEV_CONNECT) weir_dev_close(e->fd);
+  *val = ETIMEDOUT;
+  return -1;
+}
+
+/* Completes every timer and wait whose deadline has passed, earliest first. */
 static void ep_timers_fire(Worker *w) {
   if (w->ntimers == 0) return;
   int64_t now = weir_dev_now();
   while (w->ntimers > 0 && w->timers[0]->due <= now) {
     Entry *e = w->timers[0];
     uint64_t key = e->key;
+    int64_t val = 0;
+    int r = 1;
+    if (e->kind == K_STEP) {
+      r = step_last(e, &val);
+      watch_learn(w, e, r < 0 && val == ETIMEDOUT ? 0 : r, val);
+    }
     retire(w, e);
-    cq_push(w, key, 1, 0);
+    cq_push(w, key, r == 1, val);
   }
 }
 
@@ -3062,12 +3786,22 @@ static void ep_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
                   : op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_ACCEPT ? (uint32_t)RD_IN
                                                                          : 0;
   int r;
-  if (need && watch_missing(w, t.fd, need)) {
+  int missing = need && watch_missing(w, t.fd, need);
+  if (missing) {
     t.wait = need;
     r = 0;
   } else {
     r = step(&t, &val);
     watch_learn(w, &t, r, val);
+  }
+  int64_t until = INT64_MAX;
+  if (r == 0) {
+    until = weir_dev_until(op->op, op->x, op->y);
+    if (until != INT64_MAX && until <= weir_dev_now()) {
+      /* One not tried yet is: something may have come that no event told of. */
+      val = ETIMEDOUT;
+      r = missing || op->op == WEIR_DEV_CONNECT ? step_last(&t, &val) : -1;
+    }
   }
   if (r != 0) {
     cq_push(w, key, r == 1, val);
@@ -3076,6 +3810,7 @@ static void ep_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
   Entry *e = entry_alloc(w);
   *e = t;
   hash_insert(w, e);
+  if (until != INT64_MAX) timer_add(w, e, until);
   wl_push(w, e);
   int err = watch_sync(w, e->fd);
   if (err) {
@@ -3278,6 +4013,45 @@ static struct io_uring_sqe *sqe_get(Worker *w) {
   return s;
 }
 
+static void uring_commit_until(Worker *w, Entry *e, struct io_uring_sqe *s, int64_t until);
+
+/* Waits on a child's descriptor or pipe for the op of `e`, which found nothing there yet. The ring
+ * reads and writes sockets by RECV and SEND, which refuse these. */
+static void uring_wait_child(Worker *w, Entry *e) {
+  int64_t until = weir_dev_until(e->op.op, e->op.x, e->op.y);
+  struct io_uring_sqe *s = sqe_get(w);
+  s->opcode = IORING_OP_POLL_ADD;
+  s->fd = e->fd;
+  s->poll32_events = e->wait;
+  s->user_data = e->key;
+  e->timed = 0;
+  uring_commit_until(w, e, s, until);
+}
+
+static void uring_child(Worker *w, uint64_t key, const WeirDevOp *op) {
+  Entry t;
+  memset(&t, 0, sizeof t);
+  t.key = key;
+  t.op = *op;
+  t.kind = K_UCHILD;
+  t.fd = (int)op->fd;
+  int64_t val = 0;
+  int r = step(&t, &val);
+  int64_t until = weir_dev_until(op->op, op->x, op->y);
+  if (r == 0 && until != INT64_MAX && until <= weir_dev_now()) {
+    val = ETIMEDOUT;
+    r = -1;
+  }
+  if (r != 0) {
+    cq_push(w, key, r == 1, val);
+    return;
+  }
+  Entry *e = entry_alloc(w);
+  *e = t;
+  hash_insert(w, e);
+  uring_wait_child(w, e);
+}
+
 static void uring_complete(Worker *w, uint64_t key, int32_t res) {
   if (key == WAKE_KEY) {
     w->wake_armed = 0;
@@ -3298,7 +4072,23 @@ static void uring_complete(Worker *w, uint64_t key, int32_t res) {
   }
   int64_t ok;
   int64_t val;
-  if (e->kind == K_UCONNECT) {
+  if (res == -ECANCELED && e->timed && !e->asked) {
+    /* Its deadline, not a request: the timeout and a cancel both come as ECANCELED. */
+    ok = step_last(e, &val) == 1;
+  } else if (e->kind == K_UCHILD && res >= 0) {
+    int r = step(e, &val);
+    if (r == 0) { /* another reader was first */
+      e->fnext = w->again;
+      w->again = e;
+      return;
+    }
+    ok = r == 1;
+  } else if (e->kind == K_UOP || e->kind == K_UCHILD) {
+    ok = res >= 0;
+    val = res >= 0 ? res : -res;
+    /* The kernel tells a peer's shutdown (POLLRDHUP) unasked too, which poll(2) does not. */
+    if (ok && e->op.op == WEIR_DEV_POLL) val &= e->op.x | WEIR_DEV_POLL_UNASKED;
+  } else if (e->kind == K_UCONNECT) {
     if (res < 0) {
       weir_dev_close(e->fd);
       ok = 0;
@@ -3327,6 +4117,12 @@ static void uring_drain(Worker *w) {
     uring_complete(w, key, res);
   }
   __atomic_store_n(u->cq_head, head, __ATOMIC_RELEASE);
+  /* Past the loop: waiting again takes a place in the ring, which may drain it. */
+  while (w->again) {
+    Entry *e = w->again;
+    w->again = e->fnext;
+    uring_wait_child(w, e);
+  }
 }
 
 /* Publishes the SQE filled by the caller. The SQE is submitted by the owner's next reap (see
@@ -3391,6 +4187,32 @@ static void uring_timeout(Worker *w, uint64_t key, const WeirDevOp *op) {
   uring_commit(w);
 }
 
+/* Publishes `s`, the entry `sqe_get` gave for the op of `e`, to end at `until` (INT64_MAX: when it
+ * does): a timeout at that instant is linked behind it, which the kernel arms once it tried the op
+ * and which cancels it. One enter takes both, since a chain ends with the enter that took its head,
+ * so there is room for both first; `s` is not published yet and stays where it is. */
+static void uring_commit_until(Worker *w, Entry *e, struct io_uring_sqe *s, int64_t until) {
+  if (until == INT64_MAX) {
+    uring_commit(w);
+    return;
+  }
+  Uring *u = &w->u;
+  if (u->local_tail + 1 - __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE) >= u->sq_entries) {
+    uring_submit_pending(w, 0, 0);
+  }
+  e->timed = 1;
+  e->ts = ns_to_ts(until);
+  s->flags = IOSQE_IO_LINK;
+  uring_commit(w);
+  s = sqe_get(w);
+  s->opcode = IORING_OP_LINK_TIMEOUT;
+  s->addr = (uint64_t)(uintptr_t)&e->ts;
+  s->len = 1;
+  s->timeout_flags = IORING_TIMEOUT_ABS;
+  s->user_data = LINK_TAG;
+  uring_commit(w);
+}
+
 static void uring_connect(Worker *w, uint64_t key, const WeirDevOp *op) {
   Entry *e = entry_alloc(w);
   e->key = key;
@@ -3402,6 +4224,7 @@ static void uring_connect(Worker *w, uint64_t key, const WeirDevOp *op) {
     cq_push(w, key, 0, err);
     return;
   }
+  e->started = 1;
   hash_insert(w, e);
   struct io_uring_sqe *s = sqe_get(w);
   s->opcode = IORING_OP_CONNECT;
@@ -3409,7 +4232,7 @@ static void uring_connect(Worker *w, uint64_t key, const WeirDevOp *op) {
   s->addr = (uint64_t)(uintptr_t)&e->sa;
   s->off = sizeof e->sa;
   s->user_data = key;
-  uring_commit(w);
+  uring_commit_until(w, e, s, weir_dev_until(op->op, op->x, op->y));
 }
 
 static void uring_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
@@ -3436,21 +4259,29 @@ static void uring_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
     cq_push(w, key, 0, err);
     return;
   }
+  if ((op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_SEND || op->op == WEIR_DEV_POLL) &&
+      weir_dev_child((int)op->fd)) {
+    uring_child(w, key, op);
+    return;
+  }
   struct io_uring_sqe *s = sqe_get(w);
   s->user_data = key;
   s->fd = (int32_t)op->fd;
+  int64_t until = INT64_MAX;
   switch (op->op) {
   case WEIR_DEV_RECV:
     s->opcode = IORING_OP_RECV;
     s->addr = (uint64_t)(uintptr_t)op->buf;
     s->len = (uint32_t)op->len;
     s->msg_flags = 0;
+    until = op->x;
     break;
   case WEIR_DEV_SEND:
     s->opcode = IORING_OP_SEND;
     s->addr = (uint64_t)(uintptr_t)op->buf;
     s->len = (uint32_t)op->len;
     s->msg_flags = MSG_NOSIGNAL;
+    until = op->x;
     break;
   case WEIR_DEV_READ_AT:
     s->opcode = IORING_OP_READ;
@@ -3467,19 +4298,33 @@ static void uring_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
   case WEIR_DEV_ACCEPT:
     s->opcode = IORING_OP_ACCEPT;
     s->accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+    until = op->x;
     break;
   case WEIR_DEV_POLL:
     s->opcode = IORING_OP_POLL_ADD;
     s->poll32_events = (uint32_t)op->x;
+    until = op->y;
     break;
   default:
     fatal("io_uring_submit: unknown op", 0);
   }
   assert(op->len <= UINT32_MAX);
-  uring_commit(w);
+  if (until == INT64_MAX && op->op != WEIR_DEV_POLL) {
+    uring_commit(w);
+    return;
+  }
+  Entry *e = entry_alloc(w);
+  e->key = key;
+  e->op = *op;
+  e->kind = K_UOP;
+  e->fd = (int)op->fd;
+  hash_insert(w, e);
+  uring_commit_until(w, e, s, until < 0 ? 0 : until);
 }
 
 static void uring_cancel(Worker *w, uint64_t key) {
+  Entry *e = hash_find(w, key);
+  if (e) e->asked = 1;
   struct io_uring_sqe *s = sqe_get(w);
   s->opcode = IORING_OP_ASYNC_CANCEL;
   s->addr = key;
@@ -3737,6 +4582,27 @@ static void run_abandon(Entry *e) {
   if (e->op.op == WEIR_DEV_CONNECT && e->started) weir_dev_close(e->fd);
 }
 
+/* poll(2) of the `n` descriptors `p` until `until` on NOW's clock, INT64_MAX for ever, through
+ * signals: how many met an event, 0 once the clock is there, or -1 and errno. */
+static int poll_until(struct pollfd *p, nfds_t n, int64_t until) {
+  for (;;) {
+    int r;
+    if (until == INT64_MAX) {
+      r = poll(p, n, -1);
+    } else {
+      int64_t left = until - weir_dev_now();
+      if (left <= 0) return 0;
+#if defined(__linux__)
+      struct timespec ts = ns_to_ts(left);
+      r = ppoll(p, n, &ts, NULL);
+#else
+      r = poll(p, n, ns_to_ms(left)); /* rounded up: the clock is read again */
+#endif
+    }
+    if (r > 0 || (r < 0 && errno != EINTR)) return r;
+  }
+}
+
 int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
   int err = operand_err(op);
   if (err) {
@@ -3762,20 +4628,21 @@ int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
   memset(&e, 0, sizeof e);
   e.op = *op;
   e.fd = (int)op->fd;
-  for (;;) {
+  int64_t until = weir_dev_until(op->op, op->x, op->y);
+  int last = until != INT64_MAX && weir_dev_now() >= until;
+  while (!last) {
     int r = step(&e, val);
-    if (r == 1) return 1;
-    if (r < 0) return 0;
+    if (r != 0) return r == 1;
     struct pollfd p = {.fd = e.fd, .events = (short)e.wait};
-    for (;;) {
-      if (poll(&p, 1, -1) >= 0) break;
-      if (errno != EINTR) {
-        *val = errno;
-        run_abandon(&e);
-        return 0;
-      }
+    r = poll_until(&p, 1, until);
+    if (r < 0) {
+      *val = errno;
+      run_abandon(&e);
+      return 0;
     }
+    last = r == 0;
   }
+  return step_last(&e, val) == 1;
 }
 
 /* A wake descriptor (`wake_make`), never drained. */
@@ -3797,56 +4664,44 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
   if (op->op == WEIR_DEV_TIMEOUT) {
     /* The delay is waited on the cancel descriptor alone, against the monotonic clock. */
     int64_t now = weir_dev_now(), delay = op->x > 0 ? op->x : 0;
-    int64_t end = delay > INT64_MAX - now ? INT64_MAX : now + delay;
-    for (;;) {
-      int64_t left = end - weir_dev_now();
-      if (left <= 0) {
-        *val = 0;
-        return 1;
-      }
-#if defined(__linux__)
-      struct timespec ts = ns_to_ts(left);
-      int r = ppoll(&p[1], 1, &ts, NULL);
-#else
-      int r = poll(&p[1], 1, ns_to_ms(left)); /* rounded up: the clock is read again */
-#endif
-      if (r > 0) return -1;
-      if (r < 0 && errno != EINTR) {
-        *val = errno;
-        return 0;
-      }
-    }
+    int r = poll_until(&p[1], 1, delay > INT64_MAX - now ? INT64_MAX : now + delay);
+    *val = r < 0 ? errno : 0;
+    return r > 0 ? -1 : r == 0;
   }
   Entry e;
   memset(&e, 0, sizeof e);
   e.op = *op;
   e.fd = (int)op->fd;
+  int64_t until = weir_dev_until(op->op, op->x, op->y);
+  int last = until != INT64_MAX && weir_dev_now() >= until;
   int asked = 0;
-  for (;;) {
+  while (!last) {
     /* Tried before each wait, and once after a request: a completion the kernel has ready wins
      * over it, as on the simulated device. */
     int r = step(&e, val);
-    if (r == 1) return 1;
-    if (r < 0) return 0;
+    if (r != 0) return r == 1;
     if (asked) {
       run_abandon(&e);
       return -1;
     }
     p[0] = (struct pollfd){.fd = e.fd, .events = (short)e.wait};
     p[1].revents = 0;
-    for (;;) {
-      if (poll(p, 2, -1) >= 0) break;
-      if (errno != EINTR) {
-        *val = errno;
-        run_abandon(&e);
-        return 0;
-      }
+    r = poll_until(p, 2, until);
+    if (r < 0) {
+      *val = errno;
+      run_abandon(&e);
+      return 0;
     }
     asked = (p[1].revents & POLLIN) != 0;
+    last = r == 0;
   }
+  return step_last(&e, val) == 1;
 }
 
-int weir_dev_try(const WeirDevOp *op, int64_t *val) {
+int weir_dev_try(const WeirDevOp *asked, int64_t *val) {
+  WeirDevOp whole = *asked;
+  const WeirDevOp *op = &whole;
+  if (op->op == WEIR_DEV_RECV) whole.x = INT64_MAX; /* a child's receive reads its deadline */
   int err = operand_err(op);
   if (err) {
     *val = err;
@@ -3858,9 +4713,11 @@ int weir_dev_try(const WeirDevOp *op, int64_t *val) {
     switch (op->op) {
     case WEIR_DEV_RECV:
       n = recv(fd, op->buf, (size_t)op->len, MSG_DONTWAIT);
+      if (n < 0 && errno == ENOTSOCK) n = child_step(op);
       break;
     case WEIR_DEV_SEND:
       n = send(fd, op->buf, (size_t)op->len, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (n < 0 && errno == ENOTSOCK) n = child_step(op);
       break;
     case WEIR_DEV_ACCEPT:
       n = dev_accept(fd); /* every listener is non-blocking */
@@ -4109,6 +4966,7 @@ const char *weir_dev_confine(int64_t held) {
   (void)held;
   return "--confine: the runtime's seccomp filter is built for x86_64 and aarch64 only";
 #else
+  g_child_refused = 1;
   if (!weir_dev_pin_epoll()) {
     return "--confine: io_uring's operations bypass seccomp, so a confined binary runs on "
            "epoll; unset WEIR_DEVICE=uring";
