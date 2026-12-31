@@ -212,7 +212,27 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Some(d) => wake.is_none_or(|w| d <= w),
             None => self.enabled_on(e.ask),
         };
-        ((e.once && e.cancel) || ends).then_some(due)
+        (self.asked(t, e) || ends).then_some(due)
+    }
+
+    /// Whether a cancel of in-flight entry `e` of table `t` was requested, and no wake of a timed
+    /// park took it away (R-Device clause 6): a timed park's request is its key's state.
+    fn asked(&self, t: Id, e: &InFlight<'p>) -> bool {
+        e.once
+            && match e.op.kind() {
+                DeviceKind::Parked => {
+                    matches!(
+                        self.tables[t].view().slots[e.slot].state,
+                        SlotState::Stopping(_)
+                    )
+                }
+                DeviceKind::Socket
+                | DeviceKind::Wait
+                | DeviceKind::Timer
+                | DeviceKind::FileAccess
+                | DeviceKind::Prompt
+                | DeviceKind::AtCall => e.cancel,
+            }
     }
 
     /// The deadline that orders in-flight entry `e` of table `t` (§4 *Device clock*): its timer's,
@@ -221,11 +241,17 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// op is enabled or its cancel requested) and for one that no time completes (a wait with no
     /// deadline, or on the simulated network, whose time is the program's, clause 11). A simulated
     /// child does what it does next at an instant of its own, whichever device its wait is on.
+    /// A timer whose cancel was requested ends by it, now, so no later timer goes before it and
+    /// moves the clock.
     fn deadline_of(&self, t: Id, e: &InFlight<'p>) -> Option<i64> {
+        let due = match e.due {
+            Some(d) if self.asked(t, e) => Some(d.min(self.device_clock[0])),
+            due => due,
+        };
         match e.op.kind() {
             DeviceKind::Parked => {
                 let slot = &self.tables[t].view().slots[e.slot];
-                e.due.filter(|_| !matches!(slot.state, SlotState::Woken))
+                due.filter(|_| !matches!(slot.state, SlotState::Woken))
             }
             DeviceKind::Socket | DeviceKind::Wait => {
                 if (e.once && e.cancel) || self.enabled_on(e.ask) {
@@ -239,7 +265,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             DeviceKind::Timer
             | DeviceKind::FileAccess
             | DeviceKind::Prompt
-            | DeviceKind::AtCall => e.due,
+            | DeviceKind::AtCall => due,
         }
     }
 

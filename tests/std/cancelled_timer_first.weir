@@ -1,0 +1,43 @@
+// A sleep and a timed park of a minute, cancelled with their scope, end there although another task's
+// sleep of half a minute began before them: the simulated device takes a cancelled timer as due now,
+// not at its deadline, else the other's would come first and move the clock past it.
+use std::net::{Blocking, Evented};
+use std::task::{Pool, Scope, Tasks};
+use std::time::{Clock, Duration, sleep};
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+// Whether two cancelled waits kept their scope for less than ten seconds.
+fn prompt() -> Bool with Tasks {
+    let start = Clock.now();
+    let took = atomic(0);
+    with Scope(open()) {
+        fork(|| sleep(Duration::from_secs(30)));
+        yield_now();
+        for parks in [false, true] {
+            with Scope(open());
+            fork(|| {
+                if parks {
+                    let _ = park_timeout(waker(), MINUTE);
+                } else {
+                    sleep(MINUTE)
+                }
+            });
+            sleep(Duration::from_millis(5));
+            cancel_scope()
+        };
+        took.store(Clock.now() -% start, SeqCst);
+        cancel_scope()
+    };
+    took.load(SeqCst) < 10_000_000_000
+}
+
+fn main() -> Bool with Alloc, Panic, Reactor, Sys, Threads {
+    let p = with Pool(slots(), 2, atomic(false)) { prompt() };
+    let e = with Evented(slots(), 2, atomic(false)) { prompt() };
+    let b = with Blocking(slots(), atomic(false)) { prompt() };
+    p && e && b
+}
+
+//> outcome: value true
+//> trace:

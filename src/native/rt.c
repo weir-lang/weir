@@ -7956,9 +7956,13 @@ static int slot_timed(const WeirSlot *s) {
 // `deadline_of`): its timer's, or that of a wait for what is not there yet; -1 for an entry due now
 // (no timer, a timed park a wake completed, a wait whose op is enabled or its cancel requested) and
 // for one that no time completes (a wait with no deadline, or a `Loopback` one's, whose time is the
-// program's). A simulated child does what it does next at an instant of its own, on either.
+// program's). A simulated child does what it does next at an instant of its own, on either. A timer
+// whose cancel was requested ends by it, now, so no later timer goes before it and moves the clock.
 static int64_t slot_due(const WeirSlot *s) {
-    if (dev_timer(s->pend.op)) return s->woken ? -1 : s->pend.y;
+    if (dev_timer(s->pend.op)) {
+        if (s->woken) return -1;
+        return s->once && s->cancel && sim_clock < s->pend.y ? sim_clock : s->pend.y;
+    }
     int64_t until = __atomic_load_n(&s->loopback, __ATOMIC_RELAXED)
                         ? INT64_MAX
                         : weir_dev_until(s->pend.op, s->pend.x, s->pend.y);

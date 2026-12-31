@@ -413,10 +413,13 @@ pub fn idle(m: &mut Machine) -> Bool with Watching, Choose {
 // When time completes `f`: a timer's end, or that of a wait for what is not there yet. `None`: it
 // completes now, as a timed park that a wake reached does, or no time completes it, as a wait with no
 // deadline or on the simulated network, whose time is the program's. A simulated child does what it does
-// next at an instant of its own, on either.
+// next at an instant of its own, on either. A timer whose cancel was asked for ends by it, now, so no
+// later timer goes before it and moves the clock.
 fn due(m: &Machine, f: Flight) -> Option<i64> with Stepping {
     if f.op.op is builtin::Op::Sys(ParkTimeout) && key(m, f) is Key::Woken { return None };
-    if f.due.is_some() { return f.due };
+    if let Some(d) = f.due {
+        return Some(if is_asked(m, f) { d.min(m.device.sim.deadline(0)) } else { d })
+    };
     let args = m.kept(f.args);
     let given = if f.loopback { None } else { request::until(f.op.op, args) };
     let until = earlier(given, request::comes(m, f.op.op, args))?;
@@ -427,10 +430,16 @@ fn key(m: &Machine, f: Flight) -> Key with Panic {
     *m.tasks.boards.at(f.table).keys.at(f.key)
 }
 
+// Whether a cancel of `f` was asked for, and no wake of a timed park took it away.
+fn is_asked(m: &Machine, f: Flight) -> Bool with Panic {
+    f.once
+        && (f.cancel || f.op.op is builtin::Op::Sys(ParkTimeout) && key(m, f) is Key::Stopping(_))
+}
+
 // Whether the device can complete `f` now: it is enabled and no sleeper is due before it, or a
 // cancel was asked for.
 fn completes(m: &Machine, f: Flight, wake: Option<i64>) -> Bool with Stepping {
-    if f.once && f.cancel { return true };
+    if is_asked(m, f) { return true };
     match due(m, f) {
         Some(d) => wake.is_none_or(|w| d <= w),
         None => request::enabled(m, f.op.op, m.kept(f.args)),
