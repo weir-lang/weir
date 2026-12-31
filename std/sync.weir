@@ -9,9 +9,13 @@
 //! They stand on the executor's keys (`std::task::Tasks`'s `waker`, `park` and `wake`): a task that
 //! waits is parked in its executor's table, never polling, and the task that wakes it readies it
 //! there. All work under every executor (`std::task::Pool`, `std::net`'s `Evented` and `Blocking`,
-//! `std::sim`'s worlds). In a searched world (`std::sim::Draws::Search`) `weir explore` lets
-//! another task run at every park, atomic operation and critical section, so it finds a wake-up
-//! that lands between a check and the wait that depends on it. A wait with a deadline,
+//! `std::sim`'s worlds), one and the same for the tasks that meet at a value: the key of a task that
+//! waits is its own executor's, and a `Pool` inside a `Pool` cannot wake it.
+//!
+//! In a searched world (`std::sim::Draws::Search`) `weir explore` lets another task run at every
+//! park, after each of the program's own atomic operations and critical sections and after each call
+//! of std that made one, so it finds a wake-up that lands between a check and the wait that depends
+//! on it. A wait with a deadline,
 //! [`Notify::notified_timeout`] and [`Channel::recv_timeout`], parks with `Tasks::park_timeout`, so
 //! the deadline cuts the wait short, and a notification or a value that races it is taken or left
 //! for the next waiter, never lost.
@@ -237,9 +241,12 @@ impl Notify {
 
     /// Wakes every task waiting now; keeps no notification. Never waits.
     pub fn notify_all(&self) with Tasks, Lock portable {
-        let n = self.state.with_lock(|s| s.queue.len());
+        // Tickets from `end` on are of tasks that came later, and take the place of one cancelled
+        // meanwhile.
+        let (n, end) = self.state.with_lock(|s| (s.queue.len(), s.next));
         for _i in 0..n {
             let Some(w) = self.state.with_lock(|s| -> Option<Waker> {
+                if s.queue.front()?.0 >= end { return None };
                 let (t, w) = s.queue.pop_front()?;
                 self.popped.store(t +% 1, Release);
                 Some(w)
@@ -537,17 +544,27 @@ impl<T> Ring<T> {
         }
     }
 
-    // Whether the slot at `head` holds a value a receiver would take now.
+    // Whether the slot at `head` holds a value a receiver would take now. A word past the one looked
+    // for is that of a value taken since `head` was read, by a `try_recv` that tells nobody of those
+    // behind it: look again. A `false` is of a value not yet written, whose sender will notify.
     fn has_value(&self) -> Bool {
-        let p = (unsafe { &self.head }).load(Relaxed);
-        self.word(p).load(Acquire) == free_word(p) +% 1
+        loop {
+            let p = (unsafe { &self.head }).load(Relaxed);
+            let s = self.word(p).load(Acquire);
+            let want = free_word(p) +% 1;
+            if s <= want { return s == want }
+        }
     }
 
-    // Whether the slot at `tail` is free for a sender to fill now.
+    // Whether the slot at `tail` is free for a sender to fill now; as `has_value`, a word past it is
+    // of a place taken since. A `false` is of a value not yet taken out, whose receiver will notify.
     fn has_room(&self) -> Bool {
-        let t = (unsafe { &self.tail }).load(Relaxed);
-        let p = t >> 1;
-        self.word(p).load(Acquire) == free_word(p)
+        loop {
+            let p = (unsafe { &self.tail }).load(Relaxed) >> 1;
+            let s = self.word(p).load(Acquire);
+            let want = free_word(p);
+            if s <= want { return s == want }
+        }
     }
 
     // Marks the ring closed: no position is claimed from then on.
@@ -623,9 +640,9 @@ impl Debug for RecvTimeoutError = DeriveDebug;
 // receive `writable`. A `Notify` keeps one notification at most, so a task that finds a value (or
 // room) passes a notification on when more is left, and one that finds the channel closed passes
 // one on too: no task stays parked while what it waits for is there. So does one that takes a value
-// and finds the channel closed: the close may have come while that value was being written, when
-// the receivers it woke found nothing and waited again, and the value's one notification is this
-// task's.
+// and finds the channel closed, for its notification may be the only one of both the value and the
+// close: two receivers have found nothing and not queued yet when both come, and one is kept; or
+// the close came while the value was being written, and the receivers it woke found nothing again.
 /// A bounded multi-producer, multi-consumer channel, as Go's buffered channels or Rust's
 /// `std::sync::mpsc::sync_channel` with any number of receivers: one value, lent to the tasks
 /// that send and receive, which may run on any of an executor's threads (`T` is portable).
