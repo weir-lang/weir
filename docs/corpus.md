@@ -10203,6 +10203,8 @@ Every function is checked once, reachable or not, under bounds on its capability
 
 **A-bound-tail-result-local** ✅ One check of `get` serves `handler F(r: &Int) for Rd { tail peek() { self.r } }` and `handler T(n: Int) for Rd { tail peek() { &self.n } }`
 
+**R-escape-callee-stores-its-capabilitys-answer** ❌ R-Escape: a function stores through its `&mut` parameter what its capability answered, a borrow of the instance's state: the caller's `q` holds it past the `with`, by the call itself and by a call in between (R-HandOut clause 3)
+
 **R-escape-with-holder-at-store** ❌ R-Escape: `b` comes to borrow the state of `h` at line 13, inside the `with`; its exit reports `b` at that store, as a block end reports a holder, and `*b` after it reads the ended state
 
 **A-escape-with-holder-replaced** ✅ R-Escape: R-escape-with-holder-at-store's neighbour: `b` borrows the state of `h` inside the `with` and is pointed back at `base` before it ends, so its origins at the exit name neither the instance nor its state

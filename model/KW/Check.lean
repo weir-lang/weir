@@ -7329,6 +7329,15 @@ def valueOperands (p : Program) (fd : Option FnDecl) (oss : List (List Nat)) : M
   return oss.zipIdx.map fun (o, i) =>
     if (fd.params[i]?).any fun r => lends p (CTy.of r.ty) then pastBorrow p c f o else o
 
+/-- A call's arguments as its callee took them: their types, where each one's stores land, their origins
+and the place each lends (`mutOperands`), for what the callee stores besides (`callStores`). -/
+structure CallLands where
+  tys : List CTy := []
+  holders : List Landed := []
+  oss : List (List Nat) := []
+  lents : List (Option (List Nat)) := []
+  deriving Inhabited
+
 /-- A call's `&mut` operands (`mutOperands`) with what the callee `fname` writes through each
 argument, whether it keeps the shapes behind it (R-Footprint, its last published summary: a
 parameter it leaves out writes nothing, unless the callee may hand it back, `handsBack`, which
@@ -7339,8 +7348,8 @@ reserved are two-phase no longer (`call_args`'s entries go, `two_phase_loans`, d
 an outer call's in progress staying (decision 7386). A program without `&mut` has none
 (`usesMut`). -/
 def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps : List CTy)
-    (oss : List (List Nat)) (got : List CapInfo) (l : Nat) : M Unit := do
-  if !usesMut p then return
+    (oss : List (List Nat)) (got : List CapInfo) (l : Nat) : M CallLands := do
+  if !usesMut p then return {}
   endArgs args
   let oss ← valueOperands p (fnDecl p fname) oss
   let published := (← get).known.lookup (.body fname)
@@ -7354,7 +7363,7 @@ def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps
   let foots := (List.range pts.length).map fun i =>
     (known.writes.lookup i).getD (if back i then .all else .none)
   let keeps := (List.range pts.length).map fun i => !known.moves.contains i
-  let (_, _, handed) ←
+  let (holders, lents, handed) ←
     mutOperands args tys (some pts) exps oss (got.filterMap (·.node)) foots keeps true l gains
   storeIntoLent got tys handed l
   if !(← getCtx).foots.isEmpty then
@@ -7368,6 +7377,19 @@ def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps
       noteHanded a t o foot
   let own := oss.flatten
   modifyCtx fun c => { c with twoPhase := c.twoPhase.filter (!own.contains ·) }
+  return { tys, holders, oss, lents }
+
+/-- What the callee may store through an `&mut` operand of what its capabilities' ops answered
+(`write_back` of `borrowed`, R-Escape clause 1): what the instances lend (`instanceLends`), where the
+callee's summary says an answer may leave (`Summary.borrowsCaps`). A program without `&mut` has no
+such operand (`usesMut`). -/
+def callStores (p : Program) (at_ : CallLands) (borrowed : List Nat) (l : Nat) : M Unit := do
+  if !usesMut p || borrowed.isEmpty then return
+  writeBack at_.tys at_.holders at_.oss at_.lents [] borrowed l
+
+theorem callStores_free {p : Program} (h : usesMut p = false) (r borrowed l) :
+    callStores p r borrowed l = pure () := by
+  simp [callStores, h]
 
 /-- A perform's `&mut` operands, handed beside the capability's instance (`check_args_footed`);
 the clause stores one through another only where the op declares it `keep` (`OpResult::args`). -/
@@ -7454,7 +7476,7 @@ theorem opsFooting_free {p : Program} (h : usesMut p = false) (args : List Expr)
   simp [opsFooting, h]
 
 theorem callOperands_free {p : Program} (h : usesMut p = false) (f args tys pts exps oss got l) :
-    callOperands p f args tys pts exps oss got l = pure () := by
+    callOperands p f args tys pts exps oss got l = pure {} := by
   simp [callOperands, h]
 
 theorem withOperands_free {p : Program} (h : usesMut p = false) (args tys fts oss inst w l) :
@@ -10680,7 +10702,7 @@ def chkKind : Nat → Expr → M Info
       callFooting p args
       let (aeff, tys, oss, _) ← chkArgs n pts args (f :: caps) l
       -- The callee writes through no value it sees only at a type parameter of its own.
-      callOperands p fd.name args tys (fd.params.map fun prm => CTy.of prm.ty) pts oss got l
+      let lands ← callOperands p fd.name args tys (fd.params.map fun prm => CTy.of prm.ty) pts oss got l
       -- The arguments, and the activation of the `&mut` ones, may have ended what an argument or
       -- a capability argument depends on (`check_args_footed`'s `value_deps` after
       -- `activate_operands`, then `recheck_caps`).
@@ -10704,6 +10726,7 @@ def chkKind : Nat → Expr → M Info
       let mut borrowed := []
       for j in sum.borrowsCaps do
         if let some c := got[j]? then borrowed := borrowed ++ (← instanceLends p c)
+      callStores p lands borrowed l
       pointCheck (chkBlock n) here s!"call `{f}`" l
       handedConflict here (tys.zip oss |>.map fun (t, o) => (hasMutBorrow p t, o)) s!"call `{f}`" l
       -- What the arguments hand besides their origins (`cross_args`): the owners of the regions

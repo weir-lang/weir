@@ -122,7 +122,7 @@ theorem goodK_call {p : Program} {C : W2.Cert} {n : Nat} (hG : GoodA p C n) :
     fun ok s1 ⟨hs1, hok, _, _⟩ _ _ => ?_)
   subst hs1 hok
   have hprog : Check.usesMut s1.prog = false := hw.prog ▸ hw.mutFree.prog
-  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callInst_free hprog,
+  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callStores_free hprog, Check.callInst_free hprog,
     Check.callResultOrigins_free hprog, Check.callOwners_free hprog, Check.callAfterArgs_free hprog,
     Check.callTypes_free hprog, Check.entryEnds_free hprog, List.append_nil, CTy.subst_nil, Bool.or_false, bind_assoc, pure_bind]
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac)
@@ -924,7 +924,7 @@ theorem simK_call {p : Program} {C : W2.Cert} {n : Nat} (hA : SimA p C n) (hcA :
   obtain ⟨hs1, rfl, hpl, heffc⟩ := h1
   subst s1
   have hprog : Check.usesMut s.prog = false := hi.winv.prog ▸ hi.winv.mutFree.prog
-  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callInst_free hprog,
+  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callStores_free hprog, Check.callInst_free hprog,
     Check.callResultOrigins_free hprog, Check.callOwners_free hprog, Check.callAfterArgs_free hprog,
     Check.callTypes_free hprog, Check.entryEnds_free hprog, List.append_nil, CTy.subst_nil, Bool.or_false, bind_assoc, pure_bind]
   have hpts : fd.params.map (fun prm => CTy.of prm.ty) = (fd.params.map (·.ty)).map CTy.of := by simp
