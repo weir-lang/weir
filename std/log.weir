@@ -262,7 +262,13 @@ impl Display for Value {
             Unsigned(n) => n.fmt(),
             Float(x) => x.fmt(),
             Flag(b) => b.fmt(),
-            Text(b) => if is_word(b) { put_utf8_lossy(b) } else { put_quoted(b) },
+            Text(b) => if is_word(b) {
+                put_utf8_lossy(b)
+            } else {
+                put_str("\"");
+                put_escaped(b, true);
+                put_str("\"")
+            },
         }
     }
 }
@@ -274,16 +280,17 @@ impl Display for Field {
     }
 }
 
-// Writes `b` in quotes. A control character past ASCII is `0xC2` and a byte below `0xA0`. Not
-// `std::debug`'s text of a string: every program that logs would load that module for it.
-fn put_quoted(b: &[u8]) with Fmt {
-    put_str("\"");
+// Writes `b`, its control characters escaped, and between quotes a quote and a backslash too. A
+// control character past ASCII is `0xC2` and a byte below `0xA0`. Not `std::debug`'s text of a
+// string: every program that logs would load that module for it.
+fn put_escaped(b: &[u8], quoted: Bool) with Fmt {
     let run = 0usize;
     for i in 0..b.len() {
         let x = b[i];
         let leads = x == 0xc2 && i + 1 < b.len() && b[i + 1] < 0xa0;
         let ends = 0x80 <= x < 0xa0 && 0 < i && b[i - 1] == 0xc2;
-        let plain = 0x20 <= x && !(x is b'"' | b'\\' | 0x7f) && !leads && !ends;
+        let marks = quoted && x is b'"' | b'\\';
+        let plain = 0x20 <= x && x != 0x7f && !marks && !leads && !ends;
         if plain { continue };
         if run < i { put_utf8_lossy(&b[run..i]) };
         run = i +% 1;
@@ -300,8 +307,19 @@ fn put_quoted(b: &[u8]) with Fmt {
             },
         }
     };
-    if run < b.len() { put_utf8_lossy(&b[run..]) };
-    put_str("\"")
+    if run < b.len() { put_utf8_lossy(&b[run..]) }
+}
+
+// Whether `b` may hold a control character: it does, or one past ASCII may begin. The bits are
+// gathered with no branch, which the native compiler does 16 bytes at a time.
+fn may_control(b: &[u8]) -> Bool {
+    let any = 0u8;
+    for &x in b {
+        any |= if x < 0x20 { 1 } else { 0 };
+        any |= if x == 0x7f { 1 } else { 0 };
+        any |= if x == 0xc2 { 1 } else { 0 }
+    };
+    any != 0
 }
 
 // Writes the hexadecimal digit of `d`, less than 16.
@@ -394,7 +412,8 @@ pub fn trace_with<T: Display>(x: &T, fields: &[Field]) with Log {
 }
 
 // Writes the line of a record: `LEVEL target: message name=value`, or `LEVEL message` for the target
-// `""` and no field, then a newline.
+// `""` and no field, then a newline. The message is of what the program was given, as a field's
+// text is, and may not begin a line of its own.
 fn put_line(level: Level, target: Str, message: &[u8], fields: &[Field]) with Fmt {
     put_str(level.as_str());
     put_str(" ");
@@ -402,7 +421,7 @@ fn put_line(level: Level, target: Str, message: &[u8], fields: &[Field]) with Fm
         put_str(target);
         put_str(": ")
     };
-    put_utf8_lossy(message);
+    if may_control(message) { put_escaped(message, false) } else { put_utf8_lossy(message) };
     for f in fields {
         put_str(" ");
         f.fmt()
@@ -412,10 +431,11 @@ fn put_line(level: Level, target: Str, message: &[u8], fields: &[Field]) with Fm
 
 /// Writes each record at `max` or more severe to standard error as one line, `INFO net:
 /// listening port=80` (`INFO listening` for the target `""` and no field), a text field in quotes
-/// where it is not one word. The line is one write when it is at most 1280 bytes, as every line of
-/// [`log`] with a target of up to 240 bytes is: tasks that share the handler, also under one that
-/// moves them between threads (`std::net::Evented`), never mix two such lines. A longer one takes
-/// several writes.
+/// where it is not one word. A control character of the message is escaped as a field's is (`\n`,
+/// `\x1B`), so that what a peer sent can neither forge a line nor drive a terminal. The line is one
+/// write when it is at most 1280 bytes, as every line of [`log`] is with a target of up to 240 bytes
+/// and nothing escaped: tasks that share the handler, also under one that moves them between
+/// threads (`std::net::Evented`), never mix two such lines. A longer one takes several writes.
 pub handler ToStderr(max: Level): shared for Log with Stderr {
     fn enabled(level, _target) {
         let max = self.max;

@@ -1,0 +1,34 @@
+// A message is of what a program was given, so under `std::log` it stays on its line: a line's end,
+// an escape sequence, `DEL` and a control character past ASCII are escaped, and nothing else is, a
+// quote and a backslash included.
+use std::buf::{Buf};
+use std::log::{Capture, Info, ToStderr, field, info, info_with};
+use std::string::{String};
+use std::test::{assert_eq};
+
+fn line(message: Str) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    with Capture(&mut out, Info) { info(message) };
+    out
+}
+
+#[test]
+fn a_message_ends_no_line() with Alloc, Panic {
+    assert_eq(&line("GET /\nERROR forged")[..], b"INFO GET /\\nERROR forged\n");
+    assert_eq(&line("a\r\tb\0")[..], b"INFO a\\r\\tb\\x00\n");
+    assert_eq(&line("\x1b[31mred\x7f")[..], b"INFO \\x1B[31mred\\x7F\n");
+    // U+009B, which some terminals take for `ESC [`, and what is as long and none.
+    assert_eq(&line("\u{9b}31m")[..], b"INFO \\xC2\\x9B31m\n");
+    assert_eq(&line("¢ é …")[..], "INFO ¢ é …\n".as_bytes());
+    assert_eq(&line("say \"no\" to C:\\dir")[..], b"INFO say \"no\" to C:\\dir\n");
+    assert_eq(&line("")[..], b"INFO \n")
+}
+
+fn main() with Alloc, Stderr {
+    with ToStderr(Info);
+    info(f"no {String::from_utf8_lossy(b"path \xff\n")}");
+    info_with("two\nlines", &[field("n", 1)])
+}
+
+//> outcome: value ()
+//> trace: stderr:INFO no path �\n, stderr:INFO two\nlines n=1
