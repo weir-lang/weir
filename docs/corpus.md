@@ -10807,6 +10807,10 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-loopback-short-at** ✅ On the root's `Loopback` the program takes an enabled byte op short: `slot_short_at[lb](self.s, 0, 4)` moves `1 + 4 mod (m - 1)` of the `m > 1` bytes the oldest entry could move, all of `m <= 1`, and completes any other op whole; a 4-byte send moves 2, a recv of those 2 moves 1, the next recv the last 1: one outcome, 211, with no `device-short` choice; an index at the count answers 0
 
+**A-io-loopback-timed-none** ✅ On the root's `Loopback` a table whose ops in flight have no deadline has no timed wait: `slot_timed[lb](self.s)` answers 0, `slot_until_at[lb](self.s, 0)` the `Int` maximum, which is no deadline, and `slot_end_at[lb](self.s, 0, 110)` 0, ending nothing, so the listen in flight completes as ever (R-Device clause 11)
+
+**A-io-loopback-until** ✅ On the root's `Loopback` a deadline is the program's to keep (R-Device clause 11): `slot_timed[lb](self.s)` counts the waits in flight that have one, enabled or not, in submission order, `slot_until_at[lb](self.s, i)` answers the `i`th's as its op was given it, past or not, and `slot_end_at[lb](self.s, i, e)` ends it with `Err(e)`, moving nothing, an enabled one too, whose byte is the next receive's. The device ends none by itself: with nothing enabled `slot_enabled` answers 0 whatever the deadlines, and an index at the count ends nothing
+
 **A-io-now-timer-history** ✅ R-Sys clause 2, R-Device clause 10: an executor reads the clock with `sys_run[sy](op_now())` in a `tail` clause while timeouts it submitted are in flight; the simulated clock is the path's timer history, the latest deadline of the timers completed so far whatever their order (§4 device clock), so it never goes back and a task that slept `d` reads at least `d` more
 
 **R-io-op-arity** ❌ W-Arity, R-Linear: `op_timeout` takes one argument, and a `slot_submit` operand with two is rejected; the unchecked run halts ill-formed at the submit
@@ -11005,6 +11009,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
 
+**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: an IPv6 address record, a listen that shares its port, a new way to open, make, or rename a file. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags, a mode past `0o777`
+
 **A-disk-close-clean-descriptor** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree (§4 *Device disk*): a close syncs only a descriptor written through since its last successful sync, so closing a clean descriptor of a file leaves another descriptor's writes to it unsynced, as natively, where no `fdatasync` runs; one path
 
 **A-disk-close-failed-sync** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree: a close syncs a descriptor written through since its last successful sync, and that sync, as any, leaves what a failed sync doomed unsynced, so a crash still takes it back; a close after a crash took the writes back has nothing left to make durable; one path
@@ -11064,6 +11070,12 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-fs-tree-sim** ✅ R-Path on the simulated tree: a directory made, a file created, written, sized, closed with its error observed, listed in byte order, renamed into the directory, read back there, removed; each errno edge answers as Linux does
 
 **R-held-task-callee-throw-outside** ❌ R-Held: a task calls a function that throws through the handler outside it
+
+**A-io-until-run** ✅ A wait's `until` (R-Device clause 10) under `sys_run`: with nothing to complete it an `op_recv`, `op_accept` or `op_poll` answers `ETIMEDOUT` (110) once the clock is at the deadline, not before, and one whose deadline is past does at once; an op that can complete does whatever its deadline, one past included, and what a timed-out wait left waits for the next: no byte and no connection is lost. `sys_try` never waits, so it answers `None` whatever the deadline
+
+**A-io-until-submit** ✅ R-Device clause 10, §4 device clock: an `op_recv` in flight until 1 ms, beside a sleep of 1 ms after which another task sends it a byte. At the same instant either comes first: the byte (10), or the deadline, which moves nothing, so the byte is the next `op_recv`'s (21). A wait asked to cancel before its deadline is cancelled and not timed out (its guard adds 100), and an `op_accept` beside it times out (`Err(110)`) with the clock at its deadline
+
+**A-io-until-threads** ✅ R-Device clause 10, R-Sys clause 7: a deadline of a blocking call is on the device's one clock, as a sleep on another thread is. A `sys_run` receive until 2 ms and a sibling that sends at 2 ms meet at that instant, so either comes first, and the byte is this receive's (1) or the next one's (2); a `sys_run_in` receive until 1 ms, before the byte, times out (10) while its siblings wait, and one in a table whose cancel is requested answers `None` (100), its deadline a minute off or not
 
 **A-par-branch-throw-caught-inside** ✅ R-par-branch-throw-outside's fix: each branch installs the handler it throws through
 

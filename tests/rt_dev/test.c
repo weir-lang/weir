@@ -878,6 +878,264 @@ static void realtime_checks(void) {
         "realtime %ld s, time(2) %ld to %ld s", (long)(a / 1000000000), (long)before, (long)after);
 }
 
+/* ---- deadlines ---- */
+
+/* The ways an op runs: on worker 0, as a blocking call, and as one a cancel descriptor ends. */
+enum { ON_WORKER, RUN, RUN_IN, WAYS };
+static const char *const way_name[WAYS] = {"worker", "run", "run_in"};
+
+/* `o` run to its end by `way`: 1 done, 0 failed, `*v` its value or errno. */
+static int run_way(int way, const WeirDevOp *o, int64_t *v) {
+  static int never = -1;
+  static uint64_t key = 5000;
+  if (way == RUN) return (int)weir_dev_run(o, v);
+  if (way == RUN_IN) {
+    if (never < 0) never = weir_dev_cancel_fd();
+    return weir_dev_run_in(o, v, never);
+  }
+  submit(0, ++key, o);
+  WeirDevCqe c = wait_key(0, key);
+  *v = c.val;
+  return (int)c.ok;
+}
+
+static int64_t must(const WeirDevOp *o, const char *what) {
+  int64_t v = 0;
+  if (weir_dev_run(o, &v) != 1) {
+    fprintf(stderr, "%s: errno %ld\n", what, (long)v);
+    exit(1);
+  }
+  return v;
+}
+
+/* A listener on a free loopback port with room for `backlog`; its address in `*con`, a CONNECT. */
+static int64_t listener(int64_t backlog, WeirDevOp *con) {
+  static uint8_t rec[WEIR_DEV_ADDR_LEN];
+  WeirDevOp l = op_of(WEIR_DEV_LISTEN);
+  at_addr(&l, weir_dev_addr(INADDR_LOOPBACK, 0));
+  l.x = backlog;
+  int64_t fd = must(&l, "listen");
+  WeirDevOp name = op_of(WEIR_DEV_SOCKNAME);
+  name.fd = fd;
+  name.buf = rec;
+  name.len = sizeof rec;
+  must(&name, "sockname");
+  int64_t at = 0;
+  weir_dev_addr_read(rec, sizeof rec, &at);
+  *con = op_of(WEIR_DEV_CONNECT);
+  at_addr(con, at);
+  return fd;
+}
+
+/* A connection's two ends. */
+static void ends(int64_t lfd, const WeirDevOp *con, int64_t fd[2]) {
+  WeirDevOp a = op_of(WEIR_DEV_ACCEPT);
+  a.fd = lfd;
+  fd[0] = must(con, "connect");
+  fd[1] = must(&a, "accept");
+}
+
+/* `o` with nothing to complete it ends ETIMEDOUT, once its deadline is there and not long after. */
+static void times_out(int way, WeirDevOp o, const char *what) {
+  const int64_t ms = 1000 * 1000;
+  int64_t *until = o.op == WEIR_DEV_POLL ? &o.y : &o.x;
+  for (int64_t in = 0; in <= 8 * ms; in += 4 * ms) {
+    int64_t v = 0, start = weir_dev_now();
+    *until = in ? start + in : 0;
+    int ok = run_way(way, &o, &v);
+    int64_t took = weir_dev_now() - start;
+    CHECK(ok == 0 && v == ETIMEDOUT, "%s, %s until +%ld: ok=%d val=%ld", way_name[way], what,
+          (long)in, ok, (long)v);
+    CHECK(took >= in && took < in + 2000 * ms, "%s, %s until +%ld took %ld ns", way_name[way], what,
+          (long)in, (long)took);
+  }
+}
+
+static void deadline_checks(void) {
+  WeirDevOp con;
+  int64_t lfd = listener(16, &con), fd[2];
+  uint8_t b[64];
+  for (int way = 0; way < WAYS; way++) {
+    ends(lfd, &con, fd);
+    WeirDevOp r = op_of(WEIR_DEV_RECV), s = op_of(WEIR_DEV_SEND), a = op_of(WEIR_DEV_ACCEPT);
+    WeirDevOp p = op_of(WEIR_DEV_POLL);
+    r.fd = p.fd = fd[0];
+    s.fd = fd[1];
+    a.fd = lfd;
+    r.buf = s.buf = b;
+    r.len = sizeof b;
+    s.len = 5;
+    p.x = 1;
+    times_out(way, r, "recv");
+    times_out(way, a, "accept");
+    times_out(way, p, "poll");
+    int64_t v = 0;
+    /* What is there wins, however long the deadline is past, and a poll and a send too. */
+    must(&s, "send");
+    p.y = r.x = 0;
+    int ok = run_way(way, &p, &v);
+    CHECK(ok == 1 && v == 1, "%s, poll of bytes until 0: ok=%d val=%ld", way_name[way], ok, (long)v);
+    ok = run_way(way, &r, &v);
+    CHECK(ok == 1 && v == 5, "%s, recv of bytes until 0: ok=%d val=%ld", way_name[way], ok, (long)v);
+    s.x = r.x = weir_dev_now() + INT64_C(5000000000);
+    ok = run_way(way, &s, &v);
+    CHECK(ok == 1 && v == 5, "%s, send with a deadline: ok=%d val=%ld", way_name[way], ok, (long)v);
+    ok = run_way(way, &r, &v);
+    CHECK(ok == 1 && v == 5, "%s, recv with a deadline: ok=%d val=%ld", way_name[way], ok, (long)v);
+    WeirDevOp c = con;
+    c.x = 0;
+    ok = run_way(way, &c, &v);
+    CHECK(ok == 1, "%s, connect until 0: errno %ld", way_name[way], (long)v);
+    if (ok == 1) dev_close_fd(v);
+    a.x = 0;
+    ok = run_way(way, &a, &v);
+    CHECK(ok == 1, "%s, accept until 0: errno %ld", way_name[way], (long)v);
+    if (ok == 1) dev_close_fd(v);
+    /* A peer that reads nothing: once its buffers are full a send waits. */
+    static uint8_t big[1 << 16];
+    s.buf = big;
+    s.len = sizeof big;
+    s.x = 0;
+    while (run_way(way, &s, &v) == 1) {
+    }
+    CHECK(v == ETIMEDOUT, "%s, send into full buffers: errno %ld", way_name[way], (long)v);
+    s.len = 1 << 16;
+    times_out(way, s, "send");
+    dev_close_fd(fd[0]);
+    dev_close_fd(fd[1]);
+  }
+#ifndef __APPLE__
+  /* Linux drops the handshake of a listener whose queue is full, so a connect to it waits. */
+  WeirDevOp full;
+  int64_t none = listener(1, &full);
+  int64_t held[8];
+  int n = 0;
+  for (; n < 8; n++) {
+    WeirDevOp c = full;
+    c.x = weir_dev_now() + 20 * 1000 * 1000;
+    if (weir_dev_run(&c, &held[n]) != 1) break;
+  }
+  CHECK(n < 8, "a listener with room for 1 took %d", n);
+  for (int way = 0; way < WAYS; way++) times_out(way, full, "connect");
+  while (n > 0) dev_close_fd(held[--n]);
+  dev_close_fd(none);
+#endif
+
+  /* A cancel that comes long before the deadline is a cancel. */
+  ends(lfd, &con, fd);
+  WeirDevOp r = op_of(WEIR_DEV_RECV);
+  r.fd = fd[0];
+  r.buf = b;
+  r.len = sizeof b;
+  r.x = weir_dev_now() + INT64_C(5000000000);
+  submit(0, 4000, &r);
+  weir_dev_cancel(0, 4000);
+  WeirDevCqe c = wait_key(0, 4000);
+  CHECK(c.ok == 0 && c.val == ECANCELED, "cancel before a deadline: ok=%ld val=%ld", (long)c.ok,
+        (long)c.val);
+  int stop = weir_dev_cancel_fd();
+  weir_dev_cancel_fd_signal(stop);
+  int64_t v = 0;
+  int got = weir_dev_run_in(&r, &v, stop);
+  CHECK(got == -1, "run_in cancelled before its deadline: %d, val %ld", got, (long)v);
+  weir_dev_cancel_fd_close(stop);
+
+  /* More deadlines at once than the ring has places for ops. */
+  enum { MANY = 1500 };
+  int64_t until = weir_dev_now() + 5 * 1000 * 1000;
+  for (int i = 0; i < MANY; i++) {
+    r.x = until + i;
+    submit(0, 20000 + (uint64_t)i, &r);
+  }
+  int seen = 0;
+  while (seen < MANY) {
+    WeirDevCqe batch[64];
+    int m = weir_dev_reap(0, batch, 64, 1);
+    for (int i = 0; i < m; i++) {
+      seen++;
+      CHECK(batch[i].ok == 0 && batch[i].val == ETIMEDOUT, "one of many deadlines: ok=%ld val=%ld",
+            (long)batch[i].ok, (long)batch[i].val);
+    }
+  }
+  dev_close_fd(fd[0]);
+  dev_close_fd(fd[1]);
+  dev_close_fd(lfd);
+}
+
+/* A thread that acts at the instant a wait ends: sends a byte, connects, or cancels. */
+enum { RACES = 1500, NOTHING = -1 };
+typedef struct {
+  int64_t at;    /* atomic: the next instant to act at, NOTHING between two, 0 at the end */
+  int64_t fd;    /* to send on, or below 0 */
+  WeirDevOp con; /* to connect with */
+  int64_t made[RACES];
+  int nmade;
+} Racer;
+
+static void *racer(void *arg) {
+  Racer *x = arg;
+  for (;;) {
+    int64_t at = __atomic_load_n(&x->at, __ATOMIC_ACQUIRE);
+    if (at == 0) return NULL;
+    if (at == NOTHING) continue;
+    while (weir_dev_now() < at) {
+    }
+    if (x->fd >= 0) {
+      if (send((int)x->fd, "x", 1, 0) != 1) abort();
+    } else {
+      x->made[x->nmade++] = must(&x->con, "a racing connect");
+    }
+    __atomic_store_n(&x->at, NOTHING, __ATOMIC_RELEASE);
+  }
+}
+
+/* A byte sent, or a connection made, at the instant a wait for it ends is that wait's or the next
+ * one's: whatever the races say, none is lost and none comes twice. */
+static void deadline_races(int accepts) {
+  Racer x = {.at = NOTHING, .fd = -1};
+  int64_t lfd = listener(128, &x.con), fd[2] = {-1, -1};
+  if (!accepts) ends(lfd, &x.con, fd);
+  x.fd = fd[1];
+  pthread_t th;
+  pthread_create(&th, NULL, racer, &x);
+  int came = 0, late = 0;
+  uint8_t b[8];
+  for (int i = 0; i < RACES; i++) {
+    WeirDevOp o = op_of(accepts ? WEIR_DEV_ACCEPT : WEIR_DEV_RECV);
+    o.fd = accepts ? lfd : fd[0];
+    o.buf = b;
+    o.len = sizeof b;
+    /* The act falls from 8 us before the deadline to 8 us after it. */
+    int64_t until = weir_dev_now() + 60 * 1000;
+    o.x = until;
+    __atomic_store_n(&x.at, until + (i % 17 - 8) * 1000, __ATOMIC_RELEASE);
+    for (;;) {
+      int64_t v = 0;
+      if (run_way(i % WAYS, &o, &v) == 1) {
+        came += accepts ? 1 : (int)v;
+        if (accepts) dev_close_fd(v);
+        break;
+      }
+      CHECK(v == ETIMEDOUT, "a race: errno %ld", (long)v);
+      if (v != ETIMEDOUT) break;
+      late++;
+      o.x = weir_dev_now() + INT64_C(5000000000);
+    }
+    while (__atomic_load_n(&x.at, __ATOMIC_ACQUIRE) != NOTHING) {
+    }
+  }
+  __atomic_store_n(&x.at, 0, __ATOMIC_RELEASE);
+  pthread_join(th, NULL);
+  CHECK(came == RACES, "%s: %d came of %d (%d late)", accepts ? "accept" : "recv", came, RACES, late);
+  if (getenv("WEIR_RT_DEV_SAY")) fprintf(stderr, "accepts %d: %d late of %d\n", accepts, late, RACES);
+  while (x.nmade > 0) dev_close_fd(x.made[--x.nmade]);
+  if (!accepts) {
+    dev_close_fd(fd[0]);
+    dev_close_fd(fd[1]);
+  }
+  dev_close_fd(lfd);
+}
+
 #ifdef __APPLE__
 /* Darwin does not permit a second bind alongside the socket reserving a Linux test's port. */
 static uint16_t bound_port(int fd) {
@@ -897,6 +1155,9 @@ int main(void) {
   printf("backend %s\n", weir_dev_backend());
   getrandom_checks();
   realtime_checks();
+  deadline_checks();
+  deadline_races(0);
+  deadline_races(1);
 
   /* TIMEOUT: completes after the delay. */
   WeirDevOp t = op_of(WEIR_DEV_TIMEOUT);
