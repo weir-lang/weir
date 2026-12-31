@@ -2168,6 +2168,8 @@ struct ChildLeft {
 static Child g_child_end;
 /* The cell of a descriptor that finds programs. */
 static Child g_search_path;
+/* The cell of a program one found, open to be run alone. */
+static Child g_search_program;
 
 enum { CHILD_CHUNK = 4096, CHILD_CHUNKS = 1 << 16 };
 static Child **g_child_of[CHILD_CHUNKS];
@@ -2194,7 +2196,14 @@ static Child *cell_at(int fd) {
 
 static Child *child_at(int fd) {
   Child *c = cell_at(fd);
-  return c == &g_search_path ? NULL : c;
+  return c == &g_search_path || c == &g_search_program ? NULL : c;
+}
+
+/* Whether `fd` is one of the two that find and name a program, whose every other op is EBADF: the kernel
+ * refuses each by O_PATH but a stat. */
+static int child_opaque(int fd) {
+  const Child *c = cell_at(fd);
+  return c == &g_search_path || c == &g_search_program;
 }
 
 int weir_dev_child(int fd) {
@@ -2618,38 +2627,60 @@ static int child_pipe(int fd, int64_t stream, int64_t *val) {
   return 0;
 }
 
-/* The directories PATH named, each open for its names alone, once one asked for them; under
+/* PATH as the process started with it: what `setenv` puts in its place later is another string. */
+static const char *g_path;
+/* The directories it named, each open for its names alone, once one asked for them; under
  * `g_child_lock` until then. */
 static int *g_search;
 static size_t g_nsearch;
 static int g_searched;
 
-/* SEARCH_PATH. An entry that is no absolute path is none: it would be another directory wherever the
- * program stands. One that cannot be opened is none either. */
-static int search_path(int64_t *val) {
-  if (g_child_refused) return EPERM;
-  pthread_mutex_lock(&g_child_lock);
-  const char *all = getenv("PATH");
-  for (const char *p = g_searched ? NULL : all; p;) {
+/* Whether `err` says that the system or the process is short of something, not what a file is. */
+static int is_shortage(int err) { return err == EMFILE || err == ENFILE || err == ENOMEM; }
+
+/* Opens the directories of `g_path`, under `g_child_lock`. An entry that is no absolute path is none: it
+ * would be another directory wherever the program stands. One that cannot be opened is none either, nor
+ * is a repeated one. Short of descriptors it leaves nothing open, for the next call to begin again. */
+static int search_open(void) {
+  for (const char *p = g_path; p;) {
     const char *end = strchrnul(p, ':');
+    size_t n = (size_t)(end - p);
     char path[PATH_MAX];
-    if (*p == '/' && (size_t)(end - p) < sizeof path) {
-      memcpy(path, p, (size_t)(end - p));
-      path[end - p] = 0;
+    int again = 0;
+    for (const char *q = g_path; q < p && !again; q = strchrnul(q, ':') + 1)
+      again = (size_t)(strchrnul(q, ':') - q) == n && memcmp(q, p, n) == 0;
+    if (*p == '/' && n < sizeof path && !again) {
+      memcpy(path, p, n);
+      path[n] = 0;
       int fd = open(path, O_PATH | O_DIRECTORY | O_CLOEXEC);
       if (fd >= 0) {
         g_search = xrealloc(g_search, (g_nsearch + 1) * sizeof *g_search);
         g_search[g_nsearch++] = fd;
+      } else if (is_shortage(errno)) {
+        int err = errno;
+        while (g_nsearch > 0) close(g_search[--g_nsearch]);
+        return err;
       }
     }
     p = *end ? end + 1 : NULL;
   }
   g_searched = 1;
-  /* A descriptor that can do nothing: no read or write of it waits, and no name is beneath it. */
-  int fd = open("/dev/null", O_PATH | O_CLOEXEC), err = fd < 0 ? errno : 0;
-  if (!err) child_set(fd, &g_search_path);
+  return 0;
+}
+
+/* SEARCH_PATH. */
+static int search_path(int64_t *val) {
+  if (g_child_refused) return EPERM;
+  pthread_mutex_lock(&g_child_lock);
+  int err = g_searched ? 0 : search_open();
+  if (!err) {
+    /* A descriptor that can do nothing: no read or write of it waits, and no name is beneath it. */
+    int fd = open("/dev/null", O_PATH | O_CLOEXEC);
+    if (fd < 0) err = errno;
+    else child_set(fd, &g_search_path);
+    *val = fd;
+  }
   pthread_mutex_unlock(&g_child_lock);
-  *val = fd;
   return err;
 }
 
@@ -2668,9 +2699,13 @@ static int find_program(int fd, const char *name, size_t n, int64_t *val) {
   for (size_t i = 0; i < g_nsearch; i++) {
     int f = openat(g_search[i], s, O_PATH | O_CLOEXEC);
     struct stat st;
+    if (f < 0 && is_shortage(errno)) return errno;
     if (f < 0) continue;
     if (fstat(f, &st) == 0 && S_ISREG(st.st_mode) &&
         syscall(__NR_faccessat2, f, "", X_OK, AT_EACCESS | AT_EMPTY_PATH) == 0) {
+      pthread_mutex_lock(&g_child_lock);
+      child_set(f, &g_search_program);
+      pthread_mutex_unlock(&g_child_lock);
       *val = f;
       return 0;
     }
@@ -2696,7 +2731,8 @@ static void child_close(int fd) {
   int err = 0;
   pthread_mutex_lock(&g_child_lock);
   child_set(fd, NULL);
-  if (c != &g_child_end && c != &g_search_path) {
+  int marked = c == &g_child_end || c == &g_search_path || c == &g_search_program;
+  if (!marked) {
     /* Killed while a halt still finds it. */
     err = child_signal(c, SIGKILL);
     *c->at = c->next;
@@ -2704,7 +2740,7 @@ static void child_close(int fd) {
   }
   child_sweep();
   pthread_mutex_unlock(&g_child_lock);
-  if (c == &g_child_end || c == &g_search_path) return;
+  if (marked) return;
   child_reap(c, err);
   child_free(c);
 }
@@ -2749,6 +2785,10 @@ static int child_kill(int fd, int64_t sig) {
   return EINVAL;
 }
 static void child_close(int fd) { (void)fd; }
+static int child_opaque(int fd) {
+  (void)fd;
+  return 0;
+}
 static int search_path(int64_t *val) {
   (void)val;
   return ENOSYS;
@@ -3151,7 +3191,7 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
     err = fs_lock(fd, op->x);
     break;
   case WEIR_DEV_SIZE:
-    err = fs_size(fd, val);
+    err = child_opaque(fd) ? EBADF : fs_size(fd, val);
     break;
   case WEIR_DEV_SPAWN:
     err = child_spawn(fd, (int)op->x, (uint8_t *)op->buf, (size_t)op->len, val);
@@ -3179,7 +3219,7 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
     if (!err) *val = WEIR_DEV_STAT_LEN;
     break;
   case WEIR_DEV_FSTAT:
-    err = fs_stat(fd, (uint8_t *)op->buf, op->len);
+    err = child_opaque(fd) ? EBADF : fs_stat(fd, (uint8_t *)op->buf, op->len);
     if (!err) *val = WEIR_DEV_STAT_LEN;
     break;
   case WEIR_DEV_READLINKAT:
@@ -4390,6 +4430,7 @@ int weir_dev_init(int nworkers, const char *force) {
   if (g_workers) return -EALREADY;
   if (nworkers <= 0 || nworkers > WEIR_DEV_MAX_WORKERS) return -EINVAL;
 #if defined(__linux__)
+  g_path = getenv("PATH");
   int want = BACKEND_NONE;
   if (force && *force) {
     if (strcmp(force, "uring") == 0) want = BACKEND_URING;
