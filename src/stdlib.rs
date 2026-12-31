@@ -108,6 +108,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("option.iface", include_str!("../std/option.iface")),
     ("panic.weir", include_str!("../std/panic.weir")),
     ("panic.iface", include_str!("../std/panic.iface")),
+    ("parallel.weir", include_str!("../std/parallel.weir")),
+    ("parallel.iface", include_str!("../std/parallel.iface")),
     ("path.weir", include_str!("../std/path.weir")),
     ("path.iface", include_str!("../std/path.iface")),
     ("percent.weir", include_str!("../std/percent.weir")),

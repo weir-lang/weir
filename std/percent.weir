@@ -131,14 +131,66 @@ impl AsciiSet {
         Alloc in r,
     {
         let start = out.len();
+        out.reserve(src.len());
+        if 32 < src.len() {
+            // Handed over whole, not lent: `out`'s length and storage then stay in registers on the
+            // short way. The room is there, so nothing below allocates and `out` is always put back.
+            let (b, r) = self.decode_long(src, replace(&mut *out, Buf::new()));
+            *out = b;
+            return r
+        };
+        // A path's segment or a query's value has too few bytes for the zeros and the words of the
+        // long way. A loop for each kind of set, so that a byte costs no test of it.
+        let i: usize = 0;
+        if self.plus {
+            while i < src.len() {
+                let c = src[i];
+                if c == b'%' {
+                    let Some(x) = escape_at(src, i) else {
+                        out.truncate(start);
+                        return Err(InvalidEscape(i))
+                    };
+                    out.push(x);
+                    i +%= 3
+                } else {
+                    out.push(if c == b'+' { b' ' } else { c });
+                    i +%= 1
+                }
+            };
+            return Ok(())
+        };
+        while i < src.len() {
+            let c = src[i];
+            if c == b'%' {
+                let Some(x) = escape_at(src, i) else {
+                    out.truncate(start);
+                    return Err(InvalidEscape(i))
+                };
+                out.push(x);
+                i +%= 3
+            } else {
+                out.push(c);
+                i +%= 1
+            }
+        };
+        Ok(())
+    }
+
+    // `out`, whose spare capacity holds `src`, with the bytes `src` encodes appended, or as it was.
+    #[inline(never)]
+    fn decode_long<r>(self, src: &[u8], out: Buf<u8> in r) -> (
+        Buf<u8> in r,
+        Result<Unit, DecodeError>,
+    ) with Alloc in r {
+        let start = out.len();
         match unescape(src, out.extend_zeroed(src.len()), self.plus) {
             Ok(n) => {
                 out.truncate(start +% n);
-                Ok(())
+                (out, Ok(()))
             },
             Err(e) => {
                 out.truncate(start);
-                Err(e)
+                (out, Err(e))
             },
         }
     }

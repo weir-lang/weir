@@ -4,7 +4,7 @@
 
 The two sides run the same algorithm on the same numbers: the same 48-bit LCG as `erand48`, the same `sincos` of the C library, the same evaluation order, so the Weir image is g++'s byte for byte (clang++ evaluates the two radiance calls of a refraction in the other order, which the C++ leaves unspecified, so its image differs). Each side has the changes that make it fast without changing what it computes:
 
-- Weir: a ray meets the spheres four at a time, their centers and radii in columns read as `Simd<f64, 4>`, under `with Widest`, which picks the widest instructions the CPU has while the build stays baseline x86-64; the twin tests one sphere at a time, as smallpt does, so this is a difference of layout and not of compilers. A row is a task of a `std::task::Pool` that computes and formats its text, so `pow` and the formatting run on every thread, and the program writes the rows in order through a `BufferedWriter`; the twin formats the whole image on one thread.
+- Weir: a ray meets the spheres four at a time, their centers and radii in columns read as `Simd<f64, 4>`, under `with Widest`, which picks the widest instructions the CPU has while the build stays baseline x86-64; the twin tests one sphere at a time, as smallpt does, so this is a difference of layout and not of compilers. A row is an item of a `std::parallel` loop that computes and formats its text, so `pow` and the formatting run on every thread, and the program writes the rows in order through a `BufferedWriter`; the twin formats the whole image on one thread.
 - C++: `erand48` is the same LCG inlined (glibc's is three calls deep, 10% of the run), which the Weir program writes too, as a handler.
 
 Build and run (perf and bc on `PATH`):

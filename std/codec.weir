@@ -34,7 +34,9 @@
 //! on all of them is the input's length, tested before. One time is not bounded so: a `HashMap`
 //! hashes alike on every run, so who writes the input may choose keys that collide, and inserting
 //! `n` of them takes `n²` steps. Input that is not trusted is read into [`Entries`], its keys then
-//! put in a `HashMap::new_randomized`.
+//! put in a `HashMap::new_randomized`. And in JSON, a field a struct's object lacks is known missing
+//! by a walk over the object's tokens to its end, once an object: a type nested in itself, each
+//! level lacking a field, has its innermost bytes walked once a level, 128 at most.
 //!
 //! A decode that fails part-way drops what it decoded so far, with the `Alloc` the decode was
 //! given, so a decoded type may own memory (`String`, `Buf`, `Box` fields, tuples and buffers
@@ -47,7 +49,7 @@ use debug::{Debug, DeriveDebug};
 use error::{ErrorKind};
 use string::{String, Display, Fmt, Utf8View, put_f32, put_f64, put_str, utf8_prefix};
 use tuple::{Tuple2, Tuple3, Tuple4, Tuple5, Tuple6};
-use wire::{Cursor, WriteCursor, WriteError, Full};
+use wire::{Cursor};
 
 /// The sink of the data model: [`Encode`] impls describe a value by performing these, and the
 /// handler writes them in its format. Each op is `fallible`, so a sink that can fail (a socket)
@@ -192,6 +194,10 @@ pub effect Decoder {
     fallible fn next_element() -> Bool;
     /// The next element of a sequence of known length, a tuple or a variant follows.
     fallible fn read_element();
+    /// `n` more elements of a sequence of known length follow its first, which was read from `start`
+    /// to here: a format whose element may take no bytes refuses more of them than it allows, since
+    /// the input does not pay for them.
+    fallible fn read_alike(start: Mark, n: usize);
     /// A tuple of `len` components begins.
     fallible fn read_tuple(len: usize);
     /// A tuple ends. The end ops are `tail`, so a value just built is not held across an
@@ -359,14 +365,24 @@ pub trait Decode {
 }
 
 /// What a binary decode allows the input to ask for beyond its own length
-/// ([`from_cursor`]). [`from_bytes`] takes the defaults.
+/// ([`from_bytes_with`], [`from_cursor`]). [`from_bytes`] takes the defaults.
 pub struct Limits: copy {
     /// How many boxes, buffers and maps may be open at once, one within another: a list of boxes
     /// is as deep as it is long. Each level is a call or more on the stack.
     pub depth: usize = 128,
-    /// How many elements all sequences and maps together may have beyond one a byte of input.
-    /// Only elements that take no bytes need it, a `Unit`'s or a struct's with no fields.
+    /// How many elements of sequences and maps, all together, may take no bytes of the input, as a
+    /// `Unit`'s or a struct's with no fields do. The first of each sequence and map is not
+    /// counted, nor is a sequence of fewer than 16.
     pub empty: usize = 1024,
+}
+
+impl Limits {
+    /// No limit, for bytes the program wrote itself and knows unchanged: what [`to_bytes`] writes
+    /// of any value is then read back. Of other input, a few bytes may take all the time there is
+    /// or overflow the stack.
+    pub fn none() -> Limits {
+        Limits { depth: usize::MAX, empty: usize::MAX }
+    }
 }
 
 /// `Limits { depth: 128, empty: 1024 }`.
@@ -425,7 +441,10 @@ fn binary_append<T: Encode>(out: &mut Buf<u8>, x: &T) -> usize {
     lost
 }
 
-/// The binary encoding of `x`, in a fresh buffer of exactly its length: a pass adding up the
+/// The binary encoding of `x`, which [`from_bytes`] reads back unless `x` is past the [`Limits`] it
+/// holds all input to: nested past 128 boxes, buffers and maps, a list of boxes that long among
+/// them, or with more than 1,024 elements that take no bytes. [`from_bytes_with`] and
+/// [`Limits::none`] read any. The buffer is fresh and of exactly the encoding's length: a pass adding up the
 /// fixed widths and the strings' lengths sizes it, as bincode's `serialize` does, and one pass
 /// writes it. (Its write pass appends to a local buffer the compiler keeps in registers; one
 /// growing as it goes is slower, docs/research/serde.md §5 gap 7.)
@@ -449,33 +468,32 @@ pub fn to_bytes_in<T: Encode>(out: &mut Buf<u8>, x: &T) with Alloc {
     binary_append(out, x);
 }
 
-/// Writes the binary encoding of `x` at `w`, into a caller's bytes and with no `Alloc`: one pass.
-/// `Err(Full)` when it does not fit, `w` then where it was.
-pub fn to_cursor<T: Encode>(w: &mut WriteCursor, x: &T) -> Result<Unit, WriteError> {
-    let start = w.position();
-    let full = false;
-    with BinaryInto(w, &mut full) { x.encode() };
-    if full {
-        w.truncate(start);
-        Err(Full)
-    } else {
-        Ok(())
-    }
+/// The value `b` encodes in the binary format: `Err` says where and why unless `b` is read as a
+/// `T` whole, nothing left over. A map whose bytes hold a key twice keeps its last value, so not
+/// every `b` that decodes is what [`to_bytes`] writes of its value. It costs O(`b.len()`) at most,
+/// whatever `b` holds: a value nested past 128 boxes, buffers and maps, or with more than 1,024
+/// elements that take no bytes, is refused; [`from_bytes_with`] takes other [`Limits`], and
+/// [`from_cursor`] input that goes on.
+pub fn from_bytes<T: Decode + drops {Alloc}>(b: &[u8]) -> Result<T, DecodeError> with Alloc {
+    from_bytes_with(b, Limits {})
 }
 
-/// The value `b` encodes in the binary format: `Err` says where and why unless `b` is
-/// exactly one encoding of a `T`, nothing left over. It costs O(`b.len()`) at most, whatever `b`
-/// holds: a value nested past 128 boxes, buffers and maps, or with more than 1,024 elements beyond
-/// one a byte, is refused; [`from_cursor`] takes other [`Limits`], and input that goes on.
-pub fn from_bytes<T: Decode + drops {Alloc}>(b: &[u8]) -> Result<T, DecodeError> with Alloc {
+/// As [`from_bytes`], with other [`Limits`] than the defaults: [`Limits::none`] for bytes the
+/// program wrote itself.
+pub fn from_bytes_with<T: Decode + drops {Alloc}>(
+    b: &[u8],
+    limits: Limits,
+) -> Result<T, DecodeError> with Alloc {
     let at = 0usize;
-    let x = binary_read(b, &mut at, Limits {})?;
+    let x = binary_read(b, &mut at, limits)?;
     if at == b.len() { Ok(x) } else { Err(berr(at, "the end of input")) }
 }
 
 /// The value whose binary encoding is next at `c`, which moves past it: one of several in a row, a
 /// record of a format read by hand, or the start of input whose rest `c.rest()` then is. On an
-/// error `c` is where it was, and the error's `at` counts from where `c`'s positions do.
+/// error `c` is where it was, and the error's `at` counts from where `c`'s positions do. The time
+/// is in proportion to the bytes it reads and `limits.empty`, not to what follows them, so reading
+/// a long input value after value is linear too.
 ///
 /// ```weir
 /// use std::buf::{Buf};
@@ -526,8 +544,7 @@ fn binary_read<T: Decode + drops {Alloc}>(
     at: &mut usize,
     limits: Limits,
 ) -> Result<T, DecodeError> with Alloc {
-    let spare = b.len().saturating_add(limits.empty);
-    with BinaryReader::<T>(b, at, 0, limits.depth, spare) { Ok(T::decode()) }
+    with BinaryReader::<T>(b, at, 0, limits.depth, limits.empty, usize::MAX) { Ok(T::decode()) }
 }
 
 /// The value the JSON text `b` holds, read strictly (RFC 8259): an object's keys in any order,
@@ -877,79 +894,6 @@ handler BinaryLen(mut n: &mut usize) for Encoder {
     tail fn end_map() {}
 }
 
-// The binary format into a caller's bytes: `*full` once an op's bytes did not fit.
-handler BinaryInto(w: &mut WriteCursor, mut full: &mut Bool) for Encoder {
-    tail fn write_unit() {}
-    tail fn write_bool(v) {
-        if self.w.put_u8(if v { 1 } else { 0 }).is_err() { *self.full = true }
-    }
-    tail fn write_u8(v) {
-        if self.w.put_u8(v).is_err() { *self.full = true }
-    }
-    tail fn write_u16(v) {
-        if self.w.put_u16_le(v).is_err() { *self.full = true }
-    }
-    tail fn write_u32(v) {
-        if self.w.put_u32_le(v).is_err() { *self.full = true }
-    }
-    tail fn write_u64(v) {
-        if self.w.put_u64_le(v).is_err() { *self.full = true }
-    }
-    tail fn write_i8(v) {
-        if self.w.put_i8(v).is_err() { *self.full = true }
-    }
-    tail fn write_i16(v) {
-        if self.w.put_i16_le(v).is_err() { *self.full = true }
-    }
-    tail fn write_i32(v) {
-        if self.w.put_i32_le(v).is_err() { *self.full = true }
-    }
-    tail fn write_i64(v) {
-        if self.w.put_i64_le(v).is_err() { *self.full = true }
-    }
-    tail fn write_f32(v) {
-        if self.w.put_f32_le(v).is_err() { *self.full = true }
-    }
-    tail fn write_f64(v) {
-        if self.w.put_f64_le(v).is_err() { *self.full = true }
-    }
-    tail fn write_char(v) {
-        if self.w.put_u32_le(u32::from(v)).is_err() { *self.full = true }
-    }
-    tail fn write_str(v) {
-        if self.w.put_prefixed(U64Le, |w| w.put_slice(v)).is_err() { *self.full = true }
-    }
-    tail fn write_bytes(v) {
-        if self.w.put_prefixed(U64Le, |w| w.put_slice(v)).is_err() { *self.full = true }
-    }
-    tail fn write_none() {
-        if self.w.put_u8(0).is_err() { *self.full = true }
-    }
-    tail fn write_some() {
-        if self.w.put_u8(1).is_err() { *self.full = true }
-    }
-    tail fn begin_seq(len) {
-        if self.w.put_u64_le(u64::from(len)).is_err() { *self.full = true }
-    }
-    tail fn element() {}
-    tail fn end_seq() {}
-    tail fn begin_tuple(_len) {}
-    tail fn end_tuple() {}
-    tail fn begin_struct(_name, _len) {}
-    tail fn field(_name) {}
-    tail fn end_struct() {}
-    tail fn begin_variant(_ty, _name, index, _len) {
-        if self.w.put_u32_le(index.wrap::<u32>()).is_err() { *self.full = true }
-    }
-    tail fn end_variant(_len) {}
-    tail fn begin_map(len) {
-        if self.w.put_u64_le(u64::from(len)).is_err() { *self.full = true }
-    }
-    tail fn key() {}
-    tail fn value() {}
-    tail fn end_map() {}
-}
-
 // The readers: each answers the value at `i` of `b`, or `None` when `b` is too short.
 fn get1(b: &[u8], i: usize) -> Option<u8> {
     if i < b.len() { Some(b[i]) } else { None }
@@ -984,16 +928,17 @@ fn counted(b: &[u8], i: usize) -> Option<usize> {
 /// The binary format's reader, over `b` from `*at`, which each op advances past what it read, for
 /// a format built around it: [`from_cursor`] installs it for any other use. Input that is short or
 /// malformed, or asks for too much, ends the `with` with `Err`; install it as
-/// `with BinaryReader::<T>(b, &mut at, 0, depth, spare) { Ok(T::decode()) }`. `tag` holds the
-/// variant index [`Decoder::read_variant`] read, `depth` how many more boxes, buffers and maps may
-/// open one within another, and `spare` how many elements the lengths still to come may promise,
-/// `b.len()` and those that may take no bytes.
+/// `with BinaryReader::<T>(b, &mut at, 0, depth, empty, usize::MAX) { Ok(T::decode()) }`. `tag`
+/// holds the variant index [`Decoder::read_variant`] read, `depth` how many more boxes, buffers and
+/// maps may open one within another, `empty` how many more elements may take no bytes, and `item`
+/// where the last entry of a map began.
 pub handler BinaryReader<T>(
     b: &[u8],
     mut at: &mut usize,
     mut tag: usize,
     mut depth: usize,
-    mut spare: usize,
+    mut empty: usize,
+    mut item: usize,
 ) for Decoder -> Result<T, DecodeError> {
     tail fn read_unit() {}
     fallible fn read_bool() {
@@ -1132,19 +1077,27 @@ pub handler BinaryReader<T>(
             _ => abort(Err(berr(i, "an option tag"))),
         }
     }
-    // An element that takes a byte or more has one that is no part of an element within it, so the
-    // lengths of such elements, all of them added up, promise no more than the input's bytes.
+    // A length past the bytes left and the elements that may take none is refused before the first
+    // element; one within them costs a step an element, which `read_alike` counts where they take
+    // none.
     fallible fn read_seq() {
         let i = *self.at;
         let Some(v) = get8(self.b, i) else { abort(Err(berr(i, "8 bytes"))) };
-        if v > u64::from(self.spare) { abort(Err(berr(i, "a length the input holds"))) };
+        let most = (self.b.len() -| i -| 8).saturating_add(self.empty);
+        if v > u64::from(most) { abort(Err(berr(i, "a length the input holds"))) };
         let n = v.wrap::<usize>();
-        self.spare -%= n;
         *self.at = i +% 8;
         Some(n)
     }
     tail fn next_element() {
         false
+    }
+    // Whether a type's values take bytes is the type's: one element tells for the rest.
+    fallible fn read_alike(start, n) {
+        if start.at == *self.at {
+            if self.empty < n { abort(Err(berr(start.at, "fewer elements of no bytes"))) };
+            self.empty -%= n
+        }
     }
     tail fn read_element() {}
     tail fn read_tuple(_len) {}
@@ -1170,9 +1123,9 @@ pub handler BinaryReader<T>(
         let i = *self.at;
         if self.depth == 0 { abort(Err(berr(i, "less nesting"))) };
         let Some(v) = get8(self.b, i) else { abort(Err(berr(i, "8 bytes"))) };
-        if v > u64::from(self.spare) { abort(Err(berr(i, "a length the input holds"))) };
+        let most = (self.b.len() -| i -| 8).saturating_add(self.empty);
+        if v > u64::from(most) { abort(Err(berr(i, "a length the input holds"))) };
         let n = v.wrap::<usize>();
-        self.spare -%= n;
         self.depth -%= 1;
         *self.at = i +% 8;
         Some(n)
@@ -1180,7 +1133,14 @@ pub handler BinaryReader<T>(
     tail fn next_key() {
         false
     }
-    tail fn read_key() {}
+    fallible fn read_key() {
+        let i = *self.at;
+        if i == self.item {
+            if self.empty == 0 { abort(Err(berr(i, "fewer elements of no bytes"))) };
+            self.empty -%= 1
+        };
+        self.item = i
+    }
     tail fn read_value() {}
     tail fn read_map_end() {
         self.depth +%= 1
@@ -1193,11 +1153,19 @@ pub handler BinaryReader<T>(
         self.depth +%= 1
     }
     tail fn mark() {
-        Mark { at: *self.at, tok: self.spare, depth: self.depth, first: false, state: 0, start: 0 }
+        Mark {
+            at: *self.at,
+            tok: self.empty,
+            depth: self.depth,
+            first: false,
+            state: 0,
+            start: self.item,
+        }
     }
     tail fn reset(m) {
         *self.at = m.at;
-        self.spare = m.tok;
+        self.empty = m.tok;
+        self.item = m.start;
         self.depth = m.depth
     }
     fallible fn skip() {
@@ -2995,12 +2963,15 @@ fn j_field(c: &mut JsonCursor, name: Str) -> Result<Bool, Fail> {
 // only. The first walk in an object checks every member it passes; later ones match brackets.
 // From `at` in an object no walk checked yet, `misses` tries the walk that matches brackets first:
 // a field the input lacks then costs no check of the members after it, which are read or skipped,
-// checked, after it anyway.
+// checked, after it anyway. The keys it records say what else is missing; a field they do have is
+// sought by the checking walk.
 fn seek(c: &mut JsonCursor, name: &[u8]) -> Result<Bool, Fail> {
     let b = c.b;
     let ix = c.ix;
     let found = usize::MAX;
+    let known = false;
     if c.tobj == c.start && c.tn <= 32 {
+        known = true;
         let want = name.len() *% 2;
         for k in 0..c.tn {
             let o = ix.offset(if k < 32 { c.keys[k] } else { 0 });
@@ -3018,7 +2989,12 @@ fn seek(c: &mut JsonCursor, name: &[u8]) -> Result<Bool, Fail> {
             };
             if hit && found == usize::MAX { found = c.keys[k] +% 2 }
         }
-    } else if c.state & 2 == 0 && !c.checked && misses(c, name) {
+    };
+    if known && (c.checked || found == usize::MAX) {} else if !known
+        && c.state & 2 == 0
+        && !c.checked
+        && misses(c, name)
+    {
         found = usize::MAX
     } else {
         found = index_object(c, name)?
@@ -3041,12 +3017,15 @@ fn seek(c: &mut JsonCursor, name: &[u8]) -> Result<Bool, Fail> {
 // on needs checking for a miss: each is read, or skipped by `read_struct_end`, checked, after it
 // (`jfail` walks them checking when the missing field fails the decode, so a fault there is
 // reported as the read reported it). The key found, an escaped key or anything out of shape
-// answers `false`, for the checking walk to read again.
-fn misses(c: &JsonCursor, name: &[u8]) -> Bool {
+// answers `false`, for the checking walk to read again. Its keys are recorded as `index_object`'s
+// are, the object not `checked`, so one walk serves every field the object lacks.
+fn misses(c: &mut JsonCursor, name: &[u8]) -> Bool {
     let b = c.b;
     let ix = c.ix;
     let k = c.k;
     if c.at != ix.offset(k) { return false };
+    c.tobj = usize::MAX;
+    let seen: usize = 0;
     if c.state & 1 != 0 {
         if at(b, c.at) == 125 { return true }
     } else {
@@ -3063,9 +3042,18 @@ fn misses(c: &JsonCursor, name: &[u8]) -> Bool {
         if t.esc || at(b, colon) != 58 || t.len == name.len() && same_at(b, o +% 1, name) {
             return false
         };
+        if seen < 32 {
+            c.keys[seen] = k;
+            c.klen[seen] = t.len *% 2
+        };
+        seen +%= 1;
         let j = jump(b, ix, k +% 2);
         let d = at(b, ix.offset(j));
-        if d == 125 { return true };
+        if d == 125 {
+            c.tobj = c.start;
+            c.tn = seen;
+            return true
+        };
         if d != 44 { return false };
         k = j +% 1
     };
@@ -3444,6 +3432,7 @@ pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, Decod
             Err(f) => abort(Err(jfail(self.c, f))),
         }
     }
+    tail fn read_alike(_start, _n) {}
     fallible fn read_element() {
         if let Err(f) = j_element(self.c, "`,`") { abort(Err(jfail(self.c, f))) }
     }
@@ -3522,6 +3511,13 @@ pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, Decod
         }
     }
     tail fn reset(m) {
+        // Only a field found missing since: nothing was read, and what is known of its object holds.
+        if self.c.missing && self.c.start == m.start && self.c.resume == m.at {
+            self.c.missing = false;
+            self.c.at = m.at;
+            self.c.k = m.tok;
+            return
+        };
         self.c.at = m.at;
         self.c.k = m.tok;
         self.c.depth = m.depth;
@@ -3899,9 +3895,21 @@ impl<T: Decode + owned> Decode for Buf<T> {
         nest();
         let v: Buf<T> = Buf::new();
         match read_seq() {
-            Some(n) => for _k in 0..n {
-                read_element();
-                v.push(T::decode())
+            Some(n) => {
+                // The first element, then the rest: one loop run twice, so that `T::decode` is in the
+                // code once and no element pays a test for being the second. A short sequence's
+                // elements are paid for by the bytes of its length, whatever they take.
+                let start = mark();
+                let to = if n < 16 { n } else { 1 };
+                loop {
+                    while v.len() < to {
+                        read_element();
+                        v.push(T::decode())
+                    };
+                    if to == n { break };
+                    read_alike(start, n -% 1);
+                    to = n
+                }
             },
             None => while next_element() { v.push(T::decode()) },
         };
@@ -4183,6 +4191,7 @@ pub handler ZeroReader<T> for Decoder -> Option<T> {
     tail fn next_element() {
         false
     }
+    tail fn read_alike(_start, _n) {}
     tail fn read_element() {}
     tail fn read_tuple(_len) {}
     tail fn read_tuple_end() {}

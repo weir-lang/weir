@@ -14,16 +14,27 @@ use rt::flight::{apply_loose, complete_due, fire_timer, is_over, next_loose, nex
 use rt::flight::{wake_all};
 use rt::futex::{Futex};
 use rt::host::{Host, Working};
-use rt::shard::{OPEN};
-use rt::slots::{ALL, ALSO, LOCK, Link, NEXT, REAP, SIGNAL, Serial, Shard, Sleep, TURN, Table, Waiter};
+use rt::shard::{OPEN, shards};
+use rt::slots::{ALL, ALSO, JOIN, LOCK, Link, NEXT, REAP, SIGNAL, Serial, Shard, Sleep, TURN, Table};
+use rt::slots::{Waiter};
 use rt::slots::{a_row, mine, my_waiter, own_waits, shared, sleeping_at, waiters_at};
 use rt::sys::{At, halt};
 use rt::wait::{all_waiters, enter, insert, leave, remove, signal_at, wait_at, wake_waiter};
 use rt::worker::{is_asked, on_worker, pass_cancels, pumping};
 
-// No thread can go on: the run is inconclusive.
-pub extern "C" fn deadlock() -> ! link "rt_deadlock" {
+extern "C" fn c_deadlock() -> ! link "rt_deadlock" {
     loop {}
+}
+
+extern "C" fn c_starved() -> ! link "rt_starved" {
+    loop {}
+}
+
+// No thread can go on: the run is inconclusive. It says so where a branch without a thread might have
+// let one.
+pub fn deadlock() -> ! {
+    if shared().missing.load(SeqCst) != 0 { c_starved() };
+    c_deadlock()
 }
 
 extern "C" fn bucket_of(word: usize) -> usize link "weir_rt_lock_bucket" {
@@ -117,8 +128,8 @@ fn wait_in_turn(w: At<Waiter>, me: &mut Serial, to: At<Serial>) with Working {
 
 // Waits once, for a completion or a signal, and returns early where the wait may be over.
 fn wait_once(w: At<Waiter>, until: i64) with Working {
+    if is_real() { end_starved() } else if w.get().seat == 0 && settle() { return };
     if w.get().seat != 0 { return pump_locked(until) };
-    if !is_real() && settle() { return };
     if apply_loose() { return wake_all() };
     let due = if is_real() { next_loose().min(until) } else { i64::MAX };
     wait_at(w.0 +% SIGNAL, if due == i64::MAX { None } else { Some(due) })
@@ -310,6 +321,25 @@ pub fn settle() -> Bool with Working {
     if w.0 == my_waiter().0 { return true };
     wake_waiter(w);
     false
+}
+
+// On the real device, where a branch has no thread: ends the run once every thread waits for one that
+// only such a branch might still let go on. A lock's holder may be a thread of C's, and a device's op
+// ends by itself, so a wait for either is none. Under the runtime's lock.
+pub fn end_starved() with Host {
+    let s = shared();
+    if s.missing.load(SeqCst) == 0 || s.keys.load(SeqCst) != 0 { return };
+    let n = 0i64;
+    for w in all_waiters() {
+        if !(w.get().kind is NEXT | JOIN) || is_over(w.get()) { return };
+        n +%= 1
+    };
+    if n != s.live { return };
+    for t in s.tables.iter() {
+        if t.get().inflight.load(SeqCst) != 0 { return };
+        if shards(*t).any(|s| s.get().len.load(SeqCst) != 0) { return }
+    };
+    deadlock()
 }
 
 // ── Turns ──

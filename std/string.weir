@@ -34,7 +34,7 @@
 // points (`get`, `None` elsewhere). No row here has `Panic`: an index the facts cannot prove is
 // re-tested.
 use buf::{Buf};
-use bytes::{Lines, ParseIntError, Split, ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, lines, rfind, splitn_utf8};
+use bytes::{Lines, ParseIntError, SplitStr, ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, lines, rfind, splitn_utf8};
 use clone::{Clone};
 use cmp::{Eq, Ord, Hash, Hasher, KeyView};
 use default::{Default};
@@ -398,7 +398,7 @@ impl Iterator for Utf8Lines {
 /// The pieces of a [`Utf8View`] between occurrences of a separator, from [`Utf8View::split`] or
 /// [`Utf8View::splitn`]: each a view borrowing what the text borrows, not the iterator.
 pub struct Utf8Split: copy {
-    pieces: Split,
+    pieces: SplitStr,
 }
 
 impl Iterator for Utf8Split {
@@ -1064,31 +1064,6 @@ impl<r> String in r {
         append_fmt(&mut self.bytes, x)
     }
 
-    /// Appends `x`'s text whole within the spare capacity, or answers `false` with the string
-    /// unchanged: [`String::push_fmt`] where nothing may allocate, `x` formatted once. For a
-    /// string reused line after line, sized once.
-    ///
-    /// ```weir
-    /// use std::string::{String, println};
-    ///
-    /// fn main() with Alloc, Stdout {
-    ///     let s = String::with_capacity(8);
-    ///     for n in [7, 1234, 56] {
-    ///         let took = s.try_push_fmt(f"<{n}>");
-    ///         println(f"{took} {s}");
-    ///     }
-    /// }
-    ///
-    /// //> true <7>
-    /// //> false <7>
-    /// //> true <7><56>
-    /// //> outcome: value ()
-    /// //> trace:
-    /// ```
-    pub fn try_push_fmt<T: Display>(&mut self, x: &T) -> Bool {
-        try_append_fmt(&mut self.bytes, x)
-    }
-
     /// Appends `x` right-aligned: after as many `fill` `char`s as bring it to `width` code
     /// points (none when it is already as wide), as [`padded`] writes it, with no allocation
     /// but the string's own. A literal width is a hole's, `f"{x:>5}"`; this takes one known only
@@ -1215,12 +1190,12 @@ impl<r> String in r {
 
     /// The pieces of its text between occurrences of `sep` ([`std::bytes::splitn_utf8`]): views
     /// borrowing the string, which may be kept side by side while it is unchanged.
-    pub fn split(&self, sep: &[u8]) -> Split {
+    pub fn split(&self, sep: &[u8]) -> SplitStr {
         splitn_utf8(self.as_bytes(), usize::MAX, sep)
     }
 
     /// At most `n` pieces between occurrences of `sep`, the last all of what remains.
-    pub fn splitn(&self, n: usize, sep: &[u8]) -> Split {
+    pub fn splitn(&self, n: usize, sep: &[u8]) -> SplitStr {
         splitn_utf8(self.as_bytes(), n, sep)
     }
 
@@ -2165,20 +2140,6 @@ pub fn append_fmt<T: Display, r>(out: &mut Buf<u8> in r, x: &T) with Alloc in r 
         out.reserve(n);
         lost = 0
     }
-}
-
-/// As [`append_fmt`], within the spare capacity: appends `x`'s whole text, or answers `false` with
-/// `out` unchanged. It never allocates, so it formats into a buffer inside code whose row has no
-/// `Alloc`.
-pub fn try_append_fmt<T: Display, r>(out: &mut Buf<u8> in r, x: &T) -> Bool {
-    let lost = 0usize;
-    let start = out.len();
-    with Spare(out, &mut lost) { x.fmt() };
-    if lost == 0 { return true };
-    while start < out.len() {
-        let _ = out.pop();
-    };
-    false
 }
 
 /// Appends each text put to `out`: `with ToBuf(&mut out) { … }` serves [`Fmt`], so what is written

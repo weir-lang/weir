@@ -367,7 +367,9 @@ pub fn put_bytes<r>(out: &mut Buf<u8> in r, b: &[u8]) with Alloc in r {
 /// Appends what `body` appends to `out` after its length, written once the body is and known: a
 /// message within a message, with no pass to measure it first and no length patched by hand. The
 /// answer is the body's own, or `Err(TooLong)` when `prefix` cannot say the length; then, and when
-/// the body aborts, `out` is as long as it was. It nests: a body may call it again. O(1) beside
+/// the body aborts, `out` is as long as it was. A body only appends: one that leaves `out` shorter
+/// than it was given has taken the length's own bytes, and is counted as empty, its length 0 put
+/// at `out`'s end. It nests: a body may call it again. O(1) beside
 /// the body, but a [`Prefix::Varint`] moves a body of 128 bytes or more up by the bytes its length
 /// takes past the first. [`put_bytes`] is the shorter way for bytes there already.
 ///
@@ -407,6 +409,12 @@ pub fn put_prefixed<T: owned + forget, r>(
     let room = prefix.room();
     out.extend_from_slice(&zeros[..room]);
     let x = body(out) on_abort { out.truncate(start) };
+    if out.len() < start +% room {
+        // The body cut `out` into the room for its length, or before it.
+        if out.len() < start { start = out.len() };
+        out.truncate(start);
+        out.extend_from_slice(&zeros[..room]) on_abort { out.truncate(start) }
+    };
     let n = out.len() -| start -| room;
     let Some(few) = prefix.of(n) else {
         out.truncate(start);
@@ -436,7 +444,7 @@ fn copy_at(dst: &mut [u8], at: usize, b: &[u8]) -> Bool {
 /// moves past it, or answers that it cannot and stays. It holds a borrow of the view, and a
 /// view it answers ([`Cursor::take`], [`Cursor::get_bytes`]) borrows the same input, not the
 /// cursor, so several live together. It is `copy`: `let saved = c;` marks a place to come back
-/// to. Every method is O(1) but [`Cursor::take_until`].
+/// to. Every method is O(1), a varint's or a counted number's O(its bytes).
 pub struct Cursor: copy {
     bytes: &[u8],
     // At most `bytes.len()`: only a read that fits moves it.
@@ -491,23 +499,6 @@ impl Cursor {
         } else {
             None
         }
-    }
-
-    /// The bytes before the next `end`, as a view of the input, moving past the `end` too: a C
-    /// string is `c.take_until(0)`. `None` when no `end` is left, the cursor unmoved. O(the bytes
-    /// passed).
-    pub fn take_until(&mut self, end: u8) -> Option<&{self.bytes} [u8]> {
-        let b = self.bytes;
-        let p = self.at;
-        if p <= b.len() {
-            let s = &b[p..];
-            let n = s.find_byte(end)?;
-            if n < s.len() {
-                self.at = p +% n +% 1;
-                return Some(&s[..n])
-            }
-        };
-        None
     }
 
     /// Moves to the next [`Cursor::position`] that is a multiple of `n`, the padding a format
@@ -822,9 +813,10 @@ impl Cursor {
 
 /// A write position in a caller's bytes, [`Cursor`]'s counterpart: the appenders of this module as
 /// methods that fill a `&mut [u8]`, a packet's or a page's or one on the stack, and allocate
-/// nothing. A value the bytes left do not hold is `Err(Full)`, and a failed write writes nothing
-/// and leaves the position, so the caller may send what is there and write the value again. Every
-/// method is O(the bytes it writes).
+/// nothing. A value the bytes left do not hold is `Err(Full)`, and a failed write leaves the
+/// position and what is before it, so the caller may send [`WriteCursor::written`] and write the
+/// value again. The bytes past the position are scratch: a write that fails part-way, or a body
+/// taken back, may have changed them. Every method is O(the bytes it writes).
 ///
 /// ```weir
 /// use std::string::{println};
@@ -872,12 +864,6 @@ impl WriteCursor {
     /// The bytes written: what to send.
     pub fn written(&self) -> &{self} [u8] {
         if self.at <= self.bytes.len() { &self.bytes[..self.at] } else { &self.bytes[..] }
-    }
-
-    /// Takes back all but the first `n` bytes written, as [`Buf::truncate`] does: a record whose
-    /// last value was `Full`. With `n` past [`WriteCursor::position`] it does nothing.
-    pub fn truncate(&mut self, n: usize) {
-        if n < self.at { self.at = n }
     }
 
     /// Writes the bytes of `b` as they are, no length before them: one copy.
@@ -1041,7 +1027,8 @@ impl WriteCursor {
     }
 
     /// Writes what `body` writes after its length, as [`put_prefixed`] does. The answer is the
-    /// body's; an `Err` of it, `Full` for the length or `TooLong` leaves the position where it was.
+    /// body's; an `Err` of it, `Full` for the length, `TooLong` or a body that aborts leaves the
+    /// position where it was.
     pub fn put_prefixed<T: owned + forget>(
         &mut self,
         prefix: Prefix,
@@ -1051,7 +1038,7 @@ impl WriteCursor {
         let zeros = [0u8; 8];
         let room = prefix.room();
         self.put_slice(&zeros[..room])?;
-        let r = body(self);
+        let r = body(self) on_abort { self.at = start };
         let r = match r {
             Ok(x) => match self.close(start, room, prefix) {
                 Ok(_) => Ok(x),
