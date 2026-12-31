@@ -23,7 +23,7 @@
 
 `weir2` and `weir3` must be the same file, byte for byte. With std, the runtime and the documents put after it (`weir pack`), it is the next `target/selfhost/weir`: one file that needs nothing beside it. `just install-self` copies it to `~/.local/bin`, or to the directory you name.
 
-With no earlier `weir`, or with `just bootstrap rust`, step 1 is longer: the Rust `weir` and clang make `asm1`, the self-hosted compiler alone (`selfhost/asm.weir`); `asm1` makes the runtime and itself again, as `asm2`; and `asm2` makes `weir1`.
+With no earlier `weir`, with one too old for the source (a built-in function changed since), or with `just bootstrap rust`, step 1 is longer: the Rust `weir` and clang make `asm1`, the self-hosted compiler alone (`selfhost/asm.weir`); `asm1` makes the runtime and itself again, as `asm2`; and `asm2` makes `weir1`.
 
 After what the Rust `weir` makes there is no C toolchain: the steps run on a copy that holds `std/` and `selfhost/` and no C, and their `PATH` is one directory where `clang`, `cc`, `ld` and the like are stand-ins that write down who called them and fail. The steps say `WEIR_BACKEND=own` ([below](#the-speed-of-what-it-builds)), so none is called. The recipe fails if one was called, and if `weir2` needs a dynamic loader.
 
@@ -60,7 +60,7 @@ The two errors were false: the Rust `weir` checks that source whole when it make
 
 | to | run |
 |---|---|
-| start from another self-hosted `weir` | `just bootstrap from=<weir>` |
+| start from another self-hosted `weir`, and fail where it is too old | `just bootstrap from=<weir>` |
 | start from the Rust one and clang | `just bootstrap rust` |
 | compare two ways to a first `weir` | `just bootstrap diverse` |
 | leave out the check of its own source | `just bootstrap unchecked` |
@@ -90,6 +90,17 @@ scripts/seed.sh weir-0.1.0-x86_64-linux/weir     # in the source tree; writes ta
 Run once from nothing, at 1d3060ebc: in an Alpine container with no network, no compiler and no libc but musl, holding the x86-64 archive and the source, `scripts/seed.sh` took 150 s with its check, and its `weir` was the release's own, byte for byte. At 89a592a8b, releases made from two different earlier `weir`s had the same four checksums, and the aarch64 `weir`, under qemu-user, checked a program and built it for both machines.
 
 The first self-hosted `weir` came from the Rust one, so today's trust goes back to it. `just bootstrap rust` walks that way again.
+
+### What a commit may ask of the weir before it
+
+From the day the Rust `weir` is frozen, the self-hosted `weir` of each commit of master makes the next one, with no other compiler. Until then the Rust one bridges a change that the last `weir` cannot follow, and a commit owes nothing.
+
+What a `weir` cannot follow is a change of what is built into it: a built-in function's signature, a new one, a form of the language. It reads std's declarations of the built-ins (`#[builtin]`), and refuses one it does not know. So such a change lands in two commits, each made by the `weir` of the one before:
+
+1. The compiler learns the new form and keeps the old. Its own source uses neither the new form nor an item of std that needs it, and std is as it was.
+2. Std and `selfhost/` use the new form, and the compiler forgets the old one.
+
+A change of std alone needs no second commit: the last `weir` builds the source with the std it carries, or with the tree's where the source asks for something newer.
 
 ## The map
 
