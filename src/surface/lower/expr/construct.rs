@@ -1302,7 +1302,11 @@ impl BodyLowerer<'_> {
             let mut caps: Vec<ICapParam> = cs.iter().map(ICapParam::from_cap_param).collect();
             // An atom that writes no bound has the one the expected type gives it: that of the
             // type's atom of the same effect, the first of the first.
-            for (i, c) in cs.iter().enumerate().filter(|(_, c)| c.bound.span.is_none()) {
+            for (i, c) in cs
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.bound.span.is_none())
+            {
                 let before = cs[..i].iter().filter(|b| b.effect == c.effect).count();
                 let mut of = (exp_caps.iter().flatten()).filter(|e| e.effect == c.effect);
                 if let Some(e) = of.nth(before) {
