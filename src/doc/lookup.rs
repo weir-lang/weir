@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn a_search_answers_the_word_one_has() {
         for (word, path) in [
-            ("last", "std::iter::DoubleEndedIterator::rfind"),
+            ("last", "std::deque::Deque::back"),
             ("larger", "std::cmp::max"),
             ("smaller", "std::cmp::min"),
             ("map", "std::iter::Iterator::map"),
