@@ -1,0 +1,113 @@
+//! Locks on files, between programs and between tasks: [`lock`] waits for one, to a deadline if it is
+//! given one, [`try_lock`] does not wait, and the [`FileLock`] they answer gives the lock back when it
+//! is dropped. In a module of its own, so that a program which opens files does not load the clock a
+//! wait needs.
+//!
+//! A lock is advisory: it keeps out those who ask for it, and stops no read, write or removal by a
+//! program that does not. It is the open file's and not the program's, so two opens of one file
+//! exclude each other in one program as in two, it is one lock however often it is taken through one
+//! open file, and it ends when that is closed, by the end of the process too: a killed holder leaves
+//! nothing to clean up. Over NFS it may hold for one host alone.
+//!
+//! What is locked is best a file of its own beside the data, never removed or renamed: a lock on a
+//! file that [`std::fs::Dir::write_atomic`] replaces is a lock on the one that is gone.
+//!
+//! Two opens of a lock file, the second of which gives up at its deadline and then, the first lock
+//! given back, has it:
+//!
+//! ```weir
+//! use std::error::{ErrorKind};
+//! use std::filelock::{Exclusive, lock};
+//! use std::fs::{Dir, Fs, Reader};
+//! use std::sim::{Draws, Network, disk_root, net_world};
+//! use std::time::{Clock, Duration, Instant};
+//!
+//! fn enter(gate: &Reader) -> Result<Unit, ErrorKind> with Clock portable migrates, Fs {
+//!     let _held = lock(gate.fd(), Exclusive, Some(Instant::after(Duration::from_secs(1))))?;
+//!     event("alone");
+//!     Ok(())
+//! }
+//!
+//! fn both(dir: &Dir) -> Result<Unit, ErrorKind> with Clock portable migrates, Fs {
+//!     dir.open_or_create(b"lock")?.close()?;
+//!     let (a, b) = (dir.open(b"lock")?, dir.open(b"lock")?);
+//!     let held = lock(a.fd(), Exclusive, None)?;
+//!     if enter(&b) is Err(TimedOut) { event("not now") };
+//!     destroy held;
+//!     enter(&b)
+//! }
+//!
+//! fn main() -> Bool with Alloc, Loopback, Panic {
+//!     let calm = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+//!     net_world(0, Draws::Seed(1), calm, || both(&disk_root().expect("a disk")).is_ok())
+//! }
+//!
+//! //> outcome: value true
+//! //> trace: not now, alone
+//! ```
+use error::{ErrorKind, TimedOut, WouldBlock, kinded};
+use fs::{Fs};
+use time::{Clock, Duration, Instant, sleep};
+use device::{LOCK_EXCLUSIVE, LOCK_NONE, LOCK_SHARED};
+
+/// Whom a lock keeps out.
+pub enum LockKind: copy {
+    /// Every other lock: one writer.
+    Exclusive,
+    /// An `Exclusive` one alone: any number of readers.
+    Shared,
+}
+
+/// A lock on an open file, which it borrows, taken by [`lock`] or [`try_lock`]: given back when it is
+/// dropped, at the end of its scope, by a `?` past it or when its task is cancelled. Another lock
+/// taken on the same open file while this is held changes this one's kind, and the first of the two to
+/// be dropped gives it back: open the file again for a second.
+pub struct FileLock {
+    fd: &Fd,
+} drop with Fs portable {
+    let _ = lock_errno(self.fd, LOCK_NONE);
+}
+
+/// Takes the lock `kind` on the open file `fd` (a [`std::fs::Reader::fd`], a [`std::fs::Writer::fd`]
+/// or a [`std::fs::Appender::fd`]) if no other open file of it holds one against it, at once: `None`
+/// where one does (Rust's `File::try_lock`, whose `WouldBlock` that is). A file opened only to read
+/// can be locked `Exclusive`; a directory cannot (`IsADirectory`).
+pub fn try_lock(fd: &Fd, kind: LockKind) -> Result<Option<FileLock>, ErrorKind> with Fs {
+    let how = match kind {
+        Exclusive => LOCK_EXCLUSIVE,
+        Shared => LOCK_SHARED,
+    };
+    match kinded(lock_errno(fd, how)) {
+        Ok(()) => Ok(Some(FileLock { fd })),
+        Err(WouldBlock) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// The first wait between two tries, and the longest.
+const FIRST_MS: Int = 1;
+const LONGEST_MS: Int = 50;
+
+/// [`try_lock`] until it is had, or `Err(TimedOut)` once the clock is at `until`; `None` waits as long
+/// as it takes. It tries once whatever `until` says, and once more when that comes.
+///
+/// No device tells when a file's lock is free, so this sleeps between tries, 1 ms and then twice as
+/// long each time up to 50 ms: a lock given back is taken up to 50 ms later, and there is no order
+/// among those that wait. The waiting is a [`Clock::sleep`], so it holds up no other task, a cancel or
+/// a scope's deadline ends it, and in [`std::sim`]'s worlds it takes no time.
+pub fn lock(fd: &Fd, kind: LockKind, until: Option<Instant>) -> Result<FileLock, ErrorKind> with
+    Clock portable migrates,
+    Fs,
+{
+    let ms = FIRST_MS;
+    loop {
+        if let Some(held) = try_lock(fd, kind)? { return Ok(held) };
+        let wait = Duration::from_millis(ms);
+        if let Some(t) = until {
+            let left = t.left() ?? return Err(TimedOut);
+            if left < wait { wait = left }
+        };
+        sleep(wait);
+        ms = if ms < LONGEST_MS / 2 { ms *% 2 } else { LONGEST_MS }
+    }
+}

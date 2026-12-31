@@ -1,0 +1,60 @@
+// `std::filelock` between open files of one file, which exclude each other as two programs' do: which
+// kinds stand together, a change of kind that finds another in its way, a lock given back by a drop;
+// then every operation failing in turn. What waits is filelock_tasks.weir's.
+use std::error::{ErrorKind};
+use std::filelock::{Exclusive, Shared, try_lock};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::sim::{failing};
+use std::test::{assert, assert_eq};
+
+fn kinds(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Panic {
+    dir.write_all(b"l", b"")?;
+    let (a, b, c) = (dir.open(b"l")?, dir.open(b"l")?, dir.append(b"l")?);
+    {
+        let _a = try_lock(a.fd(), Shared)?;
+        let _b = try_lock(b.fd(), Shared)?;
+        assert(_a.is_some() && _b.is_some(), "readers beside each other");
+        assert(try_lock(c.fd(), Exclusive)?.is_none(), "no writer beside them")
+    };
+    let held = try_lock(c.fd(), Exclusive)?;
+    assert(held.is_some(), "both given back");
+    assert(try_lock(a.fd(), Shared)?.is_none(), "no reader beside a writer");
+    // Taken again through the same open file, it changes, and its first owner to go gives it back.
+    let again = try_lock(c.fd(), Shared)?;
+    assert(again.is_some() && try_lock(a.fd(), Shared)?.is_some(), "shared now");
+    destroy again;
+    assert(try_lock(a.fd(), Exclusive)?.is_some(), "given back");
+    destroy held;
+    assert(try_lock(dir.fd(), Shared) is Err(IsADirectory), "a directory");
+    c.close()
+}
+
+fn once(dir: &Dir) -> Result<Bool, ErrorKind> with Fs {
+    let a = dir.open(b"l")?;
+    let l = try_lock(a.fd(), Exclusive)?;
+    Ok(l.is_some())
+}
+
+#[test]
+fn a_failed_operation_leaves_no_lock() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"l", b"").expect("l");
+    for n in 0..5 {
+        let (got, failed) = failing(n, 5, || once(&dir));
+        assert_eq(failed, n < 4);
+        assert_eq(got, if n < 2 { Err(InputOutputError) } else { Ok(true) });
+        assert_eq(once(&dir), Ok(true))
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    assert_eq(kinds(&dir), Ok(()));
+    0
+}
+
+//> outcome: value 0
+//> trace:
