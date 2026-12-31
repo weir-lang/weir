@@ -654,7 +654,7 @@ pub fn lower<'a>(
         task_starts: HashMap::new(),
         closure_envs: HashMap::new(),
         foreign_entries: HashMap::new(),
-        shared_frames: HashMap::new(),
+        shared_frames: HashSet::new(),
         hframes: HashMap::new(),
         pars: Vec::new(),
         foreign: Vec::new(),
@@ -1334,9 +1334,8 @@ struct LowerCtx<'a, 'p> {
     /// step (`FnBuilder::foreign_callback`), by that function.
     foreign_entries: HashMap<String, String>,
     /// `with` frame layouts of handlers whose clauses or `finally` hold a `par`: their comm
-    /// fields are per thread (`frame_field_place`). Each maps to a drive-capable handler
-    /// installed outside one of its `with`s, which keeps its `par`s on one thread.
-    shared_frames: HashMap<LayoutId, Option<String>>,
+    /// fields are per thread (`frame_field_place`).
+    shared_frames: HashSet<LayoutId>,
     /// Each `with` frame layout's field indices by role.
     hframes: HashMap<LayoutId, hframe::HFrameLayout<'p>>,
     /// Every `par` site's verdict, in lowering order.
@@ -2651,7 +2650,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 let at = fb.frame_field_place(frame_ptr, frame, HField::Cap(&cp.name))?;
                 fb.assign(at, Rvalue::Use(Operand::NullPtr));
             }
-            fb.note_par_handler(hdecl, &inst.caps, frame);
+            fb.note_par_handler(hdecl, frame);
             args.push(Operand::local(frame_ptr, MirTy::Ptr));
             installed.push((hdecl, inst, frame_ptr));
         }

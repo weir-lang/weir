@@ -2,13 +2,13 @@
 // others; or, where the program does not let them run at once, on the caller in turns, each run
 // until it waits. And what a branch's thread has of its own: its number, its copies of the comm area
 // of frames that several threads drive.
-use std::raw::{ptr_addr};
+use std::raw::{fn_addr, ptr_addr};
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
 use rt::block::{block_on, deadlock, end_starved, give_turn, join_turns, leave_turns, pass_turn};
 use rt::block::{pump_locked, settle, take_turn};
-use rt::flags::{at_once, in_par, is_real, most_threads, number, refused};
+use rt::flags::{at_once, in_par, is_real, most_threads, number, refused, stack_asked};
 use rt::flight::{wake_all};
 use rt::futex::{Futex};
 use rt::host::{EAGAIN, Host, WORKERS, Working};
@@ -30,6 +30,8 @@ struct Branch: forget {
     ended: At<i64>,
     // Where the branches take turns, its place.
     turn: At<Serial>,
+    // `Mine::kept_off` of the thread that starts it.
+    kept_off: u8,
 }
 
 // `n` blocks of `size` bytes, not counted as the program's.
@@ -56,6 +58,7 @@ export "C" fn weir_rt_branch(b: usize) with Working {
     let b = b.get();
     let me = mine();
     me.spawned = true;
+    me.kept_off = b.kept_off;
     enter();
     count_progress();
     if !b.turn.is_none() {
@@ -190,11 +193,23 @@ fn go_without(e: i64, turns: At<Serial>, from: usize, width: usize) with Working
     if first { tell_refused(e.wrap(), from.wrap::<i64>() -% 1, width.wrap::<i64>() -% 1) }
 }
 
-fn run_missing(b: &mut Branch) with Host {
+// A branch without a thread of its own, on this one: with its number, and copies of its own of what the
+// frames several threads drive keep for each, as a thread's own begin. Else it would be taken for a part
+// of the task this thread runs (`slot_group_cancelled`).
+fn run_missing(b: &mut Branch) with Alloc, Heap, Host {
     shared().missing.fetch_sub(1, SeqCst);
+    let me = mine();
     let own = *number();
     *number() = b.number;
+    let spawned = replace(&mut me.spawned, true);
+    let kept = replace(&mut me.comms, Buf::new());
+    *At::of(COMM_KEY).get() = 0;
+    *At::of(COMM_VAL).get() = 0;
     run_whole(b);
+    drop_comms();
+    let me = mine();
+    me.comms = kept;
+    me.spawned = spawned;
     *number() = own
 }
 
@@ -221,6 +236,37 @@ export "C" fn weir_rt_par(
 ) -> usize with Working {
     if i64::from(WORKERS) < n { too_many() };
     if n <= 0 { return 0 };
+    let all = All { n, f, env, size, align, how, unwound: 0 };
+    if stack_asked().load(Relaxed) != 0 {
+        // Those that this thread runs have the stack the program asked for, as the others do.
+        let at: At<All> = At(block(1, size_of::<All>()));
+        *at.get() = all;
+        let done = on_asked_stack(ptr_addr(fn_addr(weir_rt_par_grown)), at.0);
+        let u = at.get().unwound;
+        Heap.free(at.0);
+        if done { return u }
+    };
+    branches(&all)
+}
+
+// What a `par` is of, as `weir_rt_par` has it.
+struct All: forget copy {
+    n: i64,
+    f: usize,
+    env: usize,
+    size: i64,
+    align: i64,
+    how: u8,
+    unwound: usize,
+}
+
+export "C" fn weir_rt_par_grown(all: usize) with Working {
+    let all: At<All> = At(all);
+    all.get().unwound = branches(all.get())
+}
+
+fn branches(all: &All) -> usize with Working {
+    let All { n, f, env, size, align, how, .. } = *all;
     let align: usize = if align < 1 { 1 } else { align.wrap() };
     let stride = (size.wrap::<usize>() +% align -% 1) & (0 -% align);
     let frames = 0usize;
@@ -278,6 +324,7 @@ fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize, asks: 
             unwound: 0,
             ended,
             turn,
+            kept_off: me.kept_off,
         }
     };
     leave();

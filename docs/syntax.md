@@ -426,7 +426,15 @@ effect Io      { once op readable() -> Unit; }
 effect Reactor {}
 effect Sys     {}
 effect Loopback {}
-effect Threads { tail op start() -> Unit; }
+effect Threads {
+    tail op start() -> Unit;
+    tail op name_errno(name: &Slice u8) -> Result<Unit, Int>;
+    tail op pin_errno(cpus: &Slice u8) -> Result<Unit, Int>;
+    tail op cpus_errno(b: &mut Slice u8) -> Result<usize, Int>;
+    tail op stack_size(bytes: usize) -> Unit;
+    tail op threads_refused() -> usize;
+    tail op cpu_quota() -> usize;
+}
 effect Lock    { tail op with_lock(m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int; }
 struct ExitCode: forget copy { code: u8 }
 effect Env {
@@ -539,7 +547,7 @@ The map's glue, under `&own self`, destroys and frees every node, linked, marked
 | `Reactor` | none | {io, block} | no ops; the device built-ins take its capability (R-Device clause 1) |
 | `Loopback` | none | {io, block} | no ops; the device built-ins take its capability for the simulated network, whose completion order is the program's (`slot_reap_at`, R-Device clause 11) |
 | `Sys` | tail | {io, block} | no ops; `sys_run`, `sys_try` and `sys_run_in` take its capability (R-Sys), and `slot_cancel_all` may; `realtime` rejects it |
-| `Threads` | tail | {thread, heap, block} | `par` performs `start` once per extra branch |
+| `Threads` | tail | {thread, heap, block} | `par` performs `start` once per extra branch; `name_errno` and `pin_errno` act on the calling thread, whose name and CPUs those it starts begin with, `stack_size` on every branch started after. The interpreter's machine has CPUs 0 and 1 and refuses no thread |
 | `Env` | tail | {} | the program's arguments after its name, its name and its environment, a snapshot taken at start, as bytes: `arg(i, b)`, `var(name, b)`, `var_at(i, b)` (the `i`th variable as `NAME=VALUE`, in the environment's order) and `program(b)` (`argv[0]`; under `weir run`, `weir explore` and `weir test` the source path as written) copy what fits of the value into `b` and answer its whole length, `Err(2)` past the last argument or variable, for an unset variable or a missing name, `Err(22)` for a name that is empty or holds `=` or NUL; none in the simulated world (W-Root clause 4) |
 | `Exit` | raise | {} | `exit(code)` unwinds all of `main`, running its guards, and ends the run `outcome: exit <code>`; `main` returning `ExitCode { code }` ends it so too (W-Root clause 4) |
 | `Lock` | tail | {block} | `l.with_lock(&m, f)` is checked polymorphous over `T` and `U` (`m: &Mutex[T]`, `f: fn(&mut T) -> U` with envelope `{A}`, R-LockEnvelope) |

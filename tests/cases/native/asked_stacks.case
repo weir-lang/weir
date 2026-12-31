@@ -1,0 +1,244 @@
+# `Threads.stack_size` is of every worker of an executor, the one on the thread of the `with` too, of no
+# less than std's own calls need, and whole beside what C's library takes of a stack; and a `par` under
+# an executor runs on threads.
+-- file deep.weir
+use std::env::{args};
+use std::net::{Evented};
+use std::string::{println};
+use std::task::{Pool, Tasks};
+
+// Calls itself `n` times, each with a frame of a KiB that it uses.
+fn down(n: usize, up: &mut [u8]) -> usize {
+    let mine = [0u8; 1024];
+    if let Some(b) = up.first_mut() { *b = 1 };
+    if n == 0 { 0 } else { 1 +% down(n -% 1, &mut mine) +% usize::from(mine[1]) }
+}
+
+fn twenty(calls: usize, all: &Atomic<usize>) with Tasks inside(all) {
+    for _ in 0..20 {
+        spawn(|| {
+            yield_now();
+            let top = [0u8; 16];
+            let _ = all.fetch_add(down(calls, &mut top), SeqCst);
+        })
+    }
+}
+
+// deep <bytes of stack> <workers of a `Pool`, or 0 for an `Evented` of none> <calls>
+fn main() with Alloc, Env, Panic, Reactor, Stdout, Sys, Threads {
+    let a = args();
+    let n = |i: usize| a[i].parse_u64().ok().expect("a number").wrap::<usize>();
+    let (bytes, workers, calls) = (n(0), n(1), n(2));
+    stack_size(bytes);
+    let all = atomic(0usize);
+    if workers == 0 {
+        with Evented(slots(), 0, atomic(false)) { twenty(calls, &all) }
+    } else {
+        with Pool(slots(), workers, atomic(false)) { twenty(calls, &all) }
+    };
+    println(f"{all.load(SeqCst)}")
+}
+-- file ended.weir
+use std::net::{Evented};
+use std::string::{println};
+use std::task::{Pool};
+
+fn down(n: usize, up: &mut [u8]) -> usize {
+    let mine = [0u8; 1024];
+    if let Some(b) = up.first_mut() { *b = 1 };
+    if n == 0 { 0 } else { 1 +% down(n -% 1, &mut mine) +% usize::from(mine[1]) }
+}
+
+// Goes as deep where it is dropped.
+struct Deep {
+    all: &Atomic<usize>,
+} drop {
+    let top = [0u8; 16];
+    let _ = self.all.fetch_add(down(20_000, &mut top), SeqCst);
+}
+
+// A task that nobody wakes is cancelled once the others are done.
+fn main() with Alloc, Reactor, Stdout, Sys, Threads {
+    stack_size(64 << 20);
+    let all = atomic(0usize);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            let _d = Deep { all: &all };
+            park(waker())
+        })
+    };
+    with Evented(slots(), 0, atomic(false)) {
+        spawn(|| {
+            let _d = Deep { all: &all };
+            park(waker())
+        })
+    };
+    println(f"{all.load(SeqCst)}")
+}
+-- file met.weir
+use std::net::{Evented};
+use std::string::{println};
+
+effect Shards {
+    fn each(n: usize, f: fn(usize) portable);
+}
+
+handler Threaded(): shared cross for Shards with th: Threads {
+    fn each(n, f) {
+        par[th] i in 0..n { f(i) }
+    }
+}
+
+// Two branches that each wait for the other to begin, on an `Evented` of their own, under one that
+// drives nothing of theirs.
+fn main() with Alloc, Reactor, Stdout, Sys, Threads {
+    let here = atomic(0usize);
+    with Evented(slots(), 0, atomic(false)) {
+        with Threaded() {
+            each(2, |_i| {
+                with Evented(slots(), 1, atomic(false)) {
+                    spawn(|| {
+                        let _ = here.fetch_add(1, SeqCst);
+                        while here.load(SeqCst) < 2 { yield_now() }
+                    })
+                }
+            })
+        }
+    };
+    println("met")
+}
+-- file tls.c
+// A library with a MiB of thread-local variables, and a value whose destructor uses 160 KB of the stack
+// while a signal comes, whose handler runs on the thread's alternate stack.
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+static __thread char big[1 << 20];
+static pthread_key_t key;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static int bad;
+static __attribute__((noinline)) void dig(int n) {
+    volatile unsigned char a[40000];
+    memset((void *)a, n + 1, sizeof a);
+    if (n) dig(n - 1);
+    else raise(SIGUSR1);
+    for (size_t i = 0; i < sizeof a; i++) {
+        if (a[i] != (unsigned char)(n + 1)) {
+            __atomic_add_fetch(&bad, 1, __ATOMIC_SEQ_CST);
+            break;
+        }
+    }
+}
+static void on(int s) {
+    volatile char b[20000];
+    (void)s;
+    memset((void *)b, 0xAA, sizeof b);
+}
+static void end(void *p) {
+    (void)p;
+    dig(3);
+}
+static void make(void) {
+    struct sigaction sa = {0};
+    sa.sa_handler = on;
+    sa.sa_flags = SA_ONSTACK;
+    sigaction(SIGUSR1, &sa, 0);
+    pthread_key_create(&key, end);
+}
+// Uses both, and says how much of its stack a thread has below here.
+int64_t lib_room(int64_t x) {
+    pthread_attr_t a;
+    void *lo;
+    size_t n;
+    pthread_once(&once, make);
+    pthread_setspecific(key, &key);
+    big[x]++;
+    pthread_getattr_np(pthread_self(), &a);
+    pthread_attr_getstack(&a, &lo, &n);
+    pthread_attr_destroy(&a);
+    return (char *)&a - (char *)lo;
+}
+int64_t lib_bad(int64_t x) { return bad + x; }
+-- file tls.weir
+use std::string::{println};
+
+extern "C" fn room(x: i64) -> i64 with {block} link "lib_room";
+
+extern "C" fn bad(x: i64) -> i64 with {block} link "lib_bad";
+
+effect Lib {
+    fn room(x: i64) -> i64;
+    fn bad(x: i64) -> i64;
+}
+
+handler CLib: link shared cross for Lib {
+    fn room(x) {
+        room(x)
+    }
+    fn bad(x) {
+        bad(x)
+    }
+}
+
+effect Least {
+    fn least(n: usize) -> i64;
+}
+
+handler Threaded(): shared cross for Least with Lib, th: Threads {
+    fn least(n) {
+        let least = atomic(i64::MAX);
+        par[th] i in 0..n { if i != 0 { let _ = least.fetch_min(Lib.room(1), SeqCst); } };
+        least.load(SeqCst)
+    }
+}
+
+fn main() with Lib, Stdout, Threads {
+    with Threaded();
+    // All but the few frames down to where it is asked.
+    let has = |bytes: usize, got: i64| i64::from(bytes.wrap::<u32>()) -% 4096 < got;
+    stack_size(1 << 20);
+    let first = has(1 << 20, least(4));
+    stack_size(1);
+    let floor = has(256 << 10, least(4));
+    println(f"{first} {floor} {threads_refused()} {Lib.bad(0)}")
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+{ cat deep.weir; echo 'extern "C" fn tolower(c: i32) -> i32 with {} link "tolower" { c }'; } |
+    sed 's/let a = args();/let a = args(); let _ = tolower(0);/' >deep_c.weir
+for p in deep deep_c ended met; do weir build -o $p $p.weir || exit 1; done
+clang -O1 -shared -fPIC -pthread -o libtls.so tls.c || exit 1
+LIBRARY_PATH=$PWD weir build --link-lib tls -o tls tls.weir || exit 1
+for p in deep deep_c; do
+    ulimit -s 8192
+    ./$p 67108864 0 20000
+    ./$p 67108864 1 20000
+    ./$p 67108864 3 20000
+    ./$p 1 1 100
+    ./$p 1 3 100
+    ./$p 67108864 1 200000 2>&1
+done
+./ended
+timeout 60 ./met
+LD_LIBRARY_PATH=$PWD ./tls
+-- run bash go.sh
+-- out
+400000
+400000
+400000
+2000
+2000
+halt "stack overflow"
+400000
+400000
+400000
+2000
+2000
+halt "stack overflow"
+40000
+met
+true true 0 0

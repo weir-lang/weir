@@ -215,6 +215,10 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::EnvProgram
         | RtFn::StdinRead
         | RtFn::IsTerminal
+        | RtFn::Thread
+        | RtFn::StackSize
+        | RtFn::ThreadsRefused
+        | RtFn::CpuQuota
         | RtFn::OutUnit
         | RtFn::OutInt
         | RtFn::OutUint

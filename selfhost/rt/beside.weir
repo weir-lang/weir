@@ -3,8 +3,10 @@
 // its threads on stacks that the runtime maps (stacks.weir).
 use std::raw::{fn_addr, ptr_addr};
 use std::num::{};
+use rt::flags::{stack_asked};
 use rt::joins::{};
-use rt::stacks::{HANDLERS, STACK, give_back, has_heap, heap_begins, heap_ends, needs_no_heap, room};
+use rt::stacks::{HANDLERS, give_back, has_heap, heap_begins, heap_ends, needs_no_heap, on_asked, room};
+use rt::stacks::{sized, starts_on};
 use rt::sys::{At};
 
 extern "C" fn guard(handlers: usize, lo: usize) link "weir_rt_guard_thread" {
@@ -20,25 +22,21 @@ struct Made: forget {
     // What C knows it by.
     thread: u64,
     branch: usize,
+    // Where its stack starts, and its size.
+    stack: usize,
+    stacked: usize,
 }
 
 const ABOVE: usize = 4096;
 
-fn made_at(stack: usize) -> At<Made> {
-    At(stack +% STACK +% HANDLERS)
-}
-
-fn stack_of(t: At<Made>) -> usize {
-    t.0 -% HANDLERS -% STACK
-}
-
 // A branch on a thread of its own, whose fault handlers run on a stack of their own.
 export "C" fn weir_rt_guarded_branch(thread: usize) -> usize {
     let t: At<Made> = At(thread);
-    let b = t.get().branch;
-    let lo = stack_of(t);
+    let Made { branch: b, stack: lo, stacked, .. } = t.get();
+    let (b, lo, handlers) = (*b, *lo, *lo +% *stacked);
     heap_begins();
-    guard(lo +% STACK, lo);
+    starts_on(handlers -% lo);
+    guard(handlers, lo);
     branch(b);
     heap_ends();
     0
@@ -55,6 +53,10 @@ extern "C" fn on_stack(
     n: usize,
 ) -> i32 link "pthread_attr_setstack" {
     (how[0] ^ (lo ^ n).wrap()).wrap()
+}
+
+extern "C" fn detached(how: &mut [u64; 8], is: i32) -> i32 link "pthread_attr_setdetachstate" {
+    how[0].wrap::<i32>() ^ is
 }
 
 extern "C" fn done_with(how: &mut [u64; 8]) -> i32 link "pthread_attr_destroy" {
@@ -76,26 +78,70 @@ extern "C" fn join(thread: u64, result: usize) -> i32 link "pthread_join" {
 
 const ENOMEM: i64 = 12;
 
+// ── What C's library takes of a stack it is given ──
+
+extern "C" fn each_object(of: usize, with_: usize) -> i32 link "dl_iterate_phdr" {
+    (of ^ with_).wrap()
+}
+
+const PT_TLS: u32 = 7;
+
+// Adds to the count at `sum` what the library that `at` tells of has of thread-local variables. `at` is
+// C's `dl_phdr_info`, whose third word is where its segments are told, 56 bytes each, and the next half
+// word how many.
+export "C" fn weir_rt_count_tls(at: usize, _size: usize, sum: usize) -> i32 {
+    let (all, n): (At<usize>, At<u16>) = (At(at +% 16), At(at +% 24));
+    let sum: At<usize> = At(sum);
+    for i in 0..usize::from(*n.get()) {
+        let one = *all.get() +% i *% 56;
+        let kind: At<u32> = At(one);
+        let (bytes, align): (At<usize>, At<usize>) = (At(one +% 40), At(one +% 48));
+        if *kind.get() == PT_TLS { *sum.get() +%= *bytes.get() +% *align.get() }
+    };
+    0
+}
+
+static TAKEN: Atomic<usize>;
+
+#[thread_local]
+static SUM: usize;
+
+// Its own record of the thread and every library's thread-local variables, counted once, and 16 KiB for
+// what it keeps free for more of them.
+fn taken() -> usize {
+    let known: At<Atomic<usize>> = At(ptr_addr(TAKEN));
+    let n = known.get().load(Relaxed);
+    if n != 0 { return n };
+    let sum: At<usize> = At::of(SUM);
+    *sum.get() = 0;
+    let _ = each_object(ptr_addr(fn_addr(weir_rt_count_tls)), sum.0);
+    n = *sum.get() +% 16_384 +% 4095 & !4095;
+    known.get().store(n, Relaxed);
+    n
+}
+
 // A thread that runs `weir_rt_branch(b)`, or below 0 the error for which there is none to have.
 export "C" fn rt_thread_start(b: usize) -> i64 {
-    let stack = room(ABOVE);
+    let asked = stack_asked().load(Relaxed);
+    let stacked = sized(asked) +% (if asked == 0 { 0 } else { taken() });
+    let stack = room(stacked, ABOVE);
     if stack == 0 { return -ENOMEM };
     if !has_heap() {
-        give_back(stack, ABOVE);
+        give_back(stack, stacked, ABOVE);
         return -ENOMEM
     };
-    let t = made_at(stack);
-    t.get().branch = b;
+    let t: At<Made> = At(stack +% stacked +% HANDLERS);
+    *t.get() = Made { thread: 0, branch: b, stack, stacked };
     let how = [0u64; 8];
     let _ = attributes(&mut how);
-    let e = on_stack(&mut how, stack, STACK);
+    let e = on_stack(&mut how, stack, stacked);
     if e == 0 {
         e = create(&mut t.get().thread, &how, ptr_addr(fn_addr(weir_rt_guarded_branch)), t.0)
     };
     let _ = done_with(&mut how);
     if e != 0 {
         needs_no_heap();
-        give_back(stack, ABOVE);
+        give_back(stack, stacked, ABOVE);
         return 0 -% i64::from(e)
     };
     t.0.wrap()
@@ -104,5 +150,26 @@ export "C" fn rt_thread_start(b: usize) -> i64 {
 export "C" fn rt_thread_join(thread: usize) {
     let t: At<Made> = At(thread);
     let _ = join(t.get().thread, 0);
-    give_back(stack_of(t), ABOVE)
+    give_back(t.get().stack, t.get().stacked, ABOVE)
+}
+
+// A thread that runs the C function at `body` for ever, which nobody waits for: 0, or an errno.
+export "C" fn rt_thread_apart(body: usize) -> i32 {
+    let stacked = sized(0);
+    let stack = room(stacked, ABOVE);
+    if stack == 0 { return ENOMEM.wrap() };
+    let how = [0u64; 8];
+    let _ = attributes(&mut how);
+    let _ = detached(&mut how, 1);
+    let e = on_stack(&mut how, stack, stacked);
+    let thread = 0u64;
+    if e == 0 { e = create(&mut thread, &how, body, 0) };
+    let _ = done_with(&mut how);
+    if e != 0 { give_back(stack, stacked, ABOVE) };
+    e
+}
+
+// Runs the C function `run(with_)` on a stack of the size the program asked for (stacks.weir `on_asked`).
+export "C" fn rt_on_asked_stack(run: usize, with_: usize) -> Bool {
+    stack_asked().load(Relaxed) != 0 && on_asked(run, with_, taken(), ABOVE)
 }

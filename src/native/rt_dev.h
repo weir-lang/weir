@@ -503,6 +503,10 @@ size_t weir_dev_map_owed(void);
  * Any thread may call it. */
 int weir_dev_table_shared(void);
 
+/* Called before a thread's CPUs are set (`Threads.pin_errno`): the first time it keeps those the
+ * process started with, which the file pool's threads run on. Any thread may call it. */
+void weir_dev_keep_cpus(void);
+
 /* `weir build --confine` (docs/systems.md §26): pins the real backend to epoll, then
  * PR_SET_NO_NEW_PRIVS, the Landlock domain and the seccomp filter for the root authority `held`
  * (`native::confine::Authority`'s bits: 1 network, 2 files). Before any worker or pool thread

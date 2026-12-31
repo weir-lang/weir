@@ -2026,6 +2026,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     state: SimState::Running,
                     asks: true,
                     point: None,
+                    cpus: sched::CPUS,
                 }],
             ),
             cur_sim: 0,
@@ -3905,7 +3906,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     let region = self.inst_region(i)?;
                     Ok(Mode::Ret(self.root_storage_op(region, op, &args)?))
                 }
-                RootEffect::Threads => Ok(Mode::Ret(Value::Unit)),
+                RootEffect::Threads => Ok(Mode::Ret(self.threads_op(op, &args)?)),
                 RootEffect::Reactor | RootEffect::Sys | RootEffect::Loopback => {
                     ill(format!("`{}` has no op `{op}`", r.effect.name()))
                 }

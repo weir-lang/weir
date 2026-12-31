@@ -462,9 +462,11 @@ fn addr_of(r: Result<usize, Int>, b: &[u8; ADDR_LEN]) -> Result<Addr, ErrorKind>
 /// frame, not a thread. Install it as
 /// `with Evented(slots(), 4, atomic(false)) { … }`: `slots()` is its table, `workers` threads run
 /// ready tasks and reap completions (more than 256 is 256, the most the runtime holds: tasks are
-/// not limited by it), and `stopped` must start unset. The `with` ends once the
-/// body and every task have ended (with `workers` 0 every task runs on the installing thread).
-/// `now` and `sleep` are in nanoseconds.
+/// not limited by it), and `stopped` must start unset. The workers have the name and the CPUs of the
+/// thread of the `with`, and [`std::thread`] shows a server with an `Evented` of its own on each
+/// CPU; where the system has fewer threads to give, the executor runs on those it got. The `with`
+/// ends once the body and every task have ended (with `workers` 0 every task runs on the installing
+/// thread). `now` and `sleep` are in nanoseconds.
 ///
 /// Stopping, as [`std::task::Pool`] does: once a task or the `with` body calls `stop()`, each task
 /// is cancelled at its next suspension, one asleep at that `sleep`, which never returns. Every
@@ -776,22 +778,7 @@ pub handler Evented(
     finally {
         loop {
             // With no workers the installing thread runs the tasks as a worker would.
-            if self.workers == 0 {
-                loop {
-                    if slot_next(self.s) {
-                        let k = slot_take(self.s);
-                        resume k(());
-                        slot_done(self.s)
-                    } else if slot_inflight(self.s) > 0 {
-                        if self.stopped.load(SeqCst) { slot_cancel_all(self.s) };
-                        let _n = slot_reap(self.s);
-                        ()
-                    } else {
-                        break
-                    }
-                }
-            };
-            par[th] _i in 0..threads_of(self.workers) {
+            par[th] _i in 0..(if self.workers == 0 { 1 } else { threads_of(self.workers) }) {
                 loop {
                     if slot_next(self.s) {
                         let k = slot_take(self.s);
@@ -813,11 +800,15 @@ pub handler Evented(
             // join is parked first, so the scope's exit goes on (R-Device clause 15). A join's
             // own continuation is never parked here, and never cancelled.
             if slot_joined_parked(self.s) {
-                let k = slot_take_joined_parked(self.s);
-                cancel k
+                par[th] _i in 0..1 {
+                    let k = slot_take_joined_parked(self.s);
+                    cancel k
+                }
             } else if slot_parked(self.s) {
-                let k = slot_take_parked(self.s);
-                cancel k
+                par[th] _i in 0..1 {
+                    let k = slot_take_parked(self.s);
+                    cancel k
+                }
             } else {
                 break
             }
@@ -1138,11 +1129,15 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
             // the next. A task spawned after `stop()` is cancelled before it starts; cleanup that
             // spawns parks again and is cancelled in turn.
             if slot_joined_parked(self.s) {
-                let k = slot_take_joined_parked(self.s);
-                cancel k
+                par[th] _i in 0..1 {
+                    let k = slot_take_joined_parked(self.s);
+                    cancel k
+                }
             } else if slot_parked(self.s) {
-                let k = slot_take_parked(self.s);
-                cancel k
+                par[th] _i in 0..1 {
+                    let k = slot_take_parked(self.s);
+                    cancel k
+                }
             } else {
                 break
             }
