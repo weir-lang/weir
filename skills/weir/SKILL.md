@@ -308,16 +308,16 @@ In a test:
 | rows named by a number; each distinct value numbered once | `std::id::{Table, IdMap, BitSet, Interner}` |
 | a graph's cycles, order, reach | `std::graph::Edges` |
 | a value out of a field behind `&mut` | `std::default::take` |
-| flags, `--help`, subcommands | a struct and a line for each option: `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli`; a value of your own type, `FromArg` |
+| flags, `--help`, subcommands | a struct and a line for each option: `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli` |
 | stdin | `std::io::{read_line, read_line_within, read_to_end}` |
 | bytes from a socket, a file or a test, by the line, by the count, to the end | a source is a closure, `\|b\| socket.recv(b)`, `\|b\| file.read_next(b, &mut at)`, `\|b\| read_slice(data, &mut at, b)`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
 | many small writes to a socket, to a file | `std::io::WriteBuffer`, `std::fs::BufferedWriter` |
-| a file as text; one of a bounded size | `dir.read_to_string(p)`, `dir.read_all_within(p, max)` |
-| a file too large to hold | `std::fs::LineBlocks` |
-| a log several write; a file with permissions; one writer at a time | `dir.append(p)`, `dir.create_with(p, Create { permissions: Permissions::from_mode(0o600) })`, `std::filelock::lock(dir, p, Exclusive, until)` (a plain program: `with std::time::BlockingClock;`) |
+| a file as text; of a bounded size; too large to hold | `dir.read_to_string(p)`, `dir.read_all_within(p, max)`, `std::fs::LineBlocks` |
+| a file several append to; one writer at a time | `dir.append(p)`; `std::filelock::lock` |
 | a tree walked, removed; a directory for the time of a function | `std::fs::Walk`, `dir.remove_dir_all(p)`, `std::tempdir::TempDir::new(dir)` |
+| another program run; a loop on several threads | `std::command::{Command, search_path}`; `std::parallel` |
 | time | `std::time::{Clock, Duration, Instant, sleep}` |
-| logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard`; named values for a program to read, `info_with("served", &[field("status", n), text("path", p)])` |
+| logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard`; with named values, `info_with` |
 | random | `std::rand::{Random, below}`, answered by `XoshiroRandom(Xoshiro::seed(1))` |
 | formats | `std::json`, `std::toml`, `std::wire` (binary), `std::regex`, `std::hash` |
 | tests | `std::test::{assert, assert_eq, assert_ok, assert_err, assert_some, expect_panic}`; arguments, `std::env::GivenEnv` |
