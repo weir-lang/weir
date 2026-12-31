@@ -2,8 +2,9 @@
 //! their completion order, cancel race, faults and short counts.
 
 use super::desc::{
-    Ask, Conn, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, EINVAL, ENOSYS, ENOTCONN, ENOTSOCK, EPIPE,
+    Ask, Conn, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, EINVAL, ENOTCONN, ENOTSOCK, EPIPE,
     ETIMEDOUT, Fate, Listener, Shut, Side, SockAddr, Udp, option_ok, poll_mask_ok, polled,
+    resolved,
 };
 use super::explain::How;
 use super::files::ERANGE;
@@ -73,7 +74,7 @@ fn short_of(full: usize, r: i64) -> usize {
 }
 
 /// The offset operand of a file op: a `usize`, never negative.
-fn file_off(v: &Value<'_>) -> R<usize> {
+pub(super) fn file_off(v: &Value<'_>) -> R<usize> {
     usize::try_from(bytes::int_arg(v)?).or_else(|_| ill("a device offset is negative"))
 }
 
@@ -728,9 +729,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(self.result_val(result_targs(op), Err(Value::Int(errno))));
         }
         let res: Result<Value<'p>, i64> = match op {
-            DeviceOp::Linkat | DeviceOp::SetSize | DeviceOp::Lock | DeviceOp::Resolve => {
-                Err(ENOSYS)
-            }
+            DeviceOp::Resolve => self.resolve_host(&args[0], &args[1])?,
             DeviceOp::Bind => self.bind(&args, label)?,
             DeviceOp::SendTo => self.send_to(&args, count)?,
             DeviceOp::RecvFrom => self.recv_from(&args)?,
@@ -742,7 +741,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             DeviceOp::Preopen => self.fs_preopen(&args[0], loopback)?,
             DeviceOp::Openat => self.fs_open(&args)?,
             DeviceOp::Mkdirat | DeviceOp::Removeat => self.fs_entry_op(op, &args)?,
-            DeviceOp::Renameat => self.fs_rename(&args)?,
+            DeviceOp::Renameat | DeviceOp::Linkat => self.fs_rename(&args)?,
+            DeviceOp::SetSize => self.fs_set_size(&args)?,
+            DeviceOp::Lock => self.fs_lock(&args)?,
             DeviceOp::Size => self.fs_size(&args[0])?,
             DeviceOp::Sync => self.fs_sync(&args[0])?,
             DeviceOp::List => self.fs_list(&args)?,
@@ -1187,6 +1188,25 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         self.device_write(to, &rec[..len])?;
         Ok(Ok(bytes::usize_val(len)))
+    }
+
+    /// `op_resolve` on the simulated network, whose one host is the program's: `localhost` and an
+    /// address as text have addresses, any other name `ENOENT`.
+    fn resolve_host(&mut self, name: &Value<'p>, b: &Value<'p>) -> R<Result<Value<'p>, i64>> {
+        let name = self.path_arg(name)?;
+        let ips = match resolved(&name) {
+            Ok(ips) => ips,
+            Err(e) => return Ok(Err(e)),
+        };
+        let to = self.span_mut_arg(b)?;
+        if to.2 / AddrField::LEN_V6 < ips.len() {
+            return Ok(Err(ERANGE));
+        }
+        let all: Vec<u8> = (ips.iter())
+            .flat_map(|&ip| SockAddr::host(ip).record().0)
+            .collect();
+        self.device_write(to, &all)?;
+        Ok(Ok(bytes::usize_val(ips.len())))
     }
 
     /// `op_read_at`: up to the buffer's length of the file's bytes from `off`; short at and past

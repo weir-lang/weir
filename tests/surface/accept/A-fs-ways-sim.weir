@@ -1,0 +1,276 @@
+// surface-only A-fs-ways-sim ✅ R-Path clause 10 (systems.md §11.13): the permissions a creation asks for, appends, a second name, an exchange and a rename that replaces nothing, a file's length and its locks, on every device as Linux answers. What is not as expected is an event
+//~ OUTCOME value 0
+//~ TRACE
+use std::device::{LOCK_EXCLUSIVE, LOCK_NONE, LOCK_SHARED, OPEN_APPEND, OPEN_CREATE, OPEN_DIR, OPEN_EXCL, OPEN_NOFOLLOW, OPEN_READ, OPEN_WRITE, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_REPLACE, op_close, op_cwd, op_linkat, op_lock, op_mkdirat, op_openat, op_read_at, op_removeat, op_renameat, op_set_size, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
+
+const EPERM: Int = 1;
+const ENOENT: Int = 2;
+const EAGAIN: Int = 11;
+const EEXIST: Int = 17;
+const EXDEV: Int = 18;
+const ENOTDIR: Int = 20;
+const EISDIR: Int = 21;
+const EINVAL: Int = 22;
+const ELOOP: Int = 40;
+
+const NEW: Int = OPEN_CREATE | OPEN_WRITE | OPEN_READ;
+
+fn is(what: Str, got: Int, want: Int) {
+    if got != want { event(what) }
+}
+
+fn code(r: Result<Unit, Int>) -> Int {
+    match r {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn count(r: Result<usize, Int>) -> Int {
+    match r {
+        Ok(n) => n.wrap::<Int>(),
+        Err(e) => 0 -% e,
+    }
+}
+
+fn shut(f: Fd) with Sys {
+    is("close", code(sys_run(op_close(f))), 0)
+}
+
+// The error of opening `path`, 0 where it opens.
+fn opened(d: &Fd, path: &[u8], flags: Int, mode: Int) -> Int with Sys {
+    match sys_run(op_openat(d, path, flags, mode)) {
+        Ok(f) => {
+            shut(f);
+            0
+        },
+        Err(e) => e,
+    }
+}
+
+// A descriptor, closed as it goes.
+struct Held {
+    fd: Fd,
+} drop with Sys {
+    shut(self.fd)
+}
+
+fn held(d: &Fd, path: &[u8], flags: Int) -> Held with Sys, Panic {
+    match sys_run(op_openat(d, path, flags, 0o644)) {
+        Ok(fd) => Held { fd },
+        Err(_) => panic("it opens"),
+    }
+}
+
+fn write(f: &Held, b: &[u8], at: usize) -> Int with Sys {
+    count(sys_run(op_write_at(&f.fd, b, at)))
+}
+
+// That `path` holds `want`.
+fn holds(what: Str, d: &Fd, path: &[u8], want: &[u8]) with Sys, Panic {
+    let b = [0u8; 16];
+    let n = sys_run(op_read_at(&held(d, path, OPEN_READ).fd, &mut b, 0)).ok() ?? 0;
+    if &b[..n] != want { event(what) }
+}
+
+// A word of the record of what `path` itself is.
+fn told(d: &Fd, path: &[u8], at: usize) -> Int with Sys, Panic {
+    let b = [0u8; 128];
+    is("stat", count(sys_run(op_statat(d, path, 0, &mut b))), 128);
+    Int::from(load_le::<u32>(&b, at))
+}
+
+fn links(d: &Fd, path: &[u8]) -> Int with Sys, Panic {
+    told(d, path, 8)
+}
+
+fn removes(d: &Fd, paths: &[&[u8]]) with Sys {
+    for p in paths { is("remove", code(sys_run(op_removeat(d, *p))), 0) }
+}
+
+// The umask takes nothing of the owner's.
+fn modes(d: &Fd) with Sys, Panic {
+    is("create with a mode", opened(d, b"m", NEW, 0o600), 0);
+    is("its mode", told(d, b"m", 4), 0o100600);
+    is("open it with another", opened(d, b"m", NEW, 0o755), 0);
+    is("which changes nothing", told(d, b"m", 4), 0o100600);
+    is("a mode past the permissions", opened(d, b"m", OPEN_READ, 0o1000), EINVAL);
+    is("make a directory with a mode", code(sys_run(op_mkdirat(d, b"md", 0o500))), 0);
+    is("the directory's", told(d, b"md", 4), 0o040500);
+    is("a directory's past them", code(sys_run(op_mkdirat(d, b"n", 0o1000))), EINVAL);
+    removes(d, &[b"m", b"md"])
+}
+
+fn appends(d: &Fd) with Sys, Panic {
+    is("append to what is read", opened(d, b"a", OPEN_READ | OPEN_APPEND, 0), EINVAL);
+    {
+        let f = held(d, b"a", NEW | OPEN_APPEND);
+        let g = held(d, b"a", OPEN_WRITE);
+        is("append", write(&f, b"ab", 7), 2);
+        is("write beside it", write(&g, b"cd", 2), 2);
+        is("append at the end there is", write(&f, b"e", 0), 1)
+    };
+    holds("the appends", d, b"a", b"abcde");
+    removes(d, &[b"a"])
+}
+
+fn unfollowed(d: &Fd) with Sys {
+    is("make t", opened(d, b"t", NEW, 0o644), 0);
+    is("make sub", code(sys_run(op_mkdirat(d, b"sub", 0o755))), 0);
+    is("l to t", code(sys_run(op_symlinkat(d, b"t", b"l"))), 0);
+    is("s to sub", code(sys_run(op_symlinkat(d, b"sub", b"s"))), 0);
+    is("n to nothing", code(sys_run(op_symlinkat(d, b"none", b"n"))), 0);
+    is("a file unfollowed", opened(d, b"t", OPEN_READ | OPEN_NOFOLLOW, 0), 0);
+    is("a link", opened(d, b"l", OPEN_READ | OPEN_NOFOLLOW, 0), ELOOP);
+    is("a link to nothing", opened(d, b"n", NEW | OPEN_NOFOLLOW, 0o644), ELOOP);
+    is("a link as a directory", opened(d, b"s", OPEN_DIR | OPEN_NOFOLLOW, 0), ENOTDIR);
+    is("a link before a slash", opened(d, b"s/", OPEN_DIR | OPEN_NOFOLLOW, 0), 0);
+    is("a link on the way", opened(d, b"s/../t", OPEN_READ | OPEN_NOFOLLOW, 0), 0);
+    is("make what a link to nothing names", opened(d, b"n", NEW | OPEN_EXCL, 0o644), EEXIST);
+    is("it made nothing", opened(d, b"none", OPEN_READ, 0), ENOENT);
+    removes(d, &[b"t", b"sub", b"l", b"s", b"n"])
+}
+
+fn put(d: &Fd, path: &[u8], b: &[u8]) with Sys, Panic {
+    is("put", write(&held(d, path, NEW), b, 0), b.len().wrap::<Int>())
+}
+
+fn link(d: &Fd, from: &[u8], to: &[u8]) -> Int with Sys {
+    code(sys_run(op_linkat(d, from, to)))
+}
+
+fn names(d: &Fd) with Sys, Panic {
+    put(d, b"f", b"one");
+    is("make d", code(sys_run(op_mkdirat(d, b"d", 0o755))), 0);
+    is("link", link(d, b"f", b"d/g"), 0);
+    is("two names", links(d, b"f"), 2);
+    is("link what is taken", link(d, b"f", b"d/g"), EEXIST);
+    is("link over a directory", link(d, b"f", b"d/"), EEXIST);
+    is("link nothing", link(d, b"none", b"x"), ENOENT);
+    is("link to a slash", link(d, b"f", b"x/"), ENOENT);
+    is("link beneath nothing", link(d, b"f", b"x/y"), ENOENT);
+    is("link a file and a slash", link(d, b"f/", b"x"), ENOTDIR);
+    is("link a directory", link(d, b"d", b"x"), EPERM);
+    is("link a directory and a slash", link(d, b"d/", b"x"), EPERM);
+    is("link a directory to what is taken", link(d, b"d", b"f"), EEXIST);
+    is("link .", link(d, b".", b"x"), EINVAL);
+    is("link to ..", link(d, b"f", b"d/.."), EINVAL);
+    is("link out", link(d, b"../f", b"x"), EXDEV);
+    is("link a NUL", link(d, b"f\0", b"x"), EINVAL);
+    is("l to f", code(sys_run(op_symlinkat(d, b"f", b"l"))), 0);
+    is("o to outside", code(sys_run(op_symlinkat(d, b"../..", b"o"))), 0);
+    is("link a link", link(d, b"l", b"k"), 0);
+    is("which is one", told(d, b"k", 4) >> 12, 10);
+    is("of two names", links(d, b"l"), 2);
+    is("link through a link out", link(d, b"o/", b"x"), EXDEV);
+    is("write g", write(&held(d, b"d/g", OPEN_WRITE), b"T", 1), 1);
+    holds("one file of two names", d, b"f", b"oTe");
+    removes(d, &[b"f"]);
+    is("one name left", links(d, b"d/g"), 1);
+    holds("what it holds stays", d, b"d/g", b"oTe");
+    removes(d, &[b"d/g", b"d", b"l", b"k", b"o"])
+}
+
+fn renamed(d: &Fd, a: &[u8], b: &[u8], how: Int) -> Int with Sys {
+    code(sys_run(op_renameat(d, a, b, how)))
+}
+
+fn renames(d: &Fd) with Sys, Panic {
+    put(d, b"a", b"1");
+    put(d, b"b", b"2");
+    is("make d", code(sys_run(op_mkdirat(d, b"d", 0o755))), 0);
+    is("make d/e", code(sys_run(op_mkdirat(d, b"d/e", 0o755))), 0);
+    put(d, b"d/e/c", b"3");
+    is("no such way", renamed(d, b"a", b"b", 3), EINVAL);
+    is("over a file", renamed(d, b"a", b"b", RENAME_NOREPLACE), EEXIST);
+    is("over itself", renamed(d, b"a", b"a", RENAME_NOREPLACE), EEXIST);
+    is("nothing over a file", renamed(d, b"none", b"b", RENAME_NOREPLACE), ENOENT);
+    is("to a free name", renamed(d, b"a", b"d/a", RENAME_NOREPLACE), 0);
+    is("swap with nothing", renamed(d, b"d/a", b"a", RENAME_EXCHANGE), ENOENT);
+    is("swap two files", renamed(d, b"d/a", b"b", RENAME_EXCHANGE), 0);
+    holds("b has the other", d, b"b", b"1");
+    holds("d/a too", d, b"d/a", b"2");
+    is("swap a file and a slash", renamed(d, b"b/", b"d", RENAME_EXCHANGE), ENOTDIR);
+    is("swap a directory with what is in it", renamed(d, b"d", b"d/a", RENAME_EXCHANGE), EINVAL);
+    is("and it with the directory", renamed(d, b"d/a", b"d", RENAME_EXCHANGE), EINVAL);
+    is("swap a file with a directory", renamed(d, b"b", b"d/e", RENAME_EXCHANGE), 0);
+    holds("the directory moved", d, b"b/c", b"3");
+    holds("the file took its place", d, b"d/e", b"1");
+    is("swap directories", renamed(d, b"b/", b"d/", RENAME_EXCHANGE), 0);
+    holds("one", d, b"b/e", b"1");
+    holds("other", d, b"d/c", b"3");
+    is("up from the one that moved", opened(d, b"b/../d/c", OPEN_READ, 0), 0);
+    is("rename over a file", renamed(d, b"b/e", b"b/a", RENAME_REPLACE), 0);
+    removes(d, &[b"b/a", b"b", b"d/c", b"d"])
+}
+
+fn sized(f: &Fd, n: usize, reserve: Int) -> Int with Sys {
+    code(sys_run(op_set_size(f, n, reserve)))
+}
+
+fn lengths(d: &Fd) with Sys, Panic {
+    {
+        let Held { fd } = &held(d, b"z", NEW);
+        is("write", count(sys_run(op_write_at(fd, b"abcdef", 0))), 6);
+        is("cut", sized(fd, 2, 0), 0);
+        is("its size", count(sys_run(op_size(fd))), 2);
+        is("grow", sized(fd, 5, 0), 0);
+        is("grow and reserve", sized(fd, 7, 1), 0);
+        is("write at the end", count(sys_run(op_write_at(fd, b"x", 7))), 1);
+        is("sync", code(sys_run(op_sync(fd))), 0);
+        is("reserve what it has", sized(fd, 8, 1), 0);
+        is("no such way", sized(fd, 1, 2), EINVAL);
+        is("past any file", sized(fd, 0x8000_0000_0000_0000, 0), EINVAL)
+    };
+    holds("zeros between", d, b"z", b"ab\0\0\0\0\0x");
+    {
+        let f = held(d, b"z", OPEN_READ);
+        is("cut what is open to read", sized(&f.fd, 0, 0), EINVAL);
+        is("or reserve for it", sized(&f.fd, 9, 1), EINVAL)
+    };
+    is("cut a directory", sized(d, 0, 0), EINVAL);
+    is("reserve for one", sized(d, 1, 1), EINVAL);
+    removes(d, &[b"z"])
+}
+
+fn locked(f: &Fd, how: Int) -> Int with Sys {
+    code(sys_run(op_lock(f, how)))
+}
+
+fn locks(d: &Fd) with Sys, Panic {
+    is("lock a directory", locked(d, LOCK_SHARED), EISDIR);
+    {
+        let (f, g) = (held(d, b"k", NEW), held(d, b"k", OPEN_READ));
+        is("no such lock", locked(&f.fd, 3), EINVAL);
+        is("share", locked(&f.fd, LOCK_SHARED), 0);
+        is("share it", locked(&g.fd, LOCK_SHARED), 0);
+        // The one refused loses what it had.
+        is("take it alone", locked(&f.fd, LOCK_EXCLUSIVE), EAGAIN);
+        is("the other alone", locked(&g.fd, LOCK_EXCLUSIVE), 0);
+        is("again", locked(&g.fd, LOCK_EXCLUSIVE), 0);
+        is("share what one has alone", locked(&f.fd, LOCK_SHARED), EAGAIN);
+        is("let go", locked(&g.fd, LOCK_NONE), 0);
+        is("let go of none", locked(&g.fd, LOCK_NONE), 0);
+        is("take it now", locked(&f.fd, LOCK_EXCLUSIVE), 0);
+        is("not the other", locked(&g.fd, LOCK_SHARED), EAGAIN)
+    };
+    is("a close lets go", locked(&held(d, b"k", OPEN_READ).fd, LOCK_EXCLUSIVE), 0);
+    removes(d, &[b"k"])
+}
+
+fn main() -> Int with Sys, Panic {
+    match sys_run(op_cwd()) {
+        Ok(d) => {
+            modes(&d);
+            appends(&d);
+            unfollowed(&d);
+            names(&d);
+            renames(&d);
+            lengths(&d);
+            locks(&d);
+            shut(d);
+            0
+        },
+        Err(e) => e,
+    }
+}

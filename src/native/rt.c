@@ -2344,7 +2344,7 @@ static void fd_sync_seen(WeirPending *p) {
 }
 
 // At a real op's completion (`ok`, its result `val`): an OPENAT for writing starts its
-// descriptor's counts, a WRITE_AT adds one, a SYNC covers what it saw.
+// descriptor's counts, a WRITE_AT or SET_SIZE adds one, a SYNC covers what it saw.
 static void fd_sync_done(const WeirPending *p, int64_t ok, int64_t val) {
     if (!ok) return;
     int64_t op = p->op;
@@ -2352,12 +2352,12 @@ static void fd_sync_done(const WeirPending *p, int64_t ok, int64_t val) {
         pthread_mutex_lock(&fd_sync_lock);
         *fd_sync_at(val) = (FdSync){(p->x & WEIR_DEV_O_TRUNC) != 0, 0};
         pthread_mutex_unlock(&fd_sync_lock);
-    } else if (op == WEIR_DEV_WRITE_AT || op == WEIR_DEV_SYNC) {
+    } else if (op == WEIR_DEV_WRITE_AT || op == WEIR_DEV_SET_SIZE || op == WEIR_DEV_SYNC) {
         int64_t fd = *(const int64_t *)p->a;
         if (fd < 0) return;
         pthread_mutex_lock(&fd_sync_lock);
         FdSync *e = fd_sync_at(fd);
-        if (op == WEIR_DEV_WRITE_AT) e->wrote++;
+        if (op != WEIR_DEV_SYNC) e->wrote++;
         else if (p->seen > e->synced) e->synced = p->seen;
         pthread_mutex_unlock(&fd_sync_lock);
     }
@@ -5377,6 +5377,8 @@ typedef struct WeirDesc {
     WeirBytes data;        // a connection's inbox
     int64_t node;          // a file's or directory's node of the simulated tree
     int read, write;       // the access a file was opened for
+    int append;            // each write through it goes at the file's end
+    int64_t lock;          // its lock of its file, WEIR_DEV_LOCK_*
     int dirty;             // a write through it completed since its last sync (decision 4508)
     int failed;            // owes a failed sync's error its next sync reports (errseq's f_wb_err)
     // A socket's label: the label of the `Loopback` completion that made it (R-Device clause 14),
@@ -5697,7 +5699,7 @@ static int64_t backlog_pop(WeirDesc *l) {
 
 // The simulated file tree (R-Path; the interpreter's `FsNode`s, src/interp/files.rs, its oracle):
 // node 0 is the root directory `op_cwd` opens, empty at the run's start. A directory's entries
-// are sorted bytewise; a node stays while descriptors name it after its entry goes (`linked` 0),
+// are sorted bytewise; a node stays while descriptors name it after its last entry goes (`links` 0),
 // and a file's bytes are given back once it is neither linked nor open. Harness memory
 // (`raw_grow`), as the descriptors are; nodes are named by index, since the table moves.
 typedef struct SimEntry {
@@ -5708,11 +5710,13 @@ typedef struct SimEntry {
 
 // A write no sync has made durable (the interpreter's `Unsynced`, systems.md §21.14): where it
 // landed and its length, the file's length before it, and the bytes it overwrote below that
-// length (none for an append), so a crash can take it back. `doomed`: a failed sync left it
+// length (none for an append), so a crash can take it back. `to`: -1, or the length SET_SIZE made
+// it, a change of `len` 0 with `off` the shorter length and `old` the bytes it cut. `doomed`: a failed sync left it
 // readable but not durable; no later sync makes it durable and every crash takes it back. `by`:
 // the label of the process whose op made it (`fs_by`).
 typedef struct SimWrite {
     int64_t off, len, before;
+    int64_t to;
     uint8_t *old;
     int64_t nold;
     int doomed;
@@ -5727,7 +5731,8 @@ typedef enum { SIM_DIR = 4, SIM_FILE = 8, SIM_LINK = 10 } SimKind;
 
 typedef struct SimNode {
     SimKind kind;
-    int linked;
+    uint32_t mode;  // its permissions, as whoever made it asked for them
+    int64_t links;  // how many entries of directories name it
     int64_t opens;  // a file's open descriptors
     int64_t parent; // a directory's parent (the root's is itself)
     WeirBytes data; // a file's bytes, a link's target
@@ -5761,15 +5766,15 @@ static int64_t todo_cap = 0;
 // an entry `inflight_complete` completes, else 0 (the interpreter's `op_by`). Under `rt_lock`.
 static int64_t fs_by = 0;
 
-// A node the run makes now: the next inode number, all its times the wall clock's now.
-static int64_t fs_node_new(SimKind kind, int64_t parent) {
+// A node of permissions `mode` the run makes now, with one name: the next inode number, all its times the wall clock's now.
+static int64_t fs_node_new(SimKind kind, int64_t parent, uint32_t mode) {
     if (fs_nnodes == fs_cap) {
         fs_cap = fs_cap ? fs_cap * 2 : 8;
         fs_nodes = (SimNode *)raw_grow(fs_nodes, (size_t)fs_cap, sizeof(SimNode));
     }
     int64_t now = weir_rt_sim_wall();
-    fs_nodes[fs_nnodes] = (SimNode){.kind = kind, .linked = 1, .parent = parent, .ino = fs_inodes++,
-                                    .born = now, .changed = now, .modified = now};
+    fs_nodes[fs_nnodes] = (SimNode){.kind = kind, .mode = mode, .links = 1, .parent = parent,
+                                    .ino = fs_inodes++, .born = now, .changed = now, .modified = now};
     return fs_nnodes++;
 }
 
@@ -5802,14 +5807,21 @@ static void fs_record(SimNode *x, uint64_t off, int64_t len) {
         old = (uint8_t *)raw_grow(NULL, hi - lo, 1);
         memcpy(old, x->data.p + lo, hi - lo);
     }
-    fs_push_write(x, (SimWrite){(int64_t)off, len, (int64_t)have, old, (int64_t)(hi - lo), 0,
+    fs_push_write(x, (SimWrite){(int64_t)off, len, (int64_t)have, -1, old, (int64_t)(hi - lo), 0,
                                 fs_by});
 }
 
+// Makes `b` `len` bytes long, zeros past its old end.
+static void bytes_resize(WeirBytes *b, size_t len) {
+    bytes_grow(b, len);
+    b->len = len;
+}
+
 // Takes write `w`, which no later write still changes, back from bytes `b`: the bytes it
-// overwrote return and `b` is cut to its length before it.
+// overwrote or cut return and `b` has its length before it.
+static void bytes_put(WeirBytes *b, int64_t off, const uint8_t *d, int64_t n);
 static void fs_undo(WeirBytes *b, const SimWrite *w) {
-    if (w->nold > 0) memcpy(b->p + w->off, w->old, (size_t)w->nold);
+    bytes_put(b, w->off, w->old, w->nold);
     if (b->len > (size_t)w->before) b->len = (size_t)w->before;
 }
 
@@ -5846,8 +5858,8 @@ static void fs_settle_writes(WeirBytes *b, const SimWrite *ws, int64_t n, int64_
         const SimWrite *w = &ws[i];
         uint8_t *d = NULL;
         if (how > 0 && !w->doomed) {
-            d = (uint8_t *)raw_grow(NULL, (size_t)w->len, 1);
-            memcpy(d, b->p + w->off, (size_t)w->len);
+            d = (uint8_t *)raw_grow(NULL, w->len ? (size_t)w->len : 1, 1);
+            if (w->len) memcpy(d, b->p + w->off, (size_t)w->len);
         }
         data[i - from] = d;
         fs_undo(b, w);
@@ -5857,7 +5869,10 @@ static void fs_settle_writes(WeirBytes *b, const SimWrite *ws, int64_t n, int64_
         if (!d) continue;
         const SimWrite *w = &ws[i];
         int64_t h = w->len / 2;
-        if (i == last && how >= 2) {
+        if (w->to >= 0) {
+            // A length does not tear: torn, it is lost.
+            if (i != last || how == 1) bytes_resize(b, (size_t)w->to);
+        } else if (i == last && how >= 2) {
             if (how >= 3) bytes_grow(b, (size_t)(w->off + w->len));
             if (how == 3) bytes_put(b, w->off + h, d + h, w->len - h);
             else bytes_put(b, w->off, d, h);
@@ -5889,8 +5904,8 @@ static void fs_synced(SimNode *x) {
     fs_settle_writes(&disk, x->unsynced, x->nunsynced, 1);
     fs_forget(x);
     size_t off = 0;
-    while (off < disk.len && disk.p[off] == x->data.p[off]) off++;
-    if (off < x->data.len) {
+    while (off < disk.len && off < x->data.len && disk.p[off] == x->data.p[off]) off++;
+    if (off < x->data.len || off < disk.len) {
         size_t nold = disk.len - off;
         uint8_t *old = NULL;
         if (nold > 0) {
@@ -5898,7 +5913,7 @@ static void fs_synced(SimNode *x) {
             memcpy(old, disk.p + off, nold);
         }
         fs_push_write(x, (SimWrite){(int64_t)off, (int64_t)(x->data.len - off), (int64_t)disk.len,
-                                    old, (int64_t)nold, 1, by});
+                                    -1, old, (int64_t)nold, 1, by});
     }
     bytes_free(&disk);
 }
@@ -5907,7 +5922,7 @@ static void fs_synced(SimNode *x) {
 // inode 1, its times the wall clock's epoch.
 static int64_t fs_root(void) {
     if (fs_nnodes == 0) {
-        fs_node_new(SIM_DIR, 0);
+        fs_node_new(SIM_DIR, 0, 0755);
         SimNode *r = &fs_nodes[0];
         r->born = r->changed = r->modified = WEIR_DEV_SIM_WALL_EPOCH_NS;
     }
@@ -5977,12 +5992,14 @@ static int64_t fs_remove_entry(int64_t d, const uint8_t *name, size_t n) {
 
 // A name change no sync of a directory has made durable (the interpreter's `NameChange`,
 // systems.md §21.14): each entry it changed, as its directory, name and the node it held before
-// (-1: no entry), and the directory it moved (`moved`, -1: none) with its parent before.
+// (-1: no entry), and each directory it moved (`moved`, -1: none) with its parent before: two at
+// most, where a rename swapped two names.
 typedef struct SimEdit {
     int64_t dir;
     uint8_t *name;
     size_t len;
     int64_t old;
+    int swaps; // a rename's second edit: what it held goes where the first's was
 } SimEdit;
 
 // `doomed`: a failed sync of a directory it changed left it, and no later change shares a
@@ -5991,7 +6008,7 @@ typedef struct SimEdit {
 typedef struct SimNames {
     SimEdit e[2];
     int nedits;
-    int64_t moved, was;
+    int64_t moved[2], was[2];
     int doomed;
     int64_t by;
 } SimNames;
@@ -6008,10 +6025,11 @@ static int fs_names_share(const SimNames *c, const int64_t *ds, int64_t n) {
     return 0;
 }
 
-// Records an op's name changes: `n` edits of `es` (names copied), and the directory it moved. The
+// Records an op's name changes: `n` edits of `es` (names copied), a rename's two moving what they
+// held between their directories. The
 // directories they change are written again, so each doomed change sharing a directory with them,
 // or with one so revived, is unsynced again (the interpreter's `note_names`, decision 5416).
-static void fs_note(int n, const SimEdit *es, int64_t moved, int64_t was) {
+static void fs_note(int n, const SimEdit *es) {
     if (fs_nnames == fs_names_cap) {
         fs_names_cap = fs_names_cap ? fs_names_cap * 2 : 8;
         fs_names = (SimNames *)raw_grow(fs_names, (size_t)fs_names_cap, sizeof(SimNames));
@@ -6030,8 +6048,13 @@ static void fs_note(int n, const SimEdit *es, int64_t moved, int64_t was) {
         }
     }
     free(dirs);
-    SimNames c = {.nedits = n, .moved = moved, .was = was, .by = fs_by};
+    SimNames c = {.nedits = n, .moved = {-1, -1}, .by = fs_by};
     for (int i = 0; i < n; i++) {
+        // An entry's directory goes along: one renamed, or one a rename put in its place.
+        if (n == 2 && es[i].old >= 0 && fs_nodes[es[i].old].kind == SIM_DIR && (i == 0 || es[1].swaps)) {
+            c.moved[i] = es[i].old;
+            c.was[i] = es[i].dir;
+        }
         c.e[i] = es[i];
         c.e[i].name = (uint8_t *)raw_grow(NULL, es[i].len ? es[i].len : 1, 1);
         memcpy(c.e[i].name, es[i].name, es[i].len);
@@ -6051,7 +6074,7 @@ static int fs_held(int64_t n) {
 // or could link it again.
 static void fs_reclaim(int64_t n) {
     SimNode *x = &fs_nodes[n];
-    if (x->kind != SIM_FILE || x->linked || x->opens > 0 || fs_held(n)) return;
+    if (x->kind != SIM_FILE || x->links || x->opens > 0 || fs_held(n)) return;
     bytes_free(&x->data);
     fs_forget(x);
 }
@@ -6061,7 +6084,7 @@ static void fs_reclaim(int64_t n) {
 static void fs_unlink(int64_t d, const uint8_t *name, size_t n) {
     int64_t node = fs_remove_entry(d, name, n);
     if (node < 0) return;
-    fs_nodes[node].linked = 0;
+    fs_nodes[node].links--;
     fs_nodes[node].changed = weir_rt_sim_wall();
     fs_reclaim(node);
 }
@@ -6104,14 +6127,15 @@ static void fs_names_undo(SimNames *cs, int64_t n) {
             if (e->old >= 0) fs_insert(e->dir, e->name, e->len, e->old);
             if (cur != e->old) {
                 if (cur >= 0) {
-                    fs_nodes[cur].linked = 0;
+                    fs_nodes[cur].links--;
                     lost[nlost++] = cur;
                 }
-                if (e->old >= 0) fs_nodes[e->old].linked = 1;
+                if (e->old >= 0) fs_nodes[e->old].links++;
             }
             free(e->name);
         }
-        if (c->moved >= 0) fs_nodes[c->moved].parent = c->was;
+        for (int j = 0; j < 2; j++)
+            if (c->moved[j] >= 0) fs_nodes[c->moved[j]].parent = c->was[j];
     }
     for (int64_t i = 0; i < nlost; i++) fs_reclaim(lost[i]);
     free(lost);
@@ -6281,6 +6305,7 @@ static int64_t desc_file(int64_t node, int64_t flags) {
     d->node = node;
     d->read = (flags & WEIR_DEV_O_READ) != 0;
     d->write = (flags & WEIR_DEV_O_WRITE) != 0;
+    d->append = (flags & WEIR_DEV_O_APPEND) != 0;
     d->failed = fs_nodes[node].failed;
     return fd;
 }
@@ -6303,7 +6328,8 @@ static int64_t sim_dir_arg(const WeirPending *p) {
 // OPENAT (the interpreter's `fs_open` and `sim_open`): the flags, then the path, then the
 // directory operand; a creation through a trailing `/` EISDIR once its directory is reached
 // (Linux's `open_last_lookups`); then the walk, which follows a last link too: a dangling one with
-// CREATE makes its target, as Linux's O_CREAT does (decision 11505), unless that ends in `/`.
+// CREATE makes its target, as Linux's O_CREAT does (decision 11505), unless that ends in `/`. With
+// NOFOLLOW it does not, nor with CREATE and EXCL, which find the name taken by a link.
 static int sim_open(const WeirPending *p, int64_t *val) {
     int64_t dir = sim_dir_arg(p), f = p->x;
     if (!weir_dev_open_flags_ok(f)) return EINVAL;
@@ -6318,23 +6344,25 @@ static int sim_open(const WeirPending *p, int64_t *val) {
     }
     const uint8_t *name;
     size_t k;
-    err = sim_resolve(dir, s.p, s.n, 1, &n, &name, &k);
+    int excl = (f & WEIR_DEV_O_CREATE) && (f & WEIR_DEV_O_EXCL);
+    err = sim_resolve(dir, s.p, s.n, !excl && !(f & WEIR_DEV_O_NOFOLLOW), &n, &name, &k);
     if (err < 0 && !(f & WEIR_DEV_O_CREATE)) return ENOENT;
     if (err == SIM_ABSENT_DIR) return EISDIR;
     if (err == SIM_ABSENT) {
         int64_t par = n;
-        if (!fs_nodes[par].linked) return ENOENT;
-        n = fs_node_new(SIM_FILE, 0);
+        if (!fs_nodes[par].links) return ENOENT;
+        n = fs_node_new(SIM_FILE, 0, (uint32_t)p->y);
         fs_nodes[n].opens = 1;
         fs_insert(par, name, k, n);
         fs_stamp(par);
-        fs_note(1, &(SimEdit){par, (uint8_t *)name, k, -1}, -1, -1);
+        fs_note(1, &(SimEdit){par, (uint8_t *)name, k, -1, 0});
         *val = desc_file(n, f);
         return 0;
     }
     if (err) return err;
-    if ((f & WEIR_DEV_O_CREATE) && (f & WEIR_DEV_O_EXCL)) return EEXIST;
+    if (excl) return EEXIST;
     SimNode *x = &fs_nodes[n];
+    if (x->kind == SIM_LINK) return f & WEIR_DEV_O_DIR ? ENOTDIR : ELOOP;
     if (x->kind == SIM_DIR) {
         if (f & (WEIR_DEV_O_WRITE | WEIR_DEV_O_MAP)) return EISDIR;
         *val = desc_dir(n);
@@ -6374,33 +6402,96 @@ static int sim_entry(const WeirPending *p) {
     int64_t n = fs_lookup(par, name, k);
     if (p->op == WEIR_DEV_MKDIRAT) {
         if (n >= 0) return EEXIST;
-        if (!fs_nodes[par].linked) return ENOENT;
-        n = fs_node_new(SIM_DIR, par);
+        if (!fs_nodes[par].links) return ENOENT;
+        n = fs_node_new(SIM_DIR, par, (uint32_t)p->x);
         fs_insert(par, name, k, n);
         fs_stamp(par);
-        fs_note(1, &(SimEdit){par, (uint8_t *)name, k, -1}, -1, -1);
+        fs_note(1, &(SimEdit){par, (uint8_t *)name, k, -1, 0});
         return 0;
     }
     if (n < 0) return ENOENT;
     int is_dir = fs_nodes[n].kind == SIM_DIR;
     if (!is_dir && s.slash) return ENOTDIR;
     if (is_dir && fs_nodes[n].nents > 0) return ENOTEMPTY;
-    fs_note(1, &(SimEdit){par, (uint8_t *)name, k, n}, -1, -1);
+    fs_note(1, &(SimEdit){par, (uint8_t *)name, k, n, 0});
     fs_unlink(par, name, k);
     fs_stamp(par);
     return 0;
 }
 
+// RENAMEAT's and LINKAT's two paths, each of an entry, and the directory they start at.
+static int sim_two(const WeirPending *p, SimPath *f, SimPath *t, int64_t *dir) {
+    *dir = sim_dir_arg(p);
+    int err = sim_split(f, p->b, p->len);
+    if (!err) err = sim_split(t, p->b2, p->len2);
+    if (err) return err;
+    if (sim_dots(f) || sim_dots(t)) return EINVAL;
+    return *dir < 0 ? ENOTDIR : 0;
+}
+
+// LINKAT (the interpreter's `sim_link`): what `from` names, its last link followed only through a
+// trailing `/`, has the name `to` too.
+static int sim_link(const WeirPending *p) {
+    SimPath f, t;
+    int64_t dir, n, par;
+    int err = sim_two(p, &f, &t, &dir);
+    if (err) return err;
+    const uint8_t *name;
+    size_t k;
+    err = sim_resolve(dir, f.p, f.n, 0, &n, &name, &k);
+    if (err) return err < 0 ? ENOENT : err;
+    err = sim_parent(dir, &t, &par);
+    if (err) return err;
+    name = t.p + t.start;
+    k = t.end - t.start;
+    if (fs_lookup(par, name, k) >= 0) return EEXIST;
+    if (t.slash || !fs_nodes[par].links) return ENOENT;
+    if (fs_nodes[n].kind == SIM_DIR) return EPERM;
+    fs_insert(par, name, k, n);
+    fs_stamp(par);
+    fs_note(1, &(SimEdit){par, (uint8_t *)name, k, -1, 0});
+    fs_nodes[n].links++;
+    fs_nodes[n].changed = weir_rt_sim_wall();
+    return 0;
+}
+
+// Whether directory `d` is `top` or beneath it.
+static int fs_beneath_dir(int64_t d, int64_t top) {
+    for (;; d = fs_nodes[d].parent) {
+        if (d == top) return 1;
+        if (fs_nodes[d].kind != SIM_DIR || fs_nodes[d].parent == d) return 0;
+    }
+}
+
+// RENAMEAT's exchange of the entry `f` of `fp`, node `n`, and the entry `t` of `tp`, node `o`.
+static int sim_exchange(int64_t fp, const SimPath *f, int64_t n, int64_t tp, const SimPath *t, int64_t o) {
+    int nd = fs_nodes[n].kind == SIM_DIR, od = fs_nodes[o].kind == SIM_DIR;
+    if ((t->slash && !od) || (f->slash && !nd)) return ENOTDIR;
+    // Neither moves beneath itself.
+    if ((nd && fs_beneath_dir(tp, n)) || (od && fs_beneath_dir(fp, o))) return EINVAL;
+    if (n == o) return 0;
+    const uint8_t *fname = f->p + f->start, *tname = t->p + t->start;
+    size_t fk = f->end - f->start, tk = t->end - t->start;
+    SimEdit es[2] = {{fp, (uint8_t *)fname, fk, n, 0}, {tp, (uint8_t *)tname, tk, o, 1}};
+    fs_note(2, es);
+    fs_remove_entry(fp, fname, fk);
+    fs_remove_entry(tp, tname, tk);
+    fs_insert(tp, tname, tk, n);
+    fs_insert(fp, fname, fk, o);
+    if (nd) fs_nodes[n].parent = tp;
+    if (od) fs_nodes[o].parent = fp;
+    fs_nodes[n].changed = fs_nodes[o].changed = weir_rt_sim_wall();
+    fs_stamp(fp);
+    fs_stamp(tp);
+    return 0;
+}
+
 // RENAMEAT (the interpreter's `fs_rename` and `sim_rename`): a link moves as a file does.
 static int sim_rename(const WeirPending *p) {
-    int64_t dir = sim_dir_arg(p);
     SimPath f, t;
-    int err = sim_split(&f, p->b, p->len);
-    if (!err) err = sim_split(&t, p->b2, p->len2);
+    int64_t dir, fp, tp;
+    int err = sim_two(p, &f, &t, &dir);
     if (err) return err;
-    if (sim_dots(&f) || sim_dots(&t)) return EINVAL;
-    if (dir < 0) return ENOTDIR;
-    int64_t fp, tp;
     err = sim_parent(dir, &f, &fp);
     if (err) return err;
     const uint8_t *fname = f.p + f.start, *tname = t.p + t.start;
@@ -6409,16 +6500,13 @@ static int sim_rename(const WeirPending *p) {
     if (n < 0) return ENOENT;
     err = sim_parent(dir, &t, &tp);
     if (err) return err;
+    int64_t old = fs_lookup(tp, tname, tk);
+    if (p->x == WEIR_DEV_RENAME_NOREPLACE && old >= 0) return EEXIST;
+    if (p->x == WEIR_DEV_RENAME_EXCHANGE) return old < 0 ? ENOENT : sim_exchange(fp, &f, n, tp, &t, old);
     int is_dir = fs_nodes[n].kind == SIM_DIR;
     if (!is_dir && (f.slash || t.slash)) return ENOTDIR;
-    if (is_dir) {
-        // A directory may not move beneath itself.
-        for (int64_t up = tp;; up = fs_nodes[up].parent) {
-            if (up == n) return EINVAL;
-            if (fs_nodes[up].kind != SIM_DIR || fs_nodes[up].parent == up) break;
-        }
-    }
-    int64_t old = fs_lookup(tp, tname, tk);
+    // A directory may not move beneath itself.
+    if (is_dir && fs_beneath_dir(tp, n)) return EINVAL;
     if (old == n) return 0;
     if (old >= 0) {
         const SimNode *o = &fs_nodes[old];
@@ -6426,11 +6514,11 @@ static int sim_rename(const WeirPending *p) {
         if (old_dir && !is_dir) return EISDIR;
         if (!old_dir && is_dir) return ENOTDIR;
         if (old_dir && o->nents > 0) return ENOTEMPTY;
-    } else if (!fs_nodes[tp].linked) {
+    } else if (!fs_nodes[tp].links) {
         return ENOENT;
     }
-    SimEdit es[2] = {{fp, (uint8_t *)fname, fk, n}, {tp, (uint8_t *)tname, tk, old}};
-    fs_note(2, es, is_dir ? n : -1, fs_nodes[n].parent);
+    SimEdit es[2] = {{fp, (uint8_t *)fname, fk, n, 0}, {tp, (uint8_t *)tname, tk, old, 0}};
+    fs_note(2, es);
     if (old >= 0) fs_unlink(tp, tname, tk);
     fs_remove_entry(fp, fname, fk);
     fs_insert(tp, tname, tk, n);
@@ -6494,26 +6582,21 @@ static void sim_put_record(uint8_t *b, uint32_t mode, uint64_t nlink, uint64_t i
 #undef PUT
 }
 
-// Node `n`'s record (the interpreter's `record`): §11.13's fixed modes with no umask, a
+// Node `n`'s record (the interpreter's `record`): the permissions it was made with, no umask, a
 // directory's link count 2 and one per subdirectory, a node no entry names any more 0 (Linux's,
 // systems.md §27.10 review point 5), a link's size its target's length, access time its
 // modification time.
 static void sim_record(int64_t n, uint8_t *b) {
     const SimNode *x = &fs_nodes[n];
-    uint64_t nlink = 1, size = x->data.len;
-    uint32_t perm = 0644;
+    uint64_t nlink = (uint64_t)x->links, size = x->data.len;
     if (x->kind == SIM_DIR) {
-        nlink = 2;
+        if (nlink) nlink = 2;
         for (int64_t i = 0; i < x->nents; i++) nlink += fs_nodes[x->ents[i].node].kind == SIM_DIR;
         size = 0;
-        perm = 0755;
-    } else if (x->kind == SIM_LINK) {
-        perm = 0777;
     }
-    if (!x->linked) nlink = 0;
     // Access time stays at birth, as on a `noatime` mount (the interpreter's `Meta`).
     const int64_t times[4] = {x->born, x->modified, x->changed, x->born};
-    sim_put_record(b, (uint32_t)x->kind << 12 | perm, nlink, (uint64_t)x->ino, size, times);
+    sim_put_record(b, (uint32_t)x->kind << 12 | x->mode, nlink, (uint64_t)x->ino, size, times);
 }
 
 // STATAT (the interpreter's `fs_statat`): the path, then the directory operand, then the walk,
@@ -6578,13 +6661,55 @@ static int sim_symlink(const WeirPending *p) {
     const uint8_t *name = s.p + s.start;
     size_t k = s.end - s.start;
     if (fs_lookup(par, name, k) >= 0) return EEXIST;
-    if (!fs_nodes[par].linked || s.slash) return ENOENT;
-    int64_t n = fs_node_new(SIM_LINK, par);
+    if (!fs_nodes[par].links || s.slash) return ENOENT;
+    int64_t n = fs_node_new(SIM_LINK, par, 0777);
     bytes_append(&fs_nodes[n].data, (const uint8_t *)p->b, (size_t)p->len);
     fs_insert(par, name, k, n);
     fs_stamp(par);
-    fs_note(1, &(SimEdit){par, (uint8_t *)name, k, -1}, -1, -1);
+    fs_note(1, &(SimEdit){par, (uint8_t *)name, k, -1, 0});
     return 0;
+}
+
+// SET_SIZE (the interpreter's `fs_set_size`): unsynced as a write is. The tree has no blocks to
+// reserve.
+static int sim_set_size(const WeirPending *p) {
+    WeirDesc *d = desc_of(pending_fd(p));
+    if (d->kind != DESC_FILE || !d->write) return EINVAL;
+    uint64_t len = (uint64_t)p->x;
+    if (len > SIM_MAX_FILE_BYTES) exit_inconclusive("memory limit exhausted");
+    SimNode *x = &fs_nodes[d->node];
+    size_t before = x->data.len;
+    if (len != before) {
+        size_t lo = len < before ? (size_t)len : before, n = before - lo;
+        uint8_t *old = NULL;
+        if (n) {
+            old = (uint8_t *)raw_grow(NULL, n, 1);
+            memcpy(old, x->data.p + lo, n);
+        }
+        fs_push_write(x, (SimWrite){(int64_t)lo, 0, (int64_t)before, (int64_t)len, old, (int64_t)n, 0, fs_by});
+        bytes_resize(&x->data, (size_t)len);
+        d->dirty = 1;
+    }
+    fs_stamp(d->node);
+    return 0;
+}
+
+// LOCK (the interpreter's `fs_lock`): a descriptor refused loses the lock it had, as Linux's flock
+// has it.
+static int sim_lock(const WeirPending *p) {
+    WeirDesc *d = desc_of(pending_fd(p));
+    if (d->kind == DESC_DIR) return EISDIR;
+    if (d->kind != DESC_FILE) return EINVAL;
+    int refused = 0;
+    for (int64_t i = 0; i < ndescs; i++) {
+        const WeirDesc *o = &descs[i];
+        // Two locks go together where neither is exclusive.
+        if (o != d && o->kind == DESC_FILE && o->node == d->node && o->lock && p->x &&
+            o->lock + p->x > 2 * WEIR_DEV_LOCK_SHARED)
+            refused = 1;
+    }
+    d->lock = refused ? WEIR_DEV_LOCK_NONE : p->x;
+    return refused ? EAGAIN : 0;
 }
 
 // The errno `pread`/`pwrite` give descriptor `d` before any byte moves (the interpreter's
@@ -6871,6 +6996,12 @@ static WeirCompletion device_complete(const WeirPending *p) {
         return res_of(sim_entry(p), 0);
     case WEIR_DEV_RENAMEAT:
         return res_of(sim_rename(p), 0);
+    case WEIR_DEV_LINKAT:
+        return res_of(sim_link(p), 0);
+    case WEIR_DEV_SET_SIZE:
+        return res_of(sim_set_size(p), 0);
+    case WEIR_DEV_LOCK:
+        return res_of(sim_lock(p), 0);
     case WEIR_DEV_SIZE: {
         const WeirDesc *d = desc_of(pending_fd(p));
         if (d->kind == DESC_FILE) return res_ok((int64_t)fs_nodes[d->node].data.len);
@@ -6914,6 +7045,17 @@ static WeirCompletion device_complete(const WeirPending *p) {
     case WEIR_DEV_READLINKAT: {
         int err = sim_readlink(p, &v);
         return res_of(err, v);
+    }
+    case WEIR_DEV_RESOLVE: {
+        // The network's one host is the program's, `localhost`.
+        WeirDevAddr all[2] = {{0}};
+        int n = weir_dev_numeric((const char *)p->b, (uint64_t)p->len, &all[0]);
+        if (n < 0) return res_err(-n);
+        if (n == 0) {
+            n = weir_dev_localhost((const char *)p->b, (uint64_t)p->len, all);
+            if (n == 0) return res_err(ENOENT);
+        }
+        return res_of(weir_dev_addrs_write((void *)p->b2, (uint64_t)p->len2, all, n), n);
     }
     case WEIR_DEV_SYMLINKAT:
         return res_of(sim_symlink(p), 0);
@@ -7015,6 +7157,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
         if (err) return res_err(err);
         uint64_t off = (uint64_t)p->x;
         if ((uint64_t)p->len > INT64_MAX - off) return res_err(EINVAL);
+        if (f->append) off = fs_nodes[f->node].data.len;
         // As the interpreter's simulator (`MAX_FILE_BYTES`): a file grown past 2^24 bytes ends
         // the run inconclusive, the machine's memory and not the program's meaning ending it.
         if (p->len > 0 && off + (uint64_t)p->len > SIM_MAX_FILE_BYTES) {
@@ -7769,7 +7912,7 @@ int64_t weir_rt_slot_label_at(WeirSlots *t, int64_t n, uint8_t peer) {
 #if !defined(WEIR_RT_SIM)
 // Whether node `x` is a linked file holding unsynced writes: what a crash settles.
 static int fs_dirty(const SimNode *x) {
-    return x->kind == SIM_FILE && x->linked && x->nunsynced > 0;
+    return x->kind == SIM_FILE && x->links && x->nunsynced > 0;
 }
 
 // The interpreter's `item_names`: marks in `mark[0..fs_nnames)` the unsynced name changes that

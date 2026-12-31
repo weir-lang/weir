@@ -23,9 +23,11 @@ pub enum Refused: forget copy {
     Away(NodeId),
 }
 
+pub const EPERM: Refused = Refused::Errno(1);
 pub const ENOENT: Refused = Refused::Errno(2);
 pub const EIO: Refused = Refused::Errno(5);
 pub const EBADF: Refused = Refused::Errno(9);
+pub const EAGAIN: Refused = Refused::Errno(11);
 pub const EEXIST: Refused = Refused::Errno(17);
 pub const EXDEV: Refused = Refused::Errno(18);
 pub const ENOTDIR: Refused = Refused::Errno(20);
@@ -84,8 +86,10 @@ struct Row {
     source: Option<Source>,
     // The other file system's record of it, until it changes here; else empty.
     record: Buf<u8>,
-    // Whether a directory has it.
-    linked: Bool,
+    // Its permissions, as whoever made it asked for them.
+    mode: u32,
+    // How many entries of directories it is.
+    names: usize,
     // Whether a failed sync left an error that no descriptor has reported, which one opened meanwhile
     // owes too.
     failed: Bool,
@@ -97,10 +101,12 @@ struct Row {
     modified: i64,
 }
 
-// A write that a crash may take back: the file's length before it, and the bytes it wrote over.
+// A change of a file that a crash may take back: a write, or, of no byte, a cut or a growth `to` a
+// length. The file's length before it, and the bytes it wrote over or cut.
 struct Write {
     off: usize,
     len: usize,
+    to: Option<usize>,
     before: usize,
     old: Buf<u8>,
     // A failed sync left it readable: no sync makes it durable, and every crash takes it back.
@@ -116,11 +122,13 @@ struct Edit {
     was: Option<NodeId>,
 }
 
-// An operation's change of names, which a crash takes back whole: one entry, or a rename's two and,
-// where it moved a directory, that one with the parent it had.
+// An operation's change of names, which a crash takes back whole: one entry, or a rename's two and
+// each directory it moved with the parent that had.
 struct Change {
     edits: Buf<Edit>,
-    moved: Option<(NodeId, NodeId)>,
+    moved: Buf<(NodeId, NodeId)>,
+    // Of a rename: that the two names swapped.
+    swaps: Bool,
     // As a write's; a later change of one of its directories revives it.
     doomed: Bool,
     by: i64,
@@ -169,12 +177,16 @@ pub struct Access: forget copy {
     directory: Bool,
     // A copy of the file's bytes as they are now.
     pub map: Bool,
+    // Each write goes at the file's end.
+    pub append: Bool,
+    // A link at the path's end is refused.
+    no_follow: Bool,
 }
 
 impl Access {
     // The flags of `op_openat`, or `None` for no request it knows.
     pub fn of(flags: i64) -> Option<Access> {
-        if flags & !127 != 0 { return None };
+        if flags & !511 != 0 { return None };
         let a = Access {
             read: flags & 1 != 0,
             write: flags & 2 != 0,
@@ -183,12 +195,14 @@ impl Access {
             exclusive: flags & 16 != 0,
             directory: flags & 32 != 0,
             map: flags & 64 != 0,
+            append: flags & 128 != 0,
+            no_follow: flags & 256 != 0,
         };
         let sound = if a.directory {
-            !(a.write || a.create || a.truncate || a.exclusive || a.map)
+            !(a.write || a.create || a.truncate || a.exclusive || a.map || a.append)
         } else {
             (a.read || a.write)
-                && (a.write || !a.create && !a.truncate)
+                && (a.write || !a.create && !a.truncate && !a.append)
                 && (a.create || !a.exclusive)
                 && !(a.map && a.write)
         };
@@ -237,6 +251,33 @@ impl Path {
     }
 }
 
+// The two paths of an operation on two entries.
+fn two(from: &[u8], to: &[u8]) -> (Path, Path) with Throw<Refused> {
+    let (f, t) = (Path::of(from), Path::of(to));
+    if f.last is b"." | b".." || t.last is b"." | b".." { throw(EINVAL) };
+    (f, t)
+}
+
+// What a rename does where the new name is taken, as `op_renameat` numbers it.
+pub enum Rename: forget copy {
+    Replace,
+    // It is refused.
+    Fresh,
+    // The two names swap.
+    Exchange,
+}
+
+impl Rename {
+    pub fn of(how: i64) -> Option<Rename> {
+        match how {
+            0 => Some(Rename::Replace),
+            1 => Some(Rename::Fresh),
+            2 => Some(Rename::Exchange),
+            _ => None,
+        }
+    }
+}
+
 // Where a walk ends.
 enum Walked {
     At(NodeId),
@@ -258,7 +299,7 @@ impl Tree {
     pub fn new(now: i64) -> Tree with Alloc, Panic {
         let t = Tree { rows: Table::new(), ino: 1, changes: Buf::new(), now, by: 0 };
         let root = NodeId(0);
-        t.make(Node::Dir { entries: Buf::new(), parent: root });
+        t.make(Node::Dir { entries: Buf::new(), parent: root }, 0o755);
         t
     }
 
@@ -266,7 +307,7 @@ impl Tree {
         NodeId(0)
     }
 
-    fn make(&mut self, node: Node) -> NodeId with Alloc, Panic {
+    fn make(&mut self, node: Node, mode: u32) -> NodeId with Alloc, Panic {
         let now = self.now;
         let ino = self.ino;
         self.ino += 1;
@@ -274,7 +315,8 @@ impl Tree {
             node,
             source: None,
             record: Buf::new(),
-            linked: true,
+            mode,
+            names: 1,
             failed: false,
             ino,
             born: now,
@@ -310,7 +352,8 @@ impl Tree {
             node,
             source,
             record: Buf::from_slice(record),
-            linked: true,
+            mode: load_le::<u32>(record, 4) & 0o7777,
+            names: 1,
             failed: false,
             ino: load_le::<usize>(record, 24),
             born,
@@ -461,35 +504,45 @@ impl Tree {
         Some(node)
     }
 
-    // Makes `node` the entry `name` of `dir`.
-    fn add(&mut self, dir: NodeId, name: &[u8], node: Node) -> NodeId with
+    // Makes `node`, of permissions `mode`, the entry `name` of `dir`.
+    fn add(&mut self, dir: NodeId, name: &[u8], node: Node, mode: u32) -> NodeId with
         Alloc,
         Panic,
         Throw<Refused>,
     {
-        if !self.rows.at(dir).linked { throw(ENOENT) };
-        let n = self.make(node);
+        if self.rows.at(dir).names == 0 { throw(ENOENT) };
+        let n = self.make(node, mode);
+        self.named(dir, name, n);
+        n
+    }
+
+    // Gives `n` the name `name` in `dir`, which has none such.
+    fn named(&mut self, dir: NodeId, name: &[u8], n: NodeId) with Alloc, Panic {
         self.enter(dir, Buf::from_slice(name), n);
         self.stamp(dir);
-        self.note(edits(Edit { dir, name: Buf::from_slice(name), was: None }), None);
-        n
+        self.note(edits(Edit { dir, name: Buf::from_slice(name), was: None }), Buf::new(), false)
+    }
+
+    // The names of `n` changed, not what it holds.
+    fn touch(&mut self, n: NodeId) with Free, Panic {
+        let now = self.now;
+        let r = self.rows.at_mut(n);
+        r.record.clear();
+        r.changed = now
     }
 
     // Takes entry `name` out of `dir`, and its node with it where nothing else needs that one.
     fn unlink(&mut self, dir: NodeId, name: &[u8]) with Alloc, Panic {
         let n = self.take(dir, name) ?? return;
-        let now = self.now;
-        let r = self.rows.at_mut(n);
-        r.linked = false;
-        r.record.clear();
-        r.changed = now;
+        self.rows.at_mut(n).names -= 1;
+        self.touch(n);
         self.reclaim(n)
     }
 
     // A file's bytes go once nothing links it, holds it open or could link it again.
     fn reclaim(&mut self, n: NodeId) with Alloc, Panic {
         let r = self.rows.at_mut(n);
-        if r.linked { return };
+        if r.names != 0 { return };
         let Node::File(f) = &mut r.node else { return };
         if f.opens != 0 { return };
         for c in &self.changes { for e in &c.edits { if e.was == Some(n) { return } } };
@@ -499,8 +552,11 @@ impl Tree {
     // Records a change of names. The directories it changes are written again, and with them what a
     // failed sync of one left behind: each doomed change of one of those is unsynced again, and so on
     // from the directories of that one.
-    fn note(&mut self, edits: Buf<Edit>, moved: Option<(NodeId, NodeId)>) with Alloc, Panic {
-        let c = Change { edits, moved, doomed: false, by: self.by };
+    fn note(&mut self, edits: Buf<Edit>, moved: Buf<(NodeId, NodeId)>, swaps: Bool) with
+        Alloc,
+        Panic,
+    {
+        let c = Change { edits, moved, swaps, doomed: false, by: self.by };
         if self.changes.iter().any(|c| c.doomed) {
             let dirs: Buf<NodeId> = Buf::new();
             c.dirs_onto(&mut dirs);
@@ -514,7 +570,8 @@ impl Tree {
     //
     // `dir` is `None` where the descriptor is no directory's, which a bad path is told before.
 
-    pub fn open(&mut self, dir: Option<NodeId>, path: &[u8], how: Access) -> Opened with
+    // A file it makes has permissions `mode`.
+    pub fn open(&mut self, dir: Option<NodeId>, path: &[u8], how: Access, mode: u32) -> Opened with
         Alloc,
         Panic,
         Throw<Refused>,
@@ -525,16 +582,21 @@ impl Tree {
             self.parent(dir, p);
             throw(EISDIR)
         };
-        let n = match self.resolve(dir, p.whole, true) {
+        // An exclusive creation takes a link for the name's holder, wherever that leads.
+        let follow = !how.no_follow && !(how.create && how.exclusive);
+        let n = match self.resolve(dir, p.whole, follow) {
             At(n) => n,
             Absent(_, _) | Slashed if !how.create => throw(ENOENT),
             Slashed => throw(EISDIR),
             Absent(d, name) => {
                 let file = File { bytes: Buf::new(), opens: 1, unsynced: Buf::new() };
-                return Opened::File(self.add(d, &name, Node::File(file)))
+                return Opened::File(self.add(d, &name, Node::File(file), mode))
             },
         };
         if how.create && how.exclusive { throw(EEXIST) };
+        if self.rows.at(n).node is Node::Link(_) {
+            throw(if how.directory { ENOTDIR } else { ELOOP })
+        };
         if !self.is_dir(n) {
             if how.directory { throw(ENOTDIR) };
             if how.truncate { self.rows.at_mut(n).source = None } else { self.here(n) }
@@ -562,11 +624,15 @@ impl Tree {
         self.reclaim(n)
     }
 
-    pub fn mkdir(&mut self, dir: Option<NodeId>, path: &[u8]) with Alloc, Panic, Throw<Refused> {
+    pub fn mkdir(&mut self, dir: Option<NodeId>, path: &[u8], mode: u32) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
         let p = Path::of_entry(path);
         let d = self.parent(dir ?? throw(ENOTDIR), p);
         if self.lookup(d, p.last).is_some() { throw(EEXIST) };
-        self.add(d, p.last, Node::Dir { entries: Buf::new(), parent: d });
+        self.add(d, p.last, Node::Dir { entries: Buf::new(), parent: d }, mode);
     }
 
     pub fn symlink(&mut self, dir: Option<NodeId>, target: &[u8], path: &[u8]) with
@@ -580,7 +646,27 @@ impl Tree {
         let d = self.parent(dir ?? throw(ENOTDIR), p);
         if self.lookup(d, p.last).is_some() { throw(EEXIST) };
         if p.slash { throw(ENOENT) };
-        self.add(d, p.last, Node::Link(Buf::from_slice(target)));
+        self.add(d, p.last, Node::Link(Buf::from_slice(target)), 0o777);
+    }
+
+    // Makes `to` one more name of the file or link that `from` names.
+    pub fn link(&mut self, dir: Option<NodeId>, from: &[u8], to: &[u8]) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let (f, t) = two(from, to);
+        let dir = dir ?? throw(ENOTDIR);
+        let n = self.walk(dir, f.whole, false);
+        let d = self.parent(dir, t);
+        if self.lookup(d, t.last).is_some() { throw(EEXIST) };
+        if t.slash || self.rows.at(d).names == 0 { throw(ENOENT) };
+        if self.is_dir(n) { throw(EPERM) };
+        // Its record goes, and what it says is told from what it holds.
+        self.here(n);
+        self.named(d, t.last, n);
+        self.rows.at_mut(n).names += 1;
+        self.touch(n)
     }
 
     pub fn remove(&mut self, dir: Option<NodeId>, path: &[u8]) with Alloc, Panic, Throw<Refused> {
@@ -593,24 +679,32 @@ impl Tree {
             Dir { entries, .. } => if !entries.is_empty() { throw(ENOTEMPTY) },
             _ => if p.slash { throw(ENOTDIR) },
         };
-        self.note(edits(Edit { dir: d, name: Buf::from_slice(p.last), was: Some(n) }), None);
+        let e = Edit { dir: d, name: Buf::from_slice(p.last), was: Some(n) };
+        self.note(edits(e), Buf::new(), false);
         self.unlink(d, p.last);
         self.stamp(d)
     }
 
-    pub fn rename(&mut self, dir: Option<NodeId>, from: &[u8], to: &[u8]) with
+    // What `to` names is replaced.
+    pub fn rename(&mut self, dir: Option<NodeId>, from: &[u8], to: &[u8], how: Rename) with
         Alloc,
         Panic,
         Throw<Refused>,
     {
-        let (f, t) = (Path::of(from), Path::of(to));
-        if f.last is b"." | b".." || t.last is b"." | b".." { throw(EINVAL) };
+        let (f, t) = two(from, to);
         let dir = dir ?? throw(ENOTDIR);
         let fd = self.parent(dir, f);
         let n = self.lookup(fd, f.last) ?? throw(ENOENT);
         // Its record goes, and what it says is told from what it holds.
         self.here(n);
         let td = self.parent(dir, t);
+        let old = self.lookup(td, t.last);
+        match (how, old) {
+            (Fresh, Some(_)) => throw(EEXIST),
+            (Exchange, None) => throw(ENOENT),
+            (Exchange, Some(o)) => return self.exchange((fd, f, n), (td, t, o)),
+            _ => (),
+        };
         let above = match &self.rows.at(n).node {
             Dir { parent, .. } => Some(*parent),
             _ => None,
@@ -620,7 +714,6 @@ impl Tree {
         } else if self.is_beneath(td, n) {
             throw(EINVAL)
         };
-        let old = self.lookup(td, t.last);
         if old == Some(n) { return };
         if let Some(o) = old && self.is_dir(o) { self.here(o) };
         match old {
@@ -630,21 +723,52 @@ impl Tree {
                 (_, true) => throw(ENOTDIR),
                 (_, false) => (),
             },
-            None => if !self.rows.at(td).linked { throw(ENOENT) },
+            None => if self.rows.at(td).names == 0 { throw(ENOENT) },
         };
         let es = edits(Edit { dir: fd, name: Buf::from_slice(f.last), was: Some(n) });
         es.push(Edit { dir: td, name: Buf::from_slice(t.last), was: old });
-        self.note(es, above.map(|a| (n, a)));
+        let moved: Buf<(NodeId, NodeId)> = Buf::new();
+        if let Some(a) = above { moved.push((n, a)) };
+        self.note(es, moved, false);
         self.unlink(td, t.last);
         self.take(fd, f.last);
-        self.enter(td, Buf::from_slice(t.last), n);
-        let now = self.now;
-        let r = self.rows.at_mut(n);
-        r.record.clear();
-        r.changed = now;
-        if let Dir { parent, .. } = &mut r.node { *parent = td };
+        self.moves(n, td, t.last);
         self.stamp(fd);
         self.stamp(td)
+    }
+
+    // Puts `n`, whose entry was taken out, under `name` in directory `d`.
+    fn moves(&mut self, n: NodeId, d: NodeId, name: &[u8]) with Alloc, Panic {
+        self.enter(d, Buf::from_slice(name), n);
+        self.touch(n);
+        if let Dir { parent, .. } = &mut self.rows.at_mut(n).node { *parent = d }
+    }
+
+    // Swaps two entries, each a directory, its path and the node it has.
+    fn exchange(&mut self, a: (NodeId, Path, NodeId), b: (NodeId, Path, NodeId)) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let ((ad, ap, an), (bd, bp, bn)) = (a, b);
+        let (moves, comes) = (self.is_dir(an), self.is_dir(bn));
+        if ap.slash && !moves || bp.slash && !comes { throw(ENOTDIR) };
+        // Neither goes beneath itself.
+        if moves && self.is_beneath(bd, an) || comes && self.is_beneath(ad, bn) { throw(EINVAL) };
+        if an == bn { return };
+        self.here(bn);
+        let es = edits(Edit { dir: ad, name: Buf::from_slice(ap.last), was: Some(an) });
+        es.push(Edit { dir: bd, name: Buf::from_slice(bp.last), was: Some(bn) });
+        let moved: Buf<(NodeId, NodeId)> = Buf::new();
+        if moves { moved.push((an, ad)) };
+        if comes { moved.push((bn, bd)) };
+        self.note(es, moved, true);
+        self.take(ad, ap.last);
+        self.take(bd, bp.last);
+        self.moves(an, bd, bp.last);
+        self.moves(bn, ad, ap.last);
+        self.stamp(ad);
+        self.stamp(bd)
     }
 
     // Whether directory `d` is `top` or under it.
@@ -727,18 +851,18 @@ impl Tree {
 
     fn told(&self, n: NodeId) -> Stat with Panic {
         let r = self.rows.at(n);
-        let (allowed, links, size) = match &r.node {
+        let (links, size) = match &r.node {
             Dir { entries, .. } => {
                 let dirs = 0;
                 for e in entries { if self.is_dir(e.node) { dirs += 1 } };
-                (0o755, 2 + dirs, 0)
+                (if r.names == 0 { 0 } else { 2 + dirs }, 0)
             },
-            File(f) => (0o644, 1, f.bytes.len()),
-            Link(target) => (0o777, 1, target.len()),
+            File(f) => (r.names, f.bytes.len()),
+            Link(target) => (r.names, target.len()),
         };
         Stat {
-            mode: self.kind(n) << 12 | allowed,
-            links: if r.linked { links } else { 0 },
+            mode: self.kind(n) << 12 | r.mode,
+            links,
             ino: r.ino,
             size,
             // A read moves no time.
@@ -766,9 +890,25 @@ impl Tree {
         let Node::File(f) = &mut self.rows.at_mut(n).node else { return };
         let (len, before) = (from.len(), f.bytes.len());
         let old = Buf::from_slice(&f.bytes[off.min(before)..(off + len).min(before)]);
-        f.unsynced.push(Write { off, len, before, old, doomed: false, by });
+        f.unsynced.push(Write { off, len, to: None, before, old, doomed: false, by });
         put(&mut f.bytes, off, from);
         self.stamp(n)
+    }
+
+    // Cuts file `n` to `len` bytes, or grows it with zeros; whether its length changed.
+    pub fn resize(&mut self, n: NodeId, len: usize) -> Bool with Alloc, Panic, Throw<Refused> {
+        if FILE_MAX < len { throw(Refused::Memory) };
+        let by = self.by;
+        let Node::File(f) = &mut self.rows.at_mut(n).node else { return false };
+        let before = f.bytes.len();
+        if len != before {
+            let old = Buf::from_slice(&f.bytes[len.min(before)..]);
+            let off = len.min(before);
+            f.unsynced.push(Write { off, len: 0, to: Some(len), before, old, doomed: false, by });
+            f.bytes.resize(len, 0)
+        };
+        self.stamp(n);
+        len != before
     }
 
     // ── What is durable ──
@@ -828,12 +968,12 @@ impl Tree {
                 if let Some(n) = was { self.enter(dir, name, n) };
                 if now == was { continue };
                 if let Some(n) = now {
-                    self.rows.at_mut(n).linked = false;
+                    self.rows.at_mut(n).names -= 1;
                     lost.push(n)
                 };
-                if let Some(n) = was { self.rows.at_mut(n).linked = true }
+                if let Some(n) = was { self.rows.at_mut(n).names += 1 }
             };
-            if let Some((n, above)) = moved {
+            for &(n, above) in &moved {
                 if let Dir { parent, .. } = &mut self.rows.at_mut(n).node { *parent = above }
             }
         };
@@ -856,7 +996,7 @@ impl Tree {
 
     fn file_of(&self, who: i64) -> Option<NodeId> {
         for (n, r) in self.rows.enumerate() {
-            if !r.linked { continue };
+            if r.names == 0 { continue };
             let Node::File(f) = &r.node else { continue };
             if f.unsynced.iter().any(|w| who == -1 || w.by == who) { return Some(n) }
         };
@@ -952,7 +1092,10 @@ pub enum Fate: forget copy {
 pub enum What {
     // To a file that may be removed since.
     Write { off: usize, len: usize, path: Option<Buf<u8>> },
+    // Of a file's length, `len` bytes since.
+    Resize { len: usize, path: Option<Buf<u8>> },
     Rename(Buf<u8>, Buf<u8>),
+    Exchange(Buf<u8>, Buf<u8>),
     MakeDir(Buf<u8>),
     Make(Buf<u8>),
     Remove(Buf<u8>),
@@ -1001,8 +1144,9 @@ impl Tree {
             } else {
                 match how {
                     Lost => Fate::Goes,
-                    // Of one byte no half is left.
+                    // Of one byte no half is left, nor of a length.
                     Torn(Prefix) if Some(i) == last && w.len < 2 => Fate::Goes,
+                    Torn(_) if Some(i) == last && w.to.is_some() => Fate::Goes,
                     Torn(t) if Some(i) == last => Fate::Tears(t),
                     _ => Fate::Stays,
                 }
@@ -1031,7 +1175,11 @@ impl Tree {
     }
 
     fn wrote(&self, n: NodeId, w: &Write) -> What with Alloc, Panic {
-        What::Write { off: w.off, len: w.len, path: self.path_to(n) }
+        let path = self.path_to(n);
+        match w.to {
+            Some(len) => What::Resize { len, path },
+            None => What::Write { off: w.off, len: w.len, path },
+        }
     }
 
     fn change(&self, c: &Change) -> What with Alloc, Panic {
@@ -1039,7 +1187,8 @@ impl Tree {
         let path = self.path_in(e.dir, &e.name);
         if c.edits.len() == 2 {
             let to = &c.edits[1];
-            return What::Rename(path, self.path_in(to.dir, &to.name))
+            let to = self.path_in(to.dir, &to.name);
+            return if c.swaps { What::Exchange(path, to) } else { What::Rename(path, to) }
         };
         let now = self.entry(e.dir, &e.name);
         match (e.was, now) {
@@ -1155,8 +1304,8 @@ impl File {
         self.unsynced.clear()
     }
 
-    // In how many ways a crash leaves its writes, as `Crash::of` numbers them. A byte does not tear:
-    // torn, it is lost, which is an outcome of its own only where others are kept.
+    // In how many ways a crash leaves its writes, as `Crash::of` numbers them. A byte does not tear, nor
+    // does a length: torn, it is lost, which is an outcome of its own only where others are kept.
     fn ways(&self) -> i64 with Panic {
         let w = self.unsynced.iter().rfind(|w| !w.doomed) ?? return 1;
         if w.len <= 1 {
@@ -1182,10 +1331,11 @@ impl File {
         let bytes = &self.bytes;
         let off = 0;
         while off < disk.len() && off < bytes.len() && disk[off] == bytes[off] { off += 1 };
-        if off < bytes.len() {
+        if off < bytes.len() || off < disk.len() {
             self.unsynced.push(Write {
                 off,
                 len: bytes.len() - off,
+                to: None,
                 before: disk.len(),
                 old: Buf::from_slice(&disk[off..]),
                 doomed: true,
@@ -1232,13 +1382,14 @@ fn settle(bytes: &mut Buf<u8>, ws: &Buf<Write>, how: Crash) with Alloc, Panic {
                 Buf::from_slice(&bytes[w.off..w.off + w.len])
             },
         );
-        if !w.old.is_empty() { bytes[w.off..w.off + w.old.len()].copy_from_slice(&w.old) };
+        put(bytes, w.off, &w.old);
         bytes.truncate(w.before)
     };
     for i in from..ws.len() {
         let d = data.pop() ?? return;
-        if d.is_empty() { continue };
         let w = &ws[i];
+        if let Some(n) = w.to && whole(i) { bytes.resize(n, 0) };
+        if d.is_empty() { continue };
         let half = w.len / 2;
         match how {
             Torn(t) if Some(i) == last => {

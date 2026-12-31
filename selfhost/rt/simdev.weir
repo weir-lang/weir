@@ -10,8 +10,9 @@ use std::cmp::{DeriveEq, Eq};
 use std::deque::{Deque};
 use std::id::{DeriveId, Id, Table};
 use std::result::{catch};
-use rt::simfs::{Access, NodeId, Opened, Refused, Stat, Told, Tree};
-use rt::simfs::{EBADF, EINVAL, EIO, EISDIR, ENOSYS, ERANGE};
+use rt::names::{simulated};
+use rt::simfs::{Access, NodeId, Opened, Refused, Rename, Stat, Told, Tree};
+use rt::simfs::{EAGAIN, EBADF, EINVAL, EIO, EISDIR, ERANGE};
 
 const ESPIPE: Refused = Refused::Errno(29);
 const EPIPE: Refused = Refused::Errno(32);
@@ -68,6 +69,16 @@ impl Ip {
     fn own(self) -> Ip {
         if self is V4(_) { V4(0x7f00_0001) } else { V6(0, 1, 0) }
     }
+}
+
+// Writes the addresses of the host `name` into `to`, 24 bytes each; how many. The network's one host
+// is the program's, `localhost`.
+pub fn resolved(name: &[u8], to: &mut [u8]) -> usize with Alloc, Panic, Throw<Refused> {
+    let all = Buf::new();
+    if let Err(e) = simulated(name, &mut all) { throw(Refused::Errno(i64::from(e))) };
+    if to.len() / 24 < all.len() { throw(ERANGE) };
+    for ip in &all, at in 0usize.. { for &b in &ip.0, i in 0usize.. { to[at * 24 + i] = b } };
+    all.len()
 }
 
 pub struct Addr: forget copy {
@@ -377,6 +388,10 @@ struct OpenFile {
     node: NodeId,
     read: Bool,
     write: Bool,
+    // Whether each write through it goes at the file's end.
+    append: Bool,
+    // Its lock, as `op_lock` numbers one: none 0, shared 1, exclusive 2.
+    lock: i64,
     // Whether a write through it is not synced, which its close does.
     dirty: Bool,
     // The file's bytes as a mapping took them.
@@ -937,8 +952,7 @@ impl Sim {
         let dir = self.dir(dir);
         let how = Access::of(flags) ?? throw(EINVAL);
         if mode & !0o777 != 0 { throw(EINVAL) };
-        if mode != 0o644 { throw(ENOSYS) };
-        match self.tree.open(dir, path, how) {
+        match self.tree.open(dir, path, how, mode.wrap()) {
             Dir(n) => self.open_dir(n),
             File(n) => {
                 let snapshot = if how.map {
@@ -946,8 +960,8 @@ impl Sim {
                 } else {
                     Buf::new()
                 };
-                let Access { read, write, .. } = how;
-                let f = OpenFile { node: n, read, write, dirty: false, snapshot };
+                let Access { read, write, append, .. } = how;
+                let f = OpenFile { node: n, read, write, append, lock: 0, dirty: false, snapshot };
                 let owes = self.tree.owes(n);
                 self.add(Desc::File(f), owes)
             },
@@ -956,8 +970,7 @@ impl Sim {
 
     pub fn mkdir(&mut self, dir: Handle, path: &[u8], mode: i64) with Alloc, Panic, Throw<Refused> {
         if mode & !0o777 != 0 { throw(EINVAL) };
-        if mode != 0o755 { throw(ENOSYS) };
-        self.tree.mkdir(self.dir(dir), path)
+        self.tree.mkdir(self.dir(dir), path, mode.wrap())
     }
 
     pub fn remove(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
@@ -969,9 +982,51 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        if !(how is 0 | 1 | 2) { throw(EINVAL) };
-        if how != 0 { throw(ENOSYS) };
-        self.tree.rename(self.dir(dir), from, to)
+        let how = Rename::of(how) ?? throw(EINVAL);
+        self.tree.rename(self.dir(dir), from, to, how)
+    }
+
+    pub fn link(&mut self, dir: Handle, from: &[u8], to: &[u8]) with Alloc, Panic, Throw<Refused> {
+        self.tree.link(self.dir(dir), from, to)
+    }
+
+    // Makes `fd`'s file `len` bytes long. `reserve` is checked and no more: the tree has no blocks.
+    pub fn set_size(&mut self, fd: Handle, len: usize, reserve: i64) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !is_offset(len) || !(reserve is 0 | 1) { throw(EINVAL) };
+        let n = match self.desc(fd) {
+            Some(File(f)) if f.write => f.node,
+            None => throw(NOT_OPEN),
+            _ => throw(EINVAL),
+        };
+        if self.tree.resize(n, len) && let File(f) = &mut self.rows.at_mut(fd).desc {
+            f.dirty = true
+        }
+    }
+
+    // Gives `fd` the lock `how` of its file in place of the one it has, which it loses too where another
+    // descriptor's refuses it, as Linux's `flock` does.
+    pub fn lock(&mut self, fd: Handle, how: i64) with Panic, Throw<Refused> {
+        if !(0 <= how <= 2) { throw(EINVAL) };
+        let n = match self.desc(fd) {
+            Some(File(f)) => f.node,
+            Some(Dir(_)) => throw(EISDIR),
+            None => throw(NOT_OPEN),
+            _ => throw(EINVAL),
+        };
+        let refused = false;
+        for other in self.rows.ids() {
+            if other == fd { continue };
+            if let File(f) = &self.rows.at(other).desc && f.node == n {
+                // Two locks go together where neither is exclusive.
+                refused |= f.lock != 0 && how != 0 && 2 < f.lock + how
+            }
+        };
+        if let File(f) = &mut self.rows.at_mut(fd).desc { f.lock = if refused { 0 } else { how } };
+        if refused { throw(EAGAIN) }
     }
 
     pub fn symlink(&mut self, dir: Handle, target: &[u8], path: &[u8]) with
@@ -1077,7 +1132,12 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        self.tree.write(self.at(fd, off, from.len(), true), off, from);
+        let n = self.at(fd, off, from.len(), true);
+        let off = match self.desc(fd) {
+            Some(File(f)) if f.append => self.tree.bytes(n).len(),
+            _ => off,
+        };
+        self.tree.write(n, off, from);
         if !from.is_empty() && let File(f) = &mut self.rows.at_mut(fd).desc { f.dirty = true };
         from.len()
     }

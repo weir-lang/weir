@@ -3606,9 +3606,9 @@ fn ipv6_real_backends() {
     run_real_backends(&bin, None, &[], 3, "outcome: value 0\ntrace: \n");
 }
 
-/// A wait's `until` (R-Device clause 10), a shared port, a socket's options and datagrams on the real
-/// backends, by blocking calls and in flight: what the simulated device answers for the same programs, which
-/// end in no order of the clock's.
+/// A wait's `until` (R-Device clause 10), a shared port, a socket's options, the look-up of a name and
+/// datagrams on the real backends, by blocking calls and in flight: what the simulated device answers
+/// for the same programs, which end in no order of the clock's.
 #[test]
 fn until_real_backends() {
     for (src, want) in [
@@ -3629,6 +3629,14 @@ fn until_real_backends() {
             "outcome: value 0\ntrace: \n",
         ),
         (
+            include_str!("corpus/accept/A-io-listen-domain.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-resolve.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
             include_str!("corpus/accept/A-io-udp.w"),
             "outcome: value 0\ntrace: \n",
         ),
@@ -3643,6 +3651,14 @@ fn until_real_backends() {
     ] {
         run_real_backends(&Bin::build(src, O2), None, &[], 3, want);
     }
+}
+
+/// A send to a peer that reads nothing ends at its deadline, and what was sent before it arrives
+/// (`tests/native/send_until.w`). A simulated connection is never full, so on real devices alone.
+#[test]
+fn a_full_send_ends_at_its_deadline() {
+    let bin = Bin::build(include_str!("native/send_until.w"), O2);
+    run_real_backends(&bin, None, &[], 2, "outcome: value 2\ntrace: \n");
 }
 
 /// Deadlines raced with what they wait for (`tests/native/until_race.w`): no byte and no connection

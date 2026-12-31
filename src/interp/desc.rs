@@ -6,12 +6,12 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use super::files::ENOENT;
 use super::*;
 
 /// The errnos the device answers with, as Linux numbers them.
 pub(super) const EIO: i64 = 5;
 pub(super) const EINVAL: i64 = 22;
-pub(super) const ENOSYS: i64 = 38;
 pub(super) const ESPIPE: i64 = 29;
 pub(super) const EPIPE: i64 = 32;
 pub(super) const EADDRINUSE: i64 = 98;
@@ -53,6 +53,24 @@ pub(super) struct SockAddr {
     /// An IPv6 link-local address's scope id; 0 for any other, whose scope Linux does not look at.
     scope: u32,
     pub(super) port: u16,
+}
+
+/// The addresses `op_resolve` finds for `name` on the simulated network, whose one host is the
+/// program's: an address as text is its own, and `localhost` and the names under it (RFC 6761) are
+/// the host's two. A NUL is `EINVAL`, any other name `ENOENT`.
+pub(super) fn resolved(name: &[u8]) -> Result<Vec<IpAddr>, i64> {
+    if name.contains(&0) {
+        return Err(EINVAL);
+    }
+    let name = String::from_utf8_lossy(name);
+    if let Ok(ip) = name.parse() {
+        return Ok(vec![ip]);
+    }
+    let name = name.strip_suffix('.').unwrap_or(&name).to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        return Ok(vec![Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()]);
+    }
+    Err(ENOENT)
 }
 
 impl SockAddr {
@@ -104,6 +122,15 @@ impl SockAddr {
             }
         };
         (rec, len)
+    }
+
+    /// The host at `ip`, at no port.
+    pub(super) fn host(ip: IpAddr) -> SockAddr {
+        SockAddr {
+            ip,
+            scope: 0,
+            port: 0,
+        }
     }
 
     /// The same address at `port`.
@@ -776,6 +803,21 @@ impl Clone for FileRef {
     }
 }
 
+/// The lock an open file description holds of its file (`op_lock`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lock {
+    None,
+    Shared,
+    Exclusive,
+}
+
+impl Lock {
+    /// Whether two descriptions may hold the two at once.
+    pub(super) fn beside(self, other: Lock) -> bool {
+        self == Lock::None || other == Lock::None || self == other && self == Lock::Shared
+    }
+}
+
 /// An open file description (`op_openat`): its file, the access it was opened for, and its
 /// sync state, which the file ops (files.rs, files/disk.rs) read and set.
 #[derive(Clone)]
@@ -783,6 +825,10 @@ pub(super) struct OpenFile {
     pub(super) file: FileRef,
     pub(super) read: bool,
     pub(super) write: bool,
+    /// Each write through it goes at the file's end.
+    pub(super) append: bool,
+    /// Its lock of a simulated file; the host keeps a host file's.
+    pub(super) lock: Lock,
     /// A write through it completed since its last successful sync: what its close brings to
     /// the device first (decision 4508).
     pub(super) dirty: bool,

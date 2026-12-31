@@ -1366,6 +1366,8 @@ impl<S: Source> Gen<S> {
             c.line("tail op readlink(name: &Slice u8, b: &mut Slice u8) -> Result<usize, Int>;");
             c.line("tail op list(b: &mut Slice u8) -> Result<usize, Int>;");
             c.line("tail op shut(c: &Fd, how: Int) -> Result<Unit, Int>;");
+            c.line("tail op size(c: &Fd, n: usize, how: Int) -> Result<Unit, Int>;");
+            c.line("tail op lock(c: &Fd, how: Int) -> Result<Unit, Int>;");
             c.line("tail op name(c: &Fd, b: &mut Slice u8) -> Result<usize, Int>;");
         }
         c.line("tail op spawn(f: held fn() -> Unit) -> Unit;");
@@ -1415,13 +1417,22 @@ impl<S: Source> Gen<S> {
             // Each reads the shared directory and path fields for the call alone (R-Sys clause 3).
             c.line("tail stat(follow: Int, b: &mut Slice u8) { sys_run[sy](op_statat(self.d, self.p, follow, b)) }");
             c.line("tail fstat(c: &Fd, b: &mut Slice u8) { sys_run[sy](op_fstat(c, b)) }");
-            c.line(
-                "tail link(name: &Slice u8) { sys_run[sy](op_symlinkat(self.d, self.p, name)) }",
-            );
+            // The program's file under `name` too: by a link, as a second name, moved or swapped.
+            let named = self.pick(&[
+                "op_symlinkat(self.d, self.p, name)",
+                "op_linkat(self.d, self.p, name)",
+                "op_renameat(self.d, self.p, name, 1)",
+                "op_renameat(self.d, self.p, name, 2)",
+            ]);
+            c.line(&format!(
+                "tail link(name: &Slice u8) {{ sys_run[sy]({named}) }}"
+            ));
             c.line("tail readlink(name: &Slice u8, b: &mut Slice u8) { sys_run[sy](op_readlinkat(self.d, name, b)) }");
             c.line("tail list(b: &mut Slice u8) { sys_run[sy](op_list(self.d, b, 0usize)) }");
             // On a directory both answer `ENOTSOCK`; A-net-shutdown-sim runs them on a connection.
             c.line("tail shut(c: &Fd, how: Int) { sys_run[sy](op_shutdown(c, how)) }");
+            c.line("tail size(c: &Fd, n: usize, how: Int) { sys_run[sy](op_set_size(c, n, how)) }");
+            c.line("tail lock(c: &Fd, how: Int) { sys_run[sy](op_lock(c, how)) }");
             c.line("tail name(c: &Fd, b: &mut Slice u8) { sys_run[sy](op_sockname(c, 0, b)) }");
         }
         c.line("tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }");
@@ -1503,6 +1514,15 @@ impl<S: Source> Gen<S> {
                 "let {x} = {}(&got, code({q}), SeqCst);",
                 self.got_op
             ));
+            if meta {
+                // Of another length and locked, each a code; the lock goes with the descriptor.
+                let (y, n) = (self.fresh("y"), self.pick(&[0, 1, 3]));
+                let (reserve, how) = (self.pick(&[0, 1]), self.pick(&[0, 1, 2]));
+                c.line(&format!(
+                    "let {y} = {}(&got, match ex.size(&{fd}, {n}usize, {reserve}) {{ Ok(u) => 0, Err(e) => e }} +% match ex.lock(&{fd}, {how}) {{ Ok(u) => 0, Err(e) => e }}, SeqCst);",
+                    self.got_op
+                ));
+            }
             self.close_all(&mut c, &owned);
             c.line("()");
             c.close("},");

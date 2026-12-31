@@ -3,10 +3,13 @@
 #ifndef WEIR_RT_DEV_H
 #define WEIR_RT_DEV_H
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
 
 /* Workers in the pool. A thread takes one (weir_dev_attach) before it first submits or waits. */
 #define WEIR_DEV_MAX_WORKERS 256
@@ -368,6 +371,54 @@ static inline int weir_dev_addr_write(void *buf, uint64_t cap, const WeirDevAddr
   return 0;
 }
 
+/* Writes the `n` addresses at `a` into `buf`, WEIR_DEV_ADDR_LEN_V6 bytes each, zeros after a shorter
+ * record: 0, or ERANGE when `cap` bytes are short of them. */
+static inline int weir_dev_addrs_write(void *buf, uint64_t cap, const WeirDevAddr *a, int n) {
+  if (cap / WEIR_DEV_ADDR_LEN_V6 < (uint64_t)n) return ERANGE;
+  memset(buf, 0, (uint64_t)n * WEIR_DEV_ADDR_LEN_V6);
+  for (int i = 0; i < n; i++)
+    weir_dev_addr_write((uint8_t *)buf + i * WEIR_DEV_ADDR_LEN_V6, WEIR_DEV_ADDR_LEN_V6, &a[i]);
+  return 0;
+}
+
+/* RESOLVE of a `name` that no table and no server is asked for: 1 for an address as text, now `*a`,
+ * port 0; -EINVAL for one with a NUL in it; -ENOENT for one that is no such text and yet looks like
+ * one, by a colon or a number at its end; and 0 for a name to look up. */
+static inline int weir_dev_numeric(const char *name, uint64_t len, WeirDevAddr *a) {
+  if (memchr(name, 0, len)) return -EINVAL;
+  memset(a, 0, sizeof *a);
+  char text[46]; /* the longest address and its NUL */
+  if (len < sizeof text) {
+    memcpy(text, name, len);
+    text[len] = 0;
+    a->family = WEIR_DEV_ADDR_IPV4;
+    if (inet_pton(AF_INET, text, a->ip) == 1) return 1;
+    a->family = WEIR_DEV_ADDR_IPV6;
+    if (inet_pton(AF_INET6, text, a->ip) == 1) return 1;
+  }
+  uint64_t end = len && name[len - 1] == '.' ? len - 1 : len, at = end;
+  while (at && name[at - 1] != '.') at--;
+  int hex = end - at >= 2 && name[at] == '0' && name[at + 1] == 'x';
+  int number = at < end;
+  for (uint64_t i = at + (hex ? 2 : 0); i < end; i++) {
+    char c = name[i], l = (char)(c | 0x20);
+    number &= (c >= '0' && c <= '9') || (hex && l >= 'a' && l <= 'f');
+  }
+  return !len || number || memchr(name, ':', len) ? -ENOENT : 0;
+}
+
+/* The addresses `a` of a `name` that is the host's own, `localhost` or one under it, which no server
+ * is asked for (RFC 6761 6.3): how many, 0 for any other name. */
+static inline int weir_dev_localhost(const char *name, uint64_t len, WeirDevAddr a[2]) {
+  static const char own[] = "localhost";
+  const uint64_t n = sizeof own - 1;
+  if (len && name[len - 1] == '.') len--;
+  if (len < n || strncasecmp(name + len - n, own, n) != 0 || (len > n && name[len - n - 1] != '.')) return 0;
+  a[0] = (WeirDevAddr){.family = WEIR_DEV_ADDR_IPV6, .ip = {[15] = 1}};
+  a[1] = (WeirDevAddr){.family = WEIR_DEV_ADDR_IPV4, .ip = {127, 0, 0, 1}};
+  return 2;
+}
+
 /* Whether `a` is its family's address of no host, `0.0.0.0` or `::`: every address of the host to
  * a socket bound there, the host itself to what is sent there. */
 static inline int weir_dev_addr_any(const WeirDevAddr *a) {
@@ -438,19 +489,15 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
     err = weir_dev_addr_read(buf, len, &addr);
     return err || addr.port == 0 ? EINVAL : 0;
   case WEIR_DEV_OPENAT:
-    if (!weir_dev_open_flags_ok(x) || (y & ~(int64_t)WEIR_DEV_MODES)) return EINVAL;
-    return x & (WEIR_DEV_O_APPEND | WEIR_DEV_O_NOFOLLOW) || y != 0644 ? ENOSYS : 0;
+    return !weir_dev_open_flags_ok(x) || (y & ~(int64_t)WEIR_DEV_MODES) ? EINVAL : 0;
   case WEIR_DEV_MKDIRAT:
-    if (x & ~(int64_t)WEIR_DEV_MODES) return EINVAL;
-    return x != 0755 ? ENOSYS : 0;
+    return x & ~(int64_t)WEIR_DEV_MODES ? EINVAL : 0;
   case WEIR_DEV_RENAMEAT:
-    if (x < WEIR_DEV_RENAME_REPLACE || x > WEIR_DEV_RENAME_EXCHANGE) return EINVAL;
-    return x ? ENOSYS : 0;
-  case WEIR_DEV_LINKAT:
+    return x < WEIR_DEV_RENAME_REPLACE || x > WEIR_DEV_RENAME_EXCHANGE ? EINVAL : 0;
   case WEIR_DEV_SET_SIZE:
+    return x < 0 || y < 0 || y > 1 ? EINVAL : 0;
   case WEIR_DEV_LOCK:
-  case WEIR_DEV_RESOLVE:
-    return ENOSYS;
+    return x < WEIR_DEV_LOCK_NONE || x > WEIR_DEV_LOCK_EXCLUSIVE ? EINVAL : 0;
   case WEIR_DEV_BIND:
     err = weir_dev_addr_read(buf, len, &addr);
     return err || (x & ~(int64_t)WEIR_DEV_SHARE_PORT) ? EINVAL : 0;

@@ -1,0 +1,249 @@
+// The messages of a name server, well built and not, and the tables of the system.
+use std::buf::{Buf};
+use std::rand::{Xoshiro, XoshiroRandom, below, index};
+use std::test::{assert_eq};
+use rt::names::{A, AAAA, Ip, NOENT, Told, configured, listed, numeric, question, read, simulated, told, word};
+
+const NAME: &[u8] = b"www.example.org";
+
+// The answer `m` to the question for `name`, with the head's bits `bits` and `count` records of
+// `records`.
+fn answer(kind: u16, bits: u16, count: u16, records: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let m = question(NAME, kind, 0x1234).unwrap();
+    store_be(&mut m[..], 2, bits);
+    store_be(&mut m[..], 6, count);
+    m.extend_from_slice(records);
+    m
+}
+
+// The bits of a plain answer.
+const PLAIN: u16 = 0x8180;
+
+// What it tells: how many addresses, or below 0 which other thing.
+fn of(m: &[u8], kind: u16) -> i64 with Alloc {
+    match told(m, NAME, kind, 0x1234) {
+        Other => -1,
+        Cut => -2,
+        Failed => -3,
+        Unknown => -4,
+        Found(all) => all.len().wrap(),
+    }
+}
+
+fn a(kind: u16, bits: u16, count: u16, records: &[u8]) -> i64 with Alloc, Panic {
+    of(&answer(kind, bits, count, records), kind)
+}
+
+// The question starts at 12 and its name takes 17 bytes, so the first record is at 33.
+const ONE: &[u8] = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01";
+
+#[test]
+fn an_answer_holds_the_addresses_of_the_name() with Alloc, Panic {
+    let m = answer(A, PLAIN, 1, ONE);
+    let Found(all) = told(&m, b"WWW.example.ORG", A, 0x1234) else { panic("no answer") };
+    assert_eq(all.len(), 1);
+    let want = b"\x04\x00\x00\x00\xc0\x00\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    assert_eq(&all[0].0[..] == want, true);
+    // One of another name, or another family, counts for nothing.
+    let other = b"\x03foo\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x09";
+    assert_eq(a(A, PLAIN, 1, other), 0);
+    assert_eq(a(AAAA, PLAIN, 1, ONE), 0);
+    assert_eq(a(A, PLAIN, 0, b""), 0);
+    let six = b"\xc0\x0c\x00\x1c\x00\x01\x00\x00\x00\x3c\x00\x10\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07";
+    assert_eq(a(AAAA, PLAIN, 1, six), 1)
+}
+
+#[test]
+fn an_alias_leads_on_and_round_no_further() with Alloc, Panic {
+    // www.example.org is an alias of `b`, at 45, which has the address.
+    let on = b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x03\x01b\x00\x01B\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x01";
+    assert_eq(a(A, PLAIN, 2, on), 1);
+    // Of itself.
+    let round = b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x02\xc0\x0c";
+    assert_eq(a(A, PLAIN, 1, round), -3);
+    // Of a name whose text ends before its record does.
+    let long = b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x04\x01b\x00\x00";
+    assert_eq(a(A, PLAIN, 1, long), -3)
+}
+
+#[test]
+fn what_answers_another_question_is_no_answer() with Alloc, Panic {
+    let m = answer(A, PLAIN, 1, ONE);
+    assert_eq(of(&m, A), 1);
+    assert_eq(of(&m, AAAA), -1);
+    let is = |at: usize, v: u8| {
+        let m = answer(A, PLAIN, 1, ONE);
+        m[at] = v;
+        of(&m, A)
+    };
+    // The number, a question rather than an answer, another sort, two questions, another name, class.
+    assert_eq(is(1, 0x35), -1);
+    assert_eq(is(2, 0x01), -1);
+    assert_eq(is(2, 0x91), -1);
+    assert_eq(is(5, 2), -1);
+    assert_eq(is(13, b'x'), -1);
+    assert_eq(is(32, 3), -1);
+    for n in 0..33usize { assert_eq(of(&m[..n], A), -1) }
+}
+
+#[test]
+fn what_is_not_well_built_tells_nothing() with Alloc, Panic {
+    // More records than there are, a record past the end, an address of three octets.
+    assert_eq(a(A, PLAIN, 2, ONE), -3);
+    assert_eq(a(A, PLAIN, 65535, ONE), -3);
+    assert_eq(
+        a(A, PLAIN, 1, b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\xff\xff\xc0\x00\x02\x01"),
+        -3,
+    );
+    assert_eq(a(A, PLAIN, 1, b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x03\xc0\x00\x02"), -3);
+    // Names that point at themselves, forward, past the end, and by the two bits no name has.
+    for p in [b"\xc0\x21", b"\xc0\x22", b"\xff\xff", b"\x80\x0c"] {
+        let r: Buf<u8> = Buf::from_slice(p);
+        r.extend_from_slice(&ONE[2..]);
+        assert_eq(a(A, PLAIN, 1, &r), -3)
+    };
+    // A label with a dot in it is no two labels.
+    let m = answer(A, PLAIN, 1, ONE);
+    m[16] = b'.';
+    assert_eq(of(&m, A), -1)
+}
+
+#[test]
+fn the_head_says_what_became_of_it() with Alloc, Panic {
+    assert_eq(a(A, 0x8380, 1, ONE), -2);
+    assert_eq(a(A, 0x8183, 0, b""), -4);
+    assert_eq(a(A, 0x8182, 0, b""), -3);
+    assert_eq(a(A, 0x8185, 0, b""), -3)
+}
+
+// Whatever a server sends, it is read within its bounds, which the native build halts past.
+#[test]
+fn anything_at_all_is_read() with Alloc, Panic {
+    with XoshiroRandom(Xoshiro::seed(7));
+    let on = b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x03\x01b\x00\xc0\x2d\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x01";
+    assert_eq(a(A, PLAIN, 2, on), 1);
+    let found = 0;
+    for _ in 0..20000 {
+        let m = answer(A, PLAIN, 2, on);
+        for _ in 0..below(4) { m[index(m.len()).unwrap()] = below(256).wrap() };
+        if below(4) == 0 { m.truncate(index(m.len()).unwrap()) };
+        if of(&m, A) > 0 { found += 1 }
+    };
+    assert_eq(found > 1000, true)
+}
+
+#[test]
+fn a_question_holds_a_name_that_a_host_may_have() with Alloc, Panic {
+    let q = question(b"a.bc", AAAA, 0x0102).unwrap();
+    assert_eq(
+        &q[..] == b"\x01\x02\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x02bc\x00\x00\x1c\x00\x01",
+        true,
+    );
+    assert_eq(word(&q, 12), Some(0x0161));
+    assert_eq(word(&q, q.len() - 1), None);
+    assert_eq(question(b"", A, 0) is None, true);
+    assert_eq(question(b"a..b", A, 0) is None, true);
+    assert_eq(question(b".a", A, 0) is None, true);
+    let long = [b'a'; 64];
+    assert_eq(question(&long, A, 0) is None, true);
+    assert_eq(question(&long[..63], A, 0) is Some(_), true)
+}
+
+fn text(ip: &[u8]) -> Str {
+    match read(ip) {
+        None => "no",
+        Some(r) => if r.0[0] == 4 { "4" } else { "6" },
+    }
+}
+
+#[test]
+fn an_address_is_read_as_the_kernel_writes_it() with Free, Panic {
+    for t in [&b"0.0.0.0"[..], b"255.255.255.255", b"10.0.0.1"] { assert_eq(text(t) == "4", true) };
+    for t in [
+        &b"::"[..],
+        b"::1",
+        b"1::",
+        b"1:2:3:4:5:6:7:8",
+        b"1::8",
+        b"::ffff:1.2.3.4",
+        b"a:B:c:D:e:F:0:9",
+    ] { assert_eq(text(t) == "6", true) };
+    for t in [
+        &b""[..],
+        b"1",
+        b"1.2.3",
+        b"1.2.3.4.5",
+        b"01.2.3.4",
+        b"1.2.3.256",
+        b"1.2.3.",
+        b"1.2.3.4 ",
+    ] { assert_eq(text(t) == "no", true) };
+    for t in [
+        &b":"[..],
+        b":::",
+        b"1:2",
+        b"1::2::3",
+        b"1:2:3:4:5:6:7:8:9",
+        b"12345::",
+        b"1:2:3:4:5:6:7:8::",
+        b"::1%lo",
+        b"1:",
+        b":1",
+        b"g::",
+        b"1:2:3:4:5:6:7:1.2.3.4",
+    ] { assert_eq(text(t) == "no", true) };
+    let Some(Ip(r)) = read(b"2001:db8::c000:221") else { panic("no address") };
+    assert_eq(
+        &r[4..20] == b"\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x21",
+        true,
+    )
+}
+
+#[test]
+fn a_number_at_the_end_is_no_name() with Alloc, Panic {
+    let is = |name: &[u8]| {
+        let to: Buf<Ip> = Buf::new();
+        match numeric(name, &mut to) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(e) => 0 - e,
+        }
+    };
+    assert_eq(is(b"::1"), 1);
+    assert_eq(is(b"a.b"), 0);
+    assert_eq(is(b"a.b."), 0);
+    assert_eq(is(b"a.1b"), 0);
+    for name in [&b""[..], b"1", b"a.1", b"1.2.3.4.", b"0x1f", b"a:b"] {
+        assert_eq(is(name), 0 - NOENT)
+    };
+    assert_eq(is(b"a\0"), -22);
+    let to: Buf<Ip> = Buf::new();
+    assert_eq(simulated(b"x.LocalHost.", &mut to), Ok(()));
+    assert_eq(to.len(), 2);
+    assert_eq(simulated(b"xlocalhost", &mut to), Err(NOENT))
+}
+
+#[test]
+fn the_tables_are_read_past_what_they_do_not_say() with Alloc, Panic {
+    let hosts = b"# 1.1.1.1 box\n127.0.0.1\tlocalhost box # home\nnonsense box\n::1 localhost Box\n127.0.0.1 box\n10.0.0.2 other";
+    let to: Buf<Ip> = Buf::new();
+    listed(hosts, b"bOX", &mut to);
+    assert_eq(to.len(), 2);
+    listed(hosts, b"home", &mut to);
+    listed(hosts, b"10.0.0.2", &mut to);
+    assert_eq(to.len(), 2);
+
+    let c = configured(
+        b"; none\nnameserver 10.0.0.1\nnameserver ::1\nnameserver bad\nnameserver 10.0.0.2\nnameserver 10.0.0.3\ndomain a\nsearch B.c. d\noptions ndots:99 timeout:0 attempts:7 rotate",
+    );
+    assert_eq(c.servers.len(), 3);
+    assert_eq(c.search.len(), 2);
+    assert_eq(&c.search[0][..] == b"b.c", true);
+    assert_eq(c.dots, 15);
+    assert_eq(c.timeout, 1_000_000_000);
+    assert_eq(c.attempts, 5);
+    let bare = configured(b"");
+    assert_eq(bare.servers.len(), 1);
+    assert_eq(bare.dots, 1);
+    assert_eq(bare.attempts, 2)
+}
