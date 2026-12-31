@@ -8,6 +8,7 @@
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
+use check::carry;
 use check::carry::{NOTHING};
 use check::numbers::{Carry, Plain, Way};
 use check::cx::{CapId, Cx, Kept, LocalId, Self_, Source};
@@ -47,6 +48,8 @@ pub enum Hold: forget copy {
     Callback(u32),
     // What the fields of the handler, or of the struct its glue ends, borrow.
     Fields,
+    // The backing of the owner that field `.0` of the handler holds, where the program is published.
+    Backing(u32),
     // What an abort to the `with` of capability parameter `.0` carries: what that `with` answers.
     Aborts(u32),
     // What the aborts of callback parameter `.0` carry.
@@ -2413,7 +2416,8 @@ fn storage(cx: &mut Cx, n: Node, out: &mut Holding) with Alloc, Panic {
                 for k in 0..cx.prog.handler(h).fields.count() {
                     let p = rows(&cx.prog.params, cx.prog.handler(h).fields)[k];
                     out.now.part = p.name;
-                    typed(cx, p.ty, out)
+                    typed(cx, p.ty, out);
+                    backing(cx, p.ty, k, out)
                 }
             };
             out.now.part = NO_PART;
@@ -2518,7 +2522,7 @@ fn finishes(cx: &mut Cx, f: &Follow, s: &Nodes, i: InstId, m: &Moves, out: &mut 
         out.now.part = p.name;
         typed(cx, t, out);
         out.now.part = NO_PART;
-        if cx.borrows(t) { storages(cx, s, Node::Inst(i), out) }
+        if cx.borrows(t) { for &n in &s.borrowed_by(cx, i) { storage(cx, n, out) } }
     };
     let caps = Buf::from_slice(row::supplies_of(cx, f.given_to(cx.here.row, c)));
     let used: Buf<Option<u32>> = Buf::new();
@@ -2550,6 +2554,11 @@ fn finishes(cx: &mut Cx, f: &Follow, s: &Nodes, i: InstId, m: &Moves, out: &mut 
     }
 }
 
+// Field `k` of the handler, of type `t`, is held: so is the backing of an owner there.
+fn backing(cx: &mut Cx, t: TyId, k: usize, out: &mut Holding) with Alloc, Panic {
+    if cx.publishes && carry::carries(cx, t).held { out.add(Hold::Backing(origin::number(k))) }
+}
+
 // A field of the state that later code of the clause names.
 fn field(cx: &mut Cx, f: Name, out: &mut Holding) with Alloc, Panic {
     let Self_::State(h, _) = cx.here.self_ else { return };
@@ -2560,6 +2569,7 @@ fn field(cx: &mut Cx, f: Name, out: &mut Holding) with Alloc, Panic {
         out.now.part = f;
         typed(cx, p.ty, out);
         out.now.part = NO_PART;
+        backing(cx, p.ty, k, out);
         if cx.borrows(p.ty) { out.add(Hold::Fields) }
     }
 }
