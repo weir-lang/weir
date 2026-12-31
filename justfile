@@ -569,7 +569,7 @@ land-reads *suites:
 # may run in a worktree; no landing waits for it. `check`, every
 # route matrix whole (`check` ran their samples), mutants
 # on everything changed since `base`, and the long sweeps and fuzzer runs. The sweeps start
-# after the seeds `check` ran (generator 0..6599, native 0..999); the fuzzer's 10 minutes are
+# after the seeds `check` ran (generator 0..6599, native 0..999); the fuzzers' 15 minutes are
 # wall clock and reach far past `check`'s fixed set, so new findings belong here. They run on
 # `seed`, fresh from /dev/urandom unless given, printed at the start and beside the fuzzer's
 # result (`just deep <base> <seed>` reruns it); it reaches that step only (the sweeps are fixed
@@ -625,7 +625,9 @@ _deep-steps logs base seed jobs="" *flags:
     step "mutants-owed" just mutants-owed "{{base}}" "{{jobs}}" --no-defer {{flags}}
     step "self-mutants" just self-mutants "{{jobs}}"
     step "gen 100000 6600" just gen 100000 6600
-    step "mutate 600 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate 600)" env WEIR_MUT_SEED=$seed just mutate 600
+    step "mutate 300 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate 300)" env WEIR_MUT_SEED=$seed just mutate 300
+    step "mutate-carriers 300 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate-carriers)" env WEIR_MUT_SEED=$seed just mutate-carriers 300
+    step "self-fuzz 300" just self-fuzz 300 --first $((seed % 1000000007 * 4096))
     step "fuzz-smoke" just fuzz-smoke
     step "playground-smoke" just playground-smoke
     # A lost wake of the native schedulers, by pauses at every lock and step of a nap.
@@ -714,6 +716,9 @@ background jobs="": _host-room
         echo "|---|---|---|---|"
         while IFS=$'\t' read -r name c secs log _; do echo "| $name | $c | $secs | $log |"; done <"$logs/steps.tsv"
         echo
+        # How near each checker is to no holes, to compare days by: mutants, findings, their classes.
+        while IFS=$'\t' read -r name _ _ log _; do sed -n "s/^carriers: /- ${name%% *}: &/p" "$log"; done <"$logs/steps.tsv"
+        echo
         echo "## Mutation survivors"
         echo
         if [ "$now" != "$head" ]; then
@@ -742,18 +747,23 @@ background jobs="": _host-room
         while IFS=$'\t' read -r name c secs log cmd; do
             [ "$c" != 0 ] && [ "$name" != mutants-owed ] && [ "$name" != self-mutants ] || continue
             found=1
-            case $name in check) mseed=1 mt="" ;; mutate*) mseed=$seed mt=" 600" ;; *) mseed="" ;; esac
+            case $name in
+                check) mseed=1 again=mutate-set ;;
+                mutate-carriers*) mseed=$seed again=mutate-carriers ;;
+                mutate*) mseed=$seed again="mutate 300" ;;
+                *) mseed="" ;;
+            esac
             if [ -n "$mseed" ] && grep -q '^FINDING ' "$log"; then
                 grep '^FINDING ' "$log" | while IFS= read -r l; do
                     i=$(sed -n 's/.*: mutant \([0-9]*\) .*/\1/p' <<<"$l")
-                    echo "- $name: \`$l\`; replay: \`WEIR_MUT_SEED=$mseed WEIR_MUT_REPLAY=$i just mutate$mt\`"
+                    echo "- $name: \`$l\`; replay: \`WEIR_MUT_SEED=$mseed WEIR_MUT_REPLAY=$i just $again\`"
                 done
             elif grep -q '^DRIFT ' "$log"; then
                 echo "- $name (exit $c): $(grep -c '^DRIFT ' "$log") files on which selfhost/ and the Rust implementation differ; replay: \`$cmd\` in a worktree at $short; log $log"
                 sed -n 's/^DRIFT /    /p' "$log"
             else
                 echo "- $name (exit $c): replay: \`$cmd\` in a worktree at $short; log $log"
-                grep -E '^FINDING |HOLE|FAILED|panicked' "$log" | head -n 10 | sed 's/^/    /'
+                grep -E '^FINDING |^// [0-9]+: |HOLE|FAILED|panicked' "$log" | head -n 100 | sed 's/^/    /'
             fi
         done <"$logs/steps.tsv"
         [ "$found" = 1 ] || echo "none."
@@ -839,6 +849,25 @@ mutate secs="30":
     set -uo pipefail
     if [ "{{secs}}" = 0 ]; then cargo test -q --test mutate; else WEIR_MUT_SECS={{secs}} cargo test -q --release --test mutate; fi 2>&1 | python3 scripts/metrics.py --fuzz-row -
     exit "${PIPESTATUS[0]}"
+
+# The same of the carriers alone (tests/mutator/carry.rs): a case that stops when run, a local or a
+# parameter of it put in a struct, an array, a `Buf` or the like, so that a rule may miss it. The
+# `carriers:` line, mutants, findings and their classes by seed and monitor, is the measure of how near
+# the checker is to no holes; `self-fuzz` prints the self-hosted one's.
+mutate-carriers secs="3600":
+    WEIR_MUT_OPS=carry-local,carry-param just mutate {{secs}}
+
+# The carriers of the checker written in Weir (selfhost/fuzz.weir), over the surface's cases; `flags`
+# are the fuzzer's (`target/self-fuzz/fuzz --help`): `--first` for other programs, `--show <n>` for one.
+self-fuzz secs="3600" *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    weir=target/selfhost/weir
+    if [ ! -x $weir ] || [ -n "$(find selfhost std -name '*.weir' -newer $weir -print -quit)" ]; then just bootstrap; fi
+    export WEIR_ROOT=$PWD
+    mkdir -p target/self-fuzz
+    WEIR_BACKEND=own $weir build --unchecked -O selfhost/fuzz.weir -o target/self-fuzz/fuzz
+    exec target/self-fuzz/fuzz --surface --carry --seconds {{secs}} {{flags}}
 
 # The commit gate's fixed mutant set: mutants 0..n of `seed` in release, about 2 min here. Mutant
 # `i` depends only on (seed, i), so every run judges the same mutants whatever the machine's

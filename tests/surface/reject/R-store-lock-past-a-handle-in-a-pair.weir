@@ -1,0 +1,38 @@
+// surface-only R-store-lock-past-a-handle-in-a-pair ❌ R-Store clause 3: a store under the lock of a mutex a trait op hands out of a `Ref<T>`, the handle in a pair (decision 17134)
+//~ ERROR R-Store @27
+//~ UNCHECKED violation object-liveness
+struct Leaf: destruct {
+    d: u8,
+} drop {
+    event("leaf")
+}
+
+struct Node: destruct {
+    peer: Option<&Leaf>,
+} drop {
+    if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } }
+}
+
+trait Lk {
+    fn lm(&self) -> &Mutex<Node>;
+}
+
+impl Lk for Mutex<Node> {
+    fn lm(&self) -> &Mutex<Node> {
+        self
+    }
+}
+
+fn gq<T: Lk>(o: (Ref<T>, Int), l: &Leaf) with Lock {
+    (*o.0).lm().with_lock(|p| {
+        p.peer = Some(l);
+    })
+}
+
+fn main() with Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    gq((o, 1), &*b);
+    destroy t
+}

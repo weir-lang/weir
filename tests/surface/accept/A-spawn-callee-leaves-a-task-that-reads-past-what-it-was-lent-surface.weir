@@ -1,0 +1,33 @@
+// surface-only A-spawn-callee-leaves-a-task-that-reads-past-what-it-was-lent-surface ✅ R-Spawn: a callee leaves a task that reads what a shared borrow in its parameter leads to, beside a read of that, and one whose `with` ends before the read (value ())
+// Control of R-spawn-callee-leaves-a-task-that-writes-past-what-it-was-lent-surface.
+//~ OUTCOME value ()
+use std::task::{Fork, Pool, Scope, Tasks};
+struct P { v: Int }
+struct R { p: &P, k: Int }
+struct W { p: &mut P, k: Int }
+fn leave(x: &mut R) with Fork {
+    fork(|| {
+        x.k = x.p.v
+    })
+}
+fn write(x: &mut W) with Fork {
+    fork(|| {
+        x.p.v = 5
+    })
+}
+fn both() with Tasks {
+    let (s, u) = (P { v: 0 }, P { v: 0 });
+    let r = R { p: &s, k: 1 };
+    let w = W { p: &mut u, k: 1 };
+    with Scope(open()) {
+        leave(&mut r);
+        write(&mut w);
+        let _z = s.v;
+    };
+    let _z = u.v;
+}
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| both())
+    }
+}

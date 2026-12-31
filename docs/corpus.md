@@ -3636,6 +3636,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-spawn-task-reads-what-a-mutex-came-to-hold** ❌ R-Spawn: a task reads past a borrow that the code stored in a mutex, and the code writes there (decision 16993)
 
+**R-unused-cap-beside-anothers-glue** ❌ R-UnusedCap: the `Free` of a function that destroys a value whose glue takes a `Tick` alone is unused, whatever the glue of another type takes (R-UnusedCap clause 2, decision 17144; found by the fuzzer)
+
 **A-with-tail-returns-queue** ✅ `handler T for P { tail a() { event("a") } }`; `let q = with h = T { let q: Queue[Int, once] = queue(); h.a(); q }; drop_empty(q); 1`
 
 #### K.18 Mutation pass over the executor (decisions 131-138): checker
@@ -5521,6 +5523,12 @@ A write in a `par` branch is compared with what the branches share by the storag
 **R-par-branch-alias-callee** ❌ R-Par: a `par` branch hands a callee its own local bound to the shared `&mut`; the callee writes through it
 
 **R-par-branch-alias-shared-mut** ❌ R-Par: a `par` branch binds the `&mut` the branches share to a local of its own and writes through that
+
+**R-par-branch-ends-what-its-drop-writes** ❌ R-Par: a branch of a `par` destroys a value whose `drop` writes by an `&mut` that the branches share, another reads the place
+
+**R-par-branch-writes-by-a-value-made-there** ❌ R-Par: the branches of a `par` write what they share by a struct made of its `&mut` and handed to a callee, and under the lock of a mutex made of it, there and in a callee
+
+**A-par-branch-writes-its-own-by-a-value-made-there** ✅ R-Par: the same in branches that each have the storage (value 0)
 
 **R-par-closure-literal-callee** ❌ R-Par: a closure literal a `par` branch hands to a callee writes through the shared `&mut` it captures
 
@@ -9993,6 +10001,8 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-migrate-callback-held-self-token** ❌ R-Migrate
 
+**R-migrate-callback-held-where-the-bound-migrates** ❌ R-Migrate: a function whose bound says `migrates` waits and then calls its callback, whose closure uses what its caller cannot let move
+
 **R-migrate-callee-holds-closure-given-token** ❌ R-Migrate: `both` holds its closure argument `c` across its call of `f`, which migrates; `c` captures `g`, whose handler was given `h`, and `h`'s `once` op takes an `Rc` (R-Migrate clauses 11 and 12, decision 13691)
 
 **A-migrate-closure-uncaptured-token** ✅ R-Migrate: R-migrate-callee-holds-closure-given-token's neighbour: the closure `both` holds names no token, so `h`, used before the call and in scope at the closure, is no capture of it (decision 13692)
@@ -11751,6 +11761,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-frozen-array-elem-relent-after-field-write** ❌ R-Loan: an element borrow of `a[1]` is read after a field of `a[0]` was written and `a` was lent again; the loan is of `a`, but the element read was never written
 
+**A-frozen-array-element-payload-beside-written-field** ✅ value 6: a `match` binds the payload of an array element's field `opt`, a call writes the element's field `count`, the payload is read
+
+**R-frozen-array-element-payload-written** ❌ R-Loan: a `match` binds the payload of an array element's field `opt`, a call writes that field, the payload is read
+
 **R-frozen-box-elem-reborrow-lends** ❌ R-Loan: a shared reborrow `&*e` of an element `&mut` into a boxed array, or into an array field of a boxed struct, is read after another element was written through a second `&mut`
 
 **R-frozen-box-field-written** ❌ R-Loan: a box's field written while a shared borrow of it is live; a box is no handle, so its contents are frozen
@@ -11776,6 +11790,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **R-frozen-home-moved-read-whole** ❌ R-Escape: a byte stored through a span of `h.s.b` after `h` moved to `g` under a shared borrow of `g`, then `(*w).s` copied whole; the store finds the span's home gone and stamps the objects that still hold the byte array in place
 
 **A-frozen-home-moved-written-before-borrow** ✅ value 7: R-frozen-home-moved-read-whole with the shared borrow of `g` taken after the store; the store stamps the objects that hold the byte array now, before the borrow
+
+**R-frozen-nested-array-field-written** ❌ R-Loan: `a = &(*f).y` of an element of an array that is an array's element, `(*f).y` written, `a` read
+
+**A-frozen-nested-array-sibling-field-written** ✅ value 2: `a = &(*f).y` of an element of an array that is an array's element, `(*f).x` written, `a` read: a write of another field is no write of what `a` freezes
 
 **A-frozen-pool-node-written** ✅ value 6: a shared borrow of the local holding a `Gen` handle, read through to the pool node after the node is written through the handle; a pool node past a handle is no frozen referent
 
@@ -14696,6 +14714,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 **A-shape-callee-beside-payload** ✅ R-ShapeStable clause 14: `set(x)` writes the `O` one payload binder borrows, behind a place a call returned, and the binder beside it, an `&mut Int`, stands: no `Int` lies in a shape of an `O`
 
 **A-shape-callee-other-type** ✅ R-ShapeStable clause 14: a callee handed an `&mut` of storage holding no borrow changes the shapes inside it alone: a borrow of the payload beside it, of a type that lies in no shape of it, stands, where a call's result says no path of either
+
+**A-shape-element-handed-to-a-callback** ✅ R-Disjoint clause 2 × R-ShapeStable: a callback handed an element of a list may change a variant behind the `&mut` it holds, not the element (decision 17131)
 
 **A-shape-fields-apart** ✅ R-ShapeStable clause 11: a borrow of a payload of one field stands while another field of the same storage is written, whole, through a box's own local, or by a callee through its `&mut`: a parameter, a local, a field two levels down
 
