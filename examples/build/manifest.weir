@@ -689,6 +689,7 @@ impl Manifest {
         while r.indented() {
             let word = r.name();
             r.equals();
+            if r.of(word) == b"dyndep" { wrong(word.lo, "`dyndep` is not known here") };
             let raw = r.value();
             let v = self.evaluate(r, raw, s);
             let k = self.keep(r.of(word));
@@ -719,6 +720,12 @@ impl Manifest {
                 throw(Wrong { at: raw.lo, word: raw.hi - raw.lo, why: "a second command makes" })
             }
         }
+        match &self.value(id, Deps)[..] {
+            b"" => (),
+            b"gcc" if self.is_set(id, Depfile) => (),
+            b"gcc" => wrong(name.lo, "its `deps` need a `depfile`"),
+            _ => wrong(name.lo, "its `deps` is not `gcc`"),
+        };
         room.word.clear();
         self.put_value(id, PoolName, &mut room.word);
         self.edges.at_mut(id).pool = self.pool_names.get_view(&room.word[..]).copied() ?? wrong(
@@ -998,7 +1005,7 @@ build ./d/../e: phony b
 
 #[test]
 fn a_mistake_is_shown_where_it_is() with Alloc, Loopback, Panic {
-    let cases: [(&[u8], &[u8]); 21] = [
+    let cases: [(&[u8], &[u8]); 24] = [
         (b"x 1\n", b"build.ninja:1:3: expected `=`\n    x 1\n      ^"),
         (b"\n# c\n  x = 1\n", b"3:1: indented, and no block is open"),
         (b"\tx = 1\n", b"1:1: a tab"),
@@ -1014,6 +1021,9 @@ fn a_mistake_is_shown_where_it_is() with Alloc, Loopback, Panic {
         (b"build a: phony\nbuild b a: phony\n", b"2:9: a second command makes `a`"),
         (b"build a: phony b : c\n", b"1:18: expected the end of the line"),
         (b"build a: phony\n  pool = p\n", b"1:10: its `pool` is none that was declared"),
+        (b"build a: phony\n  dyndep = d\n", b"2:3: `dyndep` is not known here"),
+        (b"rule r\n  command = c\n  deps = msvc\nbuild a: r\n", b"4:10: its `deps` is not `gcc`"),
+        (b"rule r\n  command = c\n  deps = gcc\nbuild a: r\n", b"4:10: its `deps` need a `depfile`"),
         (b"pool p\n", b"1:6: a pool needs a `depth`"),
         (b"pool p\n  depth = some\n", b"2:11: expected a number"),
         (b"pool p\n  depth = 1\npool p\n  depth = 2\n", b"3:6: a second pool `p`"),
