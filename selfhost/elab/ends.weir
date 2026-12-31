@@ -552,7 +552,11 @@ impl Ends {
         Panic,
     {
         self.caps_targets(cx, cs, out);
-        let Callee::Local(n) = c else { return };
+        if let Callee::Local(n) = c { self.local_targets(cx, n, out) }
+    }
+
+    // Where a call of the closure or callback `n` may abort to.
+    fn local_targets(&self, cx: &Cx, n: Name, out: &mut Buf<Target>) with Alloc, Panic {
         let Some(i) = self.slot(n) else { return };
         if let Some(k) = self.slots[i].closure {
             return out.extend_from_slice(&self.closures[k][..])
@@ -573,12 +577,7 @@ impl Ends {
                     let inner: Buf<Name> = Buf::new();
                     self.outer(cx, Part::Node(a), &mut inner, out)
                 },
-                Node::Var(x) => {
-                    let Some(i) = self.slot(x) else { continue };
-                    if let Some(k) = self.slots[i].closure {
-                        out.extend_from_slice(&self.closures[k][..])
-                    }
-                },
+                Node::Var(x) => self.local_targets(cx, x, out),
                 _ => (),
             }
         }
@@ -620,7 +619,12 @@ impl Ends {
                 Node::Call(c) => {
                     self.outer_caps(cx, c.caps, inner, out);
                     if let Callee::Local(f) = c.callee && !inner.contains(&f) {
-                        self.call_targets(cx, c.callee, Span::none(), out)
+                        self.local_targets(cx, f, out)
+                    };
+                    for &a in rows(&cx.core.lists, c.args) {
+                        if let Node::Var(x) = cx.core.get(a) && !inner.contains(&x) {
+                            self.local_targets(cx, x, out)
+                        }
                     }
                 },
                 Node::Dyn(c, _, _, _) => self.outer_cap(cx, c, inner, out),

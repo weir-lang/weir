@@ -21,7 +21,7 @@ use crate::syntax::{
     TYPE_KEYWORDS, reserved_decl_name,
 };
 
-pub use build::{build, build_std, build_std_item};
+pub use build::{build, build_std, build_std_item, std_numbers};
 
 /// `n` when `name` is `_n`, `_` then decimal digits: a tuple struct's field's name (surface.md
 /// §3), which no braced struct, literal, pattern or field access may write.

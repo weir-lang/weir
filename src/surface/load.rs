@@ -323,7 +323,13 @@ impl Loading<'_> {
                 Some(_) => None,
                 None => tree.parsed.then(|| {
                     match crate::stdlib::is_std(Path::new(&ld.files[idx].name)) {
-                        true => Ok(parse::build_std(id, text, node, tree.bodies)),
+                        true => {
+                            let part = tree.std.filter(|_| tree.bodies == Bodies::Skip);
+                            let decls = part.map(|e| std_declarations(e).expect("read"));
+                            let number = |at| decls.expect("a part of a file").number(at);
+                            let numbers = decls.map(|_| &number as &dyn Fn(u32) -> usize);
+                            Ok(parse::build_std(id, text, node, tree.bodies, numbers))
+                        }
                         false => parse::build(id, text, node),
                     }
                 }),
@@ -939,7 +945,7 @@ fn std_tree(std: Embedded) -> Option<Arc<cst::Node>> {
 /// file).
 pub(super) fn std_file(std: Embedded) -> Option<ast::File> {
     let node = std_tree(std)?;
-    let mut file = parse::build_std(std.file_id(), std.text(), &node, Bodies::Parse);
+    let mut file = parse::build_std(std.file_id(), std.text(), &node, Bodies::Parse, None);
     for u in &mut file.uses {
         if let ast::UseNames::One(one) = &u.names {
             let path = (u.path.iter().map(|p| p.name.as_str()))
@@ -1100,8 +1106,7 @@ mod tests {
     /// What a program declaring only what it reaches reads of each std file is what a whole
     /// parse gives: the declarations tree holds every token, and builds the whole parse's AST
     /// with each body empty; each item parsed alone from its tokens is the whole parse's node,
-    /// and builds alone as the whole file builds it (no std item writes an in-place length,
-    /// whose `const` the file numbers); its words are in text order; and each lazy line of the
+    /// and builds alone as the whole file builds it; its words are in text order; and each lazy line of the
     /// file is reached as over the whole tree.
     #[test]
     fn std_items_parse_alone_as_in_their_file() {
@@ -1111,9 +1116,16 @@ mod tests {
             let tree = std_tree(std).expect("parsed");
             let decls = std_declarations(std).expect("declared");
             assert_eq!(decls.tree.text(text), *text, "{file}");
-            let whole = parse::build_std(id, text, &tree, Bodies::Parse);
-            let declared = parse::build_std(id, text, &decls.tree, Bodies::Skip);
-            assert!(declared == declarations(whole.clone()), "{file}");
+            let whole = parse::build_std(id, text, &tree, Bodies::Parse, None);
+            let number = |at| decls.number(at);
+            let declared = parse::build_std(id, text, &decls.tree, Bodies::Skip, Some(&number));
+            let mut empty = declarations(whole.clone());
+            // What a body lifts, its declarations lack.
+            empty.items.retain(|i| {
+                !matches!(&i.kind, ast::ItemKind::Const(c) if c.lifted.is_some())
+                    || declared.items.contains(i)
+            });
+            assert!(declared == empty, "{file}");
             let nodes: Vec<&cst::Node> = (tree.child_nodes())
                 .filter(|n| n.kind != cst::SyntaxKind::Use)
                 .collect();

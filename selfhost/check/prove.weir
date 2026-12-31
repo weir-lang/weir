@@ -20,6 +20,7 @@ use check::conform;
 use check::hands;
 use check::hands::{Met};
 use check::holds::{positions};
+use check::into;
 use check::into::{holds_code};
 use check::kind::{Owns};
 use check::lead;
@@ -414,13 +415,13 @@ fn reached(cx: &mut Cx, e: &Expr, path: Span<Name>, k: usize, long: Bool) -> Rea
     if k == path.count() { return read(cx, e) };
     if long && k + 1 == path.count() { return length(cx, e) };
     if let Expr::StructLit(s) = bare(e) {
-        // A field is what it was given, where giving the others writes nothing.
-        if writes(cx, e) { return Read::Within(Bounds::none()) };
         let f = rows(&cx.prog.names, path)[k];
         for q in &s.fields {
-            if cx.names.of(q.name.as_bytes()) == f {
-                return reached(cx, &q.value, path, k + 1, long)
-            }
+            if cx.names.of(q.name.as_bytes()) != f { continue };
+            // It is what it was given, where giving the others writes nothing that it is read from.
+            let fixed = bare(&q.value) is Expr::Int(_) | Expr::IntLit(_, _) | Expr::Const(_);
+            if !fixed && writes(cx, e) { return Read::Within(Bounds::none()) };
+            return reached(cx, &q.value, path, k + 1, long)
         };
         return Read::Unknown
     };
@@ -1566,11 +1567,17 @@ fn keeps(cx: &mut Cx, f: Fn, met: &Met, t: TyId) -> Bool with Alloc, Panic {
 
 // Whether a result of type `ret` that borrows of an operand of type `t`, an `&mut`, is of the elements of a
 // struct whose storage is raw, which no fact names. It may be of that struct itself.
-fn lends_elements(cx: &Cx, ret: TyId, t: TyId) -> Bool with Panic {
-    let (Ty::Borrow(_, r), Ty::Borrow(_, u)) = (cx.ty(ret), cx.ty(t)) else { return false };
+fn lends_elements(cx: &mut Cx, ret: TyId, t: TyId) -> Bool with Alloc, Panic {
+    let Ty::Borrow(_, u) = cx.ty(t) else { return false };
     let Ty::Named(d, _, _) = cx.ty(u) else { return false };
-    if let Ty::Named(e, _, _) = cx.ty(r) && e == d { return false };
-    cx.prog.fields(d).iter().any(|q| cx.ty(q.ty) is Ty::Ptr(_, _))
+    if !cx.prog.fields(d).iter().any(|q| cx.ty(q.ty) is Ty::Ptr(_, _)) { return false };
+    let held: Buf<TyId> = Buf::new();
+    into::positions(cx, ret, &mut held);
+    for &b in &held {
+        let Ty::Borrow(_, r) = cx.ty(b) else { return false };
+        if let Ty::Named(e, _, _) = cx.ty(r) && e == d { return false }
+    };
+    !held.is_empty()
 }
 
 // Leaves what is known at a loop's head as it is where its turns end too; whether that is less.

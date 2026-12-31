@@ -627,9 +627,7 @@ impl BodyLowerer<'_> {
         if let ast::ExprKind::Path(path) = &callee.kind
             && let [prefix @ .., method_id] = path.as_slice()
             && let Some(cands) = self.env.decls.traits_declaring(&method_id.name).cloned()
-            && let Some(self_ty) = self.prefix_self_ty(prefix)
-            && !(ty_head(&self_ty).and_then(|h| self.env.decls.inherent_methods(h)))
-                .is_some_and(|ms| ms.contains_key(&method_id.name))
+            && let Some(self_ty) = self.implementing_ty(prefix, &method_id.name)
             && let Some(r) = self.lower_trait_call(
                 &cands, &self_ty, None, method_id, targs, args, span, expected,
             )
@@ -640,9 +638,7 @@ impl BodyLowerer<'_> {
         if let ast::ExprKind::Path(path) = &callee.kind
             && let [prefix @ .., method_id] = path.as_slice()
             && self.env.decls.has_provided(&method_id.name)
-            && let Some(self_ty) = self.prefix_self_ty(prefix)
-            && !(ty_head(&self_ty).and_then(|h| self.env.decls.inherent_methods(h)))
-                .is_some_and(|ms| ms.contains_key(&method_id.name))
+            && let Some(self_ty) = self.implementing_ty(prefix, &method_id.name)
             && let Some((p, _)) = self.pick_provided(&self_ty, method_id)
         {
             return self
@@ -2390,6 +2386,24 @@ impl BodyLowerer<'_> {
         }
         let self_ty = self.path_self_ty(ty_id)?;
         self.lower_trait_call(&cands, &self_ty, None, name, None, &[], span, expected)
+    }
+
+    /// The type `prefix` names as the `T` of a trait's `T::m(…)`, none where it has its own `m`:
+    /// asked first of its name alone, since the type arguments `prefix_self_ty` makes for one
+    /// that is not used are inferred from nothing.
+    fn implementing_ty(&mut self, prefix: &[ast::Ident], m: &str) -> Option<ITy> {
+        let owns = |bl: &Self, head: &str| {
+            (bl.env.decls.inherent_methods(head)).is_some_and(|ms| ms.contains_key(m))
+        };
+        if let [id] = prefix
+            && !self.tparams.contains(&id.name)
+            && let Some(core) = self.env.lookup_in_file(id.span.file, id)
+            && owns(self, &core)
+        {
+            return None;
+        }
+        let ty = self.prefix_self_ty(prefix)?;
+        (!ty_head(&ty).is_some_and(|h| owns(self, h))).then_some(ty)
     }
 
     /// The type `prefix` names as the `T` of `T::m(…)`: `path_self_ty`'s, or an associated type

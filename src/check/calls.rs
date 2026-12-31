@@ -1910,7 +1910,12 @@ impl<'p> Checker<'p> {
             .map(|p| p.as_ref().and_then(|p| self.content_place(ctx, flow, p)))
             .collect();
         let meet = |i: usize, j: usize, w: &Foot, g: &Foot| {
-            let mut apart = BTreeSet::new();
+            // The mark of a parameter's borrow is no storage: what both reach through it is
+            // beside it.
+            let mut apart: BTreeSet<usize> = (g.reach.intersection(&w.writes))
+                .filter(|&&x| ctx.locals[x].kind == LocalKind::Lent)
+                .copied()
+                .collect();
             let (pi, pj) = (
                 places.get(i).and_then(Option::as_ref),
                 places.get(j).and_then(Option::as_ref),
@@ -4127,24 +4132,26 @@ impl<'p> Checker<'p> {
     /// since the callee reads through what `arg` borrows as it is at the call (R-Escape clause
     /// 1), and only the path's root is held to in the callee's body. Of a field of `v` where
     /// `held` says the result can point at none of that storage itself, only what the place
-    /// `arg` borrows (or is) holds now (`read_origins`, which only the place's root decides).
-    /// Either way, what the binder of each region `arg_ty` names gained, which every copy of a
-    /// handle into that region reaches through its type (R-Store clause 3).
+    /// `arg` borrows (or is) holds now (`read_origins`, which only the place's root decides):
+    /// nothing, of one that views a constant. `apart` asks so too of a range whose elements lend
+    /// apart, where that is something. Either way, what the binder of each region `arg_ty` names
+    /// gained, which every copy of a handle into that region reaches through its type (R-Store
+    /// clause 3).
     fn eval_sig_origin_path(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         path: &OriginPath,
         (arg, arg_ty): (&Expr, Option<&Ty>),
-        (arg_origins, held): (&BTreeSet<usize>, bool),
+        (arg_origins, held, apart): (&BTreeSet<usize>, bool, bool),
     ) -> BTreeSet<usize> {
         let base = match &arg.kind {
             ExprKind::Borrow(_, inner) => &**inner,
             _ => arg,
         };
-        let read = (held && path.path.len() > 1 && base.is_place())
+        let read = ((held || apart) && path.path.len() > 1 && base.is_place())
             .then(|| self.read_origins(ctx, flow, base))
-            .filter(|o| !o.is_empty());
+            .filter(|o| held || !o.is_empty());
         let mut out = read.unwrap_or_else(|| ctx.reach_atoms(flow, arg_origins));
         for binder in arg_ty
             .map(|t| self.region_owners(ctx, flow, t))
@@ -6111,7 +6118,7 @@ impl<'p> Checker<'p> {
                     // A range is its elements' node, which has the argument's loans apart.
                     let ranged = path.range.is_some();
                     let mut deps =
-                        self.eval_sig_origin_path(ctx, flow, path, at, (ao, held || ranged));
+                        self.eval_sig_origin_path(ctx, flow, path, at, (ao, held, ranged));
                     // A borrow into a shape the argument reaches (an element, a payload, one
                     // behind a borrow the storage holds) ends where this code changes that shape
                     // (R-ShapeStable clause 7), if the result's type can hold one (clause 10).
@@ -6178,7 +6185,7 @@ impl<'p> Checker<'p> {
                                     flow,
                                     path,
                                     at,
-                                    (ao, false),
+                                    (ao, false, false),
                                 ));
                             }
                             set.extend(deps);
@@ -8428,7 +8435,7 @@ impl<'p> Checker<'p> {
                 for (path, i, arg, ao) in declared_args(declared, &decl.params, args, &a.origins) {
                     let held = self.lends_held_only(&decl.ret, pts.get(i));
                     let at = (arg, a.tys.get(i));
-                    set.extend(self.eval_sig_origin_path(ctx, flow, path, at, (ao, held)));
+                    set.extend(self.eval_sig_origin_path(ctx, flow, path, at, (ao, held, false)));
                     // A clause may hand out a borrow into a shape the argument reaches, which
                     // ends where this code changes that shape (R-ShapeStable clause 7).
                     if let Some(Ty::Borrow(..)) = pts.get(i) {
