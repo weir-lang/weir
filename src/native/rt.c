@@ -5856,13 +5856,15 @@ static void bytes_put(WeirBytes *b, int64_t off, const uint8_t *d, int64_t n) {
     memcpy(b->p + off, d, (size_t)n);
 }
 
-// The outcome `fs_settle_file` numbers past those of `disk_settle` (the interpreter's
-// `Settle::Lengths`).
-enum { SIM_LENGTHS = 5 };
+// The outcomes `fs_settle_file` numbers past those of `disk_settle` (the interpreter's
+// `Settle::Lengths` and `Settle::Hole`).
+enum { SIM_LENGTHS = 5, SIM_HOLE = 6 };
 
-// Whether a crash with outcome `how` leaves write `w`, the `last` not doomed or not, whole.
-static int fs_whole(const SimWrite *w, int last, int64_t how) {
+// Whether a crash with outcome `how` leaves write `w`, the `last` not doomed or not, and the `first`
+// write of bytes that is not or not, whole.
+static int fs_whole(const SimWrite *w, int first, int last, int64_t how) {
     if (w->doomed || how <= 0) return 0;
+    if (how == SIM_HOLE) return !first;
     return how == SIM_LENGTHS ? w->to >= 0 : how == 1 || !last;
 }
 
@@ -5873,7 +5875,8 @@ static int fs_whole(const SimWrite *w, int last, int64_t how) {
 // always taken back. A write older than every write not kept whole stays as it is; the others are
 // taken back newest first and those kept put back, oldest first, as each was when written. With
 // SIM_LENGTHS each change of length is kept and each write lost, the length having gone to the
-// journal and the data nowhere.
+// journal and the data nowhere; with SIM_HOLE the oldest write is lost and every later change kept,
+// the disk having written them in another order.
 static void fs_settle_writes(WeirBytes *b, const SimWrite *ws, int64_t n, int64_t how) {
     int64_t last = -1;
     for (int64_t i = n; i-- > 0;) {
@@ -5882,14 +5885,17 @@ static void fs_settle_writes(WeirBytes *b, const SimWrite *ws, int64_t n, int64_
             break;
         }
     }
+    int64_t first = 0;
+    while (first < n && (ws[first].doomed || ws[first].to >= 0)) first++;
     int64_t from = 0;
-    while (from < n && fs_whole(&ws[from], from == last, how)) from++;
+    while (from < n && fs_whole(&ws[from], from == first, from == last, how)) from++;
     if (from == n) return;
     uint8_t **data = (uint8_t **)raw_grow(NULL, (size_t)(n - from), sizeof(uint8_t *));
     for (int64_t i = n; i-- > from;) {
         const SimWrite *w = &ws[i];
         uint8_t *d = NULL;
-        if (how > 0 && !w->doomed && (how != SIM_LENGTHS || w->to >= 0)) {
+        int torn = i == last && how >= 2 && how < SIM_LENGTHS;
+        if (torn || fs_whole(w, i == first, i == last, how)) {
             d = (uint8_t *)raw_grow(NULL, w->len ? (size_t)w->len : 1, 1);
             if (w->len) memcpy(d, b->p + w->off, (size_t)w->len);
         }
@@ -5903,8 +5909,8 @@ static void fs_settle_writes(WeirBytes *b, const SimWrite *ws, int64_t n, int64_
         int64_t h = w->len / 2;
         if (w->to >= 0) {
             // A length does not tear: torn, it is lost.
-            if (fs_whole(w, i == last, how)) bytes_resize(b, (size_t)w->to);
-        } else if (i == last && how >= 2) {
+            if (fs_whole(w, i == first, i == last, how)) bytes_resize(b, (size_t)w->to);
+        } else if (i == last && how >= 2 && how < SIM_LENGTHS) {
             if (how >= 3) bytes_grow(b, (size_t)(w->off + w->len));
             if (how == 3) bytes_put(b, w->off + h, d + h, w->len - h);
             else bytes_put(b, w->off, d, h);
@@ -8366,8 +8372,28 @@ static int fs_lengths_part(const SimNode *x) {
     return lengths && writes && !(writes == 1 && last->to < 0 && last->len <= 1);
 }
 
+// Whether file `x` holds two writes not doomed, of which the disk may write the later alone, which is
+// not all kept: not where a later one covers the oldest (the interpreter's `has_hole`).
+static int fs_has_hole(const SimNode *x) {
+    const SimWrite *first = NULL;
+    int later = 0;
+    for (int64_t i = 0; i < x->nunsynced; i++) {
+        const SimWrite *w = &x->unsynced[i];
+        if (w->doomed || w->to >= 0) continue;
+        if (!first) {
+            first = w;
+            continue;
+        }
+        if (w->off <= first->off && first->off + first->len <= w->off + w->len) return 0;
+        later = 1;
+    }
+    return later;
+}
+
 // The interpreter's `file_outcomes`: in how many ways a crash can leave file `x`'s unsynced writes.
-static int64_t fs_file_outcomes(const SimNode *x) { return fs_tears(x) + fs_lengths_part(x); }
+static int64_t fs_file_outcomes(const SimNode *x) {
+    return fs_tears(x) + fs_lengths_part(x) + fs_has_hole(x);
+}
 
 // The interpreter's `file_of`: the first linked file holding an unsynced write process `who`'s op
 // made (-1: any), or -1.
@@ -8407,6 +8433,7 @@ int64_t weir_rt_disk_unsynced(int64_t who) {
 // (`fs_settle_writes`); then it is synced.
 static void fs_settle_file(SimNode *x, int64_t how) {
     if (how == fs_tears(x) && fs_lengths_part(x)) how = SIM_LENGTHS;
+    else if (how == fs_file_outcomes(x) - 1 && fs_has_hole(x)) how = SIM_HOLE;
     else if (how >= SIM_LENGTHS) how = SIM_LENGTHS - 1;
     fs_settle_writes(&x->data, x->unsynced, x->nunsynced, how);
     fs_forget(x);

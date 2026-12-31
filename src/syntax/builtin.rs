@@ -37,7 +37,8 @@ pub enum Builtin {
     DiskUnsynced,
     /// `disk_settle[lb](who, how)`: the first item `disk_unsynced(who)` describes is left as a
     /// crash with outcome `how` leaves it (0 lost, 1 kept, 2 torn as a prefix, 3 torn with its
-    /// first half unwritten, 4 torn with its second half unwritten) and durable;
+    /// first half unwritten, 4 torn with its second half unwritten, then, where the file has them,
+    /// every length kept and no write, and all but the oldest write kept) and durable;
     /// `disk_unsynced(who)` of what is left.
     DiskSettle,
     /// `disk_lose[lb](f, how)`: what no sync made durable of the file or directory `f` names

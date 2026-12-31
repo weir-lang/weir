@@ -1,0 +1,119 @@
+// The hole a crash may leave in a file: of two writes with no sync between them the disk may have the
+// later and not the earlier. A log whose header is not synced before its first record, and a record
+// whose commit mark is not kept apart from it, are found by `std::sim::every_cut`, and the same with
+// the sync are not.
+use std::device::{disk_settle, disk_unsynced};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::sim::{every_cut};
+use std::test::{assert, assert_eq};
+
+fn settled(dir: &Dir) with Fs, Loopback, Panic {
+    dir.sync().expect("the names");
+    while disk_unsynced(-1) > 0 {
+        let _ = disk_settle(-1, 1);
+    }
+}
+
+// What each way to settle `f` leaves of `writes` over the synced `ab`.
+fn left(writes: &[(usize, &[u8])], want: &[&[u8]]) with Alloc, Fs, Loopback, Panic {
+    let dir = root().expect("a root");
+    for want, how in 0.. {
+        dir.write_all(b"f", b"ab").expect("made");
+        settled(&dir);
+        let f = dir.open_rw(b"f").expect("opened");
+        for (at, b) in writes { f.write_at(b, *at).expect("written") };
+        assert_eq(disk_unsynced(-1), want.len().wrap::<Int>());
+        assert_eq(disk_settle(-1, how), 0);
+        assert_eq(dir.read_all(b"f").expect("read"), want[how.wrap::<usize>()]);
+        f.close().expect("closed")
+    }
+}
+
+#[test]
+fn the_oldest_write_alone_is_lost() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    left(
+        &[(2, b"cd"), (4, b"efgh")],
+        &[b"ab", b"abcdefgh", b"abcdef", b"abcd\0\0gh", b"abcdef\0\0", b"ab\0\0efgh"],
+    );
+    // An old byte reads as before, and three writes lose the first alone.
+    left(&[(0, b"xy"), (1, b"z"), (3, b"q")], &[b"ab", b"xz\0q", b"xz", b"az\0q"]);
+    // A later write over the whole of the oldest leaves nothing to miss.
+    left(&[(0, b"x"), (0, b"yz")], &[b"ab", b"yz", b"yb", b"xz"])
+}
+
+// A log: eight bytes that say it is one, then records.
+const HEADER: [u8; 8] = [0x57, 0x65, 0x69, 0x72, 0x4c, 0x6f, 0x67, 0x31];
+
+fn start(dir: &Dir, sync: Bool) -> Result<Unit, ErrorKind> with Fs {
+    let log = dir.open_rw(b"log")?;
+    log.write_at(&HEADER, 0)?;
+    if sync { log.sync()? };
+    log.write_at(b"record", 8)?;
+    log.close()
+}
+
+// How many crashes leave records under no header, which nobody can tell from another program's file.
+fn headless(sync: Bool) -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let bad = atomic(0);
+    every_cut(
+        |dir| dir.write_all(b"log", b"").expect("made"),
+        |dir| {
+            let _ = start(dir, sync);
+        },
+        |dir, _ended| {
+            let log = dir.read_all(b"log").expect("read");
+            if 8 < log.len() && !log.starts_with(&HEADER) {
+                let _ = bad.fetch_add(1, SeqCst);
+            }
+        },
+    );
+    bad.load(SeqCst)
+}
+
+#[test]
+fn a_log_whose_header_is_not_synced_first_is_found() with Alloc, Loopback, Panic {
+    assert_eq(headless(true), 0);
+    assert(headless(false) > 0, "records with no header")
+}
+
+fn commit(dir: &Dir, sync: Bool) -> Result<Unit, ErrorKind> with Fs {
+    let f = dir.open_rw(b"f")?;
+    f.write_at(b"payload", 1)?;
+    if sync { f.sync()? };
+    f.write_at(b"!", 0)?;
+    f.close()
+}
+
+// How many crashes leave the mark and not what it commits.
+fn empty_marks(sync: Bool) -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let bad = atomic(0);
+    every_cut(
+        |dir| dir.write_all(b"f", b"........").expect("made"),
+        |dir| {
+            let _ = commit(dir, sync);
+        },
+        |dir, _ended| {
+            let b = dir.read_all(b"f").expect("read");
+            if b.starts_with(b"!") && b[1..] != b"payload" {
+                let _ = bad.fetch_add(1, SeqCst);
+            }
+        },
+    );
+    bad.load(SeqCst)
+}
+
+#[test]
+fn a_mark_not_synced_apart_from_its_payload_is_found() with Alloc, Loopback, Panic {
+    assert_eq(empty_marks(true), 0);
+    assert(empty_marks(false) > 0, "a mark that commits nothing")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

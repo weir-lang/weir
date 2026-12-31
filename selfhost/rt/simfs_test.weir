@@ -474,6 +474,35 @@ fn a_length_is_kept_without_the_bytes_written_beside_it() with Alloc, Panic {
     }
 }
 
+// What each crash leaves of a file whose two writes no sync parts, the last its hole, and which has
+// none where the later write covers the earlier.
+#[test]
+fn a_later_write_is_kept_without_an_earlier() with Alloc, Panic {
+    let ways: [&[&[u8]]; 2] = [
+        &[b"aaaaaaaa", b"BaaaCCCC", b"BaaaCCaa", b"BaaaaaCC", b"aaaaCCCC"],
+        &[b"aaaaaaaa", b"CCCCaaaa", b"CCaaaaaa", b"BaCCaaaa"],
+    ];
+    for covers in [false, true] {
+        let ways = ways[if covers { 1 } else { 0 }];
+        for how in 0..ways.len() {
+            let t = Tree::new(0);
+            let f = made(&mut t, b"f", b"aaaaaaaa", 0o644);
+            t.sync(t.root());
+            t.sync(f);
+            let e = 0;
+            {
+                with Told(&mut e);
+                t.write(f, 0, b"B");
+                t.write(f, if covers { 0 } else { 4 }, b"CCCC")
+            };
+            assert_eq(e, 0);
+            assert_eq(t.unsynced(-1), ways.len().wrap::<i64>());
+            t.settle(-1, how.wrap::<i64>());
+            assert_eq(t.bytes(f), ways[how])
+        }
+    }
+}
+
 // Directory `y` goes out of `B` and then `B` beneath it: whatever makes the second durable, or takes
 // the first back, takes both.
 #[test]
