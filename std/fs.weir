@@ -2355,13 +2355,20 @@ fn put_hex(dst: &mut [u8], at: usize, v: u64, digits: usize) -> usize {
 // file's page offset is copied at a tenth of the speed on AMD Zen 3 (bench/grep/results.md).
 const PAGE: usize = 4096;
 
-// The bytes `read_rest` reads at a time: a file of at most a page through `Page`, a longer one
-// through `Pages`, each on a page boundary so that every read is copied page onto page wherever
-// the caller's frame lies.
+// The bytes `read_rest` reads at a time: a file of at most a page through `Page`, one of at most
+// `SOME_BYTES` through `SomePages`, a longer one through `Pages`, each on a page boundary so that
+// every read is copied page onto page wherever the caller's frame lies. A chunk is zeroed at each
+// call: `Pages` alone would cost a file of 8 KiB, common in source trees, more than its copy.
 const READ_BYTES: usize = 65536;
+
+const SOME_BYTES: usize = 16384;
 
 struct Page: align(4096) {
     b: [u8; PAGE],
+}
+
+struct SomePages: align(4096) {
+    b: [u8; SOME_BYTES],
 }
 
 struct Pages: align(4096) {
@@ -2381,6 +2388,9 @@ fn read_rest<r>(fd: &Fd, out: &mut Buf<u8> in r, max: usize) -> Result<usize, Er
     out.reserve(size);
     if size <= PAGE {
         let chunk = Page { b: [0u8; PAGE] };
+        read_through(fd, out, max, &mut chunk.b)
+    } else if size <= SOME_BYTES {
+        let chunk = SomePages { b: [0u8; SOME_BYTES] };
         read_through(fd, out, max, &mut chunk.b)
     } else {
         let chunk = Pages { b: [0u8; READ_BYTES] };
