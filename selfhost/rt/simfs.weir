@@ -157,6 +157,9 @@ impl Change {
 
 pub struct Tree {
     rows: Table<NodeId, Row>,
+    // Every file that holds a write no sync made durable, and maybe some that did (`marked`): what a
+    // crash looks at, not each file the run made.
+    unsynced_in: Buf<NodeId>,
     // The number of the next node made here, whatever was brought meanwhile.
     ino: usize,
     // The changes of names that no sync made durable, oldest first.
@@ -310,7 +313,14 @@ fn find(
 impl Tree {
     // A tree of one directory, the root, which is empty.
     pub fn new(now: i64) -> Tree with Alloc, Panic {
-        let t = Tree { rows: Table::new(), ino: 1, changes: Buf::new(), now, by: 0 };
+        let t = Tree {
+            rows: Table::new(),
+            unsynced_in: Buf::new(),
+            ino: 1,
+            changes: Buf::new(),
+            now,
+            by: 0,
+        };
         let root = NodeId(0);
         t.make(Node::Dir { entries: Buf::new(), parent: root }, 0o755);
         t
@@ -930,6 +940,7 @@ impl Tree {
         if from.is_empty() { return };
         if FILE_MAX < off || FILE_MAX - off < from.len() { throw(Refused::Memory) };
         let by = self.by;
+        self.marked(n);
         let Node::File(f) = &mut self.rows.at_mut(n).node else { return };
         let (len, before) = (from.len(), f.bytes.len());
         let old = Buf::from_slice(&f.bytes[off.min(before)..(off + len).min(before)]);
@@ -942,6 +953,7 @@ impl Tree {
     pub fn resize(&mut self, n: NodeId, len: usize) -> Bool with Alloc, Panic, Throw<Refused> {
         if FILE_MAX < len { throw(Refused::Memory) };
         let by = self.by;
+        self.marked(n);
         let Node::File(f) = &mut self.rows.at_mut(n).node else { return false };
         let before = f.bytes.len();
         if len != before {
@@ -1038,13 +1050,32 @@ impl Tree {
         mark
     }
 
-    fn file_of(&self, who: i64) -> Option<NodeId> {
-        for (n, r) in self.rows.enumerate() {
+    fn file_of(&self, who: i64) -> Option<NodeId> with Panic {
+        let first: Option<NodeId> = None;
+        for &n in &self.unsynced_in {
+            if let Some(m) = first && m.0 <= n.0 { continue };
+            let r = self.rows.at(n);
             if r.names == 0 { continue };
             let Node::File(f) = &r.node else { continue };
-            if f.unsynced.iter().any(|w| who == -1 || w.by == who) { return Some(n) }
+            if f.unsynced.iter().any(|w| who == -1 || w.by == who) { first = Some(n) }
         };
-        None
+        first
+    }
+
+    // File `n` is about to hold an unsynced write.
+    fn marked(&mut self, n: NodeId) with Alloc, Panic {
+        if self.is_unsynced(n) { return };
+        let all = replace(&mut self.unsynced_in, Buf::new());
+        all.retain(|m| self.is_unsynced(*m));
+        all.push(n);
+        self.unsynced_in = all
+    }
+
+    fn is_unsynced(&self, n: NodeId) -> Bool with Panic {
+        match &self.rows.at(n).node {
+            File(f) => !f.unsynced.is_empty(),
+            _ => false,
+        }
     }
 
     // In how many ways a crash of `who` can leave its first item; 0 where it has none.

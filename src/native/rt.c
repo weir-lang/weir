@@ -5447,10 +5447,14 @@ typedef struct WeirDesc {
     WeirBytes snap;        // a MAP open's snapshot of its file (R-Path clause 6)
     int64_t proc;          // a child's, and its pipe's: its process
     int stream;            // a child's pipe: which of its streams
+    int64_t before, after; // the open descriptors made last before it and first after it, or -1
 } WeirDesc;
 
 static WeirDesc *descs = NULL;
 static int64_t ndescs = 0, descs_cap = 0;
+// The open descriptors in the order they were made: a run that opens and closes many looks at
+// those it holds, not at every one it had.
+static int64_t desc_first = -1, desc_last = -1;
 
 // The simulated device's clock (the interpreter's `device_clock`), under the runtime lock: the
 // latest deadline of the timers completed so far, so it never goes back and two runs that complete
@@ -5494,8 +5498,20 @@ static int64_t desc_new(int64_t kind) {
         descs_cap = descs_cap ? descs_cap * 2 : 8;
         descs = (WeirDesc *)raw_grow(descs, (size_t)descs_cap, sizeof(WeirDesc));
     }
-    descs[ndescs] = (WeirDesc){.kind = kind, .label = -1};
+    descs[ndescs] = (WeirDesc){.kind = kind, .label = -1, .before = desc_last, .after = -1};
+    if (desc_last < 0) desc_first = ndescs;
+    else descs[desc_last].after = ndescs;
+    desc_last = ndescs;
     return 3 + ndescs++;
+}
+
+// Descriptor `d` closes: it leaves the open ones.
+static void desc_drop(WeirDesc *d) {
+    d->kind = DESC_CLOSED;
+    if (d->before < 0) desc_first = d->after;
+    else descs[d->before].after = d->after;
+    if (d->after < 0) desc_last = d->before;
+    else descs[d->after].before = d->before;
 }
 
 void weir_rt_sim_label(int64_t fd, int64_t label) { descs[fd - 3].label = label; }
@@ -5631,7 +5647,7 @@ static void dev_submit_unattached(WeirSlotsRt *rt, int64_t i, const WeirPending 
 static int64_t listener_serving(int64_t addr) {
     uint32_t ip = weir_dev_addr_ip(addr);
     if (ip == 0) ip = SIM_LOOPBACK;
-    for (int64_t i = 0; i < ndescs; i++) {
+    for (int64_t i = desc_first; i >= 0; i = descs[i].after) {
         if (descs[i].kind != DESC_LISTENER || descs[i].stopped) continue;
         if (weir_dev_addr_port(descs[i].addr) != weir_dev_addr_port(addr)) continue;
         uint32_t at = weir_dev_addr_ip(descs[i].addr);
@@ -5647,7 +5663,7 @@ static int64_t listener_serving(int64_t addr) {
 // interpreter's `Listener::overlaps` and `Conn::holds`.
 static int listener_beside(int64_t addr) {
     uint32_t ip = weir_dev_addr_ip(addr);
-    for (int64_t i = 0; i < ndescs; i++) {
+    for (int64_t i = desc_first; i >= 0; i = descs[i].after) {
         int holds = descs[i].kind == DESC_LISTENER && !descs[i].stopped;
         holds |= descs[i].kind == DESC_CONN && descs[i].dialed;
         if (!holds) continue;
@@ -5664,7 +5680,7 @@ static int listener_beside(int64_t addr) {
 static uint16_t sim_free_port(void) {
     for (uint32_t port = 32768; port <= 65535; port++) {
         int used = 0;
-        for (int64_t i = 0; i < ndescs && !used; i++)
+        for (int64_t i = desc_first; i >= 0 && !used; i = descs[i].after)
             used = (descs[i].kind == DESC_LISTENER || descs[i].kind == DESC_CONN) &&
                    weir_dev_addr_port(descs[i].addr) == port;
         if (!used) return (uint16_t)port;
@@ -5764,6 +5780,7 @@ typedef struct SimNode {
     int64_t nents, ents_cap;
     SimWrite *unsynced; // a file's writes no sync has made durable, oldest first
     int64_t nunsynced, unsynced_cap;
+    int listed;     // in `fs_listed`
     // A failed sync's error no description has reported: a descriptor opened meanwhile owes it
     // too (`WeirDesc.failed`, errseq), until a sync reports it or a crash settles the node.
     int failed;
@@ -5774,6 +5791,10 @@ typedef struct SimNode {
 
 static SimNode *fs_nodes = NULL;
 static int64_t fs_nnodes = 0, fs_cap = 0;
+// Every file holding an unsynced write, and maybe some that did: `fs_file_of` drops those, so that
+// it looks at no other file the run made.
+static int64_t *fs_listed = NULL;
+static int64_t fs_nlisted = 0, fs_listed_cap = 0;
 // The next node's inode number (the interpreter's `M::inodes`, decision 11503): the root has 1.
 static int64_t fs_inodes = 1;
 // The walk's stack of the directories a path went down through, and the components still to
@@ -5815,6 +5836,14 @@ static void fs_forget(SimNode *x) {
 }
 
 static void fs_push_write(SimNode *x, SimWrite w) {
+    if (!x->listed) {
+        if (fs_nlisted == fs_listed_cap) {
+            fs_listed_cap = fs_listed_cap ? fs_listed_cap * 2 : 4;
+            fs_listed = (int64_t *)raw_grow(fs_listed, (size_t)fs_listed_cap, sizeof(int64_t));
+        }
+        fs_listed[fs_nlisted++] = x - fs_nodes;
+        x->listed = 1;
+    }
     if (x->nunsynced == x->unsynced_cap) {
         x->unsynced_cap = x->unsynced_cap ? x->unsynced_cap * 2 : 4;
         x->unsynced = (SimWrite *)raw_grow(x->unsynced, (size_t)x->unsynced_cap, sizeof(SimWrite));
@@ -6772,7 +6801,7 @@ static int sim_lock(const WeirPending *p) {
     if (d->kind == DESC_DIR) return EISDIR;
     if (d->kind != DESC_FILE) return EINVAL;
     int refused = 0;
-    for (int64_t i = 0; i < ndescs; i++) {
+    for (int64_t i = desc_first; i >= 0; i = descs[i].after) {
         const WeirDesc *o = &descs[i];
         // Two locks go together where neither is exclusive.
         if (o != d && o->kind == DESC_FILE && o->node == d->node && o->lock && p->x &&
@@ -7221,7 +7250,7 @@ static void sim_child_close(const WeirDesc *d) {
 void weir_rt_sim_close(int64_t fd) {
     WeirDesc *d = desc_of(fd);
     int64_t kind = d->kind;
-    d->kind = DESC_CLOSED;
+    desc_drop(d);
     if (kind == DESC_CONN) {
         bytes_free(&d->data);
         WeirDesc *peer = desc_open(d->peer);
@@ -8398,13 +8427,24 @@ static int64_t fs_file_outcomes(const SimNode *x) {
 // The interpreter's `file_of`: the first linked file holding an unsynced write process `who`'s op
 // made (-1: any), or -1.
 static int64_t fs_file_of(int64_t who) {
-    for (int64_t i = 0; i < fs_nnodes; i++) {
-        const SimNode *x = &fs_nodes[i];
-        if (!fs_dirty(x)) continue;
-        for (int64_t j = 0; j < x->nunsynced; j++)
-            if (who == -1 || x->unsynced[j].by == who) return i;
+    int64_t first = -1, kept = 0;
+    for (int64_t k = 0; k < fs_nlisted; k++) {
+        int64_t i = fs_listed[k];
+        SimNode *x = &fs_nodes[i];
+        if (x->nunsynced == 0) {
+            x->listed = 0;
+            continue;
+        }
+        fs_listed[kept++] = i;
+        if (!fs_dirty(x) || (first >= 0 && first < i)) continue;
+        for (int64_t j = 0; j < x->nunsynced; j++) {
+            if (who != -1 && x->unsynced[j].by != who) continue;
+            first = i;
+            break;
+        }
     }
-    return -1;
+    fs_nlisted = kept;
+    return first;
 }
 
 static int64_t disk_unsynced(int64_t who) {
@@ -8486,7 +8526,7 @@ int64_t weir_rt_disk_settle(int64_t who, int64_t how) {
 // once to each open file description (the interpreter's `mark_failed`, decision 5415).
 static void fs_mark_failed(int64_t n) {
     fs_nodes[n].failed = 1;
-    for (int64_t i = 0; i < ndescs; i++)
+    for (int64_t i = desc_first; i >= 0; i = descs[i].after)
         if ((descs[i].kind == DESC_FILE || descs[i].kind == DESC_DIR) && descs[i].node == n)
             descs[i].failed = 1;
 }
