@@ -4576,7 +4576,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-raw-alloc-fuel-before-memory** ❌ W-Type: an unrelated `let`; unchecked, a raw allocation of 2^24 slots pays its 32768 fuel units before its memory is counted, more than the run has (fuel limit)
 
-**R-raw-alloc-past-max-slots** ❌ W-Type: an unrelated `let`; unchecked, `alloc_raw` of 2^24 + 1 slots, more than the memory limit holds, ends the run (memory limit) once `Passes` has granted them
+**R-raw-alloc-past-max-slots** ❌ W-Type: an unrelated `let`; unchecked, `alloc_raw` of 2^24 + 1 slots, more than the memory limit holds, ends the run (memory limit) where the root is asked for them
 
 **R-raw-freed-field-bytes** ❌ W-Type: an unrelated `let`; unchecked, a `slice` of a field of a value in a raw slot is read after `free_raw` (accepted inside `unsafe`, where the raw monitor is the guard)
 

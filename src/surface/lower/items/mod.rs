@@ -192,7 +192,9 @@ impl<'a> Decls<'a> {
             for ii in 0..taken.count(files, fi) {
                 let whole = taken.whole(files, fi, ii);
                 let own = whole.is_some();
-                let item = whole.unwrap_or_else(|| &file.items[ii]);
+                let Some(item) = whole.or(file.items.get(ii)) else {
+                    unreachable!("a lifted `const` is taken")
+                };
                 let mut alloc = || {
                     let id = ItemId(prog.items.len() as u32);
                     prog.items.push(Default::default());
