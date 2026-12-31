@@ -1758,7 +1758,7 @@ impl BodyLowerer<'_> {
             return self.error_node(span);
         }
         self.next_b += 1;
-        let out = format!("__w{}", self.next_b);
+        let out = format!("__out{}", self.next_b);
         self.made.push(Made::Temp {
             name: out.clone(),
             of: span,
