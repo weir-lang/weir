@@ -305,7 +305,7 @@ In a test:
 | Need | Item |
 |---|---|
 | collections | `std::buf::Buf`, `std::map::HashMap`, `std::btree::BTreeMap` (ordered), `std::set::HashSet`, `std::deque::Deque`, `std::heap::BinaryHeap`; `std::cmp::{min, max, Reverse}` |
-| rows named by a number; each distinct value numbered once | `std::id::{Table, IdMap, BitSet, Interner}` |
+| rows named by a number, and rows that also go; each distinct value numbered once | `std::id::{Table, Slab, IdMap, BitSet, Interner}` |
 | flags, `--help`, subcommands | a struct and a line for each option: `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli`; a value of your own type, `FromArg` |
 | stdin | `std::io::{read_line, read_line_within, read_to_end}` |
 | bytes from a socket, a file or a test, by the line, by the count, to the end | a source is a closure, `\|b\| socket.recv(b)`, `\|b\| file.read_next(b, &mut at)`, `\|b\| read_slice(data, &mut at, b)`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
