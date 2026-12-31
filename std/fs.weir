@@ -443,8 +443,8 @@ fn timestamp(t: Option<Stamp>) -> Result<Timestamp, ErrorKind> {
     }
 }
 
-// The `Metadata` an op wrote into `b`, decoded: a record shorter than this one, a type no Linux
-// file has or a nanosecond count past a second is the device's fault.
+// The `Metadata` an op wrote into `b`, decoded: a record shorter than this one or a type no Linux
+// file has is the device's fault.
 fn decode(r: Result<usize, ErrorKind>, b: &[u8; STAT_LEN]) -> Result<Metadata, ErrorKind> {
     if r? < STAT_LEN { return Err(InputOutputError) };
     let mask = load_le::<u32>(b, STAT_MASK);
@@ -462,10 +462,10 @@ fn decode(r: Result<usize, ErrorKind>, b: &[u8; STAT_LEN]) -> Result<Metadata, E
         blocks: load_le::<u64>(b, STAT_BLOCKS),
         dev: load_le::<u64>(b, STAT_DEV),
         rdev: load_le::<u64>(b, STAT_RDEV),
-        atime: stamp_at(b, mask & MASK_ATIME, STAT_ATIME_SEC, STAT_ATIME_NSEC)?,
-        mtime: stamp_at(b, mask & MASK_MTIME, STAT_MTIME_SEC, STAT_MTIME_NSEC)?,
-        ctime: stamp_at(b, mask & MASK_CTIME, STAT_CTIME_SEC, STAT_CTIME_NSEC)?,
-        btime: stamp_at(b, mask & MASK_BTIME, STAT_BTIME_SEC, STAT_BTIME_NSEC)?,
+        atime: stamp_at(b, mask & MASK_ATIME, STAT_ATIME_SEC, STAT_ATIME_NSEC),
+        mtime: stamp_at(b, mask & MASK_MTIME, STAT_MTIME_SEC, STAT_MTIME_NSEC),
+        ctime: stamp_at(b, mask & MASK_CTIME, STAT_CTIME_SEC, STAT_CTIME_NSEC),
+        btime: stamp_at(b, mask & MASK_BTIME, STAT_BTIME_SEC, STAT_BTIME_NSEC),
     })
 }
 
@@ -480,17 +480,19 @@ fn beneath<T: linear>(r: Result<T, Int>) -> Result<T, ErrorKind> {
     }
 }
 
-// The time at `secs` and `nanos` when `held` (its mask bit) is set, else `None`.
+// The time at `secs` and `nanos` when `held` (its mask bit) is set, else `None`. So too where the
+// nanoseconds pass a second: old btrfs roots hold garbage for their birth time, which must not hide
+// the rest of the record.
 fn stamp_at(
     b: &[u8; STAT_LEN],
     held: u32,
     secs: usize,
     nanos: usize,
-) -> Result<Option<Stamp>, ErrorKind> requires secs + 8 <= STAT_LEN, nanos + 4 <= STAT_LEN {
-    if held == 0 { return Ok(None) };
+) -> Option<Stamp> requires secs + 8 <= STAT_LEN, nanos + 4 <= STAT_LEN {
+    if held == 0 { return None };
     let nanos = load_le::<u32>(b, nanos);
-    if 1000000000 <= nanos { return Err(InputOutputError) };
-    Ok(Some(Stamp { secs: load_le::<u64>(b, secs).wrap::<Int>(), nanos }))
+    if 1000000000 <= nanos { return None };
+    Some(Stamp { secs: load_le::<u64>(b, secs).wrap::<Int>(), nanos })
 }
 
 /// An entry of a directory, as [`Dir::read_dir`] lists it: its name and what it is, which the
