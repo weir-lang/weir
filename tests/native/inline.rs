@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::common::{self, OutputWithin, RUN_LIMIT, Scratch, TOOL_LIMIT};
 use super::cpu::{host_names, host_set};
-use super::{RtFlags, covered, file_analysis, typed};
+use super::{RtFlags, covered, file_analysis, std_programs, typed};
 use weir::native::{self, BuildOpts, EmitOpts, HintAll, OptLevel};
 use weir::prelude::Feature;
 use weir::syntax::InlineHint;
@@ -591,7 +591,7 @@ fn the_differentials_hints_reach_the_ir() {
 #[test]
 fn hinted_builds_print_what_unhinted_ones_print() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files: Vec<_> = common::case_files_ext(root, "tests/std", "weir")
+    let files: Vec<_> = std_programs(root)
         .into_iter()
         .filter(|p| {
             bucket(
