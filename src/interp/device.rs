@@ -73,7 +73,7 @@ fn short_of(full: usize, r: i64) -> usize {
 }
 
 /// The offset operand of a file op: a `usize`, never negative.
-fn file_off(v: &Value<'_>) -> R<usize> {
+pub(super) fn file_off(v: &Value<'_>) -> R<usize> {
     usize::try_from(bytes::int_arg(v)?).or_else(|_| ill("a device offset is negative"))
 }
 
@@ -728,9 +728,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(self.result_val(result_targs(op), Err(Value::Int(errno))));
         }
         let res: Result<Value<'p>, i64> = match op {
-            DeviceOp::Linkat | DeviceOp::SetSize | DeviceOp::Lock | DeviceOp::Resolve => {
-                Err(ENOSYS)
-            }
+            DeviceOp::Resolve => Err(ENOSYS),
             DeviceOp::Bind => self.bind(&args, label)?,
             DeviceOp::SendTo => self.send_to(&args, count)?,
             DeviceOp::RecvFrom => self.recv_from(&args)?,
@@ -742,7 +740,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             DeviceOp::Preopen => self.fs_preopen(&args[0], loopback)?,
             DeviceOp::Openat => self.fs_open(&args)?,
             DeviceOp::Mkdirat | DeviceOp::Removeat => self.fs_entry_op(op, &args)?,
-            DeviceOp::Renameat => self.fs_rename(&args)?,
+            DeviceOp::Renameat | DeviceOp::Linkat => self.fs_rename(&args)?,
+            DeviceOp::SetSize => self.fs_set_size(&args)?,
+            DeviceOp::Lock => self.fs_lock(&args)?,
             DeviceOp::Size => self.fs_size(&args[0])?,
             DeviceOp::Sync => self.fs_sync(&args[0])?,
             DeviceOp::List => self.fs_list(&args)?,

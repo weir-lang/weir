@@ -21,11 +21,15 @@ pub const NOENT: Errno = Errno(2);
 
 pub const INTR: Errno = Errno(4);
 
+pub const BADF: Errno = Errno(9);
+
 pub const AGAIN: Errno = Errno(11);
 
 pub const EXIST: Errno = Errno(17);
 
 const XDEV: Errno = Errno(18);
+
+pub const NODEV: Errno = Errno(19);
 
 const NOTDIR: Errno = Errno(20);
 
@@ -105,7 +109,9 @@ pub effect Files {
     fn close(fd: i32) -> Result<Unit, Errno>;
     fn mkdirat(dir: i32, path: Name, mode: u32) -> Result<Unit, Errno>;
     fn unlinkat(dir: i32, path: Name, flags: i32) -> Result<Unit, Errno>;
-    fn renameat(dir: i32, from_: Name, to_dir: i32, to: Name) -> Result<Unit, Errno>;
+    // `how` is `renameat2`'s flags.
+    fn renameat(dir: i32, from_: Name, to_dir: i32, to: Name, how: u32) -> Result<Unit, Errno>;
+    fn linkat(dir: i32, from_: Name, to_dir: i32, to: Name) -> Result<Unit, Errno>;
     fn symlinkat(target: Name, dir: i32, path: Name) -> Result<Unit, Errno>;
     fn readlinkat(dir: i32, path: Name, to: &mut [u8]) -> Result<usize, Errno>;
     fn statx(
@@ -118,6 +124,10 @@ pub effect Files {
     fn getdents64(dir: i32, to: &mut [u8]) -> Result<usize, Errno>;
     fn lseek(fd: i32, to: i64, from_: i32) -> Result<Unit, Errno>;
     fn fdatasync(fd: i32) -> Result<Unit, Errno>;
+    fn ftruncate(fd: i32, len: i64) -> Result<Unit, Errno>;
+    // `mode` is what the file's length does, `KEEP_SIZE` or 0.
+    fn fallocate(fd: i32, mode: i32, at: i64, len: i64) -> Result<Unit, Errno>;
+    fn flock(fd: i32, how: i32) -> Result<Unit, Errno>;
     fn read(fd: i32, to: &mut [u8]) -> Result<usize, Errno>;
     fn pread(fd: i32, to: usize, n: usize, at: i64) -> Result<usize, Errno>;
     fn pwrite(fd: i32, b: usize, n: usize, at: i64) -> Result<usize, Errno>;
@@ -165,6 +175,24 @@ extern "C" fn c_renameat(
     to: Ptr<u8> in foreign,
 ) -> i32 with {block} link "renameat";
 
+extern "C" fn c_renameat2(
+    run: Ptr<u8> in foreign,
+    number: i64,
+    dir: i64,
+    from_: Ptr<u8> in foreign,
+    to_dir: i64,
+    to: Ptr<u8> in foreign,
+    how: i64,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_linkat(
+    dir: i32,
+    from_: Ptr<u8> in foreign,
+    to_dir: i32,
+    to: Ptr<u8> in foreign,
+    flags: i32,
+) -> i32 with {block} link "linkat";
+
 extern "C" fn c_symlinkat(
     target: Ptr<u8> in foreign,
     dir: i32,
@@ -191,6 +219,17 @@ extern "C" fn c_lseek(fd: i32, to: i64, from_: i32) -> i64 with {block} link "ls
 
 extern "C" fn c_fdatasync(fd: i32) -> i32 with {block} link "fdatasync";
 
+extern "C" fn c_ftruncate(fd: i32, len: i64) -> i32 with {block} link "ftruncate";
+
+extern "C" fn c_fallocate(
+    fd: i32,
+    mode: i32,
+    at: i64,
+    len: i64,
+) -> i32 with {block} link "fallocate";
+
+extern "C" fn c_flock(fd: i32, how: i32) -> i32 with {block} link "flock";
+
 extern "C" fn c_read(fd: i32, to: &mut [u8]) -> isize with {block} link "read";
 
 extern "C" fn c_pread(fd: i32, to: usize, n: usize, at: i64) -> isize with {block} link "pread";
@@ -199,6 +238,10 @@ extern "C" fn c_pwrite(fd: i32, b: usize, n: usize, at: i64) -> isize with {bloc
 
 // The number is one on every architecture.
 const OPENAT2: i64 = 437;
+
+fn renameat2_number() -> i64 {
+    if machine() == AARCH64 { 276 } else { 316 }
+}
 
 handler Linux: link shared for Files {
     fn openat(dir, path, flags, mode) {
@@ -217,8 +260,15 @@ handler Linux: link shared for Files {
     fn unlinkat(dir, path, flags) {
         done(c_unlinkat(dir, path.0, flags))
     }
-    fn renameat(dir, from_, to_dir, to) {
-        done(c_renameat(dir, from_.0, to_dir, to.0))
+    fn renameat(dir, from_, to_dir, to, how) {
+        // One without flags is asked of every kernel and sandbox as it was.
+        if how == 0 { return done(c_renameat(dir, from_.0, to_dir, to.0)) };
+        let (a, b) = (i64::from(dir), i64::from(to_dir));
+        let r = c_renameat2(syscall(), renameat2_number(), a, from_.0, b, to.0, i64::from(how));
+        known(r).map(|_| ())
+    }
+    fn linkat(dir, from_, to_dir, to) {
+        done(c_linkat(dir, from_.0, to_dir, to.0, 0))
     }
     fn symlinkat(target, dir, path) {
         done(c_symlinkat(target.0, dir, path.0))
@@ -237,6 +287,15 @@ handler Linux: link shared for Files {
     }
     fn fdatasync(fd) {
         done(c_fdatasync(fd))
+    }
+    fn ftruncate(fd, len) {
+        done(c_ftruncate(fd, len))
+    }
+    fn fallocate(fd, mode, at, len) {
+        done(c_fallocate(fd, mode, at, len))
+    }
+    fn flock(fd, how) {
+        done(c_flock(fd, how))
     }
     fn read(fd, to) {
         moved(c_read(fd, to))
@@ -262,6 +321,8 @@ pub const EXCL: i32 = 0x80;
 pub const NOCTTY: i32 = 0x100;
 
 pub const TRUNC: i32 = 0x200;
+
+pub const APPEND: i32 = 0x400;
 
 pub const NONBLOCK: i32 = 0x800;
 
@@ -297,6 +358,16 @@ pub fn nofollow() -> i32 {
 
 // `unlinkat`'s, for a directory.
 pub const REMOVEDIR: i32 = 0x200;
+
+// `fallocate`'s: the file's length stays.
+pub const KEEP_SIZE: i32 = 1;
+
+// `flock`'s, none of which waits.
+pub const LOCK_SHARED: i32 = 5;
+
+pub const LOCK_EXCLUSIVE: i32 = 6;
+
+pub const UNLOCK: i32 = 8;
 
 // ── What a name is ──
 
@@ -473,6 +544,11 @@ impl Path {
         bytes(self.at +% self.start, self.end -% self.start) is b"." | b".."
     }
 
+    // Whether slashes follow the last component.
+    pub fn is_slashed(self) -> Bool {
+        self.end < self.len
+    }
+
     fn is_name(self) -> Bool {
         self.start == 0 && self.end == self.len && !self.is_dots()
     }
@@ -497,6 +573,12 @@ impl Path {
         beneath(dir, self.at, self.len, flags, mode)
     }
 
+    // The directory the whole path names.
+    pub fn folder(self, dir: i32) -> Result<Parent, Errno> with Alloc, Files {
+        let fd = self.beneath(dir, PATH | CLOEXEC | directory(), 0)?;
+        Ok(Parent { fd, _held: Some(Opened { fd }) })
+    }
+
     // The directory the last component is an entry of: `dir` itself where nothing leads to it.
     pub fn parent(self, dir: i32) -> Result<Parent, Errno> with Alloc, Files {
         if self.start == 0 { return Ok(Parent { fd: dir, _held: None }) };
@@ -509,6 +591,7 @@ impl Path {
     }
 }
 
+// A directory an op names an entry of.
 pub struct Parent {
     pub fd: i32,
     _held: Option<Opened>,

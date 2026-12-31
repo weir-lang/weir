@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/random.h>
@@ -1720,7 +1721,7 @@ int weir_dev_map_fault(void *addr) {
 }
 #endif
 
-static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t *val) {
+static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t mode, int64_t *val) {
   if (!weir_dev_open_flags_ok(flags)) return EINVAL;
   FsPath p;
   int err = fs_split(&p, s, n);
@@ -1734,11 +1735,13 @@ static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t *val) {
     if (flags & WEIR_DEV_O_CREATE) fl |= O_CREAT;
     if (flags & WEIR_DEV_O_TRUNC) fl |= O_TRUNC;
     if (flags & WEIR_DEV_O_EXCL) fl |= O_EXCL;
+    if (flags & WEIR_DEV_O_APPEND) fl |= O_APPEND;
     /* A FIFO with no writer blocks an open; a regular file ignores O_NONBLOCK. */
     if (flags & WEIR_DEV_O_MAP) fl |= O_NONBLOCK;
   }
-  uint64_t mode = (fl & O_CREAT) ? 0644 : 0;
-  int fd = fs_one_name(&p) ? fs_open_name(dir, s, fl, mode) : fs_beneath(dir, s, fl, mode);
+  if (flags & WEIR_DEV_O_NOFOLLOW) fl |= O_NOFOLLOW;
+  uint64_t perm = (fl & O_CREAT) ? (uint64_t)mode : 0;
+  int fd = fs_one_name(&p) ? fs_open_name(dir, s, fl, perm) : fs_beneath(dir, s, fl, perm);
   if (fd < 0) return errno;
   if (flags & WEIR_DEV_O_MAP) {
     err = fs_map(fd);
@@ -1751,8 +1754,8 @@ static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t *val) {
   return 0;
 }
 
-/* MKDIRAT and REMOVEAT: a file is unlinked, and a directory (unlink's EISDIR) removed. */
-static int fs_entry(int64_t op, int dir, char *s, size_t n) {
+/* MKDIRAT, with permissions `mode`, and REMOVEAT: a file is unlinked, and a directory (unlink's EISDIR) removed. */
+static int fs_entry(int64_t op, int dir, char *s, size_t n, int64_t mode) {
   FsPath p;
   int err = fs_split(&p, s, n);
   if (err) return err;
@@ -1764,7 +1767,7 @@ static int fs_entry(int64_t op, int dir, char *s, size_t n) {
   int r;
 #if !defined(__APPLE__)
   if (op == WEIR_DEV_MKDIRAT) {
-    r = mkdirat(pd, name, 0755);
+    r = mkdirat(pd, name, (mode_t)mode);
   } else {
     r = unlinkat(pd, name, 0);
     if (r < 0 && errno == EISDIR) r = unlinkat(pd, name, AT_REMOVEDIR);
@@ -1779,7 +1782,7 @@ static int fs_entry(int64_t op, int dir, char *s, size_t n) {
   int slash = p.end < p.n;
   p.s[p.end] = '\0';
   if (op == WEIR_DEV_MKDIRAT) {
-    r = mkdirat(pd, name, 0755);
+    r = mkdirat(pd, name, (mode_t)mode);
     err = r < 0 ? errno : 0;
   } else if (slash) {
     r = unlinkat(pd, name, AT_REMOVEDIR);
@@ -1798,7 +1801,29 @@ static int fs_entry(int64_t op, int dir, char *s, size_t n) {
   return err;
 }
 
-static int fs_rename(int dir, char *from, size_t nf, char *to, size_t nt) {
+/* renameat of `how` (WEIR_DEV_RENAME_*); 0 or the errno. */
+static int fs_renameat(int fd, const char *from, int tdir, const char *to, int64_t how) {
+  int r;
+#if defined(__APPLE__)
+  if (how) r = renameatx_np(fd, from, tdir, to, how == WEIR_DEV_RENAME_EXCHANGE ? RENAME_SWAP : RENAME_EXCL);
+#else
+  if (how) r = renameat2(fd, from, tdir, to, how == WEIR_DEV_RENAME_EXCHANGE ? RENAME_EXCHANGE : RENAME_NOREPLACE);
+#endif
+  else r = renameat(fd, from, tdir, to);
+  return r < 0 ? errno : 0;
+}
+
+#if defined(__APPLE__)
+/* 0 where entry `name` of `dir` is a directory, ENOTDIR where it is another node, a link not
+ * followed; else the errno of finding out. */
+static int fs_must_be_dir(int dir, const char *name) {
+  struct stat st;
+  if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno;
+  return S_ISDIR(st.st_mode) ? 0 : ENOTDIR;
+}
+#endif
+
+static int fs_rename(int dir, char *from, size_t nf, char *to, size_t nt, int64_t how) {
   FsPath f, t;
   int err = fs_split(&f, from, nf);
   if (!err) err = fs_split(&t, to, nt);
@@ -1810,20 +1835,107 @@ static int fs_rename(int dir, char *from, size_t nf, char *to, size_t nt) {
   err = fs_parent(dir, &t, &tdir, &town);
 #if defined(__APPLE__)
   /* Both names without their trailing `/`s, which Darwin may follow as a link. Linux's answer to
-   * one: ENOTDIR unless the entry renamed is a directory (a link is not followed). */
-  if (!err && (f.end < f.n || t.end < t.n)) {
-    struct stat st;
-    f.s[f.end] = '\0';
-    if (fstatat(fd, f.s + f.start, &st, AT_SYMLINK_NOFOLLOW) < 0) err = errno;
-    else if (!S_ISDIR(st.st_mode)) err = ENOTDIR;
-  }
+   * one: ENOTDIR unless the entry renamed is a directory (a link is not followed), of an exchange
+   * unless each entry its slash follows is, and of a name to be taken freshly EEXIST before that. */
+  int fslash = f.end < f.n, tslash = t.end < t.n;
   t.s[t.end] = '\0';
   f.s[f.end] = '\0';
+  if (!err && how == WEIR_DEV_RENAME_EXCHANGE) {
+    if (tslash) err = fs_must_be_dir(tdir, t.s + t.start);
+    if (!err && fslash) err = fs_must_be_dir(fd, f.s + f.start);
+  } else if (!err && (fslash || tslash)) {
+    int found = fs_must_be_dir(fd, f.s + f.start), held = fs_must_be_dir(tdir, t.s + t.start);
+    int taken = how && (held == 0 || held == ENOTDIR);
+    err = found == ENOTDIR && taken ? EEXIST : found;
+  }
 #endif
-  if (!err && renameat(fd, f.s + f.start, tdir, t.s + t.start) < 0) err = errno;
+  if (!err) err = fs_renameat(fd, f.s + f.start, tdir, t.s + t.start, how);
   if (town) close(tdir);
   if (fown) close(fd);
   return err;
+}
+
+/* LINKAT: `to` names the file or link `from` does. A slash after `from` follows a last link, which
+ * is held beneath `dir` as any is: the directory it leads to, which no name can be given to, is
+ * opened there and stands in its place. */
+static int fs_link(int dir, char *from, size_t nf, char *to, size_t nt) {
+  FsPath f, t;
+  int err = fs_split(&f, from, nf);
+  if (!err) err = fs_split(&t, to, nt);
+  if (err) return err;
+  if (fs_dots(&f) || fs_dots(&t)) return EINVAL;
+  int fd, tdir, fown, town, slash = f.end < f.n;
+  if (slash) {
+    fd = fs_beneath(dir, f.s, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    err = fd < 0 ? errno : 0;
+    fown = 1;
+  } else {
+    err = fs_parent(dir, &f, &fd, &fown);
+  }
+  if (err) return err;
+  err = fs_parent(dir, &t, &tdir, &town);
+  if (err) {
+    if (fown) close(fd);
+    return err;
+  }
+#if defined(__APPLE__)
+  /* As `fs_symlink`'s: nothing is made at `name/`. */
+  if (t.end < t.n) {
+    t.s[t.end] = '\0';
+    err = fs_must_be_dir(tdir, t.s + t.start);
+    err = err == 0 || err == ENOTDIR ? EEXIST : err;
+  } else
+#endif
+  if (linkat(fd, slash ? "." : f.s + f.start, tdir, t.s + t.start, 0) < 0) err = errno;
+#if defined(__APPLE__)
+  if (slash && err == EISDIR) err = EPERM;
+#endif
+  if (town) close(tdir);
+  if (fown) close(fd);
+  return err;
+}
+
+/* `len` bytes of blocks for `fd`'s file, its length as it was. */
+static int fs_reserve(int fd, int64_t len) {
+#if defined(__APPLE__)
+  struct stat st;
+  if (fstat(fd, &st) < 0) return errno;
+  int64_t have = (int64_t)st.st_blocks * 512;
+  if (len <= have) return 0;
+  fstore_t s = {.fst_flags = F_ALLOCATEALL, .fst_posmode = F_PEOFPOSMODE, .fst_length = len - have};
+  return fcntl(fd, F_PREALLOCATE, &s) < 0 ? errno : 0;
+#else
+  int r;
+  do r = fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, len);
+  while (r < 0 && errno == EINTR);
+  return r < 0 ? errno : 0;
+#endif
+}
+
+/* SET_SIZE: with `reserve` the blocks are taken before the length changes, so that a full disk
+ * refuses it whole. What fallocate says of a descriptor whose length cannot be set is ftruncate's
+ * EINVAL. */
+static int fs_set_size(int fd, int64_t len, int64_t reserve) {
+  int err = reserve && len ? fs_reserve(fd, len) : 0;
+  if (err == EBADF || err == EISDIR || err == ESPIPE || err == ENODEV) return EINVAL;
+  if (err) return err;
+  int r;
+  do r = ftruncate(fd, len);
+  while (r < 0 && errno == EINTR);
+  return r < 0 ? errno : 0;
+}
+
+/* LOCK: the open file's own, so two descriptors of one process are held apart as two processes
+ * are. It never waits. */
+static int fs_lock(int fd, int64_t how) {
+  struct stat st;
+  if (fstat(fd, &st) < 0) return errno;
+  if (S_ISDIR(st.st_mode)) return EISDIR;
+  if (S_ISSOCK(st.st_mode)) return EINVAL;
+  int what = how == WEIR_DEV_LOCK_NONE     ? LOCK_UN
+             : how == WEIR_DEV_LOCK_SHARED ? LOCK_SH | LOCK_NB
+                                           : LOCK_EX | LOCK_NB;
+  return flock(fd, what) < 0 ? errno : 0;
 }
 
 /* SIZE: a directory is EISDIR, a socket ESPIPE, as the interpreter's `op_size`. */
@@ -1904,7 +2016,7 @@ typedef struct {
 static FsKept g_list_kept[LIST_LOCKS];
 
 /* Bumped by every op that may make, remove or rename an entry (`fs_run`): OPENAT with CREATE,
- * MKDIRAT, REMOVEAT, RENAMEAT, SYMLINKAT. */
+ * MKDIRAT, REMOVEAT, RENAMEAT, SYMLINKAT, LINKAT. */
 static uint64_t g_list_changes;
 
 static void fs_snapshot_free(FsSnapshot *s) {
@@ -2417,6 +2529,13 @@ static ssize_t fs_at(const WeirDevOp *op) {
     return -1;
   }
 #endif
+#if defined(__APPLE__)
+  /* Darwin's pwrite goes where it is told even through O_APPEND, unlike Linux's. */
+  if (op->op == WEIR_DEV_WRITE_AT) {
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_APPEND) && lseek(fd, 0, SEEK_CUR) >= 0) return write(fd, op->buf, (size_t)op->len);
+  }
+#endif
   ssize_t n = op->op == WEIR_DEV_READ_AT ? pread(fd, op->buf, (size_t)op->len, (off_t)op->x)
                                          : pwrite(fd, op->buf, (size_t)op->len, (off_t)op->x);
 #if defined(__APPLE__)
@@ -2449,14 +2568,23 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
     err = fs_preopen((const char *)op->buf, (size_t)op->len, val);
     break;
   case WEIR_DEV_OPENAT:
-    err = fs_open(fd, (char *)op->buf, (size_t)op->len, op->x, val);
+    err = fs_open(fd, (char *)op->buf, (size_t)op->len, op->x, op->y, val);
     break;
   case WEIR_DEV_MKDIRAT:
   case WEIR_DEV_REMOVEAT:
-    err = fs_entry(op->op, fd, (char *)op->buf, (size_t)op->len);
+    err = fs_entry(op->op, fd, (char *)op->buf, (size_t)op->len, op->x);
     break;
   case WEIR_DEV_RENAMEAT:
-    err = fs_rename(fd, (char *)op->buf, (size_t)op->len, (char *)op->buf2, (size_t)op->len2);
+    err = fs_rename(fd, (char *)op->buf, (size_t)op->len, (char *)op->buf2, (size_t)op->len2, op->x);
+    break;
+  case WEIR_DEV_LINKAT:
+    err = fs_link(fd, (char *)op->buf, (size_t)op->len, (char *)op->buf2, (size_t)op->len2);
+    break;
+  case WEIR_DEV_SET_SIZE:
+    err = fs_set_size(fd, op->x, op->y);
+    break;
+  case WEIR_DEV_LOCK:
+    err = fs_lock(fd, op->x);
     break;
   case WEIR_DEV_SIZE:
     err = fs_size(fd, val);
@@ -2503,7 +2631,8 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
   }
   /* After the op, so that a listing read before its change never passes for one read after. */
   if ((op->op == WEIR_DEV_OPENAT && (op->x & WEIR_DEV_O_CREATE)) || op->op == WEIR_DEV_MKDIRAT ||
-      op->op == WEIR_DEV_REMOVEAT || op->op == WEIR_DEV_RENAMEAT || op->op == WEIR_DEV_SYMLINKAT)
+      op->op == WEIR_DEV_REMOVEAT || op->op == WEIR_DEV_RENAMEAT || op->op == WEIR_DEV_SYMLINKAT ||
+      op->op == WEIR_DEV_LINKAT)
     __atomic_add_fetch(&g_list_changes, 1, __ATOMIC_ACQ_REL);
   if (err) {
     *val = err;

@@ -11011,7 +11011,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
 
-**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: a new way to open, make, or rename a file. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags, a mode past `0o777`
+**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38). An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
 
 **A-disk-close-clean-descriptor** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree (§4 *Device disk*): a close syncs only a descriptor written through since its last successful sync, so closing a clean descriptor of a file leaves another descriptor's writes to it unsynced, as natively, where no `fdatasync` runs; one path
 
@@ -11024,6 +11024,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-disk-names** ✅ R-Device clause 13 on the root's `Loopback` tree: a creation, `rename` or `remove` is unsynced until an `op_sync` of its directory; `disk_settle[lb](-1, how)` settles the tree's unsynced names before any file, as one item (lost takes them all back, kept none, torn the last), a removed file's bytes return with its name; `disk_lose[lb](f, 1)` takes back a directory's unsynced names or a file's unsynced writes, as a failed sync whose pages are evicted loses them, and `disk_lose[lb](d, 0)` leaves a directory's unsynced names in place but never durable, so a sync of it leaves them unsynced and any crash takes them back, until a later change of the directory writes it again: they are unsynced as before the failure, and a sync makes them durable; one path
 
 **A-disk-names-shared-dir** ✅ R-Device clause 13 on the root's `Loopback` tree (§4 *Device disk*): a sync of a directory makes durable each earlier name change sharing a directory with one it makes durable, so a crash never takes back a change a durable one rests on; one path
+
+**A-disk-set-size-and-link** ✅ R-Device clause 13 over `op_set_size` and `op_linkat` on the root's `Loopback` tree (§4 *Device disk*): a length changed since the last sync goes back whole with a crash, or is kept, and never tears, two ways; the close of the descriptor it was changed through makes it durable. A second name of a file is a change of names, which a crash takes back and the file keeps its first
 
 **A-disk-settle** ✅ R-Device clause 13 on the root's `Loopback` tree: a write is unsynced until `op_sync` or a syncing close; `disk_unsynced[lb](-1)` answers in how many ways a crash can leave the first file holding such writes, and `disk_settle[lb](-1, how)` leaves it as a crash would, lost, kept, or torn three ways (the last write cut to its first half, missing its first half, or missing its second half with the file as long as if written, a missing byte zero past the old end); `disk_lose[lb](f, 0)` leaves the writes readable but never durable, a later sync succeeding without them and any crash taking them back, and `disk_lose[lb](f, 1)` takes them back now; one path
 

@@ -11,13 +11,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::desc::{EINVAL, EIO, ENOSYS, ESPIPE, FileRef, MAX_FILE_BYTES};
+use super::desc::{EINVAL, EIO, ESPIPE, FileRef, Lock, MAX_FILE_BYTES};
+use super::device::file_off;
 use super::verdict::{Kind, Listing, Stat};
 use super::*;
 use crate::syntax::FileKind;
 
 mod darwin;
 mod disk;
+mod host;
 mod lease;
 mod meta;
 use disk::synced;
@@ -26,6 +28,8 @@ use meta::{Meta, host_stat};
 
 pub(super) const ENOENT: i64 = 2;
 pub(super) const EBADF: i64 = 9;
+const EPERM: i64 = 1;
+pub(super) const EAGAIN: i64 = 11;
 const EEXIST: i64 = 17;
 const EOPNOTSUPP: i64 = 95;
 const EXDEV: i64 = 18;
@@ -52,6 +56,11 @@ const TRUNC: i64 = 8;
 const EXCL: i64 = 16;
 const DIR: i64 = 32;
 const MAP: i64 = 64;
+const APPEND: i64 = 128;
+const NOFOLLOW: i64 = 256;
+
+/// The permissions a creation may ask for (R-Path clause 10).
+const MODES: std::ops::RangeInclusive<i128> = 0..=0o777;
 
 /// The host's `O_NONBLOCK`, which a `MAP` open of a host file adds (`host_file`): Linux's, or
 /// Darwin's and the BSDs' (Linux's bits there are `O_EXCL`, under which a FIFO open waits).
@@ -59,6 +68,12 @@ const MAP: i64 = 64;
 const O_NONBLOCK: i32 = 0o4000;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 const O_NONBLOCK: i32 = 0x4;
+
+/// The host's `O_APPEND`, given beside a truncation, which `OpenOptions::append` refuses.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_APPEND: i32 = 0o2000;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const O_APPEND: i32 = 0x8;
 
 /// What an `op_openat`'s flags ask for, within their domain (R-Path clause 2).
 #[derive(Clone, Copy)]
@@ -70,12 +85,49 @@ struct Open {
     excl: bool,
     dir: bool,
     map: bool,
+    append: bool,
+    nofollow: bool,
+    /// The permissions of a file it makes.
+    mode: u32,
 }
 
-/// `flags` read as an open, or `EINVAL` outside the domain: an unknown bit, no access, `DIR`
-/// with a write or `MAP`, `CREATE` or `TRUNC` without `WRITE`, `EXCL` without `CREATE`, `MAP`
-/// with `WRITE`.
-fn open_flags(flags: i64) -> Result<Open, i64> {
+impl Open {
+    /// Whether it follows a link at the path's end. An exclusive creation finds the name taken
+    /// by a link, wherever that leads.
+    fn follows(self) -> bool {
+        !self.nofollow && !(self.create && self.excl)
+    }
+
+    /// The descriptor of file `file` it opens.
+    fn opened(self, file: FileRef, dirty: bool, failed: bool) -> Desc {
+        Desc::File(OpenFile {
+            file,
+            read: self.read,
+            write: self.write,
+            append: self.append,
+            lock: Lock::None,
+            dirty,
+            failed,
+            snapshot: None,
+        })
+    }
+
+    /// What it answers for a link it does not follow.
+    fn refusal(self) -> i64 {
+        if self.create && self.excl {
+            EEXIST
+        } else if self.dir {
+            ENOTDIR
+        } else {
+            ELOOP
+        }
+    }
+}
+
+/// `flags` and `mode` read as an open, or `EINVAL` outside the domain: an unknown bit, no access,
+/// `DIR` with a write or `MAP`, `CREATE`, `TRUNC` or `APPEND` without `WRITE`, `EXCL` without
+/// `CREATE`, `MAP` with `WRITE`, a mode past `0o777`.
+fn open_flags(flags: i64, mode: i128) -> Result<Open, i64> {
     let has = |b: i64| flags & b != 0;
     let o = Open {
         read: has(READ),
@@ -85,13 +137,18 @@ fn open_flags(flags: i64) -> Result<Open, i64> {
         excl: has(EXCL),
         dir: has(DIR),
         map: has(MAP),
+        append: has(APPEND),
+        nofollow: has(NOFOLLOW),
+        mode: u32::try_from(mode).unwrap_or(0),
     };
-    let bad = flags & !(READ | WRITE | CREATE | TRUNC | EXCL | DIR | MAP) != 0
+    let known = READ | WRITE | CREATE | TRUNC | EXCL | DIR | MAP | APPEND | NOFOLLOW;
+    let bad = flags & !known != 0
+        || !MODES.contains(&mode)
         || if o.dir {
-            o.write || o.create || o.trunc || o.excl || o.map
+            o.write || o.create || o.trunc || o.excl || o.map || o.append
         } else {
             !(o.read || o.write)
-                || ((o.create || o.trunc) && !o.write)
+                || ((o.create || o.trunc || o.append) && !o.write)
                 || (o.excl && !o.create)
                 || (o.map && o.write)
         };
@@ -149,7 +206,7 @@ fn dots(c: &[u8]) -> bool {
     c == b"." || c == b".."
 }
 
-/// A node of the simulated tree. A removed node (`linked` false) stays while descriptors name
+/// A node of the simulated tree. A removed node (no `links`, `linked` false) stays while descriptors name
 /// it; a file's bytes count against the run's memory while it is linked or open, and are kept
 /// while an unsynced name change could link it again. Under the host's overlay a node loaded
 /// from the host keeps the host path its contents come from (`host`) until a path first needs
@@ -163,7 +220,8 @@ fn dots(c: &[u8]) -> bool {
 pub(super) enum FsNode {
     File {
         bytes: Vec<u8>,
-        linked: bool,
+        /// How many entries of directories name it.
+        links: usize,
         opens: usize,
         host: Option<PathBuf>,
         unsynced: Vec<Unsynced>,
@@ -180,12 +238,17 @@ pub(super) enum FsNode {
     },
     /// A symbolic link and its target: `op_symlinkat` makes one, and a host directory's
     /// snapshot holds one. A walk follows it by `beneath`'s rule (systems.md §27.4).
-    Link { target: Vec<u8>, meta: Meta },
+    Link {
+        target: Vec<u8>,
+        links: usize,
+        meta: Meta,
+    },
 }
 
 /// A write to a simulated file that no sync has made durable: where it landed and how long it
 /// was, the file's length before it, and the bytes it overwrote below that length, so a crash
-/// can take it back. An append overwrote nothing. `doomed`: a failed sync left it readable but
+/// can take it back. An append overwrote nothing. `to`: it was no write but `op_set_size` to that
+/// length, of `len` 0 and `off` the shorter length, `old` the bytes it cut. `doomed`: a failed sync left it readable but
 /// not durable (`disk_lose` with `how` 0): no later sync makes it durable and every crash takes
 /// it back (systems.md §21.14). `by`: the label of the process whose op made it (`op_by`), whose
 /// crash settles its file.
@@ -193,6 +256,7 @@ pub(super) enum FsNode {
 pub(super) struct Unsynced {
     off: usize,
     len: usize,
+    to: Option<usize>,
     before: usize,
     old: Vec<u8>,
     doomed: bool,
@@ -201,16 +265,18 @@ pub(super) struct Unsynced {
 
 /// An op's change to the tree's names that no sync of a directory has made durable (systems.md
 /// §21.14): for each entry it changed, the directory, the name and the node the entry held
-/// before it (`None`: no entry), and for a directory it moved, that directory and its parent
+/// before it (`None`: no entry), and for each directory it moved, that directory and its parent
 /// before, so a crash can take the op back. A creation, `mkdir` and `remove` change one entry,
-/// a `rename` two, which a crash takes back together. `doomed`: a failed sync of a directory it
+/// a `rename` two, which a crash takes back together, two directories moving where it `swaps`
+/// the names. `doomed`: a failed sync of a directory it
 /// changed left it, and no later change shares a directory with it (one would revive it,
 /// `note_names`); no sync makes it durable and every crash takes it back. `by`: the label of the
 /// process whose op made it (`op_by`).
 #[derive(Clone)]
 pub(super) struct NameChange {
     edits: Vec<(usize, Vec<u8>, Option<usize>)>,
-    moved: Option<(usize, usize)>,
+    moved: Vec<(usize, usize)>,
+    swaps: bool,
     doomed: bool,
     by: i64,
 }
@@ -239,13 +305,13 @@ impl FsNode {
             failed: false,
             meta,
         };
-        let mut t = vec![dir(0, None, Meta::made(1, SIM_WALL_EPOCH_NS))];
+        let mut t = vec![dir(0, None, Meta::made(1, SIM_WALL_EPOCH_NS, 0o755))];
         if let Some(h) = world
             && let Some(snap) = &h.overlay
         {
             let meta = |p: &Path| match snap.stat(p, read_stat) {
                 Ok(s) => Meta::of_host(s),
-                Err(_) => Meta::made(0, SIM_WALL_EPOCH_NS),
+                Err(_) => Meta::made(0, SIM_WALL_EPOCH_NS, 0o755),
             };
             t.push(dir(HOST_ROOT, Some(h.cwd.clone()), meta(&h.cwd)));
             for (i, (_, p)) in h.dirs.iter().enumerate() {
@@ -287,6 +353,16 @@ fn read_stat(p: &Path) -> Result<Stat, i64> {
     std::fs::metadata(p)
         .map(|m| host_stat(&m))
         .map_err(|e| errno(&e))
+}
+
+/// What `op_renameat` does where the new name is taken (R-Path clause 10).
+#[derive(Clone, Copy)]
+enum Rename {
+    Replace,
+    /// It is refused.
+    Fresh,
+    /// The two names swap.
+    Exchange,
 }
 
 /// Where a walk ends: at a node, or at a missing last component, which the directory it names
@@ -540,7 +616,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 },
                 Kind::File => FsNode::File {
                     bytes: Vec::new(),
-                    linked: true,
+                    links: 1,
                     opens: 0,
                     host: Some(at),
                     unsynced: Vec::new(),
@@ -549,6 +625,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 },
                 Kind::Link(target) => FsNode::Link {
                     target: target.clone(),
+                    links: 1,
                     meta,
                 },
             };
@@ -678,8 +755,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     fn linked(&self, n: usize) -> bool {
         match &self.files[n] {
-            FsNode::Dir { linked, .. } | FsNode::File { linked, .. } => *linked,
-            FsNode::Link { .. } => true,
+            FsNode::Dir { linked, .. } => *linked,
+            FsNode::File { links, .. } | FsNode::Link { links, .. } => *links > 0,
         }
     }
 
@@ -691,34 +768,34 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             FsNode::File { .. } | FsNode::Link { .. } => None,
         };
         if let Some(n) = n {
-            self.set_linked(n, false);
+            self.name_node(n, false);
             self.reclaim_file(n);
         }
     }
 
-    /// Marks node `n` linked or not: a file nothing holds open counts against the run's memory
-    /// exactly while it is linked.
-    fn set_linked(&mut self, n: usize, to: bool) {
-        let (was, held_bytes) = match &mut self.files[n] {
+    /// Gives node `n` one name more (`more`) or one fewer: a file nothing holds open counts
+    /// against the run's memory exactly while it has one.
+    fn name_node(&mut self, n: usize, more: bool) {
+        let count = |links: &mut usize| {
+            *links = if more { *links + 1 } else { *links - 1 };
+            *links == usize::from(more)
+        };
+        match &mut self.files[n] {
             FsNode::File {
                 bytes,
-                linked,
+                links,
                 opens,
                 ..
             } => {
-                let was = std::mem::replace(linked, to);
-                (was, (*opens == 0).then_some(bytes.len()))
+                let crossed = count(links);
+                if crossed && *opens == 0 {
+                    let k = bytes.len();
+                    self.mem = if more { self.mem + k } else { self.mem - k };
+                }
             }
-            FsNode::Dir { linked, .. } => (std::mem::replace(linked, to), None),
-            FsNode::Link { .. } => (true, None),
-        };
-        if let Some(k) = held_bytes
-            && was != to
-        {
-            if to {
-                self.mem += k;
-            } else {
-                self.mem -= k;
+            FsNode::Dir { linked, .. } => *linked = more,
+            FsNode::Link { links, .. } => {
+                count(links);
             }
         }
     }
@@ -730,7 +807,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if !held
             && let FsNode::File {
                 bytes,
-                linked: false,
+                links: 0,
                 opens: 0,
                 unsynced,
                 ..
@@ -750,7 +827,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn note_names(
         &mut self,
         edits: Vec<(usize, Vec<u8>, Option<usize>)>,
-        moved: Option<(usize, usize)>,
+        moved: Vec<(usize, usize)>,
+        swaps: bool,
     ) {
         let mut dirs: Vec<usize> = edits.iter().map(|e| e.0).collect();
         let mut grew = true;
@@ -771,6 +849,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.names_unsynced.push(NameChange {
             edits,
             moved,
+            swaps,
             doomed: false,
             by: self.op_by,
         });
@@ -792,18 +871,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 };
                 if cur != old {
                     if let Some(c) = cur {
-                        self.set_linked(c, false);
+                        self.name_node(c, false);
                         touched.push(c);
                     }
                     if let Some(o) = old {
-                        self.set_linked(o, true);
+                        self.name_node(o, true);
                     }
                 }
             }
-            if let Some((n, p)) = c.moved
-                && let FsNode::Dir { parent, .. } = &mut self.files[n]
-            {
-                *parent = p;
+            for (n, p) in c.moved {
+                if let FsNode::Dir { parent, .. } = &mut self.files[n] {
+                    *parent = p;
+                }
             }
         }
         for n in touched {
@@ -822,7 +901,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// `op_openat(dir, path, flags)` (R-Path).
+    /// `op_openat(dir, path, flags, mode)` (R-Path).
     pub(super) fn fs_open(&mut self, args: &[Value<'p>]) -> R<Result<Value<'p>, i64>> {
         let path = self.path_arg(&args[1])?;
         let flags = bytes::int_arg(&args[2])?;
@@ -830,10 +909,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let dir = self.dir_arg(&args[0])?;
         let o = match i64::try_from(flags)
             .map_err(|_| EINVAL)
-            .and_then(open_flags)
+            .and_then(|f| open_flags(f, mode))
         {
-            Ok(_) if !(0..=0o777).contains(&mode) => return Ok(Err(EINVAL)),
-            Ok(_) if mode != 0o644 => return Ok(Err(ENOSYS)),
             Ok(o) => o,
             Err(e) => return Ok(Err(e)),
         };
@@ -910,35 +987,24 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             self.parent(dir, s)?;
             return Err(EISDIR);
         }
-        let n = match self.fs_resolve(dir, &s.walk(), true)? {
+        let n = match self.fs_resolve(dir, &s.walk(), o.follows())? {
             Walked::At(n) => n,
             Walked::Absent(..) | Walked::AbsentDir if !o.create => return Err(ENOENT),
             Walked::AbsentDir => return Err(EISDIR),
             Walked::Absent(p, _) if !self.linked(p) => return Err(ENOENT),
             Walked::Absent(p, name) => {
-                let meta = self.new_meta();
+                let meta = self.new_meta(o.mode);
                 let n = self.files.push(FsNode::File {
                     bytes: Vec::new(),
-                    linked: true,
+                    links: 1,
                     opens: 1,
                     host: None,
                     unsynced: Vec::new(),
                     failed: false,
                     meta,
                 });
-                if let FsNode::Dir { names, .. } = &mut self.files[p] {
-                    names.insert(name.clone(), n);
-                }
-                self.stamp(p);
-                self.note_names(vec![(p, name, None)], None);
-                return Ok(Desc::File(OpenFile {
-                    file: FileRef::Sim(n),
-                    read: o.read,
-                    write: o.write,
-                    dirty: false,
-                    failed: false,
-                    snapshot: None,
-                }));
+                self.enter(p, name, n);
+                return Ok(o.opened(FileRef::Sim(n), false, false));
             }
         };
         if o.create && o.excl {
@@ -949,7 +1015,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             FsNode::Dir { .. } => return Ok(self.dir_desc(n)),
             FsNode::File { .. } if o.dir => return Err(ENOTDIR),
             FsNode::File { .. } => {}
-            FsNode::Link { .. } => unreachable!("a walk follows every link"),
+            FsNode::Link { .. } => return Err(o.refusal()),
         }
         self.load_file(n, o.trunc)?;
         if let FsNode::File {
@@ -971,14 +1037,17 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if o.trunc {
             self.stamp(n);
         }
-        Ok(Desc::File(OpenFile {
-            file: FileRef::Sim(n),
-            read: o.read,
-            write: o.write,
-            dirty: false,
-            failed: self.unseen(n),
-            snapshot: None,
-        }))
+        Ok(o.opened(FileRef::Sim(n), false, self.unseen(n)))
+    }
+
+    /// Makes `n` the entry `name` of directory `d`, which has none such: a creation's change of
+    /// names.
+    fn enter(&mut self, d: usize, name: Vec<u8>, n: usize) {
+        if let FsNode::Dir { names, .. } = &mut self.files[d] {
+            names.insert(name.clone(), n);
+        }
+        self.stamp(d);
+        self.note_names(vec![(d, name, None)], Vec::new(), false);
     }
 
     /// `op_mkdirat(dir, path, mode)`, `op_removeat(dir, path)`: the entry checks first.
@@ -994,27 +1063,25 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             None => 0o755,
         };
         let res = (|| {
-            if !(0..=0o777).contains(&mode) {
+            if !MODES.contains(&mode) {
                 return Err(EINVAL);
             }
-            if mode != 0o755 {
-                return Err(ENOSYS);
-            }
+            let mode = u32::try_from(mode).unwrap_or(0);
             let s = split(&path)?;
             if dots(s.last) {
                 return Err(EINVAL);
             }
             match (dir?, op) {
-                (DirRef::Sim(d), DeviceOp::Mkdirat) => self.sim_mkdir(d, &s),
+                (DirRef::Sim(d), DeviceOp::Mkdirat) => self.sim_mkdir(d, &s, mode),
                 (DirRef::Sim(d), _) => self.sim_remove(d, &s),
-                (DirRef::Host(root), DeviceOp::Mkdirat) => host_mkdir(&root, &s),
+                (DirRef::Host(root), DeviceOp::Mkdirat) => host_mkdir(&root, &s, mode),
                 (DirRef::Host(root), _) => host_remove(&root, &s),
             }
         })();
         Ok(res.map(|()| Value::Unit))
     }
 
-    fn sim_mkdir(&mut self, dir: usize, s: &Split<'_>) -> Result<(), i64> {
+    fn sim_mkdir(&mut self, dir: usize, s: &Split<'_>, mode: u32) -> Result<(), i64> {
         let p = self.parent(dir, s)?;
         if self.names_of(p)?.is_some_and(|m| m.contains_key(s.last)) {
             return Err(EEXIST);
@@ -1022,7 +1089,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if !self.linked(p) {
             return Err(ENOENT);
         }
-        let meta = self.new_meta();
+        let meta = self.new_meta(mode);
         let n = self.files.push(FsNode::Dir {
             names: BTreeMap::new(),
             parent: p,
@@ -1031,11 +1098,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             failed: false,
             meta,
         });
-        if let FsNode::Dir { names, .. } = &mut self.files[p] {
-            names.insert(s.last.to_vec(), n);
-        }
-        self.stamp(p);
-        self.note_names(vec![(p, s.last.to_vec(), None)], None);
+        self.enter(p, s.last.to_vec(), n);
         Ok(())
     }
 
@@ -1049,61 +1112,172 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Some(names) if !names.is_empty() => return Err(ENOTEMPTY),
             _ => {}
         }
-        self.note_names(vec![(p, s.last.to_vec(), Some(n))], None);
+        self.note_names(vec![(p, s.last.to_vec(), Some(n))], Vec::new(), false);
         self.unlink(p, s.last);
         self.stamp_status(n);
         self.stamp(p);
         Ok(())
     }
 
-    /// `op_renameat(dir, from, to, how)`.
+    /// `op_renameat(dir, from, to, how)` and, with no `how`, `op_linkat(dir, from, to)`.
     pub(super) fn fs_rename(&mut self, args: &[Value<'p>]) -> R<Result<Value<'p>, i64>> {
         let from = self.path_arg(&args[1])?;
         let to = self.path_arg(&args[2])?;
-        let how = bytes::int_arg(&args[3])?;
+        let how = match args.get(3) {
+            Some(h) => Some(bytes::int_arg(h)?),
+            None => None,
+        };
         let dir = self.dir_arg(&args[0])?;
         let res = (|| {
-            match how {
-                0 => {}
-                1 | 2 => return Err(ENOSYS),
-                _ => return Err(EINVAL),
-            }
+            let how = match how {
+                None => None,
+                Some(0) => Some(Rename::Replace),
+                Some(1) => Some(Rename::Fresh),
+                Some(2) => Some(Rename::Exchange),
+                Some(_) => return Err(EINVAL),
+            };
             let (f, t) = (split(&from)?, split(&to)?);
             if dots(f.last) || dots(t.last) {
                 return Err(EINVAL);
             }
-            match dir? {
-                DirRef::Sim(d) => self.sim_rename(d, &f, &t),
-                DirRef::Host(root) => host_rename(&root, &f, &t),
+            match (dir?, how) {
+                (DirRef::Sim(d), None) => self.sim_link(d, &f, &t),
+                (DirRef::Sim(d), Some(how)) => self.sim_rename(d, &f, &t, how),
+                (DirRef::Host(root), None) => {
+                    // A slash after it follows a last link, which stays beneath the root.
+                    let from = beneath(&root, &f.walk(), false)?;
+                    let to = host_entry(&root, &t)?;
+                    std::fs::hard_link(from, to).map_err(|e| errno(&e))
+                }
+                (DirRef::Host(root), Some(how)) => host_rename(&root, &f, &t, how),
             }
         })();
         Ok(res.map(|()| Value::Unit))
     }
 
-    fn sim_rename(&mut self, dir: usize, f: &Split<'_>, t: &Split<'_>) -> Result<(), i64> {
+    /// Makes `t` one more name of the file or link `f` names, its last link not followed.
+    fn sim_link(&mut self, dir: usize, f: &Split<'_>, t: &Split<'_>) -> Result<(), i64> {
+        let Walked::At(n) = self.fs_resolve(dir, &f.walk(), false)? else {
+            return Err(ENOENT);
+        };
+        let p = self.parent(dir, t)?;
+        if self.names_of(p)?.is_some_and(|m| m.contains_key(t.last)) {
+            return Err(EEXIST);
+        }
+        if t.slash || !self.linked(p) {
+            return Err(ENOENT);
+        }
+        if matches!(self.files[n], FsNode::Dir { .. }) {
+            return Err(EPERM);
+        }
+        // Its record is told from here on by what it holds.
+        self.load_for_record(n)?;
+        self.enter(p, t.last.to_vec(), n);
+        self.name_node(n, true);
+        self.stamp_status(n);
+        Ok(())
+    }
+
+    /// Whether directory `d` is `top` or beneath it.
+    fn is_beneath(&self, mut d: usize, top: usize) -> bool {
+        loop {
+            if d == top {
+                return true;
+            }
+            match &self.files[d] {
+                FsNode::Dir { parent, .. } if *parent != d => d = *parent,
+                _ => return false,
+            }
+        }
+    }
+
+    /// The parent of `n` where it is a directory.
+    fn dir_parent(&self, n: usize) -> Option<usize> {
+        match &self.files[n] {
+            FsNode::Dir { parent, .. } => Some(*parent),
+            FsNode::File { .. } | FsNode::Link { .. } => None,
+        }
+    }
+
+    /// Puts `n`, which leaves its entry, under `name` of directory `d`.
+    fn move_to(&mut self, n: usize, d: usize, name: &[u8]) {
+        if let FsNode::Dir { names, .. } = &mut self.files[d] {
+            names.insert(name.to_vec(), n);
+        }
+        if let FsNode::Dir { parent, .. } = &mut self.files[n] {
+            *parent = d;
+        }
+        self.stamp_status(n);
+    }
+
+    /// Loads what `n` holds where the host's record says how much, before a change drops that
+    /// record.
+    fn load_for_record(&mut self, n: usize) -> Result<(), i64> {
+        self.load_dir(n)?;
+        self.load_file(n, false)
+    }
+
+    /// Swaps entry `f` of directory `fp`, which is `n`, and entry `t` of `tp`, which is `o`.
+    fn sim_exchange(
+        &mut self,
+        (fp, f, n): (usize, &Split<'_>, usize),
+        (tp, t, o): (usize, &Split<'_>, usize),
+    ) -> Result<(), i64> {
+        let moved: Vec<(usize, usize)> = [(n, fp), (o, tp)]
+            .into_iter()
+            .filter(|&(x, _)| self.dir_parent(x).is_some())
+            .collect();
+        let is_dir = |x| moved.iter().any(|m| m.0 == x);
+        if t.slash && !is_dir(o) || f.slash && !is_dir(n) {
+            return Err(ENOTDIR);
+        }
+        // Neither moves beneath itself.
+        if is_dir(n) && self.is_beneath(tp, n) || is_dir(o) && self.is_beneath(fp, o) {
+            return Err(EINVAL);
+        }
+        if n == o {
+            return Ok(());
+        }
+        self.load_for_record(o)?;
+        let edits = vec![
+            (fp, f.last.to_vec(), Some(n)),
+            (tp, t.last.to_vec(), Some(o)),
+        ];
+        self.note_names(edits, moved, true);
+        self.move_to(n, tp, t.last);
+        self.move_to(o, fp, f.last);
+        self.stamp(fp);
+        self.stamp(tp);
+        Ok(())
+    }
+
+    fn sim_rename(
+        &mut self,
+        dir: usize,
+        f: &Split<'_>,
+        t: &Split<'_>,
+        how: Rename,
+    ) -> Result<(), i64> {
         let fp = self.parent(dir, f)?;
         let Some(&n) = self.names_of(fp)?.and_then(|m| m.get(f.last)) else {
             return Err(ENOENT);
         };
+        self.load_for_record(n)?;
         let tp = self.parent(dir, t)?;
+        let held = self.names_of(tp)?.and_then(|m| m.get(t.last)).copied();
+        match (how, held) {
+            (Rename::Fresh, Some(_)) => return Err(EEXIST),
+            (Rename::Exchange, None) => return Err(ENOENT),
+            (Rename::Exchange, Some(o)) => return self.sim_exchange((fp, f, n), (tp, t, o)),
+            _ => {}
+        }
         let is_dir = matches!(self.files[n], FsNode::Dir { .. });
         if !is_dir && (f.slash || t.slash) {
             return Err(ENOTDIR);
         }
-        if is_dir {
-            // A directory may not move beneath itself.
-            let mut up = tp;
-            loop {
-                if up == n {
-                    return Err(EINVAL);
-                }
-                match &self.files[up] {
-                    FsNode::Dir { parent, .. } if *parent != up => up = *parent,
-                    _ => break,
-                }
-            }
+        if is_dir && self.is_beneath(tp, n) {
+            return Err(EINVAL);
         }
-        let held = self.names_of(tp)?.and_then(|m| m.get(t.last)).copied();
         match held {
             Some(old) if old == n => return Ok(()),
             Some(old) => match (self.names_of(old)?, is_dir) {
@@ -1115,12 +1289,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             None if !self.linked(tp) => return Err(ENOENT),
             None => {}
         }
-        let was = match &self.files[n] {
-            FsNode::Dir { parent, .. } => Some((n, *parent)),
-            FsNode::File { .. } | FsNode::Link { .. } => None,
-        };
+        let was = self.dir_parent(n).map(|p| (n, p));
         let edits = vec![(fp, f.last.to_vec(), Some(n)), (tp, t.last.to_vec(), held)];
-        self.note_names(edits, was);
+        self.note_names(edits, was.into_iter().collect(), false);
         if let Some(old) = held {
             self.unlink(tp, t.last);
             self.stamp_status(old);
@@ -1128,13 +1299,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if let FsNode::Dir { names, .. } = &mut self.files[fp] {
             names.remove(f.last);
         }
-        if let FsNode::Dir { names, .. } = &mut self.files[tp] {
-            names.insert(t.last.to_vec(), n);
-        }
-        if let FsNode::Dir { parent, .. } = &mut self.files[n] {
-            *parent = tp;
-        }
-        self.stamp_status(n);
+        self.move_to(n, tp, t.last);
         self.stamp(fp);
         self.stamp(tp);
         Ok(())
@@ -1257,11 +1422,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// many bytes it took. A simulated file grown past `MAX_FILE_BYTES` ends the run.
     pub(super) fn file_write(&mut self, f: usize, off: usize, src: &[u8]) -> R<Result<usize, i64>> {
         let n = src.len();
-        let node = match &mut self.fds[f] {
+        let (node, append) = match &mut self.fds[f] {
             Desc::File(OpenFile {
                 file: FileRef::Host(h),
                 ..
             }) => {
+                // A descriptor opened to append writes at the end wherever it was sought to.
                 let r = h
                     .seek(SeekFrom::Start(off as u64))
                     .and_then(|_| h.write(src))
@@ -1271,17 +1437,19 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
             Desc::File(OpenFile {
                 file: FileRef::Sim(node),
+                append,
                 ..
-            }) => *node,
+            }) => (*node, *append),
             _ => return Ok(Err(ESPIPE)),
         };
-        if n > 0 && off + n > MAX_FILE_BYTES {
-            return Err(Stop::Limit(Limit::Memory));
-        }
         let len = match &self.files[node] {
             FsNode::File { bytes, .. } => bytes.len(),
             FsNode::Dir { .. } | FsNode::Link { .. } => return Ok(Err(EBADF)),
         };
+        let off = if append { len } else { off };
+        if n > 0 && off + n > MAX_FILE_BYTES {
+            return Err(Stop::Limit(Limit::Memory));
+        }
         // The zeros a write past the end adds are made, and held, as its bytes are; a
         // zero-length write adds none.
         let grown = if n > 0 {
@@ -1301,6 +1469,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             unsynced.push(Unsynced {
                 off,
                 len: n,
+                to: None,
                 before: len,
                 old,
                 doomed: false,
@@ -1318,6 +1487,99 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(Ok(n))
     }
 
+    /// `op_set_size(f, len, reserve)`: `f`'s file cut to `len` bytes or grown with zeros, by a
+    /// descriptor open for writing, else `EINVAL`. On the host `reserve` 1 has the blocks taken
+    /// first; the tree has none. The change is unsynced as a write is, and does not tear.
+    pub(super) fn fs_set_size(&mut self, args: &[Value<'p>]) -> R<Result<Value<'p>, i64>> {
+        let f = self.fd_of(&args[0])?;
+        let len = file_off(&args[1])?;
+        let reserve = match bytes::int_arg(&args[2])? {
+            0 => false,
+            1 => true,
+            _ => return Ok(Err(EINVAL)),
+        };
+        if i64::try_from(len).is_err() {
+            return Ok(Err(EINVAL));
+        }
+        let node = match &self.fds[f] {
+            Desc::Closed => return ill("a resize of a closed descriptor"),
+            Desc::File(of) if of.write => match &of.file {
+                FileRef::Sim(n) => *n,
+                FileRef::Host(h) => {
+                    let r = host::resize(h, len as u64, reserve);
+                    self.wrote(f, r.is_ok());
+                    return Ok(r.map(|()| Value::Unit));
+                }
+            },
+            _ => return Ok(Err(EINVAL)),
+        };
+        if len > MAX_FILE_BYTES {
+            return Err(Stop::Limit(Limit::Memory));
+        }
+        let FsNode::File { bytes, .. } = &self.files[node] else {
+            return Ok(Err(EINVAL));
+        };
+        let before = bytes.len();
+        self.pay_bytes(len.saturating_sub(before))?;
+        self.wrote(f, len != before);
+        if let FsNode::File {
+            bytes, unsynced, ..
+        } = &mut self.files[node]
+            && len != before
+        {
+            let off = len.min(before);
+            unsynced.push(Unsynced {
+                off,
+                len: 0,
+                to: Some(len),
+                before,
+                old: bytes[off..].to_vec(),
+                doomed: false,
+                by: self.op_by,
+            });
+            bytes.resize(len, 0);
+        }
+        self.mem = self.mem - before + len;
+        self.stamp(node);
+        Ok(Ok(Value::Unit))
+    }
+
+    /// `op_lock(f, how)`: descriptor `f`'s lock of its file, in place of the one it had, which it
+    /// loses too where another descriptor's refuses it (`EAGAIN`), as Linux's `flock` does.
+    pub(super) fn fs_lock(&mut self, args: &[Value<'p>]) -> R<Result<Value<'p>, i64>> {
+        let f = self.fd_of(&args[0])?;
+        let how = match bytes::int_arg(&args[1])? {
+            0 => Lock::None,
+            1 => Lock::Shared,
+            2 => Lock::Exclusive,
+            _ => return Ok(Err(EINVAL)),
+        };
+        let node = match &self.fds[f] {
+            Desc::File(of) => match &of.file {
+                FileRef::Sim(n) => *n,
+                FileRef::Host(h) => return Ok(host::lock(h, how).map(|()| Value::Unit)),
+            },
+            Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(EISDIR)),
+            Desc::Closed => return ill("a lock of a closed descriptor"),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => {
+                return Ok(Err(EINVAL));
+            }
+        };
+        let refused = (self.fds.iter().enumerate()).any(|(i, d)| {
+            i != f
+                && matches!(d, Desc::File(OpenFile { file: FileRef::Sim(n), lock, .. })
+                    if *n == node && !how.beside(*lock))
+        });
+        if let Desc::File(of) = &mut self.fds[f] {
+            of.lock = if refused { Lock::None } else { how };
+        }
+        Ok(if refused {
+            Err(EAGAIN)
+        } else {
+            Ok(Value::Unit)
+        })
+    }
+
     /// Closes file descriptor `of`: one written through since its last successful sync first
     /// syncs its file's data (decision 4508: a close after a sync with nothing written since
     /// makes no second `fdatasync`); a simulated file nothing holds open, no directory names and
@@ -1332,7 +1594,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let mut freed = 0;
                 if let FsNode::File {
                     bytes,
-                    linked,
+                    links,
                     opens,
                     unsynced,
                     ..
@@ -1342,7 +1604,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         synced(bytes, unsynced);
                     }
                     *opens -= 1;
-                    if *opens == 0 && !*linked {
+                    if *opens == 0 && *links == 0 {
                         freed = bytes.len();
                     }
                 }
@@ -1375,9 +1637,11 @@ fn host_open(root: &Path, s: &Split<'_>, o: Open) -> Result<Desc, i64> {
     }
     let mut all = s.lead.clone();
     all.push(s.last);
-    let base = beneath(root, &all, true)?;
+    let base = beneath(root, &all, o.follows() || s.slash)?;
     let p = with_slash(base.clone(), s.slash);
-    match std::fs::metadata(&p) {
+    match std::fs::symlink_metadata(&p) {
+        // `beneath` followed every other.
+        Ok(m) if m.is_symlink() => Err(o.refusal()),
         Ok(_) if o.create && o.excl => Err(EEXIST),
         Ok(m) if m.is_dir() && (o.write || o.map) => Err(EISDIR),
         Ok(m) if m.is_dir() => Ok(Desc::HostDir(base)),
@@ -1399,23 +1663,15 @@ fn host_file(p: &Path, o: Open) -> Result<Desc, i64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o644);
+        opts.mode(o.mode);
         // A FIFO with no writer blocks an open, as natively (rt_dev.c `fs_open`); a regular file
         // ignores `O_NONBLOCK`.
-        if o.map {
-            opts.custom_flags(O_NONBLOCK);
-        }
+        let map = if o.map { O_NONBLOCK } else { 0 };
+        opts.custom_flags(map | if o.append { O_APPEND } else { 0 });
     }
     let file = opts.open(p).map_err(|e| errno(&e))?;
     // A truncation counts as a write: its close syncs it, as natively.
-    Ok(Desc::File(OpenFile {
-        file: FileRef::Host(file),
-        read: o.read,
-        write: o.write,
-        dirty: o.trunc,
-        failed: false,
-        snapshot: None,
-    }))
+    Ok(o.opened(FileRef::Host(file), o.trunc, false))
 }
 
 /// The host path of entry `s`'s last component, its leading components resolved beneath `root`.
@@ -1425,18 +1681,14 @@ fn host_entry(root: &Path, s: &Split<'_>) -> Result<PathBuf, i64> {
     Ok(with_slash(p, s.slash))
 }
 
-fn host_mkdir(root: &Path, s: &Split<'_>) -> Result<(), i64> {
+/// The directory's permissions are `mode` under the umask, as natively.
+#[cfg_attr(not(unix), expect(unused_variables, unused_mut))]
+fn host_mkdir(root: &Path, s: &Split<'_>, mode: u32) -> Result<(), i64> {
     let p = host_entry(root, s)?;
-    dir_builder().create(&p).map_err(|e| errno(&e))
-}
-
-/// A directory's mode is `0755` under the umask, as natively (decision 4131).
-fn dir_builder() -> std::fs::DirBuilder {
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o755);
-    b
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, mode);
+    b.create(&p).map_err(|e| errno(&e))
 }
 
 fn host_remove(root: &Path, s: &Split<'_>) -> Result<(), i64> {
@@ -1450,9 +1702,12 @@ fn host_remove(root: &Path, s: &Split<'_>) -> Result<(), i64> {
     r.map_err(|e| errno(&e))
 }
 
-fn host_rename(root: &Path, f: &Split<'_>, t: &Split<'_>) -> Result<(), i64> {
+fn host_rename(root: &Path, f: &Split<'_>, t: &Split<'_>, how: Rename) -> Result<(), i64> {
     let (from, to) = (host_entry(root, f)?, host_entry(root, t)?);
-    std::fs::rename(from, to).map_err(|e| errno(&e))
+    match how {
+        Rename::Replace => std::fs::rename(from, to).map_err(|e| errno(&e)),
+        Rename::Fresh | Rename::Exchange => host::rename(&from, &to, how),
+    }
 }
 
 /// Host directory `p`'s entries sorted by name, each with its kind byte, not following a link.
@@ -1644,7 +1899,7 @@ mod tests {
         let full = split(b"full").expect("a path");
         assert_eq!(host_remove(d, &full), Err(ENOTEMPTY));
         let long = split(&[b'n'; 300]).expect("a path");
-        assert_eq!(host_mkdir(d, &long), Err(ENAMETOOLONG));
+        assert_eq!(host_mkdir(d, &long, 0o755), Err(ENAMETOOLONG));
     }
 
     /// A `MAP` open of a FIFO no process writes opens at once, its lease then refusing it
@@ -1657,7 +1912,7 @@ mod tests {
         let q = tmp.path().join("q");
         let made = std::process::Command::new("mkfifo").arg(&q).status();
         assert!(made.expect("mkfifo").success(), "mkfifo");
-        let o = open_flags(READ | MAP).expect("a map open");
+        let o = open_flags(READ | MAP, 0).expect("a map open");
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(host_file(&q, o).is_ok()));
         let opened = rx.recv_timeout(std::time::Duration::from_secs(10));

@@ -776,6 +776,21 @@ impl Clone for FileRef {
     }
 }
 
+/// The lock an open file description holds of its file (`op_lock`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lock {
+    None,
+    Shared,
+    Exclusive,
+}
+
+impl Lock {
+    /// Whether two descriptions may hold the two at once.
+    pub(super) fn beside(self, other: Lock) -> bool {
+        self == Lock::None || other == Lock::None || self == other && self == Lock::Shared
+    }
+}
+
 /// An open file description (`op_openat`): its file, the access it was opened for, and its
 /// sync state, which the file ops (files.rs, files/disk.rs) read and set.
 #[derive(Clone)]
@@ -783,6 +798,10 @@ pub(super) struct OpenFile {
     pub(super) file: FileRef,
     pub(super) read: bool,
     pub(super) write: bool,
+    /// Each write through it goes at the file's end.
+    pub(super) append: bool,
+    /// Its lock of a simulated file; the host keeps a host file's.
+    pub(super) lock: Lock,
     /// A write through it completed since its last successful sync: what its close brings to
     /// the device first (decision 4508).
     pub(super) dirty: bool,
