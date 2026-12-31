@@ -608,8 +608,13 @@ pub(super) struct ExitVal {
 pub(super) enum Par {
     /// Code of the `par` body, or a closure body run there: the locals before `first`, and
     /// `body`, the `body_scope` of the clause or `finally` the `par` is written in, the code a
-    /// `return` there would leave the branch for.
-    Branch { first: usize, body: usize },
+    /// `return` there would leave the branch for; how each local the body names from outside
+    /// reaches what it does, in every branch.
+    Branch {
+        first: usize,
+        body: usize,
+        named: Rc<super::gates::Gates>,
+    },
     /// A closure body checked at its literal in a branch, which runs wherever the closure goes:
     /// its copies of the nodes the branches share.
     Captured(Rc<BTreeSet<usize>>),
