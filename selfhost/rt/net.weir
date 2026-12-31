@@ -3,14 +3,17 @@
 //
 // An op answers as the kernel does: its value, or an errno below 0.
 use std::raw::{ptr_addr};
-use rt::op::{Address, Answer, EAGAIN, EBADF, EINPROGRESS, EINTR, ENOTCONN, ETIMEDOUT, INET6};
-use rt::op::{BROADCAST, EOPNOTSUPP, KEEP_ALIVE, Lent, NO_DELAY, Op, READ_AT, RECV_BUFFER, Request};
-use rt::op::{SEND_BUFFER, WRITE_AT};
+use rt::op::{Address, Answer, BROADCAST, EAFNOSUPPORT, EAGAIN, EBADF, EINPROGRESS, EINTR, EINVAL};
+use rt::op::{ENETUNREACH, ENOTCONN, EOPNOTSUPP, ETIMEDOUT, INET6, KEEP_ALIVE, Lent, NO_DELAY, Op};
+use rt::op::{READ_AT, RECV_BUFFER, Request, SEND_BUFFER, WRITE_AT};
 use rt::sys::{At, bytes_mut, halt};
 
 pub effect Sockets {
     fn recv(fd: i32, into: Lent) -> i64;
     fn send(fd: i32, from: Lent) -> i64;
+    fn send_to(fd: i32, from: Lent, to: &Address) -> i64;
+    // The datagram's own length; its sender into `from`, none of a socket that is no datagrams'.
+    fn recv_from(fd: i32, into: Lent, from: &mut Address) -> i64;
     // A socket, as `accept`'s connection is: non-blocking, closed by `exec`.
     fn socket(family: i32, kind: i32) -> i64;
     fn accept(fd: i32) -> i64;
@@ -54,6 +57,24 @@ fn errno() -> i32 {
 extern "C" fn c_recv(fd: i32, at: usize, n: usize, flags: i32) -> i64 with {block} link "recv";
 
 extern "C" fn c_send(fd: i32, at: usize, n: usize, flags: i32) -> i64 with {block} link "send";
+
+extern "C" fn c_sendto(
+    fd: i32,
+    at: usize,
+    n: usize,
+    flags: i32,
+    to: &[u64; 4],
+    len: u32,
+) -> i64 with {block} link "sendto";
+
+extern "C" fn c_recvfrom(
+    fd: i32,
+    at: usize,
+    n: usize,
+    flags: i32,
+    from: &mut [u64; 4],
+    len: &mut u32,
+) -> i64 with {block} link "recvfrom";
 
 extern "C" fn c_socket(family: i32, kind: i32, protocol: i32) -> i32 with {block} link "socket";
 
@@ -133,6 +154,9 @@ const ERROR: i32 = 4;
 
 const DONTWAIT: i32 = 0x40;
 
+// MSG_TRUNC: the length of a datagram that does not fit is its own.
+const WHOLE: i32 = 0x20;
+
 pub const NOSIGNAL: i32 = 0x4000;
 
 const CURRENT: i32 = 1;
@@ -160,6 +184,13 @@ handler CSockets: link shared for Sockets {
     }
     fn send(fd, from) {
         answered(c_send(fd, from.at, from.len, DONTWAIT | NOSIGNAL))
+    }
+    fn send_to(fd, from, to) {
+        answered(c_sendto(fd, from.at, from.len, DONTWAIT | NOSIGNAL, &to.0, to.len()))
+    }
+    fn recv_from(fd, into, from) {
+        let len = 28u32;
+        answered(c_recvfrom(fd, into.at, into.len, DONTWAIT | WHOLE, &mut from.0, &mut len))
     }
     fn socket(family, kind) {
         answered(i64::from(c_socket(family, kind | OURS, 0)))
@@ -320,6 +351,26 @@ fn interrupted(r: i64) -> Bool {
     r == 0 -% i64::from(EINTR)
 }
 
+fn sent(fd: i32, from: Lent, to: &Address) -> i64 with Sockets {
+    let n = send_to(fd, from, to);
+    // The kernel says of an IPv4 address to an IPv6 socket that there is no way there.
+    if n != 0 -% i64::from(ENETUNREACH) || to.family() == INET6 { return n };
+    let own = Address([0; 4]);
+    if name(fd, false, &mut own) == 0 && own.family() == INET6 {
+        0 -% i64::from(EAFNOSUPPORT)
+    } else {
+        n
+    }
+}
+
+fn received(fd: i32, into: Lent, from: usize) -> i64 with Sockets {
+    let by = Address([0; 4]);
+    let n = recv_from(fd, into, &mut by);
+    if n < 0 { return n };
+    // A connection's bytes have no sender.
+    if by.record(bytes_mut(from, 24)) < 0 { 0 -% i64::from(EINVAL) } else { n }
+}
+
 // A socket of `family`, of IPv6 for IPv6 alone.
 pub fn made(family: i32, kind: i32) -> i64 with Sockets {
     let s = socket(family, kind);
@@ -338,6 +389,8 @@ pub fn attempt(r: &mut Request) -> Tried with FileOps, Sockets {
             Recv { fd, into } => (fd, recv(fd, into), IN),
             Send { fd, from } => (fd, send(fd, from), OUT),
             Accept(fd) => (fd, accept(fd), IN),
+            SendTo { fd, from, to } => (fd, sent(fd, from, &Address::at(to)), OUT),
+            RecvFrom { fd, into, from } => (fd, received(fd, into, from), IN),
             ReadAt { fd, into, at } => (fd, moved(READ_AT, fd, into, at), IN),
             WriteAt { fd, from, at } => (fd, moved(WRITE_AT, fd, from, at), OUT),
             Poll { fd, events } => {
@@ -469,7 +522,22 @@ fn option_of(fd: i32, option: i32) -> i64 with Sockets {
 pub fn at_once(r: &Request) -> Answer with FileOps, Sockets {
     match *r {
         Close { fd, sync } => Answer::failed(end(fd, if sync { 1 } else { 0 })),
+        // The kernel would refuse a socket of datagrams and stop its reads all the same.
+        Shutdown { fd, .. } if get(fd, SOCKET, TYPE) == DATAGRAMS => Answer::failed(ENOTCONN),
         Shutdown { fd, how } => Answer::of(shutdown(fd, how)),
+        Bind { on, shared } => {
+            let on = Address::of(on);
+            let s = made(on.family(), DATAGRAMS.wrap());
+            if s < 0 { return Answer::of(s) };
+            let fd: i32 = s.wrap();
+            let e = if shared { set(fd, SOCKET, REUSEPORT, 1) } else { 0 };
+            if e == 0 { e = bind(fd, &on) };
+            if e < 0 {
+                Sockets.close(fd);
+                return Answer::of(e)
+            };
+            Answer::of(s)
+        },
         Listen { on, backlog, shared } => {
             let on = Address::of(on);
             let s = made(on.family(), STREAM);

@@ -164,8 +164,8 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *                                             a byte to spare, EINVAL for a non-link
  *   SYMLINKAT           fd=dir, buf/len=target, buf2/len2=path  0
  *   SHUTDOWN            fd, x=how (0 read, 1 write, 2 both)  0; ENOTCONN on a listener
- *   SOCKNAME            fd, buf/len=record, x=peer  WEIR_DEV_ADDR_LEN, the address record of its
- *                                             own end (peer 0) or its peer's (1)
+ *   SOCKNAME            fd, buf/len=record, x=peer  the length of the address record of its own end
+ *                                             (peer 0) or its peer's (1)
  *   PARK_TIMEOUT        x=nanoseconds         0 after the delay, as TIMEOUT; rt.c completes a
  *                                             woken one `true` whatever the timer answers
  * An address is a record (WEIR_DEV_ADDR_FIELDS) of its family's length or longer, read by
@@ -419,8 +419,7 @@ static inline int weir_dev_option_has(int64_t opt, int datagrams) {
   return datagrams ? opt >= WEIR_DEV_OPTION_RECV_BUFFER : opt <= WEIR_DEV_OPTION_SEND_BUFFER;
 }
 
-/* The operand domain of op `op` with operands `x`, `y` and first buffer `buf`, the same on every
- * device, the simulator included (decision 560): `weir_dev_addr_read`'s EINVAL for a LISTEN or
+/* The operand domain of op `op` with operands `x`, `y` and its buffers, the same on every device, the simulator included (decision 560): `weir_dev_addr_read`'s EINVAL for a LISTEN, BIND, SEND_TO or
  * CONNECT address, a CONNECT to port 0 (a LISTEN on port 0 binds a port the device picks,
  * systems.md §27.7), a LISTEN backlog below 1, a creation mode past WEIR_DEV_MODES, a READ_AT or WRITE_AT offset past INT64_MAX (negative here: pread's EINVAL,
  * where io_uring would read -1 as the file position), a POLL mask that asks for nothing or for
@@ -428,7 +427,7 @@ static inline int weir_dev_option_has(int64_t opt, int datagrams) {
  * the fd's shared registration), an option or a value it has not (`weir_dev_option_ok`), a STATAT `follow` or a SOCKNAME `peer` other than 0 or 1, and a
  * SHUTDOWN `how` other than 0, 1 or 2 (systems.md §27.2); else 0. */
 static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const void *buf,
-                                       uint64_t len) {
+                                       uint64_t len, const void *buf2, uint64_t len2) {
   WeirDevAddr addr;
   int err;
   switch (op) {
@@ -450,11 +449,17 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
   case WEIR_DEV_LINKAT:
   case WEIR_DEV_SET_SIZE:
   case WEIR_DEV_LOCK:
-  case WEIR_DEV_BIND:
-  case WEIR_DEV_SEND_TO:
-  case WEIR_DEV_RECV_FROM:
   case WEIR_DEV_RESOLVE:
     return ENOSYS;
+  case WEIR_DEV_BIND:
+    err = weir_dev_addr_read(buf, len, &addr);
+    return err || (x & ~(int64_t)WEIR_DEV_SHARE_PORT) ? EINVAL : 0;
+  case WEIR_DEV_SEND_TO:
+    err = weir_dev_addr_read(buf2, len2, &addr);
+    return err || addr.port == 0 ? EINVAL : 0;
+  case WEIR_DEV_RECV_FROM:
+    /* Room for the longest record, before anything is received. */
+    return len2 < WEIR_DEV_ADDR_LEN_V6 ? ERANGE : 0;
   case WEIR_DEV_SET_OPTION:
     return weir_dev_option_ok(x, y) ? 0 : EINVAL;
   case WEIR_DEV_GET_OPTION:

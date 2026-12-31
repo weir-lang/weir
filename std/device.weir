@@ -36,8 +36,7 @@
 //! that is no such record is `EINVAL`. A socket is of its address's family alone: one on `::` takes
 //! nothing that came by IPv4, whatever the host's settings.
 //!
-//! `ENOSYS` (38) answers what no device does yet: `op_bind`, `op_send_to`, `op_recv_from` and
-//! `op_resolve`.
+//! `ENOSYS` (38) answers what no device does yet: `op_resolve`.
 //!
 //! `disk_unsynced`, `disk_settle` and `disk_lose` read and settle what the simulated disk has not
 //! made durable, as a crash or a failed sync would leave it (R-Device clause 13); they take
@@ -492,7 +491,8 @@ pub fn op_sockname(s: &Fd, peer: Int, b: &mut [u8]) -> Result<usize, Int>;
 /// Opens a UDP socket bound to the address of record `addr`: `Ok` of it, or `Err` of an errno.
 ///
 /// `flags` are 0 or [`SHARE_PORT`]; without it a port another socket holds is `EADDRINUSE`. Port 0
-/// binds one the device picks, which `op_sockname` reads back. Runners: `sys_run`, `slot_submit`
+/// binds one the device picks, which `op_sockname` reads back: on the simulated network the lowest
+/// from 32768 that no UDP socket holds, whose ports are not a listener's. Runners: `sys_run`, `slot_submit`
 /// (R-Device clause 9). `socket(2)` and `bind(2)`, Rust's `UdpSocket::bind`.
 #[builtin]
 pub fn op_bind(addr: &[u8], flags: Int) -> Result<Fd, Int>;
@@ -501,7 +501,12 @@ pub fn op_bind(addr: &[u8], flags: Int) -> Result<Fd, Int>;
 /// length, whole, or `Err` of an errno (`EMSGSIZE` for one too long, `ETIMEDOUT` once the clock is
 /// at `until`, [`NO_DEADLINE`]).
 ///
-/// `Ok` says it left, not that anyone receives it. Runners: `sys_run`, `sys_try`, `sys_run_in`,
+/// `Ok` says it left, not that anyone receives it. The most it takes is 65507 bytes by IPv4 and
+/// 65527 by IPv6; an address of the other family than `s`'s is `EAFNOSUPPORT`, and
+/// `255.255.255.255` `EACCES` without [`OPTION_BROADCAST`]. A destination of `0.0.0.0` or `::` is the
+/// host itself. On the simulated network it is queued at once at the socket bound to the address, or
+/// to every address of its family, and is lost where there is none; under `Loopback`
+/// `std::sched::slot_short_at` loses it, doubles it or has it overtake. Runners: `sys_run`, `sys_try`, `sys_run_in`,
 /// `slot_submit` (R-Device clause 9). `sendto(2)`, Rust's `UdpSocket::send_to`.
 #[builtin]
 pub fn op_send_to(s: &Fd, b: &[u8], addr: &[u8], until: Int) -> Result<usize, Int>;
@@ -510,8 +515,8 @@ pub fn op_send_to(s: &Fd, b: &[u8], addr: &[u8], until: Int) -> Result<usize, In
 /// `Ok` of the datagram's own length, or `Err` of an errno (`ETIMEDOUT` once the clock is at
 /// `until`, [`NO_DEADLINE`]).
 ///
-/// A length past `b`'s says the datagram was cut to fit, and its rest is lost. `from` takes 24
-/// bytes; a shorter one is `ERANGE`, before anything is received. Runners: `sys_run`, `sys_try`,
+/// Each comes whole, one of no bytes too, whose length is 0. A length past `b`'s says the datagram
+/// was cut to fit, and its rest is lost. `from` takes 24 bytes; a shorter one is `ERANGE`, before anything is received. Runners: `sys_run`, `sys_try`,
 /// `sys_run_in`, `slot_submit` (R-Device clause 9). `recvfrom(2)` with `MSG_TRUNC`, Rust's
 /// `UdpSocket::recv_from`, which does not tell a cut one.
 #[builtin]

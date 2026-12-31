@@ -3606,8 +3606,8 @@ fn ipv6_real_backends() {
     run_real_backends(&bin, None, &[], 3, "outcome: value 0\ntrace: \n");
 }
 
-/// A wait's `until` (R-Device clause 10), a shared port and a socket's options on the real backends,
-/// by blocking calls and in flight: what the simulated device answers for the same programs, which
+/// A wait's `until` (R-Device clause 10), a shared port, a socket's options and datagrams on the real
+/// backends, by blocking calls and in flight: what the simulated device answers for the same programs, which
 /// end in no order of the clock's.
 #[test]
 fn until_real_backends() {
@@ -3629,6 +3629,14 @@ fn until_real_backends() {
             "outcome: value 0\ntrace: \n",
         ),
         (
+            include_str!("corpus/accept/A-io-udp.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-udp-submit.w"),
+            "outcome: value 5312\ntrace: \n",
+        ),
+        (
             include_str!("corpus/accept/A-io-loopback-until.w"),
             "outcome: value 0\ntrace: \n",
         ),
@@ -3643,6 +3651,24 @@ fn until_real_backends() {
 fn until_race_loses_nothing() {
     let src = include_str!("native/until_race.w");
     let want = "outcome: value 4400\ntrace: late\n";
+    let bin = Bin::build(src, O2);
+    let sim = bin.run(Device::Sim, &[]);
+    assert_eq!(String::from_utf8_lossy(&sim.stdout), want, "sim");
+    run_real_backends(&bin, None, &[], 3, want);
+    if tsan_skipped() {
+        return;
+    }
+    let tsan = Bin::build(src, O2_TSAN);
+    run_real_backends(&tsan, Some(Sanitizer::Thread), &[], 1, want);
+}
+
+/// Datagrams raced with deadlines and with each other (`tests/native/udp_race.w`): each is received
+/// once, on either backend and on the simulated device, though several wait on one socket and find
+/// that another took what there was; and no data race.
+#[test]
+fn udp_race_loses_nothing() {
+    let src = include_str!("native/udp_race.w");
+    let want = "outcome: value 8002000\ntrace: late\n";
     let bin = Bin::build(src, O2);
     let sim = bin.run(Device::Sim, &[]);
     assert_eq!(String::from_utf8_lossy(&sim.stdout), want, "sim");

@@ -367,7 +367,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::HostDir(p) => (std::fs::metadata(p))
                 .map(|m| host_stat(&m))
                 .map_err(|e| errno(&e)),
-            Desc::Listener(_) | Desc::Conn(_) => Ok(Stat::socket()),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => Ok(Stat::socket()),
             Desc::Closed => return ill("a stat of a closed descriptor"),
         };
         match found {

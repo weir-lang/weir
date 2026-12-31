@@ -8,10 +8,8 @@ fn count(r: Result<usize, Int>) -> Int { match r { Ok(n) => 0, Err(e) => e } }
 fn done(r: Result<Unit, Int>) -> Int { match r { Ok(u) => 0, Err(e) => e } }
 fn check(got: Int, want: Int, what: Str) -> Unit { if got == want { () } else { event(what) } }
 fn main[sy: Sys]() -> Int {
-    let none = 9223372036854775807;
     let four = b"\x04\x00\x90\x1f\x7f\x00\x00\x01";
     let b: Array[24] u8 = array_repeat(0u8, 24);
-    let c: Array[24] u8 = array_repeat(0u8, 24);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
             check(done(sys_run[sy](op_linkat(&d, b"f", b"g"))), 38, "linkat");
@@ -25,9 +23,6 @@ fn main[sy: Sys]() -> Int {
             check(done(sys_run[sy](op_mkdirat(&d, b"d", 0o1000))), 22, "mkdirat mode domain");
             check(done(sys_run[sy](op_renameat(&d, b"f", b"g", 1))), 38, "renameat how");
             check(done(sys_run[sy](op_renameat(&d, b"f", b"g", 3))), 22, "renameat how domain");
-            check(made[sy](sys_run[sy](op_bind(four, 0))), 38, "bind");
-            check(count(sys_run[sy](op_send_to(&d, b"x", four, none))), 38, "send_to");
-            check(count(sys_run[sy](op_recv_from(&d, array_view_mut(&mut b), array_view_mut(&mut c), none))), 38, "recv_from");
             check(count(sys_run[sy](op_resolve(b"localhost", array_view_mut(&mut b)))), 38, "resolve");
             check(made[sy](sys_run[sy](op_listen(four, 4, 2))), 22, "listen flags");
             check(made[sy](sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00", 4, 0))), 22, "listen cut");

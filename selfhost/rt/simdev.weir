@@ -16,6 +16,9 @@ use rt::simfs::{EBADF, EINVAL, EIO, EISDIR, ENOSYS, ERANGE};
 const ESPIPE: Refused = Refused::Errno(29);
 const EPIPE: Refused = Refused::Errno(32);
 const ENOTSOCK: Refused = Refused::Errno(88);
+const EACCES: Refused = Refused::Errno(13);
+const EMSGSIZE: Refused = Refused::Errno(90);
+const EAFNOSUPPORT: Refused = Refused::Errno(97);
 const EADDRINUSE: Refused = Refused::Errno(98);
 const EADDRNOTAVAIL: Refused = Refused::Errno(99);
 const ECONNRESET: Refused = Refused::Errno(104);
@@ -380,9 +383,47 @@ struct OpenFile {
     snapshot: Buf<u8>,
 }
 
+// ── Datagrams ──
+
+struct Datagram {
+    from: Addr,
+    bytes: Buf<u8>,
+}
+
+// A socket of datagrams, with those that came to it, the oldest first.
+struct Udp {
+    addr: Addr,
+    // Whether others that do too may be bound to its address.
+    shares: Bool,
+    // How many datagrams reached it.
+    reached: u64,
+    inbox: Deque<Datagram>,
+}
+
+// What becomes of a datagram on its way: it queues as ever, or a world misplaces it.
+pub enum Fate: forget copy {
+    Last,
+    Lost,
+    Twice,
+    // Before all that wait.
+    First,
+}
+
+impl Fate {
+    // The one of a world's that `draw` stands for.
+    pub fn drawn(draw: i64) -> Fate {
+        match (draw % 3 +% 3) % 3 {
+            0 => Lost,
+            1 => Twice,
+            _ => First,
+        }
+    }
+}
+
 enum Desc {
     Listener(Listener),
     Conn(Conn),
+    Udp(Udp),
     File(OpenFile),
     Dir(NodeId),
     Closed,
@@ -403,6 +444,9 @@ pub struct Sim {
     // The listeners that take connections.
     listening: Buf<Handle>,
     ports: Ports,
+    // The sockets of datagrams, and the ports of theirs.
+    bound: Buf<Handle>,
+    udp_ports: Ports,
     pub tree: Tree,
     clock: i64,
     // How many bytes of entropy it gave.
@@ -414,6 +458,8 @@ impl Clone for Inbox = DeriveClone;
 impl Clone for Conn = DeriveClone;
 impl Clone for Listener = DeriveClone;
 impl Clone for OpenFile = DeriveClone;
+impl Clone for Datagram = DeriveClone;
+impl Clone for Udp = DeriveClone;
 impl Clone for Desc = DeriveClone;
 impl Clone for Row = DeriveClone;
 impl Clone for Sim = DeriveClone;
@@ -426,6 +472,8 @@ impl Sim {
             rows: Table::new(),
             listening: Buf::new(),
             ports: Ports { held: Buf::new(), from: 0 },
+            bound: Buf::new(),
+            udp_ports: Ports { held: Buf::new(), from: 0 },
             tree: Tree::new(EPOCH),
             clock: 0,
             drawn: 0,
@@ -513,6 +561,10 @@ impl Sim {
         let r = self.row(fd);
         let was = replace(&mut r.desc, Desc::Closed);
         match was {
+            Udp(u) => {
+                self.udp_ports.leave(u.addr.port);
+                self.bound.retain(|b| *b != fd)
+            },
             Conn(c) => {
                 self.ports.leave(c.here.port);
                 if let Some(p) = self.conn_mut(c.peer) { p.ends(Gone) }
@@ -547,16 +599,25 @@ impl Sim {
     // where they share the port, it is the one that the fewest reached, the oldest of equals; the kernel
     // spreads connections over them by a hash.
     fn serving(&self, to: Addr) -> Option<Handle> {
+        self.best(&self.listening, to)
+    }
+
+    // The one of `sockets` that what is sent to `to` reaches.
+    fn best(&self, sockets: &Buf<Handle>, to: Addr) -> Option<Handle> {
         let to = to.reached();
         let best: Option<(Handle, u32, u64)> = None;
-        for &fd in &self.listening {
-            let Some(Listener(l)) = self.desc(fd) else { continue };
-            let how_well = l.addr.serves(to);
+        for &fd in sockets {
+            let (addr, reached) = match self.desc(fd) {
+                Some(Listener(l)) => (l.addr, l.reached),
+                Some(Udp(u)) => (u.addr, u.reached),
+                _ => continue,
+            };
+            let how_well = addr.serves(to);
             if how_well == 0 { continue };
-            if let Some((_, w, n)) = best && (how_well < w || how_well == w && n <= l.reached) {
+            if let Some((_, w, n)) = best && (how_well < w || how_well == w && n <= reached) {
                 continue
             };
-            best = Some((fd, how_well, l.reached))
+            best = Some((fd, how_well, reached))
         };
         best.map(|b| b.0)
     }
@@ -624,6 +685,75 @@ impl Sim {
         ours
     }
 
+    // Port 0 is one the device picks.
+    pub fn bind(&mut self, addr: Addr, flags: i64) -> Handle with Alloc, Panic, Throw<Refused> {
+        if !(flags is 0 | 1) { throw(EINVAL) };
+        let shares = flags == 1;
+        if addr.port == 0 { addr.port = self.udp_ports.free() ?? throw(EADDRINUSE) };
+        for &fd in &self.bound {
+            if let Some(Udp(u)) = self.desc(fd) && !(shares && u.shares) && u.addr.overlaps(addr) {
+                throw(EADDRINUSE)
+            }
+        };
+        self.udp_ports.hold(addr.port);
+        let u = Udp { addr, shares, reached: 0, inbox: Deque::new() };
+        let fd = self.add(Desc::Udp(u), false);
+        self.bound.push(fd);
+        fd
+    }
+
+    // Sends `b` as one datagram, which reaches the socket at `to` as `fate` says, or nobody: it is sent
+    // all the same.
+    pub fn send_to(&mut self, fd: Handle, b: &[u8], to: Addr, fate: Fate) -> usize with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if to.port == 0 { throw(EINVAL) };
+        let r = self.row(fd);
+        let Udp(u) = &r.desc else { throw(r.desc.no_datagrams()) };
+        let from = u.addr;
+        if !from.ip.is_like(to.ip) { throw(EAFNOSUPPORT) };
+        // The most that a packet of the family has room for.
+        if (if to.ip is V4(_) { 65507 } else { 65527 }) < b.len() { throw(EMSGSIZE) };
+        if to.ip is V4(0xFFFF_FFFF) && r.options.0[4] == 0 { throw(EACCES) };
+        if from.ip.is_any() { from.ip = from.ip.own() };
+        if let Some(at) = self.best(&self.bound, to)
+            && !(fate is Lost)
+            && let Udp(u) = &mut self.rows.at_mut(at).desc
+        {
+            u.reached +%= 1;
+            let d = || Datagram { from, bytes: Buf::from_slice(b) };
+            if fate is First { u.inbox.push_front(d()) } else { u.inbox.push_back(d()) };
+            if fate is Twice { u.inbox.push_back(d()) }
+        };
+        b.len()
+    }
+
+    // Whether a receive of a datagram from `fd` is answered now, with `room` for its sender's record.
+    pub fn receives_from(&self, fd: Handle, room: usize) -> Bool {
+        match self.desc(fd) {
+            Some(Udp(u)) => room < 24 || !u.inbox.is_empty(),
+            _ => true,
+        }
+    }
+
+    // The oldest datagram: what of it `to` takes, and its sender's record. Its own length.
+    pub fn recv_from(&mut self, fd: Handle, to: &mut [u8], from: &mut [u8]) -> usize with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if from.len() < 24 { throw(ERANGE) };
+        let r = self.row(fd);
+        let Udp(u) = &mut r.desc else { throw(r.desc.no_datagrams()) };
+        let d = u.inbox.pop_front() ?? throw(Refused::Ill("a receive of no datagram completed"));
+        let n = to.len().min(d.bytes.len());
+        to[..n].copy_from_slice(&d.bytes[..n]);
+        d.from.record(from);
+        d.bytes.len()
+    }
+
     // Whether an accept of `fd` is answered now.
     pub fn accepts(&self, fd: Handle) -> Bool {
         match self.desc(fd) {
@@ -685,6 +815,7 @@ impl Sim {
                 let peer = c.peer;
                 if how != 0 && let Some(p) = self.conn_mut(peer) { p.ends(Done) }
             },
+            Udp(_) => throw(ENOTCONN),
             _ => throw(ENOTSOCK),
         }
     }
@@ -693,8 +824,12 @@ impl Sim {
     fn option(&mut self, fd: Handle, opt: i64) -> &mut i64 with Panic, Throw<Refused> {
         if !(1 <= opt <= 5) { throw(EINVAL) };
         let r = self.row(fd);
-        if !(r.desc is Listener(_) | Conn(_)) { throw(ENOTSOCK) };
-        if opt == BROADCAST { throw(EOPNOTSUPP) };
+        let has = match r.desc {
+            Listener(_) | Conn(_) => opt != BROADCAST,
+            Udp(_) => RECV_BUFFER <= opt,
+            _ => throw(ENOTSOCK),
+        };
+        if !has { throw(EOPNOTSUPP) };
         &mut r.options.0[(opt - 1).wrap::<usize>()]
     }
 
@@ -715,6 +850,7 @@ impl Sim {
         if !(peer is 0 | 1) { throw(EINVAL) };
         let a = match &self.row(fd).desc {
             Listener(l) => if peer == 0 { l.addr } else { throw(ENOTCONN) },
+            Udp(u) => if peer == 0 { u.addr } else { throw(ENOTCONN) },
             Conn(c) if peer == 0 => c.here,
             Conn(c) => if c.is_over() { throw(ENOTCONN) } else { c.there },
             _ => throw(ENOTSOCK),
@@ -728,6 +864,7 @@ impl Sim {
         let has = match self.desc(fd)? {
             Listener(l) => l.events(),
             Conn(c) => c.events(),
+            Udp(u) => if u.inbox.is_empty() { OUT } else { IN | OUT },
             _ => IN | OUT,
         };
         Some(has & (mask | ERR | HUP))
@@ -758,6 +895,11 @@ impl Sim {
     }
 
     // The label of the listener that a connect to `to` reaches, or -1.
+    // The label of the socket that a datagram to `to` reaches, or -1.
+    pub fn bound_label(&self, to: Addr) -> i64 {
+        self.label_of(self.best(&self.bound, to) ?? return -1)
+    }
+
     pub fn serving_label(&self, to: Addr) -> i64 {
         self.label_of(self.serving(to) ?? return -1)
     }
@@ -1003,6 +1145,13 @@ impl Sim {
         let r = self.rows.as_slice().get(fd.index()) ?? return Buf::new();
         let n = r.node() ?? return Buf::new();
         self.tree.losing(n, 0 < how)
+    }
+}
+
+impl Desc {
+    // Why it, which is no socket of datagrams, sends and receives none.
+    fn no_datagrams(&self) -> Refused {
+        if self is Listener(_) | Conn(_) { EINVAL } else { ENOTSOCK }
     }
 }
 

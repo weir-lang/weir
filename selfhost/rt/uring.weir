@@ -5,8 +5,9 @@
 // else an op points to, an address or a time, is copied beside its place in the ring, which the
 // kernel reads no more once it has taken the op (IORING_FEAT_SUBMIT_STABLE). So nothing of a worker
 // has to stay where it is for the kernel's sake but the word its bell is read into, `rung`.
+use std::buf::{Buf};
 use rt::keyed::{Keyed};
-use rt::net::{ERR, FileOps, HUP, NOSIGNAL, OURS, STREAM, Sockets, answered, at_once, last, made, timespec};
+use rt::net::{attempt, ERR, FileOps, HUP, IN, OUT, NOSIGNAL, OURS, STREAM, Sockets, answered, at_once, last, made, timespec};
 use rt::op::{Address, Answer, EAGAIN, EBUSY, ECANCELED, EINTR, EINVAL, ENOSYS, ETIME, Flight, Landed, Lent};
 use rt::op::{Request};
 use rt::paths::{syscall};
@@ -187,7 +188,8 @@ const LINK: u64 = OURS_FROM | 4;
 // deadline or a request.
 struct Held: forget copy {
     request: Request,
-    timed: Bool,
+    // Its deadline, `i64::MAX` for none.
+    until: i64,
     // Whether its cancel was requested.
     asked: Bool = false,
 }
@@ -216,6 +218,8 @@ pub struct Ring {
     // How many of the ops the kernel has not taken.
     pending: u32,
     held: Keyed<Held>,
+    // The ops that wait for their descriptor again, by their keys.
+    again: Buf<u64>,
     // The bell, read into the word at `rung` while `armed`.
     bell: i32,
     rung: usize,
@@ -267,6 +271,7 @@ pub fn open(bell: i32, rung: usize) -> Result<Ring, i32> with Alloc, Heap, Socke
         tail: op_tail.get().load(Relaxed),
         pending: 0,
         held: Keyed::new(),
+        again: Buf::new(),
         bell,
         rung,
         armed: false,
@@ -389,11 +394,11 @@ impl Ring {
             head +%= 1;
             if key < OURS_FROM {
                 let a = if self.held.is_empty() {
-                    Answer::of(i64::from(result))
+                    Some(Answer::of(i64::from(result)))
                 } else {
                     self.answer(key, result)
                 };
-                landed.back(key, a)
+                if let Some(a) = a { landed.back(key, a) }
             } else {
                 self.own(key)
             }
@@ -411,12 +416,15 @@ impl Ring {
         self.woke = true
     }
 
-    fn answer(&mut self, key: u64, result: i32) -> Answer with FileOps, Sockets {
+    // The answer of the op under `key`; `None` where it waits on.
+    fn answer(&mut self, key: u64, result: i32) -> Option<Answer> with Alloc, FileOps, Sockets {
         let r = Answer::of(i64::from(result));
-        let Some(p) = self.held.find(key) else { return r };
-        let Held { request, timed, asked } = self.held.remove(p);
-        if timed && !asked && result == 0 -% ECANCELED { return last(&mut request) };
-        match request {
+        let Some(p) = self.held.find(key) else { return Some(r) };
+        let Held { request, until, asked } = self.held.remove(p);
+        if until != i64::MAX && !asked && result == 0 -% ECANCELED {
+            return Some(last(&mut request))
+        };
+        Some(match request {
             Connecting(fd) => if result < 0 {
                 close(fd);
                 r
@@ -428,8 +436,51 @@ impl Ring {
             Poll { events, .. } if 0 <= result => {
                 Answer::of(i64::from(result & (events | ERR | HUP).wrap::<i32>()))
             },
+            // Its descriptor is ready, or was until another op took what there was.
+            SendTo { .. } | RecvFrom { .. } if 0 <= result => match attempt(&mut request) {
+                Ended(a) => a,
+                Waits { .. } if asked => Answer::failed(ECANCELED),
+                Waits { .. } => {
+                    self.held.insert(key, Held { request, until });
+                    self.again.push(key);
+                    return None
+                },
+            },
             _ => r,
+        })
+    }
+
+    // Has those that wait on wait in the kernel.
+    fn wait_again(&mut self, landed: &mut Landed) with Alloc, FileOps, Sockets, Uring {
+        while let Some(key) = self.again.pop() {
+            let Some(p) = self.held.find(key) else { continue };
+            let Held { request, until, asked } = *self.held.at(p);
+            if asked {
+                self.held.remove(p);
+                landed.back(key, Answer::failed(ECANCELED));
+                continue
+            };
+            self.wait(key, &request, until, landed)
         }
+    }
+
+    // Has the kernel tell when the datagrams' op `r`, held under `key`, may be tried.
+    fn wait(&mut self, key: u64, r: &Request, until: i64, landed: &mut Landed) with
+        Alloc,
+        FileOps,
+        Sockets,
+        Uring,
+    {
+        let (fd, events) = match *r {
+            SendTo { fd, .. } => (fd, OUT),
+            RecvFrom { fd, .. } => (fd, IN),
+            _ => halt("an op that waits in the kernel by itself"),
+        };
+        let timed = until != i64::MAX;
+        if timed { self.make_room(2, landed) };
+        let chain = if timed { LINKED } else { 0 };
+        self.push(Sqe { code: POLL_ADD, chain, fd, flags: events, key }, landed);
+        if timed { self.end_at(until, landed) }
     }
 
     // Takes `f`, whose wait ends at `until`: a timeout at that instant is linked behind its op, which
@@ -474,7 +525,7 @@ impl Ring {
             Timer(ns) => {
                 if ns <= 0 { return landed.end(f, Answer::of(0)) };
                 let (key, _) = f.lend();
-                self.held.insert(key, Held { request: r, timed });
+                self.held.insert(key, Held { request: r, until });
                 return self.push_aside(Sqe { code: TIMEOUT, len: 1, key }, words(ns), landed)
             },
             Connect(to) => {
@@ -483,11 +534,20 @@ impl Ring {
                 if s < 0 { return landed.end(f, Answer::of(s)) };
                 let fd: i32 = s.wrap();
                 let (key, _) = f.lend();
-                self.held.insert(key, Held { request: Connecting(fd), timed });
+                self.held.insert(key, Held { request: Connecting(fd), until });
                 let sqe = Sqe { code: CONNECT, chain, fd, off: u64::from(to.len()), key };
                 self.push_aside(sqe, to.0, landed);
                 if timed { self.end_at(until, landed) };
                 return
+            },
+            // The kernel's own ops of a message want its parts to stay for as long as it waits.
+            SendTo { .. } | RecvFrom { .. } => match attempt(f.request_mut()) {
+                Ended(a) => return landed.end(f, a),
+                Waits { .. } => {
+                    let (key, request) = f.lend();
+                    self.held.insert(key, Held { request, until });
+                    return self.wait(key, &request, until, landed)
+                },
             },
             _ => {
                 // It must not overtake an earlier op of its descriptor's.
@@ -498,7 +558,7 @@ impl Ring {
         };
         let (key, _) = f.lend();
         if timed || (r is Poll { .. }) {
-            self.held.insert(key, Held { request: r, timed });
+            self.held.insert(key, Held { request: r, until });
         };
         self.push(Sqe { key, chain, ..sqe }, landed);
         if timed { self.end_at(until, landed) }
@@ -526,7 +586,8 @@ impl Ring {
             let at = Sqe { code: TIMEOUT, len: 1, flags: ABSOLUTE, key: DEADLINE };
             self.push_aside(at, words(until), landed)
         };
-        self.land(landed)
+        self.land(landed);
+        self.wait_again(landed)
     }
 
     // Has the kernel take what was pushed and lands what it finished, waiting for a result where
@@ -541,6 +602,7 @@ impl Ring {
         let least = if waits && !self.woke && !kept { 1 } else { 0 };
         self.submit_pending(least, EVENTS, landed);
         self.land(landed);
+        self.wait_again(landed);
         replace(&mut self.woke, false)
     }
 }
