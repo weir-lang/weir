@@ -441,51 +441,55 @@ pub fn find(b: &[u8], from: usize, c: u8) -> usize {
         i += 64;
         k +%= 1;
     }
-    if n < 64 { return short(b, i, c) };
+    if n < 64 { return One::short(b, i, c) };
     find_far(b, i, c)
 }
 
 // `find` in a view under 64 bytes, by windows of 16 bytes, of 8 or of 4, the last one ending where
 // the view does and its places before `i` left out. A tail copied into a block instead is loaded
-// before its stores have landed, a stall longer than this search.
-fn short(b: &[u8], from: usize, c: u8) -> usize {
-    let n = b.len();
-    let i = from;
-    if 16 <= n {
-        let end = n - 16;
-        let cs = Simd::<u8, 16>::splat(c);
-        while i < n {
-            let at = if i < end { i } else { end };
-            let m = Simd::<u8, 16>::load(b, at).simd_eq(
-                cs,
-            ).to_bits() >> ((i -% at).wrap::<u64>() & 63);
-            if m != 0 { return near(i, m) };
-            i +%= 16
-        }
-    } else if 8 <= n {
-        let end = n - 8;
-        while i < n {
-            let at = if i < end { i } else { end };
-            let m = same_bytes(load_le::<u64>(b, at), c) >> ((i -% at).wrap::<u64>() *% 8 & 63);
-            if m != 0 { return i +% (m.trailing_zeros() / 8).wrap::<usize>() };
-            i +%= 8
-        }
-    } else if 4 <= n {
-        let end = n - 4;
-        while i < n {
-            let at = if i < end { i } else { end };
-            let m = same_bytes(u64::from(load_le::<u32>(b, at)), c) & 0xFFFF_FFFF;
-            let m = m >> ((i -% at).wrap::<u64>() *% 8 & 63);
-            if m != 0 { return i +% (m.trailing_zeros() / 8).wrap::<usize>() };
-            i +%= 4
-        }
-    } else {
-        while i < n {
-            if b[i] == c { return i };
-            i +%= 1
-        }
-    };
-    n
+// before its stores have landed, a stall longer than this search. Inlined it cost `find` 8 of the
+// 14 cycles of a hit within 16 bytes, by the registers it wants.
+impl One {
+    #[inline(never)]
+    fn short(b: &[u8], from: usize, c: u8) -> usize {
+        let n = b.len();
+        let i = from;
+        if 16 <= n {
+            let end = n - 16;
+            let cs = Simd::<u8, 16>::splat(c);
+            while i < n {
+                let at = if i < end { i } else { end };
+                let m = Simd::<u8, 16>::load(b, at).simd_eq(
+                    cs,
+                ).to_bits() >> ((i -% at).wrap::<u64>() & 63);
+                if m != 0 { return near(i, m) };
+                i +%= 16
+            }
+        } else if 8 <= n {
+            let end = n - 8;
+            while i < n {
+                let at = if i < end { i } else { end };
+                let m = same_bytes(load_le::<u64>(b, at), c) >> ((i -% at).wrap::<u64>() *% 8 & 63);
+                if m != 0 { return i +% (m.trailing_zeros() / 8).wrap::<usize>() };
+                i +%= 8
+            }
+        } else if 4 <= n {
+            let end = n - 4;
+            while i < n {
+                let at = if i < end { i } else { end };
+                let m = same_bytes(u64::from(load_le::<u32>(b, at)), c) & 0xFFFF_FFFF;
+                let m = m >> ((i -% at).wrap::<u64>() *% 8 & 63);
+                if m != 0 { return i +% (m.trailing_zeros() / 8).wrap::<usize>() };
+                i +%= 4
+            }
+        } else {
+            while i < n {
+                if b[i] == c { return i };
+                i +%= 1
+            }
+        };
+        n
+    }
 }
 
 // The top bit of each byte of `x` that is `c`, and no other: no borrow crosses from byte to byte.
