@@ -163,6 +163,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         // of one in flight before it (R-Device clause 15).
         if self.cancelled_task(t, k) {
             self.tables.parts_mut(t).request_cancel(|e| e.k == k);
+            // Which wins over a sleep, and over a timed park no wake reached, whenever the device
+            // would complete them: they end here, and no `slot_reap` is needed for it.
+            let idle = op == DeviceOp::Timeout || matches!(now, SlotState::Timed(_));
+            if idle && once && !loopback {
+                let j = self.tables[t].view().inflight.get().len() - 1;
+                self.complete_inflight(t, j, Finish::Device)?;
+            }
         }
         self.yield_point(Mode::Ret(Value::Unit))
     }

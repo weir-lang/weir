@@ -655,7 +655,9 @@ pub fn slot(
     };
     let n = match op {
         Submit => {
-            submits(m, t, b, args, loopback);
+            if submits(m, t, b, args, loopback) {
+                complete(m, m.device.flights.len() - 1, End::Device)
+            };
             return after(m, Value::Unit)
         },
         Reap => return reaps(m, t, b, loopback, false),
@@ -708,7 +710,9 @@ fn count(n: usize) -> i64 {
 }
 
 // `slot_submit`: `args` are the table, the key, the continuation and then the operation's operands.
-fn submits(m: &mut Machine, t: BoardId, b: Builtin, args: &Buf<Value>, loopback: Bool) with
+// Whether it ends at once: a cancel that came first wins over a sleep, and over a timed park no wake
+// reached, whenever the device would complete them.
+fn submits(m: &mut Machine, t: BoardId, b: Builtin, args: &Buf<Value>, loopback: Bool) -> Bool with
     Stepping,
 {
     let op = asked(m.code, b);
@@ -754,7 +758,8 @@ fn submits(m: &mut Machine, t: BoardId, b: Builtin, args: &Buf<Value>, loopback:
         cancel: stopped,
         loopback,
         due: after,
-    })
+    });
+    stopped && !loopback && after.is_some() && !(now is Key::Woken)
 }
 
 // `slot_reap`: waits where nothing in flight can complete. `again`: it waited until now.
