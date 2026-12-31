@@ -4,7 +4,7 @@
 // arena. Unless a line says otherwise, each expected value was printed by the regex crate 1.13.2 (`regex::bytes`) for the same pattern and haystack.
 use std::buf::{Buf};
 use std::debug::{debug_string};
-use std::regex::{Cache, CaptureLocations, Error, ErrorKind, Match, Matches, Regex, Split, escape, is_meta_character};
+use std::regex::{Cache, CaptureLocations, Config, Error, ErrorKind, Match, Matches, Regex, Split, escape, is_meta_character};
 use std::string::{String};
 use std::test::{assert, assert_eq};
 
@@ -187,6 +187,37 @@ fn an_error_is_a_value() with Alloc, Panic, Free {
     let Err(Pattern(e)) = words(b"b(") else { panic("compiles") };
     assert_eq(e.column(), 2);
     assert(words(b"") is Err(Empty) && words(b"b").is_ok(), "the program's own")
+}
+
+#[test]
+fn a_config_bounds_the_program() with Alloc, Panic, Free {
+    let p = b"(a|b){40}";
+    let Err(e) = Regex::with_config(p, Config { size: 4096, ..Config {} }) else { panic("fits") };
+    assert(e.kind() is CompiledTooBig(4096), "its kind");
+    assert_eq(String::from_fmt(&e).as_bytes(), b"Compiled regex exceeds size limit of 4096 bytes.");
+    assert(Regex::with_config(p, Config { size: 16384, ..Config {} }).is_ok(), "it fits")
+}
+
+#[test]
+fn no_groups_leaves_the_matches() with Alloc, Panic, Free {
+    for p in [&b"(?P<k>[a-k]+)=([12]+)|(x)"[..], b"^(a*)(b*)"] {
+        let p: &[u8] = p;
+        let Ok(all) = Regex::new(p) else { panic("a pattern") };
+        let Ok(re) = Regex::with_config(p, Config { captures: NoGroups }) else {
+            panic("a pattern")
+        };
+        assert(re.capture_engine() is NoGroups, "no groups");
+        assert_eq(re.captures_len(), 1);
+        let (ca, c) = (all.cache(), re.cache());
+        for h in [&b"k=12 ab x"[..], b"aabb", b""] {
+            assert_eq(re.find(&mut c, h), all.find(&mut ca, h));
+            let locs = re.captures(&mut c, h);
+            assert_eq(
+                locs.and_then(|l| l.get(0)),
+                all.find(&mut ca, h).map(|m| (m.start(), m.end())),
+            )
+        }
+    }
 }
 
 #[test]
