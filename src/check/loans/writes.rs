@@ -343,7 +343,7 @@ impl Checker<'_> {
         let frozen = ctx.frozen_storage(&loans);
         let landed: BTreeSet<usize> = behind.difference(&frozen).copied().collect();
         let msg = || {
-            "the body run under the lock writes, through what the payload holds, what a cross-thread child captures".to_string()
+            "the body run under the lock writes, through what the payload holds, what a cross-thread child captures; let the mutex own the value (`mutex(v)`), which any number of tasks may lock, and take it back with `replace` in a last `with_lock`".to_string()
         };
         let by = one_mutex(ctx, holders).map(|m| BTreeSet::from([m]));
         self.write_beside(ctx, flow, (&landed, by.as_ref()), cause.1, msg);
