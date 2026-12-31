@@ -197,6 +197,8 @@ The first public release.
 
 ### Fixed
 
+- **A task whose scope is cancelled while it waits keeps no memory behind.** `park` in a cancelled scope left a slot in the executor for each wait, and every later cancel read them all. A timed wait that a cancel ends takes no time on the simulated device, where the clock ran on to its deadline.
+- **`shield` holds through a handler that passes an effect on** (`..Fs`), or that waits before it answers: a scope's cancel in such a wait halted with "cancel of a suspension inside `shield`".
 - **A dependency's ceiling bounds everything it has your program run** ([#15](https://github.com/weir-lang/weir/issues/15)). The `drop` of a dependency's type could print or read the environment under `with {}`, and so could its handlers, impls, boxed closures, constants, what it lends to your callbacks, and the packages beneath it. `weir check` now refuses each on the `dep` line (R-Ceiling), and the `.iface` states them: regenerate a committed one with `weir interface --bless`. A hand-written `impl Display` needs no `Fmt` in the ceiling.
 - **Tasks that yield no longer starve timers and I/O.** Where a pool's workers always had a task ready, a timer never fired and a socket's data never came. A worker now polls after 61 such tasks in a row, and `weir run`, `weir explore` and `std::sim` move time on by the same count.
 - **Dropping a `Slots` table while an operation's completion was being delivered** could write to freed memory in a native build.

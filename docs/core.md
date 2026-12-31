@@ -300,6 +300,7 @@ Sources: M0 design, decisions 341, 1020.
 3. Operationally the shield is a frame: `cancel k` on a continuation whose captured frames include one halts where it would unwind them (`cancel of a suspension inside shield`), a tail `cancel` after its clause's blocks end.
 4. *Cleanup.* Drop glue, `on_abort` blocks and `finally` may not abort, so a `once` wait in them is written under `shield`: on a capability bound outside the cleanup, the executor's own `Io` included, it suspends with no A edge, and that capability's other ops stay `once`. Under a clause's non-tail `cancel`, its clause frame is R-FrameAlloc clause 8's.
 5. A closure's own capability parameter is bound by each of its calls (R-Call clause 3), never outside a shield the closure is written in: a callee it is handed to may supply a handler of its own, inside the shield, that cancels.
+6. *Under a clause.* A clause that answers a suspension made inside a shield, and suspends before it drives its `k` on, is inside that shield too, since a cancel of the clause would cancel `k`: no request reaches that wait. Once `k` is driven, what the clause waits for is its own.
 
 Sources: decisions 45, 633, 1023.
 

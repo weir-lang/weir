@@ -957,8 +957,20 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// Whether a `shield` covers the suspension `c` continues: no cancel may reach it.
     pub(super) fn shielded(&self, c: Id) -> bool {
-        matches!(&self.conts[c].state,
-            ContState::Fresh(fs) if fs.iter().any(|f| matches!(f, K::Shield)))
+        matches!(&self.conts[c].state, ContState::Fresh(fs) if self.in_shield(fs))
+    }
+
+    /// Whether what a suspension captures of `frames` runs inside a `shield`: one of its own, or
+    /// one that covers a continuation a clause among them has yet to drive, which the clause's own
+    /// suspension keeps waiting and whose cancel would cancel it (core.md `shield` clause 3).
+    pub(super) fn in_shield(&self, frames: &[K<'p>]) -> bool {
+        frames.iter().any(|f| match f {
+            K::Shield => true,
+            K::Clause {
+                captured: Some(c), ..
+            } => self.shielded(*c),
+            _ => false,
+        })
     }
 
     /// Whether `c`, a completion the thread takes from table `t`, is of a sleep or of a timed park
