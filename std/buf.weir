@@ -1255,12 +1255,25 @@ impl<T> Buf<T> {
 /// The elements cloned in order into a fresh buffer of the same length, in `self`'s region.
 impl<T: Clone> Clone for Buf<T> {
     fn clone(&self) -> Buf<T> with Alloc {
-        let out = Buf::with_capacity(self.len);
-        for i in 0..self.len() {
-            let c = (&self[i]).clone();
-            out.push(c)
+        let n = self.len;
+        let out = Buf::with_capacity(n);
+        // Safety: the new storage holds `n` slots and each is written once. The length moves
+        // once, at the end, or by an aborting `clone` to the slots written so far: a store at each
+        // element, or a test for growth, keeps a copy of plain numbers from being one `memcpy`.
+        for i in 0..self.len {
+            let c = (&self[i]).clone() on_abort { unsafe { out.len = i } };
+            out.write_slot(i, c)
         };
+        unsafe { out.len = n };
         out
+    }
+}
+
+impl<T, r> Buf<T> in r {
+    // Writes the free slot `i` of the storage, which the length does not cover. A method, as a
+    // store that may keep a borrow in `T` names the buffer that then holds it.
+    fn write_slot(&mut self, i: usize, x: T) {
+        unsafe { ptr_write(ptr_offset(self.data, i), x) }
     }
 }
 
