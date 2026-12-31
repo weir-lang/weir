@@ -287,13 +287,16 @@ impl Desc {
         if !(NO_DELAY..=BROADCAST).contains(&opt) {
             return Err(EINVAL);
         }
-        let options = match self {
-            Desc::Listener(_) | Desc::Conn(_) if opt > SEND_BUFFER => return Err(EOPNOTSUPP),
-            Desc::Listener(l) => &mut l.options,
-            Desc::Conn(cn) => &mut cn.options,
-            Desc::Udp(u) if opt >= RECV_BUFFER => &mut u.options,
-            Desc::Udp(_) => return Err(EOPNOTSUPP),
+        let has = match self {
+            Desc::Listener(_) | Desc::Conn(_) => opt <= SEND_BUFFER,
+            Desc::Udp(_) => opt >= RECV_BUFFER,
             other => return Err(other.no_socket()),
+        };
+        let options = match self {
+            Desc::Listener(l) if has => &mut l.options,
+            Desc::Conn(cn) if has => &mut cn.options,
+            Desc::Udp(u) if has => &mut u.options,
+            _ => return Err(EOPNOTSUPP),
         };
         Ok(&mut options.0[(opt - NO_DELAY) as usize])
     }
