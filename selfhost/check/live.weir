@@ -303,17 +303,33 @@ pub fn after(cx: &Cx, at: &[usize], uses: &Uses) -> Buf<Live> with Alloc, Panic 
         }
     };
     let out: Buf<Live> = Buf::new();
-    // The nodes are runs of rows, first to last.
-    for &r in at {
+    out.resize_with(at.len(), || Live::new());
+    // The nodes are runs of rows, first to last: each is gone back over once, for all that `at` has of it.
+    let on: Option<(usize, usize, Live)> = None;
+    for &k in ascending(at).iter().rev() {
+        let r = at[k];
         let i = t.nodes.partition_point(|g| g.hi <= r);
-        let s = leaving(&next[i], &ins);
-        for k in (r + 1..t.nodes[i].hi).iter().rev() {
+        let (from, s) = match on.take() {
+            Some((j, from, s)) if j == i => (from, s),
+            _ => (t.nodes[i].hi, leaving(&next[i], &ins)),
+        };
+        for k in (r + 1..from).iter().rev() {
             s.step(cx, uses, k);
             aborted(&mut s, uses, &lands, &ins, k)
         };
-        out.push(s)
+        // By a borrow: to replace an element asks a `terminal` `Panic`.
+        let there = &mut out[k];
+        *there = s.clone();
+        on = Some((i, r + 1, s))
     };
     out
+}
+
+// The places of `at`, by what is there.
+fn ascending(at: &[usize]) -> Buf<usize> with Alloc, Panic {
+    let ks: Buf<usize> = (0..at.len()).iter().collect();
+    ks.sort_by_key(|&k| at[k]);
+    ks
 }
 
 // What the rows from `lo` to `hi` use by themselves, whatever follows them.
@@ -403,11 +419,20 @@ pub fn holding(cx: &Cx, at: &[usize]) -> Buf<BitSet<usize>> with Alloc, Panic {
         }
     };
     let out: Buf<BitSet<usize>> = Buf::new();
-    for &r in at {
+    out.resize_with(at.len(), || BitSet::new());
+    let on: Option<(usize, usize, BitSet<usize>)> = None;
+    for &k in &ascending(at) {
+        let r = at[k];
         let i = t.nodes.partition_point(|g| g.hi <= r);
-        let s = ins[i].clone();
-        for k in t.nodes[i].lo..r { fills(cx, &mut s, k) };
-        out.push(s)
+        let (from, s) = match on.take() {
+            Some((j, from, s)) if j == i => (from, s),
+            _ => (t.nodes[i].lo, ins[i].clone()),
+        };
+        for k in from..r { fills(cx, &mut s, k) };
+        // By a borrow: to replace an element asks a `terminal` `Panic`.
+        let there = &mut out[k];
+        *there = s.clone();
+        on = Some((i, r, s))
     };
     out
 }
