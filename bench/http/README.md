@@ -106,6 +106,7 @@ are reported, not counted as failures.
 - Listens on 127.0.0.1:PORT with backlog 1024.
 - The request head is buffered up to 1024 bytes, in one buffer per connection allocated when it is accepted. A longer head gets `400` and a close.
 - The request line is `METHOD SP TARGET SP VERSION`, with TARGET starting with `/`. Anything else gets `400` and a close.
+- The weir server alone also refuses a VERSION that is not `HTTP/1.` and a digit and a header line that is no `NAME: VALUE`, answers `HEAD` with no body, and closes after a request that announces a body: no request of the benchmark meets any of these, and checking for them is about 110 instructions a request.
 - Routes: `/` → `200` `hello, weir\n`. `/len/N` (1–5 digits, N ≤ 4096) → `200` with N `x` bytes. Anything else → `404` `not found\n`.
 - Keep-alive: HTTP/1.1 stays open unless `Connection` lists `close`. HTTP/1.0 closes unless `Connection` lists `keep-alive`. A keep-alive reply to HTTP/1.0 carries `Connection: keep-alive`. A `Connection` value is a comma-separated list of options, each matched exactly after trimming spaces and tabs, in any case (RFC 9110 §7.6.1).
 - Replies are written into one 4352-byte buffer per connection, allocated when it is accepted and reused for every request: no allocation per request.

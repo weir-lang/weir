@@ -1,0 +1,194 @@
+// What `http.weir`'s server answers, request by request: each line it prints is the bytes one
+// client sends on a connection of its own, after the statuses of the replies it reads, a `-` where
+// the connection closes. A server that answers what is no request, a body or the rest of a head it
+// misread, is one past which a proxy in front of it lets requests through that it never saw
+// (request smuggling, RFC 9112 §11.2).
+//
+//   weir run examples/http/requests.weir
+//   weir test examples/http/requests.weir        the same replies however the bytes come
+use std::buf::{Buf};
+use std::ip::{SocketAddr};
+use std::net::{Listener, Net, Shutdown, Socket};
+use std::sim::{Draws, Network, net_world};
+use std::string::{println};
+use std::test::{assert_eq};
+use http::{HEAD_MAX, serve};
+
+const CALM: Network = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+
+const ADDR: SocketAddr = SocketAddr::loopback(8080);
+
+// All the server at `ADDR` answers to `sent`, which leaves in pieces of at most `piece` bytes.
+fn replies(sent: &[u8], piece: usize) -> Buf<u8> with Alloc, Net, Panic {
+    let l = Listener::bind(ADDR, 1).expect("a listener");
+    let c = Socket::connect(ADDR, None).expect("a connection");
+    let s = l.accept(None).expect("the connection");
+    spawn(move(s) || serve(s));
+    let got: Buf<u8> = Buf::new();
+    let b = [0u8; 512];
+    for part in sent.chunks(piece) {
+        // The server may have closed: what follows a request it ends with is nobody's.
+        if c.send_all(part, None).is_err() { break };
+        yield_now()
+    };
+    let _ = c.shutdown(Shutdown::Write);
+    loop {
+        let n = c.recv(&mut b, None).expect("a reply");
+        if n == 0 { return got };
+        got.extend_from_slice(&b[..n])
+    }
+}
+
+// The status of each reply in `got`, in brackets where the reply has no body (`HEAD`), and a `-`
+// where it says that the connection closes. What follows a reply's head is its body, of the length
+// it states, or the next reply.
+fn statuses(got: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    while let Some(end) = got.find(b"\r\n\r\n") {
+        let head = &got[..end];
+        got = &got[(end + 4)..];
+        let bare = got.is_empty() || got.starts_with(b"HTTP/1.1 ");
+        if bare { out.push(b'(') };
+        out.extend_from_slice(&head[9..12]);
+        if bare { out.push(b')') };
+        out.extend_from_slice(if head.find(b"Connection: close").is_some() { b"- " } else { b" " });
+        if bare { continue };
+        let at = head.find(b"Content-Length: ").expect("a length");
+        let n = head[(at + 16)..].lines().next().expect("a length").parse_u64().expect("a number");
+        got = &got[usize::try_from(n).expect("a length")..]
+    };
+    assert_eq(got, b"");
+    out
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    let rows: [Str; 40] = [
+        // One request, and several sent at once.
+        "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\n\r\nGET /len/3 HTTP/1.1\r\n\r\nGET /no HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.0\r\n\r\nGET / HTTP/1.0\r\n\r\n",
+        "GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\nGET / HTTP/1.0\r\n\r\n",
+        "GET / HTTP/1.1\r\nCONNECTION:\tx , close\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nConnection: closed\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        // A `HEAD` has no body, or the client reads it as the next reply.
+        "HEAD / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "HEAD /no HTTP/1.1\r\n\r\nHEAD /len/9 HTTP/1.1\r\n\r\n",
+        // A request with a body is the connection's last: the body is no request.
+        "POST / HTTP/1.1\r\nContent-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "POST / HTTP/1.1\r\ncontent-length:18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: x\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        // A length that is no number.
+        "GET / HTTP/1.1\r\nContent-Length: 0, 0\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length: +5\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length:\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        // A field some would read as one this server missed: a space or another byte before the
+        // colon, a line that goes on, a line that is no field.
+        "GET / HTTP/1.1\r\nContent-Length : 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length\t: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length\r: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\n Content-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nX: 1\r\n Content-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\n: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        // A line may end in `\n` alone, and an empty one ends the head for some.
+        "GET / HTTP/1.1\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.1\r\nX: 1\n\nGET / HTTP/1.1\r\n\r\n",
+        // The request line.
+        "GET /\r\n\r\n",
+        "GET  / HTTP/1.1\r\n\r\n",
+        "GET /  HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1 \r\n\r\n",
+        "GET / HTTP/1.1 HTTP/1.1\r\n\r\n",
+        "GET / http/1.1\r\n\r\n",
+        "GET / HTTP/1.9\r\n\r\n",
+        "GET / HTTP/2.0\r\n\r\n",
+        "GET / HTTP/1.10\r\n\r\n",
+        " / HTTP/1.1\r\n\r\n",
+        "GET x HTTP/1.1\r\n\r\n",
+        "\r\n\r\n",
+        // A length out of range, and one that would wrap.
+        "GET /len/4096 HTTP/1.1\r\n\r\nGET /len/4097 HTTP/1.1\r\n\r\nGET /len/99999999999999999999 HTTP/1.1\r\n\r\n",
+        // Half a head.
+        "GET / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n",
+    ];
+    for r in &rows {
+        let got = net_world(0, Draws::Seed(1), CALM, || replies(r.as_bytes(), 4096));
+        println(f"{statuses(&got)}{*r:?}")
+    }
+}
+
+// The replies are the same bytes, whatever a `recv` brings: a byte at a time, or the end of one
+// request with the start of the next.
+#[test]
+fn however_it_is_cut() with Alloc, Loopback, Panic {
+    let sent = b"GET /len/2 HTTP/1.1\r\nX: a\r\n\r\nHEAD / HTTP/1.1\r\n\r\nPUT /no HTTP/1.1\r\nContent-Length: 2\r\n\r\n\r\n";
+    let whole = net_world(0, Draws::Seed(1), CALM, || replies(sent, 4096));
+    assert_eq(&statuses(&whole)[..], b"200 (200) 404- ");
+    for piece in [1usize, 29, 31] {
+        let got = net_world(0, Draws::Seed(1), CALM, || replies(sent, piece));
+        assert_eq(&got[..], &whole[..])
+    };
+    for seed in 0..5 {
+        let net = Network { short: 60, latency: 20, ..CALM };
+        let got = net_world(0, Draws::Seed(seed), net, || replies(sent, 40));
+        assert_eq(&got[..], &whole[..])
+    }
+}
+
+// The longest head that fits, and one that is a byte longer.
+#[test]
+fn the_longest_head() with Alloc, Loopback, Panic {
+    for (more, want) in &[(0usize, b"200 200 "), (1, b"400- ")] {
+        let sent: Buf<u8> = Buf::from_slice(b"GET / HTTP/1.1\r\nX: ");
+        sent.resize(HEAD_MAX - 4 + *more, b'x');
+        sent.extend_from_slice(b"\r\n\r\nGET / HTTP/1.1\r\n\r\n");
+        let got = net_world(0, Draws::Seed(1), CALM, || replies(&sent, 4096));
+        assert_eq(&statuses(&got)[..], *want)
+    }
+}
+
+//> 200 "GET / HTTP/1.1\r\n\r\n"
+//> 200 200 404 "GET / HTTP/1.1\r\n\r\nGET /len/3 HTTP/1.1\r\n\r\nGET /no HTTP/1.1\r\n\r\n"
+//> 200- "GET / HTTP/1.0\r\n\r\nGET / HTTP/1.0\r\n\r\n"
+//> 200 200- "GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\nGET / HTTP/1.0\r\n\r\n"
+//> 200- "GET / HTTP/1.1\r\nCONNECTION:\tx , close\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 200 200 "GET / HTTP/1.1\r\nConnection: closed\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> (200) 200 "HEAD / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> (404) (200) "HEAD /no HTTP/1.1\r\n\r\nHEAD /len/9 HTTP/1.1\r\n\r\n"
+//> 200- "POST / HTTP/1.1\r\nContent-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 200- "POST / HTTP/1.1\r\ncontent-length:18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 200- "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 200- "GET / HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: x\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 200- "GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 200 200 "POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nContent-Length: 0, 0\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nContent-Length: +5\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nContent-Length:\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nContent-Length : 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nContent-Length\t: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nContent-Length\r: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\n Content-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nX: 1\r\n Content-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nContent-Length 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\n: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 200- "GET / HTTP/1.1\nConnection: close\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nX: 1\n\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET /\r\n\r\n"
+//> 400- "GET  / HTTP/1.1\r\n\r\n"
+//> 400- "GET /  HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1 \r\n\r\n"
+//> 400- "GET / HTTP/1.1 HTTP/1.1\r\n\r\n"
+//> 400- "GET / http/1.1\r\n\r\n"
+//> 200 "GET / HTTP/1.9\r\n\r\n"
+//> 400- "GET / HTTP/2.0\r\n\r\n"
+//> 400- "GET / HTTP/1.10\r\n\r\n"
+//> 400- " / HTTP/1.1\r\n\r\n"
+//> 400- "GET x HTTP/1.1\r\n\r\n"
+//> 400- "\r\n\r\n"
+//> 200 404 404 "GET /len/4096 HTTP/1.1\r\n\r\nGET /len/4097 HTTP/1.1\r\n\r\nGET /len/99999999999999999999 HTTP/1.1\r\n\r\n"
+//> 200 "GET / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n"
+//> outcome: value ()
+//> trace:

@@ -4397,12 +4397,16 @@ The listener is a value the program holds, not part of the executor, so one exec
 //
 // Limits: a request head must end within HEAD_MAX bytes (a longer one gets
 // 400); GET /len/<n> answers n bytes of `x` for n <= BODY_MAX and 404 above
-// that; any method is routed by path. There is no limit on time, so a client
-// that sends half a head holds its connection: `examples/deadlines.weir` is a
-// server that sets one, at the price of a clock read and a timer a request.
+// that; any method is routed by path. A request that announces a body is
+// answered and its connection closed, the body unread: what follows a head is
+// so never taken for a request it is not. No Host is asked for, which a server
+// of more than one site must. There is no limit on the time a head takes, so a
+// client that sends half of one holds its connection: `examples/deadlines.weir`
+// is a server that sets one, at the price of a clock read and a timer a request.
 
-use std::net::{Listener, Net, Socket};
+use std::net::{Listener, Net, Shutdown, Socket};
 use std::scan;
+use std::time::{Duration, Instant};
 
 pub const HEAD_MAX: usize = 1024;
 pub const BODY_MAX: usize = 4096;
@@ -4428,6 +4432,10 @@ enum Conn: copy {
 struct Request: copy {
     route: Route,
     conn: Conn,
+    // Asked with HEAD, whose reply has the same head and no body.
+    head_only: Bool,
+    // A body follows the head.
+    body: Bool,
 }
 
 // The byte helpers below need no `Panic`: each index is proved in bounds by a
@@ -4485,31 +4493,71 @@ fn trim_ows(b: &[u8], lo: usize, hi: usize) -> usize {
     i
 }
 
-// The connection's fate from the header lines in b[lo..hi). Each `Connection`
-// field is a comma-separated list of options (RFC 9110 §7.6.1); HTTP/1.0
-// closes unless it lists keep-alive, HTTP/1.1 stays open unless it lists close.
-fn connection(b: &[u8], lo: usize, hi: usize, http10: Bool) -> Conn with Panic {
+// The connection's fate from the header lines in b[lo..hi), the last of them
+// empty, and whether a body follows; None when a line is no `NAME: VALUE`. Each
+// `Connection` field is a comma-separated list of options (RFC 9110 §7.6.1);
+// HTTP/1.0 closes unless it lists keep-alive, HTTP/1.1 stays open unless it
+// lists close or the request has a body.
+//
+// A name that begins or ends with a space or a control byte is refused, not
+// passed over: `Content-Length : 5` is a length to some servers and none to
+// others, and what one of them takes for a body the next would run (RFC 9112
+// §5.1, §11.2). A line folded into the next (§5.2) is such a name too.
+fn fields(b: &[u8], lo: usize, hi: usize, http10: Bool) -> Option<(Conn, Bool)> with Panic {
     let close = false;
     let keep_alive = false;
+    let body = false;
     let at = lo;
-    while at < hi {
+    loop {
         let nl = find(b, at, hi, b'\n');
         let e = line_end(b, at, nl);
+        if at == e {
+            // An empty line before the last ends the head for some.
+            if nl + 1 < hi { return None };
+            break
+        };
         let colon = find(b, at, e, b':');
-        if colon < e && eq_nocase(b, at, colon, "connection") {
-            let i = colon + 1;
-            while i <= e {
-                let comma = find(b, i, e, b',');
-                let s = skip_ows(b, i, comma);
-                let t = trim_ows(b, s, comma);
-                close |= eq_nocase(b, s, t, "close");
-                keep_alive |= eq_nocase(b, s, t, "keep-alive");
-                i = comma + 1
-            }
+        if colon == at || colon == e || !visible(b[at]) || !visible(b[colon - 1]) { return None };
+        // The length tells the names apart but for one comparison.
+        match colon - at {
+            10 => if eq_nocase(b, at, colon, "connection") {
+                let i = colon + 1;
+                while i <= e {
+                    let comma = find(b, i, e, b',');
+                    let s = skip_ows(b, i, comma);
+                    let t = trim_ows(b, s, comma);
+                    close |= eq_nocase(b, s, t, "close");
+                    keep_alive |= eq_nocase(b, s, t, "keep-alive");
+                    i = comma + 1
+                }
+            },
+            14 => if eq_nocase(b, at, colon, "content-length") {
+                let s = skip_ows(b, colon + 1, e);
+                let t = trim_ows(b, s, e);
+                if s == t { return None };
+                for &c in &b[s..t] {
+                    if !(c in b'0'..=b'9') { return None };
+                    body |= c != b'0'
+                }
+            },
+            17 => body |= eq_nocase(b, at, colon, "transfer-encoding"),
+            _ => (),
         };
         at = nl + 1
     };
-    if close || (http10 && !keep_alive) { Close } else if http10 { KeepAlive } else { Persist }
+    let conn = if close || body || http10 && !keep_alive {
+        Close
+    } else if http10 {
+        KeepAlive
+    } else {
+        Persist
+    };
+    Some((conn, body))
+}
+
+// Whether c is a character of ASCII that prints and is no space.
+fn visible(c: u8) -> Bool {
+    b'!' <= c <= b'~'
 }
 
 // The value of the decimal text b[lo..hi): one to five digits, at most BODY_MAX.
@@ -4542,17 +4590,20 @@ fn route(b: &[u8], lo: usize, hi: usize) -> Route with Panic {
 
 // The request whose head is b[0..end) (through its blank line), or None when
 // its request line is not `METHOD SP TARGET SP VERSION` with TARGET starting
-// with '/'.
+// with '/' and VERSION `HTTP/1.` and a digit, or a header line is malformed.
 fn parse(b: &[u8], end: usize) -> Option<Request> with Panic {
     let nl = find(b, 0, end, b'\n');
     let e = line_end(b, 0, nl);
     let s1 = find(b, 0, e, b' ');
     let s2 = if s1 < e { find(b, s1 + 1, e, b' ') } else { e };
-    if s1 == 0 || s2 + 1 >= e || s2 == s1 + 1 || b[s1 + 1] != b'/' {
+    if s1 == 0 || e - s2 != 9 || s2 == s1 + 1 || b[s1 + 1] != b'/' {
+        None
+    } else if !starts_at(b, s2 + 1, e, "HTTP/1.") || !(b[e - 1] in b'0'..=b'9') {
         None
     } else {
-        let http10 = e - (s2 + 1) == 8 && starts_at(b, s2 + 1, e, "HTTP/1.0");
-        Some(Request { route: route(b, s1 + 1, s2), conn: connection(b, nl + 1, end, http10) })
+        let (conn, body) = fields(b, nl + 1, end, b[e - 1] == b'0')?;
+        let head_only = s1 == 4 && starts_at(b, 0, s1, "HEAD");
+        Some(Request { route: route(b, s1 + 1, s2), conn, head_only, body })
     }
 }
 
@@ -4560,6 +4611,13 @@ fn parse(b: &[u8], end: usize) -> Option<Request> with Panic {
 fn closes(req: Option<Request>) -> Bool {
     let Some(q) = req else { return true };
     q.conn is Close
+}
+
+// Whether the client may still be sending when the connection ends: a body, or
+// what follows a head that was refused.
+fn cuts_off(req: Option<Request>) -> Bool {
+    let Some(q) = req else { return true };
+    q.body
 }
 
 // Writes the status line and headers for a reply with a body of len bytes;
@@ -4589,10 +4647,11 @@ fn respond(req: Option<Request>, out: &mut [u8]) -> usize with Panic {
         Some(q) => match q.route {
             Hello => {
                 let at = put_head(out, "200 OK", 12, q.conn);
-                out.put_str(at, "hello, weir\n")
+                if q.head_only { at } else { out.put_str(at, "hello, weir\n") }
             },
             Len(n) => {
                 let at = put_head(out, "200 OK", n, q.conn);
+                if q.head_only { return at };
                 let i = 0;
                 while i < n {
                     out.set(at + i, b'x');
@@ -4602,10 +4661,20 @@ fn respond(req: Option<Request>, out: &mut [u8]) -> usize with Panic {
             },
             NotFound => {
                 let at = put_head(out, "404 Not Found", 10, q.conn);
-                out.put_str(at, "not found\n")
+                if q.head_only { at } else { out.put_str(at, "not found\n") }
             },
         },
     }
+}
+
+// Ends a connection whose client may still be sending, once its reply is sent:
+// closed with bytes unread, or still coming, it would be reset, and the client
+// lose the reply before it read it (RFC 9112 §9.6). Reads to the client's end of
+// the stream, or for a second.
+fn see_out(s: &Socket, scratch: &mut [u8]) with Net {
+    let until = Some(Instant::after(Duration::SECOND));
+    if s.shutdown(Shutdown::Write).is_err() { return };
+    while let Ok(n) = s.recv(scratch, until) { if n == 0 { break } }
 }
 
 // Serves requests on s until the client closes, a read or write fails, or a
@@ -4640,7 +4709,8 @@ pub fn serve(s: Socket) with Net, Panic {panic: raise} portable {
                 j += 1
             };
             have -= end;
-            if !ok || closes(req) { open = false }
+            if !ok || closes(req) { open = false };
+            if ok && cuts_off(req) { see_out(&s, &mut out) }
         }
     }
 }
