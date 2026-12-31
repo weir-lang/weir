@@ -3,9 +3,11 @@
 //! (`Driver`) owns the rounds; each instance check is a function of its unit and what the
 //! driver lends it (`View`), memoised across runs (`memo`).
 
+use std::hash::{BuildHasher, BuildHasherDefault};
 use std::sync::Arc;
 
 use super::*;
+use crate::fxhash::FxHasher;
 use memo::disk::{Disk, Persisted};
 use memo::{DeclMemo, Entry, EvalPlace, Memo, Prior, Reuse, Skeleton, UnitName};
 use view::GlueRead;
@@ -697,9 +699,15 @@ impl<'p> Driver<'p> {
         }
         let mut ready: Vec<usize> = self.work.iter().copied().filter(|&id| !waits[id]).collect();
         if first && ready.len() > 2 * SAMPLE {
-            ready = (0..SAMPLE)
-                .map(|i| ready[i * ready.len() / SAMPLE])
-                .collect();
+            // By its name: an edit elsewhere leaves a unit in the sample or out of it, and with that
+            // what its check reads (decision 17391).
+            let one_in = 1 << (ready.len() / SAMPLE).ilog2();
+            let hash = BuildHasherDefault::<FxHasher>::default();
+            let sampled = |id: usize| (hash.hash_one(&*self.insts[id].name) >> 48) % one_in == 0;
+            let picked: Vec<usize> = ready.iter().copied().filter(|&id| sampled(id)).collect();
+            if !picked.is_empty() {
+                ready = picked;
+            }
             ready.extend(early);
         } else if ready.iter().any(|&id| self.insts[id].found) {
             ready.retain(|&id| self.insts[id].found);
@@ -1392,7 +1400,7 @@ mod tests {
     /// Rounds whose state repeats an earlier round's start over (`rounds`, `settle_bounds`):
     /// A-bound-rounds-settle-kernel's check starts over in the first round to repeat a state
     /// and ends, instead of running on (found by the mutation pass: `rounds`' `<` as `>`, a
-    /// check that never ended). A later run reuses no check made from the bounds it settled.
+    /// check that never ended). A later run reuses those made from the bounds it settled.
     #[test]
     fn rounds_that_repeat_a_state_start_over() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1424,7 +1432,7 @@ mod tests {
         );
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(d.summary(id).expect("checked").bounds, settled);
-        assert!(!d.memo.entries.is_empty() && d.ran.contains(&id));
+        assert!(!d.memo.entries.is_empty() && d.ran.is_empty());
     }
 
     /// Under debug assertions an adopted check is compared with the driver's (`assert_adopted`):
