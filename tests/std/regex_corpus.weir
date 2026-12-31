@@ -106,6 +106,7 @@ fn full() -> Bool with Env, Alloc {
 fn main() with Alloc, Stdout, Env {
     let t = Tally { run: 0, failed: 0, limit: if full() { 100000 } else { 4 } };
     cases(&mut t);
+    testdata(&mut t);
     println(f"{t.run} cases, {t.failed} failed");
 }
 
@@ -794,6 +795,895 @@ fn cases(t: &mut Tally) with Alloc, Stdout {
     );
     c(t, b"bob@", b"\xffbob@\xffbo", b"f:1-5 i:1-5 c:1-5 p:1,3 r:\xff<>\xffbo");
     c(t, b"(?-u:\\xff)ab", b"ab \xffa \xffab", b"f:6-9 i:6-9 c:6-9 p:6,0 r:ab \xffa <>");
+}
+
+// The crate's own tables (its testdata/*.toml), those of the files named: each a mistake an engine
+// made once, or a rule of a flag, a word boundary or an empty match.
+fn testdata(t: &mut Tally) with Alloc, Stdout {
+    // bytes.toml
+    c(t, b"(?-u) \\b", b" \xce\xb4", b"f:_ i: c:_ p:3 r: \xce\xb4");
+    c(t, b" \\b", b" \xce\xb4", b"f:0-1 i:0-1 c:0-1 p:0,2 r:<>\xce\xb4");
+    c(t, b"(?-u) \\B", b" \xce\xb4", b"f:0-1 i:0-1 c:0-1 p:0,2 r:<>\xce\xb4");
+    c(t, b" \\B", b" \xce\xb4", b"f:_ i: c:_ p:3 r: \xce\xb4");
+    c(t, b"(?-u)\\s+", b" \xe1\x9a\x80", b"f:0-1 i:0-1 c:0-1 p:0,3 r:<>\xe1\x9a\x80");
+    c(
+        t,
+        b"(.+)(?-u)(.+)",
+        b"\xce\x93\xce\x94\xff",
+        b"f:0-5 i:0-5 c:0-5,0-4,4-5 p:0,0 r:<\xce\x93\xce\x94>",
+    );
+    c(t, b"(?i)(?-u)a", b"A", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"(?i)a", b"A", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"(?i)(?-u)[a-z]+", b"AaAaA", b"f:0-5 i:0-5 c:0-5 p:0,0 r:<>");
+    c(
+        t,
+        b"(?i)(?-u)[a-z]+",
+        b"aA\xe2\x84\xaaaA",
+        b"f:0-2 i:0-2,5-7 c:0-2 p:0,3,0 r:<>\xe2\x84\xaa<>",
+    );
+    c(t, b"[^a]", b"\xce\xb4", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"(?-u)a", b"\xffa", b"f:1-2 i:1-2 c:1-2 p:1,0 r:\xff<>");
+    c(t, b"a", b"\xffa", b"f:1-2 i:1-2 c:1-2 p:1,0 r:\xff<>");
+    c(t, b"(?-u)(?P<cstr>[^\\x00]+)\\x00", b"foo\x00", b"f:0-4 i:0-4 c:0-4,0-3 p:0,0 r:<foo>");
+    c(
+        t,
+        b"(?-u)\\xCC?^",
+        b"\x8d#;\x1a\xa4s3\x05foobarX\\\x0f0t\xe4\x9b\xa4",
+        b"f:0-0 i:0-0 c:0-0 p:0,22 r:<>\x8d#;\x1a\xa4s3\x05foobarX\\\x0f0t\xe4\x9b\xa4",
+    );
+    c(
+        t,
+        b"(?-u)^|ddp\\xff\\xffdddddlQd@\\x80",
+        b"\x8d#;\x1a\xa4s3\x05foobarX\\\x0f0t\xe4\x9b\xa4",
+        b"f:0-0 i:0-0 c:0-0 p:0,22 r:<>\x8d#;\x1a\xa4s3\x05foobarX\\\x0f0t\xe4\x9b\xa4",
+    );
+    c(t, b"(?-u)\\Bx\\B", b"\xc3\xa1x\xce\xb2", b"f:_ i: c:_ p:5 r:\xc3\xa1x\xce\xb2");
+    c(
+        t,
+        b"(?-u)\\B",
+        b"0\xf1\xbe\xbd\x9e",
+        b"f:2-2 i:2-2,3-3,4-4,5-5 c:2-2 p:2,1,1,1,0 r:0\xf1<>\xbe<>\xbd<>\x9e<>",
+    );
+
+    // crlf.toml
+    c(
+        t,
+        b"(?mR)^[a-z]+$",
+        b"abc\x0d\ndef\x0d\nxyz",
+        b"f:0-3 i:0-3,5-8,10-13 c:0-3 p:0,2,2,0 r:<>\x0d\n<>\x0d\n<>",
+    );
+    c(t, b"(?mR)^$", b"abc\x0d\ndef\x0d\nxyz", b"f:_ i: c:_ p:13 r:abc\x0d\ndef\x0d\nxyz");
+    c(t, b"(?mR)^$", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(t, b"(?mR)^$", b"\x0d\n", b"f:0-0 i:0-0,2-2 c:0-0 p:0,2,0 r:<>\x0d\n<>");
+    c(
+        t,
+        b"(?mR)^",
+        b"abc\x0d\ndef\x0d\nxyz",
+        b"f:0-0 i:0-0,5-5,10-10 c:0-0 p:0,5,5,3 r:<>abc\x0d\n<>def\x0d\n<>xyz",
+    );
+    c(
+        t,
+        b"(?mR)^",
+        b"\x0d\n\x0d\n\x0d\n",
+        b"f:0-0 i:0-0,2-2,4-4,6-6 c:0-0 p:0,2,2,2,0 r:<>\x0d\n<>\x0d\n<>\x0d\n<>",
+    );
+    c(
+        t,
+        b"(?mR)^",
+        b"\x0d\x0d\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>\x0d<>\x0d<>\x0d<>",
+    );
+    c(t, b"(?mR)^", b"\n\n\n", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>\n<>\n<>\n<>");
+    c(
+        t,
+        b"(?mR)$",
+        b"abc\x0d\ndef\x0d\nxyz",
+        b"f:3-3 i:3-3,8-8,13-13 c:3-3 p:3,5,5,0 r:abc<>\x0d\ndef<>\x0d\nxyz<>",
+    );
+    c(
+        t,
+        b"(?mR)$",
+        b"\x0d\n\x0d\n\x0d\n",
+        b"f:0-0 i:0-0,2-2,4-4,6-6 c:0-0 p:0,2,2,2,0 r:<>\x0d\n<>\x0d\n<>\x0d\n<>",
+    );
+    c(
+        t,
+        b"(?mR)$",
+        b"\x0d\x0d\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>\x0d<>\x0d<>\x0d<>",
+    );
+    c(t, b"(?mR)$", b"\n\n\n", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>\n<>\n<>\n<>");
+    c(t, b"(?Rm:().$)", b"ZZ\x0d", b"f:1-2 i:1-2 c:1-2,1-1 p:1,1 r:Z<>\x0d");
+    c(t, b"(?Rm:.$)", b"ZZ\x0d", b"f:1-2 i:1-2 c:1-2 p:1,1 r:Z<>\x0d");
+
+    // empty.toml
+    c(t, b"|b", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"b|", b"abc", b"f:0-0 i:0-0,1-2,3-3 c:0-0 p:0,1,1,0 r:<>a<>c<>");
+    c(t, b"|z", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"z|", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"|", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"||", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"||b", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"b||", b"abc", b"f:0-0 i:0-0,1-2,3-3 c:0-0 p:0,1,1,0 r:<>a<>c<>");
+    c(t, b"||z", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"(?:)|b", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"b|(?:)", b"abc", b"f:0-0 i:0-0,1-2,3-3 c:0-0 p:0,1,1,0 r:<>a<>c<>");
+    c(t, b"(?:|)", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"(?:|)|z", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"a(?:)|b", b"abc", b"f:0-1 i:0-1,1-2 c:0-1 p:0,0,1 r:<><>c");
+    c(t, b"(?:|a)*", b"aaa", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>a<>a<>");
+    c(t, b"(?:|a)+", b"aaa", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>a<>a<>");
+
+    // iter.toml
+    c(t, b"a", b"aaa", b"f:0-1 i:0-1,1-2,2-3 c:0-1 p:0,0,0,0 r:<><><>");
+    c(t, b"a", b"aba", b"f:0-1 i:0-1,2-3 c:0-1 p:0,1,0 r:<>b<>");
+    c(t, b"(?:)", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"(?:)*", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"(?:)+", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"(?:)?", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"(?:)(?:)", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"(?:)+|z", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"z|(?:)+", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"(?:)+|b", b"abc", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0 p:0,1,1,1,0 r:<>a<>b<>c<>");
+    c(t, b"b|(?:)+", b"abc", b"f:0-0 i:0-0,1-2,3-3 c:0-0 p:0,1,1,0 r:<>a<>c<>");
+    c(t, b"^a", b"a", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"^a", b"aa", b"f:0-1 i:0-1 c:0-1 p:0,1 r:<>a");
+    c(t, b"a", b"a", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"a", b"aa", b"f:0-1 i:0-1,1-2 c:0-1 p:0,0,0 r:<><>");
+    c(t, b"a", b"aaba", b"f:0-1 i:0-1,1-2,3-4 c:0-1 p:0,0,1,0 r:<><>b<>");
+    c(t, b"abc|.*?", b"abczzz", b"f:0-3 i:0-3,4-4,5-5,6-6 c:0-3 p:0,1,1,1,0 r:<>z<>z<>z<>");
+    c(t, b"abc|.*?", b"abcz", b"f:0-3 i:0-3,4-4 c:0-3 p:0,1,0 r:<>z<>");
+    c(t, b"abc|.*?", b"abczabc", b"f:0-3 i:0-3,4-7 c:0-3 p:0,1,0 r:<>z<>");
+    c(t, b"abc|.*?", b"abczzabc", b"f:0-3 i:0-3,4-4,5-8 c:0-3 p:0,1,1,0 r:<>z<>z<>");
+
+    // multiline.toml
+    c(t, b"(?Rm)^[a-z]+$", b"abc\ndef\nxyz", b"f:0-3 i:0-3,4-7,8-11 c:0-3 p:0,1,1,0 r:<>\n<>\n<>");
+    c(
+        t,
+        b"(?Rm)^[a-z]+$",
+        b"abc\x0ddef\x0dxyz",
+        b"f:0-3 i:0-3,4-7,8-11 c:0-3 p:0,1,1,0 r:<>\x0d<>\x0d<>",
+    );
+    c(t, b"(?Rm)^", b"abc\ndef\nxyz", b"f:0-0 i:0-0,4-4,8-8 c:0-0 p:0,4,4,3 r:<>abc\n<>def\n<>xyz");
+    c(
+        t,
+        b"(?Rm)^",
+        b"abc\x0ddef\x0dxyz",
+        b"f:0-0 i:0-0,4-4,8-8 c:0-0 p:0,4,4,3 r:<>abc\x0d<>def\x0d<>xyz",
+    );
+    c(
+        t,
+        b"(?Rm)^[a-z]",
+        b"abc\ndef\nxyz",
+        b"f:0-1 i:0-1,4-5,8-9 c:0-1 p:0,3,3,2 r:<>bc\n<>ef\n<>yz",
+    );
+    c(
+        t,
+        b"(?Rm)^[a-z]",
+        b"abc\x0ddef\x0dxyz",
+        b"f:0-1 i:0-1,4-5,8-9 c:0-1 p:0,3,3,2 r:<>bc\x0d<>ef\x0d<>yz",
+    );
+    c(t, b"(?Rm)[a-z]^", b"abc\ndef\nxyz", b"f:_ i: c:_ p:11 r:abc\ndef\nxyz");
+    c(t, b"(?Rm)[a-z]^", b"abc\x0ddef\x0dxyz", b"f:_ i: c:_ p:11 r:abc\x0ddef\x0dxyz");
+    c(
+        t,
+        b"(?Rm)[a-z]$",
+        b"abc\ndef\nxyz",
+        b"f:2-3 i:2-3,6-7,10-11 c:2-3 p:2,3,3,0 r:ab<>\nde<>\nxy<>",
+    );
+    c(
+        t,
+        b"(?Rm)[a-z]$",
+        b"abc\x0ddef\x0dxyz",
+        b"f:2-3 i:2-3,6-7,10-11 c:2-3 p:2,3,3,0 r:ab<>\x0dde<>\x0dxy<>",
+    );
+    c(t, b"(?Rm)$[a-z]", b"abc\ndef\nxyz", b"f:_ i: c:_ p:11 r:abc\ndef\nxyz");
+    c(t, b"(?Rm)$[a-z]", b"abc\x0ddef\x0dxyz", b"f:_ i: c:_ p:11 r:abc\x0ddef\x0dxyz");
+    c(
+        t,
+        b"(?Rm)(?:^$)*",
+        b"a\nb\nc",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5 c:0-0 p:0,1,1,1,1,1,0 r:<>a<>\n<>b<>\n<>c<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^$)*",
+        b"a\x0db\x0dc",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5 c:0-0 p:0,1,1,1,1,1,0 r:<>a<>\x0d<>b<>\x0d<>c<>",
+    );
+    c(
+        t,
+        b"(?R)(?:^$)*",
+        b"a\nb\nc",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5 c:0-0 p:0,1,1,1,1,1,0 r:<>a<>\n<>b<>\n<>c<>",
+    );
+    c(
+        t,
+        b"(?R)(?:^$)*",
+        b"a\x0db\x0dc",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5 c:0-0 p:0,1,1,1,1,1,0 r:<>a<>\x0d<>b<>\x0d<>c<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^|a)+",
+        b"a\naaa\n",
+        b"f:0-0 i:0-0,2-2,3-5,6-6 c:0-0 p:0,2,1,1,0 r:<>a\n<>a<>\n<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^|a)+",
+        b"a\x0daaa\x0d",
+        b"f:0-0 i:0-0,2-2,3-5,6-6 c:0-0 p:0,2,1,1,0 r:<>a\x0d<>a<>\x0d<>",
+    );
+    c(t, b"(?R)(?:^|a)+", b"a\naaa\n", b"f:0-0 i:0-0,2-5 c:0-0 p:0,2,1 r:<>a\n<>\n");
+    c(t, b"(?R)(?:^|a)+", b"a\x0daaa\x0d", b"f:0-0 i:0-0,2-5 c:0-0 p:0,2,1 r:<>a\x0d<>\x0d");
+    c(
+        t,
+        b"(?Rm)(?:^|a)*",
+        b"a\naaa\n",
+        b"f:0-0 i:0-0,1-1,2-2,3-5,6-6 c:0-0 p:0,1,1,1,1,0 r:<>a<>\n<>a<>\n<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^|a)*",
+        b"a\x0daaa\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,3-5,6-6 c:0-0 p:0,1,1,1,1,0 r:<>a<>\x0d<>a<>\x0d<>",
+    );
+    c(
+        t,
+        b"(?R)(?:^|a)*",
+        b"a\naaa\n",
+        b"f:0-0 i:0-0,1-1,2-5,6-6 c:0-0 p:0,1,1,1,0 r:<>a<>\n<>\n<>",
+    );
+    c(
+        t,
+        b"(?R)(?:^|a)*",
+        b"a\x0daaa\x0d",
+        b"f:0-0 i:0-0,1-1,2-5,6-6 c:0-0 p:0,1,1,1,0 r:<>a<>\x0d<>\x0d<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^|a+)",
+        b"a\naaa\n",
+        b"f:0-0 i:0-0,2-2,3-5,6-6 c:0-0 p:0,2,1,1,0 r:<>a\n<>a<>\n<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^|a+)",
+        b"a\x0daaa\x0d",
+        b"f:0-0 i:0-0,2-2,3-5,6-6 c:0-0 p:0,2,1,1,0 r:<>a\x0d<>a<>\x0d<>",
+    );
+    c(t, b"(?R)(?:^|a+)", b"a\naaa\n", b"f:0-0 i:0-0,2-5 c:0-0 p:0,2,1 r:<>a\n<>\n");
+    c(t, b"(?R)(?:^|a+)", b"a\x0daaa\x0d", b"f:0-0 i:0-0,2-5 c:0-0 p:0,2,1 r:<>a\x0d<>\x0d");
+    c(
+        t,
+        b"(?Rm)(?:^|a*)",
+        b"a\naaa\n",
+        b"f:0-0 i:0-0,1-1,2-2,3-5,6-6 c:0-0 p:0,1,1,1,1,0 r:<>a<>\n<>a<>\n<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^|a*)",
+        b"a\x0daaa\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,3-5,6-6 c:0-0 p:0,1,1,1,1,0 r:<>a<>\x0d<>a<>\x0d<>",
+    );
+    c(
+        t,
+        b"(?R)(?:^|a*)",
+        b"a\naaa\n",
+        b"f:0-0 i:0-0,1-1,2-5,6-6 c:0-0 p:0,1,1,1,0 r:<>a<>\n<>\n<>",
+    );
+    c(
+        t,
+        b"(?R)(?:^|a*)",
+        b"a\x0daaa\x0d",
+        b"f:0-0 i:0-0,1-1,2-5,6-6 c:0-0 p:0,1,1,1,0 r:<>a<>\x0d<>\x0d<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^[a-z])+",
+        b"abc\ndef\nxyz",
+        b"f:0-1 i:0-1,4-5,8-9 c:0-1 p:0,3,3,2 r:<>bc\n<>ef\n<>yz",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^[a-z])+",
+        b"abc\x0ddef\x0dxyz",
+        b"f:0-1 i:0-1,4-5,8-9 c:0-1 p:0,3,3,2 r:<>bc\x0d<>ef\x0d<>yz",
+    );
+    c(t, b"(?R)(?:^[a-z])+", b"abc\ndef\nxyz", b"f:0-1 i:0-1 c:0-1 p:0,10 r:<>bc\ndef\nxyz");
+    c(
+        t,
+        b"(?R)(?:^[a-z])+",
+        b"abc\x0ddef\x0dxyz",
+        b"f:0-1 i:0-1 c:0-1 p:0,10 r:<>bc\x0ddef\x0dxyz",
+    );
+    c(t, b"(?Rm)(?:^[a-z]{3}\\n?)+", b"abc\ndef\nxyz", b"f:0-11 i:0-11 c:0-11 p:0,0 r:<>");
+    c(t, b"(?Rm)(?:^[a-z]{3}\\r?)+", b"abc\x0ddef\x0dxyz", b"f:0-11 i:0-11 c:0-11 p:0,0 r:<>");
+    c(t, b"(?R)(?:^[a-z]{3}\\n?)+", b"abc\ndef\nxyz", b"f:0-4 i:0-4 c:0-4 p:0,7 r:<>def\nxyz");
+    c(
+        t,
+        b"(?R)(?:^[a-z]{3}\\r?)+",
+        b"abc\x0ddef\x0dxyz",
+        b"f:0-4 i:0-4 c:0-4 p:0,7 r:<>def\x0dxyz",
+    );
+    c(t, b"(?Rm)(?:^[a-z]{3}\\n?)*", b"abc\ndef\nxyz", b"f:0-11 i:0-11 c:0-11 p:0,0 r:<>");
+    c(t, b"(?Rm)(?:^[a-z]{3}\\r?)*", b"abc\x0ddef\x0dxyz", b"f:0-11 i:0-11 c:0-11 p:0,0 r:<>");
+    c(
+        t,
+        b"(?R)(?:^[a-z]{3}\\n?)*",
+        b"abc\ndef\nxyz",
+        b"f:0-4 i:0-4,5-5,6-6,7-7,8-8,9-9,10-10,11-11 c:0-4 p:0,1,1,1,1,1,1,1,0 r:<>d<>e<>f<>\n<>x<>y<>z<>",
+    );
+    c(
+        t,
+        b"(?R)(?:^[a-z]{3}\\r?)*",
+        b"abc\x0ddef\x0dxyz",
+        b"f:0-4 i:0-4,5-5,6-6,7-7,8-8,9-9,10-10,11-11 c:0-4 p:0,1,1,1,1,1,1,1,0 r:<>d<>e<>f<>\x0d<>x<>y<>z<>",
+    );
+    c(t, b"(?Rm)(?:\\n?[a-z]{3}$)+", b"abc\ndef\nxyz", b"f:0-11 i:0-11 c:0-11 p:0,0 r:<>");
+    c(t, b"(?Rm)(?:\\r?[a-z]{3}$)+", b"abc\x0ddef\x0dxyz", b"f:0-11 i:0-11 c:0-11 p:0,0 r:<>");
+    c(t, b"(?R)(?:\\n?[a-z]{3}$)+", b"abc\ndef\nxyz", b"f:7-11 i:7-11 c:7-11 p:7,0 r:abc\ndef<>");
+    c(
+        t,
+        b"(?R)(?:\\r?[a-z]{3}$)+",
+        b"abc\x0ddef\x0dxyz",
+        b"f:7-11 i:7-11 c:7-11 p:7,0 r:abc\x0ddef<>",
+    );
+    c(t, b"(?Rm)(?:\\n?[a-z]{3}$)*", b"abc\ndef\nxyz", b"f:0-11 i:0-11 c:0-11 p:0,0 r:<>");
+    c(t, b"(?Rm)(?:\\r?[a-z]{3}$)*", b"abc\x0ddef\x0dxyz", b"f:0-11 i:0-11 c:0-11 p:0,0 r:<>");
+    c(
+        t,
+        b"(?R)(?:\\n?[a-z]{3}$)*",
+        b"abc\ndef\nxyz",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-11 c:0-0 p:0,1,1,1,1,1,1,1,0 r:<>a<>b<>c<>\n<>d<>e<>f<>",
+    );
+    c(
+        t,
+        b"(?R)(?:\\r?[a-z]{3}$)*",
+        b"abc\x0ddef\x0dxyz",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-11 c:0-0 p:0,1,1,1,1,1,1,1,0 r:<>a<>b<>c<>\x0d<>d<>e<>f<>",
+    );
+    c(
+        t,
+        b"(?Rm)^*",
+        b"\naa\n",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\n<>a<>a<>\n<>",
+    );
+    c(
+        t,
+        b"(?Rm)^*",
+        b"\x0daa\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\x0d<>a<>a<>\x0d<>",
+    );
+    c(
+        t,
+        b"(?R)^*",
+        b"\naa\n",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\n<>a<>a<>\n<>",
+    );
+    c(
+        t,
+        b"(?R)^*",
+        b"\x0daa\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\x0d<>a<>a<>\x0d<>",
+    );
+    c(t, b"(?Rm)^+", b"\naa\n", b"f:0-0 i:0-0,1-1,4-4 c:0-0 p:0,1,3,0 r:<>\n<>aa\n<>");
+    c(t, b"(?Rm)^+", b"\x0daa\x0d", b"f:0-0 i:0-0,1-1,4-4 c:0-0 p:0,1,3,0 r:<>\x0d<>aa\x0d<>");
+    c(t, b"(?R)^+", b"\naa\n", b"f:0-0 i:0-0 c:0-0 p:0,4 r:<>\naa\n");
+    c(t, b"(?R)^+", b"\x0daa\x0d", b"f:0-0 i:0-0 c:0-0 p:0,4 r:<>\x0daa\x0d");
+    c(
+        t,
+        b"(?Rm)$*",
+        b"\naa\n",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\n<>a<>a<>\n<>",
+    );
+    c(
+        t,
+        b"(?Rm)$*",
+        b"\x0daa\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\x0d<>a<>a<>\x0d<>",
+    );
+    c(
+        t,
+        b"(?R)$*",
+        b"\naa\n",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\n<>a<>a<>\n<>",
+    );
+    c(
+        t,
+        b"(?R)$*",
+        b"\x0daa\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\x0d<>a<>a<>\x0d<>",
+    );
+    c(t, b"(?Rm)$+", b"\naa\n", b"f:0-0 i:0-0,3-3,4-4 c:0-0 p:0,3,1,0 r:<>\naa<>\n<>");
+    c(t, b"(?Rm)$+", b"\x0daa\x0d", b"f:0-0 i:0-0,3-3,4-4 c:0-0 p:0,3,1,0 r:<>\x0daa<>\x0d<>");
+    c(t, b"(?R)$+", b"\naa\n", b"f:4-4 i:4-4 c:4-4 p:4,0 r:\naa\n<>");
+    c(t, b"(?R)$+", b"\x0daa\x0d", b"f:4-4 i:4-4 c:4-4 p:4,0 r:\x0daa\x0d<>");
+    c(t, b"(?Rm)(?:$\\n)+", b"\n\naaa\n\n", b"f:0-2 i:0-2,5-7 c:0-2 p:0,3,0 r:<>aaa<>");
+    c(t, b"(?Rm)(?:$\\r)+", b"\x0d\x0daaa\x0d\x0d", b"f:0-2 i:0-2,5-7 c:0-2 p:0,3,0 r:<>aaa<>");
+    c(t, b"(?R)(?:$\\n)+", b"\n\naaa\n\n", b"f:_ i: c:_ p:7 r:\n\naaa\n\n");
+    c(t, b"(?R)(?:$\\r)+", b"\x0d\x0daaa\x0d\x0d", b"f:_ i: c:_ p:7 r:\x0d\x0daaa\x0d\x0d");
+    c(
+        t,
+        b"(?Rm)(?:$\\n)*",
+        b"\n\naaa\n\n",
+        b"f:0-2 i:0-2,3-3,4-4,5-7 c:0-2 p:0,1,1,1,0 r:<>a<>a<>a<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:$\\r)*",
+        b"\x0d\x0daaa\x0d\x0d",
+        b"f:0-2 i:0-2,3-3,4-4,5-7 c:0-2 p:0,1,1,1,0 r:<>a<>a<>a<>",
+    );
+    c(
+        t,
+        b"(?R)(?:$\\n)*",
+        b"\n\naaa\n\n",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-7 c:0-0 p:0,1,1,1,1,1,1,1,0 r:<>\n<>\n<>a<>a<>a<>\n<>\n<>",
+    );
+    c(
+        t,
+        b"(?R)(?:$\\r)*",
+        b"\x0d\x0daaa\x0d\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-7 c:0-0 p:0,1,1,1,1,1,1,1,0 r:<>\x0d<>\x0d<>a<>a<>a<>\x0d<>\x0d<>",
+    );
+    c(t, b"(?Rm)(?:$\\n^)+", b"\n\naaa\n\n", b"f:0-2 i:0-2,5-7 c:0-2 p:0,3,0 r:<>aaa<>");
+    c(t, b"(?Rm)(?:$\\r^)+", b"\x0d\x0daaa\x0d\x0d", b"f:0-2 i:0-2,5-7 c:0-2 p:0,3,0 r:<>aaa<>");
+    c(t, b"(?R)(?:$\\n^)+", b"\n\naaa\n\n", b"f:_ i: c:_ p:7 r:\n\naaa\n\n");
+    c(t, b"(?R)(?:$\\r^)+", b"\x0d\x0daaa\x0d\x0d", b"f:_ i: c:_ p:7 r:\x0d\x0daaa\x0d\x0d");
+    c(
+        t,
+        b"(?Rm)(?:^|$)+",
+        b"\n\naaa\n\n",
+        b"f:0-0 i:0-0,1-1,2-2,5-5,6-6,7-7 c:0-0 p:0,1,1,3,1,1,0 r:<>\n<>\n<>aaa<>\n<>\n<>",
+    );
+    c(
+        t,
+        b"(?Rm)(?:^|$)+",
+        b"\x0d\x0daaa\x0d\x0d",
+        b"f:0-0 i:0-0,1-1,2-2,5-5,6-6,7-7 c:0-0 p:0,1,1,3,1,1,0 r:<>\x0d<>\x0d<>aaa<>\x0d<>\x0d<>",
+    );
+    c(t, b"(?R)(?:^|$)+", b"\n\naaa\n\n", b"f:0-0 i:0-0,7-7 c:0-0 p:0,7,0 r:<>\n\naaa\n\n<>");
+    c(
+        t,
+        b"(?R)(?:^|$)+",
+        b"\x0d\x0daaa\x0d\x0d",
+        b"f:0-0 i:0-0,7-7 c:0-0 p:0,7,0 r:<>\x0d\x0daaa\x0d\x0d<>",
+    );
+    c(t, b"(?Rm)^.+$", b"aa\naaaaaaaaaaaaaaaaaaa\n", b"f:0-2 i:0-2,3-22 c:0-2 p:0,1,1 r:<>\n<>\n");
+    c(
+        t,
+        b"(?Rm)^.+$",
+        b"aa\x0daaaaaaaaaaaaaaaaaaa\x0d",
+        b"f:0-2 i:0-2,3-22 c:0-2 p:0,1,1 r:<>\x0d<>\x0d",
+    );
+    c(
+        t,
+        b"(?-u)(?Rm)^.+$",
+        b"aa\naaaaaaaaaaaaaaaaaaa\n",
+        b"f:0-2 i:0-2,3-22 c:0-2 p:0,1,1 r:<>\n<>\n",
+    );
+    c(
+        t,
+        b"(?-u)(?Rm)^.+$",
+        b"aa\x0daaaaaaaaaaaaaaaaaaa\x0d",
+        b"f:0-2 i:0-2,3-22 c:0-2 p:0,1,1 r:<>\x0d<>\x0d",
+    );
+
+    // no-unicode.toml
+    c(t, b"(?:.+)(?-u)(?:.+)", b"\xce\x93\xce\x94\xff", b"f:0-5 i:0-5 c:0-5 p:0,0 r:<>");
+    c(t, b"(?-u)[^\\x00]+\\x00", b"foo\x00", b"f:0-4 i:0-4 c:0-4 p:0,0 r:<>");
+    c(t, b"[a-z]", b"\xffa\xff", b"f:1-2 i:1-2 c:1-2 p:1,1 r:\xff<>\xff");
+    c(t, b"^(?s:.)*?[a-z]", b"\xffa\xff", b"f:_ i: c:_ p:3 r:\xffa\xff");
+
+    // regression.toml
+    c(
+        t,
+        b"(*)",
+        b"",
+        b"err:regex parse error:\n    (*)\n     ^\nerror: repetition operator missing expression",
+    );
+    c(
+        t,
+        b"(?:?)",
+        b"",
+        b"err:regex parse error:\n    (?:?)\n       ^\nerror: repetition operator missing expression",
+    );
+    c(t, b"(?i-u)[a_]+", b"A_", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"(?i-u)[A_]+", b"a_", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(
+        t,
+        b"(?i)\\p{Ll}+",
+        b"\xce\x9b\xce\x98\xce\x93\xce\x94\xce\xb1",
+        b"f:0-10 i:0-10 c:0-10 p:0,0 r:<>",
+    );
+    c(t, b"(?i)[^x]", b"x", b"f:_ i: c:_ p:1 r:x");
+    c(t, b"(?i)[^x]", b"X", b"f:_ i: c:_ p:1 r:X");
+    c(t, b"[[:word:]]", b"_", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"([a-f]){2}(?P<foo>[x-z])", b"abx", b"f:0-3 i:0-3 c:0-3,1-2,2-3 p:0,0 r:<b>");
+    c(t, b"ab?|$", b"az", b"f:0-1 i:0-1,2-2 c:0-1 p:0,1,0 r:<>z<>");
+    c(t, b"^(?:.*?)(?:\\n|\\r\\n?|$)", b"ab\x0dcd", b"f:0-3 i:0-3 c:0-3 p:0,2 r:<>cd");
+    c(t, b"z*azb", b"azb", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"1|2|3|4|5|6|7|8|9|10|int", b"int", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(
+        t,
+        b"(?-u)\\B",
+        b"\xf0\xa8\xbc\xbe",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\xf0<>\xa8<>\xbc<>\xbe<>",
+    );
+    c(
+        t,
+        b"(?-u)(?:\\B)",
+        b"\xf0\xa8\xbc\xbe",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\xf0<>\xa8<>\xbc<>\xbe<>",
+    );
+    c(t, b"^a|b", b"ba", b"f:0-1 i:0-1 c:0-1 p:0,1 r:<>a");
+    c(t, b"(?m:$)|(?-u:\\b)", b"\xf1\xa0\xa1\x8e", b"f:4-4 i:4-4 c:4-4 p:4,0 r:\xf1\xa0\xa1\x8e<>");
+    c(t, b"(?i-u:\\x00)|$", b"\xf3\xa6\xa0\xaf", b"f:4-4 i:4-4 c:4-4 p:4,0 r:\xf3\xa6\xa0\xaf<>");
+    c(t, b"(?i-u:y)|(?m:$)", b"\xf2\xb4\x8c\xb1", b"f:4-4 i:4-4 c:4-4 p:4,0 r:\xf2\xb4\x8c\xb1<>");
+    c(t, b"(?u:\\b)^(?-u:X)", b"X", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"(?-u:\\b)^(?-u:X)", b"X", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(
+        t,
+        b"(?-u)$\\B",
+        b"\xf1\x9c\x84\xa4\xf2\xb5\x9d\xac",
+        b"f:8-8 i:8-8 c:8-8 p:8,0 r:\xf1\x9c\x84\xa4\xf2\xb5\x9d\xac<>",
+    );
+    c(t, b"^a|z", b"yyyyya", b"f:_ i: c:_ p:6 r:yyyyya");
+    c(t, b"a$|z", b"ayyyyy", b"f:_ i: c:_ p:6 r:ayyyyy");
+    c(t, b"(?:ABC|CDA|BC)X", b"CDAX", b"f:0-4 i:0-4 c:0-4 p:0,0 r:<>");
+    c(
+        t,
+        b"((IMG|CAM|MG|MB2)_|(DSCN|CIMG))(?P<n>[0-9]+)$",
+        b"CIMG2341",
+        b"f:0-8 i:0-8 c:0-8,0-4,_,0-4,4-8 p:0,0 r:<CIMG>",
+    );
+    c(t, b"(?-u)[^\\x00-\\xFF]", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"a^{2}", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"${2}a", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"a(b*(X|$))?", b"abcbX", b"f:0-1 i:0-1 c:0-1,_,_ p:0,4 r:<>bcbX");
+    c(t, b"a(bc*(X|$))?", b"abcbX", b"f:0-1 i:0-1 c:0-1,_,_ p:0,4 r:<>bcbX");
+    c(t, b"(aa$)?", b"aaz", b"f:0-0 i:0-0,1-1,2-2,3-3 c:0-0,_ p:0,1,1,1,0 r:<>a<>a<>z<>");
+    c(t, b"(a)\\d*\\.?\\d+\\b", b"a0.0c", b"f:0-2 i:0-2 c:0-2,0-1 p:0,3 r:<a>.0c");
+    c(t, b"typename type\\-parameter\\-[0-9]+\\-[0-9]+::.+", b"test", b"f:_ i: c:_ p:4 r:test");
+    c(t, b"(?:(?:(?x)))", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(
+        t,
+        b"(?m){1,1}",
+        b"",
+        b"err:regex parse error:\n    (?m){1,1}\n        ^\nerror: repetition operator missing expression",
+    );
+    c(
+        t,
+        b"(?:(?i)foo)|Bar",
+        b"foo Foo bar Bar",
+        b"f:0-3 i:0-3,4-7,12-15 c:0-3 p:0,1,5,0 r:<> <> bar <>",
+    );
+    c(t, b"(?:)\xd0\x8801", b"z\xd0\x8801", b"f:1-5 i:1-5 c:1-5 p:1,0 r:z<>");
+    c(
+        t,
+        b"\\b..\\b",
+        b"I have 12, he has 2!",
+        b"f:0-2 i:0-2,7-9,9-11,11-13,17-19 c:0-2 p:0,5,0,0,4,1 r:<>have <><><> has<>!",
+    );
+    c(
+        t,
+        b"(?-u)\\b..\\b",
+        b"I have 12, he has 2!",
+        b"f:0-2 i:0-2,7-9,9-11,11-13,17-19 c:0-2 p:0,5,0,0,4,1 r:<>have <><><> has<>!",
+    );
+    c(t, b"(?-u)\\b..\\b", b"az,,b", b"f:0-2 i:0-2,2-4 c:0-2 p:0,0,1 r:<><>b");
+    c(t, b"[0-4][0-4][0-4]000", b"153.230000", b"f:4-10 i:4-10 c:4-10 p:4,0 r:153.<>");
+    c(t, b"[0-9][0-9][0-9]000", b"153.230000\n", b"f:4-10 i:4-10 c:4-10 p:4,1 r:153.<>\n");
+    c(t, b"(?-u)\\w+foobar\\b", b"xyzfoobarZ", b"f:_ i: c:_ p:10 r:xyzfoobarZ");
+    c(t, b".abb|b", b"zabb", b"f:0-4 i:0-4 c:0-4 p:0,0 r:<>");
+    c(t, b".bb|b", b"zabb", b"f:1-4 i:1-4 c:1-4 p:1,0 r:z<>");
+    c(t, b".abb|b", b"zzzabbz", b"f:2-6 i:2-6 c:2-6 p:2,1 r:zz<>z");
+    c(t, b"\\s+\\w+bb|b", b" zabb", b"f:0-5 i:0-5 c:0-5 p:0,0 r:<>");
+    c(t, b"(?:[a-wyz]{3}|[a-wyz]).b", b"xaaabb", b"f:1-6 i:1-6 c:1-6 p:1,0 r:x<>");
+    c(t, b"(?:[ac-z]{2}b[ac-z])?[ac-z]b", b"!aabaab", b"f:1-7 i:1-7 c:1-7 p:1,0 r:!<>");
+    c(t, b"(?:[a-z]cb|c)[a-z]*b", b"!acbzb", b"f:1-6 i:1-6 c:1-6 p:1,0 r:!<>");
+    c(t, b"(?:ab|c)*c", b"cabac", b"f:0-1 i:0-1,4-5 c:0-1 p:0,3,0 r:<>aba<>");
+    c(
+        t,
+        b"\\w+\\s+Holmes",
+        b"abcHolmes xyz Holmes",
+        b"f:10-20 i:10-20 c:10-20 p:10,0 r:abcHolmes <>",
+    );
+    c(t, b"(?:.abc)?a+b+c", b"xabcabc", b"f:0-7 i:0-7 c:0-7 p:0,0 r:<>");
+    c(t, b".abb|b", b"xxfoobarbar", b"f:5-6 i:5-6,8-9 c:5-6 p:5,2,2 r:xxfoo<>ar<>ar");
+    c(t, b"\\bs(?:[ab])", b"s\xe4", b"f:_ i: c:_ p:2 r:s\xe4");
+    c(t, b"(?-u:\\b)s(?:[ab])", b"s\xe4", b"f:_ i: c:_ p:2 r:s\xe4");
+    c(t, b"(?m)^(?:[^ ]+?)$", b"line1\nline2", b"f:0-5 i:0-5,6-11 c:0-5 p:0,1,0 r:<>\n<>");
+    c(t, b"(?m)^(?:[^ ]+?)$", b"A\nB", b"f:0-1 i:0-1,2-3 c:0-1 p:0,1,0 r:<>\n<>");
+    c(t, b"^a[[:^space:]]", b"a ", b"f:_ i: c:_ p:2 r:a ");
+    c(t, b"^a[[:^space:]]", b"foo boo a", b"f:_ i: c:_ p:9 r:foo boo a");
+    c(t, b"^-[a-z]", b"r-f", b"f:_ i: c:_ p:3 r:r-f");
+    c(
+        t,
+        b"samwise|sam|a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z",
+        b"samwise",
+        b"f:0-7 i:0-7 c:0-7 p:0,0 r:<>",
+    );
+    c(t, b"(a$)b$", b"ab", b"f:_ i: c:_ p:2 r:ab");
+    c(t, b"(?-u)^(a|ab)$", b"ab", b"f:0-2 i:0-2 c:0-2,0-2 p:0,0 r:<ab>");
+    c(t, b"(?:(?-u:\\b)|(?u:h))+", b"h", b"f:0-0 i:0-0,1-1 c:0-0 p:0,1,0 r:<>h<>");
+    c(t, b"(?u:\\B)", b"\xe9\x8b\xb8", b"f:_ i: c:_ p:3 r:\xe9\x8b\xb8");
+    c(t, b"(?:(?u:\\b)|(?s-u:.))+", b"oB", b"f:0-0 i:0-0,1-2 c:0-0 p:0,1,0 r:<>o<>");
+    c(
+        t,
+        b"(?:(?-u:\\B)|(?su:.))+",
+        b"\xf3\xbe\xbe\x80",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\xf3<>\xbe<>\xbe<>\x80<>",
+    );
+    c(t, b"(?m:$)(?m:^)(?su:.)", b"\n\xe2\x80\xa3", b"f:0-1 i:0-1 c:0-1 p:0,3 r:<>\xe2\x80\xa3");
+    c(t, b"(?m:$)^(?m:^)", b"\n", b"f:0-0 i:0-0 c:0-0 p:0,1 r:<>\n");
+    c(
+        t,
+        b"(?P<kp>(?iu:do)(?m:$))*",
+        b"dodo",
+        b"f:0-0 i:0-0,1-1,2-4 c:0-0,_ p:0,1,1,0 r:<>d<>o<do>",
+    );
+    c(t, b"(?u:\\B)", b"\xe4\xa1\x81", b"f:_ i: c:_ p:3 r:\xe4\xa1\x81");
+    c(t, b"(?:(?-u:\\b)|(?u:[\\u{0}-W]))+", b"0", b"f:0-0 i:0-0,1-1 c:0-0 p:0,1,0 r:<>0<>");
+    c(t, b"((?m:$)(?-u:\\B)(?s-u:.)(?-u:\\B)$)", b"\n\n", b"f:1-2 i:1-2 c:1-2,1-2 p:1,0 r:\n<\n>");
+    c(
+        t,
+        b"(?m:$)(?m:$)^(?su:.)",
+        b"\n\xc2\x81\xc2\xa8\xe2\x80\x8a",
+        b"f:0-1 i:0-1 c:0-1 p:0,7 r:<>\xc2\x81\xc2\xa8\xe2\x80\x8a",
+    );
+    c(t, b"(?-u:\\B)(?m:^)", b"0\n", b"f:2-2 i:2-2 c:2-2 p:2,0 r:0\n<>");
+    c(t, b"(?:(?u:\\b)|(?-u:.))+", b"0", b"f:0-0 i:0-0,1-1 c:0-0 p:0,1,0 r:<>0<>");
+    c(t, b"c.*d\\z", b"ababcd", b"f:4-6 i:4-6 c:4-6 p:4,0 r:abab<>");
+    c(t, b"a([bc]*)c*", b"abc", b"f:0-3 i:0-3 c:0-3,1-3 p:0,0 r:<bc>");
+    c(
+        t,
+        b"(?i:(?:\\b|_)win(?:32|64|dows)?(?:\\b|_))",
+        b"ubi-Darwin-x86_64.tar.gz",
+        b"f:_ i: c:_ p:24 r:ubi-Darwin-x86_64.tar.gz",
+    );
+    c(t, b".*[^\\s\\S]A|B", b"B", b"f:0-1 i:0-1 c:0-1 p:0,0 r:<>");
+    c(t, b"(a){0}(a)", b"a", b"f:0-1 i:0-1 c:0-1,_,0-1 p:0,0 r:<>");
+    c(t, b"\\B.*", b"!\xcb\x97", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b"e..+e.ee>", b"Zeee.eZZZZZZZZeee>eeeeeee>", b"f:1-26 i:1-26 c:1-26 p:1,0 r:Z<>");
+    c(t, b"(?-u)^path1/[^/]*$", b"path1/foo", b"f:0-9 i:0-9 c:0-9 p:0,0 r:<>");
+    c(
+        t,
+        b"(?:(\\d+)[:.])?(\\d{1,2})[:.](\\d{2})",
+        b"102:12:39",
+        b"f:0-9 i:0-9 c:0-9,0-3,4-6,7-9 p:0,0 r:<102>",
+    );
+    c(
+        t,
+        b"(?:([0-9][0-9][0-9]):)?([0-9][0-9]):([0-9][0-9])",
+        b"102:12:39",
+        b"f:0-9 i:0-9 c:0-9,0-3,4-6,7-9 p:0,0 r:<102>",
+    );
+    c(t, b"(?:..acbb|b)a(?:c|d)", b"xzbacbbac", b"f:1-9 i:1-9 c:1-9 p:1,0 r:x<>");
+    c(t, b"(?:\\s+.\\w+acbb|b)a(?:c|d)", b" xzbacbbac", b"f:0-10 i:0-10 c:0-10 p:0,0 r:<>");
+    c(t, b"(?:[ac-z]{3}|[ac-z])(?:aba|baa)", b"!aaabaa", b"f:1-7 i:1-7 c:1-7 p:1,0 r:!<>");
+    c(t, b"(?:ab|c)*c[de]*", b"cabac", b"f:0-1 i:0-1,4-5 c:0-1 p:0,3,0 r:<>aba<>");
+    c(
+        t,
+        b"\\w+\\s+Holmes\\s+\\w+",
+        b"abcHolmes xyz Holmes tail",
+        b"f:10-25 i:10-25 c:10-25 p:10,0 r:abcHolmes <>",
+    );
+    c(t, b"(?:.abc)?a+b+c.*", b"xabcabc", b"f:0-7 i:0-7 c:0-7 p:0,0 r:<>");
+    c(t, b"\\s[A-Za-z]{0,12}ing\\s", b" xingabcing ", b"f:0-12 i:0-12 c:0-12 p:0,0 r:<>");
+    c(t, b"(?m)^ *v [0-9]", b"v 0", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(t, b".+\\b\\n", b"\xce\xb277\n", b"f:0-5 i:0-5 c:0-5 p:0,0 r:<>");
+    c(t, b"^[[:alnum:]./-]+$", b"a-b", b"f:0-3 i:0-3 c:0-3 p:0,0 r:<>");
+    c(
+        t,
+        b"(\\\\N\\{[^}]+})|([{}])",
+        b"hiya \\N{snowman} bye",
+        b"f:5-16 i:5-16 c:5-16,5-16,_ p:5,4 r:hiya <\\N{snowman}> bye",
+    );
+    c(t, b"ab*b|ab*c", b"abbc", b"f:0-3 i:0-3 c:0-3 p:0,1 r:<>c");
+    c(t, b"a*?b|a*?a", b"ab", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+    c(t, b"(?-u)b?a[^a]*a", b"ab", b"f:_ i: c:_ p:2 r:ab");
+    c(t, b"(?-u) ?a[^a]*b", b"ab", b"f:0-2 i:0-2 c:0-2 p:0,0 r:<>");
+
+    // word-boundary-special.toml
+    c(t, b"(?-u)\\b{start}", b"a", b"f:0-0 i:0-0 c:0-0 p:0,1 r:<>a");
+    c(t, b"(?-u)\\b{start}", b"a ", b"f:0-0 i:0-0 c:0-0 p:0,2 r:<>a ");
+    c(t, b"(?-u)\\b{start}", b" a ", b"f:1-1 i:1-1 c:1-1 p:1,2 r: <>a ");
+    c(t, b"(?-u)\\b{start}", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"(?-u)\\b{start}", b"ab", b"f:0-0 i:0-0 c:0-0 p:0,2 r:<>ab");
+    c(t, b"(?-u)\\b{start}", b"\xf0\x9d\x9b\x83", b"f:_ i: c:_ p:4 r:\xf0\x9d\x9b\x83");
+    c(t, b"(?-u)\\b{start}", b" \xf0\x9d\x9b\x83 ", b"f:_ i: c:_ p:6 r: \xf0\x9d\x9b\x83 ");
+    c(
+        t,
+        b"(?-u)\\b{start}",
+        b"\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+        b"f:_ i: c:_ p:8 r:\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+    );
+    c(
+        t,
+        b"(?-u)\\b{start}",
+        b"\xf0\x9d\x9b\x83b",
+        b"f:4-4 i:4-4 c:4-4 p:4,1 r:\xf0\x9d\x9b\x83<>b",
+    );
+    c(
+        t,
+        b"(?-u)\\b{start}",
+        b"b\xf0\x9d\x9b\x83",
+        b"f:0-0 i:0-0 c:0-0 p:0,5 r:<>b\xf0\x9d\x9b\x83",
+    );
+    c(t, b"(?-u)\\b{end}", b"a", b"f:1-1 i:1-1 c:1-1 p:1,0 r:a<>");
+    c(t, b"(?-u)\\b{end}", b"a ", b"f:1-1 i:1-1 c:1-1 p:1,1 r:a<> ");
+    c(t, b"(?-u)\\b{end}", b" a ", b"f:2-2 i:2-2 c:2-2 p:2,1 r: a<> ");
+    c(t, b"(?-u)\\b{end}", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"(?-u)\\b{end}", b"ab", b"f:2-2 i:2-2 c:2-2 p:2,0 r:ab<>");
+    c(t, b"(?-u)\\b{end}", b"\xf0\x9d\x9b\x83", b"f:_ i: c:_ p:4 r:\xf0\x9d\x9b\x83");
+    c(t, b"(?-u)\\b{end}", b" \xf0\x9d\x9b\x83 ", b"f:_ i: c:_ p:6 r: \xf0\x9d\x9b\x83 ");
+    c(
+        t,
+        b"(?-u)\\b{end}",
+        b"\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+        b"f:_ i: c:_ p:8 r:\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+    );
+    c(t, b"(?-u)\\b{end}", b"\xf0\x9d\x9b\x83b", b"f:5-5 i:5-5 c:5-5 p:5,0 r:\xf0\x9d\x9b\x83b<>");
+    c(t, b"(?-u)\\b{end}", b"b\xf0\x9d\x9b\x83", b"f:1-1 i:1-1 c:1-1 p:1,4 r:b<>\xf0\x9d\x9b\x83");
+    c(t, b"\\b{start}", b"a", b"f:0-0 i:0-0 c:0-0 p:0,1 r:<>a");
+    c(t, b"\\b{start}", b"a ", b"f:0-0 i:0-0 c:0-0 p:0,2 r:<>a ");
+    c(t, b"\\b{start}", b" a ", b"f:1-1 i:1-1 c:1-1 p:1,2 r: <>a ");
+    c(t, b"\\b{start}", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"\\b{start}", b"ab", b"f:0-0 i:0-0 c:0-0 p:0,2 r:<>ab");
+    c(t, b"\\b{start}", b"\xf0\x9d\x9b\x83", b"f:0-0 i:0-0 c:0-0 p:0,4 r:<>\xf0\x9d\x9b\x83");
+    c(t, b"\\b{start}", b" \xf0\x9d\x9b\x83 ", b"f:1-1 i:1-1 c:1-1 p:1,5 r: <>\xf0\x9d\x9b\x83 ");
+    c(
+        t,
+        b"\\b{start}",
+        b"\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+        b"f:0-0 i:0-0 c:0-0 p:0,8 r:<>\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+    );
+    c(t, b"\\b{start}", b"\xf0\x9d\x9b\x83b", b"f:0-0 i:0-0 c:0-0 p:0,5 r:<>\xf0\x9d\x9b\x83b");
+    c(t, b"\\b{start}", b"b\xf0\x9d\x9b\x83", b"f:0-0 i:0-0 c:0-0 p:0,5 r:<>b\xf0\x9d\x9b\x83");
+    c(t, b"\\b{end}", b"a", b"f:1-1 i:1-1 c:1-1 p:1,0 r:a<>");
+    c(t, b"\\b{end}", b"a ", b"f:1-1 i:1-1 c:1-1 p:1,1 r:a<> ");
+    c(t, b"\\b{end}", b" a ", b"f:2-2 i:2-2 c:2-2 p:2,1 r: a<> ");
+    c(t, b"\\b{end}", b"", b"f:_ i: c:_ p:0 r:");
+    c(t, b"\\b{end}", b"ab", b"f:2-2 i:2-2 c:2-2 p:2,0 r:ab<>");
+    c(t, b"\\b{end}", b"\xf0\x9d\x9b\x83", b"f:4-4 i:4-4 c:4-4 p:4,0 r:\xf0\x9d\x9b\x83<>");
+    c(t, b"\\b{end}", b" \xf0\x9d\x9b\x83 ", b"f:5-5 i:5-5 c:5-5 p:5,1 r: \xf0\x9d\x9b\x83<> ");
+    c(
+        t,
+        b"\\b{end}",
+        b"\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+        b"f:4-4 i:4-4 c:4-4 p:4,4 r:\xf0\x9d\x9b\x83<>\xf0\x90\x86\x80",
+    );
+    c(t, b"\\b{end}", b"\xf0\x9d\x9b\x83b", b"f:5-5 i:5-5 c:5-5 p:5,0 r:\xf0\x9d\x9b\x83b<>");
+    c(t, b"\\b{end}", b"b\xf0\x9d\x9b\x83", b"f:5-5 i:5-5 c:5-5 p:5,0 r:b\xf0\x9d\x9b\x83<>");
+    c(t, b"(?-u)\\b{start-half}", b"a", b"f:0-0 i:0-0 c:0-0 p:0,1 r:<>a");
+    c(t, b"(?-u)\\b{start-half}", b"a ", b"f:0-0 i:0-0,2-2 c:0-0 p:0,2,0 r:<>a <>");
+    c(t, b"(?-u)\\b{start-half}", b" a ", b"f:0-0 i:0-0,1-1,3-3 c:0-0 p:0,1,2,0 r:<> <>a <>");
+    c(t, b"(?-u)\\b{start-half}", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(t, b"(?-u)\\b{start-half}", b"ab", b"f:0-0 i:0-0 c:0-0 p:0,2 r:<>ab");
+    c(
+        t,
+        b"(?-u)\\b{start-half}",
+        b"\xf0\x9d\x9b\x83",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\xf0<>\x9d<>\x9b<>\x83<>",
+    );
+    c(
+        t,
+        b"(?-u)\\b{start-half}",
+        b" \xf0\x9d\x9b\x83 ",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5,6-6 c:0-0 p:0,1,1,1,1,1,1,0 r:<> <>\xf0<>\x9d<>\x9b<>\x83<> <>",
+    );
+    c(
+        t,
+        b"(?-u)\\b{start-half}",
+        b"\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-7,8-8 c:0-0 p:0,1,1,1,1,1,1,1,1,0 r:<>\xf0<>\x9d<>\x9b<>\x83<>\xf0<>\x90<>\x86<>\x80<>",
+    );
+    c(
+        t,
+        b"(?-u)\\b{start-half}",
+        b"\xf0\x9d\x9b\x83b",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,1 r:<>\xf0<>\x9d<>\x9b<>\x83<>b",
+    );
+    c(
+        t,
+        b"(?-u)\\b{start-half}",
+        b"b\xf0\x9d\x9b\x83",
+        b"f:0-0 i:0-0,2-2,3-3,4-4,5-5 c:0-0 p:0,2,1,1,1,0 r:<>b\xf0<>\x9d<>\x9b<>\x83<>",
+    );
+    c(t, b"(?-u)\\b{end-half}", b"a", b"f:1-1 i:1-1 c:1-1 p:1,0 r:a<>");
+    c(t, b"(?-u)\\b{end-half}", b"a ", b"f:1-1 i:1-1,2-2 c:1-1 p:1,1,0 r:a<> <>");
+    c(t, b"(?-u)\\b{end-half}", b" a ", b"f:0-0 i:0-0,2-2,3-3 c:0-0 p:0,2,1,0 r:<> a<> <>");
+    c(t, b"(?-u)\\b{end-half}", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(t, b"(?-u)\\b{end-half}", b"ab", b"f:2-2 i:2-2 c:2-2 p:2,0 r:ab<>");
+    c(
+        t,
+        b"(?-u)\\b{end-half}",
+        b"\xf0\x9d\x9b\x83",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4 c:0-0 p:0,1,1,1,1,0 r:<>\xf0<>\x9d<>\x9b<>\x83<>",
+    );
+    c(
+        t,
+        b"(?-u)\\b{end-half}",
+        b" \xf0\x9d\x9b\x83 ",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5,6-6 c:0-0 p:0,1,1,1,1,1,1,0 r:<> <>\xf0<>\x9d<>\x9b<>\x83<> <>",
+    );
+    c(
+        t,
+        b"(?-u)\\b{end-half}",
+        b"\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-7,8-8 c:0-0 p:0,1,1,1,1,1,1,1,1,0 r:<>\xf0<>\x9d<>\x9b<>\x83<>\xf0<>\x90<>\x86<>\x80<>",
+    );
+    c(
+        t,
+        b"(?-u)\\b{end-half}",
+        b"\xf0\x9d\x9b\x83b",
+        b"f:0-0 i:0-0,1-1,2-2,3-3,5-5 c:0-0 p:0,1,1,1,2,0 r:<>\xf0<>\x9d<>\x9b<>\x83b<>",
+    );
+    c(
+        t,
+        b"(?-u)\\b{end-half}",
+        b"b\xf0\x9d\x9b\x83",
+        b"f:1-1 i:1-1,2-2,3-3,4-4,5-5 c:1-1 p:1,1,1,1,1,0 r:b<>\xf0<>\x9d<>\x9b<>\x83<>",
+    );
+    c(t, b"\\b{start-half}", b"a", b"f:0-0 i:0-0 c:0-0 p:0,1 r:<>a");
+    c(t, b"\\b{start-half}", b"a ", b"f:0-0 i:0-0,2-2 c:0-0 p:0,2,0 r:<>a <>");
+    c(t, b"\\b{start-half}", b" a ", b"f:0-0 i:0-0,1-1,3-3 c:0-0 p:0,1,2,0 r:<> <>a <>");
+    c(t, b"\\b{start-half}", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(t, b"\\b{start-half}", b"ab", b"f:0-0 i:0-0 c:0-0 p:0,2 r:<>ab");
+    c(t, b"\\b{start-half}", b"\xf0\x9d\x9b\x83", b"f:0-0 i:0-0 c:0-0 p:0,4 r:<>\xf0\x9d\x9b\x83");
+    c(
+        t,
+        b"\\b{start-half}",
+        b" \xf0\x9d\x9b\x83 ",
+        b"f:0-0 i:0-0,1-1,6-6 c:0-0 p:0,1,5,0 r:<> <>\xf0\x9d\x9b\x83 <>",
+    );
+    c(
+        t,
+        b"\\b{start-half}",
+        b"\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+        b"f:0-0 i:0-0,8-8 c:0-0 p:0,8,0 r:<>\xf0\x9d\x9b\x83\xf0\x90\x86\x80<>",
+    );
+    c(
+        t,
+        b"\\b{start-half}",
+        b"\xf0\x9d\x9b\x83b",
+        b"f:0-0 i:0-0 c:0-0 p:0,5 r:<>\xf0\x9d\x9b\x83b",
+    );
+    c(
+        t,
+        b"\\b{start-half}",
+        b"b\xf0\x9d\x9b\x83",
+        b"f:0-0 i:0-0 c:0-0 p:0,5 r:<>b\xf0\x9d\x9b\x83",
+    );
+    c(t, b"\\b{end-half}", b"a", b"f:1-1 i:1-1 c:1-1 p:1,0 r:a<>");
+    c(t, b"\\b{end-half}", b"a ", b"f:1-1 i:1-1,2-2 c:1-1 p:1,1,0 r:a<> <>");
+    c(t, b"\\b{end-half}", b" a ", b"f:0-0 i:0-0,2-2,3-3 c:0-0 p:0,2,1,0 r:<> a<> <>");
+    c(t, b"\\b{end-half}", b"", b"f:0-0 i:0-0 c:0-0 p:0,0 r:<>");
+    c(t, b"\\b{end-half}", b"ab", b"f:2-2 i:2-2 c:2-2 p:2,0 r:ab<>");
+    c(t, b"\\b{end-half}", b"\xf0\x9d\x9b\x83", b"f:4-4 i:4-4 c:4-4 p:4,0 r:\xf0\x9d\x9b\x83<>");
+    c(
+        t,
+        b"\\b{end-half}",
+        b" \xf0\x9d\x9b\x83 ",
+        b"f:0-0 i:0-0,5-5,6-6 c:0-0 p:0,5,1,0 r:<> \xf0\x9d\x9b\x83<> <>",
+    );
+    c(
+        t,
+        b"\\b{end-half}",
+        b"\xf0\x9d\x9b\x83\xf0\x90\x86\x80",
+        b"f:4-4 i:4-4,8-8 c:4-4 p:4,4,0 r:\xf0\x9d\x9b\x83<>\xf0\x90\x86\x80<>",
+    );
+    c(t, b"\\b{end-half}", b"\xf0\x9d\x9b\x83b", b"f:5-5 i:5-5 c:5-5 p:5,0 r:\xf0\x9d\x9b\x83b<>");
+    c(t, b"\\b{end-half}", b"b\xf0\x9d\x9b\x83", b"f:5-5 i:5-5 c:5-5 p:5,0 r:b\xf0\x9d\x9b\x83<>");
+    c(t, b"\\b{start-half}[a-z]+", b"ABC\x0dabc", b"f:4-7 i:4-7 c:4-7 p:4,0 r:ABC\x0d<>");
+    c(t, b"\\b{start-half}[a-z]+", b"ABC\nabc", b"f:4-7 i:4-7 c:4-7 p:4,0 r:ABC\n<>");
+    c(t, b"\\b{start-half}[a-z]+", b"ABC!abc", b"f:4-7 i:4-7 c:4-7 p:4,0 r:ABC!<>");
+
+    // A pattern whose last line ends in a CR keeps it in the message, as Rust's `str::lines` does.
+    c(t, b"(\x0d", b"", b"err:regex parse error:\n    (\x0d\n    ^\nerror: unclosed group");
 }
 
 //> 4 cases, 0 failed
