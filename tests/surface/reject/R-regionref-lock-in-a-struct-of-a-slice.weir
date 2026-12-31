@@ -1,0 +1,33 @@
+// surface-only R-regionref-lock-in-a-struct-of-a-slice ❌ R-RegionRef clause 3: a callee stores in the `Mutex` a field of an element of a slice leads to, which lies in a tracked region, a borrow of that region (decision 17138)
+//~ ERROR R-RegionRef @31
+//~ UNCHECKED violation object-liveness
+struct Leaf: destruct {
+    d: u8,
+} drop {
+    event("leaf")
+}
+
+struct Node: destruct {
+    peer: Option<&Leaf>,
+} drop {
+    if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } }
+}
+
+struct W<T> {
+    t: T,
+}
+
+fn go(m: &[W<&Mutex<Node>>], l: &Leaf) with Panic, Lock {
+    m[0].t.with_lock(|p| {
+        p.peer = Some(l);
+    })
+}
+
+fn main() with Panic, Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    let k = [W { t: &*o }];
+    go(&k[..], &*b);
+    destroy t
+}

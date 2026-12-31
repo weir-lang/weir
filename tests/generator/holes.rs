@@ -465,6 +465,7 @@ holes! { |o, d|
     getter_past_row 30 [Loan] (o);
     element_leads_on 30 [Loan] (o);
     lock_payload_mut 30 [Loan] (o);
+    told_past 30 [Loan, Store] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
     lent_past_name 30 [Loan] (o);
@@ -18258,6 +18259,61 @@ impl<S: Source> Gen<S> {
             "fn {name}() -> Int {{ let c = 1; let n = 2; {body} }}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decisions 17132, 17137 and 17138 (R-Store clauses 6, 9, W-ClosureBorrow clause 9): a callee
+    /// stores in one `&mut` of an element what lies past an `Rc` of an `&mut` beside it, or in a
+    /// loop in the mutex an op lends, or answers a type parameter's value out of a mutex; then
+    /// `n` is written and the borrow of it read: R-Loan, or R-Store in the loop; unchecked,
+    /// frozen-referent. The twin, one draw in three, lends `c`, which nothing writes: accepted,
+    /// quiet.
+    fn told_past(&mut self, out: &mut Vec<String>) {
+        let (Some(al), Some(lk)) = (self.root_cap(CapK::Alloc), self.root_cap(CapK::Lock)) else {
+            return;
+        };
+        let [p, e, h, f, name] = ["TpP", "TpE", "TpH", "tp_f", "told_past"].map(|n| self.fresh(n));
+        let from = if self.rng.below(3) == 0 { "c" } else { "n" };
+        let opt = "Option<&Int>";
+        let (items, body) = match self.rng.below(3) {
+            0 => (
+                vec![
+                    format!("struct {p}: forget {{ o: &mut &Int, w: &Int }}"),
+                    format!("fn {f}(p: &mut {p}) -> Unit {{ *(*p).o = (*p).w }}"),
+                ],
+                format!(
+                    "let r = &c; let w = rc[al](&mut {from}); {{ let a = [{p} {{ o: &mut r, w: &**w }}]; {f}(array_mut(&mut a, 0usize)) }}; destroy w; n = 22; *r"
+                ),
+            ),
+            1 => (
+                vec![
+                    format!("effect {e} {{ tail op m() -> &Mutex[{opt}]; }}"),
+                    format!(
+                        "handler {h}(m: &Mutex[{opt}]) for {e} shared {{ tail m() {{ self.m }} }}"
+                    ),
+                    format!(
+                        "fn {f}[e: {e}, lk: Lock](v: &Int) -> Unit {{ let k = 5; let i = 0; loop {{ if i < 2 {{ i = i +% 1; let m = e.m(); lk.with_lock(m, |q: &mut {opt}| -> Unit {{ *q = Some<&Int>({}); }}) }} else {{ break }} }} }}",
+                        if from == "c" { "v" } else { "&k" }
+                    ),
+                ],
+                format!(
+                    "let m = mutex<{opt}>(None<&Int>()); with e = {h}(&m) {{ {f}[e, lk](&c) }}; lk.with_lock(&m, |q: &mut {opt}| -> Int {{ match *q {{ Some(x) => *x, None => 0 }} }})"
+                ),
+            ),
+            _ => (
+                vec![format!(
+                    "fn {f}<T: drops {{}}>[lk: Lock](x: T) -> Option<T> {{ let m = mutex<Option<T>>(Some<T>(x)); let o: Option<T> = None<T>(); lk.with_lock(&m, |q: &mut Option<T>| -> Unit {{ o = replace(&mut *q, None<T>()); }}); o }}"
+                )],
+                format!(
+                    "let r = {f}<&Int>[lk](&{from}); n = 22; match r {{ Some(x) => *x, None => 0 }}"
+                ),
+            ),
+        };
+        self.items.extend(items);
+        self.items.push(format!(
+            "fn {name}[al: Alloc, lk: Lock]() -> Int {{ let c = 1; let n = 2; {body} }}"
+        ));
+        let call = Val::int(format!("{name}[{al}, {lk}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

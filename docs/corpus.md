@@ -551,6 +551,8 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-loan-closures-own-capability-is-left-an-ended-borrow** ❌ R-Loan: the closure stores `&*p` where its own capability lends, then writes `*p`, and is called with `e`
 
+**R-loan-destroy-enters-an-allocator-of-a-reborrow** ❌ R-Loan: the innermost allocator holds `&mut *e`, `w` is taken through `e` beside it, and the bare `destroy` enters the allocator, whose `free` writes there: a shared borrow of `e` ended the allocator's, which still says whose `&mut` it refined (decision 17139)
+
 **A-loan-kept-operand** ✅ value 9: R-loan-kept-operand's neighbours: a result that holds no loan of the operand ends none, and one that does ends none of another field, nor what is read before (decision 16735)
 
 **R-loan-kept-operand** ❌ R-Loan: `ro(&mut a)`, whose result keeps the operand's loan, takes it as `&a` would, ending the `&mut a` held beside it: in a literal, in a store, in a `let` (clause 16; decision 16735)
