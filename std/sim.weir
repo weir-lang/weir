@@ -707,20 +707,39 @@ pub struct Network: copy {
 // The records of `name`'s addresses in `hosts`, written into `b`: how many, 34 (`ERANGE`) when
 // they do not fit, `None` for a name that is not there.
 fn listed(hosts: Str, name: &[u8], b: &mut [u8]) -> Option<Result<usize, Int>> {
+    let text = hosts.as_bytes();
     let n = 0usize;
-    for line in hosts.as_bytes().lines() {
-        let words = line.split_ascii_whitespace();
-        let Some(ip) = IpAddr::parse(words.next() ?? continue) else { continue };
-        let found = false;
-        while let Some(w) = words.next() { if w == name { found = true } };
-        if found {
-            let r = SocketAddr::new(ip, 0).to_record();
-            for i in 0usize..24 {
-                let j = n *% 24 +% i;
-                if j >= b.len() { return Some(Err(34)) };
-                b[j] = r[i]
-            };
-            n +%= 1
+    // The address its line began with, `None` before the line's first word and where that is none.
+    let ip = None;
+    let first = true;
+    let start = 0usize;
+    for i in 0..=text.len() {
+        let c = text.get(i).copied() ?? b'\n';
+        if c > b' ' { continue };
+        // A word ends at each space, the line at a `\n`, and a word may be empty.
+        if start < i {
+            let word = &text[start..i];
+            if first {
+                ip = IpAddr::parse(word);
+                first = false
+            } else if let Some(a) = ip {
+                if word == name {
+                    let r = SocketAddr::new(a, 0).to_record();
+                    for k in 0usize..24 {
+                        let j = n *% 24 +% k;
+                        if j >= b.len() { return Some(Err(34)) };
+                        b[j] = r[k]
+                    };
+                    n +%= 1;
+                    // A name written twice in a line is one.
+                    ip = None
+                }
+            }
+        };
+        start = i +% 1;
+        if c == b'\n' {
+            ip = None;
+            first = true
         }
     };
     if n == 0 { None } else { Some(Ok(n)) }

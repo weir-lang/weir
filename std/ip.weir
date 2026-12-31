@@ -27,7 +27,6 @@
 //! fewer, and answers `None` for the rest; `Display` writes the canonical text (RFC 5952 for
 //! IPv6), which `parse` reads back to the same address. Both take `O(1)` memory and allocate
 //! nothing.
-use bytes::{digit_value, is_ascii_digit};
 use cmp::{DeriveEq, DeriveHash, DeriveOrd, Eq, Hash, Ord};
 use debug::{Debug};
 use option::{};
@@ -546,12 +545,23 @@ fn decimal_at(text: &[u8], at: usize, max: u64) -> Option<(u32, usize)> {
     let v = 0u64;
     let end = at;
     while let Some(c) = text.get(end).copied() {
-        if !is_ascii_digit(c) { break };
+        if c < b'0' || c > b'9' { break };
         v = v *% 10 +% u64::from(c -% b'0');
         if v > max { return None };
         end +%= 1
     };
     if end == at { None } else { Some((v.wrap::<u32>(), end)) }
+}
+
+// The value of the hexadecimal digit at `at`. `std::bytes` has one, and every simulated network
+// would load that module for it.
+fn hex_at(text: &[u8], at: usize) -> Option<u32> {
+    match text.get(at).copied()? {
+        c @ b'0'..=b'9' => Some(u32::from(c -% b'0')),
+        c @ b'a'..=b'f' => Some(u32::from(c -% b'a') +% 10),
+        c @ b'A'..=b'F' => Some(u32::from(c -% b'A') +% 10),
+        _ => None,
+    }
 }
 
 fn v4_at(text: &[u8], at: usize) -> Option<(Ipv4Addr, usize)> {
@@ -612,7 +622,7 @@ fn groups_at(text: &[u8], at: usize, most: usize) -> Groups {
         };
         let v = 0u32;
         let past = from;
-        while let Some(d) = text.get(past).copied().and_then(|c| digit_value(c, 16)) {
+        while let Some(d) = hex_at(text, past) {
             v = v << 4 | d;
             past +%= 1;
             if past -% from > 4 { break }
