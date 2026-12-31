@@ -6,11 +6,11 @@
 // (shard), what is in flight (worker, flight), parks and cancels (park, group), an op run on the
 // spot (syscall) and the threads of a `par` (threads).
 use std::raw::{ptr_addr};
-use rt::flags::{in_par, is_real};
+use rt::flags::{ALONE, in_par, is_real};
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
-use rt::block::{block_giving, block_on, deadlock, device_turn, is_woken, may_be_chosen, pump_idle};
+use rt::block::{block_giving, block_on, deadlock, device_turn, is_woken, may_be_chosen, pump_idle, pump_locked};
 use rt::block::{gives_way, is_turn_due, turn_beside};
 use rt::due::{keep_no_more, keep_on, note, take, tell};
 use rt::flight::{How, complete, each_loopback, each_timed, is_all_simulated, is_cancelled, is_faultable};
@@ -166,17 +166,23 @@ fn found_none(t: At<Table>, me: At<Shard>) -> i64 with Working {
         s.row_ends();
         return NONE
     };
+    // One that is alone lies down only where a completion came between its two looks.
+    if *in_par() == ALONE && s.owed == 0 && let Some(inflight) = quiet(t) {
+        return found_quiet(s, inflight)
+    };
     match wait_next(t, me) {
         Ok(k) => taken(t, me, k),
-        Err(inflight) => {
-            // The count is told with the answer, for the loop to leave by both: read later, it may
-            // be 0 because an op completed since, whose continuation is ready.
-            s.row_ends();
-            s.none_inflight = inflight;
-            s.none_by = mine().serial.0;
-            NONE
-        },
+        Err(inflight) => found_quiet(s, inflight),
     }
+}
+
+// The count is told with the answer, for the loop to leave by both: read later, it may be 0 because an
+// op completed since, whose continuation is ready.
+fn found_quiet(s: &mut Shard, inflight: i64) -> i64 {
+    s.row_ends();
+    s.none_inflight = inflight;
+    s.none_by = mine().serial.0;
+    NONE
 }
 
 // The continuation that a `slot_next` finds, or none. So while a thread finds continuations ready,
@@ -537,8 +543,10 @@ export "C" fn weir_rt_slot_take(t: usize) -> usize with Alloc, Futex, Heap {
     let c = s.done;
     // The end of a sleep, or of a timed park that nobody woke, is worth nothing that a cancel would
     // lose, so one asked for by now undoes it: its own, its group's, the table's, and its label's.
-    let idle = s.pend.op == TIMEOUT || s.pend.op == PARK_TIMEOUT && c.val == 0;
-    let sleep = s.once != 0 && idle && c.cancelled == 0;
+    let sleep = is_timer(s.pend.op)
+        && s.once != 0
+        && c.cancelled == 0
+        && (s.pend.op == TIMEOUT || c.val == 0);
     if sleep && is_undone(t, s) {
         c = Completion::cancel();
         sleep = false
@@ -666,7 +674,7 @@ export "C" fn weir_rt_slot_submit(
     let tag = s.seen();
     let from = tag.state();
     if tag.gen() != w.gen || from != EMPTY && from != NOTIFIED { halt(STALE_SUBMIT) };
-    if is_real() && loopback == 0 && once != 0 && is_timer(op) && was_cancelled(t, word) {
+    if is_timer(op) && is_real() && loopback == 0 && once != 0 && was_cancelled(t, word) {
         if is_undone_now(t, w, s, k, &p) { return }
     };
     s.cont = k;
@@ -771,7 +779,9 @@ export "C" fn weir_rt_slot_inflight(t: usize) -> i64 with Alloc, Futex, Heap {
 export "C" fn weir_rt_slot_reap(t: usize) -> i64 with Working {
     let t = table(t);
     let table = t.get();
-    if *in_par() != 0 { my_shard(t).get().none_inflight = -1 };
+    let mode = *in_par();
+    let me: At<Shard> = if mode == 0 { At(0) } else { my_shard(t) };
+    if mode != 0 { me.get().none_inflight = -1 };
     enter();
     // Before the count in flight, which an op leaves before it is in this: so one seen in flight
     // moves it past `need`.
@@ -784,7 +794,18 @@ export "C" fn weir_rt_slot_reap(t: usize) -> i64 with Working {
         leave();
         return 1
     };
-    let me: At<Shard> = if may_be_chosen() { my_shard(t) } else { At(0) };
+    if mode == ALONE && me.get().owed == 0 && me.get().len.load(SeqCst) <= 0 {
+        // Alone, with nothing queued to go back to, it waits for a completion and no choice: for its own
+        // worker's, where it has one, which nobody but that worker tells it of.
+        if mine().seat != 0 && table.first.load(Relaxed) == 0 {
+            while table.reaped.load(SeqCst) == need { pump_locked(i64::MAX) };
+            leave();
+            return 1
+        };
+        me = At(0)
+    } else if !may_be_chosen() {
+        me = At(0)
+    };
     // Chosen for work and back here without a look for it: another is chosen, once.
     let passed = !me.is_none() && me.get().owed != 0;
     if passed { Duty::kept(me.get()).serve(t, me) };

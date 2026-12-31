@@ -4183,6 +4183,11 @@ static inline int reap_sleeps(void) {
     return dev_real && par_mode && !serial_me;
 }
 
+// `par_mode` in the one branch of a `par`, on a real backend, while no other thread runs the program:
+// so nobody gives this one work and only a completion does, for which it need not lie down as a
+// sleeper.
+enum { PAR_ALONE = 2 };
+
 // Blocks under the lock until the condition `kind`/`p`/`need` names holds. A serialised thread
 // hands the run token over first and goes on once it holds it again with the condition met; with
 // `to`, it hands the token to that thread even where the condition holds. A thread of a
@@ -4881,6 +4886,13 @@ static inline int64_t taken_next(WeirShard *me, WeirFrame *k) {
 __attribute__((noinline)) static int64_t next_wait(WeirSlotsRt *rt, WeirShard *me) {
     int64_t inflight = 0;
     WeirFrame *k = NULL;
+    // One that is alone lies down only where a completion came between its two looks.
+    if (par_mode == PAR_ALONE && !me->duty && table_quiet(rt, &inflight)) {
+        row_ends(me);
+        me->none_inflight = inflight;
+        me->none_by = serial_me;
+        return NEXT_NONE;
+    }
     while (!k) {
         if (!par_mode) {
             if (!table_quiet(rt, NULL)) return NEXT_WAIT;
@@ -8150,7 +8162,8 @@ static void reap_nap(WeirSlotsRt *rt, WeirShard *me, int64_t need, int passed) {
 int64_t weir_rt_slot_reap(WeirSlots *t) {
     WeirSlotsRt *rt = rt_of(t);
     // The count a "none" answer carried is from before this reap.
-    if (par_mode) my_shard(rt)->none_inflight = -1;
+    WeirShard *mine = par_mode ? my_shard(rt) : NULL;
+    if (mine) mine->none_inflight = -1;
     rt_enter();
     // `reaped` is read before the in-flight count: a worker applies its batch without the runtime
     // lock and counts an entry out of flight before it counts it in `reaped` (`slot_ready`), so a
@@ -8163,7 +8176,17 @@ int64_t weir_rt_slot_reap(WeirSlots *t) {
         return 0;
     }
     if (!listed_reap(rt)) {
-        WeirShard *me = reap_sleeps() ? my_shard(rt) : NULL;
+        WeirShard *me = reap_sleeps() ? mine : NULL;
+        // Alone, with nothing queued to go back to, it waits for a completion and no choice: for its
+        // own worker's, where it has one, which nobody but that worker tells it of.
+        if (par_mode == PAR_ALONE && !me->duty && shard_len(me) <= 0) {
+            if (dev_w >= 0 && !rt->inflight_head) {
+                while (__atomic_load_n(&rt->reaped, __ATOMIC_SEQ_CST) == need) dev_pump(INT64_MAX);
+                rt_leave();
+                return 1;
+            }
+            me = NULL;
+        }
         // Invariant (R-Cont): a reaper chosen for work, back here without having looked for it
         // (a loop that reaps before it takes), passes the choice on to another sleeper, which a
         // single choice finds in `slot_next` when one waits there (decision 11705).
@@ -9897,7 +9920,7 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
     int e = 0;
     while (own_threads < n && (e = thread_for(&threads[own_threads], &bs[own_threads])) == 0) own_threads++;
     if (own_threads < n) par_go_without(e, bs, own_threads, n);
-    par_mode = 1;
+    par_mode = n == 1 && outer != 1 && !serial && dev_real ? PAR_ALONE : 1;
     run_branch(&bs[0]);
     for (int64_t b = own_threads; b < n; b++) run_missing(&bs[b]);
     rt_enter();

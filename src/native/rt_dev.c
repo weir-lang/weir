@@ -120,6 +120,14 @@ struct Entry {
   uint32_t heap_at;     /* index in the heap */
 };
 
+/* An entry of `op` under `key`, the rest zero. What is copied into it is not zeroed first: every call on
+ * a socket makes one. */
+static inline void entry_of(Entry *e, uint64_t key, const WeirDevOp *op) {
+  e->key = key;
+  e->op = *op;
+  memset(&e->kind, 0, sizeof *e - offsetof(Entry, kind));
+}
+
 /* An fd's registration on one worker's epoll set or kqueue: edge-triggered and kept between ops, so
  * an op on a registered fd costs no epoll_ctl or kevent. `ready` is what the fd's edges have
  * reported since an attempt last found it missing (EAGAIN, or a short recv): a submit skips the
@@ -3612,8 +3620,7 @@ static int is_timer(int64_t op) {
 
 static void complete_now(Worker *w, uint64_t key, const WeirDevOp *op) {
   Entry t;
-  memset(&t, 0, sizeof t);
-  t.op = *op;
+  entry_of(&t, 0, op);
   t.fd = (int)op->fd;
   int64_t val = 0;
   int r = step(&t, &val);
@@ -3816,9 +3823,7 @@ static void ep_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
     return;
   }
   Entry t;
-  memset(&t, 0, sizeof t);
-  t.key = key;
-  t.op = *op;
+  entry_of(&t, key, op);
   t.kind = K_STEP;
   t.fd = (int)op->fd;
   int64_t val = 0;
@@ -4070,9 +4075,7 @@ static void uring_wait_child(Worker *w, Entry *e) {
 
 static void uring_child(Worker *w, uint64_t key, const WeirDevOp *op) {
   Entry t;
-  memset(&t, 0, sizeof t);
-  t.key = key;
-  t.op = *op;
+  entry_of(&t, key, op);
   t.kind = K_UCHILD;
   t.fd = (int)op->fd;
   int64_t val = 0;
@@ -4503,7 +4506,7 @@ int weir_dev_init(int nworkers, const char *force) {
   return 0;
 }
 
-/* `weir_dev_operand_err` of `op`, without a call for the ops that move bytes and CLOSE. */
+/* `weir_dev_operand_err` of `op`, without a call for the ops that move bytes, ACCEPT and CLOSE. */
 static __attribute__((noinline)) int operand_err_of(const WeirDevOp *op) {
   return weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
 }
@@ -4511,7 +4514,7 @@ static __attribute__((noinline)) int operand_err_of(const WeirDevOp *op) {
 static inline int operand_err(const WeirDevOp *op) {
   if ((op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_SEND) && op->x == INT64_MAX) return 0;
   if ((op->op == WEIR_DEV_READ_AT || op->op == WEIR_DEV_WRITE_AT) && op->x >= 0) return 0;
-  if (op->op == WEIR_DEV_CLOSE) return 0;
+  if (op->op == WEIR_DEV_CLOSE || op->op == WEIR_DEV_ACCEPT) return 0;
   return operand_err_of(op);
 }
 
@@ -4644,7 +4647,33 @@ static int poll_until(struct pollfd *p, nfds_t n, int64_t until) {
   }
 }
 
+/* `weir_dev_run` of a socket's op: apart, so that one of a file or a CLOSE makes no entry. */
+static __attribute__((noinline)) int64_t run_waits(const WeirDevOp *op, int64_t *val) {
+  Entry e;
+  entry_of(&e, 0, op);
+  e.fd = (int)op->fd;
+  int64_t until = weir_dev_until(op->op, op->x, op->y);
+  int last = until != INT64_MAX && weir_dev_now() >= until;
+  while (!last) {
+    int r = step(&e, val);
+    if (r != 0) return r == 1;
+    struct pollfd p = {.fd = e.fd, .events = (short)e.wait};
+    r = poll_until(&p, 1, until);
+    if (r < 0) {
+      *val = errno;
+      run_abandon(&e);
+      return 0;
+    }
+    last = r == 0;
+  }
+  return step_last(&e, val) == 1;
+}
+
 int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
+  if (op->op == WEIR_DEV_CLOSE) {
+    *val = weir_dev_fs_close((int)op->fd, op->y != 0);
+    return *val == 0;
+  }
   int err = operand_err(op);
   if (err) {
     *val = err;
@@ -4665,25 +4694,7 @@ int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
     return 1;
   }
   if (weir_dev_file_op(op->op)) return fs_run_here(op, val) == 1;
-  Entry e;
-  memset(&e, 0, sizeof e);
-  e.op = *op;
-  e.fd = (int)op->fd;
-  int64_t until = weir_dev_until(op->op, op->x, op->y);
-  int last = until != INT64_MAX && weir_dev_now() >= until;
-  while (!last) {
-    int r = step(&e, val);
-    if (r != 0) return r == 1;
-    struct pollfd p = {.fd = e.fd, .events = (short)e.wait};
-    r = poll_until(&p, 1, until);
-    if (r < 0) {
-      *val = errno;
-      run_abandon(&e);
-      return 0;
-    }
-    last = r == 0;
-  }
-  return step_last(&e, val) == 1;
+  return run_waits(op, val);
 }
 
 /* A wake descriptor (`wake_make`), never drained. */
@@ -4710,8 +4721,7 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
     return r > 0 ? -1 : r == 0;
   }
   Entry e;
-  memset(&e, 0, sizeof e);
-  e.op = *op;
+  entry_of(&e, 0, op);
   e.fd = (int)op->fd;
   int64_t until = weir_dev_until(op->op, op->x, op->y);
   int last = until != INT64_MAX && weir_dev_now() >= until;
@@ -4739,11 +4749,15 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
   return step_last(&e, val) == 1;
 }
 
-int weir_dev_try(const WeirDevOp *asked, int64_t *val) {
-  WeirDevOp whole = *asked;
-  const WeirDevOp *op = &whole;
-  if (op->op == WEIR_DEV_RECV) whole.x = INT64_MAX; /* a child's receive reads its deadline */
-  int err = operand_err(op);
+/* One RECV of a child, whatever its deadline, which it would read. */
+static __attribute__((noinline)) ssize_t child_try(const WeirDevOp *op) {
+  WeirDevOp whole = *op;
+  whole.x = INT64_MAX;
+  return child_step(&whole);
+}
+
+int weir_dev_try(const WeirDevOp *op, int64_t *val) {
+  int err = op->op == WEIR_DEV_RECV ? 0 : operand_err(op);
   if (err) {
     *val = err;
     return -1;
@@ -4754,7 +4768,7 @@ int weir_dev_try(const WeirDevOp *asked, int64_t *val) {
     switch (op->op) {
     case WEIR_DEV_RECV:
       n = recv(fd, op->buf, (size_t)op->len, MSG_DONTWAIT);
-      if (n < 0 && errno == ENOTSOCK) n = child_step(op);
+      if (n < 0 && errno == ENOTSOCK) n = child_try(op);
       break;
     case WEIR_DEV_SEND:
       n = send(fd, op->buf, (size_t)op->len, MSG_DONTWAIT | MSG_NOSIGNAL);
