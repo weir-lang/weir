@@ -1101,25 +1101,28 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// Whether a local beside borrow `root` holds an `&mut` through which code may write what
-    /// `root` points to: one lent from it, which a later use of `root` ends (R-Loan). One of an
-    /// element below that writes no field of it.
+    /// Whether a local beside borrow `root` holds an `&mut` through which code may write the
+    /// storage `root` points to: one lent from it, which a later use of `root` ends (R-Loan).
+    /// One of an element below that, or of another parameter in the same region, writes no field
+    /// there. A write under a shared `root` ends that itself, so a later use of it is R-Loan.
     fn lent_beside(&self, ctx: &Ctx, flow: &Flow, root: usize) -> bool {
+        if matches!(ctx.locals[root].ty(), Ty::Borrow(Mutability::Shared, ..)) {
+            return false;
+        }
         let ws = (Grain::Atoms, Writes::All);
-        let at = flow.origins(root);
-        let lies_in = |x: usize| !ctx.is_element(x) || at.contains(&x);
-        let below = |x: &usize| match ctx.nodes.loans.get(x) {
-            _ if ctx.shape_node(*x) => true,
-            Some(l) => !l.base.iter().any(|&b| lies_in(b)),
-            None => !lies_in(*x),
-        };
+        let origins = flow.origins(root);
+        let lent = (origins.iter()).filter_map(|x| ctx.nodes.loans.get(x));
+        let at: BTreeSet<usize> = (lent.flat_map(|l| &l.base).chain(origins).copied())
+            .filter(|&x| !ctx.shape_node(x))
+            .collect();
         (ctx.locals.iter().enumerate()).any(|(id, l)| {
             let ty = l.ty();
-            id != root && flow.get(id) && !matches!(ty, Ty::Fn(..)) && self.shows_mut(ty) && {
-                let mut writes = self.value_writes(ctx, flow, (&None, ty, flow.origins(id)), ws);
-                writes.retain(|x| !below(x));
-                !writes.is_empty() && self.reaches(ctx, flow, root, &writes)
-            }
+            id != root
+                && flow.get(id)
+                && !matches!(ty, Ty::Fn(..))
+                && self.shows_mut(ty)
+                && !(self.value_writes(ctx, flow, (&None, ty, flow.origins(id)), ws))
+                    .is_disjoint(&at)
         })
     }
 

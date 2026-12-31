@@ -2947,6 +2947,7 @@ impl<'p> Checker<'p> {
                     })
                     .collect();
                 for (h, kept) in self.gains(ctx, flow, &nodes, &origins, None) {
+                    self.glue_store(ctx, flow, h, &kept, span);
                     self.gain_origins(ctx, flow, (h, &written), &kept, span);
                 }
             }
@@ -3420,7 +3421,7 @@ impl<'p> Checker<'p> {
     /// it holds already. Handler storage has no type of its own: with no place's, it may carry
     /// any borrow. A place that carries no borrow gains the region binders among them only where
     /// it may hold their storage unnamed (`keep_origins`).
-    fn gains(
+    pub(super) fn gains(
         &self,
         ctx: &Ctx,
         flow: &Flow,
@@ -3518,6 +3519,38 @@ impl<'p> Checker<'p> {
                 && (flow.reach(&BTreeSet::from([x])).into_iter()).any(|y| stands(&y) && into(y))
     }
 
+    /// A store at `span` of a borrow of `origins` in `h`, made by drop glue: none is made in what
+    /// outlives the glue, whatever it borrows (what ends with the glue is `gain_origins`'s to
+    /// report): that is the caller's storage, who sees no call that says so (R-Store clause 19).
+    pub(super) fn glue_store(
+        &mut self,
+        ctx: &Ctx,
+        flow: &Flow,
+        h: usize,
+        origins: &BTreeSet<usize>,
+        span: Span,
+    ) {
+        let past = ctx.handler_storage(h)
+            || ctx.self_stands.contains(&h)
+            || ctx.seam_position(h) && ctx.locals[h].kind != LocalKind::Referent;
+        if ctx.self_ty.is_none()
+            || !past
+            || ctx.locals[h].captured
+            || origins.iter().all(|&o| ctx.shape_node(o))
+        {
+            return;
+        }
+        let reached = flow.reach(origins);
+        if ctx
+            .left_behind(flow, reached.iter().copied(), OpResult::default())
+            .is_none()
+        {
+            let msg =
+                "a borrow is stored outside local storage, where its origin cannot be confined";
+            self.err(Rule::Store, span, msg);
+        }
+    }
+
     /// Node `h` comes to depend on `origins` by a store at `span`: a borrow stored into it, or
     /// a value stored into the region it owns whose release runs glue reading them. Inside a
     /// closure literal, storage it does not own (captures, parameters' referents) gains only
@@ -3573,11 +3606,6 @@ impl<'p> Checker<'p> {
                     "`self` or what its fields borrow, which outlive this code"
                 };
                 let msg = format!("this may store a borrow of {it} into {into}");
-                self.err(Rule::Store, span, msg);
-            } else if ctx.self_ty.is_some() && origins.iter().any(|&o| !ctx.shape_node(o)) {
-                // Nor what outlives drop glue: the storage is the caller's, who sees no call
-                // that says so (R-Store clause 19).
-                let msg = "a borrow is stored outside local storage, where its origin cannot be confined";
                 self.err(Rule::Store, span, msg);
             }
         }

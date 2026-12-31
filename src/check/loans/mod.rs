@@ -1409,6 +1409,11 @@ impl Checker<'_> {
         (e, args): (&Expr, &[Expr]),
         info: &ExprInfo,
     ) {
+        let none = BTreeSet::new();
+        let result = match self.carries_borrow(&info.ty) {
+            true => &info.origins,
+            false => &none,
+        };
         // Storage holds the loan as the callee may have kept it, too (`kept_loan`).
         let kept: Vec<(usize, usize, Option<usize>, BTreeSet<usize>)> = (args.iter().enumerate())
             .filter_map(|(i, a)| {
@@ -1419,14 +1424,14 @@ impl Checker<'_> {
                 let stored: BTreeSet<usize> = ([l].into_iter().chain(below))
                     .flat_map(|l| flow.origins.holders_of(l))
                     .collect();
-                let held = !stored.is_empty() || info.origins.contains(&l);
+                let held = !stored.is_empty() || result.contains(&l);
                 (excl && held).then_some((i, l, below, stored))
             })
             .collect();
         if kept.is_empty() {
             return;
         }
-        let of_result = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
+        let of_result = ctx.handed_loans(flow, std::slice::from_ref(result));
         for (i, l, below, stored) in kept {
             // Who may have stored it, for a report here and at a later use of the two.
             let by = (!stored.is_empty()).then(|| self.keeper(ctx, e, i));
@@ -1435,8 +1440,8 @@ impl Checker<'_> {
                     ctx.nodes.kept_by.insert(l, by.clone());
                 }
             }
-            let mut own = BTreeSet::from_iter(below);
-            let mut shared = !info.origins.contains(&l) || self.lends_shared(&info.ty);
+            let mut own: BTreeSet<usize> = [l].into_iter().chain(below).collect();
+            let mut shared = !result.contains(&l) || self.lends_shared(&info.ty);
             for h in stored {
                 match ctx.stood_ty(h).is_some_and(|t| self.lends_shared(t)) {
                     true => own.extend(flow.origins(h).iter().copied()),

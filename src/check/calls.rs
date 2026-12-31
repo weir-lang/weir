@@ -2900,6 +2900,11 @@ impl<'p> Checker<'p> {
                 // What the payload already reaches it gains nothing from (decision 724), though a
                 // loop's last pass, which reports, finds there what the one before stored.
                 let has = flow.reach(&BTreeSet::from([h]));
+                // A capability's state may stand for storage `self` borrows: glue stores none there
+                // whatever that has.
+                if elided.is_empty() {
+                    self.glue_store(ctx, flow, h, &kept, span);
+                }
                 let kept = &kept - &has;
                 let unclosed = &unclosed - &has;
                 if !kept.is_empty() {
@@ -3038,6 +3043,12 @@ impl<'p> Checker<'p> {
                     .filter(|o| !mine.contains(o))
                     .collect();
                 if !nodes.is_empty() && !kept.is_empty() {
+                    if ctx.self_ty.is_some() {
+                        let at = self.store_reach(ctx, flow, &nodes);
+                        for (h, kept) in self.gains(ctx, flow, &at, &kept, None) {
+                            self.glue_store(ctx, flow, h, &kept, span);
+                        }
+                    }
                     self.add_origins(ctx, flow, &nodes, &kept, None, span);
                 }
             }
@@ -4927,6 +4938,7 @@ impl<'p> Checker<'p> {
             let kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
+            self.glue_store(ctx, flow, x, &kept, *span);
             self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
         }
         // What it stored behind the payload's own `&mut`s lies where those point (clause 9).
