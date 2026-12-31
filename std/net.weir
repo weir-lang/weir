@@ -13,7 +13,13 @@
 //! one bounds all it is given to: a connect, its retries, the request and the answer, and each
 //! round of a [`Socket::recv_exact`], however slowly a peer sends. A wait that meets it answers
 //! `TimedOut` and has moved nothing; one that can complete does, however late, so an instant that
-//! has passed tries once:
+//! has passed tries once.
+//!
+//! The instant ends the wait and not the call, under every executor and in simulation: what came is
+//! never withheld for being taken late, so a server that is behind still answers what lies ready,
+//! and an instant long past is how to try without waiting. It does not end a loop of `recv`s whose
+//! peer always has more ready, and such a loop has a bound of its own, on the bytes or by the clock
+//! ([`Instant::left`]), as this one:
 //!
 //! ```weir
 //! use std::buf::{Buf};
@@ -24,7 +30,8 @@
 //! use std::string::{println};
 //! use std::time::{Duration, Instant};
 //!
-//! // The whole of what the peer at `addr` says, if it says it and closes within `limit`.
+//! // The whole of what the peer at `addr` says, at most 64 kB, if it says it and closes within
+//! // `limit`: a flood ends by its size, and a silence by the instant.
 //! fn ask(addr: SocketAddr, limit: Duration) -> Result<Buf<u8>, ErrorKind> with Alloc, Net {
 //!     let until = Some(Instant::after(limit));
 //!     let s = Socket::connect(addr, until)?;
@@ -34,6 +41,7 @@
 //!     loop {
 //!         let n = s.recv(&mut b, until)?;
 //!         if n == 0 { return Ok(said) };
+//!         if 65536 -| said.len() < n { return Err(TooLong) };
 //!         said.extend_from_slice(&b[..n])
 //!     }
 //! }
@@ -107,10 +115,17 @@ fn instant(until: Option<Instant>) -> Int {
 /// reaches the listener bound to its address, or to [`SocketAddr::any`] when the address is a
 /// loopback one, and is refused (`ConnectionRefused`) when there is none, whatever the address. A
 /// listener may bind any address there; on a real host one the host does not have is
-/// `AddrNotAvailable`. Two more differ: a connection holds whatever is sent, so a `send` waits
-/// only as long as `Network`'s `latency` and `cut` make it, and a peer that stops reading shows
-/// only on a real device; and a `connect` to a listener whose backlog is full is
-/// `ConnectionRefused`, where Linux has it wait for room.
+/// `AddrNotAvailable`. Three more differ:
+///
+/// - A connection holds whatever is sent, so a `send` waits only as long as `Network`'s `latency`
+///   and `cut` make it, and a peer that stops reading shows only on a real device.
+/// - A `connect` to a listener whose backlog is full is `ConnectionRefused`, where Linux has it
+///   wait for room.
+/// - A connection whose peer closed reads to its end of stream, and its next `send` is
+///   `BrokenPipe`. On a real host that first `send` still answers `Ok`; and a peer that closes with
+///   bytes it did not read, as a listener with connections it did not accept, resets the
+///   connection, whose reader then gets `ConnectionReset`, at worst in place of the last bytes sent
+///   to it ([`Socket::close`]).
 pub effect Net : Tasks + Fs default portable migrates cross {
     /// [`Listener::bind`], and [`Listener::bind_shared`] when `flags` is `SHARE_PORT`.
     once fn listen_errno(addr: &[u8], backlog: Int, flags: Int) -> Result<Fd, Int>;
@@ -353,8 +368,8 @@ pub struct Socket {
 impl Socket {
     /// A connection to the listener at `addr`, made by `until` or not at all. With `None` a host
     /// that answers nothing is given up by the system, after some two minutes on Linux
-    /// (`TimedOut` too). An IPv4-mapped address is the IPv4 one in it. [`Socket::connect_host`]
-    /// takes a name.
+    /// (`TimedOut` too). An IPv4-mapped address is the IPv4 one in it. `ConnectionRefused` where
+    /// nobody listens, `InvalidInput` for port 0. [`Socket::connect_host`] takes a name.
     pub fn connect(addr: SocketAddr, until: Option<Instant>) -> Result<Socket, ErrorKind> with Net {
         addr.ip = addr.ip.to_canonical();
         Ok(Socket { fd: kinded(connect_errno(&addr.to_record(), instant(until)))? })
@@ -396,7 +411,10 @@ impl Socket {
 
     /// Reads into `b`: the count read, 0 at end of stream, at most `b.len()` (a larger answer is
     /// the device's fault, `InputOutputError`). It waits for the first bytes alone. After
-    /// `TimedOut` nothing was read: what comes later is the next `recv`'s.
+    /// `TimedOut` nothing was read: what comes later is the next `recv`'s. What is there is read
+    /// though `until` has passed, so `until` alone does not end a loop. An empty `b` waits too
+    /// and then answers 0, which is no end of the stream: a loop that fills a buffer tests first
+    /// whether it is full.
     pub fn recv(&self, b: &mut [u8], until: Option<Instant>) -> Result<usize, ErrorKind> with
         Net ensures Ok(n) => n <= b.len {
         let r = recv_errno(&self.fd, b, instant(until));
@@ -526,6 +544,12 @@ impl Socket {
     /// which a drop drops: what was sent is already the device's, so the answer is rarely an
     /// error, but it is this one's to read (as [`std::fs::Writer::close`]'s). Never cancelled,
     /// so a descriptor is not leaked by a cancel.
+    ///
+    /// Closed or dropped while bytes from the peer are unread, or before it stops sending, a
+    /// connection is reset, and what was sent last may never reach the peer: an answer to a request
+    /// that was not read whole. To be sure of it, `shutdown(Write)`, then `recv` until 0, then
+    /// close; and give that loop an instant it tests itself and a count of bytes, or a peer that
+    /// never stops sending holds it for ever.
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
         let Socket { fd } = self;
         kinded(close_errno(fd))
@@ -646,7 +670,8 @@ impl UdpSocket {
     /// whether it arrives. `MessageTooLong` past what one holds (65,507 bytes over IPv4), and past
     /// about 1,400 bytes the network cuts it in pieces, one of which lost loses all. A socket
     /// sends to its own family alone, else `AddrFamilyNotSupported`; an IPv4-mapped address is
-    /// the IPv4 one in it. It waits only while the system's own buffer is full.
+    /// the IPv4 one in it. `InvalidInput` for port 0. It waits only while the system's own buffer
+    /// is full.
     pub fn send_to(
         &self,
         b: &[u8],
@@ -720,10 +745,11 @@ impl UdpSocket {
 
 /// Appends to `out` the addresses of the host `name`, each with `port`, in the order to try them
 /// in (the system resolver's, RFC 6724). A name that is an address in text, an IPv6 one with its
-/// `%` and scope number too, answers itself, with no lookup. `NotFound` for a name with no
-/// address, `WouldBlock` when the servers that know could not be asked or said nothing for 30
-/// seconds, which may pass, `OutOfRange` for a name of more than 4,096 addresses. After an error
-/// `out` is as it was.
+/// `%` and scope number too, answers itself, with no lookup; the short forms C reads, `127.1` or
+/// `0x7f000001`, are no address and no name. `NotFound` for a name with no address, `WouldBlock`
+/// when the servers that know could not be asked or said nothing for 30 seconds, which may pass,
+/// `InvalidInput` for one with a zero byte, `OutOfRange` for one of more than 4,096 addresses.
+/// After an error `out` is as it was.
 ///
 /// The system's resolver answers (`getaddrinfo`: `/etc/hosts`, then DNS), by `until` or not at
 /// all (`TimedOut`). `cancel_scope()` cannot end it, so the task ends only after it. In
@@ -753,15 +779,22 @@ pub fn resolve<r>(
         }
     };
     if n > room.len() / 24 { return Err(InputOutputError) };
+    if n == 0 { return Err(NotFound) };
+    // Room for all before the first, so that no refused allocation leaves some of them.
+    out.reserve(n);
+    let had = out.len();
     let left = n;
     for record in room.as_slice().chunks_exact(24) {
         if left == 0 { break };
         left -= 1;
-        let Some(a) = SocketAddr::from_record(record) else { return Err(InputOutputError) };
+        let Some(a) = SocketAddr::from_record(record) else {
+            out.truncate(had);
+            return Err(InputOutputError)
+        };
         a.port = port;
         out.push(a)
     };
-    if n == 0 { Err(NotFound) } else { Ok(()) }
+    Ok(())
 }
 
 // `port` at the address `name` writes, if it writes one: `1.2.3.4`, `::1`, `fe80::1%2`.
@@ -792,9 +825,9 @@ const MOST_ROOM: usize = 98304;
 
 /// The completion executor, for a server: many connections on few threads.
 ///
-/// Each operation parks its task until the root's reactor completes it (`send` is tried first
-/// and parks only when the socket cannot take the bytes at once, and so is `send_to`), so a connection costs a task
-/// frame, not a thread. Install it as
+/// Each operation parks its task until the root's reactor completes it (`send` and `send_to` are
+/// tried first, and park only when the socket cannot take the bytes at once), so a connection costs
+/// a task frame, not a thread. Install it as
 /// `with Evented(slots(), 4, atomic(false)) { … }`: `slots()` is its table, `workers` threads run
 /// ready tasks and reap completions (more than 256 is 256, the most the runtime holds: tasks are
 /// not limited by it), and `stopped` must start unset. The workers have the name and the CPUs of the
@@ -1383,7 +1416,11 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
         }
     }
     tail fn sync_errno(f: &Fd) {
-        sys_run(op_sync(f))
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            Err(125)
+        } else {
+            sys_run(op_sync(f))
+        }
     }
     tail fn size_errno(f: &Fd) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {

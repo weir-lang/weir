@@ -698,8 +698,9 @@ pub fn world<T: drops {Alloc}>(
 /// `send` is a completion as the others are, so with `latency` or `cut` it may meet its deadline.
 ///
 /// `hosts` are the names [`std::net::resolve`] knows beside `localhost`, as `/etc/hosts` writes
-/// them, an address and its names to a line: `hosts: "127.0.0.2 db\n127.0.0.3 db cache"`. Of a
-/// hundred lookups of one of them `fail` find no server to ask (`WouldBlock`).
+/// them, an address and its names to a line, in either case, and a comment after a `#`:
+/// `hosts: "127.0.0.2 db\n127.0.0.3 db cache"`. Of a hundred lookups of one of them `fail` find no
+/// server to ask (`WouldBlock`).
 pub struct Network: copy {
     pub fail: Int,
     pub short: Int,
@@ -722,7 +723,7 @@ fn listed(hosts: Str, name: &[u8], b: &mut [u8]) -> Option<Result<usize, Int>> {
     let start = 0usize;
     for i in 0..=text.len() {
         let c = text.get(i).copied() ?? b'\n';
-        if c > b' ' { continue };
+        if c > b' ' && c != b'#' { continue };
         // A word ends at each space, the line at a `\n`, and a word may be empty.
         if start < i {
             let word = &text[start..i];
@@ -730,7 +731,7 @@ fn listed(hosts: Str, name: &[u8], b: &mut [u8]) -> Option<Result<usize, Int>> {
                 ip = IpAddr::parse(word);
                 first = false
             } else if let Some(a) = ip {
-                if word == name {
+                if word.eq_ignore_ascii_case(name) {
                     let r = SocketAddr::new(a, 0).to_record();
                     for k in 0usize..24 {
                         let j = n *% 24 +% k;
@@ -744,9 +745,10 @@ fn listed(hosts: Str, name: &[u8], b: &mut [u8]) -> Option<Result<usize, Int>> {
             }
         };
         start = i +% 1;
-        if c == b'\n' {
+        // What follows a `#` in its line names nothing.
+        if c == b'\n' || c == b'#' {
             ip = None;
-            first = true
+            first = c == b'\n'
         }
     };
     if n == 0 { None } else { Some(Ok(n)) }

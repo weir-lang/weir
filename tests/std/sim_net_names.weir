@@ -12,7 +12,7 @@ const PORT: u16 = 18675;
 
 const HOSTS: Str = "# address name..
 127.0.0.2 db db.test
-127.0.0.3\tcache  db
+127.0.0.3\tcache  db# not mail
 
 ::1 six
 not-an-address db
@@ -27,7 +27,7 @@ fn show(name: Str) with Alloc, Net, Stdout {
 fn main() with Alloc, Loopback, Panic, Stdout {
     let net = Network { fail: 0, short: 0, latency: 0, cut: 0, hosts: HOSTS };
     net_world(0, Draws::Seed(1), net, || {
-        for name in &["db", "db.test", "cache", "six", "DB", "nowhere", "", "127.0.0.9", "::2"] {
+        for name in &["db", "db.test", "cache", "six", "DB", "mail", "", "127.0.0.9", "::2"] {
             show(*name)
         };
         // Nobody listens at the first of `db`'s two addresses.
@@ -50,6 +50,37 @@ fn many_addresses() with Alloc, Loopback, Panic {
         for i in 0..18u8 {
             assert_eq(addrs[usize::from(i) + 1], SocketAddr::v4(127, 0, 1, i, PORT))
         }
+    })
+}
+
+// Grants `left` allocations and refuses the next, as `std::alloc::FailAfter`, to code that waits.
+handler Runs<T>(left: Atomic<Int>): shared for Alloc in up -> Option<T> with up: Alloc portable {
+    fallible fn alloc(l: Layout) {
+        if self.left.fetch_sub(1, SeqCst) <= 0 { abort(None) } else { up.alloc(l) }
+    }
+    fn free(m: Mem) {
+        up.free(m)
+    }
+    // Undone, so that the growth asks for a block.
+    fn resize(_m: &mut Mem, _l: Layout) {}
+}
+
+// Whichever allocation is refused, the list has all of a name's addresses or none.
+#[test]
+fn a_refused_allocation() with Alloc, Loopback, Panic {
+    let net = Network { fail: 0, short: 0, latency: 0, cut: 0, hosts: HOSTS };
+    net_world(0, Draws::Seed(1), net, || {
+        let done = 0;
+        for left in 0..6 {
+            // Room for one more, where `db` has two addresses.
+            let addrs: Buf<SocketAddr> = Buf::with_capacity(3);
+            addrs.push(SocketAddr::any(1));
+            addrs.push(SocketAddr::any(2));
+            let r = with Runs(atomic(left)) { Some(resolve(b"db", PORT, &mut addrs, None)) };
+            assert_eq((left, addrs.len()), (left, if r.is_some() { 4 } else { 2 }));
+            if r.is_some() { done += 1 }
+        };
+        assert(0 < done < 5, "refused at some and not at others")
     })
 }
 
@@ -134,8 +165,8 @@ fn a_silent_address_leaves_the_next_its_share() with Alloc, Loopback, Panic {
 //> "db.test": Ok(()) [127.0.0.2:18675]
 //> "cache": Ok(()) [127.0.0.3:18675]
 //> "six": Ok(()) [[::1]:18675]
-//> "DB": Err(NotFound) []
-//> "nowhere": Err(NotFound) []
+//> "DB": Ok(()) [127.0.0.2:18675, 127.0.0.3:18675]
+//> "mail": Err(NotFound) []
 //> "": Err(NotFound) []
 //> "127.0.0.9": Ok(()) [127.0.0.9:18675]
 //> "::2": Ok(()) [[::2]:18675]
