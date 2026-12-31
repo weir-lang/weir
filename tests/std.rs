@@ -1869,7 +1869,7 @@ struct Case<'p> {
 }
 
 /// The checks over the whole, by name.
-const WHOLE: [(&str, fn()); 26] = [
+const WHOLE: [(&str, fn()); 27] = [
     ("std_items_have_doc_comments", std_items_have_doc_comments),
     (
         "std_search_index_lands_on_its_pages",
