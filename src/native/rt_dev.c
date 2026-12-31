@@ -2238,7 +2238,7 @@ static uint32_t child_u32(const uint8_t *b) {
 /* Reads the `n` bytes at `b` into `*s`, whose `argv` the caller frees: 0, or EINVAL. */
 static int child_spec(uint8_t *b, size_t n, ChildSpec *s) {
   if (n < WEIR_DEV_SPEC_HEAD || (b[0] & ~WEIR_DEV_SPAWN_GROUP) || b[1] > WEIR_DEV_STREAM_BYTES ||
-      b[2] > WEIR_DEV_STREAM_PIPE || b[3] > WEIR_DEV_STREAM_PIPE)
+      b[2] > WEIR_DEV_STREAM_PIPE || (b[3] > WEIR_DEV_STREAM_PIPE && b[3] != WEIR_DEV_STREAM_OUTPUT))
     return EINVAL;
   size_t nargs = child_u32(b + 4), nvars = child_u32(b + 8), at = WEIR_DEV_SPEC_HEAD;
   /* Each string has its NUL at least. */
@@ -2497,9 +2497,11 @@ static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
       break;
     }
   }
+  /* The descriptor of its output twice, or this process's own output. */
+  if (b[3] == WEIR_DEV_STREAM_OUTPUT) s.streams[2] = s.streams[1] >= 0 ? s.streams[1] : 1;
   if (!err) err = child_clone(&s, c);
   for (int i = 0; i < 3; i++) {
-    if (s.streams[i] >= 0) close(s.streams[i]);
+    if (s.streams[i] >= 0 && b[1 + i] != WEIR_DEV_STREAM_OUTPUT) close(s.streams[i]);
   }
   free(spec.argv);
   if (!err && (err = child_watch(c, c->pidfd))) child_reap(c, child_signal(c, SIGKILL));

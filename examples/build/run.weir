@@ -1,0 +1,356 @@
+// Runs the commands of a plan, several at once, and records what they made.
+//
+// One task holds everything that is known; the others run a command each and hand back what came of
+// it. So nothing is shared but two channels and the signal that ends it all.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::command::{SIGTERM};
+use std::error::{ErrorKind};
+use std::fs::{Appender, Fs};
+use std::id::{BitSet, IdMap};
+use std::io::{Write};
+use std::path::{Path};
+use std::set::{HashSet};
+use std::string::{String};
+use std::sync::{Channel};
+use std::task::{Scope, Tasks};
+use std::time::{Duration};
+use depfile::{needs};
+use interrupts::{Interrupts};
+use manifest::{CONSOLE, EdgeId, Key, Manifest, NodeId};
+use plan::{Plan};
+use record::{Record};
+use screen::{Screen};
+use shell::{Job, Ran};
+use tree::{MISSING, Tree};
+
+pub struct How: copy {
+    pub jobs: usize = 1,
+    // The failures after which no more is started, 0 for no such number.
+    pub failures: usize = 1,
+    pub dry_run: Bool = false,
+    // Whether each command is shown, and why it runs.
+    pub verbose: Bool = false,
+    pub explain: Bool = false,
+}
+
+pub enum End: forget copy {
+    // All was up to date.
+    Nothing,
+    Built,
+    // How many commands failed.
+    Failed(usize),
+    // The signal.
+    Interrupted(u8),
+}
+
+// How often the task that waits for a command looks for a signal.
+const TICK: Duration = Duration::from_millis(50);
+
+// What a build needs beside tasks: files, somewhere to say what it does, a word of the user's.
+pub row Work =
+    Alloc {alloc: tail} portable,
+    Fs,
+    Interrupts portable,
+    Lock portable,
+    Panic portable,
+    Write portable;
+
+// Where the files are, and the log.
+pub struct Files: copy {
+    pub tree: &Tree,
+    pub log: &Appender,
+    pub log_path: &[u8],
+}
+
+// Where a build stands: the plan, the record and the files as one command after another ends.
+struct Build {
+    m: Manifest,
+    r: Record,
+    p: Plan,
+    how: How,
+    // When each command that runs was started, by the file system's clock.
+    running: IdMap<EdgeId, Int>,
+    // The directories that were made, or were there.
+    dirs: HashSet<Buf<u8>>,
+    // The inputs that a depfile named and that nobody lets the build look at.
+    unseen: BitSet<NodeId>,
+    failed: usize,
+}
+
+// Runs `p`, whose commands `run` runs, each in a task, and ends with every one of them ended. A
+// signal, or an error that leaves no point in going on, is put in `stop` for `run` to see. The `Err`
+// is a text for the user.
+pub fn build(
+    m: Manifest,
+    r: Record,
+    p: Plan,
+    how: How,
+    f: Files,
+    screen: &mut Screen,
+    stop: &Atomic<u8>,
+    run: fn(&Job) -> Ran portable,
+) -> Result<End, String> with Work, Tasks portable migrates cross inside(Alloc) {
+    let b = Build {
+        m,
+        r,
+        p,
+        how,
+        running: IdMap::new(),
+        dirs: HashSet::new(),
+        unseen: BitSet::new(),
+        failed: 0,
+    };
+    let workers = min(how.jobs, b.p.total);
+    if workers == 0 { return Ok(Built) };
+    // A command that ended always finds room, so a task never waits to say so.
+    let (todo, done) = (Channel::new(workers), Channel::new(workers));
+    let end = Ok(Built);
+    with Scope(open()) {
+        for _ in 0..workers {
+            fork(
+                || while let Some(job) = todo.recv() {
+                    let _ = done.send(run(&job));
+                },
+            )
+        };
+        end = b.drive(workers, f, screen, stop, &todo, &done);
+        if end.is_err() { stop.store(SIGTERM, Release) };
+        todo.close()
+    };
+    screen.end_line();
+    end
+}
+
+// Says what `p` would run, as if each command made its files anew.
+pub fn rehearse(m: &Manifest, r: &Record, p: Plan, how: How, screen: &mut Screen) with
+    Alloc,
+    Panic,
+    Write,
+{
+    while let Some(e) = p.next() {
+        if how.explain { explain(m, r, &p, e, screen) };
+        let times: Buf<Int> = Buf::new();
+        times.resize(m.outs(e).len(), Int::MAX);
+        p.leave(m, e);
+        p.made(m, r, e, &times);
+        show(m, &p, e, how, screen, false)
+    }
+    screen.end_line()
+}
+
+fn explain(m: &Manifest, r: &Record, p: &Plan, e: EdgeId, screen: &mut Screen) with
+    Alloc,
+    Panic,
+    Write,
+{
+    let room: Buf<u8> = Buf::new();
+    if let Some(why) = p.reason(m, r, e, &mut room) { screen.say(why.words(m).as_bytes()) }
+}
+
+// The line that says what `e` does.
+fn show(m: &Manifest, p: &Plan, e: EdgeId, how: How, screen: &mut Screen, lasting: Bool) with
+    Alloc,
+    Panic,
+    Write,
+{
+    let text = m.value(e, Description);
+    if how.verbose || text.is_empty() { text = m.value(e, Command) };
+    screen.step(p.done, p.total, &text, lasting || how.verbose)
+}
+
+impl Build {
+    fn drive(
+        &mut self,
+        workers: usize,
+        f: Files,
+        screen: &mut Screen,
+        stop: &Atomic<u8>,
+        todo: &Channel<Job>,
+        done: &Channel<Ran>,
+    ) -> Result<End, String> with Work, Tasks {
+        loop {
+            let going = stop.load(Relaxed) == 0
+                && screen.broken.is_none()
+                && (self.how.failures == 0 || self.failed < self.how.failures);
+            while going && self.running.len() < workers && let Some(e) = self.p.next() {
+                let job = self.start(e, f, screen)?;
+                let _ = todo.send(job);
+            }
+            if self.running.is_empty() { break };
+            if let Ok(ran) = done.recv_timeout(TICK) {
+                self.finish(ran, f, screen, stop.load(Relaxed) != 0)?
+            };
+            let signal = raised();
+            if signal != 0 && stop.load(Relaxed) == 0 { stop.store(signal, Release) }
+        }
+        if let Some(e) = screen.broken { return Err(String::from_fmt(f"standard output: {e}")) };
+        if let n = self.unseen.len() && 0 < n {
+            let files = if n == 1 { "file" } else { "files" };
+            screen.say(
+                String::from_fmt(
+                    f"not looked at from now on: {n} {files} outside of this directory (`--outside DIR` looks at those beneath DIR)",
+                ).as_bytes(),
+            )
+        };
+        let signal = stop.load(Relaxed);
+        Ok(
+            if signal != 0 {
+                Interrupted(signal)
+            } else if 0 < self.failed {
+                Failed(self.failed)
+            } else {
+                Built
+            },
+        )
+    }
+
+    // Has `e` ready to run: its directories made, the file of its arguments written, its start in the
+    // log. A build that is killed from here on makes its files again.
+    fn start(&mut self, e: EdgeId, f: Files, screen: &mut Screen) -> Result<Job, String> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+        Write portable,
+    {
+        if self.how.explain { explain(&self.m, &self.r, &self.p, e, screen) };
+        for &n in self.m.outs(e) {
+            let path = self.m.path(n);
+            let Some(dir) = Path::new(path).parent() else { continue };
+            let dir = dir.as_bytes();
+            if dir.is_empty() || self.dirs.contains_view(dir) { continue };
+            told(dir, f.tree.reach(dir, |top, name| top.create_dir_all(name)))?;
+            self.dirs.insert(dir.to_buf());
+        }
+        let args = self.m.value(e, Rspfile);
+        if !args.is_empty() {
+            let text = self.m.value(e, RspfileContent);
+            told(&args, f.tree.reach(&args, |dir, name| dir.write_all(name, &text)))?
+        };
+        self.r.begin(&self.m, self.m.outs(e));
+        told(f.log_path, self.r.flush(f.log))?;
+        self.running.insert(e, told(f.log_path, f.tree.time(f.log_path))?);
+        let console = self.m.pool_of(e) == CONSOLE;
+        if console || screen.is_terminal() && !self.how.verbose {
+            show(&self.m, &self.p, e, self.how, screen, console)
+        };
+        if console { screen.lend() };
+        Ok(Job { edge: e, text: self.m.value(e, Command), console })
+    }
+
+    fn finish(
+        &mut self,
+        ran: Ran,
+        f: Files,
+        screen: &mut Screen,
+        stopping: Bool,
+    ) -> Result<Unit, String> with Alloc portable, Fs, Panic portable, Write portable {
+        let Ran { edge: e, end, text, took } = ran;
+        let start = self.running.remove(e).expect("a command that was started");
+        self.p.leave(&self.m, e);
+        let console = self.m.pool_of(e) == CONSOLE;
+        if console { screen.take_back() };
+        let found: Result<Option<Buf<NodeId>>, String> = match end {
+            Ok(status) if status.success() => self.traced(e, f.tree),
+            Ok(status) => Err(String::from_fmt(&status)),
+            Err(why) => Err(String::from_fmt(f"sh: {why}")),
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(why) => {
+                if stopping { return self.undo(e, f.tree) };
+                self.failed += 1;
+                self.p.done += 1;
+                if !console { show(&self.m, &self.p, e, self.how, screen, false) };
+                let line = String::from_fmt(f"FAILED: {why}:");
+                for &n in self.m.outs(e) { line.push_fmt(f" {self.m.path(n)}") };
+                line.push('\n');
+                line.push_utf8_lossy(&self.m.value(e, Command));
+                screen.say(line.as_bytes());
+                screen.say(&text);
+                return Ok(())
+            },
+        };
+
+        let times: Buf<Int> = Buf::new();
+        // Of a command that may leave its files as they are, or that writes what it also reads (a
+        // build that writes its own build file), the record holds the time of the newest it wrote.
+        let late = self.m.is_set(e, Restat) || self.m.is_set(e, Generator);
+        let newest = start;
+        for &n in self.m.outs(e) {
+            let path = self.m.path(n);
+            let t = told(path, f.tree.time(path))?;
+            if t == self.p.time_before(n) { late = false };
+            newest = max(newest, t);
+            times.push(t)
+        }
+        let room: Buf<u8> = Buf::new();
+        let command = self.m.fingerprint(e, &mut room);
+        let millis = u64::try_from(took.as_millis()) ?? 0;
+        let time = if late { newest } else { start };
+        let inputs = match &found {
+            Some(all) => Some(&all[..]),
+            None => None,
+        };
+        self.r.end(&self.m, self.m.outs(e), command, time, millis, inputs);
+        told(f.log_path, self.r.flush(f.log))?;
+        self.p.made(&self.m, &self.r, e, &times);
+        let args = self.m.value(e, Rspfile);
+        if !args.is_empty() { told(&args, f.tree.reach(&args, |dir, name| dir.remove(name)))? };
+        if !console { show(&self.m, &self.p, e, self.how, screen, false) };
+        screen.say(&text);
+        Ok(())
+    }
+
+    // The inputs that the depfile of `e` names, `None` when it has none. A `deps = gcc` one is
+    // removed once it is read, since the log has what it says.
+    fn traced(&mut self, e: EdgeId, tree: &Tree) -> Result<Option<Buf<NodeId>>, String> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        let path = self.m.value(e, Depfile);
+        if path.is_empty() { return Ok(None) };
+        let found: Buf<NodeId> = Buf::new();
+        let text = match tree.reach(&path, |dir, name| dir.read_all(name)) {
+            Ok(t) => t,
+            Err(NotFound) => return Ok(Some(found)),
+            Err(why) => return Err(String::from_fmt(f"{path}: {why}")),
+        };
+        let name: Buf<u8> = Buf::new();
+        let read = needs(&text, |written| {
+            name.clear();
+            tree.put_local(&mut name, written);
+            let n = self.m.node(&name);
+            if !tree.holds(&name) {
+                self.unseen.insert(n);
+            };
+            found.push(n)
+        });
+        if read.is_none() { return Err(String::from_fmt(f"{path} is no depfile")) };
+        if self.m.is_set(e, Deps) { told(&path, tree.reach(&path, |dir, name| dir.remove(name)))? };
+        Ok(Some(found))
+    }
+
+    // Removes what an interrupted command wrote.
+    fn undo(&self, e: EdgeId, tree: &Tree) -> Result<Unit, String> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        for &n in self.m.outs(e) {
+            let path = self.m.path(n);
+            let t = told(path, tree.time(path))?;
+            if t == MISSING || t == self.p.time_before(n) { continue };
+            told(path, tree.reach(path, |dir, name| dir.remove(name)))?
+        }
+        Ok(())
+    }
+}
+
+// `r`, its error as the user reads it.
+pub fn told<T: owned + linear>(path: &[u8], r: Result<T, ErrorKind>) -> Result<T, String> with
+    Alloc,
+{
+    r.map_err(|e| String::from_fmt(f"{path}: {e}"))
+}

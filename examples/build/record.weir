@@ -1,0 +1,343 @@
+// What earlier runs did, in the file `.build_log`: for each file made, the command that made it,
+// when that began, how long it took, and the files that its depfile named.
+//
+// The log is only added to, a record at a time, so a run that is killed loses nothing but its last
+// record, and that is told by its checksum. A command's start is recorded too, and unsays what is
+// known of its files: what a failed, killed or interrupted command left is made again, however new
+// it looks.
+use std::buf::{Buf};
+use std::default::{take};
+use std::error::{ErrorKind};
+use std::fs::{Appender, Dir, Fs};
+use std::hash::{crc32c};
+use std::id::{IdMap};
+use std::memfs::{MemFs, root};
+use std::string::{append_fmt};
+use std::test::{assert, assert_eq, assert_ok};
+use std::wire::{Cursor, put_u64_le, put_u8, put_varint, put_zigzag};
+use manifest::{Manifest, NodeId};
+use tree::{Place, Tree};
+
+const HEADER: &[u8] = b"weir build log 1\n";
+
+// The kinds of record: a file's name, which later records call by its place among the names; the
+// files a command is about to make; those it made.
+const NAME: u8 = 1;
+const BEGUN: u8 = 2;
+const MADE: u8 = 3;
+
+// A record's length and checksum come before it.
+const FRAME: usize = 8;
+
+// A log is written anew once it is this many times what it says, and not a small one.
+const SLACK: usize = 3;
+const SMALL: usize = 1 << 16;
+
+// How a file was made.
+pub struct Made: forget copy {
+    // `Manifest::fingerprint` of the command.
+    pub command: u64,
+    // The time, by the file system's clock, of which it holds what its inputs were.
+    pub time: Int,
+    pub millis: u64,
+    // Whether a depfile named inputs, and those, of `Record::found`.
+    pub traced: Bool,
+    lo: usize,
+    hi: usize,
+}
+
+pub struct Record {
+    made: IdMap<NodeId, Made>,
+    found: Buf<NodeId>,
+    // The numbers by which the log calls the files.
+    numbers: IdMap<NodeId, u64>,
+    // The records not yet written.
+    new: Buf<u8>,
+    // Whether the log is damaged, or mostly out of date.
+    worn: Bool,
+}
+
+fn put_record(out: &mut Buf<u8>, kind: u8, body: fn(&mut Buf<u8>)) with Alloc, Panic {
+    let at = out.len();
+    out.resize(at + FRAME, 0);
+    out.push(kind);
+    body(out);
+    let len = u32::try_from(out.len() - at - FRAME).expect("a record under 4 GiB");
+    let sum = crc32c(0, &out[at + FRAME..]);
+    store_le(&mut out[at..], 0, len);
+    store_le(&mut out[at..], 4, sum)
+}
+
+impl Record {
+    pub fn new() -> Record with Alloc {
+        Record {
+            made: IdMap::new(),
+            found: Buf::new(),
+            numbers: IdMap::new(),
+            new: Buf::new(),
+            worn: false,
+        }
+    }
+
+    // What the log at `path` says of the files of `m`, which gains those it does not know. A log that
+    // is damaged is read as far as it is good.
+    pub fn load(m: &mut Manifest, dir: &Dir, path: &[u8]) -> Result<Record, ErrorKind> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        let text = match dir.read_all(path) {
+            Ok(t) => t,
+            Err(NotFound) => Buf::new(),
+            Err(e) => return Err(e),
+        };
+        let r = Record::new();
+        let good = r.read(m, &text);
+        let live = r.found.len() + 32 * r.made.len();
+        r.worn = good < text.len() || text.is_empty() || SMALL < good && live * SLACK < good;
+        Ok(r)
+    }
+
+    // Writes the log at `path` anew where it is not fit to be added to.
+    pub fn renew(&mut self, m: &Manifest, dir: &Dir, path: &[u8]) -> Result<Unit, ErrorKind> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        if !self.worn { return Ok(()) };
+        self.put_all(m);
+        dir.write_atomic(path, &self.new)?;
+        self.new.clear();
+        Ok(())
+    }
+
+    // Takes in the records of `text`, and answers where the good ones end.
+    fn read(&mut self, m: &mut Manifest, text: &[u8]) -> usize with Alloc, Panic {
+        let Some(rest) = text.strip_prefix(HEADER) else { return 0 };
+        let c = Cursor::new(rest);
+        let names: Buf<NodeId> = Buf::new();
+        loop {
+            let good = HEADER.len() + c.position();
+            let len = c.get_u32_le() ?? return good;
+            let sum = c.get_u32_le() ?? return good;
+            let body = c.take(usize::from(len)) ?? return good;
+            if crc32c(0, body) != sum || self.take_in(m, body, &mut names).is_none() { return good }
+        }
+    }
+
+    fn take_in(
+        &mut self,
+        m: &mut Manifest,
+        body: &[u8],
+        names: &mut Buf<NodeId>,
+    ) -> Option<Unit> with Alloc, Panic {
+        let c = Cursor::new(body);
+        let kind = c.get_u8()?;
+        if kind == NAME {
+            let n = m.node(c.rest());
+            self.numbers.insert(n, u64::from(names.len()));
+            names.push(n);
+            return Some(())
+        };
+        let count = c.get_varint().ok()?;
+        let outs = c;
+        for _ in 0..count {
+            names.as_slice().get(usize::try_from(c.get_varint().ok()?)?)?;
+        }
+        let made = if kind == MADE {
+            let (command, time) = (c.get_u64_le()?, Int::from(c.get_zigzag().ok()?));
+            let (millis, traced) = (c.get_varint().ok()?, c.get_u8()? != 0);
+            let lo = self.found.len();
+            while !c.is_empty() {
+                let i = usize::try_from(c.get_varint().ok()?)?;
+                self.found.push(*names.as_slice().get(i)?)
+            };
+            Some(Made { command, time, millis, traced, lo, hi: self.found.len() })
+        } else {
+            None
+        };
+        for _ in 0..count {
+            let n = names[usize::try_from(outs.get_varint().ok()?)?];
+            match made {
+                Some(made) => {
+                    self.made.insert(n, made);
+                },
+                None => {
+                    self.made.remove(n);
+                },
+            }
+        };
+        Some(())
+    }
+
+    pub fn made(&self, n: NodeId) -> Option<Made> {
+        self.made.get(n).copied()
+    }
+
+    // The inputs that a depfile named as `made` was.
+    pub fn found(&self, made: Made) -> &[NodeId] with Panic {
+        &self.found[made.lo..made.hi]
+    }
+
+    fn number(&mut self, m: &Manifest, n: NodeId) -> u64 with Alloc, Panic {
+        if let Some(&k) = self.numbers.get(n) { return k };
+        put_record(&mut self.new, NAME, |out| out.extend_from_slice(m.path(n)));
+        let k = u64::from(self.numbers.len());
+        self.numbers.insert(n, k);
+        k
+    }
+
+    // The files `all` as a record writes them, each named by a record before it.
+    fn put_files(&mut self, m: &Manifest, all: &[NodeId]) -> Buf<u8> with Alloc, Panic {
+        let out: Buf<u8> = Buf::new();
+        for &n in all { put_varint(&mut out, self.number(m, n)) };
+        out
+    }
+
+    // The files `outs` are about to be made: nothing is known of them until `end`.
+    pub fn begin(&mut self, m: &Manifest, outs: &[NodeId]) with Alloc, Panic {
+        let files = self.put_files(m, outs);
+        put_record(&mut self.new, BEGUN, |out| {
+            put_varint(out, u64::from(outs.len()));
+            out.extend_from_slice(&files)
+        });
+        for &n in outs {
+            self.made.remove(n);
+        }
+    }
+
+    // The files `outs` were made, `found` the inputs that the command named, if it was to name them.
+    pub fn end(
+        &mut self,
+        m: &Manifest,
+        outs: &[NodeId],
+        command: u64,
+        time: Int,
+        millis: u64,
+        found: Option<&[NodeId]>,
+    ) with Alloc, Panic {
+        let files = self.put_files(m, outs);
+        let named = self.put_files(m, found ?? &[]);
+        put_record(&mut self.new, MADE, |out| {
+            put_varint(out, u64::from(outs.len()));
+            out.extend_from_slice(&files);
+            put_u64_le(out, command);
+            put_zigzag(out, time.wrap::<i64>());
+            put_varint(out, millis);
+            put_u8(out, if found.is_some() { 1 } else { 0 });
+            out.extend_from_slice(&named)
+        });
+        let lo = self.found.len();
+        self.found.extend_from_slice(found ?? &[]);
+        let made = Made {
+            command,
+            time,
+            millis,
+            traced: found.is_some(),
+            lo,
+            hi: self.found.len(),
+        };
+        for &n in outs {
+            self.made.insert(n, made);
+        }
+    }
+
+    // Writes the records that are not yet in the log.
+    pub fn flush(&mut self, file: &Appender) -> Result<Unit, ErrorKind> with Free portable, Fs {
+        file.write_all(&self.new)?;
+        self.new.clear();
+        Ok(())
+    }
+
+    // Makes `new` a whole log of what is known.
+    fn put_all(&mut self, m: &Manifest) with Alloc, Panic {
+        let old = replace(self, Record::new());
+        self.new.extend_from_slice(HEADER);
+        for (n, &made) in old.made.iter() {
+            let found = if made.traced { Some(old.found(made)) } else { None };
+            self.end(m, &[n], made.command, made.time, made.millis, found)
+        }
+    }
+}
+
+// A build of three files, and a log that says how two were made, `b` twice.
+fn sample() -> (Manifest, Buf<u8>) with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"build.ninja", b"build a: phony\nbuild b: phony\nbuild c: phony\n").expect(
+        "a file",
+    );
+    let tree = Tree::new(Place { dir, name: Buf::new() }, None);
+    let m = assert_ok(Manifest::load(&tree, b"build.ninja").map_err(|_| "no build file"));
+    let r = Record::new();
+    r.put_all(&m);
+    let (a, b, c, h) = (m.node(b"a"), m.node(b"b"), m.node(b"c"), m.node(b"inc/h.h"));
+    r.begin(&m, &[a, b]);
+    r.end(&m, &[a, b], 7, 1_000_000_007, 12, None);
+    r.begin(&m, &[b]);
+    r.end(&m, &[b], 8, 1_000_000_009, 0, Some(&[h, a]));
+    r.begin(&m, &[c]);
+    (m, take(&mut r.new))
+}
+
+// What the whole of `sample`'s log says, and what it did after each of its records.
+const WHOLE: &[u8] = b"a 7 1000000007 12 false\nb 8 1000000009 0 true inc/h.h a\n";
+const BEFORE: [&[u8]; 3] = [
+    b"a 7 1000000007 12 false\nb 7 1000000007 12 false\n",
+    b"a 7 1000000007 12 false\n",
+    b"",
+];
+
+fn says_a_record(m: &mut Manifest, text: &[u8]) with Alloc, Panic {
+    let (good, said) = told(m, text);
+    assert(good <= text.len(), "good past its end");
+    assert(&said[..] == WHOLE || BEFORE.iter().any(|k| *k == &said[..]), "what no record says")
+}
+
+fn told(m: &mut Manifest, text: &[u8]) -> (usize, Buf<u8>) with Alloc, Panic {
+    let r = Record::new();
+    let good = r.read(m, text);
+    let out: Buf<u8> = Buf::new();
+    for name in [b"a", b"b", b"c"] {
+        let Some(made) = r.made(m.node(name)) else { continue };
+        append_fmt(&mut out, f"{name} {made.command} {made.time} {made.millis} {made.traced}");
+        for &n in r.found(made) { append_fmt(&mut out, f" {m.path(n)}") };
+        out.push(b'\n')
+    }
+    (good, out)
+}
+
+#[test]
+fn a_log_that_was_cut_is_read_as_far_as_it_is_good() with Alloc, Loopback, Panic {
+    let (m, log) = sample();
+    for n in (0..log.len()).iter().step_by(3) { says_a_record(&mut m, &log[..n]) };
+    let (good, text) = told(&mut m, &log);
+    assert_eq(good, log.len());
+    assert_eq(&text[..], WHOLE)
+}
+
+#[test]
+fn a_damaged_log_is_read_as_far_as_it_is_good() with Alloc, Loopback, Panic {
+    let (m, log) = sample();
+    for n in (0..log.len()).iter().step_by(5) {
+        log[n] ^= 0x10;
+        says_a_record(&mut m, &log);
+        log[n] ^= 0x10
+    }
+}
+
+#[test]
+fn a_worn_log_is_written_anew() with Alloc, Loopback, Panic {
+    let (m, log) = sample();
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    log.extend_from_slice(b"\x05half a record");
+    dir.write_all(b"log", &log).expect("a log");
+    let r = Record::load(&mut m, &dir, b"log").expect("the log read");
+    r.renew(&m, &dir, b"log").expect("the log written");
+    let short = dir.read_all(b"log").expect("the log read");
+    assert(short.len() < log.len(), "a shorter log");
+    let (good, text) = told(&mut m, &short);
+    assert_eq(good, short.len());
+    assert_eq(&text[..], WHOLE)
+}

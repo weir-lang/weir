@@ -6,6 +6,39 @@
 //! [`MemTree`] adds one op to `Fs`, `root_errno()`, which [`root`] answers as the tree's root
 //! directory, a [`std::fs::Dir`]. Only the code that installs `MemFs` holds `MemTree`; the code
 //! it calls `with Fs` reaches only the directories it is handed, as under `std::fs`'s executors.
+//!
+//! A file's times are the device's clock at the write. A test's own clock, [`std::sim::SimClock`] or that
+//! of [`std::sim::world`] and [`std::sim::net_world`], does not move it, so under them all files are of
+//! one age. A test of code that compares [`std::fs::Metadata::modified`] has the device wait between
+//! two writes, which takes no time in a simulated run and a millisecond of a real one:
+//!
+//! ```weir
+//! use std::error::{ErrorKind};
+//! use std::fs::{Dir, Fs};
+//! use std::memfs::{MemFs, root};
+//! use std::time::{BlockingClock, Duration, sleep};
+//!
+//! fn age() with Sys {
+//!     with BlockingClock;
+//!     sleep(Duration::MILLISECOND)
+//! }
+//!
+//! fn is_stale(dir: &Dir, made: &[u8], from: &[u8]) -> Result<Bool, ErrorKind> with Fs {
+//!     Ok(dir.metadata(made)?.modified()? < dir.metadata(from)?.modified()?)
+//! }
+//!
+//! fn main() -> Bool with Alloc, Loopback, Panic, Sys {
+//!     with MemFs(slots());
+//!     let dir = root().expect("a root");
+//!     dir.write_all(b"a.o", b"").expect("a.o written");
+//!     age();
+//!     dir.write_all(b"a.c", b"").expect("a.c written");
+//!     is_stale(&dir, b"a.o", b"a.c").expect("both there")
+//! }
+//!
+//! //> outcome: value true
+//! //> trace:
+//! ```
 use fs::{Fs, Dir};
 use error::{ErrorKind, kinded};
 use device::{op_close, op_cwd, op_fstat, op_linkat, op_list, op_lock, op_mkdirat, op_openat, op_read_at, op_readlinkat, op_removeat, op_renameat, op_set_size, op_size, op_statat, op_symlinkat, op_sync, op_write_at};
