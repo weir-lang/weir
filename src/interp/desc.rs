@@ -203,8 +203,8 @@ pub(super) enum Desc {
         node: usize,
         failed: bool,
     },
-    /// A directory of the host's file system, its path beneath the run's working directory.
-    HostDir(std::path::PathBuf),
+    /// A directory of the host's file system, held open: what becomes of its name is nothing to it.
+    HostDir(files::HeldDir),
     Closed,
 }
 

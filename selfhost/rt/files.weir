@@ -12,9 +12,9 @@ use rt::maps::{Leases, Memory, hold, let_go};
 use rt::op::{CLOSE, CWD, FSTAT, LINKAT, LIST, LOCK, MKDIRAT, OPENAT, Op, PREOPEN, READLINKAT, READ_AT, REMOVEAT};
 use rt::op::{RENAMEAT, RESOLVE, SET_SIZE, SIZE, STATAT, SYMLINKAT, SYNC, WRITE_AT};
 use rt::paths::{APPEND, BADF, CLOEXEC, CREAT, EXCL, Errno, FOLDER, Files, HERE, INTR, INVAL, ISDIR};
-use rt::paths::{KEEP_SIZE, LOCK_EXCLUSIVE, LOCK_SHARED, Moment, NOCTTY, NODEV, NOENT, NONBLOCK, NOSYS, Name};
+use rt::paths::{KEEP_SIZE, LOCK_EXCLUSIVE, LOCK_SHARED, Moment, NOCTTY, NODEV, NOENT, NONBLOCK, NOSYS, Name, PERM};
 use rt::paths::{Opened, PATH, Path, RANGE, RDWR, REMOVEDIR, SOCKET, SPIPE, Stat, TRUNC, UNLOCK, WRONLY};
-use rt::paths::{directory, failure, nofollow};
+use rt::paths::{XDEV, directory, failure, nofollow};
 use rt::sys::{At, bytes, bytes_mut, halt};
 
 // The device's own, which counts what it closes.
@@ -158,8 +158,17 @@ fn name_again(op: &Op) -> Result<Unit, Errno> with Alloc, Files {
     } else {
         (from_.parent(op.fd.wrap())?, from_.last())
     };
-    let b = to.parent(op.fd.wrap())?;
-    linkat(a.fd, name, b.fd, to.last())
+    let b = match to.parent(op.fd.wrap()) {
+        Ok(b) => b,
+        // A name that is not there is told before a second path that leads nowhere.
+        Err(e) => return Err(Stat::at(a.fd, name).err() ?? e),
+    };
+    match linkat(a.fd, name, b.fd, to.last()) {
+        // Landlock refuses a link between two directories so, before the file system says EPERM.
+        Err(XDEV) if from_.is_slashed()
+            && Stat::of(a.fd)?.device() == Stat::of(b.fd)?.device() => Err(PERM),
+        r => r,
+    }
 }
 
 // The target is judged as a path is, and never looked up.
