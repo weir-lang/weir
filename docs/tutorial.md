@@ -4361,7 +4361,7 @@ In a package, a foreign effect's externs and handlers usually live in a dependen
 
 A server is one program with two runtimes underneath it. This lesson runs one HTTP server on two: a blocking runtime, where a connection holds an OS thread and each operation is a system call, and an evented one, where a connection is a task frame that suspends while the kernel works. The server's source is the same in both. Only the handler of one effect changes, and std has both: `std::net::Blocking` and `std::net::Evented`.
 
-The library, `http.weir`, serves a connection with `serve(s)` and accepts connections with `acceptor(l, left)`: while an admission is left in the counter `left`, it takes the next connection on the listener `l` and moves it into a task of its own, which serves it. A failed accept does not stop the acceptor: `accept_retrying` tries again, at once when the queued connection itself failed (`ConnectionAborted`), and otherwise after a wait that doubles from 5 ms to 1 s. `TooManyOpenFiles` (`EMFILE`) is the usual case, when a flood of idle connections has used up the process's descriptors, and the server takes the next connection once some close. Neither knows about threads or event loops: they perform std's `Net` and nothing else.
+The library, `http.weir`, serves a connection with `serve(s)` and accepts connections with `acceptor(l, left)`: while an admission is left in the counter `left`, it takes the next connection on the listener `l` and moves it into a task of its own, which serves it. A failed accept does not stop the acceptor: std's `l.accept_retrying(until)` tries again, at once when the queued connection itself failed (`ConnectionAborted`), and otherwise after a wait that doubles from 5 ms to 1 s; it answers an error only when the listener is shut down or the executor stops. `TooManyOpenFiles` (`EMFILE`) is the usual case, when a flood of idle connections has used up the process's descriptors, and the server takes the next connection once some close. Neither knows about threads or event loops: they perform std's `Net` and nothing else.
 
 | method (op) | kind | what it does |
 |---|---|---|
@@ -4374,7 +4374,7 @@ The library, `http.weir`, serves a connection with `serve(s)` and accepts connec
 | a `Listener`'s or `Socket`'s drop, or `s.close()` (`close_errno`) | `linear` | closes the descriptor, its answer dropped by the drop and answered by `close` (`Net` includes `std::fs::Fs`, whose `close_errno` closes every descriptor, so each asks only `Fs`) |
 | `Socket::connect(addr: SocketAddr, until) -> Result<Socket, ErrorKind>` (`connect_errno`) | `once` | opens a connection (the demo's clients) |
 | `spawn(f: held fn())` | `tail` | starts a task (`Net` includes `std::task::Tasks`) |
-| `sleep(d: Int)` | `once` | waits `d` nanoseconds (`Tasks` includes `std::time::Clock`; the acceptor's back-off) |
+| `sleep(d: Int)` | `once` | waits `d` nanoseconds (`Tasks` includes `std::time::Clock`; `accept_retrying`'s back-off) |
 | `now() -> Int` | `tail` | the monotonic clock in nanoseconds (`Clock`; both executors read it with `sys_run(op_now())`) |
 | `Dir`, `Reader` and `Writer`'s methods (`open_errno`, `read_at_errno`, `write_at_errno`, `sync_errno`, `size_errno`, `mkdir_errno`, `remove_errno`, `rename_errno`, `list_errno`) | `once` | lesson 24's file handles (`Net` includes `std::fs::Fs`): a server reads and writes files on the executor that serves its sockets |
 
@@ -4397,7 +4397,9 @@ The listener is a value the program holds, not part of the executor, so one exec
 //
 // Limits: a request head must end within HEAD_MAX bytes (a longer one gets
 // 400); GET /len/<n> answers n bytes of `x` for n <= BODY_MAX and 404 above
-// that; any method is routed by path.
+// that; any method is routed by path. There is no limit on time, so a client
+// that sends half a head holds its connection: `examples/deadlines.weir` is a
+// server that sets one, at the price of a clock read and a timer a request.
 
 use std::net::{Listener, Net, Socket};
 use std::scan;
@@ -4407,11 +4409,6 @@ pub const BODY_MAX: usize = 4096;
 
 // A reply: its status line and headers, then a body of at most BODY_MAX bytes.
 pub const REPLY_MAX: usize = BODY_MAX + 256;
-
-// The wait after a failed accept the queued connection did not cause, in ns:
-// BACKOFF_MIN, doubled on each failure in a row up to BACKOFF_MAX.
-const BACKOFF_MIN: Int = 5000000;
-const BACKOFF_MAX: Int = 1000000000;
 
 // What a well-formed request asks for.
 enum Route: copy {
@@ -4656,33 +4653,6 @@ handler ConnPanic: shared for Panic {
     }
 }
 
-// The next connection on l. A failed accept is retried, so the server outlives
-// any number of them: at once when the queued connection failed, and otherwise
-// (out of descriptors, `TooManyOpenFiles` or `ENFILE`, or `OutOfMemory`) after
-// a back-off, so the acceptor neither spins nor stops while connections close.
-fn accept_retrying(l: &Listener) -> Socket with Net {
-    let wait = 0;
-    loop {
-        match l.accept(None) {
-            Ok(c) => break c,
-            // The queued connection's own failure: it was aborted or reset before
-            // it was taken (or `EPROTO`, 71, which has no kind of its own), so the
-            // next one may already wait.
-            Err(ConnectionAborted | ConnectionReset | Uncategorized(71)) => (),
-            Err(_) => {
-                wait = if wait == 0 {
-                    BACKOFF_MIN
-                } else if wait *% 2 > BACKOFF_MAX {
-                    BACKOFF_MAX
-                } else {
-                    wait *% 2
-                };
-                sleep(wait)
-            },
-        }
-    }
-}
-
 // The acceptor: while an admission is left in `left`, accepts a connection on
 // l and moves it into a task of its own, which serves it under ConnPanic (if
 // that task is cancelled before it starts, its `Socket` closes as the `move`
@@ -4690,7 +4660,7 @@ fn accept_retrying(l: &Listener) -> Socket with Net {
 // task: a task the acceptor spawned could not borrow `l` itself.
 pub fn acceptor(l: &Listener, left: &Atomic<Int>) with Net {
     while left.fetch_sub(1, AcqRel) > 0 {
-        let s = accept_retrying(l);
+        let Ok(s) = l.accept_retrying(None) else { return };
         spawn(move(s) || { with ConnPanic { serve(s) } })
     }
 }

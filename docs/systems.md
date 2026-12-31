@@ -938,7 +938,7 @@ fn acceptor[ex: Net portable migrates cross]() -> Unit {
 }
 ```
 
-This acceptor ends its chain at the first failed accept, which suits a closed fixture. A server that serves forever must retry instead, or one `EMFILE` stops it for good: `examples/http/http.weir`'s `accept_retrying` keeps its admission and accepts again, at once after `ECONNABORTED`, `ECONNRESET` or `EPROTO` (the queued connection failed) and otherwise after a `sleep` that doubles from 5 ms to 1 s (decision 563).
+This acceptor ends its chain at the first failed accept, which suits a closed fixture. A server that serves forever must retry instead, or one `EMFILE` stops it for good: std's `Listener::accept_retrying` accepts again, at once after `ECONNABORTED`, `ECONNRESET` or `EPROTO` (the queued connection failed) and otherwise after a `sleep` that doubles from 5 ms to 1 s (decision 563).
 
 The successor closure is passed to `spawn`, whose parameter is `held` (R-Held clause 1), so it takes no callback pin (R-Migrate clause 8) and is not a frame edge out of the clause (R-FrameAlloc clause 5). A `held` argument is not run in the clause; the successor runs as its own task on the executor's table.
 

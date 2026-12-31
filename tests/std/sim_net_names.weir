@@ -3,9 +3,10 @@
 use std::buf::{Buf};
 use std::ip::{SocketAddr};
 use std::net::{Listener, Net, Socket, resolve};
-use std::sim::{Draws, Network, net_world};
+use std::sim::{Draws, Network, net_world, node};
 use std::string::{println};
 use std::test::{assert, assert_eq};
+use std::time::{Duration, Instant, sleep};
 
 const PORT: u16 = 18675;
 
@@ -50,6 +51,58 @@ fn many_addresses() with Alloc, Loopback, Panic {
             assert_eq(addrs[usize::from(i) + 1], SocketAddr::v4(127, 0, 1, i, PORT))
         }
     })
+}
+
+// The first of a name's two addresses is behind a cut link, and answers nothing: it takes half of
+// the client's second, and the other takes the connection.
+#[test]
+fn a_silent_address_leaves_the_next_its_share() with Alloc, Loopback, Panic {
+    let (second, whole) = (atomic(0), atomic(0));
+    for seed in 0..8 {
+        let cut = Duration::MINUTE.as_nanos();
+        let net = Network { fail: 30, short: 0, latency: 0, cut, hosts: HOSTS };
+        net_world(0, Draws::Seed(seed), net, || {
+            let there = SocketAddr::v4(127, 0, 0, 3, PORT);
+            spawn(|| {
+                let _ = node(|| {
+                    let _l = Listener::bind(there, 64);
+                    sleep(Duration::MINUTE)
+                });
+            });
+            // Its own connects are what the link is cut at, so it is the one cut off.
+            spawn(|| {
+                let _ = node(|| {
+                    let _l = Listener::bind(SocketAddr::v4(127, 0, 0, 2, PORT), 64);
+                    for _ in 0..3 {
+                        let _ = Socket::connect(
+                            there,
+                            Some(Instant::after(Duration::from_nanos(9))),
+                        );
+                    };
+                    sleep(Duration::MINUTE)
+                });
+            });
+            sleep(Duration::from_millis(1));
+            spawn(|| {
+                let _ = node(|| {
+                    let start = Instant::now();
+                    let until = Some(Instant::after(Duration::SECOND));
+                    let r = Socket::connect_host(b"db", PORT, until);
+                    let took = start.elapsed();
+                    if r.is_ok() && took == Duration::from_millis(500) {
+                        let _ = second.fetch_add(1, SeqCst);
+                    };
+                    if took > Duration::SECOND {
+                        let _ = whole.fetch_add(1, SeqCst);
+                    }
+                });
+            });
+            sleep(Duration::from_secs(3));
+            stop()
+        })
+    };
+    assert(second.load(SeqCst) > 0, "the second address was never reached");
+    assert_eq(whole.load(SeqCst), 0)
 }
 
 //> "db": Ok(()) [127.0.0.2:18675, 127.0.0.3:18675]

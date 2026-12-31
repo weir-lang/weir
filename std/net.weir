@@ -76,7 +76,7 @@
 //! A bare `with Net` is `Net portable migrates cross`, the bound under which a function runs
 //! under either executor and under the simulated world; a written bound replaces it.
 use task::{Tasks, threads_of};
-use time::{Duration, Instant};
+use time::{Duration, Instant, sleep};
 use fs::{Fs};
 use error::{ErrorKind, kinded, kinded_count};
 use cmp::{Eq, DeriveEq};
@@ -106,8 +106,10 @@ fn instant(until: Option<Instant>) -> Int {
 /// reaches the listener bound to its address, or to [`SocketAddr::any`] when the address is a
 /// loopback one, and is refused (`ConnectionRefused`) when there is none, whatever the address. A
 /// listener may bind any address there; on a real host one the host does not have is
-/// `AddrNotAvailable`. A simulated connection holds whatever is sent, so a `send` there never
-/// waits and never meets a deadline: a peer that stops reading shows only on a real device.
+/// `AddrNotAvailable`. Two more differ: a connection holds whatever is sent, so a `send` waits
+/// only as long as `Network`'s `latency` and `cut` make it, and a peer that stops reading shows
+/// only on a real device; and a `connect` to a listener whose backlog is full is
+/// `ConnectionRefused`, where Linux has it wait for room.
 pub effect Net : Tasks + Fs default portable migrates cross {
     /// [`Listener::bind`], and [`Listener::bind_shared`] when `flags` is `SHARE_PORT`.
     once fn listen_errno(addr: &[u8], backlog: Int, flags: Int) -> Result<Fd, Int>;
@@ -200,10 +202,7 @@ impl Shutdown {
 ///
 /// // Accepts until the world stops.
 /// fn serve(l: &Listener) with Net {
-///     loop {
-///         let Ok(s) = l.accept(None) else { break };
-///         spawn(move(s) || echo(s))
-///     }
+///     while let Ok(s) = l.accept_retrying(None) { spawn(move(s) || echo(s)) }
 /// }
 ///
 /// fn main() -> usize with Alloc, Loopback, Panic {
@@ -235,15 +234,18 @@ impl Listener {
     /// [`Listener::local_addr`] reads back: a test's server that needs no fixed port
     /// (`Listener::bind(SocketAddr::loopback(0), 16)`). A listener on an IPv6 address takes IPv6
     /// connections alone, whatever the host's settings: a server of both families binds `0.0.0.0`
-    /// and `[::]` and accepts from each in a task of its own.
+    /// and `[::]` and accepts from each in a task of its own. `InvalidInput` for a `backlog`
+    /// below 1 and for an IPv4-mapped address, whose connections are the IPv4 address's.
     pub fn bind(addr: SocketAddr, backlog: Int) -> Result<Listener, ErrorKind> with Net {
         Ok(Listener { fd: kinded(listen_errno(&addr.to_record(), backlog, 0))? })
     }
 
     /// As [`Listener::bind`], with an address that other listeners bound so may have too
     /// (`SO_REUSEPORT`): the kernel spreads the connections over them, one listener to a process
-    /// or a thread, and a new process may listen before the old one stops. All must be bound this
-    /// way, by one user.
+    /// or a thread. All must be bound this way, by one user. A new process may so listen before
+    /// the old one stops, but not without loss: each waiting connection belongs to one listener,
+    /// and those not yet accepted are reset when it closes. To lose fewer, the old one accepts
+    /// what waits (`accept` with an instant that has passed, until `TimedOut`) before it closes.
     pub fn bind_shared(addr: SocketAddr, backlog: Int) -> Result<Listener, ErrorKind> with Net {
         Ok(Listener { fd: kinded(listen_errno(&addr.to_record(), backlog, SHARE_PORT))? })
     }
@@ -252,6 +254,43 @@ impl Listener {
     /// waits for the next `accept`.
     pub fn accept(&self, until: Option<Instant>) -> Result<Socket, ErrorKind> with Net {
         Ok(Socket { fd: kinded(accept_errno(&self.fd, instant(until)))? })
+    }
+
+    /// The next connection, whatever fails meanwhile: what a server's loop calls, `while let
+    /// Ok(s) = l.accept_retrying(None) { … }`, where a loop over [`Listener::accept`] ends, and
+    /// the server with it, the first time it is out of descriptors or a client hangs up early.
+    /// A connection that failed while it waited is passed over at once. Any other failure (no
+    /// descriptor, no memory) is tried again after 5 ms, then twice as long each time up to a
+    /// second, while connections close and make room; those that wait stay queued.
+    ///
+    /// `Err` ends the loop: `InvalidInput` once the listener was shut down
+    /// ([`Listener::shutdown`]), `Cancelled` when the executor stops, `BadDescriptor` where this
+    /// is no listener, and what the last try answered once it is `until` (`TimedOut` when that
+    /// was a wait).
+    pub fn accept_retrying(&self, until: Option<Instant>) -> Result<Socket, ErrorKind> with Net {
+        let pause = Duration::from_millis(5);
+        loop {
+            let e = match self.accept(until) {
+                Ok(s) => return Ok(s),
+                Err(e) => e,
+            };
+            match e {
+                // 88: `ENOTSOCK`.
+                InvalidInput | Cancelled | BadDescriptor | Uncategorized(88) => return Err(e),
+                TimedOut if until.is_some() => return Err(e),
+                // The waiting connection's own end, and it is gone from the queue (71: `EPROTO`).
+                ConnectionAborted | ConnectionReset | Uncategorized(71) => continue,
+                _ => (),
+            };
+            let nap = pause;
+            if let Some(t) = until {
+                let Some(left) = t.left() else { return Err(e) };
+                if left < nap { nap = left }
+            };
+            sleep(nap);
+            pause = pause.saturating_mul(2);
+            if pause > Duration::SECOND { pause = Duration::SECOND }
+        }
     }
 
     /// The address the listener is bound to, its port the one the system picked when it was
@@ -313,30 +352,49 @@ pub struct Socket {
 impl Socket {
     /// A connection to the listener at `addr`, made by `until` or not at all. With `None` a host
     /// that answers nothing is given up by the system, after some two minutes on Linux
-    /// (`TimedOut` too). [`Socket::connect_host`] takes a name.
+    /// (`TimedOut` too). An IPv4-mapped address is the IPv4 one in it. [`Socket::connect_host`]
+    /// takes a name.
     pub fn connect(addr: SocketAddr, until: Option<Instant>) -> Result<Socket, ErrorKind> with Net {
+        addr.ip = addr.ip.to_canonical();
         Ok(Socket { fd: kinded(connect_errno(&addr.to_record(), instant(until)))? })
     }
 
     /// A connection to `port` of the host `name`, a name or an address in text: each address
-    /// [`resolve`] answers is tried in turn until one takes the connection, all of them by
-    /// `until`, and the last one's error is the answer (Rust's `TcpStream::connect` of a
-    /// `(name, port)`). The system's resolver cannot be interrupted, so the lookup itself may
-    /// outlast `until`; nothing is tried after it.
+    /// [`resolve`] answers is tried in turn until one takes the connection, and the last one's
+    /// error is the answer (Rust's `TcpStream::connect` of a `(name, port)`). Each may take the
+    /// time left divided by the addresses left, so one that answers nothing, as an IPv6 address
+    /// behind a broken route, leaves the next its share. With `None` it takes the system's two
+    /// minutes.
+    ///
+    /// The system's resolver cannot be interrupted, so the lookup itself may outlast `until`:
+    /// then the answer is `TimedOut`, late, and nothing is tried. An address in text needs no
+    /// lookup and is a [`Socket::connect`].
     pub fn connect_host(
         name: &[u8],
         port: u16,
         until: Option<Instant>,
     ) -> Result<Socket, ErrorKind> with Net, Alloc portable {
+        if let Some(a) = literal(name, port) { return Socket::connect(a, until) };
         let addrs: Buf<SocketAddr> = Buf::new();
-        resolve(name, port, &mut addrs)?;
-        let failed = NotFound;
+        let found = resolve(name, port, &mut addrs);
+        // A name that is not there is known, however late; no server's answer in time is not.
+        if let Err(e) = found { if e != WouldBlock || until.is_none() { return Err(e) } };
+        let failed = WouldBlock;
+        let others = addrs.len();
         for a in &addrs {
-            if let Some(t) = until { if Instant::now() >= t { return Err(TimedOut) } };
-            match Socket::connect(*a, until) {
+            let end = None;
+            if let Some(t) = until {
+                let Some(left) = t.left() else { return Err(TimedOut) };
+                end = Some(Instant::after(share(left, others)))
+            };
+            others -|= 1;
+            match Socket::connect(*a, end) {
                 Ok(s) => return Ok(s),
                 Err(e) => failed = e,
             }
+        };
+        if failed == WouldBlock {
+            if let Some(t) = until { if t.left().is_none() { failed = TimedOut } }
         };
         Err(failed)
     }
@@ -451,13 +509,14 @@ impl Socket {
     /// still there, so that a `recv` with no deadline ends (`TimedOut`) when the host at the
     /// other end is gone; `None`, the default, never asks. How often it asks again is the
     /// system's. A deadline finds a silent peer sooner, and also one that is there and stuck.
+    /// `InvalidInput` past 32,767 seconds.
     pub fn set_keepalive(&self, idle: Option<Duration>) -> Result<Unit, ErrorKind> with Net {
         kinded(set_option_errno(&self.fd, OPTION_KEEP_ALIVE, seconds(idle)))
     }
 
     /// Asks for `n` bytes of the system's memory for what came and was not read (`SO_RCVBUF`),
     /// for a fast link to a far peer. Linux doubles it, bounds it, and stops tuning the size by
-    /// itself, so measure before setting one.
+    /// itself, so measure before setting one. `InvalidInput` for 0 and from 2^31 on.
     pub fn set_recv_buffer(&self, n: usize) -> Result<Unit, ErrorKind> with Net {
         set_buffer(&self.fd, OPTION_RECV_BUFFER, n)
     }
@@ -590,14 +649,16 @@ impl UdpSocket {
 
     /// Sends `b` to `to` as one datagram: `Ok(())` once the system has it, which says nothing of
     /// whether it arrives. `MessageTooLong` past what one holds (65,507 bytes over IPv4), and past
-    /// about 1,400 bytes the network cuts it in pieces, one of which lost loses all. It waits only
-    /// while the system's own buffer is full.
+    /// about 1,400 bytes the network cuts it in pieces, one of which lost loses all. A socket
+    /// sends to its own family alone, else `AddrFamilyNotSupported`; an IPv4-mapped address is
+    /// the IPv4 one in it. It waits only while the system's own buffer is full.
     pub fn send_to(
         &self,
         b: &[u8],
         to: SocketAddr,
         until: Option<Instant>,
     ) -> Result<Unit, ErrorKind> with Net {
+        to.ip = to.ip.to_canonical();
         let _ = kinded(send_to_errno(&self.fd, b, &to.to_record(), instant(until)))?;
         Ok(())
     }
@@ -663,9 +724,10 @@ impl UdpSocket {
 }
 
 /// Appends to `out` the addresses of the host `name`, each with `port`, in the order to try them
-/// in (the system resolver's, RFC 6724). A name that is an address in text answers itself, with
-/// no lookup. `NotFound` for a name with no address, `WouldBlock` when the servers that know could
-/// not be asked, which may pass. After an error `out` is as it was.
+/// in (the system resolver's, RFC 6724). A name that is an address in text, an IPv6 one with its
+/// `%` and scope number too, answers itself, with no lookup. `NotFound` for a name with no
+/// address, `WouldBlock` when the servers that know could not be asked, which may pass,
+/// `OutOfRange` for a name of more than 4,096 addresses. After an error `out` is as it was.
 ///
 /// The system's resolver answers (`getaddrinfo`: `/etc/hosts`, then DNS). It cannot be
 /// interrupted, so this takes no deadline, and `cancel_scope()` ends the task only after it. In
@@ -675,8 +737,8 @@ pub fn resolve<r>(
     port: u16,
     out: &mut Buf<SocketAddr> in r,
 ) -> Result<Unit, ErrorKind> with Net, Alloc in r portable {
-    if let Some(ip) = IpAddr::parse(name) {
-        out.push(SocketAddr::new(ip, port));
+    if let Some(a) = literal(name, port) {
+        out.push(a);
         return Ok(())
     };
     // Room for 16 addresses; a name with more is asked again with twice the room.
@@ -702,6 +764,28 @@ pub fn resolve<r>(
         out.push(a)
     };
     if n == 0 { Err(NotFound) } else { Ok(()) }
+}
+
+// `port` at the address `name` writes, if it writes one: `1.2.3.4`, `::1`, `fe80::1%2`.
+fn literal(name: &[u8], port: u16) -> Option<SocketAddr> {
+    if let Some(ip) = IpAddr::parse(name) { return Some(SocketAddr::new(ip, port)) };
+    // A zone is written within brackets alone: `[name]:0`.
+    let b = [0u8; 64];
+    let n = name.len();
+    if n > 60 { return None };
+    b[0] = b'[';
+    for i in 0..n { b[i + 1] = name[i] };
+    b[n + 1] = b']';
+    b[n + 2] = b':';
+    b[n + 3] = b'0';
+    let a = SocketAddr::parse(&b[..n + 4])?;
+    a.port = port;
+    Some(a)
+}
+
+// What one of `n` addresses still to try may take of `left`.
+fn share(left: Duration, n: usize) -> Duration {
+    left.checked_div(Int::try_from(n) ?? 1) ?? left
 }
 
 const ERANGE: Int = 34;

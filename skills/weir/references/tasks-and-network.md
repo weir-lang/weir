@@ -99,10 +99,11 @@ impl Server {
         Ok(Server { listener: Listener::bind(addr, 128)?, words: atomic(0) })
     }
 
-    // One task a connection. Ends once the listener is shut down and every task has ended.
+    // One task a connection. Ends once the listener is shut down and every task has ended; a plain
+    // `accept` would end it the first time the process is out of descriptors.
     fn serve(&self) with Alloc, Log, Net {
         with Scope(open());
-        while let Ok(socket) = self.listener.accept(None) {
+        while let Ok(socket) = self.listener.accept_retrying(None) {
             fork(move(socket) || {
                 if let Err(e) = self.answer(&socket) { info(f"connection: {e}") }
             })
