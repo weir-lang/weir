@@ -993,15 +993,21 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
 
     /// Keeps the entries for which `keep(&key, &mut value)` answers `true`, in their order, and
     /// destroys the others (`with Free`). O(len) calls of `keep`, then one re-index of the table
-    /// when an entry went. If `keep` aborts, the map stays consistent: every entry is still in
-    /// it, those already visited possibly reordered.
+    /// when an entry went. If `keep` aborts, the entries it had refused are destroyed and all
+    /// others are still in the map, in their order.
     pub fn retain(&mut self, keep: fn(&K, &mut V) -> Bool) with Free in r {
         let kept = 0usize;
         let n = self.entries.len();
         for i in 0..n {
             if i < self.entries.len() {
                 let e = &mut self.entries[i];
-                let yes = keep(&e.key, &mut e.value) on_abort { reindex(self, n) };
+                let yes = keep(&e.key, &mut e.value) on_abort {
+                    // The entries refused so far stand between those kept and this one.
+                    if kept < i && i <= self.entries.len() {
+                        self.entries.remove_range(kept, i);
+                        reindex(self, self.entries.len())
+                    }
+                };
                 if yes {
                     if kept < self.entries.len() { self.entries.swap(kept, i) };
                     kept +%= 1;

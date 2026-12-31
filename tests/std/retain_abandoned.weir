@@ -1,0 +1,147 @@
+// One rule for every `retain` of std: where the callback leaves half way, what it had refused is
+// destroyed, and all else, what it had accepted and what it was not asked about, is still there in
+// its order (a heap's in none). Left at each call in turn, over seven elements of which three are
+// refused; each owns a block, so the monitors see one lost or dropped twice.
+use std::btree::{BTreeMap, BTreeSet};
+use std::buf::{Buf};
+use std::cmp::{Reverse};
+use std::deque::{Deque};
+use std::heap::{BinaryHeap};
+use std::id::{IdMap};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert_eq, expect_panic};
+
+// Refuses 1, 4 and 6, and leaves at its `stop`th call.
+struct Judge {
+    stop: usize,
+    calls: usize = 0,
+}
+
+impl Judge {
+    fn keeps(&mut self, n: usize) -> Bool with Panic {
+        if self.calls == self.stop { Panic.panic("left") };
+        self.calls += 1;
+        !(n is 1 | 4 | 6)
+    }
+}
+
+// What is left of `0..7` in the order it is asked about.
+fn left(stop: usize) -> Buf<usize> with Alloc {
+    (0..7usize).iter().filter(|n| stop <= *n || !(*n is 1 | 4 | 6)).collect()
+}
+
+fn text(n: usize) -> String with Alloc {
+    String::from_fmt(f"{n}")
+}
+
+fn text_of(c: char) -> String with Alloc {
+    String::from_fmt(f"{c}")
+}
+
+fn number(s: &String) -> usize with Panic {
+    usize::from(s.as_bytes()[0] - b'0')
+}
+
+fn abandoned(f: fn() with Panic) with Alloc, Panic {
+    assert_eq(expect_panic(f), "left")
+}
+
+#[test]
+fn of_a_row() with Alloc, Panic {
+    for stop in 0..7 {
+        let j = Judge { stop };
+        let b: Buf<String> = (0..7usize).iter().map(|n| text(n)).collect();
+        abandoned(|| b.retain(|s| j.keeps(number(s))));
+        assert_eq(b.iter().map(|s| number(s)).collect(), left(stop));
+
+        let j = Judge { stop };
+        let b: Buf<String> = (0..7usize).iter().map(|n| text(n)).collect();
+        abandoned(|| b.retain_mut(|s| j.keeps(number(&*s))));
+        assert_eq(b.iter().map(|s| number(s)).collect(), left(stop));
+
+        // Past the end of its storage and on from the start.
+        let j = Judge { stop };
+        let d: Deque<String> = Deque::with_capacity(8);
+        for n in 3..7 { d.push_back(text(n)) };
+        for n in 0..3 { d.push_front(text(2 - n)) };
+        abandoned(|| d.retain(|s| j.keeps(number(s))));
+        assert_eq(d.iter().map(|s| number(s)).collect(), left(stop));
+
+        // Characters of one byte and of three.
+        let j = Judge { stop };
+        let s = String::from_str("0€1€2€3€4€5€6");
+        abandoned(|| s.retain(|c| c == '€' || j.keeps(number(&text_of(c)))));
+        assert_eq(s.as_bytes().iter().filter(|b| **b < 128).count(), left(stop).len())
+    }
+}
+
+#[test]
+fn of_a_table() with Alloc, Panic {
+    for stop in 0..7 {
+        let j = Judge { stop };
+        let m: HashMap<String, String> = HashMap::new();
+        for n in 0..7 {
+            m.insert(text(n), text(n));
+        };
+        abandoned(|| m.retain(|k, _| j.keeps(number(k))));
+        assert_eq(m.keys().map(|s| number(s)).collect(), left(stop));
+        for n in 0..7 {
+            let k = text(n);
+            assert_eq(m.get(&k).is_some(), left(stop).contains(&n))
+        };
+
+        let j = Judge { stop };
+        let s: HashSet<String> = HashSet::new();
+        for n in 0..7 {
+            s.insert(text(n));
+        };
+        abandoned(|| s.retain(|k| j.keeps(number(k))));
+        assert_eq(s.iter().map(|s| number(s)).collect(), left(stop));
+
+        let j = Judge { stop };
+        let m: IdMap<usize, String> = IdMap::new();
+        for n in 0..7 {
+            m.insert(n, text(n));
+        };
+        abandoned(|| m.retain(|n, _| j.keeps(n)));
+        assert_eq(m.iter().map(|p| p.0).collect(), left(stop));
+        assert_eq(m.len(), left(stop).len())
+    }
+}
+
+#[test]
+fn of_a_tree_or_a_heap() with Alloc, Panic {
+    for stop in 0..7 {
+        let j = Judge { stop };
+        let m: BTreeMap<String, String> = BTreeMap::new();
+        for n in 0..7 {
+            m.insert(text(6 - n), text(n));
+        };
+        abandoned(|| m.retain(|k, _| j.keeps(number(k))));
+        assert_eq(m.keys().map(|s| number(s)).collect(), left(stop));
+
+        let j = Judge { stop };
+        let s: BTreeSet<String> = BTreeSet::new();
+        for n in 0..7 {
+            s.insert(text(6 - n));
+        };
+        abandoned(|| s.retain(|k| j.keeps(number(k))));
+        assert_eq(s.iter().map(|s| number(s)).collect(), left(stop));
+
+        // Asked in the buffer's order, here that of the numbers.
+        let j = Judge { stop };
+        let h: BinaryHeap<Reverse<String>> = BinaryHeap::new();
+        for n in 0..7 { h.push(Reverse(text(n))) };
+        abandoned(|| h.retain(|x| j.keeps(number(&x.0))));
+        let all: Buf<usize> = h.into_sorted_buf().iter().map(|x| number(&x.0)).collect();
+        all.reverse();
+        assert_eq(all, left(stop))
+    }
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:
