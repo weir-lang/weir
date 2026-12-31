@@ -34,7 +34,7 @@
 // points (`get`, `None` elsewhere). No row here has `Panic`: an index the facts cannot prove is
 // re-tested.
 use buf::{Buf};
-use bytes::{Lines, ParseIntError, SplitStr, ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, lines, rfind, splitn_utf8};
+use bytes::{Lines, ParseIntError, SplitStr, ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, lines, rfind, shortest_decimal, splitn_utf8};
 use clone::{Clone};
 use cmp::{Eq, Ord, Hash, Hasher, KeyView};
 use default::{Default};
@@ -2499,10 +2499,9 @@ impl<A: Display, B: Display, C: Display, D: Display, E: Display, F: Display> Dis
     }
 }
 
-// The shortest decimal that reads back as the value (decision 4043), the closest of those, a tie
-// rounded up, in `weir run`'s layout: `0.30000000000000004`, `100.0`, `1e16`, `1.5e-7`, `-0.0`,
-// `inf`, `NaN`. Grisu3 settles almost every value in 64-bit arithmetic and the exact algorithm the
-// rest, as Rust's `flt2dec` does, so the digits are Rust's.
+// The shortest decimal that reads back as the value, the closest of those, a tie rounded up, in
+// `weir run`'s layout: `0.30000000000000004`, `100.0`, `1e16`, `1.5e-7`, `-0.0`, `inf`, `NaN`. The
+// digits are the ones Rust's `flt2dec` finds.
 impl Display for f64 {
     fn fmt(&self) with Fmt {
         let b = self.to_bits();
@@ -2606,10 +2605,8 @@ impl FmtInt for usize {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Float digits (decision 4043): Grisu3 (Loitsch, "Printing Floating-Point Numbers Quickly and
-// Accurately with Integers", PLDI 2010), and Steele and White's exact free-format algorithm over
-// `Big` where Grisu3 cannot decide, each as Rust's `core::num::flt2dec` has it, so `Display`
-// writes the digits Rust's `{}`/`{:?}` do. `push_fixed` rounds the exact value over `Big`.
+// Float digits: the shortest that read back are `std::bytes::shortest_decimal`'s, which are the
+// ones Rust's `{}` and `{:?}` write; a precision's are the exact value's, rounded over a `Big`.
 
 // An unsigned integer of up to 128 32-bit limbs (4096 bits), least significant first in `d`;
 // `n` limbs are in use, the top one nonzero, and every limb above them is zero.
@@ -2643,17 +2640,6 @@ impl Big {
 
     fn trim(&mut self) {
         while 0 < self.n && limb(&self.d, self.n -% 1) == 0 { self.n = self.n -% 1 }
-    }
-
-    // `o`'s value.
-    fn set(&mut self, o: &Big) {
-        let n = self.n;
-        for i in 0..o.n {
-            let v = limb(&o.d, i);
-            set_limb(&mut self.d, i, v)
-        };
-        for i in o.n..n { set_limb(&mut self.d, i, 0) };
-        self.n = o.n
     }
 
     // Times `m`, `m < 2^32`.
@@ -2713,49 +2699,15 @@ impl Big {
         self.mul_small(p)
     }
 
-    fn add(&mut self, o: &Big) {
-        let n = if self.n < o.n { o.n } else { self.n };
-        let carry = 0u64;
-        for i in 0..n {
-            let s = limb(&self.d, i) +% limb(&o.d, i) +% carry;
-            set_limb(&mut self.d, i, s & 4294967295);
-            carry = s >> 32;
-        };
-        self.n = n;
-        if carry != 0 {
-            set_limb(&mut self.d, n, carry);
-            self.n = n +% 1
-        }
-    }
-
-    // Minus `o`, which is at most it.
-    fn sub(&mut self, o: &Big) {
-        let borrow = 0u64;
+    // Plus one.
+    fn increment(&mut self) {
         for i in 0..self.n {
-            let a = limb(&self.d, i);
-            let b = limb(&o.d, i) +% borrow;
-            if b <= a {
-                set_limb(&mut self.d, i, a -% b);
-                borrow = 0
-            } else {
-                set_limb(&mut self.d, i, a +% 4294967296 -% b);
-                borrow = 1
-            }
+            let v = limb(&self.d, i) +% 1;
+            set_limb(&mut self.d, i, v & 4294967295);
+            if v >> 32 == 0 { return }
         };
-        self.trim()
-    }
-
-    // 0, 1 or 2 as it is less than, equal to or greater than `o`.
-    fn cmp(&self, o: &Big) -> u8 {
-        if self.n != o.n { return if self.n < o.n { 0u8 } else { 2u8 } };
-        let i = self.n;
-        while 0 < i {
-            i -%= 1;
-            let a = limb(&self.d, i);
-            let b = limb(&o.d, i);
-            if a != b { return if a < b { 0u8 } else { 2u8 } }
-        };
-        1
+        set_limb(&mut self.d, self.n, 1);
+        self.n +%= 1
     }
 
     // Divided by `m`, `0 < m < 2^32`; the remainder.
@@ -2804,18 +2756,6 @@ impl Big {
     }
 }
 
-// Whether `a < b`, or `a <= b` when `inclusive`.
-fn below(a: &Big, b: &Big, inclusive: Bool) -> Bool {
-    let c = a.cmp(b);
-    c == 0 || inclusive && c == 1
-}
-
-// The shortest decimal digits of `x`, its digit count `n` and exponent `k`: `x = 0.d₁…dₙ · 10^k`.
-struct Dec: copy {
-    n: usize,
-    k: i64,
-}
-
 // A `k` with `10^(k-1) < v · 2^exp <= 10^(k+1)`, `0 < v` (`flt2dec::estimate_scaling_factor`):
 // `floor((bits(v - 1) + exp) · log₁₀ 2)`, never above the truth.
 fn estimate(v: u64, exp: i64) -> i64 {
@@ -2824,423 +2764,121 @@ fn estimate(v: u64, exp: i64) -> i64 {
     t >> 32
 }
 
-// Writes into `out` the shortest digits of `mant · 2^exp` that read back to it: no more than any
-// number in `(mant - minus, mant + plus) · 2^exp`, the ends included when `inclusive`, needs,
-// and of those the closest, a tie rounded up (Steele and White's free-format algorithm as Rust's
-// `flt2dec::strategy::dragon::format_shortest` has it).
-fn shortest(mant: u64, minus: u64, plus: u64, exp: i64, inclusive: Bool, out: &mut [u8]) -> Dec {
-    let m = Big::of(mant);
-    let lo = Big::of(minus);
-    let hi = Big::of(plus);
-    let s = Big::of(1);
-    if exp < 0 {
-        s.mul_pow2((0 -% exp).wrap::<usize>())
-    } else {
-        let e = exp.wrap::<usize>();
-        m.mul_pow2(e);
-        lo.mul_pow2(e);
-        hi.mul_pow2(e)
-    };
-    let k = estimate(mant +% plus, exp);
-    if 0 <= k {
-        s.mul_pow10(k.wrap::<usize>())
-    } else {
-        let nk = (0 -% k).wrap::<usize>();
-        m.mul_pow10(nk);
-        lo.mul_pow10(nk);
-        hi.mul_pow10(nk)
-    };
-    let t = Big::of(0);
-    t.set(&m);
-    t.add(&hi);
-    if below(&s, &t, inclusive) {
-        k +%= 1
-    } else {
-        m.mul_small(10);
-        lo.mul_small(10);
-        hi.mul_small(10)
-    };
-    let i = 0usize;
-    let down = false;
-    let up = false;
-    loop {
-        let d = 0u8;
-        while s.cmp(&m) != 2 {
-            m.sub(&s);
-            d +%= 1
-        };
-        out.set(i, d +% 48);
-        i +%= 1;
-        down = below(&m, &lo, inclusive);
-        t.set(&m);
-        t.add(&hi);
-        up = below(&s, &t, inclusive);
-        if down || up || 30 < i { break };
-        m.mul_small(10);
-        lo.mul_small(10);
-        hi.mul_small(10)
-    };
-    if up {
-        m.mul_pow2(1);
-        if !down || s.cmp(&m) != 2 {
-            // Round the last digit up, carrying through nines.
-            let j = i;
-            let carried = true;
-            while carried && 0 < j {
-                j -%= 1;
-                match out.get(j).copied() {
-                    Some(57) => {
-                        out.set(j, 48);
-                    },
-                    Some(c) => {
-                        out.set(j, c +% 1);
-                        carried = false
-                    },
-                    None => (),
-                }
-            };
-            if carried {
-                out.set(0, 49);
-                k +%= 1
-            }
-        }
-    };
-    Dec { n: i, k }
-}
-
-// Byte `i` of `b`, `0` past its end.
-fn digit(b: &[u8], i: usize) -> u8 {
-    b.get(i).copied() ?? 48
-}
-
 // Writes `c` at `at` of `b`; the next position.
 fn put(b: &mut [u8], at: usize, c: u8) -> usize {
     b.set(at, c);
     at +% 1
 }
 
-// Writes at `at` of `b`, as far as it fits, the first `dec.n` of `digits`, `x = 0.d₁…dₙ · 10^k`:
-// fixed notation, at least one fraction digit, when `lo <= k <= hi`, else `d.ddde<X>` (`1e16`,
-// `1.5e-7`); the index after it. `weir run`'s layout is `lo = -3`, `hi = 16`; ryu's, which
-// serde_json writes, `-4` and `16` for an `f64` and `-5` and `13` for an `f32`.
-fn put_dec(b: &mut [u8], at: usize, neg: Bool, digits: &[u8], dec: Dec, lo: i64, hi: i64) -> usize {
-    let n = dec.n;
-    while 1 < n && digit(digits, n -% 1) == 48 { n = n -% 1 };
-    if neg { at = put(b, at, 45) };
-    let k = dec.k;
-    if k < lo || hi < k {
-        at = put(b, at, digit(digits, 0));
-        if 1 < n {
-            at = put(b, at, 46);
-            for i in 1..n { at = put(b, at, digit(digits, i)) }
-        };
-        at = put(b, at, 101);
-        let e = k -% 1;
-        if e < 0 {
-            at = put(b, at, 45);
-            e = 0 -% e
-        };
-        // At most three digits: `|e| <= 324`.
-        if 100 <= e { at = put(b, at, (e / 100 % 10).wrap::<u8>() +% 48) };
-        if 10 <= e { at = put(b, at, (e / 10 % 10).wrap::<u8>() +% 48) };
-        put(b, at, (e % 10).wrap::<u8>() +% 48)
-    } else if 0 < k {
-        let int = k.wrap::<usize>();
-        for i in 0..int { at = put(b, at, if i < n { digit(digits, i) } else { 48u8 }) };
-        at = put(b, at, 46);
-        if n <= int {
-            put(b, at, 48)
-        } else {
-            for i in int..n { at = put(b, at, digit(digits, i)) };
-            at
-        }
+// The decimal digit count of `0 < v < 10^17`.
+fn dec_len(v: u64) -> usize {
+    if 100000000 <= v { return 8 +% dec_len(v / 100000000) };
+    if v < 10000 {
+        if v < 100 { if v < 10 { 1usize } else { 2usize } } else if v < 1000 { 3 } else { 4 }
+    } else if v < 1000000 {
+        if v < 100000 { 5usize } else { 6usize }
+    } else if v < 10000000 {
+        7
     } else {
+        8
+    }
+}
+
+// Writes the last `n` decimal digits of `v` at `b[end - n..end]`, as far as they fit, two a step
+// from `digit_pair_byte`'s table; `v / 10^n`.
+fn put_digits(b: &mut [u8], end: usize, v: u64, n: usize) -> u64 {
+    let j = end;
+    let left = n;
+    let size = b.len();
+    while 2 <= left {
+        let q = v / 100;
+        let p = (v -% q *% 100).wrap::<usize>() *% 2;
+        j -%= 2;
+        if p < 199 {
+            let (hi, lo) = (digit_pair_byte(p), digit_pair_byte(p + 1));
+            if 2 <= size && j <= size - 2 {
+                b[j] = hi;
+                b[j + 1] = lo
+            } else {
+                b.set(j, hi);
+            };
+        };
+        v = q;
+        left -%= 2
+    };
+    if left == 1 {
+        let q = v / 10;
+        b.set(j -% 1, (v -% q *% 10).wrap::<u8>() +% 48);
+        v = q
+    };
+    v
+}
+
+// Writes `c` `n` times from `at` of `b`, as far as it fits; the index after.
+fn put_run(b: &mut [u8], at: usize, c: u8, n: usize) -> usize {
+    for i in 0..n { b.set(at +% i, c) };
+    at +% n
+}
+
+// Writes the `n` digits `d` of `0.d · 10^k` at `at` of `b`, as far as they fit, with no exponent and
+// a fraction only where there is one (`1`, `10000000000000000`, `0.00000015`); the index after.
+fn put_point(b: &mut [u8], at: usize, d: u64, n: usize, k: i64) -> usize {
+    if k <= 0 {
         at = put(b, at, 48);
         at = put(b, at, 46);
-        let z = (0 -% k).wrap::<usize>();
-        for _i in 0..z { at = put(b, at, 48) };
-        for i in 0..n { at = put(b, at, digit(digits, i)) };
-        at
-    }
-}
-
-// A cached power of ten `f · 2^e ≈ 10^k`, `f` normalised (`flt2dec::strategy::grisu::CACHED_POW10`).
-struct Pow: copy {
-    f: u64,
-    e: i64,
-    k: i64,
-}
-
-// Entry `i` of the 81 cached powers `10^-308`, `10^-300`, … `10^332`, each the 64 bits after the
-// leading one, rounded (generated by the Python in Rust's `grisu.rs`).
-fn cached_pow(i: usize) -> Pow {
-    match i {
-        0 => Pow { f: 16580792590934885855u64, e: -1087i64, k: -308i64 },
-        1 => Pow { f: 12353653155963782858u64, e: -1060i64, k: -300i64 },
-        2 => Pow { f: 18408377700990114895u64, e: -1034i64, k: -292i64 },
-        3 => Pow { f: 13715310171984221708u64, e: -1007i64, k: -284i64 },
-        4 => Pow { f: 10218702384817765436u64, e: -980i64, k: -276i64 },
-        5 => Pow { f: 15227053142812498563u64, e: -954i64, k: -268i64 },
-        6 => Pow { f: 11345038669416679861u64, e: -927i64, k: -260i64 },
-        7 => Pow { f: 16905424996341287883u64, e: -901i64, k: -252i64 },
-        8 => Pow { f: 12595523146049147757u64, e: -874i64, k: -244i64 },
-        9 => Pow { f: 9384396036005875287u64, e: -847i64, k: -236i64 },
-        10 => Pow { f: 13983839803942852151u64, e: -821i64, k: -228i64 },
-        11 => Pow { f: 10418772551374772303u64, e: -794i64, k: -220i64 },
-        12 => Pow { f: 15525180923007089351u64, e: -768i64, k: -212i64 },
-        13 => Pow { f: 11567161174868858868u64, e: -741i64, k: -204i64 },
-        14 => Pow { f: 17236413322193710309u64, e: -715i64, k: -196i64 },
-        15 => Pow { f: 12842128665889583758u64, e: -688i64, k: -188i64 },
-        16 => Pow { f: 9568131466127621947u64, e: -661i64, k: -180i64 },
-        17 => Pow { f: 14257626930069360058u64, e: -635i64, k: -172i64 },
-        18 => Pow { f: 10622759856335341974u64, e: -608i64, k: -164i64 },
-        19 => Pow { f: 15829145694278690180u64, e: -582i64, k: -156i64 },
-        20 => Pow { f: 11793632577567316726u64, e: -555i64, k: -148i64 },
-        21 => Pow { f: 17573882009934360870u64, e: -529i64, k: -140i64 },
-        22 => Pow { f: 13093562431584567480u64, e: -502i64, k: -132i64 },
-        23 => Pow { f: 9755464219737475723u64, e: -475i64, k: -124i64 },
-        24 => Pow { f: 14536774485912137811u64, e: -449i64, k: -116i64 },
-        25 => Pow { f: 10830740992659433045u64, e: -422i64, k: -108i64 },
-        26 => Pow { f: 16139061738043178685u64, e: -396i64, k: -100i64 },
-        27 => Pow { f: 12024538023802026127u64, e: -369i64, k: -92i64 },
-        28 => Pow { f: 17917957937422433684u64, e: -343i64, k: -84i64 },
-        29 => Pow { f: 13349918974505688015u64, e: -316i64, k: -76i64 },
-        30 => Pow { f: 9946464728195732843u64, e: -289i64, k: -68i64 },
-        31 => Pow { f: 14821387422376473014u64, e: -263i64, k: -60i64 },
-        32 => Pow { f: 11042794154864902060u64, e: -236i64, k: -52i64 },
-        33 => Pow { f: 16455045573212060422u64, e: -210i64, k: -44i64 },
-        34 => Pow { f: 12259964326927110867u64, e: -183i64, k: -36i64 },
-        35 => Pow { f: 18268770466636286478u64, e: -157i64, k: -28i64 },
-        36 => Pow { f: 13611294676837538539u64, e: -130i64, k: -20i64 },
-        37 => Pow { f: 10141204801825835212u64, e: -103i64, k: -12i64 },
-        38 => Pow { f: 15111572745182864684u64, e: -77i64, k: -4i64 },
-        39 => Pow { f: 11258999068426240000u64, e: -50i64, k: 4 },
-        40 => Pow { f: 16777216000000000000u64, e: -24i64, k: 12 },
-        41 => Pow { f: 12500000000000000000u64, e: 3, k: 20 },
-        42 => Pow { f: 9313225746154785156u64, e: 30, k: 28 },
-        43 => Pow { f: 13877787807814456755u64, e: 56, k: 36 },
-        44 => Pow { f: 10339757656912845936u64, e: 83, k: 44 },
-        45 => Pow { f: 15407439555097886824u64, e: 109, k: 52 },
-        46 => Pow { f: 11479437019748901445u64, e: 136, k: 60 },
-        47 => Pow { f: 17105694144590052135u64, e: 162, k: 68 },
-        48 => Pow { f: 12744735289059618216u64, e: 189, k: 76 },
-        49 => Pow { f: 9495567745759798747u64, e: 216, k: 84 },
-        50 => Pow { f: 14149498560666738074u64, e: 242, k: 92 },
-        51 => Pow { f: 10542197943230523224u64, e: 269, k: 100 },
-        52 => Pow { f: 15709099088952724970u64, e: 295, k: 108 },
-        53 => Pow { f: 11704190886730495818u64, e: 322, k: 116 },
-        54 => Pow { f: 17440603504673385349u64, e: 348, k: 124 },
-        55 => Pow { f: 12994262207056124023u64, e: 375, k: 132 },
-        56 => Pow { f: 9681479787123295682u64, e: 402, k: 140 },
-        57 => Pow { f: 14426529090290212157u64, e: 428, k: 148 },
-        58 => Pow { f: 10748601772107342003u64, e: 455, k: 156 },
-        59 => Pow { f: 16016664761464807395u64, e: 481, k: 164 },
-        60 => Pow { f: 11933345169920330789u64, e: 508, k: 172 },
-        61 => Pow { f: 17782069995880619868u64, e: 534, k: 180 },
-        62 => Pow { f: 13248674568444952270u64, e: 561, k: 188 },
-        63 => Pow { f: 9871031767461413346u64, e: 588, k: 196 },
-        64 => Pow { f: 14708983551653345445u64, e: 614, k: 204 },
-        65 => Pow { f: 10959046745042015199u64, e: 641, k: 212 },
-        66 => Pow { f: 16330252207878254650u64, e: 667, k: 220 },
-        67 => Pow { f: 12166986024289022870u64, e: 694, k: 228 },
-        68 => Pow { f: 18130221999122236476u64, e: 720, k: 236 },
-        69 => Pow { f: 13508068024458167312u64, e: 747, k: 244 },
-        70 => Pow { f: 10064294952495520794u64, e: 774, k: 252 },
-        71 => Pow { f: 14996968138956309548u64, e: 800, k: 260 },
-        72 => Pow { f: 11173611982879273257u64, e: 827, k: 268 },
-        73 => Pow { f: 16649979327439178909u64, e: 853, k: 276 },
-        74 => Pow { f: 12405201291620119593u64, e: 880, k: 284 },
-        75 => Pow { f: 9242595204427927429u64, e: 907, k: 292 },
-        76 => Pow { f: 13772540099066387757u64, e: 933, k: 300 },
-        77 => Pow { f: 10261342003245940623u64, e: 960, k: 308 },
-        78 => Pow { f: 15290591125556738113u64, e: 986, k: 316 },
-        79 => Pow { f: 11392378155556871081u64, e: 1013, k: 324 },
-        80 => Pow { f: 16975966327722178521u64, e: 1039, k: 332 },
-        _ => Pow { f: 0u64, e: 0, k: 0 },
-    }
-}
-
-// The high 64 bits of `a · b`, rounded (`flt2dec::diy_float::Fp::mul`).
-fn mul_hi(a: u64, b: u64) -> u64 {
-    let ah = a >> 32;
-    let al = a & 4294967295;
-    let bh = b >> 32;
-    let bl = b & 4294967295;
-    let ac = ah *% bh;
-    let bc = al *% bh;
-    let ad = ah *% bl;
-    let bd = al *% bl;
-    let tmp = (bd >> 32) +% (ad & 4294967295) +% (bc & 4294967295) +% 2147483648;
-    ac +% (ad >> 32) +% (bc >> 32) +% (tmp >> 32)
-}
-
-// Grisu3's shortest digits (Loitsch 2010, as Rust's `grisu::format_shortest_opt`): exact
-// whenever it answers, and it answers `n == 0` where 64-bit arithmetic cannot decide, which
-// `shortest` then settles.
-fn grisu(mant: u64, minus: u64, plus: u64, exp: i64, out: &mut [u8]) -> Dec {
-    let fail = Dec { n: 0, k: 0 };
-    let p0 = mant +% plus;
-    let lz = p0.leading_zeros();
-    if 64 <= lz { return fail };
-    let pf = p0 << lz;
-    let pe = exp -% lz.wrap::<i64>();
-    let m0 = mant -% minus;
-    let mf = m0 << lz;
-    let vf = mant << lz;
-    // A cached `10^-k` that brings `plus` into `[4, 2^32)` (ALPHA -60, GAMMA -32).
-    let gamma = 0i64 -% 96 -% pe;
-    let scaled = (gamma +% 1087) *% 80;
-    let idx = scaled / 2126;
-    if idx < 0 || 80 < idx { return fail };
-    let c = cached_pow(idx.wrap::<usize>());
-    let plus1 = mul_hi(pf, c.f) +% 1;
-    let minus1 = mul_hi(mf, c.f) -% 1;
-    let v = mul_hi(vf, c.f);
-    let neg_e = pe +% c.e +% 64;
-    let e = (0 -% neg_e).wrap::<u64>();
-    if 64 <= e { return fail };
-    let one = 1 << e;
-    let emask = one -% 1;
-    let plus1int = plus1 >> e;
-    let plus1frac = plus1 & emask;
-    // `10^max_kappa <= plus1int < 10^(max_kappa + 1)`.
-    let max_kappa = 0usize;
-    let ten_kappa = 1u64;
-    while ten_kappa <= plus1int / 10 {
-        ten_kappa *%= 10;
-        max_kappa +%= 1
+        at = put_run(b, at, 48, (0 -% k).wrap::<usize>());
+        put_digits(b, at +% n, d, n);
+        return at +% n
     };
-    let dexp = max_kappa.wrap::<i64>() -% c.k +% 1;
-    let delta1 = plus1 -% minus1;
-    let delta1frac = delta1 & emask;
-    let i = 0usize;
-    let remainder = plus1int;
-    loop {
-        if ten_kappa == 0 { return fail };
-        let q = remainder / ten_kappa;
-        let r = remainder % ten_kappa;
-        out.set(i, q.wrap::<u8>() +% 48);
-        i +%= 1;
-        let plus1rem = (r << e) +% plus1frac;
-        if plus1rem < delta1 {
-            let tk = ten_kappa << e;
-            return if weed(out, i, plus1rem, delta1, plus1 -% v, tk, 1) {
-                Dec { n: i, k: dexp }
-            } else {
-                fail
-            }
-        };
-        if max_kappa < i { break };
-        ten_kappa /= 10;
-        remainder = r
+    let int = k.wrap::<usize>();
+    if n <= int {
+        put_digits(b, at +% n, d, n);
+        return put_run(b, at +% n, 48, int -% n)
     };
-    let rem = plus1frac;
-    let threshold = delta1frac;
-    let ulp = 1u64;
-    loop {
-        rem *%= 10;
-        threshold *%= 10;
-        ulp *%= 10;
-        let q = rem >> e;
-        let r = rem & emask;
-        out.set(i, q.wrap::<u8>() +% 48);
-        i +%= 1;
-        if r < threshold {
-            return if weed(out, i, r, threshold, (plus1 -% v) *% ulp, one, ulp) {
-                Dec { n: i, k: dexp }
-            } else {
-                fail
-            }
-        };
-        if 20 < i { return fail };
-        rem = r
-    }
+    let top = put_digits(b, at +% n +% 1, d, n -% int);
+    put_digits(b, at +% int, top, int);
+    put(b, at +% int, 46);
+    at +% n +% 1
 }
 
-// Grisu3's round-and-weed over the `n` digits in `out`: lowers the last one to the candidate
-// closest to `v`, and answers whether it is provably the closest and inside the interval (each
-// argument scaled by one implicit factor: `rem` is `plus1 % 10^kappa`, `threshold`
-// `plus1 - minus1`, `plus1v` `plus1 - v`, `ten_kappa` `10^kappa`, `ulp` the unit of error).
-fn weed(
-    out: &mut [u8],
-    n: usize,
-    rem: u64,
-    threshold: u64,
-    plus1v: u64,
-    ten_kappa: u64,
-    ulp: u64,
-) -> Bool {
-    if n == 0 { return false };
-    let last = n -% 1;
-    let down = plus1v +% ulp;
-    let up = plus1v -% ulp;
-    let w = rem;
-    while w < up
-        && threshold -% w >= ten_kappa
-        && (w +% ten_kappa < up || up -% w >= w +% ten_kappa -% up)
-    {
-        if let Some(c) = out.get(last).copied() {
-            out.set(last, c -% 1);
-        };
-        w +%= ten_kappa
+// Writes `d · 10^e` at `at` of `b`, as far as it fits: with `k` its exponent as `0.d₁…dₙ · 10^k`, in
+// fixed notation, at least one fraction digit, when `lo <= k <= hi`, else as `d.ddde<X>` (`1e16`,
+// `1.5e-7`); the index after it. `weir run`'s layout is `lo = -3`, `hi = 16`; ryu's, which
+// serde_json writes, `-4` and `16` for an `f64` and `-5` and `13` for an `f32`.
+fn put_short(b: &mut [u8], at: usize, short: (u64, i64), lo: i64, hi: i64) -> usize {
+    let (d, e) = short;
+    let n = dec_len(d);
+    let k = e +% n.wrap::<i64>();
+    if lo <= k <= hi {
+        at = put_point(b, at, d, n, k);
+        if k < n.wrap::<i64>() { return at };
+        at = put(b, at, 46);
+        return put(b, at, 48)
     };
-    if w < down
-        && threshold -% w >= ten_kappa
-        && (w +% ten_kappa < down || down -% w >= w +% ten_kappa -% down)
-    {
-        return false
-    };
-    2 *% ulp <= w <= threshold -% 4 *% ulp
-}
-
-// Grisu, else the exact algorithm.
-fn first(mant: u64, minus: u64, plus: u64, exp: i64, inclusive: Bool, out: &mut [u8]) -> Dec {
-    let d = grisu(mant, minus, plus, exp, out);
-    if 0 < d.n { d } else { shortest(mant, minus, plus, exp, inclusive, out) }
-}
-
-// ryu's choice where two shortest candidates are equally close to `v = mant · 2^exp`: the even
-// one, where `flt2dec`, and so `Display`, takes the upper. The `n` digits `D` stand for
-// `D · 10^p`, `p = k - n`; a tie is `2v · 10^-p = 2D - 1` exactly, and then, `D` odd, `D - 1` is
-// written if it too reads back: above `v - minus · 2^exp`, that is `mant < minus · (2D - 1)`.
-fn tie_to_even(digits: &mut [u8], dec: Dec, mant: u64, minus: u64, exp: i64, inclusive: Bool) {
-    let n = dec.n;
-    while 1 < n && digit(digits, n -% 1) == 48 { n = n -% 1 };
-    let last = digit(digits, n -% 1);
-    if n == 0 || 17 < n || last & 1 == 0 || mant == 0 { return };
-    let d = 0u64;
-    for i in 0..n { d = d *% 10 +% u64::from(digit(digits, i) -% 48) };
-    let odd = d *% 2 -% 1;
-    let p = dec.k -% n.wrap::<i64>();
-    // The powers of two must cancel: `odd` is odd.
-    let tz = mant.trailing_zeros();
-    if exp +% 1 -% p +% tz.wrap::<i64>() != 0 { return };
-    let m = if tz < 64 { mant >> tz } else { 0u64 };
-    let five = 1u64;
-    let k = if p < 0 { 0 -% p } else { p };
-    for _i in 0..k {
-        let Some(x) = five.checked_mul(5) else { return };
-        five = x
-    };
-    let exact = if p <= 0 {
-        match m.checked_mul(five) {
-            Some(x) => x == odd,
-            None => false,
-        }
+    if 1 < n {
+        let top = put_digits(b, at +% n +% 1, d, n -% 1);
+        put(b, at, top.wrap::<u8>() +% 48);
+        put(b, at +% 1, 46);
+        at = at +% n +% 1
     } else {
-        0 < five && m % five == 0 && m / five == odd
+        at = put(b, at, d.wrap::<u8>() +% 48)
     };
-    let bound = minus *% odd;
-    if exact && (mant < bound || inclusive && mant == bound) {
-        digits.set(n -% 1, last -% 1);
-    }
+    at = put(b, at, 101);
+    let x = k -% 1;
+    if x < 0 {
+        at = put(b, at, 45);
+        x = 0 -% x
+    };
+    // At most three digits: `|x| <= 324`.
+    let digits = if x < 10 { 1usize } else if x < 100 { 2 } else { 3 };
+    put_digits(b, at +% digits, x.wrap::<u64>(), digits);
+    at +% digits
 }
 
-// Writes `x` at `at` of `b`, as far as it fits, in `put_dec`'s layout over `lo..=hi`, decoded
-// (`flt2dec::decode`) as its sign `neg`, biased exponent `be` (`emask` for a NaN or infinity) and
-// fraction `f`; `hidden` is the implicit bit of a normal one, `bias` the exponent of a
-// subnormal's unit; `even` breaks a tie between two closest shortest digit strings as ryu does.
-// The index after it.
+// Writes `x` at `at` of `b`, as far as it fits, in `put_short`'s layout over `lo..=hi`, decoded as
+// its sign `neg`, biased exponent `be` (`emask` for a NaN or infinity) and fraction `f`; `hidden`
+// is the implicit bit of a normal one, `bias` the exponent of a subnormal's unit; `even` breaks a
+// tie between two closest shortest digit strings as ryu does. The index after it.
 fn put_float(
     b: &mut [u8],
     at: usize,
@@ -3265,34 +2903,15 @@ fn put_float(
         at = put(b, at, 46);
         return put(b, at, 48)
     };
-    let digits = [0u8; 32];
-    let dec = digits_of(be, f, hidden, bias, even, &mut digits);
-    put_dec(b, at, false, &digits, dec, lo, hi)
+    put_short(b, at, short_of(be, f, hidden, bias, even), lo, hi)
 }
 
-// The shortest digits of the nonzero finite float of biased exponent `be` and fraction `f`
-// into `digits`, as `put_float` takes them.
-fn digits_of(be: u64, f: u64, hidden: u64, bias: i64, even: Bool, digits: &mut [u8; 32]) -> Dec {
-    // `mant · 2^exp`, with `(mant - minus, mant + plus) · 2^exp` reading back to it.
-    let mant = f << 1;
-    let plus = 1u64;
-    let exp = bias -% 1;
-    let inclusive = true;
-    if be != 0 {
-        let e = be.wrap::<i64>() -% 1 +% bias;
-        if f == 0 {
-            mant = hidden << 2;
-            plus = 2;
-            exp = e -% 2
-        } else {
-            mant = (f | hidden) << 1;
-            exp = e -% 1;
-            inclusive = f & 1 == 0
-        }
-    };
-    let dec = first(mant, 1, plus, exp, inclusive, digits);
-    if even { tie_to_even(digits, dec, mant, 1, exp, inclusive) };
-    dec
+// The shortest digits of the nonzero finite float of biased exponent `be` and fraction `f`, as
+// `put_float` takes them.
+fn short_of(be: u64, f: u64, hidden: u64, bias: i64, even: Bool) -> (u64, i64) {
+    let (mant, exp) = exact_of(f, be, hidden, bias);
+    // Below a power of two the floats lie twice as close, but for the least normal one.
+    shortest_decimal(mant, exp, f == 0 && 1 < be, even)
 }
 
 // Writes the float of sign `neg`, biased exponent `be` and fraction `f` (decoded as
@@ -3316,26 +2935,9 @@ fn put_plain(
     };
     if neg { at = put(b, at, 45) };
     if be == 0 && f == 0 { return put(b, at, 48) };
-    let digits = [0u8; 32];
-    let dec = digits_of(be, f, hidden, bias, false, &mut digits);
-    let n = dec.n;
-    while 1 < n && digit(&digits, n -% 1) == 48 { n = n -% 1 };
-    let k = dec.k;
-    if 0 < k {
-        let int = k.wrap::<usize>();
-        for i in 0..int { at = put(b, at, if i < n { digit(&digits, i) } else { 48u8 }) };
-        if int < n {
-            at = put(b, at, 46);
-            for i in int..n { at = put(b, at, digit(&digits, i)) }
-        };
-        at
-    } else {
-        at = put(b, at, 48);
-        at = put(b, at, 46);
-        for _i in 0..(0 -% k).wrap::<usize>() { at = put(b, at, 48) };
-        for i in 0..n { at = put(b, at, digit(&digits, i)) };
-        at
-    }
+    let (d, e) = short_of(be, f, hidden, bias, false);
+    let n = dec_len(d);
+    put_point(b, at, d, n, e +% n.wrap::<i64>())
 }
 
 // Writes `x` as `put_float` writes it in `weir run`'s layout: 24 bytes at most, one `put`.
@@ -3358,7 +2960,7 @@ fn exact_digits(mant: u64, e2: i64, s: i64, text: &mut [u8; 1120]) -> usize {
     let n = Big::of(mant);
     if 0 < s { n.mul_pow10(s.wrap::<usize>()) };
     if 0 < e2 { n.mul_pow2(e2.wrap::<usize>()) };
-    // What is dropped below the units: above half of one, exactly half, or anything at all (`sticky`).
+    // What is dropped below the units: above half of one, exactly half, or anything (`sticky`).
     let above = false;
     let tie = false;
     let sticky = false;
@@ -3391,7 +2993,7 @@ fn exact_digits(mant: u64, e2: i64, s: i64, text: &mut [u8; 1120]) -> usize {
         above = 5 < top || top == 5 && sticky;
         tie = top == 5 && !sticky
     };
-    if above || tie && n.bit(0) == 1 { n.add(&Big::of(1)) };
+    if above || tie && n.bit(0) == 1 { n.increment() };
     let len = 0usize;
     loop {
         let chunk = n.div_small(1000000000);
@@ -3506,9 +3108,7 @@ fn put_exp_shortest(be: u64, f: u64, hidden: u64, bias: i64, upper: Bool) with F
         let b = put(&mut t, a, 101);
         put(&mut t, b, 48)
     } else {
-        let digits = [0u8; 32];
-        let dec = digits_of(be, f, hidden, bias, false, &mut digits);
-        put_dec(&mut t, 0, false, &digits, dec, 1000i64, -1000i64)
+        put_short(&mut t, 0, short_of(be, f, hidden, bias, false), 1000i64, -1000i64)
     };
     if upper { for i in 0..t.len() { if t[i] == 101 { t[i] = 69 } } };
     if k <= 32 { Fmt.put(Utf8View { b: &t[..k] }) }
@@ -3571,352 +3171,13 @@ impl Display for Plain {
     }
 }
 
-// The decimal `d · 10^e`.
-struct Short: copy {
-    d: u64,
-    e: i64,
-}
-
-// Entry `i < 31` of ryu's `FLOAT_POW5_INV_SPLIT`: `floor(2^(pow5_bits(i) + 58) / 5^i) + 1`.
-fn pow5_inv_split(i: u64) -> u64 {
-    match i {
-        0 => 576460752303423489,
-        1 => 461168601842738791,
-        2 => 368934881474191033,
-        3 => 295147905179352826,
-        4 => 472236648286964522,
-        5 => 377789318629571618,
-        6 => 302231454903657294,
-        7 => 483570327845851670,
-        8 => 386856262276681336,
-        9 => 309485009821345069,
-        10 => 495176015714152110,
-        11 => 396140812571321688,
-        12 => 316912650057057351,
-        13 => 507060240091291761,
-        14 => 405648192073033409,
-        15 => 324518553658426727,
-        16 => 519229685853482763,
-        17 => 415383748682786211,
-        18 => 332306998946228969,
-        19 => 531691198313966350,
-        20 => 425352958651173080,
-        21 => 340282366920938464,
-        22 => 544451787073501542,
-        23 => 435561429658801234,
-        24 => 348449143727040987,
-        25 => 557518629963265579,
-        26 => 446014903970612463,
-        27 => 356811923176489971,
-        28 => 570899077082383953,
-        29 => 456719261665907162,
-        30 => 365375409332725730,
-        _ => 0,
-    }
-}
-
-// Entry `i < 47` of ryu's `FLOAT_POW5_SPLIT`: `5^i` scaled to 61 bits, truncated.
-fn pow5_split(i: u64) -> u64 {
-    match i {
-        0 => 1152921504606846976,
-        1 => 1441151880758558720,
-        2 => 1801439850948198400,
-        3 => 2251799813685248000,
-        4 => 1407374883553280000,
-        5 => 1759218604441600000,
-        6 => 2199023255552000000,
-        7 => 1374389534720000000,
-        8 => 1717986918400000000,
-        9 => 2147483648000000000,
-        10 => 1342177280000000000,
-        11 => 1677721600000000000,
-        12 => 2097152000000000000,
-        13 => 1310720000000000000,
-        14 => 1638400000000000000,
-        15 => 2048000000000000000,
-        16 => 1280000000000000000,
-        17 => 1600000000000000000,
-        18 => 2000000000000000000,
-        19 => 1250000000000000000,
-        20 => 1562500000000000000,
-        21 => 1953125000000000000,
-        22 => 1220703125000000000,
-        23 => 1525878906250000000,
-        24 => 1907348632812500000,
-        25 => 1192092895507812500,
-        26 => 1490116119384765625,
-        27 => 1862645149230957031,
-        28 => 1164153218269348144,
-        29 => 1455191522836685180,
-        30 => 1818989403545856475,
-        31 => 2273736754432320594,
-        32 => 1421085471520200371,
-        33 => 1776356839400250464,
-        34 => 2220446049250313080,
-        35 => 1387778780781445675,
-        36 => 1734723475976807094,
-        37 => 2168404344971008868,
-        38 => 1355252715606880542,
-        39 => 1694065894508600678,
-        40 => 2117582368135750847,
-        41 => 1323488980084844279,
-        42 => 1654361225106055349,
-        43 => 2067951531382569187,
-        44 => 1292469707114105741,
-        45 => 1615587133892632177,
-        46 => 2019483917365790221,
-        _ => 0,
-    }
-}
-
-// `ceil(log₂ 5^e)` for `0 < e <= 3528`, and 1 for `e = 0` (ryu's `pow5bits`).
-fn pow5_bits(e: i64) -> i64 {
-    let t = e *% 1217359;
-    (t >> 19) +% 1
-}
-
-// `(m · factor) >> shift`, `m < 2^32`, `32 < shift`, in 64-bit halves (ryu's `mulShift32`).
-fn mul_shift32(m: u64, factor: u64, shift: i64) -> u64 {
-    let lo = m *% (factor & 4294967295);
-    let hi = m *% (factor >> 32);
-    let sum = (lo >> 32) +% hi;
-    let s = (shift -% 32).wrap::<u64>();
-    if s < 64 { sum >> s } else { 0u64 }
-}
-
-// Whether `5^p` divides `v`, `0 < v` (ryu's `multipleOfPowerOf5`).
-fn has_pow5(v: u64, p: i64) -> Bool {
-    let count = 0i64;
-    while v % 5 == 0 && count < p {
-        v /= 5;
-        count +%= 1
-    };
-    p <= count
-}
-
-// The shortest digits `d · 10^e` that read back as the nonzero finite `f32` of biased exponent
-// `be` and fraction `f`, the closest of those, a tie to the even one, `d` without trailing
-// zeros: Ryu's `f2s` (Adams 2018, as the `ryu` crate's `f2s.rs`), all in 64-bit arithmetic.
-fn f2s(be: u64, f: u64) -> Short {
-    // `m2 · 2^e2`, with `e2` lowered by 2 for the interval's quarter-units.
-    let e2 = -151i64;
-    let m2 = f;
-    if be != 0 {
-        e2 = be.wrap::<i64>() -% 152;
-        m2 = f | 8388608
-    };
-    let even = m2 & 1 == 0;
-    let mv = m2 << 2;
-    let mp = mv +% 2;
-    // The gap below is half the one above at a power of two, but for the smallest normal.
-    let mm_shift = f != 0 || be <= 1;
-    let mm = if mm_shift { mv -% 2 } else { mv -% 1 };
-    let vr = 0u64;
-    let vp = 0u64;
-    let vm = 0u64;
-    let e10 = 0i64;
-    let vm_tz = false;
-    let vr_tz = false;
-    let last = 0u64;
-    if 0 <= e2 {
-        let t = e2 *% 78913;
-        let q = t >> 18;
-        e10 = q;
-        let i = q -% e2 +% 58 +% pow5_bits(q);
-        let fct = pow5_inv_split(q.wrap::<u64>());
-        vr = mul_shift32(mv, fct, i);
-        vp = mul_shift32(mp, fct, i);
-        vm = mul_shift32(mm, fct, i);
-        let below = vp -% 1;
-        if q != 0 && below / 10 <= vm / 10 {
-            // The loop below may not run, and the rounding needs the last removed digit.
-            let l = q -% 1 -% e2 +% 58 +% pow5_bits(q -% 1);
-            let r = mul_shift32(mv, pow5_inv_split((q -% 1).wrap::<u64>()), l);
-            last = r % 10
-        };
-        // At most one of `mp`, `mv` and `mm` is a multiple of 5.
-        if q <= 9 {
-            if mv % 5 == 0 {
-                vr_tz = has_pow5(mv, q)
-            } else if even {
-                vm_tz = has_pow5(mm, q)
-            } else if has_pow5(mp, q) {
-                vp -%= 1
-            }
-        }
-    } else {
-        let t = (0 -% e2) *% 732923;
-        let q = t >> 20;
-        e10 = q +% e2;
-        let i = 0 -% e2 -% q;
-        let j = q -% pow5_bits(i) +% 61;
-        let fct = pow5_split(i.wrap::<u64>());
-        vr = mul_shift32(mv, fct, j);
-        vp = mul_shift32(mp, fct, j);
-        vm = mul_shift32(mm, fct, j);
-        let below = vp -% 1;
-        if q != 0 && below / 10 <= vm / 10 {
-            let l = q -% 1 -% pow5_bits(i +% 1) +% 61;
-            let r = mul_shift32(mv, pow5_split((i +% 1).wrap::<u64>()), l);
-            last = r % 10
-        };
-        // `vr`, `vp`, `vm` end in zeros where `mv`, `mp`, `mm` have `q` trailing zero bits.
-        if q <= 1 {
-            vr_tz = true;
-            if even { vm_tz = mm_shift } else { vp = vp -% 1 }
-        } else if q < 31 {
-            vr_tz = q -% 1 <= mv.trailing_zeros().wrap::<i64>()
-        }
-    };
-    let removed = 0i64;
-    let output = 0u64;
-    if vm_tz || vr_tz {
-        while vm / 10 < vp / 10 {
-            vm_tz = vm_tz && vm % 10 == 0;
-            vr_tz = vr_tz && last == 0;
-            last = vr % 10;
-            vr /= 10;
-            vp /= 10;
-            vm /= 10;
-            removed +%= 1
-        };
-        if vm_tz {
-            while vm % 10 == 0 {
-                vr_tz = vr_tz && last == 0;
-                last = vr % 10;
-                vr /= 10;
-                vp /= 10;
-                vm /= 10;
-                removed +%= 1
-            }
-        };
-        // An exact tie, `…50…0`, rounds to the even `vr`.
-        if vr_tz && last == 5 && vr % 2 == 0 { last = 4u64 };
-        let up = vr == vm && (!even || !vm_tz) || 5 <= last;
-        output = if up { vr +% 1 } else { vr }
-    } else {
-        while vm / 10 < vp / 10 {
-            last = vr % 10;
-            vr /= 10;
-            vp /= 10;
-            vm /= 10;
-            removed +%= 1
-        };
-        output = if vr == vm || 5 <= last { vr +% 1 } else { vr }
-    };
-    let e = e10 +% removed;
-    while output % 10 == 0 {
-        output /= 10;
-        e +%= 1
-    };
-    Short { d: output, e }
-}
-
-// The decimal digit count of `0 < v < 10^9`.
-fn dec_len(v: u64) -> usize {
-    if v < 10000 {
-        if v < 100 { if v < 10 { 1usize } else { 2usize } } else if v < 1000 { 3 } else { 4 }
-    } else if v < 1000000 {
-        if v < 100000 { 5usize } else { 6usize }
-    } else if v < 10000000 {
-        7
-    } else if v < 100000000 {
-        8
-    } else {
-        9
-    }
-}
-
-// Writes the last `n` decimal digits of `v` at `b[end - n..end]`, as far as they fit, two a step
-// from `digit_pair_byte`'s table; `v / 10^n`.
-fn put_digits(b: &mut [u8], end: usize, v: u64, n: usize) -> u64 {
-    let j = end;
-    let left = n;
-    while 2 <= left {
-        let q = v / 100;
-        let p = (v -% q *% 100).wrap::<usize>() *% 2;
-        j -%= 2;
-        if p < 199 {
-            b.set(j, digit_pair_byte(p));
-            b.set(j +% 1, digit_pair_byte(p + 1));
-        };
-        v = q;
-        left -%= 2
-    };
-    if left == 1 {
-        let q = v / 10;
-        b.set(j -% 1, (v -% q *% 10).wrap::<u8>() +% 48);
-        v = q
-    };
-    v
-}
-
-// Writes `c` `n` times from `at` of `b`, as far as it fits; the index after.
-fn put_run(b: &mut [u8], at: usize, c: u8, n: usize) -> usize {
-    for i in 0..n { b.set(at +% i, c) };
-    at +% n
-}
-
-// `put_dec`'s layout over `-5..=13` for the digits `s.d · 10^s.e`, written straight from the
-// integer: the index after.
-fn put_short(b: &mut [u8], at: usize, neg: Bool, s: Short) -> usize {
-    if neg { at = put(b, at, 45) };
-    let n = dec_len(s.d);
-    let k = s.e +% n.wrap::<i64>();
-    if k < -5i64 || 13 < k {
-        if 1 < n {
-            let top = put_digits(b, at +% n +% 1, s.d, n -% 1);
-            put(b, at, top.wrap::<u8>() +% 48);
-            put(b, at +% 1, 46);
-            at = at +% n +% 1
-        } else {
-            at = put(b, at, s.d.wrap::<u8>() +% 48)
-        };
-        at = put(b, at, 101);
-        let x = k -% 1;
-        if x < 0 {
-            at = put(b, at, 45);
-            x = 0 -% x
-        };
-        // At most two digits: `|x| <= 45`.
-        let e = x.wrap::<u64>();
-        if 10 <= e { at = put(b, at, (e / 10).wrap::<u8>() +% 48) };
-        put(b, at, (e % 10).wrap::<u8>() +% 48)
-    } else if 0 < k {
-        let int = k.wrap::<usize>();
-        if n <= int {
-            put_digits(b, at +% n, s.d, n);
-            at = put_run(b, at +% n, 48, int -% n);
-            at = put(b, at, 46);
-            put(b, at, 48)
-        } else {
-            let top = put_digits(b, at +% n +% 1, s.d, n -% int);
-            put_digits(b, at +% int, top, int);
-            put(b, at +% int, 46);
-            at +% n +% 1
-        }
-    } else {
-        at = put(b, at, 48);
-        at = put(b, at, 46);
-        at = put_run(b, at, 48, (0 -% k).wrap::<usize>());
-        put_digits(b, at +% n, s.d, n);
-        at +% n
-    }
-}
-
 /// Writes the finite `v` at `b[i..]` as serde_json writes an `f32` (ryu's `format32`), as
 /// [`put_f64`] does an `f64` over the `f32`'s own shortest digits (`0.1`, `3.4028235e38`,
 /// `-3290493.2`), in fixed notation when `1e-6 <= |v| < 1e13` (16 bytes at most).
 pub fn put_f32(b: &mut [u8], i: usize, v: f32) -> usize {
     let x = u64::from(v.to_bits());
     let be = x >> 23 & 255;
-    let f = x & 8388607;
-    let neg = x >> 31 == 1;
-    // NaN, the infinities and the zeros take `put_float`'s text; Ryu needs a nonzero value.
-    if be == 255 || be == 0 && f == 0 {
-        return put_float(b, i, neg, be, f, 255, 8388608, -149i64, -5i64, 13, true)
-    };
-    put_short(b, i, neg, f2s(be, f))
+    put_float(b, i, x >> 31 == 1, be, x & 8388607, 255, 8388608, -149i64, -5i64, 13, true)
 }
 
 // The same three impls `std::cmp` gives `&[u8]`, over the bytes.
