@@ -465,7 +465,7 @@ holes! { |o, d|
     getter_past_row 30 [Loan] (o);
     element_leads_on 30 [Loan] (o);
     lock_payload_mut 30 [Loan] (o);
-    told_past 30 [Loan, Store] (o);
+    told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
     lent_past_name 30 [Loan] (o);
@@ -18262,58 +18262,55 @@ impl<S: Source> Gen<S> {
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
-    /// Decisions 17132, 17137 and 17138 (R-Store clauses 6, 9, W-ClosureBorrow clause 9): a callee
-    /// stores in one `&mut` of an element what lies past an `Rc` of an `&mut` beside it, or in a
-    /// loop in the mutex an op lends, or answers a type parameter's value out of a mutex; then
-    /// `n` is written and the borrow of it read: R-Loan, or R-Store in the loop; unchecked,
-    /// frozen-referent. The twin, one draw in three, lends `c`, which nothing writes: accepted,
-    /// quiet.
+    /// Decisions 17137 to 17139 (R-Store clause 9, W-ClosureBorrow clause 9, R-Loan clause 15): a
+    /// callee stores in one `&mut` of an element what lies past an `Rc` of an `&mut` beside it,
+    /// or answers a type parameter's value out of a mutex, or a `destroy` enters an allocator
+    /// that writes through an `&mut` a shared borrow beside it ended; the storage is written and
+    /// the borrow of it read: R-Loan; unchecked, frozen-referent. The twin, one draw in three,
+    /// lends `t`, which nothing writes: accepted, quiet.
     fn told_past(&mut self, out: &mut Vec<String>) {
-        let (Some(al), Some(lk)) = (self.root_cap(CapK::Alloc), self.root_cap(CapK::Lock)) else {
+        let [p, f, name] = ["TpP", "tp_f", "told_past"].map(|n| self.fresh(n));
+        let from = if self.rng.below(3) == 0 { "t" } else { "n" };
+        let shape = self.rng.below(3);
+        let lock = shape == 2;
+        let Some(cap) = self.root_cap(if lock { CapK::Lock } else { CapK::Alloc }) else {
             return;
         };
-        let [p, e, h, f, name] = ["TpP", "TpE", "TpH", "tp_f", "told_past"].map(|n| self.fresh(n));
-        let from = if self.rng.below(3) == 0 { "c" } else { "n" };
-        let opt = "Option<&Int>";
-        let (items, body) = match self.rng.below(3) {
+        let (items, body) = match shape {
             0 => (
-                vec![
-                    format!("struct {p}: forget {{ o: &mut &Int, w: &Int }}"),
-                    format!("fn {f}(p: &mut {p}) -> Unit {{ *(*p).o = (*p).w }}"),
-                ],
                 format!(
-                    "let r = &c; let w = rc[al](&mut {from}); {{ let a = [{p} {{ o: &mut r, w: &**w }}]; {f}(array_mut(&mut a, 0usize)) }}; destroy w; n = 22; *r"
+                    "struct {p}: forget {{ o: &mut &Int, w: &Int }}\nfn {f}(p: &mut {p}) -> Unit {{ *(*p).o = (*p).w }}"
+                ),
+                format!(
+                    "let r = &c; let w = rc[k](&mut {from}); {{ let a = [{p} {{ o: &mut r, w: &**w }}]; {f}(array_mut(&mut a, 0usize)) }}; n = 22; let v = *r; destroy w; v"
                 ),
             ),
             1 => (
-                vec![
-                    format!("effect {e} {{ tail op m() -> &Mutex[{opt}]; }}"),
-                    format!(
-                        "handler {h}(m: &Mutex[{opt}]) for {e} shared {{ tail m() {{ self.m }} }}"
-                    ),
-                    format!(
-                        "fn {f}[e: {e}, lk: Lock](v: &Int) -> Unit {{ let k = 5; let i = 0; loop {{ if i < 2 {{ i = i +% 1; let m = e.m(); lk.with_lock(m, |q: &mut {opt}| -> Unit {{ *q = Some<&Int>({}); }}) }} else {{ break }} }} }}",
-                        if from == "c" { "v" } else { "&k" }
-                    ),
-                ],
                 format!(
-                    "let m = mutex<{opt}>(None<&Int>()); with e = {h}(&m) {{ {f}[e, lk](&c) }}; lk.with_lock(&m, |q: &mut {opt}| -> Int {{ match *q {{ Some(x) => *x, None => 0 }} }})"
+                    "handler {p}[up: Alloc](mut n: &mut Int) for Alloc region up {{ tail alloc(l: Layout) {{ up.alloc(l) }} tail free(p: Mem[_]) {{ *self.n = 3; up.free(p) }} tail resize(p: &mut Mem[_], l: Layout) {{ up.resize(p, l) }} }}"
                 ),
+                {
+                    let read = if from == "t" { "&t" } else { "&*e" };
+                    format!(
+                        "let e = &mut n; with u = {p}[k](&mut *e) {{ let w = {read}; let b = new[k] (5); destroy b; *w }}"
+                    )
+                },
             ),
             _ => (
-                vec![format!(
-                    "fn {f}<T: drops {{}}>[lk: Lock](x: T) -> Option<T> {{ let m = mutex<Option<T>>(Some<T>(x)); let o: Option<T> = None<T>(); lk.with_lock(&m, |q: &mut Option<T>| -> Unit {{ o = replace(&mut *q, None<T>()); }}); o }}"
-                )],
                 format!(
-                    "let r = {f}<&Int>[lk](&{from}); n = 22; match r {{ Some(x) => *x, None => 0 }}"
+                    "fn {f}t<T>(q: &mut Option<T>) -> Option<T> {{ replace(&mut *q, None<T>()) }}\nfn {f}<T: drops {{}}>[k: Lock](x: T) -> Option<T> {{ let m = mutex<Option<T>>(Some<T>(x)); let y = k.with_lock(&m, |q: &mut Option<T>| -> Option<T> {{ {f}t<T>(&mut *q) }}); destroy m; y }}"
+                ),
+                format!(
+                    "let r = {f}<&Int>[k](&{from}); n = 22; match r {{ Some(x) => *x, None => 0 }}"
                 ),
             ),
         };
-        self.items.extend(items);
+        let kind = if lock { "Lock" } else { "Alloc" };
+        self.items.push(items);
         self.items.push(format!(
-            "fn {name}[al: Alloc, lk: Lock]() -> Int {{ let c = 1; let n = 2; {body} }}"
+            "fn {name}[k: {kind}]() -> Int {{ let c = 1; let n = 2; let t = 3; {body} }}"
         ));
-        let call = Val::int(format!("{name}[{al}, {lk}]()")).calling(true);
+        let call = Val::int(format!("{name}[{cap}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
