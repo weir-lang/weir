@@ -2138,7 +2138,7 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-store-cap-state-lent-behind-ref** ❌ R-Escape: `peek` hands out `&&Int`, a borrow of `S`'s field `p`, which borrows main's `w`; `f` copies the inner borrow where `E` lends (`r`), and `w` ends before `*r`.
 
-**R-store-cap-state-lent-declared-empty** ❌ R-Escape, R-Loan: `peek` declares `-> &{} Int` and returns `S`'s field, a borrow of main's `w`; `f` stores it where `E` lends (`r`), and `w` ends before `*r`.
+**R-store-cap-state-lent-declared-empty** ❌ R-Escape: `peek` declares `-> &{} Int` and returns `S`'s field, a borrow of main's `w`; `f` stores it where `E` lends (`r`), and `w` ends before `*r`.
 
 **R-store-cap-state-lent-declared-self** ❌ R-Escape, R-Loan: R-store-cap-state-caller-bumps with `peek` declaring `-> &{self} Int`: `f` stores a borrow of `S`'s state where `E` lends, and `s.bump()` runs before `*r`.
 
