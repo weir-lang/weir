@@ -441,7 +441,7 @@ impl<'p> Checker<'p> {
                 Some(d) if !d.subset(inferred) => self.err(
                     Rule::Envelope,
                     p.span,
-                    format!("`{}` declares envelope {d} for `{}`, but R-Edge admits only {inferred} at its calls", f.name, p.name),
+                    format!("`{}` declares envelope {d} for `{}`, but R-Edge admits only {inferred} at its calls: {}", f.name, p.name, eff::to_admit(inferred, "here")),
                 ),
                 None if f.public && !(inferred.a && inferred.s) => self.err(
                     Rule::EnvelopeDecl,

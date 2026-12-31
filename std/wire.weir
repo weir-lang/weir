@@ -15,11 +15,12 @@
 //!
 //! Varints are LEB128, as protobuf, Go's `encoding/binary` and WebAssembly write them: seven
 //! bits a byte, lowest first, the high bit set on every byte but the last, at most ten bytes
-//! for a `u64`. Signed varints are zigzag-mapped first (0, -1, 1, -2 … to 0, 1, 2, 3 …), so a
-//! small magnitude is short whatever its sign. A varint whose value passes 64 bits is
-//! `Overflow`, as protobuf's and Go's decoders refuse it; one with more bytes than its value
-//! needs (`0x80 0x00` for 0) is `Overlong`, which those decoders accept: here each value has
-//! exactly one encoding, so bytes that decode re-encode to themselves.
+//! for a `u64`. A signed number has two encodings, short for a small magnitude whatever its sign,
+//! and a format takes one of them: protobuf and Go map it by zigzag first (0, -1, 1, -2 … to 0, 1,
+//! 2, 3 …; `put_zigzag`), DWARF and WebAssembly write signed LEB128 (`put_sleb128`). A varint
+//! whose value passes 64 bits is `Overflow`, as protobuf's and Go's decoders refuse it; one with
+//! more bytes than its value needs (`0x80 0x00` for 0) is `Overlong`, which those decoders accept:
+//! here each value has exactly one encoding, so bytes that decode re-encode to themselves.
 // Decisions 10500–10503. The reader is a `copy` struct over the view rather than free
 // functions over a caller's `(b, &mut at)` pair: each call site is one call with no second
 // argument to keep in step with the first, and a cursor is saved and restored by copy. Its
@@ -27,8 +28,11 @@
 // answers borrows the cursor's input, `&{self.bytes}`, not the cursor (R-Loan): two views from
 // one cursor live together.
 use buf::{Buf};
+use bytes::{};
 use cmp::{Eq, DeriveEq};
 use debug::{Debug, DeriveDebug};
+use option::{};
+use result::{};
 use string::{Display, Fmt, put_str};
 
 /// Why a varint or length-prefixed read failed.
@@ -36,11 +40,10 @@ pub enum WireError: copy forget {
     /// The input ends inside the value: a varint's last byte, or the bytes a length promises,
     /// have not come. A reader of a stream waits for more and reads again.
     Short,
-    /// A varint with more bytes than its value needs: a last byte of 0 after the first.
-    /// [`put_varint`] never writes one.
+    /// A varint with more bytes than its value needs: a last byte of 0 after the first, or in
+    /// signed LEB128 one that repeats the sign. No appender here writes one.
     Overlong,
-    /// A varint whose value does not fit in 64 bits (a tenth byte past 1), or a length that
-    /// does not fit in `usize`.
+    /// A varint whose value does not fit in 64 bits, or a length that does not fit in `usize`.
     Overflow,
 }
 
@@ -55,6 +58,106 @@ impl Display for WireError {
             Short => put_str("the input ends inside a value"),
             Overlong => put_str("a varint longer than its value needs"),
             Overflow => put_str("a value past its type's range"),
+        }
+    }
+}
+
+/// Why a write into a caller's bytes, or behind a length prefix, failed. Either way nothing of it
+/// is left written.
+pub enum WriteError: copy forget {
+    /// The bytes left do not hold the value ([`WriteCursor`] only).
+    Full,
+    /// What a length prefix counts is longer than the prefix can say.
+    TooLong,
+}
+
+impl Eq for WriteError = DeriveEq;
+
+impl Debug for WriteError = DeriveDebug;
+
+impl Display for WriteError {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Full => put_str("no room for a value"),
+            TooLong => put_str("a body longer than its length prefix can say"),
+        }
+    }
+}
+
+// A number of a width known only once it is written, at most ten bytes.
+struct Few: copy {
+    b: [u8; 10],
+    n: usize,
+}
+
+impl Few {
+    fn bytes(&self) -> &{self} [u8] {
+        if self.n <= 10 { &self.b[..self.n] } else { &self.b[..] }
+    }
+}
+
+/// How a length is written before the bytes it counts, for [`put_prefixed`]: a fixed width in a
+/// byte order, or a varint. The length counts the body alone, not itself.
+pub enum Prefix: copy forget {
+    /// One byte.
+    U8,
+    /// Two bytes, little-endian.
+    U16Le,
+    /// Two bytes, big-endian.
+    U16Be,
+    /// Three bytes, little-endian.
+    U24Le,
+    /// Three bytes, big-endian.
+    U24Be,
+    /// Four bytes, little-endian.
+    U32Le,
+    /// Four bytes, big-endian.
+    U32Be,
+    /// Eight bytes, little-endian.
+    U64Le,
+    /// Eight bytes, big-endian.
+    U64Be,
+    /// [`put_varint`]'s: a byte for a body under 128 bytes, as protobuf's nested messages have.
+    Varint,
+}
+
+impl Debug for Prefix = DeriveDebug;
+
+impl Prefix {
+    // The prefix that says `n`, or `None` when it cannot.
+    fn of(self, n: usize) -> Option<Few> {
+        let v = u64::from(n);
+        let b = [0u8; 10];
+        let (width, little): (u32, Bool) = match self {
+            U8 => (1, true),
+            U16Le => (2, true),
+            U16Be => (2, false),
+            U24Le => (3, true),
+            U24Be => (3, false),
+            U32Le => (4, true),
+            U32Be => (4, false),
+            U64Le => (8, true),
+            U64Be => (8, false),
+            Varint => return Some(varint(v)),
+        };
+        if width < 8 && v >> (width *% 8 & 63) != 0 { return None };
+        for k in 0..width {
+            let shift = (if little { k } else { width -% 1 -% k }) *% 8;
+            let i = k.wrap::<usize>();
+            if i < b.len() { b[i] = (v >> (shift & 63)).wrap::<u8>() }
+        };
+        Some(Few { b, n: width.wrap::<usize>() })
+    }
+
+    // The bytes to leave before a body whose length is not known yet: a fixed prefix's own, the
+    // one a varint takes for a short body.
+    fn room(self) -> usize ensures result <= 8 {
+        match self {
+            U8 | Varint => 1,
+            U16Le | U16Be => 2,
+            U24Le | U24Be => 3,
+            U32Le | U32Be => 4,
+            U64Le | U64Be => 8,
         }
     }
 }
@@ -181,8 +284,8 @@ pub fn varint_len(v: u64) -> usize ensures 1 <= result, result <= 10 {
     if n < 1 { 1 } else if n > 10 { 10 } else { n }
 }
 
-/// Appends `v` to `out` as an unsigned LEB128 varint, the shortest one: [`varint_len`] bytes.
-pub fn put_varint<r>(out: &mut Buf<u8> in r, v: u64) with Alloc in r {
+// The varint of `v`.
+fn varint(v: u64) -> Few {
     let b = [0u8; 10];
     let n = varint_len(v);
     let x = v;
@@ -191,13 +294,65 @@ pub fn put_varint<r>(out: &mut Buf<u8> in r, v: u64) with Alloc in r {
         b[i] = if i +% 1 < n { low | 0x80 } else { low };
         x >>= 7;
     }
+    Few { b, n }
+}
+
+/// Appends `v` to `out` as an unsigned LEB128 varint, the shortest one: [`varint_len`] bytes.
+pub fn put_varint<r>(out: &mut Buf<u8> in r, v: u64) with Alloc in r {
+    if v < 128 { return out.push(v.wrap::<u8>()) };
+    out.extend_from_slice(varint(v).bytes())
+}
+
+// The zigzag map: 0, -1, 1, -2 … to 0, 1, 2, 3 ….
+fn zigzag(v: i64) -> u64 {
+    v.wrap::<u64>() << 1 ^ (v >> 63).wrap::<u64>()
+}
+
+/// Appends `v` to `out` as a zigzag varint, protobuf's `sint64`: `(v << 1) ^ (v >> 63)` by
+/// [`put_varint`], so 0, -1, 1, -2 are the bytes 0, 1, 2, 3 and `i64::MIN` takes ten. DWARF and
+/// WebAssembly write a signed number the other way, by [`put_sleb128`].
+pub fn put_zigzag<r>(out: &mut Buf<u8> in r, v: i64) with Alloc in r {
+    put_varint(out, zigzag(v))
+}
+
+/// Appends `v` to `out` as signed LEB128, DWARF's and WebAssembly's signed number, the shortest
+/// one: the two's complement of `v` seven bits a byte, lowest first, until the bits left are all
+/// the last byte's bit 6, which the reader extends as the sign. -64 to 63 take a byte, `i64::MIN`
+/// ten. It is not protobuf's encoding of a signed number, which is [`put_zigzag`].
+pub fn put_sleb128<r>(out: &mut Buf<u8> in r, v: i64) with Alloc in r {
+    out.extend_from_slice(sleb128(v).bytes())
+}
+
+// The signed LEB128 of `v`.
+fn sleb128(v: i64) -> Few {
+    let b = [0u8; 10];
+    let x = v;
+    for i in 0..10usize {
+        let low = x.wrap::<u8>() & 0x7f;
+        x >>= 7;
+        if x == 0 && low & 0x40 == 0 || x == -1 && low & 0x40 != 0 {
+            b[i] = low;
+            return Few { b, n: i +% 1 }
+        };
+        b[i] = low | 0x80
+    }
+    Few { b, n: 10 }
+}
+
+/// Appends the low `n` bytes of `v` to `out`, little-endian: the widths with no type of their own,
+/// 3 for a 24-bit field, 6 for a 48-bit one. The bits above them are dropped, so a value that may
+/// not fit is tested first; a negative number is written as `v.wrap::<u64>()`.
+pub fn put_uint_le<r>(out: &mut Buf<u8> in r, v: u64, n: usize) with Alloc in r requires n <= 8 {
+    let b = [0u8; 8];
+    store_le(&mut b, 0, v);
     out.extend_from_slice(&b[..n])
 }
 
-/// Appends `v` to `out` as a zigzag varint: `(v << 1) ^ (v >> 63)` by [`put_varint`], so 0, -1,
-/// 1, -2 are the bytes 0, 1, 2, 3 and `i64::MIN` takes ten.
-pub fn put_varint_signed<r>(out: &mut Buf<u8> in r, v: i64) with Alloc in r {
-    put_varint(out, v.wrap::<u64>() << 1 ^ (v >> 63).wrap::<u64>())
+/// Appends the low `n` bytes of `v` to `out`, big-endian, as [`put_uint_le`] does.
+pub fn put_uint_be<r>(out: &mut Buf<u8> in r, v: u64, n: usize) with Alloc in r requires n <= 8 {
+    let b = [0u8; 8];
+    store_be(&mut b, 0, v);
+    out.extend_from_slice(&b[8 - n..])
 }
 
 /// Appends `b` to `out` after its length as a varint, protobuf's length-delimited field:
@@ -209,11 +364,87 @@ pub fn put_bytes<r>(out: &mut Buf<u8> in r, b: &[u8]) with Alloc in r {
     out.extend_from_slice(b)
 }
 
+/// Appends what `body` appends to `out` after its length, written once the body is and known: a
+/// message within a message, with no pass to measure it first and no length patched by hand. The
+/// answer is the body's own, or `Err(TooLong)` when `prefix` cannot say the length; then, and when
+/// the body aborts, `out` is as long as it was. A body only appends: one that leaves `out` shorter
+/// than it was given has taken the length's own bytes, and is counted as empty, its length 0 put
+/// at `out`'s end. It nests: a body may call it again. O(1) beside
+/// the body, but a [`Prefix::Varint`] moves a body of 128 bytes or more up by the bytes its length
+/// takes past the first. [`put_bytes`] is the shorter way for bytes there already.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::string::{println};
+/// use std::wire::{Cursor, TooLong, U16Be, U8, put_prefixed, put_u8, put_u16_be};
+///
+/// fn main() with Alloc, Panic, Stdout {
+///     let out: Buf<u8> = Buf::new();
+///     put_prefixed(&mut out, U16Be, |out| {
+///         put_u8(out, 7);
+///         put_u16_be(out, 443)
+///     }).expect("three bytes");
+///     println(f"{&out[..]:?}");
+///     let long = put_prefixed(&mut out, U8, |out| out.resize(out.len() + 256, 0));
+///     println(f"{long == Err(TooLong)} {out.len()}");
+///     let c = Cursor::new(&out[..]);
+///     let n = c.get_u16_be().expect("a length");
+///     let (_, body) = c.sub(usize::from(n)).expect("a body");
+///     println(f"{body.get_u8():?} {body.get_u16_be():?} {body.is_empty()}");
+/// }
+///
+/// //> b"\x00\x03\x07\x01\xbb"
+/// //> true 5
+/// //> Some(7) Some(443) true
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn put_prefixed<T: owned + forget, r>(
+    out: &mut Buf<u8> in r,
+    prefix: Prefix,
+    body: fn(&mut Buf<u8> in r) -> T,
+) -> Result<T, WriteError> with Alloc in r {
+    let start = out.len();
+    let zeros = [0u8; 8];
+    let room = prefix.room();
+    out.extend_from_slice(&zeros[..room]);
+    let x = body(out) on_abort { out.truncate(start) };
+    if out.len() < start +% room {
+        // The body cut `out` into the room for its length, or before it.
+        if out.len() < start { start = out.len() };
+        out.truncate(start);
+        out.extend_from_slice(&zeros[..room]) on_abort { out.truncate(start) }
+    };
+    let n = out.len() -| start -| room;
+    let Some(few) = prefix.of(n) else {
+        out.truncate(start);
+        return Err(TooLong)
+    };
+    let b = few.bytes();
+    let at = start +% room;
+    // A varint's bytes past the first: any will do until the copy.
+    if room < b.len() && at <= out.len() {
+        out.replace_range(at, at, &b[room..]) on_abort { out.truncate(start) }
+    };
+    copy_at(out.as_bytes_mut(), start, b);
+    Ok(x)
+}
+
+// Copies `b` over the bytes of `dst` from `at`, where it fits: whether it did.
+fn copy_at(dst: &mut [u8], at: usize, b: &[u8]) -> Bool {
+    if dst.len() < at { return false };
+    let rest = &mut dst[at..];
+    let n = b.len();
+    if rest.len() < n { return false };
+    (&mut rest[..n]).copy_from_slice(b);
+    true
+}
+
 /// A read position in a byte view: each `get_` method reads the value at the position and
 /// moves past it, or answers that it cannot and stays. It holds a borrow of the view, and a
 /// view it answers ([`Cursor::take`], [`Cursor::get_bytes`]) borrows the same input, not the
 /// cursor, so several live together. It is `copy`: `let saved = c;` marks a place to come back
-/// to. Every method is O(1) but [`Cursor::get_varint`], O(its bytes).
+/// to. Every method is O(1), a varint's or a counted number's O(its bytes).
 pub struct Cursor: copy {
     bytes: &[u8],
     // At most `bytes.len()`: only a read that fits moves it.
@@ -240,6 +471,42 @@ impl Cursor {
     /// Whether every byte has been read: a parser's test that nothing trails a message.
     pub fn is_empty(&self) -> Bool {
         self.remaining() == 0
+    }
+
+    /// The bytes not read yet, as a view of the input: what follows a message, and a look ahead
+    /// that reads nothing (`match c.rest() { [b'#', ..] => …`).
+    pub fn rest(&self) -> &{self.bytes} [u8] {
+        let b = self.bytes;
+        let p = self.at;
+        if p <= b.len() { &b[p..] } else { &b[b.len()..] }
+    }
+
+    /// The next `n` bytes as a record of their own, this cursor moving past them: the bytes, for a
+    /// checksum over them, and a cursor over them alone, `let (_, r) = c.sub(n)?;`. The record's
+    /// reads cannot run into what follows it, however long a length inside it says it is, and its
+    /// [`Cursor::is_empty`] says whether all of it was read. Its position counts from where this
+    /// one's does, so an error names a place of the whole input; the two are read side by side.
+    /// `None` when fewer than `n` bytes remain.
+    // The bytes are in the answer also because the origins of a result are declared on a borrow in
+    // it: `Option<Cursor>` alone would be taken to borrow this cursor, not what it reads.
+    pub fn sub(&mut self, n: usize) -> Option<(&{self.bytes} [u8], Cursor)> {
+        let b = self.bytes;
+        let p = self.at;
+        let end = p +% n;
+        if p <= end <= b.len() {
+            self.at = end;
+            Some((&b[p..end], Cursor { bytes: &b[..end], at: p }))
+        } else {
+            None
+        }
+    }
+
+    /// Moves to the next [`Cursor::position`] that is a multiple of `n`, the padding a format
+    /// puts before an aligned field, and answers the bytes passed, for a format that says they
+    /// are zero: none when the position is one already. `None` when the input ends before it.
+    pub fn align(&mut self, n: usize) -> Option<&{self.bytes} [u8]> requires 0 < n {
+        let over = self.at % n;
+        self.take(if over == 0 { 0 } else { n -% over })
     }
 
     /// The next `n` bytes, as a view of the input, no copy; `None` when fewer remain.
@@ -446,6 +713,24 @@ impl Cursor {
         Some(f64::from_bits(self.get_u64_be()?))
     }
 
+    /// The next `n` bytes as one number, little-endian: a 24-bit field is `get_uint_le(3)`.
+    pub fn get_uint_le(&mut self, n: usize) -> Option<u64> requires n <= 8 {
+        let v: u64 = 0;
+        let shift: u32 = 0;
+        for &c in self.take(n)? {
+            v |= u64::from(c) << (shift & 63);
+            shift +%= 8
+        };
+        Some(v)
+    }
+
+    /// The next `n` bytes as one number, big-endian.
+    pub fn get_uint_be(&mut self, n: usize) -> Option<u64> requires n <= 8 {
+        let v: u64 = 0;
+        for &c in self.take(n)? { v = v << 8 | u64::from(c) };
+        Some(v)
+    }
+
     /// The unsigned LEB128 varint next, as [`put_varint`] writes it. `Err(Short)` when the
     /// input ends before its last byte, `Err(Overflow)` when its value passes 64 bits (its tenth
     /// byte is past 1), `Err(Overlong)` when it has more bytes than its value needs.
@@ -469,9 +754,37 @@ impl Cursor {
         Err(Overflow)
     }
 
-    /// The zigzag varint next, as [`put_varint_signed`] writes it; its errors are
+    /// The signed LEB128 number next, as [`put_sleb128`] writes it. `Err(Short)` when the input
+    /// ends before its last byte; `Err(Overflow)` when it is not an `i64`'s, its tenth byte
+    /// neither 0 nor `0x7f`; `Err(Overlong)` when its last byte repeats the sign the byte before
+    /// it already gives, 0 after a clear bit 6 or `0x7f` after a set one. A linker's number
+    /// padded to a fixed width is `Overlong`.
+    pub fn get_sleb128(&mut self) -> Result<i64, WireError> {
+        let b = self.bytes;
+        let p = self.at;
+        let v: u64 = 0;
+        let before: u8 = 0;
+        for k in 0..10u32 {
+            let Some(c) = b.get(p +% k.wrap::<usize>()).copied() else { return Err(Short) };
+            let shift = k *% 7;
+            if k == 9 && c != 0 && c != 0x7f { return Err(Overflow) };
+            v |= u64::from(c & 0x7f) << (shift & 63);
+            if c < 0x80 {
+                let sign = before & 0x40 != 0;
+                if k > 0 && (c == 0 && !sign || c == 0x7f && sign) { return Err(Overlong) };
+                if c & 0x40 != 0 && k < 9 { v |= u64::MAX << (shift +% 7 & 63) };
+                self.at = p +% k.wrap::<usize>() +% 1;
+                return Ok(v.wrap::<i64>())
+            };
+            before = c
+        };
+        // Unreached: a tenth byte with its high bit set is neither.
+        Err(Overflow)
+    }
+
+    /// The zigzag varint next, as [`put_zigzag`] writes it; its errors are
     /// [`Cursor::get_varint`]'s.
-    pub fn get_varint_signed(&mut self) -> Result<i64, WireError> {
+    pub fn get_zigzag(&mut self) -> Result<i64, WireError> {
         let z = self.get_varint()?;
         Ok((z >> 1).wrap::<i64>() ^ (0u64 -% (z & 1)).wrap::<i64>())
     }
@@ -495,5 +808,263 @@ impl Cursor {
                 Err(Short)
             },
         }
+    }
+}
+
+/// A write position in a caller's bytes, [`Cursor`]'s counterpart: the appenders of this module as
+/// methods that fill a `&mut [u8]`, a packet's or a page's or one on the stack, and allocate
+/// nothing. A value the bytes left do not hold is `Err(Full)`, and a failed write leaves the
+/// position and what is before it, so the caller may send [`WriteCursor::written`] and write the
+/// value again. The bytes past the position are scratch: a write that fails part-way, or a body
+/// taken back, may have changed them. Every method is O(the bytes it writes).
+///
+/// ```weir
+/// use std::string::{println};
+/// use std::wire::{Full, U16Be, WriteCursor, WriteError};
+///
+/// fn hello(w: &mut WriteCursor, name: &[u8]) -> Result<Unit, WriteError> {
+///     w.put_u8(1)?;
+///     w.put_prefixed(U16Be, |w| w.put_slice(name))
+/// }
+///
+/// fn main() with Stdout {
+///     let packet = [0u8; 8];
+///     let w = WriteCursor::new(&mut packet);
+///     println(f"{hello(&mut w, b"weir"):?} {w.written():?}");
+///     println(f"{hello(&mut w, b"again") == Err(Full)} {w.position()}");
+/// }
+///
+/// //> Ok(()) b"\x01\x00\x04weir"
+/// //> true 8
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct WriteCursor {
+    bytes: &mut [u8],
+    // At most `bytes.len()`: only a write that fits moves it.
+    at: usize,
+}
+
+impl WriteCursor {
+    /// A cursor at the start of `b`, which it overwrites from there.
+    pub fn new(b: &mut [u8]) -> WriteCursor {
+        WriteCursor { bytes: b, at: 0 }
+    }
+
+    /// How many bytes it has written.
+    pub fn position(&self) -> usize {
+        self.at
+    }
+
+    /// How many bytes are left to write in.
+    pub fn remaining(&self) -> usize {
+        self.bytes.len() -| self.at
+    }
+
+    /// The bytes written: what to send.
+    pub fn written(&self) -> &{self} [u8] {
+        if self.at <= self.bytes.len() { &self.bytes[..self.at] } else { &self.bytes[..] }
+    }
+
+    /// Writes the bytes of `b` as they are, no length before them: one copy.
+    pub fn put_slice(&mut self, b: &[u8]) -> Result<Unit, WriteError> {
+        let at = self.at;
+        if !copy_at(self.bytes, at, b) { return Err(Full) };
+        self.at = at +% b.len();
+        Ok(())
+    }
+
+    /// Writes the byte `v`.
+    pub fn put_u8(&mut self, v: u8) -> Result<Unit, WriteError> {
+        self.put_slice(&[v])
+    }
+
+    /// Writes `v`, two's complement.
+    pub fn put_i8(&mut self, v: i8) -> Result<Unit, WriteError> {
+        self.put_slice(&[v.wrap::<u8>()])
+    }
+
+    /// Writes `v`, little-endian.
+    pub fn put_u16_le(&mut self, v: u16) -> Result<Unit, WriteError> {
+        let b = [0u8; 2];
+        store_le(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, big-endian.
+    pub fn put_u16_be(&mut self, v: u16) -> Result<Unit, WriteError> {
+        let b = [0u8; 2];
+        store_be(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, two's complement, little-endian.
+    pub fn put_i16_le(&mut self, v: i16) -> Result<Unit, WriteError> {
+        let b = [0u8; 2];
+        store_le(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, two's complement, big-endian.
+    pub fn put_i16_be(&mut self, v: i16) -> Result<Unit, WriteError> {
+        let b = [0u8; 2];
+        store_be(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, little-endian.
+    pub fn put_u32_le(&mut self, v: u32) -> Result<Unit, WriteError> {
+        let b = [0u8; 4];
+        store_le(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, big-endian.
+    pub fn put_u32_be(&mut self, v: u32) -> Result<Unit, WriteError> {
+        let b = [0u8; 4];
+        store_be(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, two's complement, little-endian.
+    pub fn put_i32_le(&mut self, v: i32) -> Result<Unit, WriteError> {
+        let b = [0u8; 4];
+        store_le(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, two's complement, big-endian.
+    pub fn put_i32_be(&mut self, v: i32) -> Result<Unit, WriteError> {
+        let b = [0u8; 4];
+        store_be(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, little-endian.
+    pub fn put_u64_le(&mut self, v: u64) -> Result<Unit, WriteError> {
+        let b = [0u8; 8];
+        store_le(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, big-endian.
+    pub fn put_u64_be(&mut self, v: u64) -> Result<Unit, WriteError> {
+        let b = [0u8; 8];
+        store_be(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, two's complement, little-endian.
+    pub fn put_i64_le(&mut self, v: i64) -> Result<Unit, WriteError> {
+        let b = [0u8; 8];
+        store_le(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes `v`, two's complement, big-endian.
+    pub fn put_i64_be(&mut self, v: i64) -> Result<Unit, WriteError> {
+        let b = [0u8; 8];
+        store_be(&mut b, 0, v);
+        self.put_slice(&b)
+    }
+
+    /// Writes the IEEE 754 bits of `v`, little-endian.
+    pub fn put_f32_le(&mut self, v: f32) -> Result<Unit, WriteError> {
+        self.put_u32_le(v.to_bits())
+    }
+
+    /// Writes the IEEE 754 bits of `v`, big-endian.
+    pub fn put_f32_be(&mut self, v: f32) -> Result<Unit, WriteError> {
+        self.put_u32_be(v.to_bits())
+    }
+
+    /// Writes the IEEE 754 bits of `v`, little-endian.
+    pub fn put_f64_le(&mut self, v: f64) -> Result<Unit, WriteError> {
+        self.put_u64_le(v.to_bits())
+    }
+
+    /// Writes the IEEE 754 bits of `v`, big-endian.
+    pub fn put_f64_be(&mut self, v: f64) -> Result<Unit, WriteError> {
+        self.put_u64_be(v.to_bits())
+    }
+
+    /// Writes the low `n` bytes of `v`, little-endian, as [`put_uint_le`] does.
+    pub fn put_uint_le(&mut self, v: u64, n: usize) -> Result<Unit, WriteError> requires n <= 8 {
+        let b = [0u8; 8];
+        store_le(&mut b, 0, v);
+        self.put_slice(&b[..n])
+    }
+
+    /// Writes the low `n` bytes of `v`, big-endian.
+    pub fn put_uint_be(&mut self, v: u64, n: usize) -> Result<Unit, WriteError> requires n <= 8 {
+        let b = [0u8; 8];
+        store_be(&mut b, 0, v);
+        self.put_slice(&b[8 - n..])
+    }
+
+    /// Writes `v` as [`put_varint`] does.
+    pub fn put_varint(&mut self, v: u64) -> Result<Unit, WriteError> {
+        self.put_slice(varint(v).bytes())
+    }
+
+    /// Writes `v` as [`put_zigzag`] does.
+    pub fn put_zigzag(&mut self, v: i64) -> Result<Unit, WriteError> {
+        self.put_varint(zigzag(v))
+    }
+
+    /// Writes `v` as [`put_sleb128`] does.
+    pub fn put_sleb128(&mut self, v: i64) -> Result<Unit, WriteError> {
+        self.put_slice(sleb128(v).bytes())
+    }
+
+    /// Writes `b` after its length as a varint, as [`put_bytes`] does.
+    pub fn put_bytes(&mut self, b: &[u8]) -> Result<Unit, WriteError> {
+        let start = self.at;
+        self.put_varint(u64::from(b.len()))?;
+        let r = self.put_slice(b);
+        if r.is_err() { self.at = start };
+        r
+    }
+
+    /// Writes what `body` writes after its length, as [`put_prefixed`] does. The answer is the
+    /// body's; an `Err` of it, `Full` for the length, `TooLong` or a body that aborts leaves the
+    /// position where it was.
+    pub fn put_prefixed<T: owned + forget>(
+        &mut self,
+        prefix: Prefix,
+        body: fn(&mut WriteCursor) -> Result<T, WriteError>,
+    ) -> Result<T, WriteError> {
+        let start = self.at;
+        let zeros = [0u8; 8];
+        let room = prefix.room();
+        self.put_slice(&zeros[..room])?;
+        let r = body(self) on_abort { self.at = start };
+        let r = match r {
+            Ok(x) => match self.close(start, room, prefix) {
+                Ok(_) => Ok(x),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        if r.is_err() { self.at = start };
+        r
+    }
+
+    // Writes the length of the body from `start + room` to here at `start`, the body moved up when
+    // the length takes more than `room` bytes.
+    fn close(&mut self, start: usize, room: usize, prefix: Prefix) -> Result<Unit, WriteError> {
+        let Some(few) = prefix.of(self.at -| start -| room) else { return Err(TooLong) };
+        let b = few.bytes();
+        let more = b.len() -| room;
+        let end = self.at +% more;
+        let all = &mut *self.bytes;
+        if all.len() < end { return Err(Full) };
+        if 0 < more && start < end {
+            let moved = &mut all[start..end];
+            if more <= moved.len() { moved.rotate_right(more) }
+        };
+        copy_at(all, start, b);
+        self.at = end;
+        Ok(())
     }
 }

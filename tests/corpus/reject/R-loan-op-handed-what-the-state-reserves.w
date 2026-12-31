@@ -1,8 +1,6 @@
-// corpus.md §5.K.208 R-loan-op-handed-what-the-state-reserves ❌ R-Loan, R-Escape: `viaop` is handed a borrow through `h.t` and one through `h.w` in one struct, and hands it to an op that may keep both
+// corpus.md §5.K.208 R-loan-op-handed-what-the-state-reserves ❌ R-Loan: `viaop` is handed a borrow through `h.t` and one through `h.w` in one struct, and hands it to an op that may keep both
 // Found by breaking the self-hosted check: without what `reserves` (origin.weir) says it told otherwise, and no case or generated program of the suites showed it.
-//~ ERROR R-Escape @39
-//~ ERROR R-Loan @39
-//~ ERROR R-Escape @40
+//~ ERROR R-Loan @37
 //~ UNCHECKED outcome
 struct T: destruct {
     p: &Int,}

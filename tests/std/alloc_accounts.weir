@@ -1,0 +1,90 @@
+// `Quota` and `Counting` agree with each other and with `FailAfter`: work counted to ask for `n`
+// blocks of `b` bytes completes under `FailAfter(n)` and `Quota(b)` and under no less, each refusal
+// leaving what the work was lent whole. A growth counts as a block and a free, and an empty buffer's
+// storage as a block of no bytes.
+use std::alloc::{Allocated, Counting, FailAfter, Quota};
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+// Moves texts into `out`, one growth among them, and drops a table on the way.
+fn work(out: &mut Buf<String>) with Alloc {
+    let seen: HashMap<usize, Buf<u8>> = HashMap::new();
+    for i in 0..5usize {
+        seen.insert(i, Buf::from_slice(b"some bytes"));
+        out.push(String::from_fmt(&i))
+    }
+}
+
+fn counted() -> Allocated with Alloc {
+    let n = Allocated {};
+    let out = Buf::new();
+    with Counting(&mut n) { work(&mut out) };
+    n
+}
+
+fn main() with Alloc, Stdout {
+    let n = Allocated {};
+    with Counting(&mut n) {
+        let v: Buf<Int> = Buf::new();
+        v.reserve_exact(2);
+        v.push(1);
+        v.push(2);
+        // Grown: a new block, and the old one given back.
+        v.push(3)
+    };
+    println(f"{n.blocks} blocks of {n.bytes} bytes, {n.freed} freed");
+    let v: Buf<Int> = Buf::with_capacity(8);
+    n = Allocated {};
+    with Counting(&mut n) {
+        for i in 0..8 { v.push(i) };
+        v.sort();
+        v.retain(|x| *x % 2 == 0)
+    };
+    println(f"{n.blocks} blocks")
+}
+
+#[test]
+fn as_many_as_counted() with Alloc, Panic {
+    let n = counted();
+    for k in 0..n.blocks + 1 {
+        let out = Buf::new();
+        let done = with FailAfter(k) { Some(work(&mut out)) };
+        assert_eq(done.is_some(), k == n.blocks)
+    }
+}
+
+#[test]
+fn as_much_as_counted() with Alloc, Panic {
+    let n = counted();
+    for k in 0..n.bytes / 16 + 2 {
+        let out: Buf<String> = Buf::new();
+        let done = with Quota(k * 16) { Some(work(&mut out)) };
+        assert_eq(done.is_some(), n.bytes <= k * 16);
+        assert(out.len() == 5 || done.is_none(), "the work was cut short");
+        for x in &out, i in 0usize.. { assert_eq(x.clone(), String::from_fmt(&i)) }
+    };
+    let out = Buf::new();
+    assert((with Quota(n.bytes) { Some(work(&mut out)) }).is_some(), "the budget is exact");
+    assert((with Quota(n.bytes - 1) { Some(work(&mut out)) }).is_none(), "a byte less")
+}
+
+// What is freed is not given back to the budget, a block made outside it least of all.
+#[test]
+fn a_free_gives_nothing_back() with Alloc, Panic {
+    let outside: Buf<u8> = Buf::with_capacity(1000);
+    let r = with Quota(100) {
+        destroy outside;
+        let a: Buf<u8> = Buf::with_capacity(60);
+        destroy a;
+        let b: Buf<u8> = Buf::with_capacity(60);
+        Some(b.capacity())
+    };
+    assert_eq(r, None)
+}
+
+//> 3 blocks of 56 bytes, 3 freed
+//> 0 blocks
+//> outcome: value ()
+//> trace:

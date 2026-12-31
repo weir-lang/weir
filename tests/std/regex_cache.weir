@@ -11,7 +11,7 @@ use std::buf::{Buf};
 use std::env::{arg};
 use std::regex::{Cache, CaptureEngine, CaptureLocations, Match, Matches, NulCut, Regex, Split};
 use std::string::{println};
-use std::test::{assert, assert_eq};
+use std::test::{assert, assert_eq, assert_no_alloc};
 
 fn compile(p: &[u8]) -> Regex with Alloc, Panic {
     match Regex::new(p) {
@@ -74,35 +74,19 @@ fn one_pattern_and_engine_are_one_program() with Alloc, Panic, Free {
     assert_eq(span(pike.find(&mut pike.cache(), b"x k=7")), Some((2, 5)));
 }
 
-// Grants nothing: every `alloc` and `resize` is counted in `asked`, and an `alloc` aborts.
-handler Refuse(mut asked: &mut Int) for Alloc in up with up: Alloc {
-    fallible fn alloc(_l: Layout) {
-        *self.asked +%= 1;
-        abort(0usize)
-    }
-    fn free(p: Mem) {
-        up.free(p)
-    }
-    fn resize(_p: &mut Mem, _l: Layout) {
-        *self.asked +%= 1
-    }
-}
-
 #[test]
 fn a_search_allocates_nothing() with Alloc, Panic, Free {
     let re = compile(b"([a-z]+)@([a-z]+)\\.com");
     let cache = re.cache();
     let locs: CaptureLocations = re.capture_locations();
-    let asked = 0;
     let hay = b"one bob@ex.com, two al@b.com";
-    let got = with Refuse(&mut asked) {
+    let got = assert_no_alloc(|| {
         let it = Matches::new();
         let n: usize = 0;
         while let Some(_) = it.next_captures(&re, &mut cache, hay, &mut locs) { n +%= 1 }
         n +% Matches::new().count(&re, &mut cache, hay)
-    };
-    assert_eq(got, 4);
-    assert_eq(asked, 0);
+    });
+    assert_eq(got, 4)
 }
 
 // The haystack pieces: each pattern's matches, near misses, and the bytes between.

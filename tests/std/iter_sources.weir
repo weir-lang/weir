@@ -1,0 +1,104 @@
+// The iterators made of a closure. `successors` against the loop that follows the links, over
+// every function of three nodes to a next one or none that leads nowhere twice, and over borrows
+// that follow borrows; when its closure runs (traced). `from_fn` over owned items: each that is
+// not pulled stays the queue's, each that an adapter passes over is destroyed (a leak ends the
+// run), and an end is no end until `fuse` makes it one.
+use std::buf::{Buf};
+use std::iter::{from_fn, successors};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+struct Link {
+    n: Int,
+    next: Option<Box<Link>>,
+}
+
+// The nodes from `first` on, or `None` where the links come round.
+fn followed(next: &[Option<usize>], first: Option<usize>) -> Option<Buf<usize>> with Alloc, Panic {
+    let out: Buf<usize> = Buf::new();
+    let at = first;
+    while let Some(n) = at {
+        if out.len() == next.len() { return None };
+        out.push(n);
+        at = next[n]
+    };
+    Some(out)
+}
+
+#[test]
+fn links_against_a_loop() with Alloc, Panic {
+    let (met, code) = (0, 0usize);
+    while code < 64 {
+        let c = code;
+        let next: Buf<Option<usize>> = Buf::new();
+        for _ in 0..3 {
+            next.push(if c % 4 == 3 { None } else { Some(c % 4) });
+            c /= 4
+        };
+        for first in 0..3usize {
+            if let Some(want) = followed(&next, Some(first)) {
+                met += 1;
+                assert_eq(successors(Some(first), |n| next[n]).collect(), want)
+            }
+        };
+        code += 1
+    };
+    assert_eq(successors(None, |n: usize| Some(n)).count(), 0);
+    // Of 192 starts: 48 end at once, 24 in two steps, 6 in three.
+    assert_eq(met, 78)
+}
+
+#[test]
+fn borrows_of_a_boxed_list() with Alloc, Panic {
+    let list = Link { n: 1, next: None };
+    for n in 2..5 { list = Link { n, next: Some(Box::new(list)) } };
+    let ns: Buf<Int> = successors(
+        Some(&list),
+        |l| match &l.next {
+            Some(b) => Some(&**b),
+            None => None,
+        },
+    ).map(|l| l.n).collect();
+    assert_eq(ns, Buf::from_slice(&[4, 3, 2, 1]))
+}
+
+fn names() -> Buf<String> with Alloc {
+    (0..6).iter().map(|i| String::from_fmt(&i)).collect()
+}
+
+#[test]
+fn owned_items_of_a_closure() with Alloc, Panic {
+    for k in 0usize..8 {
+        let queue = names();
+        let got: Buf<String> = from_fn(|| queue.pop()).take(k).collect();
+        assert_eq(got.len(), k.min(6));
+        assert_eq(queue.len(), 6usize.saturating_sub(k));
+        for s in &got, i in 0.. { assert_eq(s.as_bytes(), String::from_fmt(&(5 - i)).as_bytes()) }
+    }
+}
+
+fn main() with Alloc, Panic {
+    let doubled = successors(Some(1), |x| {
+        event("next");
+        if x < 4 { Some(x * 2) } else { None }
+    });
+    event("made");
+    while let Some(x) = doubled.next() { event(if x == 4 { "four" } else { "less" }) };
+    assert(doubled.next().is_none(), "ended for good");
+    // A closure that answers again after a `None`.
+    let n = 0;
+    let odd = from_fn(|| {
+        n += 1;
+        if n % 3 == 0 { None } else { Some(n) }
+    });
+    assert_eq((odd.count(), odd.count()), (2, 2));
+    let n = 0;
+    let once = from_fn(|| {
+        n += 1;
+        if n % 3 == 0 { None } else { Some(n) }
+    }).fuse();
+    assert_eq((once.count(), once.count()), (2, 0))
+}
+
+//> outcome: value ()
+//> trace: made, next, less, next, less, next, four

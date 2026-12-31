@@ -400,6 +400,13 @@ impl Path {
         Some(c.as_path())
     }
 
+    /// The path, its [`Path::parent`], that one's, and so on, as far as there is one (Rust's
+    /// `ancestors`): `a/b`, `a` and the empty path of `a/b`; `/a` and `/` of `/a`. Where a tool
+    /// looks for its configuration in each directory above a file.
+    pub fn ancestors(self) -> Ancestors {
+        Ancestors { next: Some(self) }
+    }
+
     /// The last component when it is a name: `c` of `a/b/c`, `c` of `a/c/.` and `a/c/`; `None`
     /// for a path ending in `..`, for `/`, `.` and ``.
     pub fn file_name(self) -> Option<&[u8]> {
@@ -492,6 +499,94 @@ impl Path {
         out
     }
 
+    /// The path with `ext` added after the extensions it has, as [`PathBuf::add_extension`] does:
+    /// `foo.tar.gz` of `foo.tar` and `gz`, where [`Path::with_extension`] makes `foo.gz`. Unchanged
+    /// when it has no file name, `ext` is empty or `ext` holds a `/`.
+    pub fn with_added_extension<r>(self, ext: &[u8]) -> PathBuf in r with Alloc in r {
+        let out: PathBuf in r = PathBuf::with_capacity(self.b.len() +% ext.len() +% 1);
+        out.b.extend_from_slice(self.b);
+        out.add_extension(ext);
+        out
+    }
+
+    /// The path that leads from the directory `base` to this one, both read from one directory or
+    /// both absolute: `../lib/a` for `src/lib/a` from `src/bin`, `.` for `base` itself. `None` when
+    /// one of the two is absolute and the other not, or when `base` climbs by a `..` that this path
+    /// does not share, since the name of the directory it left is not known. By the text alone: where
+    /// a directory of `base` is a symbolic link, its `..` is not the directory written before it, and
+    /// the path leads elsewhere.
+    ///
+    /// ```weir
+    /// use std::path::{Path};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let page = Path::new(b"site/docs/fs/index.html");
+    ///     for from in &[b"site/docs/fs", b"site/blog/2026", b"../other"] {
+    ///         match page.relative_to(*from) {
+    ///             Some(p) => println(&p),
+    ///             None => println("no way there"),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// //> index.html
+    /// //> ../../docs/fs/index.html
+    /// //> no way there
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn relative_to<r>(self, base: &[u8]) -> Option<PathBuf in r> with Alloc in r {
+        let base = Path::new(base);
+        if self.has_root() != base.has_root() { return None };
+        let to = names(self);
+        let from = names(base);
+        loop {
+            let (t, f) = (to, from);
+            match (to.next(), from.next()) {
+                (Some(x), Some(y)) if x == y => (),
+                _ => {
+                    to = t;
+                    from = f;
+                    break
+                },
+            }
+        };
+        let out: PathBuf in r = PathBuf::new();
+        while let Some(c) = from.next() {
+            if c == ParentDir { return None };
+            out.push(b"..")
+        };
+        while let Some(c) = to.next() { out.push(c.as_bytes()) };
+        if out.b.len() == 0 { out.push(b".") };
+        Some(out)
+    }
+
+    /// The path with each `..` and the name before it taken out, and `.`s and repeated `/`s with
+    /// them (Rust's `normalize_lexically`): `a/c` of `a/b/../c`, the empty path of `a/..`; a leading
+    /// `.` stays. `None` when a `..` climbs above where the path starts, `../a` or `/..`. It tells
+    /// paths written differently apart from different ones, in a build file or a URL, and nothing of
+    /// where a path resolves: where `b` is a symbolic link, `a/b/../c` is not `a/c`. What keeps a
+    /// program beneath a directory is the [`std::fs::Dir`] it opens the path from, not this.
+    pub fn normalize_lexically<r>(self) -> Option<PathBuf in r> with Alloc in r {
+        let out: PathBuf in r = PathBuf::with_capacity(self.b.len());
+        let base = 0usize;
+        for c in self.components() {
+            match c {
+                RootDir | CurDir => {
+                    out.push(c.as_bytes());
+                    base = out.b.len()
+                },
+                ParentDir => {
+                    if out.b.len() == base { return None };
+                    let _ = out.pop();
+                },
+                Normal(name) => out.push(name),
+            }
+        };
+        Some(out)
+    }
+
     // Where the file name starts and ends in the path's bytes, if the path has one.
     fn name_span(self) -> Option<(usize, usize)> {
         let c = self.components();
@@ -505,6 +600,28 @@ impl Path {
         let (start, end) = self.name_span()?;
         let (stem, _) = split_dot(tail(head(self.b, end), start));
         Some(start +% stem)
+    }
+}
+
+// `p`'s components without a leading `.`, which leads nowhere.
+fn names(p: Path) -> Components {
+    let c = p.components();
+    let rest = c;
+    if rest.next() == Some(CurDir) { rest } else { c }
+}
+
+/// A path and each of its parents, from [`Path::ancestors`].
+pub struct Ancestors: copy {
+    next: Option<Path>,
+}
+
+impl Iterator for Ancestors {
+    type Item = Path;
+
+    fn next(&mut self) -> Option<Path> {
+        let p = self.next?;
+        self.next = p.parent();
+        Some(p)
     }
 }
 
@@ -610,7 +727,7 @@ impl Debug for Path {
 
 /// An owned path in any region (Rust's `PathBuf`): its bytes in a `Buf<u8>`. Read it through
 /// [`PathBuf::as_path`]; change it with [`PathBuf::push`], [`PathBuf::pop`],
-/// [`PathBuf::set_file_name`] and [`PathBuf::set_extension`], each serving the region the path
+/// [`PathBuf::set_file_name`], [`PathBuf::set_extension`] and [`PathBuf::add_extension`], each serving the region the path
 /// is in.
 pub struct PathBuf {
     b: Buf<u8>,
@@ -696,6 +813,21 @@ impl<r> PathBuf in r {
         if find(ext, 0, b'/') < ext.len() { return false };
         cut(&mut self.b, end);
         if 0 < ext.len() {
+            self.b.push(b'.');
+            self.b.extend_from_slice(ext)
+        };
+        true
+    }
+
+    /// Adds `.` and `ext` after the file name, whatever extension it has (Rust's `add_extension`):
+    /// `a.txt` with `bak` is `a.txt.bak`. The path is cut after the file name, a trailing `/` with
+    /// it; an empty `ext` changes nothing. `false`, the path unchanged, when it has no file name or
+    /// when `ext` holds a `/` (where Rust panics).
+    pub fn add_extension(&mut self, ext: &[u8]) -> Bool with Alloc in r {
+        let Some((_, end)) = self.as_path().name_span() else { return false };
+        if find(ext, 0, b'/') < ext.len() { return false };
+        if 0 < ext.len() {
+            cut(&mut self.b, end);
             self.b.push(b'.');
             self.b.extend_from_slice(ext)
         };

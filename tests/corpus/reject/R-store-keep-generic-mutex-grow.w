@@ -1,7 +1,6 @@
-// corpus.md §5.L.4 R-store-keep-generic-mutex-grow ❌ R-ShapeStable, R-Loan: a generic `tie<T>` handed `&Buf<T>` performs a `keep` op on two of its elements, whose clause stores one into the other's `Mutex`; the caller then grows the buffer and reads the stored borrow
-// `tie` cannot see a `Mutex` in `T`, but `link`'s clause, for `T = W`, can: an `&T` handed to an op declaring a `keep` parameter may be stored into (R-Store clauses 5, 14), so `tie`'s exit finds a borrow into a shape of `*xs` left in it (R-ShapeStable clause 6). What the capability's clauses may lend of its Δ_inst `Lock` lands there too, as through an `&mut` argument (R-HandOut clause 5), so the read under `lk` is R-Loan. Hole 12778, decision 13030. Unchecked, `raw` fires at the read.
-//~ ERROR R-ShapeStable @11
-//~ ERROR R-Loan @21
+// corpus.md §5.L.4 R-store-keep-generic-mutex-grow ❌ R-ShapeStable: a generic `tie<T>` handed `&Buf<T>` performs a `keep` op on two of its elements, whose clause stores one into the other's `Mutex`; the caller then grows the buffer and reads the stored borrow
+// `tie` cannot see a `Mutex` in `T`, but `link`'s clause, for `T = W`, can: an `&T` handed to an op declaring a `keep` parameter may be stored into (R-Store clauses 5, 14), so `tie`'s exit finds a borrow into a shape of `*xs` left in it (R-ShapeStable clause 6). The caller knows `h`'s clauses, which lend nothing of `lk`, so the read under it is no R-Loan (R-HandOut clause 3, decision 17136). Hole 12778, decision 13030. Unchecked, `raw` fires at the read.
+//~ ERROR R-ShapeStable @10
 //~ UNCHECKED violation raw
 use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Option<&W>] }

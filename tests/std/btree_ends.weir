@@ -1,0 +1,148 @@
+// The iterators of a `BTreeMap` and a `BTreeSet` pulled from both ends, against the keys counted
+// by hand: the keys `0, 2, 4, …` of trees of one to three levels, inserted in ascending,
+// descending and stirred order, every kind of range over them, and each way to share a range
+// between the ends, `f` pulls from the front, then from the back until it is empty, then from the
+// front again, which answers `None`. Then `range_mut` and `values_mut` against the same ranges.
+// With an argument, every range of every tree to 300 keys (a native run's).
+use std::btree::{BTreeMap, BTreeSet, Bound};
+use std::env::{args_len};
+use std::test::{assert, assert_eq};
+
+fn tree(n: usize, order: usize) -> BTreeMap<usize, usize> with Alloc, Panic {
+    let m: BTreeMap<usize, usize> = BTreeMap::new();
+    for i in 0..n {
+        let k = match order {
+            0 => i,
+            1 => n - 1 - i,
+            _ => i * 7919 % n,
+        };
+        m.insert(2 * k, k)
+    };
+    m
+}
+
+fn bound(kind: usize, k: &usize) -> Bound<&{k} usize> {
+    match kind {
+        0 => Included(k),
+        1 => Excluded(k),
+        _ => Unbounded,
+    }
+}
+
+// The keys `2 * from .. 2 * to` are those the bounds admit.
+fn admitted(n: usize, lo: usize, lo_kind: usize, hi: usize, hi_kind: usize) -> (usize, usize) with
+    Panic,
+{
+    let from = match lo_kind {
+        0 => lo.div_ceil(2),
+        1 => lo / 2 + 1,
+        _ => 0,
+    };
+    let to = match hi_kind {
+        0 => hi / 2 + 1,
+        1 => hi.div_ceil(2),
+        _ => n,
+    };
+    let to = if to < n { to } else { n };
+    (if from < to { from } else { to }, to)
+}
+
+fn shared(
+    m: &BTreeMap<usize, usize>,
+    lo: Bound<&usize>,
+    hi: Bound<&usize>,
+    at: (usize, usize),
+    f: usize,
+) with Panic {
+    let (a, b) = at;
+    let it = m.range(lo, hi);
+    for _ in 0..f {
+        let got = it.next();
+        if a < b {
+            assert(got.is_some_and(|(k, v)| *k == 2 * a && *v == a), "a key from the front");
+            a += 1
+        } else {
+            assert(got.is_none(), "too many from the front")
+        }
+    };
+    while a < b {
+        b -= 1;
+        assert(it.next_back().is_some_and(|(k, _)| *k == 2 * b), "a key from the back")
+    };
+    assert(it.next_back().is_none() && it.next().is_none(), "none is left")
+}
+
+fn ranges(m: &mut BTreeMap<usize, usize>, n: usize, step: usize) -> usize with Free, Panic {
+    if step == 0 { return 0 };
+    let seen = 0;
+    for lo in (0..2 * n + 2).iter().step_by(step) {
+        for hi in (0..2 * n + 2).iter().step_by(step) {
+            for kinds in 0..9usize {
+                let (lk, hk) = (kinds / 3, kinds % 3);
+                let (a, b) = admitted(n, lo, lk, hi, hk);
+                for f in [0, 1, (b - a) / 2, b - a, b - a + 1] {
+                    shared(m, bound(lk, &lo), bound(hk, &hi), (a, b), f)
+                };
+                for (k, v) in m.range_mut(bound(lk, &lo), bound(hk, &hi)) {
+                    assert(*k == 2 * a && *v == a, "an entry of range_mut");
+                    a += 1;
+                    seen += 1
+                };
+                assert_eq(a, b)
+            }
+        }
+    };
+    seen
+}
+
+#[test]
+fn whole_iterators_backward() with Alloc, Panic {
+    for n in [0, 1, 15, 16, 130] {
+        let m = tree(n, 2);
+        let i = n;
+        for (k, v) in m.iter().rev() {
+            i -= 1;
+            assert(*k == 2 * i && *v == i, "iter")
+        };
+        assert_eq(i, 0);
+        assert(m.keys().rev().copied().eq((0..n).iter().rev().map(|i| 2 * i)), "keys");
+        assert(m.values().rev().copied().eq((0..n).iter().rev()), "values");
+        for v in m.values_mut() { *v += 1 };
+        for v in m.values_mut().filter(|v| *v % 2 == 0) { *v = 0 };
+        assert(
+            m.values().copied().eq((0..n).iter().map(|i| if i % 2 == 1 { 0 } else { i + 1 })),
+            "written",
+        );
+        let s: BTreeSet<usize> = BTreeSet::from_iter(m.keys().copied());
+        assert(s.iter().rev().copied().eq((0..n).iter().rev().map(|i| 2 * i)), "a set");
+        assert_eq(
+            s.range(Unbounded, Excluded(&9)).next_back().copied(),
+            if n < 5 { m.keys().next_back().copied() } else { Some(8) },
+        )
+    }
+}
+
+fn main() -> usize with Alloc, Env, Panic {
+    let seen = 0;
+    if args_len() == 0 {
+        for (n, step) in [(0, 1), (2, 3), (17, 23)] {
+            let m = tree(n, n % 3);
+            seen += ranges(&mut m, n, step)
+        }
+    } else {
+        for n in 0..40usize {
+            for order in 0..3usize {
+                let m = tree(n, order);
+                ranges(&mut m, n, 1);
+            }
+        };
+        for n in (40..300usize).iter().step_by(9) {
+            let m = tree(n, n % 3);
+            ranges(&mut m, n, 5);
+        }
+    };
+    seen
+}
+
+//> outcome: value 282
+//> trace:

@@ -1,0 +1,213 @@
+// Removal that keeps the order, over elements that own storage and for every set of up to five of
+// them: `drain_if` drained and left at each pull, `retain`, `retain_mut`; and a closure that
+// panics at each element, after which the buffer holds what was kept, the element being judged and
+// those after it.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::panic::{catch_panic};
+use std::string::{String, joined, println};
+use std::test::{assert, assert_eq};
+
+fn texts(n: usize) -> Buf<String> with Alloc {
+    let v = Buf::with_capacity(n);
+    for i in 0..n { v.push(String::from_fmt(&i)) };
+    v
+}
+
+// The digits below `n` whose bit of `set` is `on`, and all from `from` on.
+fn chosen(n: usize, set: usize, on: Bool, from: usize) -> String with Alloc {
+    let (out, left) = (String::new(), set);
+    for i in 0..n {
+        if from <= i || (left % 2 == 1) == on { out.push_fmt(&i) };
+        left /= 2
+    };
+    out
+}
+
+fn all(v: &Buf<String>) -> String with Alloc {
+    String::from_fmt(&joined(v, ""))
+}
+
+// Whether the text of digit `i` stands for a bit of `set`.
+fn is_in(set: usize, x: &String) -> Bool {
+    let (i, left) = (x.as_bytes().parse_u64().ok() ?? 0, set);
+    for _ in 0..i { left /= 2 };
+    left % 2 == 1
+}
+
+// Every subset of `n` elements, the iterator of `drain_if` left after each number of pulls; the
+// buffer is whole before the first.
+fn extracted(n: usize, sets: usize) with Alloc, Panic {
+    for set in 0..sets {
+        for pulls in 0..n + 2 {
+            let v = texts(n);
+            let got = String::new();
+            let it = v.drain_if(|x| is_in(set, x));
+            assert_eq(all(&v), chosen(n, set, false, n));
+            assert_eq(v.capacity(), n);
+            for _ in 0..pulls { if let Some(x) = it.next() { got.push_utf8(x.as_view()) } };
+            let want = chosen(n, set, true, n);
+            assert_eq(got.as_bytes(), &want.as_bytes()[..pulls.min(want.byte_len())])
+        }
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let v = texts(8);
+    for x in v.drain_if(|x| {
+        x.push('!');
+        x.as_bytes() < b"5"
+    }) { println(&x) };
+    println(&joined(&v, " "));
+    let taken: Buf<String> = Buf::new();
+    taken.extend(v.drain_if(|_x| true));
+    println(f"{v.len()} {taken.len()}");
+    let units: Buf<[u8; 0]> = Buf::new();
+    for _ in 0..6 { units.push([]) };
+    let n = 0;
+    units.retain(|_u| {
+        n += 1;
+        n % 3 == 0
+    });
+    println(&units.len())
+}
+
+#[test]
+fn a_few_extracted() with Alloc, Panic {
+    extracted(0, 1);
+    extracted(1, 2);
+    extracted(2, 4);
+    extracted(3, 8)
+}
+
+#[test]
+fn every_set_retained() with Alloc, Panic {
+    for set in 0..32usize {
+        let (v, w) = (texts(5), texts(5));
+        v.retain(|x| is_in(set, x));
+        w.retain_mut(|x| {
+            let keep = is_in(set, x);
+            x.push('.');
+            keep
+        });
+        assert_eq(all(&v), chosen(5, set, true, 5));
+        let dotted = String::new();
+        for x in &v {
+            dotted.push_utf8(x.as_view());
+            dotted.push('.')
+        };
+        assert_eq(all(&w), dotted)
+    }
+}
+
+// What a `drain_if` cut short at element `at` leaves: those kept, those accepted, the rest.
+fn reordered(n: usize, set: usize, at: usize) -> String with Alloc, Panic {
+    let (out, left) = (String::new(), set);
+    let taken = String::new();
+    for i in 0..at {
+        if left % 2 == 1 { out.push_fmt(&i) } else { taken.push_fmt(&i) };
+        left /= 2
+    };
+    out.push_utf8(taken.as_view());
+    for i in at..n { out.push_fmt(&i) };
+    out
+}
+
+// `is_in`, `n` counting the calls and the one numbered `at` a panic.
+fn judged(n: &mut usize, at: usize, set: usize, x: &String) -> Bool with Panic {
+    if *n == at { panic("stop") };
+    *n += 1;
+    is_in(set, x)
+}
+
+#[test]
+fn a_panic_leaves_the_rest() with Alloc, Panic {
+    for set in 0..16usize {
+        for at in 0..4usize {
+            let v = texts(4);
+            let n = 0;
+            assert_eq(catch_panic(|| v.retain(|x| judged(&mut n, at, set, x))).is_err(), true);
+            assert_eq(all(&v), chosen(4, set, true, at));
+            let v = texts(4);
+            n = 0;
+            assert_eq(catch_panic(|| v.retain_mut(|x| judged(&mut n, at, set, x))).is_err(), true);
+            assert_eq(all(&v), chosen(4, set, true, at));
+            let v = texts(4);
+            n = 0;
+            let r = catch_panic(|| v.drain_if(|x| !judged(&mut n, at, set, x)));
+            assert(r.is_err(), "no panic");
+            assert_eq(all(&v), reordered(4, set, at))
+        }
+    }
+}
+
+// `dedup_by` joins a run by parity.
+#[test]
+fn runs_joined() with Alloc, Panic {
+    for at in 0..4usize {
+        let v: Buf<String> = Buf::new();
+        for x in &[1usize, 3, 2, 5, 7] { v.push(String::from_fmt(x)) };
+        let n = 0;
+        let r = catch_panic(
+            || v.dedup_by(|a, b| {
+                if n == at { panic("stop") };
+                n += 1;
+                a.as_bytes()[0] % 2 == b.as_bytes()[0] % 2
+            }),
+        );
+        assert_eq(r.is_err(), true);
+        assert_eq(all(&v), String::from_str(["13257", "1257", "1257", "1257"][at]))
+    }
+}
+
+// Refused at each allocation, `drain_if` loses nothing.
+#[test]
+fn a_refusal_leaves_every_element() with Alloc, Panic {
+    let k = 0;
+    loop {
+        let v = texts(12);
+        let done = with FailAfter(k) {
+            v.drain_if(|x| !(x.as_bytes() is [b'1', ..]));
+            Some(())
+        };
+        if done.is_some() {
+            assert(2 < k, "it grew more than twice");
+            assert_eq(String::from_fmt(&joined(&v, " ")), String::from_str("1 10 11"));
+            return
+        };
+        v.sort_by_key(|x| x.as_bytes().parse_u64().ok() ?? 99);
+        assert_eq(all(&v), all(&texts(12)));
+        k += 1
+    }
+}
+
+// Elements that count their owners, and a loop that puts some back.
+#[test]
+fn shared_elements_and_a_requeue() with Alloc, Panic {
+    let (r, a) = (rc(1), arc(2));
+    let v = Buf::new();
+    let w = Buf::new();
+    for _ in 0..4 {
+        v.push(rc_clone(&r));
+        w.push(arc_clone(&a))
+    };
+    let n = 0;
+    for x in v.drain_if(|_x| true) {
+        n += *x;
+        if n < 3 { v.push(x) }
+    };
+    for x in w.drain_if(|_x| true) { n += *x };
+    assert_eq(n, 12);
+    assert_eq(v.len(), 2)
+}
+
+//> 0!
+//> 1!
+//> 2!
+//> 3!
+//> 4!
+//> 5! 6! 7!
+//> 0 3
+//> 2
+//> outcome: value ()
+//> trace:

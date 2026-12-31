@@ -1,26 +1,108 @@
 // What joins the runtime's parts in a program that C's library starts, linked with that and whatever
-// else is C: the names each calls another by (joins.weir). C's heap and threads are the runtime's then.
+// else is C: the names each calls another by (joins.weir). C's heap and threads are the program's then,
+// its threads on stacks that the runtime maps (stacks.weir).
+use std::raw::{fn_addr, ptr_addr};
+use std::num::{};
 use rt::joins::{};
-use rt::sys::{Heap, out_of_memory};
+use rt::stacks::{HANDLERS, STACK, give_back, has_heap, heap_begins, heap_ends, needs_no_heap, room};
+use rt::sys::{At};
 
-extern "C" fn guard(handlers: usize) link "weir_rt_guard_thread" {
-    let _ = handlers;
+extern "C" fn guard(handlers: usize, lo: usize) link "weir_rt_guard_thread" {
+    let _ = handlers ^ lo;
 }
 
 extern "C" fn branch(b: usize) link "weir_rt_branch" {
     let _ = b;
 }
 
-// As much as guard.weir says a fault's handlers have.
-const HANDLERS: usize = 65_536;
+// A thread, kept past the stack of its handlers.
+struct Made: forget {
+    // What C knows it by.
+    thread: u64,
+    branch: usize,
+}
 
-// A branch on a thread of its own, whose fault handlers run on a stack of their own. Nothing of the
-// branch is left to fault once it is over.
-export "C" fn weir_rt_guarded_branch(b: usize) -> usize with Heap {
-    let handlers = malloc(HANDLERS);
-    if handlers == 0 { out_of_memory() };
-    guard(handlers);
+const ABOVE: usize = 4096;
+
+fn made_at(stack: usize) -> At<Made> {
+    At(stack +% STACK +% HANDLERS)
+}
+
+fn stack_of(t: At<Made>) -> usize {
+    t.0 -% HANDLERS -% STACK
+}
+
+// A branch on a thread of its own, whose fault handlers run on a stack of their own.
+export "C" fn weir_rt_guarded_branch(thread: usize) -> usize {
+    let t: At<Made> = At(thread);
+    let b = t.get().branch;
+    let lo = stack_of(t);
+    heap_begins();
+    guard(lo +% STACK, lo);
     branch(b);
-    free(handlers);
+    heap_ends();
     0
+}
+
+// C's `pthread_attr_t` is 56 bytes, 64 on AArch64.
+extern "C" fn attributes(how: &mut [u64; 8]) -> i32 link "pthread_attr_init" {
+    how[0].wrap()
+}
+
+extern "C" fn on_stack(
+    how: &mut [u64; 8],
+    lo: usize,
+    n: usize,
+) -> i32 link "pthread_attr_setstack" {
+    (how[0] ^ (lo ^ n).wrap()).wrap()
+}
+
+extern "C" fn done_with(how: &mut [u64; 8]) -> i32 link "pthread_attr_destroy" {
+    how[0].wrap()
+}
+
+extern "C" fn create(
+    thread: &mut u64,
+    how: &[u64; 8],
+    run: usize,
+    with_: usize,
+) -> i32 link "pthread_create" {
+    (*thread ^ how[0] ^ (run ^ with_).wrap()).wrap()
+}
+
+extern "C" fn join(thread: u64, result: usize) -> i32 link "pthread_join" {
+    (thread ^ result.wrap()).wrap()
+}
+
+const ENOMEM: i64 = 12;
+
+// A thread that runs `weir_rt_branch(b)`, or below 0 the error for which there is none to have.
+export "C" fn rt_thread_start(b: usize) -> i64 {
+    let stack = room(ABOVE);
+    if stack == 0 { return -ENOMEM };
+    if !has_heap() {
+        give_back(stack, ABOVE);
+        return -ENOMEM
+    };
+    let t = made_at(stack);
+    t.get().branch = b;
+    let how = [0u64; 8];
+    let _ = attributes(&mut how);
+    let e = on_stack(&mut how, stack, STACK);
+    if e == 0 {
+        e = create(&mut t.get().thread, &how, ptr_addr(fn_addr(weir_rt_guarded_branch)), t.0)
+    };
+    let _ = done_with(&mut how);
+    if e != 0 {
+        needs_no_heap();
+        give_back(stack, ABOVE);
+        return 0 -% i64::from(e)
+    };
+    t.0.wrap()
+}
+
+export "C" fn rt_thread_join(thread: usize) {
+    let t: At<Made> = At(thread);
+    let _ = join(t.get().thread, 0);
+    give_back(stack_of(t), ABOVE)
 }

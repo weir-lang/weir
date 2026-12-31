@@ -1,0 +1,220 @@
+// `std::base64` without a `Buf`, and in pieces: the text of every length, whole, cut short, with a
+// byte changed or padding moved, read by `decode_slice`, `decode_in_place` and a `Decoder` fed it
+// cut at every place, answers what `decode` answers, bytes and error; and an `Encoder` fed the
+// bytes in pieces of every size writes what `encode` writes.
+use std::base64::{Alphabet, BufferTooShort, DecodeError, Standard, UrlSafe};
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+
+fn bytes(n: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for i in 0..n { b.push((i *% 151 +% 89).wrap::<u8>()) };
+    b
+}
+
+fn encoded(a: Alphabet, b: &[u8]) -> Buf<u8> with Alloc {
+    let t: Buf<u8> = Buf::new();
+    a.encode(b, &mut t);
+    t
+}
+
+fn whole(a: Alphabet, t: &[u8]) -> Result<Buf<u8>, DecodeError> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    a.decode(t, &mut out)?;
+    Ok(out)
+}
+
+fn pieces(a: Alphabet, t: &[u8], lo: usize, hi: usize) -> Result<Buf<u8>, DecodeError> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<u8> = Buf::new();
+    let d = a.decoder();
+    d.update(&t[..lo], &mut out)?;
+    d.update(&t[lo..hi], &mut out)?;
+    d.update(&t[hi..], &mut out)?;
+    d.finish(&mut out)?;
+    Ok(out)
+}
+
+fn check(a: Alphabet, t: &[u8]) with Alloc, Panic {
+    let want = whole(a, t);
+    for hi in 0..=t.len() {
+        for lo in 0..=hi { assert(pieces(a, t, lo, hi) == want, "three pieces") }
+    };
+    unbuffered(a, t, &want)
+}
+
+fn unbuffered(a: Alphabet, t: &[u8], want: &Result<Buf<u8>, DecodeError>) with Alloc, Panic {
+    let room: Buf<u8> = Buf::new();
+    room.resize(t.len(), 0);
+    let r = a.decode_slice(t, room.as_bytes_mut());
+    let b = Buf::from_slice(t);
+    let q = a.decode_in_place(b.as_bytes_mut());
+    match want {
+        Ok(w) => {
+            assert_eq(r, Ok(w.len()));
+            assert_eq(q, Ok(w.len()));
+            assert(&room[..w.len()] == &w[..], "a slice's bytes");
+            assert(&b[..w.len()] == &w[..], "the bytes in place");
+            if 0 < w.len() {
+                let short = &mut room[..w.len() - 1];
+                assert_eq(a.decode_slice(t, short), Err(BufferTooShort(w.len())))
+            }
+        },
+        Err(e) => {
+            assert_eq(r, Err(*e));
+            assert_eq(q, Err(*e))
+        },
+    }
+}
+
+fn cut_texts(a: Alphabet) with Alloc, Panic {
+    for n in 0..4usize { check(a, &encoded(a, &bytes(n)[..])[..]) };
+    let t = encoded(a, &bytes(5)[..]);
+    for k in 0..=t.len() { check(a, &t[..k]) }
+}
+
+#[test]
+fn texts_cut_anywhere() with Alloc, Panic {
+    cut_texts(Standard)
+}
+
+#[test]
+fn unpadded_texts_cut_anywhere() with Alloc, Panic {
+    cut_texts(UrlSafe)
+}
+
+// Each byte of a text in turn made one that cannot stand there: no letter, a `=`, or a letter whose
+// low bits the last byte does not hold.
+fn mutated(a: Alphabet, n: usize) with Alloc, Panic {
+    let t = encoded(a, &bytes(n)[..]);
+    for i in 0..t.len() {
+        let was = t[i];
+        for c in b"!=/" {
+            t[i] = *c;
+            check(a, &t[..])
+        };
+        t[i] = was
+    }
+}
+
+#[test]
+fn a_byte_changed() with Alloc, Panic {
+    for n in 1..4usize { mutated(Standard, n) };
+    mutated(UrlSafe, 2)
+}
+
+#[test]
+fn padding_anywhere() with Alloc, Panic {
+    for t in [
+        &b"="[..],
+        b"==",
+        b"===",
+        b"====",
+        b"T===",
+        b"TQ=",
+        b"TQ==",
+        b"TQ===",
+        b"TQ=A",
+        b"TQ==TQ==",
+        b"TWF=",
+        b"TWF==",
+        b"TWFu=",
+        b"TWFu====",
+        b"TR==",
+    ] {
+        check(Standard, t);
+        check(UrlSafe, t)
+    }
+}
+
+// Past the length one step of a vector reads, whole and faulty.
+#[test]
+fn long_texts() with Alloc, Panic {
+    let b = bytes(200);
+    let t = encoded(Standard, &b[..]);
+    for cut in [0usize, 1, 2, 3, 4, 5, 33, 64, 131, 266, 268] {
+        assert_eq(pieces(Standard, &t[..], cut / 2, cut), Ok(b.clone()))
+    };
+    unbuffered(Standard, &t[..], &Ok(b.clone()));
+    for bad in [0usize, 40, 150, 263, 264] {
+        let was = t[bad];
+        t[bad] = b'*';
+        let want = whole(Standard, &t[..]);
+        for cut in [1usize, 38, 151, 265] {
+            assert(pieces(Standard, &t[..], cut / 2, cut) == want, "the fault's place")
+        };
+        unbuffered(Standard, &t[..], &want);
+        t[bad] = was
+    }
+}
+
+// Longer than the piece `decode_in_place` copies out at a time, at each length about its edge.
+#[test]
+fn in_place_past_a_piece() with Alloc, Panic {
+    for n in [767usize, 768, 769, 772] {
+        let b = bytes(n);
+        let t = encoded(UrlSafe, &b[..]);
+        unbuffered(UrlSafe, &t[..], &Ok(b))
+    };
+    let t = encoded(Standard, &bytes(800)[..]);
+    t[1050] = b'*';
+    unbuffered(Standard, &t[..], &whole(Standard, &t[..]))
+}
+
+#[test]
+fn an_encoder_fed_pieces() with Alloc, Panic {
+    let b = bytes(17);
+    for a in [Standard, UrlSafe] {
+        for n in [0usize, 1, 2, 3, 16, 17] {
+            let want = encoded(a, &b[..n]);
+            for size in 1..=n.max(1) {
+                let out: Buf<u8> = Buf::new();
+                let room = [0u8; 64];
+                let at = 0;
+                let (e, f) = (a.encoder(), a.encoder());
+                let i = 0;
+                while i < n {
+                    let piece = &b[i..n.min(i + size)];
+                    e.update(piece, &mut out);
+                    assert_eq(f.update_slice(piece, &mut room[at..]), Some(out.len() - at));
+                    at = out.len();
+                    i += size
+                };
+                e.finish(&mut out);
+                let last = f.finish_slice(&mut room[at..]).expect("room for the end");
+                assert(&out[..] == &want[..], "the text in a Buf");
+                assert(&room[..at + last] == &want[..], "the text in a slice")
+            }
+        }
+    }
+}
+
+// A slice too short takes nothing: the call may be made again.
+#[test]
+fn a_short_slice_is_refused_whole() with Alloc, Panic {
+    let room = [0u8; 8];
+    assert_eq(Standard.encode_slice(b"abcd", &mut room[..7]), None);
+    assert_eq(Standard.encode_slice(b"abcd", &mut room), Some(8));
+    assert_eq(&room[..], b"YWJjZA==");
+    let e = Standard.encoder();
+    assert_eq(e.update_slice(b"ab", &mut []), Some(0));
+    assert_eq(e.update_slice(b"cd", &mut room[..3]), None);
+    assert_eq(e.update_slice(b"cd", &mut room), Some(4));
+    assert_eq(e.finish_slice(&mut room[..3]), None);
+    assert_eq(e.finish_slice(&mut room), Some(4));
+    let d = Standard.decoder();
+    assert_eq(d.update_slice(b"YWJjZ", &mut room[..2]), Err(BufferTooShort(3)));
+    assert_eq(d.update_slice(b"YWJjZ", &mut room), Ok(3));
+    assert_eq(d.update_slice(b"A=", &mut []), Ok(0));
+    assert_eq(d.update_slice(b"=", &mut []), Ok(0));
+    assert_eq(d.finish_slice(&mut []), Err(BufferTooShort(1)));
+    assert_eq(d.finish_slice(&mut room), Ok(1));
+    assert_eq(room[0], b'd')
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

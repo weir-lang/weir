@@ -216,6 +216,15 @@ pub fn view_of(cx: &mut Cx, base: ExprId) -> View with Refusing {
     v
 }
 
+// Whether inference changes nothing of the type of `base` any more, which `view_of` has looked at.
+fn is_known(cx: &mut Cx, base: ExprId) -> Bool with Alloc, Panic {
+    if let Expr::Name(n) = cx.hir.get(base) {
+        let n = if n == SELF { SELF_PARAM } else { n };
+        if let Some(l) = cx.local(n) { return !cx.infer.open(&mut cx.types, l.ty, true) }
+    };
+    cx.here.seen.contains_key(&base)
+}
+
 // What `x` is for `x[i]`; `None`, which is told, where no index form takes it: it is no array,
 // `Buf` or slice through at most one borrow. One of no type yet takes the form of bytes, which
 // settles it.
@@ -473,6 +482,11 @@ pub fn read(cx: &mut Cx, x: ExprId, i: Index, want: Option<TyId>) -> NodeId with
             either(cx, "index__std__slice", "index_checked__std__slice")
         } else {
             either(cx, "Buf__std__buf__get", "Buf__std__buf__get_checked")
+        };
+        // An element whose type is known is of that: what is expected would only be asked of the
+        // container, and an index may be a `u32` where a `usize` is expected.
+        if let Some(t) = want && !cx.infer.open(&mut cx.types, t, true) && is_known(cx, x) {
+            want = None
         };
         let b = lent(cx, x, v, Mutability::Shared);
         std_call(cx, name, &[b, i])

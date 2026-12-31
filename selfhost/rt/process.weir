@@ -3,16 +3,16 @@
 // A thread's own storage is found from a register of the CPU's: it lies below the address that it
 // holds, or on another machine above. What the linker laid out for each thread (PT_TLS) is copied
 // there. Beside it is the thread's control block. A thread that this file starts has one
-// mapping: a guard that no access is allowed to, its stack, the stack of its fault handlers, its
-// storage and its block. The kernel writes the thread's number in the block, and zeroes and wakes it
-// once the thread is over.
+// mapping (stacks.weir), whose last bytes are its storage and its block. The kernel writes the
+// thread's number in the block, and zeroes and wakes it once the thread is over.
 use std::raw::{fn_addr, ptr_addr, ptr_from_addr};
 use std::iter::{Iterator};
 use std::num::{};
 use rt::libc::{wide};
-use rt::linux::{CLOCK_GETTIME, EXIT_GROUP, FUTEX, MADVISE, MMAP, MPROTECT, MUNMAP, READS_CLOCK};
+use rt::linux::{CLOCK_GETTIME, EXIT_GROUP, FUTEX, MMAP, MPROTECT, MUNMAP, READS_CLOCK};
 use rt::linux::{IS_ABOVE, SET_TID_ADDRESS, call, set_thread};
-use rt::sys::{At, copy, zero};
+use rt::stacks::{HANDLERS, STACK, give_back, has_heap, heap_begins, heap_ends, needs_no_heap, room};
+use rt::sys::{At, copy};
 
 // ── The program's storage of each thread ──
 
@@ -36,8 +36,6 @@ struct Process {
     // What to run with a thread's value of each key as the thread ends.
     keys: [usize; 8],
     keyed: Atomic<usize>,
-    // Mappings of threads that are over, all of one size, or 0: to start one takes the kernel less.
-    spare: [Atomic<usize>; 8],
 }
 
 static PROCESS: Process;
@@ -55,11 +53,9 @@ struct Block: forget {
     // Not 0 while the thread is.
     number: Atomic<u32>,
     detached: Bool,
-    // Its mapping, 0 for the first thread's, and of that its stack's part.
-    map: usize,
-    mapped: usize,
+    // Where its stack starts, for one that this file started, and the bytes past its handlers' stack.
     stack: usize,
-    stacked: usize,
+    above: usize,
     run: usize,
     with_: usize,
     // Its value of each key.
@@ -115,8 +111,6 @@ fn lay_out(end: usize) -> At<Block> {
 }
 
 // ── The kernel's calls ──
-
-const GUARD_INSTALL: usize = 102;
 
 // MAP_PRIVATE, _ANONYMOUS, _NORESERVE, and _STACK, by which the kernel gives none of it 2 MiB at once.
 const ANONYMOUS: usize = 0x02 | 0x20 | 0x4000 | 0x2_0000;
@@ -410,8 +404,7 @@ pub export "C" fn exit_at_once(status: i32) link "_exit" {
 
 // ── Threads ──
 
-// Of a thread to be: words 0 to 2 are, of one that is, its stack's lowest address, its size and its
-// guard's; word 3, whether nobody waits for its end.
+// Of a thread to be: word 3 is whether nobody waits for its end.
 export "C" fn pthread_attr_init(how: usize) -> i32 {
     let w: At<usize> = At(how);
     for i in 0..7 { *w.nth(i).get() = 0 };
@@ -425,38 +418,6 @@ export "C" fn pthread_attr_destroy(_how: usize) -> i32 {
 export "C" fn pthread_attr_setdetachstate(how: usize, is: i32) -> i32 {
     let w: At<usize> = At(how);
     *w.nth(3).get() = wide(is);
-    0
-}
-
-export "C" fn pthread_self() -> usize {
-    own_block().0
-}
-
-export "C" fn pthread_getattr_np(thread: usize, to: usize) -> i32 {
-    let b: At<Block> = At(thread);
-    let w: At<usize> = At(to);
-    // The kernel alone knows the first thread's.
-    if b.get().map == 0 { return ENOSYS };
-    *w.get() = b.get().stack;
-    *w.nth(1).get() = b.get().stacked;
-    *w.nth(2).get() = PAGE;
-    0
-}
-
-const ENOSYS: i32 = 38;
-
-export "C" fn pthread_attr_getstack(how: usize, lo: usize, size: usize) -> i32 {
-    let w: At<usize> = At(how);
-    let (to_lo, to_size): (At<usize>, At<usize>) = (At(lo), At(size));
-    *to_lo.get() = *w.get();
-    *to_size.get() = *w.nth(1).get();
-    0
-}
-
-export "C" fn pthread_attr_getguardsize(how: usize, size: usize) -> i32 {
-    let w: At<usize> = At(how);
-    let to: At<usize> = At(size);
-    *to.get() = *w.nth(2).get();
     0
 }
 
@@ -474,15 +435,9 @@ pub extern "C" fn c_clone(
 // CLONE_VM, _FS, _FILES, _SIGHAND, _THREAD, _SYSVSEM, _SETTLS, _PARENT_SETTID, _CHILD_CLEARTID.
 const FLAGS: usize = 0x003D_0F00;
 
-// A resumed task runs on its thread's own stack, and chains of them are deep.
-const STACK: usize = 8 << 20;
-
-pub const HANDLERS: usize = 65_536;
-
-// Where the stack of this thread's fault handlers starts, a thread that this file started.
-pub fn handlers() -> usize {
-    let b = own_block().get();
-    b.stack +% b.stacked
+// Where the stack of this thread starts, a thread that this file started.
+pub fn own_stack() -> usize {
+    own_block().get().stack
 }
 
 // Where in a block its number is.
@@ -490,46 +445,22 @@ const NUMBER: usize = 48;
 
 const EAGAIN: i32 = 11;
 
-// A thread's mapping, its guard set and its last `extra` bytes zeros, or 0.
-fn room(whole: usize, extra: usize) -> usize {
-    for s in &process().spare {
-        if s.load(Relaxed) == 0 { continue };
-        let at = s.swap(0, Acquire);
-        if at == 0 { continue };
-        zero(at +% whole -% extra, extra);
-        return at
-    };
-    let at = map(whole);
-    if at == 0 { return 0 };
-    // A guard that is no mapping of its own costs the kernel less, where it has them (Linux 6.13).
-    if call(MADVISE, at, PAGE, GUARD_INSTALL, 0, 0, 0) == 0 { return at };
-    if call(MPROTECT, at, PAGE, 0, 0, 0, 0) != 0 {
-        unmap(at, whole);
-        return 0
-    };
-    at
-}
+const ENOMEM: i32 = 12;
 
-fn give_back(at: usize, whole: usize) {
-    for s in &process().spare {
-        if s.load(Relaxed) == 0 && s.compare_exchange(0, at, Release, Relaxed).is_ok() { return }
+pub export "C" fn pthread_create(thread: usize, how: usize, run: usize, with_: usize) -> i32 {
+    let above = up(beside() +% size_of::<Block>() +% 128, PAGE);
+    let stack = room(above);
+    if stack == 0 { return ENOMEM };
+    if !has_heap() {
+        give_back(stack, above);
+        return ENOMEM
     };
-    unmap(at, whole)
-}
-
-export "C" fn pthread_create(thread: usize, how: usize, run: usize, with_: usize) -> i32 {
-    let extra = up(beside() +% size_of::<Block>() +% 128, PAGE);
-    let whole = PAGE +% STACK +% HANDLERS +% extra;
-    let at = room(whole, extra);
-    if at == 0 { return EAGAIN };
-    let b = lay_out(at +% whole);
+    let b = lay_out(stack +% STACK +% HANDLERS +% above);
     let t = b.get();
     let asks: At<usize> = At(how);
     t.detached = how != 0 && *asks.nth(3).get() != 0;
-    t.map = at;
-    t.mapped = whole;
-    t.stack = at +% PAGE;
-    t.stacked = STACK;
+    t.stack = stack;
+    t.above = above;
     t.run = run;
     t.with_ = with_;
     // Before the thread runs, as it may be waited for by then.
@@ -537,14 +468,15 @@ export "C" fn pthread_create(thread: usize, how: usize, run: usize, with_: usize
     *to.get() = b.0;
     let r = c_clone(
         FLAGS,
-        at +% PAGE +% STACK,
+        stack +% STACK,
         held(b),
         b.0 +% NUMBER,
         ptr_addr(fn_addr(weir_rt_thread)),
         b.0,
     );
     if r < 0 {
-        give_back(at, whole);
+        needs_no_heap();
+        give_back(stack, above);
         return (0 -% r).wrap()
     };
     0
@@ -555,11 +487,13 @@ export "C" fn pthread_create(thread: usize, how: usize, run: usize, with_: usize
 export "C" fn weir_rt_thread(at: usize) with Calls {
     let b: At<Block> = At(at);
     *own_block() = b;
+    heap_begins();
     let _ = Calls.run(b.get().run, b.get().with_);
+    heap_ends();
     end_values(b.get())
 }
 
-export "C" fn pthread_join(thread: usize, _result: usize) -> i32 {
+pub export "C" fn pthread_join(thread: usize, _result: usize) -> i32 {
     let b: At<Block> = At(thread);
     loop {
         let n = b.get().number.load(Acquire);
@@ -567,7 +501,7 @@ export "C" fn pthread_join(thread: usize, _result: usize) -> i32 {
         // The kernel wakes it as a word that processes share.
         let _ = call(FUTEX, b.0 +% NUMBER, 0, n.wrap(), 0, 0, 0);
     };
-    give_back(b.get().map, b.get().mapped);
+    give_back(b.get().stack, b.get().above);
     0
 }
 
