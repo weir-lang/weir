@@ -11,6 +11,7 @@ use std::buf::{Buf};
 use std::num::{};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{ACCEPT, CLOSE, EAGAIN, EMFILE, ENFILE, ENOMEM, FSTAT, Host, LIST, MKDIRAT, OPENAT};
+use rt::host::{GET_OPTION, LINKAT, LOCK, RECV_FROM, SEND_TO, SET_OPTION, SET_SIZE};
 use rt::host::{POLL, READLINKAT, READ_AT, RECV, REMOVEAT, RENAMEAT, SEND, SHUTDOWN, SIZE, SOCKNAME};
 use rt::host::{STATAT, SYMLINKAT, SYNC, TRUNCATED, WORKERS, WRITE_AT, WRITING};
 use rt::slots::{DevOp, Pending, Ran, Table, mine, own_op, shared};
@@ -305,7 +306,7 @@ fn note_sync(p: &mut Pending) with Alloc, Futex {
 // `p` did what it was asked, with result `val`.
 #[inline(always)]
 pub fn did_run(p: &Pending, val: i64) with Alloc, Futex {
-    if p.op is OPENAT | WRITE_AT | SYNC { note_written(p, val) }
+    if p.op is OPENAT | WRITE_AT | SET_SIZE | SYNC { note_written(p, val) }
 }
 
 #[inline(never)]
@@ -315,7 +316,7 @@ fn note_written(p: &Pending, val: i64) with Alloc, Futex {
             let wrote = if p.x & TRUNCATED != 0 { 1u64 } else { 0 };
             with_synced(val, |s| { *s = Synced { wrote, synced: 0 } })
         },
-        WRITE_AT => with_synced(p.fd(), |s| { s.wrote +%= 1 }),
+        WRITE_AT | SET_SIZE => with_synced(p.fd(), |s| { s.wrote +%= 1 }),
         SYNC => with_synced(p.fd(), |s| if s.synced < p.seen { s.synced = p.seen }),
         _ => (),
     }
@@ -355,6 +356,13 @@ pub fn crossing(p: &Pending) -> usize with Alloc, Futex {
         | FSTAT
         | READLINKAT
         | SYMLINKAT
+        | LINKAT
+        | SET_SIZE
+        | LOCK
+        | SEND_TO
+        | RECV_FROM
+        | SET_OPTION
+        | GET_OPTION
         | SHUTDOWN
         | SOCKNAME => p.fd(),
         CLOSE => p.x,

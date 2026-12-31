@@ -3,9 +3,8 @@
 // where the op would wait, `sys_run_in` where a cancel of its table came first; `slot_submit` parks
 // a continuation until the op is done. And what a program does to the simulated disk.
 use table::{rows};
-use token::{IntTy};
 use ast::{Kind};
-use native::types::{TyId, Ty, INT, U32, USIZE, BOOL, UNIT, BYTES, NEVER};
+use native::types::{TyId, Ty, INT, USIZE, BOOL, UNIT, BYTES, NEVER};
 use native::index::{Index, Call, Expr, Callee, Root};
 use builtin::{Op, Device, Sys, Disk};
 use native::insts::{Cap};
@@ -13,8 +12,8 @@ use native::slots::{awaits, mark, note_shield, reached, table};
 use native::lower::{Cx};
 use native::expr::{Out, To, DEAD, expr, deliver, written_at};
 use native::value::{arg, arg_id, given, prelude_ty, room_for, unit, if_some, some};
-use native::mir::{Bin, Cast, Inst as Do, Lowering, Rep, Rt, Test, Val};
-use native::mir::{first, second, load, bin, cast, select, test};
+use native::mir::{Inst as Do, Lowering, Rep, Rt, Test, Val};
+use native::mir::{first, second, load, select, test};
 
 // `op_park_timeout`'s, as `code`'s.
 const PARK_TIMEOUT: u64 = 28;
@@ -50,6 +49,15 @@ fn code(d: Device) -> u64 {
         Symlinkat => 25,
         Shutdown => 26,
         Sockname => 27,
+        Linkat => 29,
+        SetSize => 30,
+        Lock => 31,
+        Bind => 32,
+        SendTo => 33,
+        RecvFrom => 34,
+        SetOption => 35,
+        GetOption => 36,
+        Resolve => 37,
     }
 }
 
@@ -59,11 +67,13 @@ fn answer(cx: &mut Cx, idx: &Index, d: Device) -> TyId with Alloc, Panic {
         Device::ReadAt | Device::WriteAt | Device::Size | Device::List => USIZE,
         Device::Statat | Device::Fstat | Device::Readlinkat => USIZE,
         Device::Recv | Device::Send | Device::Sockname => USIZE,
-        Device::Poll => INT,
+        Device::SendTo | Device::RecvFrom | Device::Resolve => USIZE,
+        Device::Poll | Device::GetOption => INT,
         Device::Openat | Device::Cwd | Device::Preopen => cx.types.of(Ty::Fd),
-        Device::Accept | Device::Listen | Device::Connect => cx.types.of(Ty::Fd),
+        Device::Accept | Device::Listen | Device::Connect | Device::Bind => cx.types.of(Ty::Fd),
         Device::Close | Device::Mkdirat | Device::Removeat | Device::Renameat => UNIT,
         Device::Sync | Device::Symlinkat | Device::Shutdown => UNIT,
+        Device::Linkat | Device::SetSize | Device::Lock | Device::SetOption => UNIT,
         // A clock alone, and nothing: no `Result`.
         Device::Now | Device::Realtime => return INT,
         Device::Timeout | Device::Getrandom => return UNIT,
@@ -73,12 +83,10 @@ fn answer(cx: &mut Cx, idx: &Index, d: Device) -> TyId with Alloc, Panic {
 
 // The type of the op `o`'s operand `i` where that is an integer of a width, which a bare literal
 // takes.
-fn width(cx: &mut Cx, o: Callee, i: usize) -> Option<TyId> with Alloc, Panic {
+fn width(o: Callee, i: usize) -> Option<TyId> {
     let Callee::Op(Op::Device(d)) = o else { return None };
     match (d, i) {
-        (Device::Listen | Device::Connect, 0) => Some(U32),
-        (Device::Listen | Device::Connect, 1) => Some(cx.types.of(Ty::Fixed(IntTy::U16))),
-        (Device::ReadAt | Device::WriteAt | Device::List, 2) => Some(USIZE),
+        (Device::ReadAt | Device::WriteAt | Device::List, 2) | (Device::SetSize, 1) => Some(USIZE),
         _ => None,
     }
 }
@@ -104,9 +112,8 @@ fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val;
     let z = Val::Bits(0);
     let all = [Val::Bits(number), Val::Null, Val::Null, z, Val::Null, z, z, z];
     let (b, n) = (2usize, 6usize);
-    let ip = z;
     for e in rows(&idx.args, op.args), i in 0.. {
-        let want = width(cx, op.callee, i);
+        let want = width(op.callee, i);
         let o = expr(cx, idx, *e, want, To::Value);
         if o.ty == NEVER || !live() { return None };
         match cx.types.get(o.ty) {
@@ -116,16 +123,6 @@ fn operation(cx: &mut Cx, idx: &Index, c: Call, i: usize) -> Option<(TyId, [Val;
                 all[b] = first(o.val);
                 all[b + 1] = second(o.val);
                 b += 2
-            },
-            // A socket address is one integer, its `u32` address above its `u16` port.
-            Ty::Fixed(IntTy::U32) => {
-                let wide = cast(Cast::ExtU, Rep::I32, Rep::I64, o.val);
-                ip = bin(Bin::Mul, Rep::I64, wide, Val::Bits(0x1_0000))
-            },
-            Ty::Fixed(IntTy::U16) => {
-                let port = cast(Cast::ExtU, Rep::I16, Rep::I64, o.val);
-                all[n] = bin(Bin::Add, Rep::I64, ip, port);
-                n += 1
             },
             _ => {
                 all[n] = o.val;

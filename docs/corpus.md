@@ -3932,7 +3932,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-io-write-at-zero-grows** ✅ a zero-length `write_at` changes nothing, even past the end: a read after a zero-length write at 3 finds an empty file (value 0)
 
-**R-sys-local-like-op-result** ❌ R-Linear: a local named like a device op hides it from no call (decision 3913), so `sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4))` runs the device op, and its `Result<Fd, Int>` holds a descriptor nothing closes (R-Sys before, when the local shadowed the op in the checker alone)
+**R-sys-local-like-op-result** ❌ R-Linear: a local named like a device op hides it from no call (decision 3913), so `sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0))` runs the device op, and its `Result<Fd, Int>` holds a descriptor nothing closes (R-Sys before, when the local shadowed the op in the checker alone)
 
 **R-sys-op-arity** ❌ W-Arity: `sys_run` takes its device op with every argument the op declares, so `op_close` with none is refused, and an unchecked run refuses it too
 
@@ -10779,7 +10779,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-listen-any-serves-loopback** ✅ A listener on `0.0.0.0:p` takes the connections to every address of the simulated host, `127.0.0.0/8`: a connect to `127.0.0.1:p`, to `127.0.0.2:p` and to `0.0.0.0:p` (the host itself, as on Linux) each queues on it, and it accepts all three
 
-**R-io-listen-port-int** ❌ W-Type: `op_listen`'s port is a `u16` and its address a `u32` (R-Device clause 9), so an `Int` port, which could name none, is no operand; unchecked, the device refuses the operands as ill-formed
+**R-io-listen-port-int** ❌ W-Type: `op_listen`'s address is a record of bytes (R-Device clause 9), so an `Int` port, which names no address, is no operand; unchecked, the device refuses the operands as ill-formed
 
 **A-io-listen-port-range** ✅ `op_listen` on port 0 binds the lowest free port from 32768, which `op_sockname` reads back, on a loopback address and on `0.0.0.0` (systems.md §27.7, superseding decision 560's `EINVAL`); a port past 65535 is no `u16`
 
@@ -10806,6 +10806,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-io-loopback-reap-earliest** ✅ `slot_reap[lb]` on the root's `Loopback` makes no `device` choice: the first in the device's order completes, so four in-flight timeouts of 40, 30, 20 and 10 ns, submitted in that order, complete earliest deadline first on every path, one outcome where `slot_reap[rx]` explores several (A-io-completion-order)
 
 **A-io-loopback-short-at** ✅ On the root's `Loopback` the program takes an enabled byte op short: `slot_short_at[lb](self.s, 0, 4)` moves `1 + 4 mod (m - 1)` of the `m > 1` bytes the oldest entry could move, all of `m <= 1`, and completes any other op whole; a 4-byte send moves 2, a recv of those 2 moves 1, the next recv the last 1: one outcome, 211, with no `device-short` choice; an index at the count answers 0
+
+**A-io-loopback-timed-none** ✅ On the root's `Loopback` a table whose ops in flight have no deadline has no timed wait: `slot_timed[lb](self.s)` answers 0, `slot_until_at[lb](self.s, 0)` the `Int` maximum, which is no deadline, and `slot_end_at[lb](self.s, 0, 110)` 0, ending nothing, so the listen in flight completes as ever (R-Device clause 11)
 
 **A-io-now-timer-history** ✅ R-Sys clause 2, R-Device clause 10: an executor reads the clock with `sys_run[sy](op_now())` in a `tail` clause while timeouts it submitted are in flight; the simulated clock is the path's timer history, the latest deadline of the timers completed so far whatever their order (§4 device clock), so it never goes back and a task that slept `d` reads at least `d` more
 
@@ -11003,7 +11005,9 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-choice-operand** ❌ W-Type, W-Arity: `choice` takes one `Int`, the number of answers; a `Bool` count and a call with two counts are rejected
 
-**A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `u16`, `u32` or `usize` operand has that type, as for every other built-in's parameter
+**A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
+
+**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: a wait with a deadline, an IPv6 address record, a listen that shares its port. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
 
 **A-disk-close-clean-descriptor** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree (§4 *Device disk*): a close syncs only a descriptor written through since its last successful sync, so closing a clean descriptor of a file leaves another descriptor's writes to it unsynced, as natively, where no `fdatasync` runs; one path
 
@@ -11016,6 +11020,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-disk-names** ✅ R-Device clause 13 on the root's `Loopback` tree: a creation, `rename` or `remove` is unsynced until an `op_sync` of its directory; `disk_settle[lb](-1, how)` settles the tree's unsynced names before any file, as one item (lost takes them all back, kept none, torn the last), a removed file's bytes return with its name; `disk_lose[lb](f, 1)` takes back a directory's unsynced names or a file's unsynced writes, as a failed sync whose pages are evicted loses them, and `disk_lose[lb](d, 0)` leaves a directory's unsynced names in place but never durable, so a sync of it leaves them unsynced and any crash takes them back, until a later change of the directory writes it again: they are unsynced as before the failure, and a sync makes them durable; one path
 
 **A-disk-names-shared-dir** ✅ R-Device clause 13 on the root's `Loopback` tree (§4 *Device disk*): a sync of a directory makes durable each earlier name change sharing a directory with one it makes durable, so a crash never takes back a change a durable one rests on; one path
+
+**A-disk-set-size-and-link** ✅ R-Device clause 13 over `op_set_size` and `op_linkat` on the root's `Loopback` tree (§4 *Device disk*): a length changed since the last sync goes back whole with a crash, or is kept, and never tears, two ways; the close of the descriptor it was changed through makes it durable. A second name of a file is a change of names, which a crash takes back and the file keeps its first
 
 **A-disk-settle** ✅ R-Device clause 13 on the root's `Loopback` tree: a write is unsynced until `op_sync` or a syncing close; `disk_unsynced[lb](-1)` answers in how many ways a crash can leave the first file holding such writes, and `disk_settle[lb](-1, how)` leaves it as a crash would, lost, kept, or torn three ways (the last write cut to its first half, missing its first half, or missing its second half with the file as long as if written, a missing byte zero past the old end); `disk_lose[lb](f, 0)` leaves the writes readable but never durable, a later sync succeeding without them and any crash taking them back, and `disk_lose[lb](f, 1)` takes them back now; one path
 

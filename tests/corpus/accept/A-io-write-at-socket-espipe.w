@@ -6,8 +6,8 @@ fn code(r: Result<usize, Int>) -> Int {
 fn main[sy: Sys]() -> Int {
     let b: Array[1] u8 = array_repeat(0u8, 1);
     let back: Array[1] u8 = array_repeat(0u8, 1);
-    match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
-        Ok(l) => match sys_run[sy](op_connect(0x7f000001u32, 8080u16)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)) {
+        Ok(l) => match sys_run[sy](op_connect(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 9223372036854775807)) {
             Ok(c) => {
                 let w = code(sys_run[sy](op_write_at(&c, array_view(&b), 0usize)));
                 let r = code(sys_run[sy](op_read_at(&c, array_view_mut(&mut back), 0usize)));

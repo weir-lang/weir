@@ -13,7 +13,7 @@ effect Fs {
 }
 handler Files[rx: Reactor](s: Slots[Unit, once]) for Fs shared cross {
     once cwd() cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_cwd()); () }
-    once open(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags)); () }
+    once open(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags, 0o644)); () }
     once write_at(f: &Fd, b: &Slice u8, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_write_at(f, b, off)); () }
     linear close(f: Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_close(f)); () }
     finally {
@@ -39,7 +39,7 @@ fn blocking[sy: Sys](name: &Slice u8, data: &Slice u8) -> Int {
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
             // WRITE
-            let r = match sys_run[sy](op_openat(&d, name, 10)) {
+            let r = match sys_run[sy](op_openat(&d, name, 10, 0o644)) {
                 Ok(f) => {
                     let w = count_code(sys_run[sy](op_write_at(&f, data, 0usize)));
                     w *% 100 +% unit_code(sys_run[sy](op_close(f)))

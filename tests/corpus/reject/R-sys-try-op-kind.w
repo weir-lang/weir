@@ -4,7 +4,7 @@
 //~ ERROR R-Sys @8
 //~ ERROR R-Sys @9
 fn main[sy: Sys]() -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)) {
         Ok(l) => match sys_try[sy](op_timeout(5)) {
             Some(u) => match sys_try[sy](op_close(l)) { Some(v) => 1, None => 0 },
             None => { sys_run[sy](op_close(l)); 0 }

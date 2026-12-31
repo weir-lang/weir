@@ -4780,7 +4780,7 @@ pub fn spawn_clients(port: u16) with Net {
 
 ### Blocking
 
-`std::net::Blocking` answers each `Net` op with one blocking system call: its clause for `recv_errno` is `tail fn recv_errno(fd: &Fd, b: &mut [u8]) { match sys_run_in(self.s, op_recv(fd, b)) { Some(r) => r, None => Err(125) } }`, a call that waits as an entry of the executor's table `self.s`, so `stop()` can end the wait (`None`, answered as `ECANCELED`, which `recv` hands its caller as `Err(Cancelled)`). `spawn` queues the task, and a pool of 256 OS threads in its `finally` runs each queued task to its end, so a keep-alive connection holds its thread until the client closes it. The main puts the admissions in an `Atomic<Int>` the acceptor counts down and installs the executor; inside it, it opens the listener and moves it into the acceptor's task, which closes it as it ends:
+`std::net::Blocking` answers each `Net` op with one blocking system call: its clause for `recv_errno` is `tail fn recv_errno(fd: &Fd, b: &mut [u8]) { match sys_run_in(self.s, op_recv(fd, b, NO_DEADLINE)) { Some(r) => r, None => Err(125) } }`, a call that waits as an entry of the executor's table `self.s`, so `stop()` can end the wait (`None`, answered as `ECANCELED`, which `recv` hands its caller as `Err(Cancelled)`). `spawn` queues the task, and a pool of 256 OS threads in its `finally` runs each queued task to its end, so a keep-alive connection holds its thread until the client closes it. The main puts the admissions in an `Atomic<Int>` the acceptor counts down and installs the executor; inside it, it opens the listener and moves it into the acceptor's task, which closes it as it ends:
 
 ```weir
 // `http.weir`'s server and six clients in one process, on the blocking runtime: the server is
@@ -4819,7 +4819,7 @@ trace: GET / ok, GET /len/16 ok, GET /nope ok, malformed: 400, HTTP/1.0: closed,
 
 ### Evented
 
-`std::net::Evented` answers the same ops by submitting them to the reactor with `slot_submit`: the clause takes the caller's continuation as `cont k`, parks it in a slot, and returns to the worker, or cancels `k` once `stop()` has run (`once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k { if self.stopped.load(SeqCst) { cancel k } else { let w = slot_new(self.s); slot_submit(self.s, w, k, op_recv(fd, b)) } }`). `workers` threads (the handler's second field, `Evented(slots(), workers, atomic(false))`) run the ready tasks in `finally` and reap completions; a completion makes its task ready again. `send_errno` first tries the write with `sys_try`, which never waits: a reply the socket takes at once answers `Some`, and the clause resumes `k` with it at once, so the task runs on without parking. Only `None`, a full send buffer, submits the write. `recv_errno` does not try first, since a keep-alive client's next request is rarely there yet. The main differs only in its import and its executor, given two workers:
+`std::net::Evented` answers the same ops by submitting them to the reactor with `slot_submit`: the clause takes the caller's continuation as `cont k`, parks it in a slot, and returns to the worker, or cancels `k` once `stop()` has run (`once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k { if self.stopped.load(SeqCst) { cancel k } else { let w = slot_new(self.s); slot_submit(self.s, w, k, op_recv(fd, b, NO_DEADLINE)) } }`). `workers` threads (the handler's second field, `Evented(slots(), workers, atomic(false))`) run the ready tasks in `finally` and reap completions; a completion makes its task ready again. `send_errno` first tries the write with `sys_try`, which never waits: a reply the socket takes at once answers `Some`, and the clause resumes `k` with it at once, so the task runs on without parking. Only `None`, a full send buffer, submits the write. `recv_errno` does not try first, since a keep-alive client's next request is rarely there yet. The main differs only in its import and its executor, given two workers:
 
 ```weir
 // `http.weir`'s server and six clients in one process, on the evented runtime: the server is
@@ -4863,10 +4863,10 @@ Both handlers are ordinary Weir in `std/net.weir`, written without `unsafe`: the
 | | `Blocking` | `Evented` |
 |---|---|---|
 | a connection holds | one of 256 OS threads | a task frame |
-| `listen_errno`, `accept_errno`, `connect_errno` | `tail`: `sys_run_in(self.s, op_accept(l))` (`listen_errno`: `sys_run`) | `once`, `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_accept(l))` |
+| `listen_errno`, `accept_errno`, `connect_errno` | `tail`: `sys_run_in(self.s, op_accept(l, NO_DEADLINE))` (`listen_errno`: `sys_run`) | `once`, `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_accept(l, NO_DEADLINE))` |
 | `sleep` | `once`, `cont k`: `slot_submit(self.s, w, k, op_timeout(d))`, the task parks and its thread runs another | the same |
-| `recv_errno`, `close_errno` | `tail`: `sys_run_in(self.s, op_recv(fd, b))` (`close_errno`: `sys_run`) | `once` (`close_errno`: `linear`, without the `stopped` test), `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_recv(fd, b))` |
-| `send_errno` | `tail`: `sys_run_in(self.s, op_send(fd, b))` | `once`, `cont k`: `sys_try(op_send(fd, b))`, then `resume k(r)` on `Some(r)` or `slot_submit` on `None` |
+| `recv_errno`, `close_errno` | `tail`: `sys_run_in(self.s, op_recv(fd, b, NO_DEADLINE))` (`close_errno`: `sys_run`) | `once` (`close_errno`: `linear`, without the `stopped` test), `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_recv(fd, b, NO_DEADLINE))` |
+| `send_errno` | `tail`: `sys_run_in(self.s, op_send(fd, b, NO_DEADLINE))` | `once`, `cont k`: `sys_try(op_send(fd, b, NO_DEADLINE))`, then `resume k(r)` on `Some(r)` or `slot_submit` on `None` |
 | `spawn` | the same | the same |
 | `finally` | `par[th] i in 0..256`: run queued tasks to their end | `par[th] i in 0..self.workers`: run ready tasks, `slot_reap` completions |
 | `stop()` | each call waiting in the table, and each made from then on, answers `Err(125)` (`ECANCELED`; `Err(Cancelled)` from std's functions) | the task is cancelled at its next suspension; ops in flight are asked to cancel |

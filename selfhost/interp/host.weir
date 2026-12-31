@@ -5,7 +5,7 @@ use std::buf::{Buf};
 use std::env;
 use std::map::{HashMap};
 use std::string::{String};
-use std::device::{map_bytes, op_close, op_cwd, op_fstat, op_getrandom, op_list, op_mkdirat, op_openat, op_read_at, op_readlinkat, op_realtime, op_removeat, op_renameat, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
+use std::device::{map_bytes, op_close, op_cwd, op_fstat, op_getrandom, op_linkat, op_list, op_lock, op_mkdirat, op_openat, op_read_at, op_readlinkat, op_realtime, op_removeat, op_renameat, op_set_size, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
 use builtin::{Device};
 use interp::world::{World};
 
@@ -138,7 +138,7 @@ fn record(d: &Fd) -> Result<Buf<u8>, Int> with Sys, Alloc {
 // What is at `path` beneath `d`, as `World.held` answers it.
 fn read(d: &Fd, path: &[u8], dir: Bool) -> Result<Buf<u8>, Int> with Sys, Alloc, Panic {
     let how = if dir { TO_LIST } else { TO_READ };
-    match sys_run(op_openat(d, if path.is_empty() { b"." } else { path }, how)) {
+    match sys_run(op_openat(d, if path.is_empty() { b"." } else { path }, how, 0o644)) {
         Ok(fd) => {
             let f = Held { fd };
             if dir { entries(&f.fd) } else { bytes(&f.fd) }
@@ -275,16 +275,17 @@ pub handler Process(
             Some(f) if !f.overlay => f,
             _ => return None,
         };
+        let (n, more) = (n[0].wrap::<Int>(), n[1].wrap::<Int>());
         // A new descriptor each time, as the program closes each.
         let opened = match op {
             Cwd | Preopen => {
                 let n = files.find(if op is Preopen { Some(a) } else { None });
                 match files.root(n ?? return Some(Err(ENOENT.wrap::<i64>()))) {
-                    Some(d) => sys_run(op_openat(d, b".", TO_LIST)),
+                    Some(d) => sys_run(op_openat(d, b".", TO_LIST, 0o644)),
                     None => Err(ENOENT),
                 }
             },
-            Openat => sys_run(op_openat(nth(&self.reached.open, fd)?, a, n.wrap::<Int>())),
+            Openat => sys_run(op_openat(nth(&self.reached.open, fd)?, a, n, more)),
             Realtime => return Some(Ok(sys_run(op_realtime()).wrap::<i64>())),
             Getrandom => {
                 sys_run(op_getrandom(to));
@@ -306,13 +307,16 @@ pub handler Process(
                         Size => sys_run(op_size(d)).map(count),
                         List => sys_run(op_list(d, to, at)).map(count),
                         Fstat => sys_run(op_fstat(d, to)).map(count),
-                        Statat => sys_run(op_statat(d, a, n.wrap::<Int>(), to)).map(count),
+                        Statat => sys_run(op_statat(d, a, n, to)).map(count),
                         Readlinkat => sys_run(op_readlinkat(d, a, to)).map(count),
                         Sync => sys_run(op_sync(d)).map(done),
-                        Mkdirat => sys_run(op_mkdirat(d, a)).map(done),
+                        Mkdirat => sys_run(op_mkdirat(d, a, n)).map(done),
                         Removeat => sys_run(op_removeat(d, a)).map(done),
-                        Renameat => sys_run(op_renameat(d, a, b)).map(done),
+                        Renameat => sys_run(op_renameat(d, a, b, n)).map(done),
                         Symlinkat => sys_run(op_symlinkat(d, a, b)).map(done),
+                        Linkat => sys_run(op_linkat(d, a, b)).map(done),
+                        SetSize => sys_run(op_set_size(d, at, more)).map(done),
+                        Lock => sys_run(op_lock(d, n)).map(done),
                         _ => return None,
                     }),
                 )

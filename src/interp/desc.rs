@@ -10,6 +10,7 @@ use super::*;
 /// The errnos the device answers with, as Linux numbers them.
 pub(super) const EIO: i64 = 5;
 pub(super) const EINVAL: i64 = 22;
+pub(super) const ENOSYS: i64 = 38;
 pub(super) const ESPIPE: i64 = 29;
 pub(super) const EPIPE: i64 = 32;
 pub(super) const EADDRINUSE: i64 = 98;
@@ -19,7 +20,7 @@ pub(super) const EADDRNOTAVAIL: i64 = 99;
 pub(super) const ENOTCONN: i64 = 107;
 pub(super) const ECONNRESET: i64 = 104;
 
-/// An IPv4 socket address, the operands of `op_listen` and `op_connect`. A listen on port 0 takes
+/// An IPv4 socket address, as the record `op_listen` and `op_connect` take states it. A listen on port 0 takes
 /// the lowest free port from `EPHEMERAL_PORT` (systems.md §27.7), which `op_sockname` reads back.
 #[derive(Clone, Copy)]
 pub(super) struct SockAddr {
@@ -32,18 +33,16 @@ const ANY: u32 = 0;
 pub(super) const LOOPBACK: u32 = 0x7f00_0001;
 
 impl SockAddr {
-    /// The operands `ip` and `port`: a `u32` and a `u16`, an unsuffixed literal still an `Int`.
-    pub(super) fn of(ip: &Value<'_>, port: &Value<'_>) -> R<SockAddr> {
-        let int = |v: &Value<'_>| match v {
-            Value::Int(n) => Some(i128::from(*n)),
-            Value::Fixed(_, n) => Some(*n),
-            _ => None,
-        };
-        let ip = int(ip).and_then(|n| u32::try_from(n).ok());
-        let port = int(port).and_then(|n| u16::try_from(n).ok());
-        match (ip, port) {
-            (Some(ip), Some(port)) => Ok(SockAddr { ip, port }),
-            _ => ill("a socket address is a `u32` and a `u16`"),
+    /// The address record `b` starts with (`AddrField`): `EINVAL` for a family that is none or a
+    /// record cut short of its family's length.
+    pub(super) fn of(b: &[u8]) -> Result<SockAddr, i64> {
+        match b {
+            [AddrField::IPV4, 0, p0, p1, i0, i1, i2, i3, ..] => Ok(SockAddr {
+                ip: u32::from_be_bytes([*i0, *i1, *i2, *i3]),
+                port: u16::from_le_bytes([*p0, *p1]),
+            }),
+            [AddrField::IPV6, 0, ..] if b.len() >= AddrField::LEN_V6 => Err(ENOSYS),
+            _ => Err(EINVAL),
         }
     }
 
@@ -487,6 +486,21 @@ impl Clone for FileRef {
     }
 }
 
+/// The lock an open file description holds of its file (`op_lock`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lock {
+    None,
+    Shared,
+    Exclusive,
+}
+
+impl Lock {
+    /// Whether two descriptions may hold the two at once.
+    pub(super) fn beside(self, other: Lock) -> bool {
+        self == Lock::None || other == Lock::None || self == other && self == Lock::Shared
+    }
+}
+
 /// An open file description (`op_openat`): its file, the access it was opened for, and its
 /// sync state, which the file ops (files.rs, files/disk.rs) read and set.
 #[derive(Clone)]
@@ -494,6 +508,10 @@ pub(super) struct OpenFile {
     pub(super) file: FileRef,
     pub(super) read: bool,
     pub(super) write: bool,
+    /// Each write through it goes at the file's end.
+    pub(super) append: bool,
+    /// Its lock of a simulated file; the host keeps a host file's.
+    pub(super) lock: Lock,
     /// A write through it completed since its last successful sync: what its close brings to
     /// the device first (decision 4508).
     pub(super) dirty: bool,

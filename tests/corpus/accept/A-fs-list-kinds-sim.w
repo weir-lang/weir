@@ -26,8 +26,8 @@ fn main[sy: Sys, p: Panic]() -> Int {
     let short: Array[2] u8 = array_repeat(0u8, 2);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let m = sys_run[sy](op_mkdirat(&d, array_view(&a)));
-            match sys_run[sy](op_openat(&d, array_view(&b), 6)) {
+            let m = sys_run[sy](op_mkdirat(&d, array_view(&a), 0o755));
+            match sys_run[sy](op_openat(&d, array_view(&b), 6, 0o644)) {
                 Ok(fd) => { sys_run[sy](op_close(fd)); () },
                 Err(e) => event("wrong")
             };

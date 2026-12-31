@@ -145,7 +145,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn file_of(&self, who: i64) -> Option<usize> {
         (self.files.iter()).position(|x| match x {
             FsNode::File {
-                linked: true,
+                links: 1..,
                 unsynced,
                 ..
             } => unsynced.iter().any(|w| who == -1 || w.by == who),
@@ -365,11 +365,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// read before anything takes it back.
     fn change_text(&self, c: &NameChange) -> String {
         match c.edits.as_slice() {
-            [(fd, from, _), (td, to, _)] => format!(
-                "the rename of {} to {}",
-                self.entry_path(*fd, from),
-                self.entry_path(*td, to)
-            ),
+            [(fd, from, _), (td, to, _)] => {
+                let (from, to) = (self.entry_path(*fd, from), self.entry_path(*td, to));
+                if c.swaps {
+                    format!("the exchange of {from} and {to}")
+                } else {
+                    format!("the rename of {from} to {to}")
+                }
+            }
             [(d, name, old)] => {
                 let p = self.entry_path(*d, name);
                 let now = match &self.files[*d] {
@@ -389,8 +392,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// `12 bytes written at 0 to disk0/log`: write `w` to file `n`.
+    /// `12 bytes written at 0 to disk0/log`: write `w` to file `n`; `the change of size of
+    /// disk0/log to 12` where it was that.
     fn write_text(&self, n: usize, w: &Unsynced) -> String {
+        if let Some(to) = w.to {
+            return format!("the change of size of {} to {to}", self.file_path(n));
+        }
         let s = if w.len == 1 { "" } else { "s" };
         format!(
             "{} byte{s} written at {} to {}",
@@ -423,6 +430,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 match how {
                     _ if w.doomed => format!("lost: {t} (its sync failed)"),
                     Settle::Lost => format!("lost: {t}"),
+                    Settle::Torn(_) if Some(i) == last && w.to.is_some() => format!("lost: {t}"),
                     Settle::Torn(tear) if Some(i) == last => match tear {
                         Tear::Prefix if h == 0 => format!("lost: {t}"),
                         Tear::Prefix => format!("torn: {t}: the first {h} on the disk"),
@@ -453,15 +461,15 @@ fn names_outcomes<'c>(cs: impl Iterator<Item = &'c NameChange>) -> i64 {
 /// In how many ways a crash can leave a file's unsynced writes `ws`, a doomed one always taken
 /// back, as `Settle::of` numbers them: lost (only that when every write is doomed), kept, and
 /// the last write not doomed torn to its first half, to its second half, and, when it grew the
-/// file, to its first half at full length. A write of one byte does not tear: its only torn
-/// outcome takes it back whole, none when it is the only write not doomed.
+/// file, to its first half at full length. A write of one byte does not tear, nor a change of
+/// size: its only torn outcome takes it back whole, none when it is the only write not doomed.
 fn file_outcomes(ws: &[Unsynced]) -> i64 {
     let mut live = ws.iter().filter(|w| !w.doomed);
     let Some(last) = live.next_back() else {
         return 1;
     };
     if last.len <= 1 {
-        // One byte does not tear: torn takes it back whole, which is lost when it is alone.
+        // One byte or a length does not tear: torn takes it back whole, which is lost when it is alone.
         if live.next().is_none() { 2 } else { 3 }
     } else if last.off + last.len > last.before {
         5
@@ -497,6 +505,12 @@ fn settle_writes(bytes: &mut Vec<u8>, writes: &[Unsynced], how: Settle) {
         let (Some(d), w) = (d, &writes[i]) else {
             continue;
         };
+        if let Some(to) = w.to {
+            if whole(i) {
+                bytes.resize(to, 0);
+            }
+            continue;
+        }
         let h = w.len / 2;
         match how {
             Settle::Torn(tear) if Some(i) == last => match tear {
@@ -545,10 +559,11 @@ pub(super) fn synced(bytes: &[u8], unsynced: &mut Vec<Unsynced>) {
     let off = (disk.iter().zip(bytes))
         .position(|(a, b)| a != b)
         .unwrap_or(disk.len());
-    if off < bytes.len() {
+    if off < bytes.len() || off < disk.len() {
         unsynced.push(Unsynced {
             off,
             len: bytes.len() - off,
+            to: None,
             before: disk.len(),
             old: disk[off..].to_vec(),
             doomed: true,
@@ -568,9 +583,9 @@ fn split_by(cs: Vec<NameChange>, marked: &[bool]) -> (Vec<NameChange>, Vec<NameC
 
 impl Unsynced {
     /// Takes the write back from `bytes`, which no later write still changes: the bytes it
-    /// overwrote return and the file is cut to its length before it.
+    /// overwrote or cut return and the file has its length before it.
     fn undo(&self, bytes: &mut Vec<u8>) {
-        bytes[self.off..self.off + self.old.len()].copy_from_slice(&self.old);
+        put(bytes, self.off, &self.old);
         bytes.truncate(self.before);
     }
 }

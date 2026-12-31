@@ -55,12 +55,12 @@ handler Pool[rx: Reactor, sy: Sys, th: Threads](s: Slots[Unit, once]) for Tasks 
     }
     once poll(c: &Fd, m: Int) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_poll(c, m));
+        slot_submit[rx](self.s, w, k, op_poll(c, m, 9223372036854775807));
         ()
     }
     once send(c: &Fd, b: &Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_send(c, b));
+        slot_submit[rx](self.s, w, k, op_send(c, b, 9223372036854775807));
         ()
     }
     tail wake(w: Waker) { slot_wake(self.s, w) }
@@ -106,16 +106,14 @@ fn main[rx: Reactor, sy: Sys, th: Threads, al: Alloc, p: Panic]() -> Int {
         let jit = bit_and(wrap<u64, Int>(load_le<u64>[p](array_view(&r), 0usize)), 65535) -% 32768;
         let res = atomic(0);
         let wt = atomic(0);
-        match sys_run[sy](op_listen(0x7f000001u32, 0u16, 4)) {
+        match sys_run[sy](op_listen(b"\x04\x00\x00\x00\x7f\x00\x00\x01", 4, 0)) {
             Ok(l) => {
                 let rec: Array[8] u8 = array_repeat(0u8, 8);
-                let port = match sys_run[sy](op_sockname(&l, 0, array_view_mut(&mut rec))) {
-                    Ok(k) => load_le<u16>[p](array_view(&rec), 2usize),
-                    Err(e) => 0u16
-                };
-                match sys_run[sy](op_connect(0x7f000001u32, port)) {
+                // The listener's own record is the address the connect takes.
+                let _ = sys_run[sy](op_sockname(&l, 0, array_view_mut(&mut rec)));
+                match sys_run[sy](op_connect(array_view(&rec), 9223372036854775807)) {
                     Ok(c) => {
-                        match sys_run[sy](op_accept(&l)) {
+                        match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                             Ok(sv) => {
                                 with ex = Pool[rx, sy, th](slots[al]()) {
                                     let w = ex.waker();

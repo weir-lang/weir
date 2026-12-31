@@ -4,7 +4,7 @@ use std::buf::{Buf};
 use std::rand::{Random, Xoshiro, XoshiroRandom, below, choose, coin, next_u64};
 use std::string::{String};
 use std::test::{assert, assert_eq};
-use rt::simfs::{Access, NodeId, Opened, Refused, Tree};
+use rt::simfs::{Access, NodeId, Opened, Refused, Rename, Tree};
 
 const ENOENT: i64 = 2;
 
@@ -94,6 +94,45 @@ fn renamed(all: &mut Buf<Item>, from: &[u8], to: &[u8]) -> i64 with Alloc, Panic
     0
 }
 
+fn there_are(all: &[Item], a: &[u8], b: &[u8]) -> Bool {
+    find(all, a).is_some() && find(all, b).is_some()
+}
+
+fn exchanged(all: &mut Buf<Item>, a: &[u8], b: &[u8]) -> i64 with Alloc, Panic {
+    for p in [a, b] {
+        let e = way(all, p);
+        if e != 0 { return e };
+        if find(all, p).is_none() { return ENOENT }
+    };
+    if within(a, b) || within(b, a) { return EINVAL };
+    for i in all.iter_mut() {
+        let (from, to) = if i.path.as_slice() == a || within(&i.path, a) {
+            (a, b)
+        } else if i.path.as_slice() == b || within(&i.path, b) {
+            (b, a)
+        } else {
+            continue
+        };
+        let path = to.to_buf();
+        path.extend_from_slice(&i.path[from.len()..]);
+        i.path = path
+    }
+    0
+}
+
+fn resized(all: &mut Buf<Item>, path: &[u8], len: usize) -> i64 with Alloc, Panic {
+    let e = way(all, path);
+    if e != 0 { return e };
+    let Some(i) = find(all, path) else { return ENOENT };
+    match &mut all[i].bytes {
+        None => EISDIR,
+        Some(held) => {
+            held.resize(len, 0);
+            0
+        },
+    }
+}
+
 fn said(all: &[Item]) -> String with Alloc, Panic {
     let lines: Buf<String> = Buf::new();
     for i in all {
@@ -124,7 +163,7 @@ fn walked(t: &mut Tree, d: NodeId, path: &[u8], out: &mut Buf<Item>, nodes: &mut
         let whole = path.to_buf();
         whole.extend_from_slice(name);
         let read = Access::of(1).expect("a read");
-        match t.open(Some(d), name, read) {
+        match t.open(Some(d), name, read, 0) {
             Opened::File(f) => {
                 nodes.push(f);
                 out.push(Item { path: whole, bytes: Some(t.bytes(f).to_buf()) });
@@ -162,11 +201,11 @@ fn path() -> Buf<u8> with Alloc, Panic, Random {
 // Does one operation on both, and holds the one's answer to the other's.
 fn step(t: &mut Tree, all: &mut Buf<Item>) with Alloc, Panic, Random {
     let (root, p, got) = (Some(t.root()), path(), 0i64);
-    let want = match below(8) {
+    let want = match below(11) {
         0 | 1 => {
             {
                 with Told(&mut got);
-                t.mkdir(root, &p)
+                t.mkdir(root, &p, 0o755)
             };
             let e = way(all, &p);
             if e == 0 && find(all, &p).is_some() { e = EEXIST };
@@ -184,16 +223,43 @@ fn step(t: &mut Tree, all: &mut Buf<Item>) with Alloc, Panic, Random {
             let to = path();
             {
                 with Told(&mut got);
-                t.rename(root, &p, &to)
+                t.rename(root, &p, &to, Rename::Replace)
             };
             renamed(all, &p, &to)
+        },
+        5 => {
+            let to = path();
+            {
+                with Told(&mut got);
+                t.rename(root, &p, &to, Rename::Fresh)
+            };
+            if there_are(all, &p, &to) { EEXIST } else { renamed(all, &p, &to) }
+        },
+        6 | 7 => {
+            let to = path();
+            {
+                with Told(&mut got);
+                t.rename(root, &p, &to, Rename::Exchange)
+            };
+            exchanged(all, &p, &to)
+        },
+        8 => {
+            let len = below(6).wrap::<usize>();
+            {
+                with Told(&mut got);
+                if let Opened::File(f) = t.open(root, &p, Access::of(2).expect("a write"), 0) {
+                    t.resize(f, len);
+                    t.closed(f)
+                }
+            };
+            resized(all, &p, len)
         },
         _ => {
             let b = [next_u64().wrap::<u8>(); 3];
             let off = below(6).wrap::<usize>();
             {
                 with Told(&mut got);
-                if let Opened::File(f) = t.open(root, &p, Access::of(7).expect("a write")) {
+                if let Opened::File(f) = t.open(root, &p, Access::of(7).expect("a write"), 0o644) {
                     t.write(f, off, &b);
                     t.closed(f)
                 }
@@ -251,4 +317,144 @@ fn it_answers_as_linux_does_and_a_crash_leaves_what_was_synced() with Alloc, Pan
             }
         }
     }
+}
+
+const EPERM: i64 = 1;
+
+const NLINK: usize = 8;
+
+const MODE: usize = 4;
+
+// A number of the record of what `path` names.
+fn told(t: &Tree, path: &[u8], at: usize) -> u32 with Alloc, Panic {
+    let (b, e) = ([0u8; 128], 0);
+    {
+        with Told(&mut e);
+        t.stat_at(Some(t.root()), path, false, &mut b);
+    };
+    assert_eq(e, 0);
+    load_le(&b, at)
+}
+
+fn linked(t: &mut Tree, from: &[u8], to: &[u8]) -> i64 with Alloc, Panic {
+    let e = 0;
+    {
+        with Told(&mut e);
+        t.link(Some(t.root()), from, to)
+    };
+    e
+}
+
+fn made(t: &mut Tree, path: &[u8], b: &[u8], mode: u32) -> NodeId with Alloc, Panic {
+    let (e, n) = (0, t.root());
+    {
+        with Told(&mut e);
+        if let Opened::File(f) = t.open(
+            Some(t.root()),
+            path,
+            Access::of(6).expect("a write"),
+            mode,
+        ) {
+            t.write(f, 0, b);
+            t.closed(f);
+            n = f
+        }
+    };
+    assert_eq(e, 0);
+    n
+}
+
+fn gone(t: &mut Tree, path: &[u8]) with Alloc, Panic {
+    let e = 0;
+    {
+        with Told(&mut e);
+        t.remove(Some(t.root()), path)
+    };
+    assert_eq(e, 0)
+}
+
+#[test]
+fn a_file_lasts_as_long_as_a_name_of_it_and_a_crash_counts_the_names_back() with Alloc, Panic {
+    let t = Tree::new(0);
+    let f = made(&mut t, b"a", b"bytes", 0o600);
+    assert_eq(told(&t, b"a", MODE), 0o100600);
+    t.sync(t.root());
+    t.sync(f);
+    assert_eq(linked(&mut t, b"a", b"b"), 0);
+    assert_eq(linked(&mut t, b"a", b"b"), EEXIST);
+    assert_eq(linked(&mut t, b"a", b"c/"), ENOENT);
+    assert_eq(linked(&mut t, b"c", b"b"), ENOENT);
+    assert_eq(linked(&mut t, b"a/", b"c"), ENOTDIR);
+    assert_eq(told(&t, b"b", NLINK), 2);
+    gone(&mut t, b"a");
+    assert_eq(told(&t, b"b", NLINK), 1);
+    assert_eq(t.bytes(f), b"bytes");
+    gone(&mut t, b"b");
+    // A crash that loses all three gives the first name back alone.
+    assert_eq(t.settle(-1, 0), 0);
+    assert_eq(told(&t, b"a", NLINK), 1);
+    assert_eq(t.bytes(f), b"bytes");
+    let e = 0;
+    {
+        with Told(&mut e);
+        t.mkdir(Some(t.root()), b"d", 0o700)
+    };
+    assert_eq(told(&t, b"d", MODE), 0o040700);
+    assert_eq(linked(&mut t, b"d", b"e"), EPERM);
+    assert_eq(linked(&mut t, b"d/", b"e"), EPERM)
+}
+
+#[test]
+fn a_crash_leaves_a_length_whole_or_not_at_all() with Alloc, Panic {
+    // Of a file of 6 synced bytes: cut to 2, grown to 4, a byte written at 3.
+    for (how, left) in [(0, b"abcdef"), (1, b"ab\0x"), (2, b"ab\0\0")] {
+        let t = Tree::new(0);
+        let f = made(&mut t, b"f", b"abcdef", 0o644);
+        t.sync(t.root());
+        t.sync(f);
+        let e = 0;
+        {
+            with Told(&mut e);
+            assert(t.resize(f, 2), "cut");
+            assert(t.resize(f, 4), "grown");
+            assert(!t.resize(f, 4), "as it was");
+            t.write(f, 3, b"x")
+        };
+        assert_eq(e, 0);
+        assert_eq(t.unsynced(-1), 3);
+        t.settle(-1, how);
+        assert_eq(t.bytes(f), left)
+    };
+    // A length last: torn, it is lost.
+    let t = Tree::new(0);
+    let f = made(&mut t, b"f", b"abcdef", 0o644);
+    t.sync(t.root());
+    let e = 0;
+    {
+        with Told(&mut e);
+        t.resize(f, 2);
+    };
+    assert_eq(t.unsynced(-1), 3);
+    t.settle(-1, 2);
+    assert_eq(t.bytes(f), b"abcdef")
+}
+
+#[test]
+fn a_cut_whose_sync_failed_comes_back_with_the_crash() with Alloc, Panic {
+    let t = Tree::new(0);
+    let f = made(&mut t, b"f", b"abcdef", 0o644);
+    t.sync(t.root());
+    t.sync(f);
+    let e = 0;
+    {
+        with Told(&mut e);
+        t.resize(f, 2);
+    };
+    assert(t.lose(f, false), "it had something to lose");
+    // A later sync that succeeds makes nothing of it durable.
+    t.sync(f);
+    assert_eq(t.bytes(f), b"ab");
+    assert_eq(t.unsynced(-1), 1);
+    t.settle(-1, 1);
+    assert_eq(t.bytes(f), b"abcdef")
 }

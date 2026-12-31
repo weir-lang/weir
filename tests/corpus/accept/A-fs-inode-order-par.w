@@ -9,8 +9,8 @@ effect Mk {
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
 handler Two[sy: Sys, th: Threads](s: Slots[Unit, once], d: &Fd, x: &Slice u8, y: &Slice u8) for Mk shared strict cross {
-    tail mk_x() { sys_run[sy](op_mkdirat(self.d, self.x)) }
-    tail mk_y() { sys_run[sy](op_mkdirat(self.d, self.y)) }
+    tail mk_x() { sys_run[sy](op_mkdirat(self.d, self.x, 0o755)) }
+    tail mk_y() { sys_run[sy](op_mkdirat(self.d, self.y, 0o755)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
     finally {
         par[th] i in 0..2 {
@@ -46,8 +46,8 @@ fn main[sy: Sys, th: Threads, al: Alloc, p: Panic]() -> Int {
     put_str[p](array_view_mut(&mut by), 0, "b/y");
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let ma = sys_run[sy](op_mkdirat(&d, array_view(&a)));
-            let mb = sys_run[sy](op_mkdirat(&d, array_view(&b)));
+            let ma = sys_run[sy](op_mkdirat(&d, array_view(&a), 0o755));
+            let mb = sys_run[sy](op_mkdirat(&d, array_view(&b), 0o755));
             with ex = Two[sy, th](slots[al](), &d, array_view(&ax), array_view(&by)) {
                 ex.spawn(|| -> Unit { let r = ex.mk_x(); () });
                 ex.spawn(|| -> Unit { let r = ex.mk_y(); () });

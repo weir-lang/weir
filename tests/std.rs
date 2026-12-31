@@ -494,7 +494,8 @@ fn next_addr(f: AddrField) -> Option<AddrField> {
     match f {
         AddrField::Family => Some(AddrField::Port),
         AddrField::Port => Some(AddrField::Ip),
-        AddrField::Ip => None,
+        // `Addr` is an IPv4 one, which has no scope.
+        AddrField::Ip | AddrField::Scope => None,
     }
 }
 

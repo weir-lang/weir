@@ -7,8 +7,8 @@
 effect Dev {
     once op cwd() -> Result<Fd, Int>;
     once op openat(d: &Fd, path: &Slice u8, flags: Int) -> Result<Fd, Int>;
-    once op listen(ip: u32, port: u16, backlog: Int) -> Result<Fd, Int>;
-    once op connect(ip: u32, port: u16) -> Result<Fd, Int>;
+    once op listen(at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
+    once op connect(at: &Slice u8) -> Result<Fd, Int>;
     once op accept(l: &Fd) -> Result<Fd, Int>;
     once op write_at(c: &Fd, b: &Slice u8, off: usize) -> Result<usize, Int>;
     once op read_at(c: &Fd, b: &mut Slice u8, off: usize) -> Result<usize, Int>;
@@ -19,13 +19,13 @@ effect Dev {
 }
 handler Open[rx: Reactor](s: Slots[Unit, once]) for Dev shared strict cross {
     once cwd() cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_cwd()); () }
-    once openat(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags)); () }
-    once listen(ip: u32, port: u16, backlog: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_listen(ip, port, backlog)); () }
-    once connect(ip: u32, port: u16) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_connect(ip, port)); () }
-    once accept(l: &Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_accept(l)); () }
+    once openat(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags, 0o644)); () }
+    once listen(at: &Slice u8, backlog: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_listen(at, backlog, 0)); () }
+    once connect(at: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_connect(at, 9223372036854775807)); () }
+    once accept(l: &Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_accept(l, 9223372036854775807)); () }
     once write_at(c: &Fd, b: &Slice u8, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_write_at(c, b, off)); () }
     once read_at(c: &Fd, b: &mut Slice u8, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_read_at(c, b, off)); () }
-    once poll(c: &Fd, mask: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_poll(c, mask)); () }
+    once poll(c: &Fd, mask: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_poll(c, mask, 9223372036854775807)); () }
     once shutdown(c: &Fd, how: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_shutdown(c, how)); () }
     once sockname(c: &Fd, peer: Int, b: &mut Slice u8) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_sockname(c, peer, b)); () }
     linear close(fd: Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_close(fd)); () }
@@ -46,8 +46,10 @@ handler Open[rx: Reactor](s: Slots[Unit, once]) for Dev shared strict cross {
     }
 }
 fn port() -> u16 { 18411 }
-// `127.0.0.1`.
-fn lo() -> u32 { 0x7f000001u32 }
+// The address record (systems.md §27.2) of port `port` of `net.0.0.last`.
+fn at(net: u8, last: u8, port: u16) -> Array[8] u8 {
+    [4u8, 0u8, wrap<u16, u8>(port), wrap<u16, u8>(shr_proved(port, 8u16)), net, 0u8, 0u8, last]
+}
 // The file's name, `f`.
 fn name[p: Panic]() -> Array[1] u8 {
     let b: Array[1] u8 = array_repeat(0u8, 1);
@@ -105,9 +107,10 @@ fn main[rx: Reactor, al: Alloc, p: Panic]() -> Int {
             },
             Err(e) => event("cwd")
         };
-        match ex.listen(lo(), port(), 4) {
+        let lo = at(127u8, 1u8, port());
+        match ex.listen(array_view(&lo), 4) {
             Ok(l) => {
-                let rc = ex.connect(lo(), port()) on_abort { ex.close(l); () };
+                let rc = ex.connect(array_view(&lo)) on_abort { ex.close(l); () };
                 match rc {
                     Ok(c) => {
                         let ra = ex.accept(&l) on_abort { ex.close(c); ex.close(l); () };
@@ -158,12 +161,14 @@ fn main[rx: Reactor, al: Alloc, p: Panic]() -> Int {
                 };
                 // `0.0.0.0` holds every address of the host, this listener's too; `127.0.0.2` is
                 // an address of the host no listener has.
-                let all = ex.listen(0u32, port(), 4) on_abort { ex.close(l); () };
+                let any = at(0u8, 0u8, port());
+                let all = ex.listen(array_view(&any), 4) on_abort { ex.close(l); () };
                 match all {
                     Ok(x) => { ex.close(x); event("listen 0.0.0.0 beside a listener") },
                     Err(e) => check_errno("listen 0.0.0.0 beside a listener", e, 98)
                 };
-                let far = ex.connect(0x7f000002u32, port()) on_abort { ex.close(l); () };
+                let two = at(127u8, 2u8, port());
+                let far = ex.connect(array_view(&two)) on_abort { ex.close(l); () };
                 match far {
                     Ok(x) => { ex.close(x); event("connect 127.0.0.2") },
                     Err(e) => check_errno("connect 127.0.0.2", e, 111)
@@ -172,16 +177,16 @@ fn main[rx: Reactor, al: Alloc, p: Panic]() -> Int {
             },
             Err(e) => event("listen")
         };
-        match ex.listen(lo(), port(), 0) {
+        match ex.listen(array_view(&lo), 0) {
             Ok(x) => { ex.close(x); event("listen backlog 0") },
             Err(e) => check_errno("listen backlog 0", e, 22)
         };
         // Port 0 binds a port the device picks (systems.md §27.7), on every device.
-        match ex.listen(lo(), 0, 4) {
+        match ex.listen(b"\x04\x00\x00\x00\x7f\x00\x00\x01", 4) {
             Ok(x) => { ex.close(x); () },
             Err(e) => event("listen port 0 refused")
         };
-        match ex.connect(lo(), 0) {
+        match ex.connect(b"\x04\x00\x00\x00\x7f\x00\x00\x01") {
             Ok(x) => { ex.close(x); event("connect port 0") },
             Err(e) => check_errno("connect port 0", e, 22)
         }
