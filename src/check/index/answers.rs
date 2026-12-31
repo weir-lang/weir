@@ -1647,6 +1647,13 @@ impl<'p> Index<'p> {
         }
         Some(pointees.into())
     }
+    /// Whether storage of type `storage` holds a raw pointer, or the block one is made of: `unsafe`
+    /// code casts it, so what a borrow made of it points at no type there says (R-Escape clause 2).
+    pub(in crate::check) fn holds_raw(&self, storage: &Ty) -> bool {
+        let mut parts = Vec::new();
+        self.parts_in(storage, &mut parts, self.walk().top());
+        parts.iter().any(|t| matches!(t, Ty::Ptr(..) | Ty::Mem(_)))
+    }
     /// Whether an `&mut` of `pointee` may point into storage of type `storage` at a part this
     /// code sees: an opaque one is no other type, though code that knows it might tell.
     pub(in crate::check) fn points_in_sight(&self, pointee: &Ty, storage: &Ty) -> bool {

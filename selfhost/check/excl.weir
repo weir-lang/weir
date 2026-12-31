@@ -10,6 +10,7 @@ use check::terms;
 use check::kind::{parts_of};
 use check::cx::{Cx, LocalId, Self_, Shared};
 use check::feet::{Wrote};
+use check::holds::{holds_raw};
 use check::into;
 use check::into::{Pointing};
 use check::origin::{ValId};
@@ -254,6 +255,9 @@ pub struct Lending {
     // The loans that the closure whose body the code is in came with: it may not hold them, so nothing
     // it does ends them (W-ClosureBorrow clause 8).
     pub captured: BitSet<Dep>,
+    // What some call answered a borrow of whose type does not show it: it was made of a raw pointer, or
+    // declares its origins.
+    pub hidden: BitSet<Dep>,
     // Where the place that is borrowed or assigned next lies below a cursor.
     pub below: Option<Below>,
     // The rows whose calls lent ranges that the facts keep apart (R-Disjoint clause 3), and the row
@@ -302,6 +306,7 @@ impl Lending {
             pointing: Pointing::new(),
             spared: BitSet::new(),
             captured: BitSet::new(),
+            hidden: BitSet::new(),
             below: None,
             kept: Buf::new(),
             row: 0,
@@ -2476,6 +2481,7 @@ impl Lending {
     // Whether storage of type `t`, `None` where none says it, may hold a borrow of `d`.
     pub fn may_hold(&mut self, cx: &mut Cx, t: Option<TyId>, d: Dep) -> Bool with Alloc, Panic {
         let t = t ?? return true;
+        if self.hidden.contains(d) && cx.borrows(t) { return true };
         let w = self.web.what(d);
         if w is What::Backing(_) | What::Backed(_) { return self.pointing.carries(cx, t) };
         if let What::Past(k) = w { return self.may_hold(cx, Some(t), Dep(k)) };
@@ -2496,6 +2502,19 @@ impl Lending {
                 if self.web.what(x) is What::Behind(_) && self.fits(cx, t, x) { return true }
             }
         };
+        false
+    }
+
+    // Whether `d` is of storage that holds a raw pointer: what a call answers of it may be of any type.
+    pub fn is_raw(&mut self, cx: &mut Cx, d: Dep) -> Bool with Alloc, Panic {
+        let of: BitSet<Dep> = if let Some(l) = self.loan(d) {
+            let of = l.at.base.clone();
+            of.union_with(&l.at.behind);
+            of
+        } else {
+            only(d)
+        };
+        for x in &of { if let Some(s) = self.stood(cx, x) { if holds_raw(cx, s) { return true } } };
         false
     }
 

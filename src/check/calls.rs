@@ -4177,19 +4177,30 @@ impl<'p> Checker<'p> {
     /// Whether a result of type `ret` points at no storage a parameter of type `param` lends, by
     /// their types: at most at what that storage holds shared borrows of (`eval_sig_origin_path`).
     /// What an `&mut` held there points to is lent through the parameter's borrow, as a reborrow
-    /// is (R-Loan clause 14), so a write through that `&mut` ends it.
-    fn lends_held_only(&self, ret: &Ty, param: Option<&Ty>) -> bool {
+    /// is (R-Loan clause 14), so a write through that `&mut` ends it. A raw pointer leads to
+    /// anything (`Index::holds_raw`): one there, or in the field that the origin `path` declares.
+    fn lends_held_only(&self, ret: &Ty, param: Option<&Ty>, path: Option<&OriginPath>) -> bool {
         let lent = match param {
             Some(Ty::Borrow(_, lent, _)) => lent,
             Some(_) => return true,
             None => return false,
         };
-        let mut seen = vec![(**lent).clone()];
+        let field = match (path.map(|p| &p.path[..]), &**lent) {
+            (Some([_, x, ..]), Ty::Named(n, _, args)) => self.idx.field_ty(n, args, x),
+            _ => None,
+        };
+        let there = self.lent_through(lent);
+        let named = field.map(|t| self.lent_through(&t));
+        !(there.iter().any(|t| self.idx.may_borrow_into(ret, t))
+            || (named.as_ref().unwrap_or(&there).iter()).any(|t| self.idx.holds_raw(t)))
+    }
+
+    /// The type `lent` of storage a borrow lends, and those of what the `&mut`s held there lead
+    /// to, which is lent with it.
+    fn lent_through(&self, lent: &Ty) -> Vec<Ty> {
+        let mut seen = vec![lent.clone()];
         let mut at = 0;
         while let Some(t) = seen.get(at).cloned() {
-            if self.idx.may_borrow_into(ret, &t) {
-                return false;
-            }
             at += 1;
             let mut held = Vec::new();
             self.borrow_positions(&t, &mut held);
@@ -4201,7 +4212,7 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        true
+        seen
     }
 
     /// What a call's answer of type `ret` that declares no origins may hold of arguments of types
@@ -4226,7 +4237,7 @@ impl<'p> Checker<'p> {
         let held = (origins.iter().enumerate())
             .flat_map(|(i, o)| match pts.get(i) {
                 Some(p @ Ty::Borrow(..))
-                    if plain && !open(p) && self.lends_held_only(ret, Some(p)) =>
+                    if plain && !open(p) && self.lends_held_only(ret, Some(p), None) =>
                 {
                     ctx.contents(flow, o)
                 }
@@ -6158,7 +6169,7 @@ impl<'p> Checker<'p> {
             Some((mutability, _, declared)) => {
                 let mut set = BTreeSet::new();
                 for (path, i, arg, ao) in declared_args(declared, f.params, args, brought) {
-                    let held = self.lends_held_only(&ret_sub, pts.get(i));
+                    let held = self.lends_held_only(&ret_sub, pts.get(i), Some(path));
                     let at = (arg, tys.get(i));
                     // A range is its elements' node, which has the argument's loans apart.
                     let ranged = path.range.is_some();
@@ -8478,7 +8489,7 @@ impl<'p> Checker<'p> {
             (Some(declared), _) => {
                 let mut set = BTreeSet::new();
                 for (path, i, arg, ao) in declared_args(declared, &decl.params, args, &a.origins) {
-                    let held = self.lends_held_only(&decl.ret, pts.get(i));
+                    let held = self.lends_held_only(&decl.ret, pts.get(i), Some(path));
                     let at = (arg, a.tys.get(i));
                     set.extend(self.eval_sig_origin_path(ctx, flow, path, at, (ao, held, false)));
                     // A clause may hand out a borrow into a shape the argument reaches, which

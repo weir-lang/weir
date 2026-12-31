@@ -89,6 +89,8 @@ pub struct Holds {
     pub shaped: IdMap<TyId, Bool>,
     // The elements that a struct holds raw (check::shape).
     pub raw: IdMap<TyId, Option<TyId>>,
+    // Whether storage of one holds a raw pointer.
+    raws: IdMap<TyId, Bool>,
     // The borrows a value holds, none past another (check::into `positions`).
     pub lent: ByType<TyId>,
     // The storage that what an effect hands out reaches (check::unnamed).
@@ -144,6 +146,7 @@ impl Holds {
             own_shapes: HashMap::new(),
             shaped: IdMap::new(),
             raw: IdMap::new(),
+            raws: IdMap::new(),
             lent: ByType::new(),
             hands: Lists::new(),
             handles: ByType::new(),
@@ -317,6 +320,17 @@ pub fn made_of(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) -> Bool with Alloc, Pa
         },
         _ => false,
     }
+}
+
+// Whether storage of type `t` holds a raw pointer, or the block one is made of: `unsafe` code casts it, so
+// what a borrow made of it points at no type there says (R-Escape clause 2).
+pub fn holds_raw(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.raws.get(t) { return b };
+    let held: Buf<TyId> = Buf::new();
+    let _ = made_of(cx, t, &mut held);
+    let b = held.iter().any(|u| cx.ty(*u) is Ty::Ptr(_, _) | Ty::Mem(_));
+    cx.holds.raws.insert(t, b);
+    b
 }
 
 // Whether a borrow is written in `t` or in what it is made of, whatever its type parameters stand for.
