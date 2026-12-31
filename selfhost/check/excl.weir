@@ -452,7 +452,8 @@ impl Lending {
         let out: BitSet<Dep> = BitSet::new();
         for d in &self.web.held_loans(&self.now) {
             let l = self.loan(d) ?? continue;
-            if l.at.part.is_some() && meets(&l.at.storage(), over) {
+            // One that lies past the `&mut`s among them too, as what a callee kept may, outlasts them.
+            if l.at.part.is_some() && l.at.behind.is_empty() && meets(&l.at.storage(), over) {
                 out.insert(d);
             }
         };
@@ -2303,22 +2304,34 @@ impl Lending {
     }
 
     // `at` is some elements of type `u`: where those that lie there are of another, these are further below, by
-    // steps that nothing says.
-    pub fn lies_under(&self, cx: &mut Cx, at: &mut Spot, u: TyId) with Alloc, Panic {
-        if known(&at.path) != at.path.len() { return };
+    // steps that nothing says. False where none may lie there: it was only gone through.
+    pub fn lies_under(&mut self, cx: &mut Cx, at: &mut Spot, u: TyId) -> Bool with Alloc, Panic {
+        if known(&at.path) != at.path.len() { return true };
         let picked = at.path.last() is Some(At::Elements);
         let path = Buf::from_slice(
             &at.path[..if picked { at.path.len() - 1 } else { at.path.len() }],
         );
+        let by = cx.types.borrow(Mutability::Mut, u);
         let u = one_of(cx, u);
+        let (below, there) = (false, at.base.is_empty());
         for x in &at.base {
-            let t = self.stood(cx, x).and_then(|t| self.at_path(cx, t, &path)) ?? continue;
+            let t = self.stood(cx, x).and_then(|t| self.at_path(cx, t, &path)) ?? {
+                there = true;
+                continue
+            };
             t = one_of(cx, t);
             if picked || is_buffer(cx, t) {
-                t = stored_in(cx, t).map(|t| one_of(cx, t)) ?? continue
+                t = stored_in(cx, t).map(|t| one_of(cx, t)) ?? {
+                    there = true;
+                    continue
+                }
             };
-            if !into::may_be(cx, u, t) { return at.goes(At::Any) }
-        }
+            let is = into::may_be(cx, u, t);
+            below = below || !is;
+            there = there || is || self.pointing.writes(cx, by, t)
+        };
+        if below { at.goes(At::Any) };
+        there
     }
 
     // Whether the place `at`, or its field `of`, is an `&mut`.

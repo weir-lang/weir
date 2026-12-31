@@ -1841,9 +1841,9 @@ fn keeps(cx: &mut Cx, r: &mut Run, c: &Called, args: &mut Buf<Arg>, e: End) with
 fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> with Alloc, Panic {
     if a.v == NONE || cx.ty(a.ty) is Fn(_) { return None };
     // One that lends shared leads the callee through the `&mut`s behind it too, which it may read past.
-    let shared = !into::lends_mut(cx, a.ty);
+    let shared = !into::lends_mut(cx, a.ty) || leads_past_shared(cx, a.ty);
     let past = if let Borrow(Mutability::Mut, u) = cx.ty(a.ty) { cx.has_mut(u) } else { true };
-    if !past || shared && !leads_to_mut(cx, a.ty) { return None };
+    if if shared { !leads_to_mut(cx, a.ty) } else { !past } { return None };
     let own = r.u.top(&r.u.exclusive(&if shared { a.reach.clone() } else { r.u.own(&a.of) }));
     let at: Option<Spot> = None;
     for l in &own {
@@ -1864,6 +1864,23 @@ fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> 
     let d = r.u.begins(Site { row: e.row, nth });
     r.u.lends(d, &s, true);
     Some(Held { of: d, end: LIVE })
+}
+
+// Whether an `&mut` lies past a shared borrow that a value of type `t` leads to.
+fn leads_past_shared(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let left: Buf<TyId> = Buf::from_slice(&[t]);
+    let i = 0usize;
+    while i < left.len() {
+        let bs: Buf<TyId> = Buf::new();
+        into::positions(cx, left[i], &mut bs);
+        i += 1;
+        for &b in &bs {
+            let u = into::referent(cx, b) ?? continue;
+            if cx.ty(b) is Borrow(Mutability::Shared, _) && leads_to_mut(cx, u) { return true };
+            if !left.contains(&u) { left.push(u) }
+        }
+    };
+    false
 }
 
 // Whether an `&mut` lies where a value of type `t` leads, past a shared borrow too.
@@ -2208,6 +2225,8 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
     };
     let at = Spot::new();
     let first = true;
+    // Those that have no such element, which stand where no other does.
+    let passed: Buf<Spot> = Buf::new();
     // What the callee may have borrowed through the `&mut`s held where a loan lends.
     let went: Buf<Spot> = Buf::new();
     for l in &from {
@@ -2221,7 +2240,10 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
             r.u.past_loan(cx, l, t, excl)
         };
         if s.base.is_empty() { continue };
-        if ranged && let Some(u) = into::referent(cx, t) { r.u.lies_under(cx, &mut s, u) };
+        if ranged && let Some(u) = into::referent(cx, t) && !r.u.lies_under(cx, &mut s, u) {
+            passed.push(s);
+            continue
+        };
         if first {
             at = s
         } else if (ranged || !excl) && at.path != s.path {
@@ -2231,6 +2253,12 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
             at.joins(&s)
         };
         first = false
+    };
+    if first {
+        for s in &passed {
+            if first { at = s.clone() } else { at.joins(s) };
+            first = false
+        }
     };
     if own.is_empty() {
         // Elements of storage that no loan lends.
@@ -2244,7 +2272,9 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
             let s = lent(cx, r, a.v, &of);
             if s.base.is_empty() { continue };
             r.u.within(cx, &mut s, field);
-            if let Some(u) = into::referent(cx, t) { r.u.lies_under(cx, &mut s, u) };
+            if let Some(u) = into::referent(cx, t) {
+                let _ = r.u.lies_under(cx, &mut s, u);
+            };
             if first { at = s } else { at.joins(&s) };
             first = false
         }
