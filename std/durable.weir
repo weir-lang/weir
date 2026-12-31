@@ -10,6 +10,59 @@
 //! with JournalFile(&log) { with Stripe { with Durable::<Shop> { checkout(17) } } }
 //! ```
 //!
+//! An order whose process ends between the charge and the shipment; the second run is answered the
+//! receipt from the journal, and ships:
+//!
+//! ```weir
+//! use std::durable::{Durable, JournalFile, Workflow, open_journal};
+//! use std::fs::{Dir, Fs};
+//! use std::memfs::{MemFs, root};
+//!
+//! effect Shop {
+//!     once fn charge(cents: Int) -> Int;
+//!     once fn ship(receipt: Int);
+//! }
+//!
+//! // The services themselves; `broken` stands for whatever ends the process between the two.
+//! handler Services(broken: Bool): shared for Shop with Panic portable {
+//!     fn charge(cents) {
+//!         event("charged");
+//!         1000 +% cents
+//!     }
+//!     fn ship(_receipt) {
+//!         if self.broken { Panic.panic("the power fails") };
+//!         event("shipped")
+//!     }
+//! }
+//!
+//! // Knows nothing of a journal: a function of its answers.
+//! fn order(cents: Int) with Shop {
+//!     ship(charge(cents))
+//! }
+//!
+//! fn run(d: &Dir, broken: Bool) with Fs, Alloc {alloc: tail} portable, Panic portable {
+//!     let Ok(log) = open_journal(d, Workflow { id: 17 }) else { Panic.panic("no journal") };
+//!     with JournalFile(&log) { with Services(broken) { with Durable::<Shop> { order(250) } } };
+//!     log.close().expect("closed")
+//! }
+//!
+//! // The end of a process, for this example.
+//! handler Ended: shared for Panic -> Unit {
+//!     fn panic(_message) {}
+//! }
+//!
+//! fn main() with Alloc, Loopback, Panic {
+//!     with MemFs(slots());
+//!     let d = root().expect("a root");
+//!     with Ended { run(&d, true) };
+//!     event("again");
+//!     run(&d, false)
+//! }
+//!
+//! //> outcome: value ()
+//! //> trace: charged, again, shipped
+//! ```
+//!
 //! Run one sequential workflow per journal. Restart it with the same inputs and code. A row
 //! naming only `E` rules out direct access to the clock, randomness, files and network, but
 //! the workflow must also avoid other sources of variation such as shared mutable inputs.

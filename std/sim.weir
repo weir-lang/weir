@@ -22,6 +22,35 @@ use sched::{slot_bytes_at, slot_cancel_all, slot_done, slot_drop, slot_enabled, 
 
 /// A clock stopped at `t` that runs no tasks: `sleep` moves it forward and returns at once.
 /// Install it as `with SimClock(0) { … }`.
+///
+/// What waits takes no real time, and a limit is met exactly:
+///
+/// ```weir
+/// use std::sim::{SimClock};
+/// use std::string::{println};
+/// use std::time::{Clock, Duration, Instant, sleep};
+///
+/// // Tries `ready` until `limit` has passed, twice as long apart each time: whether it was.
+/// fn poll<F: Fn() -> Bool>(limit: Duration, ready: F) -> Bool with Clock local, F::E {
+///     let end = Instant::after(limit);
+///     let wait = Duration::from_millis(10);
+///     while !ready() {
+///         let Some(left) = end.left() else { return false };
+///         sleep(if wait < left { wait } else { left });
+///         wait = wait.saturating_mul(2)
+///     };
+///     true
+/// }
+///
+/// fn main() with Stdout {
+///     with SimClock(0);
+///     println(f"{poll(Duration::from_secs(1), || false)} at {Clock.now()} ns")
+/// }
+///
+/// //> false at 1000000000 ns
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub handler SimClock(mut t: Int) for Clock {
     fn now() {
         self.t
@@ -641,6 +670,43 @@ handler World(
 /// suspensions (systems.md §21.17 says what the search covers and what it does not). The body's
 /// result `T` is dropped on a deadlock with this row's `Alloc` (`drops {Alloc}`), so it may own
 /// memory.
+///
+/// A sweep over seeds, which finds the order that loses an update:
+///
+/// ```weir
+/// use std::sim::{Draws, world};
+/// use std::string::{println};
+/// use std::task::{Scope};
+///
+/// // Two tasks add one to a counter, each by a read and then a write: what it holds after both.
+/// fn two_adds(seed: Int) -> Int with Alloc, Panic {
+///     let n = atomic(0);
+///     world(0, Draws::Seed(seed), || {
+///         with Scope(open());
+///         for _ in 0..2 {
+///             fork(|| {
+///                 let was = n.load(SeqCst);
+///                 yield_now();
+///                 n.store(was + 1, SeqCst)
+///             })
+///         }
+///     });
+///     n.load(SeqCst)
+/// }
+///
+/// fn main() with Alloc, Panic, Stdout {
+///     for seed in 0..100 {
+///         if two_adds(seed) != 2 {
+///             println(f"seed {seed}: an update is lost");
+///             return
+///         }
+///     }
+/// }
+///
+/// //> seed 0: an update is lost
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn world<T: drops {Alloc}>(
     start: Int,
     draws: Draws,
@@ -1696,6 +1762,11 @@ fn crashes(down: &Atomic<Bool>, p: Int) -> Bool with Draw, Loopback {
 /// written (a missing byte reads as before the write, zero past the file's old end). What a
 /// failed sync left is lost either way. A crash calls it where it happens, before anything
 /// closes a file, since a close syncs.
+///
+/// One thing a disk does is not among these: to keep a later write of a file and lose an earlier
+/// one that no sync came between. A record whose mark is written after its body, both before one
+/// `sync`, passes every world here and may still be torn by a machine: sync between them, or
+/// check the body by a sum in the mark. Two files, and a file and its name, do come apart.
 pub fn lose_unsynced(who: Int) with Draw any cross, Loopback any {
     let ways = disk_unsynced(who);
     while ways > 0 { ways = disk_settle(who, Draw.pick(ways)) }
@@ -2084,13 +2155,51 @@ fn wipe(dir: &Dir, name: &[u8]) with MemTree any, Alloc portable {
 /// opened with `WRITE` answers; a name (a creation, `mkdir`, `remove` or `rename`) once a `sync`
 /// of its directory answers. A crash, at the first op after one that changed the disk or at a
 /// `close` before it syncs, which then answers `EIO` and the boot stops at its next op, leaves
-/// the unsynced names and each file holding unsynced writes lost (as at the last sync), torn
-/// (every unsynced change but the last, and of a file's last write its first half) or kept,
-/// cancels the boot there, and boots again, until a boot runs to its end: its value is the
-/// world's. Under `Seed(s)` one seed is one history of faults and crashes; under `Search(f)`
+/// the unsynced names and each file holding unsynced writes lost, torn or kept
+/// ([`lose_unsynced`]), cancels the boot there, and boots again, until a boot runs to its end: its
+/// value is the world's. Under `Seed(s)` one seed is one history of faults and crashes; under `Search(f)`
 /// `weir explore` enumerates every history with at most `f` rare arms (a crash, a torn or kept
 /// outcome, a failed or short op). What a test checks across boots, what was acknowledged,
 /// lives outside the world, captured by `boot`.
+///
+/// A log that acknowledges a byte once `sync` has made it durable; with no `sync` two of these seeds
+/// lose one:
+///
+/// ```weir
+/// use std::memfs::{MemTree, root};
+/// use std::sim::{Disk, Draws, disk_world};
+/// use std::string::{println};
+///
+/// // One boot of a log of four bytes: whether it finds at least those acknowledged, then the rest,
+/// // each acknowledged once `sync` has made it durable. With no `sync` one seed in three loses one.
+/// fn boot(acked: &Atomic<usize>) -> Bool with MemTree {
+///     let Ok(dir) = root() else { return true };
+///     let Ok(log) = dir.open_or_create(b"log") else { return true };
+///     let _ = dir.sync();
+///     let kept = log.size().unwrap_or(0);
+///     let whole = acked.load(SeqCst) <= kept;
+///     for at in kept..4 {
+///         let done = log.write_all_at(b"+", at).is_ok() && log.sync().is_ok();
+///         if done { acked.store(at + 1, SeqCst) }
+///     };
+///     let _ = log.close();
+///     whole
+/// }
+///
+/// fn main() with Alloc, Loopback, Panic, Stdout {
+///     let lost = 0;
+///     for seed in 0..12 {
+///         let acked = atomic(0usize);
+///         let disk = Disk { fail: 0, short: 0, full: 0, crash: 20 };
+///         if !disk_world(Draws::Seed(seed), disk, || boot(&acked)) { lost += 1 }
+///     };
+///     println(f"{lost} of 12 seeds lost a byte that was acknowledged")
+/// }
+///
+/// //> 0 of 12 seeds lost a byte that was acknowledged
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn disk_world<T: drops {Alloc}>(
     draws: Draws,
     disk: Disk,
@@ -2166,6 +2275,42 @@ pub fn power_cut<T: drops {Alloc}>(
 /// Runs `body` with its file operation after the first `n` failing with `errno`, which nothing
 /// reaches the disk of (a `close` closes all the same): its value, and whether `body` came to
 /// that operation. A loop over `n` until it did not tries a failure at every one.
+///
+/// A disk that fills at any operation of a save, which leaves nothing half made:
+///
+/// ```weir
+/// use std::error::{ErrorKind};
+/// use std::fs::{Dir, Fs};
+/// use std::memfs::{MemFs, root};
+/// use std::sim::{failing};
+/// use std::string::{println};
+///
+/// // Saves `text` at `path`, and leaves nothing half made behind when it cannot.
+/// fn save(d: &Dir, path: &[u8], text: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+///     let r = d.write_all(path, text);
+///     if r.is_err() { let _ = d.remove(path); };
+///     r
+/// }
+///
+/// fn main() with Alloc, Loopback, Panic, Stdout {
+///     with MemFs(slots());
+///     let d = root().expect("a root");
+///     let n = 0;
+///     loop {
+///         // ENOSPC, at each operation of `save` in turn.
+///         let (r, came) = failing(n, 28, || save(&d, b"f", b"text"));
+///         if !came { break };
+///         println(f"operation {n}: {r:?}, left behind: {d.try_exists(b"f") == Ok(true)}");
+///         n += 1
+///     }
+/// }
+///
+/// //> operation 0: Err(StorageFull), left behind: false
+/// //> operation 1: Err(StorageFull), left behind: false
+/// //> operation 2: Err(StorageFull), left behind: false
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn failing<T>(
     n: Int,
     errno: Int,
@@ -2187,6 +2332,41 @@ pub fn failing<T>(
 /// durable. The runs at one operation are the product of the ways of what is unsynced there, 3
 /// for names and up to 5 a file, so a `run` that leaves many files unsynced at once has many:
 /// natively they take no fuel (`weir test --native`).
+///
+/// A file replaced by a rename is the old one or the new one, wherever the power goes:
+///
+/// ```weir
+/// use std::fs::{Dir, Fs};
+/// use std::memfs::{MemFs};
+/// use std::sim::{every_cut};
+/// use std::test::{assert};
+///
+/// // Replaces `conf` by a new one: written beside it, synced, renamed over it.
+/// fn replace(d: &Dir, text: &[u8]) with Fs {
+///     let Ok(f) = d.create(b"conf.new") else { return };
+///     let whole = f.write_all_at(text, 0).is_ok() && f.sync().is_ok();
+///     if f.close().is_ok() && whole && d.rename(b"conf.new", b"conf").is_ok() { let _ = d.sync(); }
+/// }
+///
+/// fn main() with Alloc, Loopback, Panic {
+///     let cuts = atomic(0);
+///     with MemFs(slots());
+///     every_cut(
+///         |d| d.write_all(b"conf", b"old").expect("made"),
+///         |d| replace(d, b"new"),
+///         |d, ended| {
+///             let _ = cuts.fetch_add(1, SeqCst);
+///             let now = d.read_all(b"conf").expect("there is always one");
+///             let old = &now[..] == b"old" && !ended;
+///             assert(old || &now[..] == b"new", "one or the other, and the new one at the end")
+///         },
+///     );
+///     assert(cuts.load(SeqCst) > 10, "it was tried at each operation")
+/// }
+///
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn every_cut(
     make: fn(&Dir) within edges {A, S} with Fs any portable cross,
     run: fn(&Dir) within edges {A, S} with Fs any portable cross,
@@ -2455,6 +2635,36 @@ pub fn crash_point(p: Int) with Draw, Crash migrates {
 /// crash first leaves each write and name change the process made that no sync made durable lost,
 /// torn or kept ([`lose_unsynced`]), and no other process's, so a node's files survive it as their
 /// last syncs left them.
+///
+/// A worker that goes on from what it noted, however often it dies:
+///
+/// ```weir
+/// use std::rand::{Draw};
+/// use std::sim::{Crash, Draws, Network, crash_point, net_world, node};
+/// use std::string::{println};
+///
+/// // Does three jobs, noting each done in `disk`, which outlives the process. It may crash before
+/// // any, and begins again from what it noted.
+/// fn worker(disk: &Atomic<Int>) with Crash, Draw {
+///     let done = disk.load(SeqCst);
+///     while done < 3 {
+///         crash_point(30);
+///         done += 1;
+///         disk.store(done, SeqCst)
+///     }
+/// }
+///
+/// fn main() with Alloc, Loopback, Panic, Stdout {
+///     let disk = atomic(0);
+///     let calm = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+///     let crashes = net_world(0, Draws::Seed(3), calm, || node(|| worker(&disk)));
+///     println(f"{crashes} crashes, {disk.load(SeqCst)} jobs")
+/// }
+///
+/// //> 2 crashes, 3 jobs
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn node(body: fn() with Crash any portable) -> Int with
     Nodes any portable cross,
     Draw any portable cross,
