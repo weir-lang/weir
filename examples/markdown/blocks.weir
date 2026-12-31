@@ -4,7 +4,8 @@
 // The tree of blocks is one buffer in the order the blocks open, so a block's children follow it and
 // `end` is the place after the last of them. No depth of nesting takes a call of its own.
 //
-// Each line costs a time in proportion to its length, whatever is open around it.
+// Each line costs a time in proportion to its length, whatever is open around it; a definition, a
+// search among those before it.
 use std::btree::{BTreeMap};
 use std::buf::{Buf};
 use std::bytes::{is_ascii_alphabetic, is_ascii_digit, replace_into, split_ascii_whitespace};
@@ -12,7 +13,7 @@ use std::cmp::{DeriveEq, Eq, min};
 use std::debug::{Debug, DeriveDebug};
 use std::scan::{find, find2, find_all};
 use std::test::{assert_eq};
-use syntax::{Align, Definition, Span, Target, alignment, definition, fold_label, is_space, skip_space, split_row, starts_tag, tag, trimmed};
+use syntax::{Align, Definition, Span, Target, after_name, alignment, definition, fold_label, is_space, skip_space, split_row, tag, trimmed};
 
 pub enum Kind: copy {
     Quote,
@@ -23,14 +24,15 @@ pub enum Kind: copy {
     Heading(usize),
     /// `info` is what follows the opening fence.
     Code { info: Span },
-    Html,
+    RawHtml,
     Rule,
     /// The columns' alignments start at `aligns` of the document's; the rows are its children, the
     /// header first.
     Table { aligns: usize, columns: usize },
     Row,
     Cell,
-    /// A paragraph that held definitions only.
+    /// A paragraph of which nothing is left: it held definitions only, or its one line became the
+    /// header of a table.
     Nothing,
 }
 
@@ -130,7 +132,7 @@ enum Leaf: copy {
     // `kept` is the end of the last line that is not blank.
     Indented { kept: usize },
     Fenced { mark: u8, len: usize, indent: usize },
-    RawHtml(HtmlEnd),
+    HtmlLines(HtmlEnd),
     // The table's block.
     Rows(usize),
 }
@@ -214,7 +216,7 @@ const MOST_FILLED: usize = 500_000;
 
 const VERBATIM: [Str; 4] = ["script", "pre", "style", "textarea"];
 
-// The tags that start a block of HTML wherever they stand.
+// The tags that start a block of HTML whatever else is on their line.
 const BLOCK_TAGS: Str = "address article aside base basefont blockquote body caption center col colgroup dd
 details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2
 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol
@@ -266,8 +268,8 @@ impl Parser {
                     };
                     return None
                 },
-                RawHtml(BlankLine) if blank => self.close_leaf(),
-                RawHtml(end) => {
+                HtmlLines(BlankLine) if blank => self.close_leaf(),
+                HtmlLines(end) => {
                     self.add_code_line(line, cur);
                     if ends_html(&line[cur.at..], end) { self.close_leaf() };
                     return if blank { Some(quoted) } else { None }
@@ -435,7 +437,7 @@ impl Parser {
                 return
             },
             Indented { kept } => kept,
-            Fenced { .. } | RawHtml(_) => self.doc.text.len(),
+            Fenced { .. } | HtmlLines(_) => self.doc.text.len(),
         };
         self.leaf = NoLeaf;
         self.last_block().text.hi = end
@@ -473,7 +475,7 @@ impl Parser {
     // The first definition of a label is the one that counts.
     fn define(&mut self, d: Definition) with Alloc, Panic {
         self.label.clear();
-        fold_label(&self.doc.text[d.label.lo..d.label.hi], &mut self.label);
+        fold_label(d.label.of(&self.doc.text), &mut self.label);
         if self.doc.references.get(&self.label).is_none() {
             self.doc.references.found.insert(self.label.clone(), d.target);
         }
@@ -507,7 +509,7 @@ impl Parser {
         let aligns = self.doc.aligns.len();
         let columns = self.cells.len();
         for &c in &self.cells {
-            let Some(align) = alignment(&rest[c.lo..c.hi]) else {
+            let Some(align) = alignment(c.of(rest)) else {
                 self.doc.aligns.truncate(aligns);
                 return false
             };
@@ -535,7 +537,7 @@ impl Parser {
         self.doc.blocks.push(Block { kind: Row });
         for &c in &self.cells {
             let lo = self.doc.text.len();
-            replace_into(&mut self.doc.text, &line[c.lo..c.hi], b"\\|", b"|");
+            replace_into(&mut self.doc.text, c.of(line), b"\\|", b"|");
             self.doc.blocks.push(Block { kind: Cell, text: Span { lo, hi: self.doc.text.len() } })
         }
         let missing = min(columns - self.cells.len(), MOST_FILLED - self.added);
@@ -573,8 +575,8 @@ impl Parser {
             b'<' => {
                 let Some(end) = html_start(rest, prose) else { return false };
                 self.close(depth);
-                self.open_leaf(depth, Html);
-                self.leaf = RawHtml(end);
+                self.open_leaf(depth, RawHtml);
+                self.leaf = HtmlLines(end);
                 self.add_code_line(line, cur);
                 if ends_html(rest, end) { self.close_leaf() }
             },
@@ -659,7 +661,10 @@ fn list_marker(rest: &[u8]) -> Option<Marker> with Panic {
 
 // What the block of HTML that starts at `rest`, a `<`, ends at.
 fn html_start(rest: &[u8], prose: Bool) -> Option<HtmlEnd> with Panic {
-    if VERBATIM.iter().any(|t| starts_tag(&rest[1..], t.as_bytes())) { return Some(EndTag) };
+    let verbatim = |t: &Str| {
+        after_name(&rest[1..], t.as_bytes()) is Some([] | [b' ' | b'\t' | b'>', ..])
+    };
+    if VERBATIM.iter().any(verbatim) { return Some(EndTag) };
     let name = match rest {
         [b'<', b'!', b'-', b'-', ..] => return Some(After("-->")),
         [b'<', b'?', ..] => return Some(After("?>")),
@@ -668,9 +673,11 @@ fn html_start(rest: &[u8], prose: Bool) -> Option<HtmlEnd> with Panic {
         [b'<', b'/', name @ ..] => name,
         _ => &rest[1..],
     };
-    if split_ascii_whitespace(BLOCK_TAGS.as_bytes()).any(|t| starts_tag(name, t)) {
-        return Some(BlankLine)
+    // Not at any other byte: `<li.wei@example.com>` is an address.
+    let block = |t: &[u8]| {
+        after_name(name, t) is Some([] | [b' ' | b'\t' | b'>', ..] | [b'/', b'>', ..])
     };
+    if split_ascii_whitespace(BLOCK_TAGS.as_bytes()).any(block) { return Some(BlankLine) };
     // Any other tag starts one when it is alone on its line, and no paragraph goes on there.
     if !prose && let Some(end) = tag(rest, 0) && skip_space(rest, end) == rest.len() {
         return Some(BlankLine)
@@ -685,9 +692,7 @@ fn ends_html(line: &[u8], end: HtmlEnd) -> Bool with Panic {
         EndTag => {
             for at in find_all(line, 0, b'<') {
                 let [b'/', name @ ..] = &line[at + 1..] else { continue };
-                if VERBATIM.iter().any(
-                    |t| starts_tag(name, t.as_bytes()) && name[t.len()..].starts_with(b">"),
-                ) {
+                if VERBATIM.iter().any(|t| after_name(name, t.as_bytes()) is Some([b'>', ..])) {
                     return true
                 }
             }
@@ -700,7 +705,7 @@ fn ends_html(line: &[u8], end: HtmlEnd) -> Bool with Panic {
 fn outline(text: Str) -> Buf<(Kind, Buf<u8>)> with Alloc, Panic {
     let doc = parse(text.as_bytes());
     let out: Buf<(Kind, Buf<u8>)> = Buf::new();
-    for b in &doc.blocks { out.push((b.kind, Buf::from_slice(&doc.text[b.text.lo..b.text.hi]))) };
+    for b in &doc.blocks { out.push((b.kind, Buf::from_slice(b.text.of(&doc.text)))) };
     out
 }
 
@@ -752,13 +757,23 @@ fn an_item_starts_with_one_blank_line_at_most() with Alloc, Panic {
 }
 
 #[test]
+fn a_block_of_html_needs_its_tag_whole() with Alloc, Panic {
+    for text in ["<li", "<LI>a", "<li/>a", "</li\tb", "<pre", "<pre>a", "<i>"] {
+        assert_eq(kinds(text), Buf::from_slice(&[RawHtml]))
+    }
+    for text in ["<li.wei@example.com>", "<title:x>", "<li/a", "<pre-a", "<pre@a.b>", "<i>a"] {
+        assert_eq(kinds(text), Buf::from_slice(&[Paragraph]))
+    }
+}
+
+#[test]
 fn definitions_leave_their_paragraph() with Alloc, Panic {
     let doc = parse(b"[a]: /u 'one\n two'\n[A]: /v\nrest");
     assert_eq(doc.blocks.len(), 1);
     let text = doc.blocks[0].text;
-    assert_eq(&doc.text[text.lo..text.hi], b"rest");
+    assert_eq(text.of(&doc.text), b"rest");
     let target = doc.references.get(b"A").expect("a definition of a");
-    assert_eq(&doc.text[target.url.lo..target.url.hi], b"/u");
+    assert_eq(target.url.of(&doc.text), b"/u");
     assert_eq(kinds("[a]: /u"), Buf::from_slice(&[Nothing]));
     // Nothing is left for the line under it to make a heading of.
     assert_eq(kinds("[a]: /u\n==="), Buf::from_slice(&[Paragraph]))

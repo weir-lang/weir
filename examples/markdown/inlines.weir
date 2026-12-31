@@ -66,11 +66,11 @@ struct Run: copy {
 
 impl Run {
     // Whether the closing run `c` may end what this one opens.
-    fn matches(self, c: Run) -> Bool {
+    fn matches(self, c: Run) -> Bool with Panic {
         if self.mark != c.mark { return false };
         if c.mark == b'~' { return self.len == c.len };
         // `**a*b**` is not `*` closed by the first half of the last `**`.
-        !(self.closes || c.opens) || (self.len +% c.len) % 3 != 0 || self.len % 3 == 0
+        !(self.closes || c.opens) || (self.len + c.len) % 3 != 0 || self.len % 3 == 0
     }
 
     // Which of `KINDS` kinds it is: the closing runs of one are matched by the same opening ones.
@@ -458,12 +458,12 @@ fn short(text: Str) -> Buf<u8> with Alloc, Panic {
     let out: Buf<u8> = Buf::new();
     for &t in &inlines.tokens {
         match t {
-            Plain(s) => out.extend_from_slice(&text[s.lo..s.hi]),
+            Plain(s) => out.extend_from_slice(s.of(text)),
             Byte(c) => out.push(c),
-            Made(s) => out.extend_from_slice(&inlines.made[s.lo..s.hi]),
-            Code(s) => append_fmt(&mut out, f"{{{&text[s.lo..s.hi]}}}"),
+            Made(s) => out.extend_from_slice(s.of(&inlines.made)),
+            Code(s) => append_fmt(&mut out, f"{{{s.of(text)}}}"),
             Raw(s) => append_fmt(&mut out, f"<{s.hi - s.lo}>"),
-            Address { text: s, .. } => append_fmt(&mut out, f"<{&text[s.lo..s.hi]}>"),
+            Address { text: s, .. } => append_fmt(&mut out, f"<{s.of(text)}>"),
             SoftBreak => out.push(b' '),
             HardBreak => out.push(b'/'),
             Open(Emphasis) => out.extend_from_slice(b"(i "),
@@ -471,7 +471,7 @@ fn short(text: Str) -> Buf<u8> with Alloc, Panic {
             Open(Deleted) => out.extend_from_slice(b"(s "),
             OpenLink(n) => {
                 let url = inlines.targets[n].url;
-                append_fmt(&mut out, f"(a:{&doc.text[url.lo..url.hi]} ")
+                append_fmt(&mut out, f"(a:{url.of(&doc.text)} ")
             },
             OpenImage(_) => out.extend_from_slice(b"(img "),
             Close(_) | CloseLink | CloseImage => out.push(b')'),
@@ -499,6 +499,9 @@ fn emphasis_nests_as_its_runs_allow() with Alloc, Panic {
             ("a*b*c a_b_c", "a(i b)c a_b_c"),
             ("a * b* *c *", "a * b* *c *"),
             ("“*a*”*b", "“(i a)”*b"),
+            // A control character is no space, a no-break space is.
+            ("*\x01a* *\x7f*", "(i \x01a) (i \x7f)"),
+            ("*\u{a0}a*", "*\u{a0}a*"),
         ],
     )
 }

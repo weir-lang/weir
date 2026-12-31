@@ -27,6 +27,11 @@ impl Span {
     pub fn is_empty(self) -> Bool {
         self.hi <= self.lo
     }
+
+    /// The bytes themselves, `text` being the text whose places these are.
+    pub fn of(self, text: &[u8]) -> &[u8] with Panic {
+        &text[self.lo..self.hi]
+    }
 }
 
 /// The set of the bytes `set`, as a table to look one up in.
@@ -36,8 +41,8 @@ pub fn class(set: &[u8]) -> [Bool; 256] with Panic {
     table
 }
 
-/// Whether `c` separates words: the space, the tab and the line's end, all that a block's text holds
-/// of them.
+/// Whether `c` separates words: the space, the tab and the line's end. The other white space of
+/// ASCII is text to CommonMark but beside a mark (`side_after`).
 pub fn is_space(c: u8) -> Bool {
     c is b' ' | b'\t' | b'\n'
 }
@@ -67,8 +72,8 @@ pub enum Side: copy {
 }
 
 fn side(c: char) -> Side {
-    if c.is_whitespace() { return Space };
     match general_category(c) {
+        SpaceSeparator => Space,
         ConnectorPunctuation | DashPunctuation | OpenPunctuation | ClosePunctuation => Punctuation,
         InitialPunctuation | FinalPunctuation | OtherPunctuation => Punctuation,
         MathSymbol | CurrencySymbol | ModifierSymbol | OtherSymbol => Punctuation,
@@ -81,7 +86,8 @@ pub fn side_after(text: &[u8], i: usize) -> Side {
     match byte(text, i) {
         c if is_ascii_alphanumeric(c) => Word,
         c if is_ascii_punctuation(c) => Punctuation,
-        0..=0x7f => Space,
+        b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' => Space,
+        0..=0x7f => Word,
         _ => match char_at(text, i) {
             Some((c, _)) => side(c),
             None => Word,
@@ -489,12 +495,13 @@ pub fn alignment(cell: &[u8]) -> Option<Align> {
     })
 }
 
-/// Whether `name` begins `line`, whatever its case, and the byte after it is no part of a longer
-/// name.
-pub fn starts_tag(line: &[u8], name: &[u8]) -> Bool {
-    name.len() <= line.len()
-        && eq_ignore_ascii_case(&line[..name.len()], name)
-        && !is_name_byte(byte(line, name.len()))
+/// What follows `name` in `line`, when `line` begins with it in either case.
+pub fn after_name(line: &[u8], name: &[u8]) -> Option<&[u8]> {
+    if name.len() <= line.len() && eq_ignore_ascii_case(&line[..name.len()], name) {
+        Some(&line[name.len()..])
+    } else {
+        None
+    }
 }
 
 fn read(text: &[u8]) -> Buf<u8> with Alloc, Panic {
@@ -542,7 +549,7 @@ fn a_row_splits_at_its_pipes() with Alloc, Panic {
     let split = |line: &[u8]| {
         split_row(line, &mut cells);
         let out: Buf<Buf<u8>> = Buf::new();
-        for &c in &cells { out.push(Buf::from_slice(&line[c.lo..c.hi])) };
+        for &c in &cells { out.push(Buf::from_slice(c.of(line))) };
         out
     };
     assert_eq(split(b"| a | b |"), split(b"a|b"));

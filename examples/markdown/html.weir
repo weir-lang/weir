@@ -1,7 +1,7 @@
 // The page: the blocks and the tokens of their texts written as HTML, laid out as CommonMark's own
 // programs write it.
-use blocks::{Block, Document, Html as RawHtml, Kind, parse};
-use inlines::{Inlines, Tag};
+use blocks::{Block, Document, Kind, parse};
+use inlines::{Inlines, Tag, Token};
 use std::buf::{Buf};
 use std::percent::{AsciiSet, UNRESERVED};
 use std::scan::{bits, blocks};
@@ -12,6 +12,12 @@ use syntax::{Align, Span, unescape};
 /// The HTML of `source`, Markdown as CommonMark 0.31.2 defines it with GitHub's tables and
 /// strikethrough. Raw HTML is passed on as it is, and so is any link: the page of a source that is
 /// not trusted needs a sanitizer after it.
+///
+/// Two limits keep a page from growing as the square of its source, as cmark's do. The destinations
+/// and titles that reference links repeat may come to the length of the source or 100,000 bytes,
+/// whichever is more; a reference past that is left as its text, `![a][b]`, so an image held in a
+/// long `data:` URL is one to link in place. And 500,000 cells at most are added to rows shorter
+/// than their table's header.
 pub fn to_html(source: &[u8]) -> Buf<u8> with Alloc, Panic {
     let doc = parse(source);
     let page = Page {
@@ -90,7 +96,7 @@ impl Page {
                 },
                 Code { info } => {
                     self.line("<pre><code");
-                    let info = &doc.text[info.lo..info.hi];
+                    let info = info.of(&doc.text);
                     if let Some(end) = info.find_any(b" \t") { info = &info[..end] };
                     if !info.is_empty() {
                         self.put(" class=\"language-");
@@ -98,12 +104,12 @@ impl Page {
                         self.put("\"")
                     };
                     self.put(">");
-                    escape(&doc.text[block.text.lo..block.text.hi], &mut self.out);
+                    escape(block.text.of(&doc.text), &mut self.out);
                     self.put("</code></pre>\n")
                 },
                 RawHtml => {
                     self.line("");
-                    self.out.extend_from_slice(&doc.text[block.text.lo..block.text.hi])
+                    self.out.extend_from_slice(block.text.of(&doc.text))
                 },
                 Rule => self.line("<hr />\n"),
                 Table { aligns, columns } => {
@@ -178,89 +184,103 @@ impl Page {
     fn text(&mut self, doc: &Document, span: Span) with Alloc, Panic {
         let text = &doc.text[..span.hi];
         self.inlines.read(text, span.lo, &doc.references);
-        // In how many images this is, and the outermost of them: their text is an attribute, without
-        // its tags.
-        let (images, outermost) = (0, 0);
-        for n in 0..self.inlines.tokens.len() {
-            match self.inlines.tokens[n] {
-                Plain(s) => self.out.extend_from_slice(&text[s.lo..s.hi]),
-                Byte(c) => escape(&[c], &mut self.out),
-                Made(s) => escape(&self.inlines.made[s.lo..s.hi], &mut self.out),
-                Code(s) => {
-                    if images == 0 { self.put("<code>") };
-                    for (k, part) in text[s.lo..s.hi].split(b'\n').enumerate() {
-                        if 0 < k { self.out.push(b' ') };
-                        escape(part, &mut self.out)
-                    }
-                    if images == 0 { self.put("</code>") }
+        let n = 0;
+        while n < self.inlines.tokens.len() {
+            let token = self.inlines.tokens[n];
+            n += 1;
+            match token {
+                Plain(s) | Raw(s) => self.out.extend_from_slice(s.of(text)),
+                Code(_) => {
+                    self.put("<code>");
+                    self.words(text, token);
+                    self.put("</code>")
                 },
-                Raw(s) if images == 0 => self.out.extend_from_slice(&text[s.lo..s.hi]),
-                Raw(s) => escape(&text[s.lo..s.hi], &mut self.out),
                 Address { text: s, email } => {
-                    let address = &text[s.lo..s.hi];
-                    if images == 0 {
-                        self.put(if email { "<a href=\"mailto:" } else { "<a href=\"" });
-                        encode_url(address, &mut self.out);
-                        self.put("\">")
-                    };
-                    escape(address, &mut self.out);
-                    if images == 0 { self.put("</a>") }
+                    self.put(if email { "<a href=\"mailto:" } else { "<a href=\"" });
+                    encode_url(s.of(text), &mut self.out);
+                    self.put("\">");
+                    self.words(text, token);
+                    self.put("</a>")
                 },
-                SoftBreak => self.out.push(if images == 0 { b'\n' } else { b' ' }),
-                HardBreak if images == 0 => self.put("<br />\n"),
-                HardBreak => self.out.push(b' '),
-                Open(tag) if images == 0 => self.put(match tag {
-                    Emphasis => "<em>",
-                    Strong => "<strong>",
-                    Deleted => "<del>",
-                }),
-                Close(tag) if images == 0 => self.put(match tag {
-                    Emphasis => "</em>",
-                    Strong => "</strong>",
-                    Deleted => "</del>",
-                }),
-                OpenLink(k) if images == 0 => {
+                SoftBreak => self.put("\n"),
+                HardBreak => self.put("<br />\n"),
+                Open(Emphasis) => self.put("<em>"),
+                Close(Emphasis) => self.put("</em>"),
+                Open(Strong) => self.put("<strong>"),
+                Close(Strong) => self.put("</strong>"),
+                Open(Deleted) => self.put("<del>"),
+                Close(Deleted) => self.put("</del>"),
+                OpenLink(k) => {
                     self.put("<a href=\"");
                     self.url(doc, k);
                     self.put("\"");
                     self.title(doc, k);
                     self.put(">")
                 },
-                CloseLink if images == 0 => self.put("</a>"),
+                CloseLink => self.put("</a>"),
                 OpenImage(k) => {
-                    if images == 0 {
-                        self.put("<img src=\"");
-                        self.url(doc, k);
-                        self.put("\" alt=\"");
-                        outermost = k
-                    };
-                    images += 1
+                    self.put("<img src=\"");
+                    self.url(doc, k);
+                    self.put("\" alt=\"");
+                    n = self.description(text, n);
+                    self.put("\"");
+                    self.title(doc, k);
+                    self.put(" />")
                 },
-                CloseImage => {
-                    images -= 1;
-                    if images == 0 {
-                        self.put("\"");
-                        self.title(doc, outermost);
-                        self.put(" />")
-                    }
-                },
-                Open(_) | Close(_) | OpenLink(_) | CloseLink | Nothing => (),
+                _ => self.words(text, token),
             }
+        }
+    }
+
+    // Writes the tokens from the `n`th to the end of the image they are in, as the value of an
+    // attribute, and answers the place after them. An image inside it is its own description.
+    fn description(&mut self, text: &[u8], n: usize) -> usize with Alloc, Panic {
+        let images = 1;
+        while 0 < images {
+            match self.inlines.tokens[n] {
+                OpenImage(_) => images += 1,
+                CloseImage => images -= 1,
+                token => self.words(text, token),
+            }
+            n += 1
+        }
+        n
+    }
+
+    // Writes what of `token` is text and not a mark.
+    fn words(&mut self, text: &[u8], token: Token) with Alloc, Panic {
+        match token {
+            Plain(s) => self.out.extend_from_slice(s.of(text)),
+            Byte(c) => escape(&[c], &mut self.out),
+            Made(s) => escape(s.of(&self.inlines.made), &mut self.out),
+            Raw(s) | Address { text: s, .. } => escape(s.of(text), &mut self.out),
+            Code(s) => for (k, part) in s.of(text).split(b'\n').enumerate() {
+                if 0 < k { self.out.push(b' ') };
+                escape(part, &mut self.out)
+            },
+            SoftBreak | HardBreak => self.out.push(b' '),
+            Open(_)
+            | Close(_)
+            | OpenLink(_)
+            | CloseLink
+            | OpenImage(_)
+            | CloseImage
+            | Nothing => (),
         }
     }
 
     // Writes where the `k`th link of the text goes, as the value of an attribute.
     fn url(&mut self, doc: &Document, k: usize) with Alloc, Panic {
-        let Span { lo, hi } = self.inlines.targets[k].url;
+        let url = self.inlines.targets[k].url;
         self.unescaped.clear();
-        unescape(&doc.text[lo..hi], &mut self.unescaped);
+        unescape(url.of(&doc.text), &mut self.unescaped);
         encode_url(&self.unescaped, &mut self.out)
     }
 
     fn title(&mut self, doc: &Document, k: usize) with Alloc, Panic {
-        let Some(Span { lo, hi }) = self.inlines.targets[k].title else { return };
+        let title = self.inlines.targets[k].title ?? return;
         self.put(" title=\"");
-        self.unescape(&doc.text[lo..hi]);
+        self.unescape(title.of(&doc.text));
         self.put("\"")
     }
 

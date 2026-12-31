@@ -5,9 +5,11 @@
 //   weir run examples/markdown/markdown.weir -- README.md
 //   weir test examples/markdown/markdown.weir
 //
-// The language is CommonMark 0.31.2, all of it, and GitHub's tables and strikethrough. The time taken
-// grows with the length of the text and nothing else in it, so a page may come from anyone; its HTML
-// is that of the text, raw tags and links included, and is not made safe to show (`html::to_html`).
+// The language is CommonMark 0.31.2 with GitHub's tables and strikethrough. The time taken grows as
+// the length of the text, whatever is in it, times the logarithm of how many links it defines; so a
+// page may come from anyone. Two limits that keep it so, on references repeated and on rows filled
+// up, are `html::to_html`'s to tell. The HTML is that of the text, raw tags and links included, and is
+// not made safe to show.
 //
 // Two passes: `blocks` takes the lines apart and `inlines` the text in them, both by the scanners of
 // `syntax`; `html` writes. `conform.weir` holds the program to the specification's examples.
@@ -17,6 +19,7 @@ use std::cli::{Args, DeriveArgs, Opt, Options, arg, from_env, parse};
 use std::error::{ErrorKind};
 use std::fs::{Blocking, named};
 use std::io::{BufWrite, FailingWrite, StdoutWrite, Write, read_to_end, write_all};
+use std::memfs::{MemFs, root};
 use std::sim::{SimStdin};
 use std::string::{Cow, eprintln};
 use std::test::{assert_eq};
@@ -79,25 +82,25 @@ fn main() -> ExitCode with Alloc, Env, Exit, Panic, Stderr, Stdin, Stdout, Sys {
     })
 }
 
-fn printed(line: &[Str], input: &[u8]) -> (Buf<u8>, u8) with Alloc, Panic, Stderr {
+// What the program prints with the arguments `line`, over two files, `a` and `b`.
+fn printed(line: &[Str], input: &[u8]) -> (Buf<u8>, u8) with Alloc, Loopback, Panic, Stderr {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"*a*").expect("a written");
+    dir.write_all(b"b", b"b").expect("b written");
     let Ok(o) = parse::<Markdown>("markdown", "", line) else { panic("the arguments are refused") };
     let out: Buf<u8> = Buf::new();
     let code = with SimStdin(input, 0) {
-        with BufWrite(&mut out) {
-            run(
-                &o,
-                |path| if path == b"none" { Err(NotFound) } else { Ok(path.replace(b"_", b"*")) },
-            ).code
-        }
+        with BufWrite(&mut out) { run(&o, |path| dir.read_all(path)).code }
     };
     (out, code)
 }
 
 #[test]
-fn prints_the_input_or_the_files() with Alloc, Panic, Stderr {
+fn prints_the_input_or_the_files() with Alloc, Loopback, Panic, Stderr {
     let (out, code) = printed(&[], b"a\xff");
     assert_eq((&out[..], code), ("<p>a\u{fffd}</p>\n".as_bytes(), 0));
-    let (out, code) = printed(&["_a_", "none", "b"], b"c");
+    let (out, code) = printed(&["a", "none", "b"], b"c");
     assert_eq((&out[..], code), (b"<p><em>a</em></p>\n<p>b</p>\n", 1));
     assert_eq(printed(&[], b"").0.len(), 0)
 }
