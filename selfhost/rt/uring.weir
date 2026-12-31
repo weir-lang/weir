@@ -5,9 +5,11 @@
 // else an op points to, an address or a time, is copied beside its place in the ring, which the
 // kernel reads no more once it has taken the op (IORING_FEAT_SUBMIT_STABLE). So nothing of a worker
 // has to stay where it is for the kernel's sake but the word its bell is read into, `rung`.
+use std::buf::{Buf};
+use rt::futex::{Futex};
 use rt::keyed::{Keyed};
-use rt::net::{ERR, FileOps, HUP, NOSIGNAL, OURS, Sockets, answered, at_once, last, timespec};
-use rt::op::{Answer, EAGAIN, EBUSY, ECANCELED, EINTR, EINVAL, ENOSYS, ETIME, Flight, Landed, Lent};
+use rt::net::{ERR, FileOps, HUP, IN, NOSIGNAL, OURS, OUT, Sockets, answered, at_once, attempt, last, timespec};
+use rt::op::{Answer, EAGAIN, EBUSY, ECANCELED, EINTR, EINVAL, ENOSYS, ETIME, ETIMEDOUT, Flight, Landed, Lent};
 use rt::op::{Request};
 use rt::paths::{syscall};
 use rt::sys::{At, Heap, halt, out_of_memory};
@@ -187,9 +189,13 @@ const LINK: u64 = OURS_FROM | 4;
 // deadline or a request.
 struct Held: forget copy {
     request: Request,
-    timed: Bool,
+    // When its wait ends, `i64::MAX` for never.
+    until: i64,
     // Whether its cancel was requested.
     asked: Bool = false,
+    // Whether it is of a child's (docs/systems.md §28.1), which the ring tells is ready and no more: it
+    // reads and writes sockets by these ops.
+    child: Bool = false,
 }
 
 struct Map: forget copy {
@@ -216,6 +222,8 @@ pub struct Ring {
     // How many of the ops the kernel has not taken.
     pending: u32,
     held: Keyed<Held>,
+    // The keys of the ops of children that found nothing once they were told to look.
+    again: Buf<u64>,
     // The bell, read into the word at `rung` while `armed`.
     bell: i32,
     rung: usize,
@@ -267,6 +275,7 @@ pub fn open(bell: i32, rung: usize) -> Result<Ring, i32> with Alloc, Heap, Socke
         tail: op_tail.get().load(Relaxed),
         pending: 0,
         held: Keyed::new(),
+        again: Buf::new(),
         bell,
         rung,
         armed: false,
@@ -379,7 +388,7 @@ impl Ring {
     }
 
     // Moves what the kernel has finished to `landed`.
-    fn land(&mut self, landed: &mut Landed) with Alloc, FileOps, Sockets {
+    fn land(&mut self, landed: &mut Landed) with Alloc, FileOps, Sockets, Uring {
         let head = self.result_head.get().load(Relaxed);
         let tail = self.result_tail.get().load(Acquire);
         while head != tail {
@@ -388,17 +397,50 @@ impl Ring {
             ).get();
             head +%= 1;
             if key < OURS_FROM {
-                let a = if self.held.is_empty() {
-                    Answer::of(i64::from(result))
-                } else {
-                    self.answer(key, result)
-                };
-                landed.back(key, a)
+                if self.held.is_empty() {
+                    landed.back(key, Answer::of(i64::from(result)))
+                } else if let Some(a) = self.answer(key, result) {
+                    landed.back(key, a)
+                }
             } else {
                 self.own(key)
             }
         }
-        self.result_head.get().store(head, Release)
+        self.result_head.get().store(head, Release);
+        // Past the loop: a wait takes a place in the ring, which may land what it has.
+        while let Some(key) = self.again.pop() { self.look_out(key, landed) }
+    }
+
+    // Has the ring tell once the child that op `key` is of has something for it.
+    fn look_out(&mut self, key: u64, landed: &mut Landed) with Alloc, FileOps, Sockets, Uring {
+        let Some(p) = self.held.find(key) else { return };
+        let Held { request, until, .. } = *self.held.at(p);
+        let (fd, flags) = match request {
+            Recv { fd, .. } => (fd, IN),
+            Send { fd, .. } => (fd, OUT),
+            Poll { fd, events } => (fd, events),
+            _ => return,
+        };
+        let timed = until != i64::MAX;
+        if timed { self.make_room(2, landed) };
+        let chain = if timed { LINKED } else { 0 };
+        self.push(Sqe { code: POLL_ADD, chain, fd, flags, key }, landed);
+        if timed { self.end_at(until, landed) }
+    }
+
+    // Takes `f`, a RECV, SEND or POLL of a child's.
+    fn of_child(&mut self, f: Flight, until: i64, landed: &mut Landed) with
+        Alloc,
+        FileOps,
+        Futex,
+        Sockets,
+        Uring,
+    {
+        if let Ended(a) = attempt(f.request_mut()) { return landed.end(f, a) };
+        if until != i64::MAX && until <= now() { return landed.end(f, Answer::failed(ETIMEDOUT)) };
+        let (key, request) = f.lend();
+        self.held.insert(key, Held { request, until, child: true });
+        self.look_out(key, landed)
     }
 
     fn own(&mut self, key: u64) {
@@ -411,12 +453,25 @@ impl Ring {
         self.woke = true
     }
 
-    fn answer(&mut self, key: u64, result: i32) -> Answer with FileOps, Sockets {
+    // `None`: a child had nothing for it after all, and it waits again.
+    fn answer(&mut self, key: u64, result: i32) -> Option<Answer> with Alloc, FileOps, Sockets {
         let r = Answer::of(i64::from(result));
-        let Some(p) = self.held.find(key) else { return r };
-        let Held { request, timed, asked } = self.held.remove(p);
-        if timed && !asked && result == 0 -% ECANCELED { return last(&mut request) };
-        match request {
+        let Some(p) = self.held.find(key) else { return Some(r) };
+        let Held { request, until, asked, child } = *self.held.at(p);
+        if child && 0 <= result {
+            let t = attempt(&mut request);
+            if let Ended(a) = t {
+                self.held.remove(p);
+                return Some(a)
+            };
+            self.again.push(key);
+            return None
+        };
+        self.held.remove(p);
+        if until != i64::MAX && !asked && result == 0 -% ECANCELED {
+            return Some(last(&mut request))
+        };
+        Some(match request {
             Connecting(fd) => if result < 0 {
                 close(fd);
                 r
@@ -429,7 +484,7 @@ impl Ring {
                 Answer::of(i64::from(result & (events | ERR | HUP).wrap::<i32>()))
             },
             _ => r,
-        }
+        })
     }
 
     // Takes `f`, whose wait ends at `until`: a timeout at that instant is linked behind its op, which
@@ -437,10 +492,14 @@ impl Ring {
     pub fn submit(&mut self, f: Flight, until: i64, landed: &mut Landed) with
         Alloc {alloc: tail},
         FileOps,
+        Futex,
         Sockets,
         Uring,
     {
         let r = *f.request();
+        if let Recv { fd, .. } | Send { fd, .. } | Poll { fd, .. } = r && child(fd) != 0 {
+            return self.of_child(f, until, landed)
+        };
         let timed = until != i64::MAX;
         // One call of the kernel's takes both, or the link is cut between them.
         if timed { self.make_room(2, landed) };
@@ -474,7 +533,7 @@ impl Ring {
             Timer(ns) => {
                 if ns <= 0 { return landed.end(f, Answer::of(0)) };
                 let (key, _) = f.lend();
-                self.held.insert(key, Held { request: r, timed });
+                self.held.insert(key, Held { request: r, until });
                 return self.push_aside(Sqe { code: TIMEOUT, len: 1, key }, words(ns), landed)
             },
             Connect(to) => {
@@ -482,7 +541,7 @@ impl Ring {
                 if s < 0 { return landed.end(f, Answer::of(s)) };
                 let fd: i32 = s.wrap();
                 let (key, _) = f.lend();
-                self.held.insert(key, Held { request: Connecting(fd), timed });
+                self.held.insert(key, Held { request: Connecting(fd), until });
                 let sqe = Sqe { code: CONNECT, chain, fd, off: 16, key };
                 self.push_aside(sqe, to.sockaddr(), landed);
                 if timed { self.end_at(until, landed) };
@@ -497,7 +556,7 @@ impl Ring {
         };
         let (key, _) = f.lend();
         if timed || (r is Poll { .. }) {
-            self.held.insert(key, Held { request: r, timed });
+            self.held.insert(key, Held { request: r, until });
         };
         self.push(Sqe { key, chain, ..sqe }, landed);
         if timed { self.end_at(until, landed) }

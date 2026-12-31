@@ -8,7 +8,7 @@ use std::raw::{ptr_addr};
 use rt::door::{Door};
 use rt::epoll::{Epoll, Poller};
 use rt::futex::{Futex};
-use rt::net::{Bells, FileOps, IN, Sockets, answered, attempt, last};
+use rt::net::{Bells, FileOps, IN, Sockets, answered, attempt, last, received, sent};
 use rt::op::{Answer, Completion, EAGAIN, EALREADY, EINTR, EINVAL, EMFILE, ENFILE, ENOMEM, ENOSYS};
 use rt::op::{ACCEPT, CLOSE, EPERM, Flight, Landed, Op, READ_AT, RECV, Request, SEND, STATAT};
 use rt::op::{WRITE_AT, is_file};
@@ -125,7 +125,13 @@ impl Worker {
             Err(e) => return self.landed.back(key, Answer::failed(e)),
         };
         let f = Flight::new(key, r);
-        if (r is File | Close { sync: true, .. }) { return post(f, op, door, &mut self.landed) };
+        // The close of a child waits for its end.
+        let waits = match r {
+            File => true,
+            Close { fd, sync } => sync || child(fd) != 0,
+            _ => false,
+        };
+        if waits { return post(f, op, door, &mut self.landed) };
         match &mut self.engine {
             OnRing(ring) => ring.submit(f, op.until(), &mut self.landed),
             // epoll takes no file, which is always ready to it, however long the disk needs.
@@ -463,13 +469,13 @@ export "C" fn weir_dev_cancel_fd_close(fd: i32) with Sockets {
 }
 
 // Tries a RECV, SEND or ACCEPT once, whatever its deadline: 1 done, -1 failed, 0 where it would wait.
-export "C" fn weir_dev_try(op: &Op, val: &mut i64) -> i32 with Sockets {
+export "C" fn weir_dev_try(op: &Op, val: &mut i64) -> i32 with FileOps, Sockets {
     let (fd, lent) = (op.descriptor(), op.lent());
     if let Err(e) = Request::read(op) { return given(Answer::failed(e), val) -% 1 };
     loop {
         let r = match op.code {
-            RECV => recv(fd, lent),
-            SEND => send(fd, lent),
+            RECV => received(fd, lent),
+            SEND => sent(fd, lent),
             ACCEPT => accept(fd),
             _ => 0 -% i64::from(EINVAL),
         };

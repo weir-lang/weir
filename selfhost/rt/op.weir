@@ -244,7 +244,7 @@ pub enum Request: forget copy {
     Close { fd: i32, sync: Bool },
     Shutdown { fd: i32, how: i32 },
     Name { fd: i32, peer: Bool, into: Lent },
-    // One of the file system's, which are the other part's (src/native/rt_dev.c).
+    // One of the file system's or of the children's, which are the other part's (src/native/rt_dev.c).
     File,
 }
 
@@ -259,7 +259,6 @@ impl Request {
         Ok(match op.code {
             // What no part of this runtime does yet.
             BIND | SEND_TO | RECV_FROM | SET_OPTION | GET_OPTION | RESOLVE => return Err(ENOSYS),
-            SPAWN | CHILD_PIPE | KILL => return Err(ENOSYS),
             RECV => Recv { fd, into: lent },
             SEND => Send { fd, from: lent },
             // The kernel would take -1 for the file's own position.
@@ -296,13 +295,14 @@ impl Request {
     }
 }
 
-// Whether op `code` is a file system's, which runs as a call that blocks.
+// Whether op `code` is a file system's, or a child's, which runs as a call that blocks.
 pub fn is_file(code: i64) -> Bool {
     0 <= code < 64 && FILES >> (code.wrap::<u64>() & 63) & 1 == 1
 }
 
-// A bit for the code of each: OPENAT, CWD to PREOPEN, SYNC, STATAT to SYMLINKAT, LINKAT to LOCK.
-const FILES: u64 = 1 << 6 | 0x7F << 12 | 1 << 20 | 0xF << 22 | 7 << 29;
+// A bit for the code of each: OPENAT, CWD to PREOPEN, SYNC, STATAT to SYMLINKAT, LINKAT to LOCK, SPAWN
+// to KILL.
+const FILES: u64 = 1 << 6 | 0x7F << 12 | 1 << 20 | 0xF << 22 | 7 << 29 | 7 << 38;
 
 // Which of a file op's two buffers are paths: they are copied, with a NUL after, where the rest are
 // the device's to write.
@@ -464,6 +464,9 @@ fn the_files_ops_are_those_named() with Free, Panic {
         LINKAT,
         SET_SIZE,
         LOCK,
+        SPAWN,
+        CHILD_PIPE,
+        KILL,
     ];
     for code in -1..70 { std::test::assert_eq(is_file(code), files[..].contains(&code)) }
 }

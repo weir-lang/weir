@@ -248,6 +248,9 @@ int weir_dev_child(int fd);
 /* One RECV or SEND of such a descriptor, which never blocks: what it answers, or -errno, -EAGAIN
  * where it would wait and -ENOTSOCK for any other. */
 int64_t weir_dev_child_io(const WeirDevOp *op);
+/* Whether an RECV of the child `fd` that found it ready to read would be answered: the end of a pipe
+ * of its is no record. */
+int weir_dev_child_ready(int fd);
 /* Closes `fd` and counts it closed; how often a descriptor of its number was. */
 int weir_dev_close(int fd);
 uint32_t weir_dev_closes(int fd);
@@ -275,6 +278,15 @@ uint8_t rt_dev_tsan(void) {
 #endif
   return 0;
 }
+
+/* Starts a process in this one's memory, which waits until it runs its program or ends: `run(with)`
+ * on the stack that ends at `stack`, its pidfd at `*to`. Its number, or an errno below 0. */
+#if defined(__linux__)
+int64_t rt_process_start(char *stack, int *to, int (*run)(void *), void *with) {
+  int r = clone(run, stack, CLONE_VM | CLONE_VFORK | 0x1000 | SIGCHLD, with, to);
+  return r < 0 ? -errno : r;
+}
+#endif
 #endif
 
 #if defined(WEIR_DEV_REACTOR)
@@ -2456,6 +2468,23 @@ int64_t weir_dev_child_io(const WeirDevOp *op) {
   return n < 0 ? -errno : n;
 }
 
+int weir_dev_child_ready(int fd) {
+  Child *c = child_at(fd);
+  if (!c || c == &g_child_end) return 1;
+  pthread_mutex_lock(&c->lock);
+  struct pollfd p[3] = {{c->pipe[1], POLLIN, 0}, {c->pipe[2], POLLIN, 0}, {c->pidfd, POLLIN, 0}};
+  poll(p, 3, 0);
+  int r = c->ended || ((p[0].revents | p[1].revents | p[2].revents) & POLLIN);
+  /* A pipe at its end is no record, and would keep the instance ready. */
+  for (int i = 0; i < 2; i++) {
+    if (!(p[i].revents & POLLHUP) || (p[i].revents & POLLIN)) continue;
+    close(c->pipe[i + 1]);
+    c->pipe[i + 1] = -1;
+  }
+  pthread_mutex_unlock(&c->lock);
+  return r;
+}
+
 static int child_pipe(int fd, int64_t stream, int64_t *val) {
   Child *c = child_at(fd);
   if (!c || c == &g_child_end || stream < 0 || stream > 2) return EINVAL;
@@ -2525,6 +2554,10 @@ static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
 int64_t weir_dev_child_io(const WeirDevOp *op) {
   (void)op;
   return -ENOTSOCK;
+}
+int weir_dev_child_ready(int fd) {
+  (void)fd;
+  return 1;
 }
 static int child_pipe(int fd, int64_t stream, int64_t *val) {
   (void)fd, (void)stream, (void)val;
@@ -3246,6 +3279,9 @@ static int step(Entry *e, int64_t *val) {
           *val = EBADF;
           return -1;
         }
+        if ((p.revents & POLLIN) && weir_dev_child(fd) && !weir_dev_child_ready(fd)) n = 0;
+      }
+      if (n > 0) {
         *val = p.revents;
         return 1;
       }
@@ -3732,14 +3768,14 @@ static void uring_commit_until(Worker *w, Entry *e, struct io_uring_sqe *s, int6
 /* Waits on a child's descriptor or pipe for the op of `e`, which found nothing there yet. The ring
  * reads and writes sockets by RECV and SEND, which refuse these. */
 static void uring_wait_child(Worker *w, Entry *e) {
-  int64_t until = e->op.x;
+  int64_t until = weir_dev_until(e->op.op, e->op.x, e->op.y);
   struct io_uring_sqe *s = sqe_get(w);
   s->opcode = IORING_OP_POLL_ADD;
   s->fd = e->fd;
   s->poll32_events = e->wait;
   s->user_data = e->key;
   e->timed = 0;
-  uring_commit_until(w, e, s, until < 0 ? 0 : until);
+  uring_commit_until(w, e, s, until);
 }
 
 static void uring_child(Worker *w, uint64_t key, const WeirDevOp *op) {
@@ -3751,7 +3787,8 @@ static void uring_child(Worker *w, uint64_t key, const WeirDevOp *op) {
   t.fd = (int)op->fd;
   int64_t val = 0;
   int r = step(&t, &val);
-  if (r == 0 && op->x != INT64_MAX && op->x <= weir_dev_now()) {
+  int64_t until = weir_dev_until(op->op, op->x, op->y);
+  if (r == 0 && until != INT64_MAX && until <= weir_dev_now()) {
     val = ETIMEDOUT;
     r = -1;
   }
@@ -3972,7 +4009,8 @@ static void uring_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
     cq_push(w, key, 0, err);
     return;
   }
-  if ((op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_SEND) && weir_dev_child((int)op->fd)) {
+  if ((op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_SEND || op->op == WEIR_DEV_POLL) &&
+      weir_dev_child((int)op->fd)) {
     uring_child(w, key, op);
     return;
   }

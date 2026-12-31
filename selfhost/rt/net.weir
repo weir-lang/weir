@@ -4,7 +4,7 @@
 // An op answers as the kernel does: its value, or an errno below 0.
 use std::raw::{ptr_addr};
 use rt::op::{Address, Answer, EAFNOSUPPORT, EAGAIN, EBADF, EINPROGRESS, EINTR, ENOTCONN, ETIMEDOUT};
-use rt::op::{ERANGE, Lent, Op, READ_AT, Request, WRITE_AT};
+use rt::op::{ERANGE, Lent, Op, READ_AT, RECV, Request, SEND, WRITE_AT};
 use rt::sys::{At, halt};
 
 pub effect Sockets {
@@ -245,6 +245,13 @@ pub effect FileOps {
     fn end(fd: i32, sync: i32) -> i32;
     // Moves bytes of a READ_AT or WRITE_AT: how many, or an errno below 0.
     fn move_at(op: &Op) -> i64;
+    // 0 for a descriptor of no child's (docs/systems.md §28.1), 1 for a child, 2 for the end of a pipe
+    // of one.
+    fn child(fd: i32) -> i32;
+    // Whether a RECV of the child `fd`, found ready to read, would be answered.
+    fn child_ready(fd: i32) -> Bool;
+    // Moves bytes of a RECV or SEND on one, or answers that it is none, below 0.
+    fn move_child(op: &Op) -> i64;
 }
 
 extern "C" fn c_run(op: &Op, val: &mut i64) -> i32 with {block} link "weir_dev_fs_run";
@@ -252,6 +259,12 @@ extern "C" fn c_run(op: &Op, val: &mut i64) -> i32 with {block} link "weir_dev_f
 extern "C" fn c_end(fd: i32, sync: i32) -> i32 with {block} link "weir_dev_fs_close";
 
 extern "C" fn c_move(op: &Op) -> i64 with {block} link "weir_dev_fs_at";
+
+extern "C" fn c_child(fd: i32) -> i32 with {block} link "weir_dev_child";
+
+extern "C" fn c_child_ready(fd: i32) -> i32 with {block} link "weir_dev_child_ready";
+
+extern "C" fn c_move_child(op: &Op) -> i64 with {block} link "weir_dev_child_io";
 
 handler CFileOps: link shared for FileOps {
     fn run(op, val) {
@@ -262,6 +275,15 @@ handler CFileOps: link shared for FileOps {
     }
     fn move_at(op) {
         c_move(op)
+    }
+    fn child(fd) {
+        c_child(fd)
+    }
+    fn child_ready(fd) {
+        c_child_ready(fd) != 0
+    }
+    fn move_child(op) {
+        c_move_child(op)
     }
 }
 
@@ -308,8 +330,8 @@ fn interrupted(r: i64) -> Bool {
 pub fn attempt(r: &mut Request) -> Tried with FileOps, Sockets {
     loop {
         let (fd, n, events) = match *r {
-            Recv { fd, into } => (fd, recv(fd, into), IN),
-            Send { fd, from } => (fd, send(fd, from), OUT),
+            Recv { fd, into } => (fd, received(fd, into), IN),
+            Send { fd, from } => (fd, sent(fd, from), OUT),
             Accept(fd) => (fd, accept(fd), IN),
             ReadAt { fd, into, at } => (fd, moved(READ_AT, fd, into, at), IN),
             WriteAt { fd, from, at } => (fd, moved(WRITE_AT, fd, from, at), OUT),
@@ -351,27 +373,36 @@ pub fn last(r: &mut Request) -> Answer with FileOps, Sockets {
     Answer::failed(ETIMEDOUT)
 }
 
+// A child's descriptor is no socket, which the kernel says.
+pub fn received(fd: i32, into: Lent) -> i64 with FileOps, Sockets {
+    let r = recv(fd, into);
+    if r == NOT_A_SOCKET { move_child(&op_of(RECV, fd, into, 0)) } else { r }
+}
+
+pub fn sent(fd: i32, from: Lent) -> i64 with FileOps, Sockets {
+    let r = send(fd, from);
+    if r == NOT_A_SOCKET { move_child(&op_of(SEND, fd, from, 0)) } else { r }
+}
+
+const NOT_A_SOCKET: i64 = -88;
+
 fn moved(code: i64, fd: i32, bytes: Lent, at: i64) -> i64 with FileOps {
-    let op = Op {
-        code,
-        fd: i64::from(fd),
-        buf: bytes.at,
-        len: bytes.len,
-        x: at,
-        y: 0,
-        buf2: 0,
-        len2: 0,
-    };
-    move_at(&op)
+    move_at(&op_of(code, fd, bytes, at))
+}
+
+fn op_of(code: i64, fd: i32, bytes: Lent, at: i64) -> Op {
+    Op { code, fd: i64::from(fd), buf: bytes.at, len: bytes.len, x: at, y: 0, buf2: 0, len2: 0 }
 }
 
 // Which of `events` `fd` has now.
-fn polled(fd: i32, events: u32) -> i64 with Sockets {
+fn polled(fd: i32, events: u32) -> i64 with FileOps, Sockets {
     let fds = [fd, events.wrap(), -1, 0];
     let n = poll(&mut fds, Some(0));
     if n <= 0 { return n };
     let met = fds[1].wrap::<u32>() >> 16;
-    if met & NVAL != 0 { 0 -% i64::from(EBADF) } else { i64::from(met) }
+    if met & NVAL != 0 { return 0 -% i64::from(EBADF) };
+    if met & IN != 0 && child(fd) != 0 && !child_ready(fd) { return 0 };
+    i64::from(met)
 }
 
 // How the connection on `fd` stands, which a wait said to look at.

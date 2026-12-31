@@ -1,0 +1,852 @@
+// Children (docs/systems.md §28.1), as src/native/rt_dev.c has them.
+//
+// SPAWN answers a child descriptor: an epoll instance over the child's pidfd and this side's ends of
+// the pipes nobody took, so one readiness wait on it, by any engine, waits for whatever comes next of
+// the child. RECV of it (`Child::next`) reads the pipes and asks for the end; nothing reaps the child
+// before CLOSE does, so its number and its group's name no other process meanwhile. A cell of `CELLS`
+// says what a descriptor is: a child, or the end of a pipe CHILD_PIPE handed out, which RECV and SEND
+// read and write.
+//
+// A call of the kernel's answers as the kernel does: its value, or an errno below 0.
+use std::raw::{fn_addr, ptr_addr, slice_ptr};
+use rt::futex::{Futex, Word, lock, try_lock, unlock};
+use rt::linux::{CLOSE, CLOSE_RANGE, DUP3, EPOLL_CREATE, EPOLL_CTL, EXECVEAT, EXIT_GROUP, FCHDIR, FCNTL, IOCTL, KILL, MEMFD_CREATE, MMAP, MUNMAP, NANOSLEEP, OPENAT, PIDFD_SEND_SIGNAL, PIPE2, PPOLL, PREAD, PWRITE, READ, SETPGID, SIGACTION, SIGPROCMASK, WAITID, WRITE};
+use rt::op::{EAGAIN, EINTR, EINVAL, ENOSYS, EPERM, Op, RECV};
+use rt::paths::{syscall};
+use rt::sys::{At, Heap, bytes_mut, halt, out_of_memory, zero};
+
+pub effect Kernel {
+    fn call(n: i64, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64;
+    // The same with `w` for the first of what it is given, the second, the third or the fourth: as long
+    // as the longest that the kernel reads or writes, C's `siginfo_t`.
+    fn first(n: i64, w: &mut [u64; 16], b: usize, c: usize, d: usize) -> i64;
+    fn second(n: i64, a: usize, w: &mut [u64; 16], c: usize, d: usize) -> i64;
+    fn third(n: i64, a: usize, b: usize, w: &mut [u64; 16], d: usize, e: usize) -> i64;
+    fn fourth(n: i64, a: usize, b: usize, c: usize, w: &mut [u64; 16]) -> i64;
+    // Starts a process in this one's memory, whose thread waits until it runs its program or ends: it
+    // runs the C function at `run` with `with_` on the stack that ends at `stack`. Its number, and its
+    // descriptor at `to`.
+    fn start(stack: usize, to: usize, run: usize, with_: usize) -> i64;
+}
+
+extern "C" fn c_call(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_first(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    w: &mut [u64; 16],
+    b: usize,
+    c: usize,
+    d: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_second(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    a: usize,
+    w: &mut [u64; 16],
+    c: usize,
+    d: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_third(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    a: usize,
+    b: usize,
+    w: &mut [u64; 16],
+    d: usize,
+    e: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_fourth(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    a: usize,
+    b: usize,
+    c: usize,
+    w: &mut [u64; 16],
+) -> i64 with {block} link *run;
+
+extern "C" fn c_start(
+    stack: usize,
+    to: usize,
+    run: usize,
+    with_: usize,
+) -> i64 with {block} link "rt_process_start";
+
+// What C's `syscall` answered, its errno in the place of -1.
+fn answered(r: i64) -> i64 {
+    if r != -1 { return r };
+    let why: At<i32> = At(errno_at());
+    0 -% i64::from(*why.get())
+}
+
+extern "C" fn errno_at() -> usize link "__errno_location" {
+    0
+}
+
+handler CKernel: link shared for Kernel {
+    fn call(n, a, b, c, d, e, f) {
+        answered(c_call(syscall(), n, a, b, c, d, e, f))
+    }
+    fn first(n, w, b, c, d) {
+        answered(c_first(syscall(), n, w, b, c, d))
+    }
+    fn second(n, a, w, c, d) {
+        answered(c_second(syscall(), n, a, w, c, d))
+    }
+    fn third(n, a, b, w, d, e) {
+        answered(c_third(syscall(), n, a, b, w, d, e))
+    }
+    fn fourth(n, a, b, c, w) {
+        answered(c_fourth(syscall(), n, a, b, c, w))
+    }
+    fn start(stack, to, run, with_) {
+        c_start(stack, to, run, with_)
+    }
+}
+
+fn call1(n: i64, a: usize) -> i64 with Kernel {
+    call(n, a, 0, 0, 0, 0, 0)
+}
+
+fn call3(n: i64, a: usize, b: usize, c: usize) -> i64 with Kernel {
+    call(n, a, b, c, 0, 0, 0)
+}
+
+fn call4(n: i64, a: usize, b: usize, c: usize, d: usize) -> i64 with Kernel {
+    call(n, a, b, c, d, 0, 0)
+}
+
+// The value of what the kernel answered, or its errno.
+fn known(r: i64) -> Result<i64, i32> {
+    if r < 0 { Err((0 -% r).wrap()) } else { Ok(r) }
+}
+
+// The same of a call that a signal may cut short.
+fn whole<F: Fn() -> i64>(call: F) -> i64 with F::E {
+    loop {
+        let r = call();
+        if r != 0 -% i64::from(EINTR) { return r }
+    }
+}
+
+// A number of 32 bits as the kernel takes one, its sign kept.
+fn wide(n: i32) -> usize {
+    i64::from(n).wrap()
+}
+
+fn shut(fd: i32) with Kernel {
+    if 0 <= fd {
+        call1(CLOSE, wide(fd));
+    }
+}
+
+// [u64; 16] that start with `a` and `b`.
+fn words(a: u64, b: u64) -> [u64; 16] {
+    let w = [0u64; 16];
+    w[0] = a;
+    w[1] = b;
+    w
+}
+
+// The number of 32 bits at the start of a word.
+fn low(w: u64) -> i32 {
+    w.wrap()
+}
+
+fn at_of<T>(b: &[T]) -> usize {
+    ptr_addr(slice_ptr(b))
+}
+
+// ── Which descriptors are children ──
+
+struct Child: forget {
+    // Its lock, a zero while free.
+    held: Atomic<u32>,
+    epoll: i32,
+    // Which end it.
+    process: Process,
+    // This side's ends of the pipes nobody took, -1 where there is none.
+    pipes: [i32; 3],
+    // Its status as its record has it, once it ended.
+    status: Option<i64>,
+    // The bytes that each output's pipe held as it ended and still holds.
+    left: [usize; 3],
+    // The output read first next, 1 or 2.
+    turn: usize,
+    next: At<Child>,
+    back: At<Child>,
+}
+
+// A process that runs, or ended and is not reaped.
+struct Process: forget copy {
+    pidfd: i32,
+    number: i32,
+    // Whether it leads a group of its own.
+    leads: Bool,
+}
+
+// A cell for each descriptor, in chunks made as one of theirs is asked for: the address of its `Child`,
+// `END`, or 0.
+const CHUNK: usize = 4096;
+
+const CHUNK_SIZE: usize = 4096 * 8;
+
+const CHUNKS: usize = 1 << 16;
+
+const END: usize = 1;
+
+static CELLS: [Atomic<usize>; 65536];
+
+struct Children: forget {
+    // The lock of the cells and of the list.
+    held: Atomic<u32>,
+    // Whether the process ever started one: until then no descriptor is looked up.
+    any: Atomic<u32>,
+    // Whether the program is confined, whose filter refuses it a process.
+    refused: Atomic<u32>,
+    first: At<Child>,
+}
+
+static CHILDREN: Children;
+
+fn children() -> &mut Children {
+    At::of(CHILDREN).get()
+}
+
+// The lock is its first word.
+fn every() -> Word {
+    Word::new(ptr_addr(CHILDREN))
+}
+
+fn cell(fd: i32) -> Option<&Atomic<usize>> {
+    if children().any.load(Acquire) == 0 { return None };
+    let i = usize::from(fd.wrap::<u32>());
+    if CHUNKS <= i / CHUNK { return None };
+    let all: At<Atomic<usize>> = At(ptr_addr(CELLS));
+    let of: At<Atomic<usize>> = At(all.nth(i / CHUNK).get().load(Acquire));
+    if of.is_none() { None } else { Some(&*of.nth(i % CHUNK).get()) }
+}
+
+fn what(fd: i32) -> usize {
+    match cell(fd) {
+        Some(c) => c.load(Acquire),
+        None => 0,
+    }
+}
+
+// Under `every`.
+fn note(fd: i32, to: usize) with Heap {
+    let i = usize::from(fd.wrap::<u32>());
+    if CHUNKS <= i / CHUNK { halt("a descriptor past the children's table") };
+    let all: At<Atomic<usize>> = At(ptr_addr(CELLS));
+    let of = all.nth(i / CHUNK).get();
+    if of.load(Relaxed) == 0 {
+        let at = malloc(CHUNK_SIZE);
+        if at == 0 { out_of_memory() };
+        zero(at, CHUNK_SIZE);
+        of.store(at, Release)
+    };
+    let c: At<Atomic<usize>> = At(of.load(Relaxed));
+    c.nth(i % CHUNK).get().store(to, Release);
+    children().any.store(1, Release)
+}
+
+// 0 for a descriptor of no child's, 1 for a child, 2 for the end of a pipe of one.
+export "C" fn weir_dev_child(fd: i32) -> i32 {
+    match what(fd) {
+        0 => 0,
+        END => 2,
+        _ => 1,
+    }
+}
+
+// ── SPAWN's record ──
+
+const HEAD: usize = 12;
+
+const PIPE: u8 = 2;
+
+const BYTES: u8 = 3;
+
+// The addresses of the arguments and of the variables, a 0 after each, and what follows them.
+struct Texts: forget {
+    args: At<usize>,
+    vars: At<usize>,
+    input: usize,
+    size: usize,
+}
+
+// Of the record `b`, or EINVAL. Its texts stay where they are, each with its NUL.
+fn texts(b: &[u8]) -> Result<Texts, i32> with Heap {
+    let [flags, i, o, e, ..] = b else { return Err(EINVAL) };
+    if b.len() < HEAD || 1 < *flags || BYTES < *i || PIPE < *o || PIPE < *e { return Err(EINVAL) };
+    let nargs = usize::from(load_le::<u32>(b, 4));
+    let n = nargs +% usize::from(load_le::<u32>(b, 8));
+    // Each has its NUL at least.
+    if nargs == 0 || b.len() -% HEAD < n { return Err(EINVAL) };
+    let args: At<usize> = At(malloc((n +% 2) *% 8));
+    if args.is_none() { out_of_memory() };
+    let rest = &b[HEAD..];
+    let to = args;
+    for k in 0..n {
+        if k == nargs {
+            *to.get() = 0;
+            to = to.nth(1)
+        };
+        let Some((_, more)) = rest.split_once(0) else {
+            free(args.0);
+            return Err(EINVAL)
+        };
+        *to.get() = at_of(rest);
+        to = to.nth(1);
+        rest = more
+    };
+    if n == nargs {
+        *to.get() = 0;
+        to = to.nth(1)
+    };
+    *to.get() = 0;
+    if *i != BYTES && !rest.is_empty() {
+        free(args.0);
+        return Err(EINVAL)
+    };
+    Ok(Texts { args, vars: args.nth(nargs +% 1), input: at_of(rest), size: rest.len() })
+}
+
+// ── The new process ──
+
+// What it is told, in the memory it shares until it runs its program: at the start of a mapping whose
+// end is its stack.
+struct Start: forget {
+    // Zeros: a signal's default action, or no signal.
+    none: [u64; 4],
+    // Every signal, and those that the thread that starts it held back.
+    every: u64,
+    was: u64,
+    pidfd: i32,
+    args: usize,
+    vars: usize,
+    prog: i32,
+    cwd: i32,
+    // The descriptor of each standard stream, -1 for this process's own.
+    streams: [i32; 3],
+    leads: Bool,
+    // Whether its program is a script, which the interpreter opens by the descriptor.
+    script: Bool,
+    // Why it ran nothing, below 0.
+    failed: i64,
+}
+
+// Where in it those are that the kernel is told the address of.
+const EVERY: usize = 32;
+
+const WAS: usize = 40;
+
+const PIDFD: usize = 48;
+
+const ROOM: usize = 65_536;
+
+const HOLD: usize = 2;
+
+const DUPFD_CLOEXEC: usize = 1030;
+
+const SETFD: usize = 2;
+
+const SETFL: usize = 4;
+
+const CLOEXEC: usize = 0x8_0000;
+
+const NONBLOCK: usize = 0x800;
+
+// Has each descriptor from the first on close as the process runs a program.
+const AS_IT_RUNS: usize = 4;
+
+const EMPTY_PATH: usize = 0x1000;
+
+const SIGKILL: usize = 9;
+
+const SIGCHLD: usize = 17;
+
+const SIGSTOP: usize = 19;
+
+// `fd`, or a copy of it past the standard streams, which are about to be replaced.
+fn above(fd: i32) -> Result<i32, i32> with Kernel {
+    if 2 < fd { return Ok(fd) };
+    known(call3(FCNTL, wide(fd), DUPFD_CLOEXEC, 3)).map(|fd| fd.wrap())
+}
+
+// Runs the program, or says why not. An ignored signal would stay ignored in it, SIGPIPE above all.
+fn become(none: usize, s: &Start) -> Result<i64, i32> with Kernel {
+    for signal in 1usize..65 {
+        if !(signal is SIGKILL | SIGSTOP) {
+            call4(SIGACTION, signal, none, 0, 8);
+        }
+    };
+    let (prog, cwd) = (above(s.prog)?, above(s.cwd)?);
+    if s.leads {
+        known(call3(SETPGID, 0, 0, 0))?;
+    };
+    let from = s.streams;
+    for fd in &mut from { if 0 <= *fd { *fd = above(*fd)? } };
+    for fd in &from, to in 0usize.. {
+        if 0 <= *fd {
+            known(call3(DUP3, wide(*fd), to, 0))?;
+        }
+    };
+    known(call1(FCHDIR, wide(cwd)))?;
+    // Linux knows the flag from 5.11 on.
+    known(call3(CLOSE_RANGE, 3, 0xFFFF_FFFF, AS_IT_RUNS)).map_err(
+        |e| if e == EINVAL { ENOSYS } else { e },
+    )?;
+    if s.script {
+        known(call3(FCNTL, wide(prog), SETFD, 0))?;
+    };
+    call4(SIGPROCMASK, HOLD, none, 0, 8);
+    known(call(EXECVEAT, wide(prog), at_of(b"\0"), s.args, s.vars, EMPTY_PATH, 0))
+}
+
+// On a stack of its own, every signal held back: calls of the kernel alone.
+export "C" fn weir_dev_child_main(at: usize) with Kernel {
+    let s = At::<Start>(at).get();
+    if let Err(e) = become(at, s) { s.failed = 0 -% i64::from(e) };
+    call1(EXIT_GROUP, 127);
+    loop {}
+}
+
+const EIO: i32 = 5;
+
+const ETXTBSY: i32 = 26;
+
+// How often a program that is open for writing is tried again, 2 ms apart. A process between its start
+// and its program has the descriptors of every thread here, the one through which another thread just
+// wrote and closed a program among them.
+const TRIES: u32 = 100;
+
+// Starts the process that the `Start` at `at` tells of.
+fn begin(at: usize) -> Result<Process, i32> with Kernel {
+    let s: At<Start> = At(at);
+    let tries = 0u32;
+    s.get().every = u64::MAX;
+    loop {
+        s.get().failed = 0;
+        call4(SIGPROCMASK, HOLD, at +% EVERY, at +% WAS, 8);
+        let r = start(at +% ROOM, at +% PIDFD, ptr_addr(fn_addr(weir_dev_child_main)), at);
+        call4(SIGPROCMASK, HOLD, at +% WAS, 0, 8);
+        let Start { failed, pidfd, leads, .. } = s.get();
+        let (failed, pidfd, leads) = (*failed, *pidfd, *leads);
+        let p = Process { number: known(r)?.wrap(), pidfd, leads };
+        if failed == 0 { return Ok(p) };
+        p.reap();
+        shut(pidfd);
+        let e: i32 = (0 -% failed).wrap();
+        if e != ETXTBSY || TRIES <= tries { return Err(e) };
+        tries +%= 1;
+        first(NANOSLEEP, &mut words(0, 2_000_000), 0, 0, 0);
+    }
+}
+
+const BY_PIDFD: usize = 3;
+
+const ENDED: usize = 4;
+
+const WITHOUT_WAITING: usize = 1;
+
+const UNREAPED: usize = 0x100_0000;
+
+impl Process {
+    // Has the kernel forget it, once it ended.
+    fn reap(self) with Kernel {
+        whole(|| call(WAITID, BY_PIDFD, wide(self.pidfd), 0, ENDED, 0, 0));
+    }
+
+    fn kill(self, signal: usize) -> i64 with Kernel {
+        if self.leads {
+            call3(KILL, wide(0 -% self.number), signal, 0)
+        } else {
+            call4(PIDFD_SEND_SIGNAL, wide(self.pidfd), signal, 0, 0)
+        }
+    }
+
+    // Kills it, whole with the group it leads, and reaps it. A group's leader that ended keeps the group's
+    // number until then, so nothing else is reached.
+    fn end(self) with Kernel {
+        self.kill(SIGKILL);
+        self.reap();
+        shut(self.pidfd)
+    }
+
+    // Its status as its record has it, once it ended, which the kernel still remembers.
+    fn status(self) -> Option<i64> with Kernel {
+        let w = words(0, 0);
+        let how = ENDED | WITHOUT_WAITING | UNREAPED;
+        // How it ended, whose number it had, and by what.
+        if third(WAITID, BY_PIDFD, wide(self.pidfd), &mut w, how, 0) < 0 || low(w[2]) == 0 {
+            return None
+        };
+        let by = i64::from(low(w[3]));
+        Some(match low(w[1]) {
+            1 => by & 255,
+            // It left its memory too.
+            3 => 256 +% by +% 128,
+            _ => 256 +% by,
+        })
+    }
+}
+
+// ── SPAWN ──
+
+// The directory the process works in, where a path that starts at the root needs none.
+const HERE: i32 = -100;
+
+// What a script starts with, `#!`.
+const SCRIPT: u64 = 0x2123;
+
+const WRITES: usize = 1;
+
+// A file in memory that holds the `n` bytes at `at`, to be read from its start.
+fn file_of(at: usize, n: usize) -> Result<i32, i32> with Kernel {
+    let fd = known(call3(MEMFD_CREATE, at_of(b"input\0"), 1, 0))?.wrap::<i32>();
+    let done = 0usize;
+    while done < n {
+        match known(call4(PWRITE, wide(fd), at +% done, n -% done, done)) {
+            Ok(w) if 0 < w => done +%= w.wrap::<usize>(),
+            Err(EINTR) => (),
+            r => {
+                shut(fd);
+                return Err(r.err() ?? EIO)
+            },
+        }
+    }
+    Ok(fd)
+}
+
+const ADD: usize = 1;
+
+const DELETE: usize = 2;
+
+const IN: u64 = 1;
+
+// Has `epoll` tell of what comes from `fd`.
+fn watch(epoll: i32, fd: i32) -> Result<i64, i32> with Kernel {
+    known(fourth(EPOLL_CTL, wide(epoll), ADD, wide(fd), &mut words(IN, 0)))
+}
+
+// Opens what the record's `b` says of each stream: the new process's in `streams`, this one's ends in
+// `pipes`.
+fn open(
+    b: &[u8],
+    t: &Texts,
+    epoll: i32,
+    streams: &mut [i32; 3],
+    pipes: &mut [i32; 3],
+) -> Result<Unit, i32> with Kernel requires 4 <= b.len {
+    for how in &b[1..4], to in &mut *streams, ours in &mut *pipes, i in 0usize.. {
+        match *how {
+            1 => {
+                let flags = CLOEXEC | if i == 0 { 0 } else { WRITES };
+                *to = known(call4(OPENAT, wide(HERE), at_of(b"/dev/null\0"), flags, 0))?.wrap()
+            },
+            PIPE => {
+                let w = words(0, 0);
+                known(first(PIPE2, &mut w, CLOEXEC, 0, 0))?;
+                let (reads, writes) = (low(w[0]), low(w[0] >> 32));
+                (*to, *ours) = if i == 0 { (reads, writes) } else { (writes, reads) };
+                // This side's end alone: the flag is the open file's, and each end is its own.
+                known(call3(FCNTL, wide(*ours), SETFL, NONBLOCK))?;
+                if i != 0 {
+                    watch(epoll, *ours)?;
+                }
+            },
+            BYTES => *to = file_of(t.input, t.size)?,
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+const IGNORED: u64 = 1;
+
+const UNWAITED: u64 = 2;
+
+// A process that has its children's ends ignored is told of none.
+fn heed() with Kernel {
+    // The kernel's `sigaction`: what runs, then flags.
+    let w = words(0, 0);
+    third(SIGACTION, SIGCHLD, 0, &mut w, 8, 0);
+    if w[0] == IGNORED || w[1] & UNWAITED != 0 {
+        second(SIGACTION, SIGCHLD, &mut words(0, 0), 0, 8);
+    }
+}
+
+fn started(prog: i32, cwd: i32, b: &[u8], t: &Texts, c: &mut Child) -> Result<Unit, i32> with
+    Kernel requires 4 <= b.len {
+    c.epoll = known(call1(EPOLL_CREATE, CLOEXEC))?.wrap();
+    let streams = [-1i32; 3];
+    let head = words(0, 0);
+    second(PREAD, wide(prog), &mut head, 2, 0);
+    let room = known(call(MMAP, 0, ROOM, 3, 0x22, wide(-1), 0));
+    let made = match (open(b, t, c.epoll, &mut streams, &mut c.pipes), room) {
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        (_, Ok(at)) => {
+            let at: usize = at.wrap();
+            let s = At::<Start>(at).get();
+            s.args = t.args.0;
+            s.vars = t.vars.0;
+            s.prog = prog;
+            s.cwd = cwd;
+            s.streams = streams;
+            s.leads = b[0] == 1;
+            s.script = head[0] == SCRIPT;
+            begin(at)
+        },
+    };
+    if let Ok(at) = room {
+        call3(MUNMAP, at.wrap(), ROOM, 0);
+    };
+    for fd in &streams { shut(*fd) };
+    let p = made?;
+    c.process = p;
+    watch(c.epoll, p.pidfd).map(|_| ()).map_err(|e| {
+        p.end();
+        e
+    })
+}
+
+// Starts the program that `prog` is, in directory `cwd`, as the record `b` says: its descriptor.
+pub fn spawn(prog: i32, cwd: i32, b: &[u8]) -> Result<i64, i32> with Futex, Heap, Kernel {
+    if children().refused.load(Relaxed) != 0 { return Err(EPERM) };
+    if b.len() < HEAD { return Err(EINVAL) };
+    let t = texts(b)?;
+    heed();
+    let at: At<Child> = At(malloc(size_of::<Child>()));
+    if at.is_none() { out_of_memory() };
+    zero(at.0, size_of::<Child>());
+    let c = at.get();
+    c.epoll = -1;
+    c.pipes = [-1; 3];
+    c.turn = 1;
+    // Zeros are no `None`.
+    c.status = None;
+    let r = started(prog, cwd, b, &t, c);
+    free(t.args.0);
+    if let Err(e) = r {
+        shut(c.epoll);
+        for fd in &c.pipes { shut(*fd) };
+        free(at.0);
+        return Err(e)
+    };
+    lock(every());
+    let all = children();
+    c.next = all.first;
+    if !all.first.is_none() { all.first.get().back = at };
+    all.first = at;
+    note(c.epoll, at.0);
+    unlock(every());
+    Ok(i64::from(c.epoll))
+}
+
+// ── Its other ops ──
+
+const BYTES_THERE: usize = 0x541B;
+
+impl Child {
+    // Whether it ended. As that is first seen, what its pipes hold is all of its own output; a process
+    // it left behind may still write.
+    fn has_ended(&mut self) -> Bool with Kernel {
+        if self.status.is_some() { return true };
+        self.status = self.process.status();
+        if self.status.is_none() { return false };
+        for i in 1usize..3 {
+            let w = words(0, 0);
+            if 0 <= self.pipes[i] {
+                third(IOCTL, wide(self.pipes[i]), BYTES_THERE, &mut w, 0, 0);
+            };
+            self.left[i] = (w[0] & 0xFFFF_FFFF).wrap()
+        }
+        true
+    }
+
+    // What output `i` has for the bytes `to`, more than none: none where it has nothing now.
+    fn output(&mut self, i: usize, to: &mut [u8]) -> usize with Kernel requires i < 3 {
+        while 0 <= self.pipes[i] {
+            let fd = self.pipes[i];
+            let most = if self.status.is_none() { to.len() } else { to.len().min(self.left[i]) };
+            let r = if most == 0 { 0 } else { whole(|| call3(READ, wide(fd), at_of(to), most)) };
+            if r == 0 -% i64::from(EAGAIN) && self.status.is_none() { return 0 };
+            if 0 < r {
+                let n: usize = r.wrap();
+                if self.status.is_some() { self.left[i] -%= n };
+                self.turn = 3 -% i;
+                return n
+            };
+            // Its end; the epoll instance forgets a closed pipe by itself.
+            shut(fd);
+            self.pipes[i] = -1
+        }
+        0
+    }
+
+    // Its next record into `to`, with room for its last: the length, or none yet.
+    fn next(&mut self, to: &mut [u8]) -> Option<usize> with Kernel {
+        loop {
+            if to.len() < RECORD { return None };
+            let ended = self.status;
+            for i in [self.turn, 3 -% self.turn] {
+                if 3 <= i || to.len() < RECORD { continue };
+                let n = self.output(i, &mut to[1..]);
+                if n != 0 {
+                    to[0] = i.wrap();
+                    return Some(n +% 1)
+                }
+            };
+            if let Some(s) = ended {
+                to[0] = 0;
+                store_le(to, 1, s.wrap::<u16>());
+                return Some(RECORD)
+            };
+            if !self.has_ended() { return None }
+        }
+    }
+}
+
+const RECORD: usize = 3;
+
+const ENOTSOCK: i64 = -88;
+
+// RECV or SEND on a descriptor that is no socket.
+export "C" fn weir_dev_child_io(op: &Op) -> i64 with Futex, Kernel {
+    let fd = op.descriptor();
+    match what(fd) {
+        0 => ENOTSOCK,
+        END => {
+            let n = if op.code == RECV { READ } else { WRITE };
+            whole(|| call3(n, wide(fd), op.buf, op.len))
+        },
+        at => {
+            if op.code != RECV { return ENOTSOCK };
+            if op.len < RECORD { return 0 -% i64::from(EINVAL) };
+            let held = Word::new(at);
+            lock(held);
+            let n = At::<Child>(at).get().next(bytes_mut(op.buf, op.len));
+            unlock(held);
+            match n {
+                Some(n) => n.wrap(),
+                None => 0 -% i64::from(EAGAIN),
+            }
+        },
+    }
+}
+
+// Whether a RECV of the child `fd`, found ready to read, would be answered: the end of a pipe of its is
+// no record.
+export "C" fn weir_dev_child_ready(fd: i32) -> i32 with Futex, Kernel {
+    let at = what(fd);
+    if at <= END { return 1 };
+    let c = At::<Child>(at).get();
+    lock(Word::new(at));
+    // C's `pollfd` of each output's pipe and of its end.
+    let w = words(asked(c.pipes[1]), asked(c.pipes[2]));
+    w[2] = asked(c.process.pidfd);
+    first(PPOLL, &mut w, 3, at_of(AT_ONCE), 0);
+    let has = w[0] | w[1] | w[2];
+    let ready = c.status.is_some() || has >> 48 & IN != 0;
+    for i in 1usize..3 {
+        // One at its end would keep the epoll instance ready, which forgets a closed one.
+        if i <= 2 && w[i -% 1 & 3] >> 48 & (IN | HUP) == HUP {
+            shut(c.pipes[i]);
+            c.pipes[i] = -1
+        }
+    };
+    unlock(Word::new(at));
+    if ready { 1 } else { 0 }
+}
+
+const HUP: u64 = 0x10;
+
+// C's `timespec` of no time.
+const AT_ONCE: &[u8] = b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+// What `poll` reads of `fd`: its number, and that input is asked of it.
+fn asked(fd: i32) -> u64 {
+    u64::from(fd.wrap::<u32>()) | IN << 32
+}
+
+// Hands out the pipe of the child `fd`'s stream `i`.
+pub fn pipe(fd: i32, i: i64) -> Result<i64, i32> with Futex, Heap, Kernel {
+    let at = what(fd);
+    let i: usize = i.wrap();
+    if at <= END || 3 <= i { return Err(EINVAL) };
+    let c = At::<Child>(at).get();
+    lock(Word::new(at));
+    let p = replace(&mut c.pipes[i], -1);
+    if 0 <= p && i != 0 {
+        call4(EPOLL_CTL, wide(c.epoll), DELETE, wide(p), 0);
+    };
+    unlock(Word::new(at));
+    if p < 0 { return Err(EINVAL) };
+    lock(every());
+    note(p, END);
+    unlock(every());
+    Ok(i64::from(p))
+}
+
+const ESRCH: i32 = 3;
+
+pub fn kill(fd: i32, signal: i64) -> Result<i64, i32> with Futex, Kernel {
+    let at = what(fd);
+    if at <= END || !(1 <= signal <= 64) { return Err(EINVAL) };
+    let c = At::<Child>(at).get();
+    lock(Word::new(at));
+    let r = if c.has_ended() { Err(ESRCH) } else { known(c.process.kill(signal.wrap())) };
+    unlock(Word::new(at));
+    r
+}
+
+// Before the close of `fd`: a child is ended, and `fd` is of none any more.
+pub fn closing(fd: i32) with Futex, Heap, Kernel {
+    let at = what(fd);
+    if at == 0 { return };
+    lock(every());
+    note(fd, 0);
+    if at != END {
+        let (next, back) = (At::<Child>(at).get().next, At::<Child>(at).get().back);
+        if !next.is_none() { next.get().back = back };
+        if back.is_none() { children().first = next } else { back.get().next = next }
+    };
+    unlock(every());
+    if at == END { return };
+    let c = At::<Child>(at).get();
+    c.process.end();
+    for p in &c.pipes { shut(*p) };
+    free(at)
+}
+
+// The process ends: so does each child, which nobody reaps any more.
+export "C" fn weir_dev_children_end() with Futex, Kernel {
+    if children().any.load(Acquire) == 0 { return };
+    // A fault's handler may come here on a thread that has the lock.
+    if !try_lock(every()) { return };
+    let at = children().first;
+    while !at.is_none() {
+        at.get().process.kill(SIGKILL);
+        at = at.get().next
+    };
+    unlock(every())
+}
+
+// The program is confined.
+pub fn refuse() {
+    children().refused.store(1, Relaxed)
+}

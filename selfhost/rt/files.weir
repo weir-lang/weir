@@ -5,17 +5,19 @@ use std::bytes::{};
 use std::cmp::{Ord};
 use std::raw::{ptr_addr, ptr_offset, ptr_slice_mut, slice_ptr};
 use std::slice::{sort_unstable_by};
+use rt::children;
+use rt::children::{Kernel};
 use rt::confine::{};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::handed::{preopen};
 use rt::maps::{Leases, Memory, hold, let_go};
-use rt::op::{CLOSE, CWD, FSTAT, LINKAT, LIST, LOCK, MKDIRAT, OPENAT, Op, PREOPEN, READLINKAT, READ_AT, REMOVEAT};
-use rt::op::{RENAMEAT, SET_SIZE, SIZE, STATAT, SYMLINKAT, SYNC, WRITE_AT};
+use rt::op::{CHILD_PIPE, CLOSE, CWD, FSTAT, KILL, LINKAT, LIST, LOCK, MKDIRAT, OPENAT, Op, PREOPEN};
+use rt::op::{READLINKAT, READ_AT, REMOVEAT, RENAMEAT, SPAWN, SET_SIZE, SIZE, STATAT, SYMLINKAT, SYNC, WRITE_AT};
 use rt::paths::{APPEND, BADF, CLOEXEC, CREAT, EXCL, Errno, FOLDER, Files, HERE, INTR, INVAL, ISDIR};
 use rt::paths::{KEEP_SIZE, LOCK_EXCLUSIVE, LOCK_SHARED, Moment, NOCTTY, NODEV, NOENT, NONBLOCK, Name};
 use rt::paths::{Opened, PATH, Path, RANGE, RDWR, REMOVEDIR, SOCKET, SPIPE, Stat, TRUNC, UNLOCK, WRONLY};
 use rt::paths::{directory, failure, nofollow};
-use rt::sys::{At, bytes, bytes_mut, halt};
+use rt::sys::{At, Heap, bytes, bytes_mut, halt};
 
 // The device's own, which counts what it closes.
 pub effect Device {
@@ -482,7 +484,16 @@ fn list(dir: i32, to: usize, len: usize, first: u64) -> Result<i64, Errno> with
 
 // Closes `fd`, whatever it is, its data brought to the device first where `sync`: the first of what
 // went wrong. A close a signal cut short has closed.
-fn closed(fd: i32, sync: Bool) -> Result<Unit, Errno> with Device, Files, Leases, Memory {
+fn closed(fd: i32, sync: Bool) -> Result<Unit, Errno> with
+    Device,
+    Files,
+    Futex,
+    Heap,
+    Kernel,
+    Leases,
+    Memory,
+{
+    children::closing(fd);
     let held = let_go(fd);
     let synced = if sync { fdatasync(fd) } else { Ok(()) };
     let r = match Device.close(fd) {
@@ -492,7 +503,15 @@ fn closed(fd: i32, sync: Bool) -> Result<Unit, Errno> with Device, Files, Leases
     held.and(synced).and(r)
 }
 
-export "C" fn weir_dev_fs_close(fd: i32, sync: i32) -> i32 with Device, Files, Leases, Memory {
+export "C" fn weir_dev_fs_close(fd: i32, sync: i32) -> i32 with
+    Device,
+    Files,
+    Futex,
+    Heap,
+    Kernel,
+    Leases,
+    Memory,
+{
     match closed(fd, sync != 0) {
         Ok(()) => 0,
         Err(e) => e.0,
@@ -517,7 +536,16 @@ export "C" fn weir_dev_fs_at(op: &Op) -> i64 with Files {
     }
 }
 
-fn run(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Futex, Leases, Memory {
+fn run(op: &Op) -> Result<i64, Errno> with
+    Alloc,
+    Device,
+    Files,
+    Futex,
+    Heap,
+    Kernel,
+    Leases,
+    Memory,
+{
     let fd: i32 = op.fd.wrap();
     let nothing = |r: Result<Unit, Errno>| r.map(|_| 0);
     match op.code {
@@ -538,6 +566,10 @@ fn run(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Futex, Leases, 
         LINKAT => nothing(name_again(op)),
         SET_SIZE => nothing(set_size(fd, op.x, op.y)),
         LOCK => nothing(lock_file(fd, op.x)),
+        // The directory it starts in is a number of its own.
+        SPAWN => of_child(children::spawn(fd, op.x.wrap(), bytes(op.buf, op.len))),
+        CHILD_PIPE => of_child(children::pipe(fd, op.x)),
+        KILL => of_child(children::kill(fd, op.x)),
         READ_AT | WRITE_AT => loop {
             let r = positioned(op);
             if r != Err(INTR) { return r }
@@ -546,12 +578,18 @@ fn run(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Futex, Leases, 
     }
 }
 
+fn of_child(r: Result<i64, i32>) -> Result<i64, Errno> {
+    r.map_err(|e| Errno(e))
+}
+
 // Runs `op`, its paths copied with a NUL behind them: 1 and its value in `*val`, or -1 and its errno.
 export "C" fn weir_dev_fs_run(op: &Op, val: &mut i64) -> i32 with
     Alloc,
     Device,
     Files,
     Futex,
+    Heap,
+    Kernel,
     Leases,
     Memory,
 {
