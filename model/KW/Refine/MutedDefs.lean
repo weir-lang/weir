@@ -1567,6 +1567,9 @@ theorem mut_resultLoan (t os l) : PS p md (resultLoan t os l) fun _ => True := b
 mut_register mut_resultLoan
 theorem mut_opDepsOf (ci r) : PS p md (opDepsOf ci r) fun _ => True := by unfold opDepsOf; mut_tac
 mut_register mut_opDepsOf
+theorem mut_instanceLends (q ci) : PS p md (instanceLends q ci) fun _ => True := by
+  unfold instanceLends; mut_tac
+mut_register mut_instanceLends
 theorem mut_lentAt (a t os) : PS p md (lentAt a t os) fun _ => True := by
   unfold lentAt; mut_tac
 mut_register mut_lentAt

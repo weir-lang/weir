@@ -600,6 +600,8 @@ theorem fr_noteInstance (p u w) : Fr (noteInstance p u w) := by unfold noteInsta
 fr_register fr_noteInstance
 theorem fr_opDepsOf (ci r) : Fr (opDepsOf ci r) := by unfold opDepsOf; fr_tac
 fr_register fr_opDepsOf
+theorem fr_instanceLends (p ci) : Fr (instanceLends p ci) := by unfold instanceLends; fr_tac
+fr_register fr_instanceLends
 theorem fr_storeIntoLent (cs ts oss l) : Fr (storeIntoLent cs ts oss l) := by
   unfold storeIntoLent; fr_tac
 fr_register fr_storeIntoLent
