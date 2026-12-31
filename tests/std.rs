@@ -798,7 +798,7 @@ const SEARCHED_WORLDS: [Searched; 18] = [
     },
     Searched {
         path: "tests/std/search_channel.weir",
-        paths: 11353,
+        paths: 15956,
         want: &["value 66"],
     },
     Searched {
@@ -864,7 +864,7 @@ const SEARCHED_WORLDS: [Searched; 18] = [
     },
     Searched {
         path: "tests/std/search_scope.weir",
-        paths: 5,
+        paths: 4,
         want: &["value 112"],
     },
     Searched {
