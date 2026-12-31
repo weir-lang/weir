@@ -1674,6 +1674,9 @@ theorem mut_callOperands (q f as ts pts es oss got l) :
     PS p md (callOperands q f as ts pts es oss got l) fun _ => True := by
   unfold callOperands; mut_tac
 mut_register mut_callOperands
+theorem mut_callStores (q r b l) : PS p md (callStores q r b l) fun _ => True := by
+  unfold callStores; mut_tac
+mut_register mut_callStores
 theorem mut_withOperands (q as ts fts oss inst w l) :
     PS p md (withOperands q as ts fts oss inst w l) fun _ => True := by
   unfold withOperands; mut_tac
