@@ -3360,7 +3360,9 @@ impl<'p> Checker<'p> {
             }
             !*apart.get_or_insert_with(|| {
                 // Ranges of two fields of one storage share nothing, whatever their bounds.
-                if loanstate::spots_apart(&x.at, &y.at, None) {
+                if loanstate::spots_apart(&x.at, &y.at, None)
+                    || ctx.is_element(p) && loanstate::spots_apart(&x.at, &y.at, Some(p))
+                {
                     return true;
                 }
                 let f = facts.get_or_insert_with(|| {

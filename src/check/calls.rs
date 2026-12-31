@@ -1969,7 +1969,7 @@ impl<'p> Checker<'p> {
         };
         let meet = |i: usize, j: usize, w: &Foot, g: &Foot| {
             meet(i, j, w, g)
-                && !(lent(i).zip(lent(j))).is_some_and(|(w, g)| !w.meets(ctx, g))
+                && !(lent(i).zip(lent(j))).is_some_and(|(w, g)| !w.meets(self, (ctx, flow), g))
         };
         let meet = &meet;
         let pairs: Vec<(usize, usize)> = (given.iter().enumerate())

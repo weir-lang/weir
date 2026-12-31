@@ -1,7 +1,7 @@
 //! What two operands of one use share (R-Loan clause 17): each reaches what the loans it holds
 //! lend, a closure those of its captures, each of the place its code names.
 
-use super::loanstate::{LoanPlace, Route, Spot, spots_apart};
+use super::loanstate::{LoanPlace, Route, Spot};
 use super::*;
 use crate::syntax::MatchMode;
 
@@ -34,31 +34,46 @@ enum Use {
 
 impl Lent {
     /// Whether what this one writes meets what `o` reaches.
-    pub(super) fn meets(&self, ctx: &Ctx, o: &Lent) -> bool {
+    pub(super) fn meets(&self, by: &Checker, (ctx, flow): (&Ctx, &Flow), o: &Lent) -> bool {
         let lies = |p: &Place, rest: &BTreeSet<usize>| {
-            (p.spots.iter()).any(|s| s.base.iter().any(|x| rest.contains(x)))
+            (p.spots.iter()).any(|s| by.atoms_meet(ctx, flow, &s.base, rest))
         };
         let written = || self.places.iter().filter(|p| p.written);
-        let storage = |x: &&usize| !ctx.loan_marker(**x) && ctx.locals[**x].kind != LocalKind::Frame;
-        written().any(|p| lies(p, &o.rest) || o.places.iter().any(|q| p.meets(ctx, q)))
+        let storage = |of: &BTreeSet<usize>| -> BTreeSet<usize> {
+            (of.iter().copied())
+                .filter(|&x| !ctx.loan_marker(x))
+                .collect()
+        };
+        written().any(|p| lies(p, &o.rest) || o.places.iter().any(|q| p.meets(by, (ctx, flow), q)))
             || self.writes_rest
-                && (self.rest.intersection(&o.rest).any(|x| storage(&x))
+                && (by.atoms_meet(ctx, flow, &storage(&self.rest), &storage(&o.rest))
                     || o.places.iter().any(|q| lies(q, &self.rest)))
     }
 }
 
 impl Place {
-    fn meets(&self, ctx: &Ctx, o: &Place) -> bool {
+    fn meets(&self, by: &Checker, (ctx, flow): (&Ctx, &Flow), o: &Place) -> bool {
         if let (Some(a), Some(b)) = (&self.route, &o.route)
             && a.parts(b)
         {
             return false;
         }
-        // Which elements a range is of the facts say, not this.
-        let range = |p: &Place| (p.spots.iter()).any(|s| s.base.iter().any(|&x| ctx.is_element(x)));
-        let share = (self.spots.iter()).any(|s| o.spots.iter().any(|t| !s.base.is_disjoint(&t.base)));
-        range(self) || range(o) || share && !spots_apart(&self.spots, &o.spots, None)
+        (self.spots.iter()).any(|s| {
+            (o.spots.iter())
+                .any(|t| by.spots_meet(ctx, flow, (&s.base, &s.path), (&t.base, &t.path)))
+        })
     }
+}
+
+/// The place itself and each it may be instead.
+fn all_of(lp: &LoanPlace) -> Vec<Spot> {
+    let own = Spot {
+        base: lp.base.clone(),
+        path: lp.path.clone(),
+    };
+    (std::iter::once(own))
+        .chain(lp.spots().map(|(_, s)| s))
+        .collect()
 }
 
 impl Checker<'_> {
@@ -119,7 +134,7 @@ impl Checker<'_> {
                 may: loan.may.clone(),
                 ..LoanPlace::default()
             };
-            let spots = ctx.place_spots(&lp);
+            let spots = all_of(&lp);
             let base = spots.iter().flat_map(|s| s.base.iter().copied()).collect();
             out.rest.extend(loan.behind.iter().copied());
             out.rest.extend(ctx.contents(flow, &base));
@@ -152,7 +167,7 @@ impl Checker<'_> {
         if self.has_mut_borrow(&shared) || self.idx.may_carry(ty) {
             return None;
         }
-        let spots = ctx.place_spots(&lp);
+        let spots = all_of(&lp);
         if spots.iter().all(|s| s.base.is_empty()) && !lp.of_static() {
             return None;
         }
@@ -277,7 +292,9 @@ impl Checker<'_> {
         }
         // What its body was found to write is at one of those places.
         let written: BTreeSet<usize> = (out.places.iter().filter(|p| p.written))
-            .flat_map(|p| p.spots.iter().flat_map(|s| s.base.iter().copied()))
+            .flat_map(|p| p.spots.iter())
+            .flat_map(|s| ctx.spots_of((&s.base, &s.path), std::iter::empty()))
+            .flat_map(|s| s.base)
             .collect();
         (c.assigned().is_subset(&written)).then_some(())
     }
@@ -288,7 +305,7 @@ impl Checker<'_> {
         while let ExprKind::Field(b, _) | ExprKind::Deref(b, _) = &on.kind {
             let ty = self.pure_place(ctx, b)?.ty;
             if let Ty::Borrow(..) = &*ty {
-                let spots = ctx.place_spots(&self.loan_place(ctx, flow, b)?);
+                let spots = all_of(&self.loan_place(ctx, flow, b)?);
                 out.places.push(Place {
                     spots,
                     route: self.route(ctx, flow, b),
@@ -314,7 +331,7 @@ impl Checker<'_> {
                     self.route_past(ctx, flow, p, 1),
                 );
                 self.leads(ctx, flow, past, to, excl, out)?;
-                let spots = ctx.place_spots(&at.0);
+                let spots = all_of(&at.0);
                 out.places.push(Place {
                     spots,
                     route: at.1,

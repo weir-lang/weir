@@ -1799,18 +1799,27 @@ impl Checker<'_> {
     /// storage is the range itself. Two places below one borrow are apart where their steps past
     /// it are, wherever it points (`apart_below`).
     fn places_meet(&self, ctx: &Ctx, flow: &Flow, loan: &Loan, lp: &LoanPlace) -> bool {
-        if ctx.apart_below((&loan.below, &loan.path), (&lp.below, &lp.path)) {
-            return false;
-        }
+        !ctx.apart_below((&loan.below, &loan.path), (&lp.below, &lp.path))
+            && self.spots_meet(ctx, flow, (&loan.base, &loan.path), (&lp.base, &lp.path))
+    }
+
+    /// `places_meet` of two places given by storage and path.
+    pub(in crate::check) fn spots_meet(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (a, p): (&BTreeSet<usize>, &[Step]),
+        (b, q): (&BTreeSet<usize>, &[Step]),
+    ) -> bool {
         let elementwise = |b: &BTreeSet<usize>| b.iter().any(|&x| ctx.is_element(x));
         let storage = |x: &&usize| ctx.locals[**x].kind != LocalKind::Frame;
-        if loan.base.intersection(&lp.base).any(|x| storage(&x)) {
-            return match elementwise(&lp.base) {
-                true => range_paths_meet(&loan.path, &lp.path),
-                false => paths_meet(&loan.path, &lp.path),
+        if a.intersection(b).any(|x| storage(&x)) {
+            return match elementwise(b) {
+                true => range_paths_meet(p, q),
+                false => paths_meet(p, q),
             };
         }
-        if ctx.nodes.elements.is_empty() || !self.atoms_meet(ctx, flow, &loan.base, &lp.base) {
+        if ctx.nodes.elements.is_empty() || !self.atoms_meet(ctx, flow, a, b) {
             return false;
         }
         // An element range and the storage it lends from, or two ranges of one storage: the
@@ -1831,25 +1840,34 @@ impl Checker<'_> {
             at.peek()?;
             Some(at.any(|s| paths_meet(&s.path, p)))
         };
-        match (elementwise(&loan.base), elementwise(&lp.base)) {
-            (true, true) => range_paths_meet(&loan.path, &lp.path),
+        // A range cut from one element alone, that of the other place: a field of the element
+        // that it does not lie in is apart (`&l.y[..]` and `l.x` of `l = &mut v[i]`).
+        let cut_from = |els: &BTreeSet<usize>, of: &BTreeSet<usize>| {
+            (els.iter()).all(|e| ctx.nodes.elements.get(e).is_some_and(|r| r.of == *of))
+                && of.len() == 1
+        };
+        match (elementwise(a), elementwise(b)) {
+            (true, true) if cut_from(a, b) && !known(q).is_empty() => {
+                lie_at(a, b, q).unwrap_or(true)
+            }
+            (true, true) if cut_from(b, a) && !known(p).is_empty() => {
+                lie_at(b, a, p).unwrap_or(true)
+            }
+            (true, true) => range_paths_meet(p, q),
             (true, false) => {
-                known(&lp.path).is_empty()
-                    || lie_at(&loan.base, &lp.base, &lp.path)
-                        .unwrap_or_else(|| known(&lp.path).contains(&Step::Elems))
+                known(q).is_empty()
+                    || lie_at(a, b, q).unwrap_or_else(|| known(q).contains(&Step::Elems))
             }
             // A borrow of a field freezes the elements the field holds too (`&c.b`, `c.b[0] = 9`).
-            (false, true) => {
-                known(&loan.path).is_empty()
-                    || lie_at(&lp.base, &loan.base, &loan.path).unwrap_or(true)
-            }
-            (false, false) => paths_meet(&loan.path, &lp.path),
+            (false, true) => known(p).is_empty() || lie_at(b, a, p).unwrap_or(true),
+            (false, false) => paths_meet(p, q),
         }
     }
 
     /// Where in the storage it lends from the elements of range `e` lie, which refines the loans
     /// `via` (`ElementRange::at`): at the place of each loan, or of each it may lend instead
-    /// (`Loan::may`), below it at the fields the range names. A loan of storage whole says
+    /// (`Loan::may`), below it at the fields the range names, in an element another call lent as
+    /// in the storage that one lies in. A loan of storage whole says
     /// anywhere in it: a value holding several borrows (`pick(&a, &b)`) keeps each as it was
     /// taken, though the call chose a path in one, but for a buffer, whose elements lie in no
     /// field of it. An `&mut` another of them is taken through (`&mut c` under `&r.t`) says
@@ -1900,6 +1918,7 @@ impl Checker<'_> {
                     els.iter()
                         .flat_map(|e| ctx.nodes.elements[e].at.iter().cloned()),
                 );
+                out.extend((els.iter()).map(|&e| below(BTreeSet::from([e]), path.clone(), at)));
                 if !rest.is_empty() {
                     out.push(below(rest, path.clone(), at));
                 }
