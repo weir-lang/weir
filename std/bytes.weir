@@ -175,18 +175,15 @@ fn pair_near(
 const TRIES: usize = 16;
 
 // The first start up to `last` that holds `needle`, whose first byte is `first`, or past `last`:
-// one of the first four places of that byte, found at the caller's level, or `by_next`'s. They are
-// written out: a count of them would hold a register that every search saves and restores.
+// the first place of that byte, found at the caller's level, or `by_next`'s. The search for that
+// place is written into this function, which the common answers, no such byte and a needle where the
+// first one is, leave with no further call.
 fn by_first(b: &[u8], needle: &[u8], first: u8, last: usize) -> usize with Isa {
-    let i = scan::find_in(b, 0, first);
-    if last < i || Finder::goes_on(b, i, needle) { return i };
-    let i = scan::find_in(b, i +% 1, first);
-    if last < i || Finder::goes_on(b, i, needle) { return i };
-    let i = scan::find_in(b, i +% 1, first);
-    if last < i || Finder::goes_on(b, i, needle) { return i };
-    let i = scan::find_in(b, i +% 1, first);
-    if last < i || Finder::goes_on(b, i, needle) { return i };
-    Finder::by_next(b, needle, first, last, i +% 1)
+    let i = scan::Block::find_here(b, 0, first);
+    if i <= last && !Finder::goes_on(b, i, needle) {
+        return Finder::by_next(b, needle, first, last, i +% 1)
+    };
+    i
 }
 
 /// The last index where `needle` starts in `b`, or `None`; an empty needle is found at
@@ -265,6 +262,36 @@ const PATIENCE: usize = 256;
 
 // What `find` and `rfind` go on to, each with a say in where it is inlined.
 impl Finder {
+    // The first start from `at` of `needle`, of two bytes or more, or `usize::MAX`: `find` for a
+    // caller that goes from one to the next a few bytes on, for which the calls into `find` and
+    // `find_near` cost more than the search. It tests up to 64 starts in place, then calls.
+    #[inline(always)]
+    fn soon(b: &[u8], at: usize, needle: &[u8]) -> usize {
+        let n = b.len();
+        let i = at;
+        if 17 <= n && 2 <= needle.len() {
+            let (cs, ds) = (Simd::<u8, 16>::splat(needle[0]), Simd::<u8, 16>::splat(needle[1]));
+            let end = n - 17;
+            while i -% at < 64 {
+                if n <= i { return usize::MAX };
+                // The last window ends where `b` does, its starts before `i` left out.
+                let from = if i < end { i } else { end };
+                let hits = pair_near(b, from, cs, ds) >> ((i -% from).wrap::<u64>() & 63);
+                if hits != 0 {
+                    i +%= hits.trailing_zeros().wrap::<usize>();
+                    if Finder::goes_on(b, i, needle) { return i };
+                    break
+                };
+                i +%= 16
+            }
+        };
+        if n < i { return usize::MAX };
+        match find(&b[i..], needle) {
+            Some(k) => i +% k,
+            None => usize::MAX,
+        }
+    }
+
     // `find` where `needle`, not empty, has room at `0..=last` alone, fewer than `NEAR` starts: 16 at a
     // time by its first two bytes, so O(n + m) however many of them stand for nothing. Out of line, as
     // `by_next` and `by_rarest` are: `find` is to stay as small as a call, for its callers to take in.
@@ -310,7 +337,7 @@ impl Finder {
         Some(k)
     }
 
-    // `by_first` from `from` on, where its candidates were none.
+    // `by_first` from `from` on, where its candidate was none.
     #[inline(never)]
     fn by_next(b: &[u8], needle: &[u8], first: u8, last: usize, from: usize) -> usize with Isa {
         let i = from;
@@ -977,7 +1004,10 @@ impl Iterator for Split {
 /// [`splitn_utf8`]: views, as [`Split`]'s are. A type of its own, since the code of a search for a
 /// string kept a program that splits at a byte from having [`Split`] inlined.
 pub struct SplitStr: copy forget {
-    rest: &[u8],
+    // The whole text and where what remains of it begins: a window of 16 bytes over a short rest
+    // starts before it, where a view of the rest alone would have to be copied out.
+    b: &[u8],
+    at: usize,
     sep: &[u8],
     // An empty separator has not matched at the start yet.
     fresh: Bool,
@@ -999,14 +1029,14 @@ pub fn split_str(b: &[u8], sep: &[u8]) -> SplitStr {
 /// At most `n` fields of `b` between occurrences of `sep`, as [`split_str`]; the last one all
 /// of what remains (Rust's `splitn` with a string pattern).
 pub fn splitn_str(b: &[u8], n: usize, sep: &[u8]) -> SplitStr {
-    SplitStr { rest: b, sep, fresh: true, text: false, left: n }
+    SplitStr { b, at: 0, sep, fresh: true, text: false, left: n }
 }
 
 /// As [`splitn_str`] over bytes that are UTF-8 text: an empty `sep` matches between characters
 /// rather than bytes, so each field is text (what `Str::split` and `String::split` answer).
 /// On bytes that are not UTF-8 it still answers views of them, none longer than four bytes.
 pub fn splitn_utf8(b: &[u8], n: usize, sep: &[u8]) -> SplitStr {
-    SplitStr { rest: b, sep, fresh: true, text: true, left: n }
+    SplitStr { b, at: 0, sep, fresh: true, text: true, left: n }
 }
 
 impl Iterator for SplitStr {
@@ -1017,34 +1047,39 @@ impl Iterator for SplitStr {
         let left = self.left;
         if left == 0 { return None };
         if left != usize::MAX { self.left = left -% 1 };
-        let b = self.rest;
+        let (b, at) = (self.b, self.at);
         let n = b.len();
-        if left == 1 { return Some(b) };
-        // Whether a separator follows, where the field ends and the rest begins.
-        let (found, end, next) = match self.sep {
-            [] => if self.fresh {
-                self.fresh = false;
-                (true, 0usize, 0usize)
-            } else {
-                let w = if self.text && 0 < n { utf8::seq_len(b[0]) } else { 1usize };
-                let w = if w == 0 || n < w { 1usize } else { w };
-                (0 < n, w, w)
-            },
-            [c] => {
-                let i = scan::find(b, 0, *c);
-                (i < n, i, i +% 1)
-            },
-            sep => match find(b, sep) {
-                Some(i) => (true, i, i +% sep.len()),
-                None => (false, n, n),
-            },
+        // Where the field ends and the rest begins, past `n` where no separator follows.
+        let (end, next) = if left == 1 {
+            (n, usize::MAX)
+        } else {
+            match self.sep {
+                [] => if self.fresh {
+                    self.fresh = false;
+                    (at, at)
+                } else if at < n {
+                    let w = if self.text { utf8::seq_len(b[at]) } else { 1usize };
+                    let w = if w == 0 || n -% at < w { 1usize } else { w };
+                    (at +% w, at +% w)
+                } else {
+                    (n, usize::MAX)
+                },
+                [c] => {
+                    let i = scan::find(b, at, *c);
+                    (i, i +% 1)
+                },
+                sep => {
+                    let i = Finder::soon(b, at, sep);
+                    (i, i +% sep.len())
+                },
+            }
         };
-        if found && end <= next <= n {
-            self.rest = &b[next..];
-            Some(&b[..end])
+        if at <= end <= next <= n {
+            self.at = next;
+            Some(&b[at..end])
         } else {
             self.left = 0;
-            Some(b)
+            if at <= n { Some(&b[at..]) } else { None }
         }
     }
 }
