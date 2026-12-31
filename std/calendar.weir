@@ -522,6 +522,14 @@ impl Timestamp {
     pub fn checked_duration_since(self, earlier: Timestamp) -> Option<Duration> {
         let s = self.secs.checked_sub(earlier.secs)?;
         let n = Int::from(self.nanos) -% Int::from(earlier.nanos);
+        // Both parts of one sign, so that the seconds alone leave the range only where the sum does.
+        let (s, n) = if s < 0 && 0 < n {
+            (s + 1, n -% NANOS)
+        } else if 0 < s && n < 0 {
+            (s - 1, n +% NANOS)
+        } else {
+            (s, n)
+        };
         Duration::checked_from_nanos(s.checked_mul(NANOS)?.checked_add(n)?)
     }
 
@@ -628,14 +636,14 @@ impl Timestamp {
     /// IMF-fixdate `Sun, 06 Nov 1994 08:49:37 GMT`, the obsolete RFC 850 form `Sunday,
     /// 06-Nov-94 08:49:37 GMT` and C's asctime form `Sun Nov  6 08:49:37 1994`. Names are
     /// case-sensitive and the weekday must be the date's (`Err(OutOfRange(0))` otherwise, as
-    /// RFC 5322 §3.3 requires). An RFC 850 two-digit year is the latest year with those digits
-    /// at most fifty years past `now`'s, the RFC's rule, which needs the current time: pass
-    /// [`Timestamp::now`], read once, or any moment of the era the text comes from. A leap
+    /// RFC 5322 §3.3 requires). An RFC 850 two-digit year is the latest one with those digits that
+    /// puts the date at most fifty years past `now`, the RFC's rule, which needs the current time:
+    /// pass [`Timestamp::now`], read once, or any moment of the era the text comes from. A leap
     /// second, `:60`, is read as [`Timestamp::parse_rfc3339`] reads it. O(n), no allocation.
     pub fn parse_http_date(b: &[u8], now: Timestamp) -> Result<Timestamp, ParseError> {
         if 4 <= b.len() && b[3] == b',' { return imf_fixdate(b) };
         if 4 <= b.len() && b[3] == b' ' { return asctime(b) };
-        rfc850(b, now.to_date_time().date.year)
+        rfc850(b, now.to_date_time())
     }
 
     /// Its `Display` text appended to `out`, in `out`'s region: at most one allocation.
@@ -751,21 +759,31 @@ fn literals(b: &[u8], i: usize, s: &[u8]) -> Result<Unit, ParseError> {
     Ok(())
 }
 
-// The month whose three-letter name is at `b[i..]`, 1 to 12.
-fn month_at(b: &[u8], i: usize) -> Result<Int, ParseError> {
-    for m in 0.., name in &MONTH_NAMES {
-        if literals(b, i, name.as_bytes()).is_ok() { return Ok(Int::from(m.wrap::<u8>()) +% 1) }
+// Which of `names`, each cut to its first `most` letters, is at `b[i..]`, and where it ends; else
+// the first byte that none of them has there.
+fn name_at(b: &[u8], i: usize, names: &[Str], most: usize) -> Result<(Int, usize), ParseError> {
+    let far = i;
+    for k in 0.., name in names {
+        let s = name.as_bytes();
+        let s = if most < s.len() { &s[..most] } else { s };
+        match literals(b, i, s) {
+            Ok(_) => return Ok((k.wrap::<Int>(), i +% s.len())),
+            Err(Malformed(j) | OutOfRange(j)) => if far < j { far = j },
+        }
     };
-    if b.len() <= i { Err(Malformed(b.len())) } else { Err(Malformed(i)) }
+    Err(Malformed(far))
 }
 
-// The weekday whose three-letter name is at `b[i..]`.
-fn short_day_at(b: &[u8], i: usize) -> Result<Weekday, ParseError> {
-    for d in 0..7 {
-        let w = weekday_of(Int::from(d.wrap::<u8>()));
-        if literals(b, i, w.short_name()).is_ok() { return Ok(w) }
-    };
-    if b.len() <= i { Err(Malformed(b.len())) } else { Err(Malformed(i)) }
+// The month whose three-letter name is at `b[i..]`, 1 to 12.
+fn month_at(b: &[u8], i: usize) -> Result<Int, ParseError> {
+    let (m, _) = name_at(b, i, &MONTH_NAMES, 3)?;
+    Ok(m +% 1)
+}
+
+// The weekday whose three-letter name begins `b`.
+fn short_day(b: &[u8]) -> Result<Weekday, ParseError> {
+    let (d, _) = name_at(b, 0, &DAY_NAMES, 3)?;
+    Ok(weekday_of(d))
 }
 
 // `hh:mm:ss` at `b[i..]`.
@@ -798,7 +816,7 @@ fn http_moment(f: Fields, w: Weekday) -> Result<Timestamp, ParseError> {
 
 // `Sun, 06 Nov 1994 08:49:37 GMT`.
 fn imf_fixdate(b: &[u8]) -> Result<Timestamp, ParseError> {
-    let w = short_day_at(b, 0)?;
+    let w = short_day(b)?;
     literals(b, 3, b", ")?;
     let day = digits(b, 5, 2)?;
     literal(b, 7, b' ')?;
@@ -827,7 +845,7 @@ fn imf_fixdate(b: &[u8]) -> Result<Timestamp, ParseError> {
 
 // `Sun Nov  6 08:49:37 1994`: the day is two digits or a space and one.
 fn asctime(b: &[u8]) -> Result<Timestamp, ParseError> {
-    let w = short_day_at(b, 0)?;
+    let w = short_day(b)?;
     literal(b, 3, b' ')?;
     let month = month_at(b, 4)?;
     literal(b, 7, b' ')?;
@@ -854,15 +872,8 @@ fn asctime(b: &[u8]) -> Result<Timestamp, ParseError> {
 }
 
 // `Sunday, 06-Nov-94 08:49:37 GMT`, its year in the fifty years either side of `now`.
-fn rfc850(b: &[u8], now: Int) -> Result<Timestamp, ParseError> {
-    // The full day name; `"Sunday "` is refused at its space, a name of none at byte 0.
-    let found: Option<(Weekday, usize)> = None;
-    for d in 0..7 {
-        let w = weekday_of(Int::from(d.wrap::<u8>()));
-        let name = w.name().as_bytes();
-        if literals(b, 0, name).is_ok() { found = Some((w, name.len())) }
-    };
-    let Some((w, i)) = found else { return Err(Malformed(0)) };
+fn rfc850(b: &[u8], now: DateTime) -> Result<Timestamp, ParseError> {
+    let (d, i) = name_at(b, 0, &DAY_NAMES, usize::MAX)?;
     literals(b, i, b", ")?;
     let p = i +% 2;
     let day = digits(b, p, 2)?;
@@ -874,10 +885,18 @@ fn rfc850(b: &[u8], now: Int) -> Result<Timestamp, ParseError> {
     let (hour, minute, second) = clock_at(b, p +% 10)?;
     literals(b, p +% 18, b" GMT")?;
     ends(b, p +% 22)?;
-    // The latest year with these two digits not after `now`'s, a century later when that is
-    // at most fifty years ahead (RFC 9110: one more than fifty ahead is the century before).
-    let year = now -% rem_floor(now -% yy, 100);
-    if year +% 100 <= now +% 50 { year +%= 100 };
+    // The latest year with these two digits that puts the moment at most fifty years past `now`:
+    // in the fiftieth year itself, not when it falls later in the year than `now` does.
+    let last = now.date.year +% 50;
+    let at = (month, day, hour, minute, second);
+    let t = now.time;
+    let then = (Int::from(now.date.month), Int::from(now.date.day), Int::from(t.hour), Int::from(
+        t.minute,
+    ), Int::from(t.second));
+    if then < at { last -%= 1 };
+    let year = last -% rem_floor(last -% yy, 100);
+    // A `now` at the end of the range may put the year past it.
+    if year <= Date::MIN.year || Date::MAX.year <= year { return Err(OutOfRange(p +% 7)) };
     let f = Fields {
         year,
         month,
@@ -891,7 +910,7 @@ fn rfc850(b: &[u8], now: Int) -> Result<Timestamp, ParseError> {
         at_minute: p +% 13,
         at_second: p +% 16,
     };
-    http_moment(f, w)
+    http_moment(f, weekday_of(d))
 }
 
 // The text of one value, built in place: every type's longest text fits, and a byte past the
