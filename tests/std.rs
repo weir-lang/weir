@@ -858,12 +858,12 @@ const SEARCHED_WORLDS: [Searched; 17] = [
     },
     Searched {
         path: "tests/std/search_durable_retry.weir",
-        paths: 181,
+        paths: 182,
         want: &["value 2999"],
     },
     Searched {
         path: "tests/std/search_durable_refusals.weir",
-        paths: 181,
+        paths: 182,
         want: &["value 3", "value 1", "value 2"],
     },
     Searched {

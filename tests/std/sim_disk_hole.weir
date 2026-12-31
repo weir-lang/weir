@@ -5,7 +5,7 @@
 use std::device::{disk_settle, disk_unsynced};
 use std::error::{ErrorKind};
 use std::fs::{Dir, Fs};
-use std::memfs::{MemFs, root};
+use std::memfs::{MemFs, MemTree, root};
 use std::sim::{every_cut};
 use std::test::{assert, assert_eq};
 
@@ -16,18 +16,32 @@ fn settled(dir: &Dir) with Fs, Loopback, Panic {
     }
 }
 
+// Writes each of `writes` to `f`, settles it the `how`th of `of` ways, and closes it.
+fn crashed(dir: &Dir, writes: &[(usize, &[u8])], how: Int, of: Int) -> Result<Unit, ErrorKind> with
+    Free,
+    Fs,
+    Loopback,
+    Panic,
+{
+    let f = dir.open_rw(b"f")?;
+    for (at, b) in writes { f.write_at(*b, *at)? };
+    assert_eq(disk_unsynced(-1), of);
+    assert_eq(disk_settle(-1, how), 0);
+    f.close()
+}
+
 // What each way to settle `f` leaves of `writes` over the synced `ab`.
-fn left(writes: &[(usize, &[u8])], want: &[&[u8]]) with Alloc, Fs, Loopback, Panic {
+fn left(writes: &[(usize, &[u8])], ways: &[&[u8]]) with Alloc, Loopback, MemTree, Panic {
     let dir = root().expect("a root");
-    for want, how in 0.. {
+    let of = ways.len().wrap::<Int>();
+    for how in 0..of {
         dir.write_all(b"f", b"ab").expect("made");
         settled(&dir);
-        let f = dir.open_rw(b"f").expect("opened");
-        for (at, b) in writes { f.write_at(b, *at).expect("written") };
-        assert_eq(disk_unsynced(-1), want.len().wrap::<Int>());
-        assert_eq(disk_settle(-1, how), 0);
-        assert_eq(dir.read_all(b"f").expect("read"), want[how.wrap::<usize>()]);
-        f.close().expect("closed")
+        crashed(&dir, writes, how, of).expect("written");
+        assert(
+            &dir.read_all(b"f").expect("read")[..] == ways[how.wrap::<usize>()],
+            "what it leaves",
+        )
     }
 }
 
@@ -99,7 +113,7 @@ fn empty_marks(sync: Bool) -> Int with Alloc, Loopback, Panic {
         },
         |dir, _ended| {
             let b = dir.read_all(b"f").expect("read");
-            if b.starts_with(b"!") && b[1..] != b"payload" {
+            if b.starts_with(b"!") && &b[1..] != b"payload" {
                 let _ = bad.fetch_add(1, SeqCst);
             }
         },
