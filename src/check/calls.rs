@@ -2605,7 +2605,20 @@ impl<'p> Checker<'p> {
                 if held.is_empty() {
                     continue;
                 }
-                for p in &this.holder_positions(st).list {
+                // A mutex reached by the type of a borrow of it lies past the handle the
+                // storage's own type says.
+                let reached = this.holder_positions(st);
+                let past = (at.as_ref().and(ctx.stood_ty(x)))
+                    .filter(|_| reached.locks_in_place().next().is_some())
+                    .map(|own| this.holder_positions(own));
+                let past = past.iter().flat_map(|own| &own.list).filter(|p| {
+                    let borrow = Ty::Borrow(Mutability::Shared, Box::new(st.clone()), None);
+                    p.kind == PosKind::Lock
+                        && this
+                            .idx
+                            .may_borrow_into(&borrow, &Ty::Mutex(Box::new(p.ty.clone())))
+                });
+                for p in reached.list.iter().chain(past) {
                     let (PosKind::Lock, false, Some(h)) = (p.kind, p.lent, &p.handle) else {
                         continue;
                     };
@@ -2905,9 +2918,13 @@ impl<'p> Checker<'p> {
                         self.err_owned((Rule::Store, span), msg, blame, owned);
                     }
                 }
-                // What the payload already reaches it gains nothing from (decision 724), though a
-                // loop's last pass, which reports, finds there what the one before stored.
-                let has = flow.reach(&BTreeSet::from([h]));
+                // What the payload already reaches it gains nothing from (decision 724). Storage
+                // that only gains is judged by what is stored there, on every pass of a loop: the
+                // last, which reports, finds there what the one before stored.
+                let has = match ctx.only_gains(h) {
+                    true => BTreeSet::new(),
+                    false => flow.reach(&BTreeSet::from([h])),
+                };
                 let kept = &kept - &has;
                 let unclosed = &unclosed - &has;
                 if !kept.is_empty() {
@@ -10238,6 +10255,16 @@ impl Ctx {
 }
 
 impl Ctx {
+    /// Whether `h` is storage handed to this code that only gains, so that what a store puts
+    /// there is judged where it lands: handler storage, what lies below it and capability state.
+    /// A parameter's stand-in is judged at the exits alone, whatever its value points to there
+    /// (`leave_unit`).
+    pub(super) fn only_gains(&self, h: usize) -> bool {
+        self.handler_storage(h)
+            || self.self_stands.contains(&h)
+            || self.seam_position(h) && self.locals[h].kind != LocalKind::Referent
+    }
+
     /// What an op result of capability `info`, or a store its clause makes through an `&mut`
     /// argument, may borrow of the instance, of what `r` says it may (`declared_result`): its
     /// state, what its fields borrow, or the state of a Δ_inst capability (that capability's own

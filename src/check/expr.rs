@@ -3535,12 +3535,7 @@ impl<'p> Checker<'p> {
             }
         }
         let answer = Some(h) == ctx.answer;
-        // A parameter's stand-in is judged at the exits alone, whatever its value points to
-        // there (`leave_unit`); the rest of the seam (handler storage and what lies below it,
-        // capability state) only gains, judged where it lands.
-        let outer = ctx.handler_storage(h)
-            || ctx.self_stands.contains(&h)
-            || ctx.seam_position(h) && ctx.locals[h].kind != LocalKind::Referent;
+        let outer = ctx.only_gains(h);
         let cap_state = outer && ctx.locals[h].kind == LocalKind::State;
         if (answer || outer) && !ctx.locals[h].captured && !origins.is_empty() {
             let bad = if answer {
