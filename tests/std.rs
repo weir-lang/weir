@@ -1393,13 +1393,12 @@ struct Timed {
 /// (`tests/std/pool_timed_race.weir`, 11 on every path, as its native runs print), and where
 /// (`tests/std/timed_race_paths.weir`, the paths of each outcome counted, since on some the
 /// value comes between the wait leaving the queue and `recv_timeout`'s last look, which alone
-/// takes it there: without the last look, 11 of the 230 paths that answered 11 at round r14500's
-/// base answer 110; `Pool`'s clauses testing a scope's cancel left 229); a
+/// takes it there: without the last look 218 paths answer 11 in place of 229); a
 /// `stop()` landing anywhere among a timed receive, a timed notification wait, the send, the
 /// notify and the wakes loses neither, and a channel closed under a timed receive answers
 /// `Closed`, or `Timeout` where the device ran the timer out first, never a value and never a
 /// wait left parked (`tests/std/pool_timed_cancel.weir`, 111 and 211); a `stop()` under
-/// `net::Evented` cancels a task in a 10 s timed wait, or the timer completes first
+/// `net::Evented` cancels a task in a 10 s timed wait, whose timer never completes first
 /// (`tests/std/evented_timed_stop.weir`); a signal ends the child another thread waits for, or the
 /// child's own end was first (`tests/std/command_raced_signal.weir`).
 const TIMED_WAITS: [Timed; 5] = [
@@ -1412,7 +1411,7 @@ const TIMED_WAITS: [Timed; 5] = [
         path: "tests/std/timed_race_paths.weir",
         counted: true,
         want: &[
-            "value 1100: 325 paths",
+            "value 1100: 323 paths",
             "value 110: 361 paths",
             "value 11: 229 paths",
         ],
@@ -1425,7 +1424,7 @@ const TIMED_WAITS: [Timed; 5] = [
     Timed {
         path: "tests/std/evented_timed_stop.weir",
         counted: false,
-        want: &["value 0", "value 210000000000"],
+        want: &["value 0"],
     },
     Timed {
         path: "tests/std/command_raced_signal.weir",
