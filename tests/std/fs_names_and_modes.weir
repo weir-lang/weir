@@ -4,7 +4,7 @@
 // `hard_link`, `rename_new` and `exchange` with each of their refusals.
 use std::buf::{Buf};
 use std::error::{ErrorKind};
-use std::fs::{Blocking, Create, Dir, Evented, Fs, Permissions, cwd};
+use std::fs::{Blocking, Create, Dir, Evented, Existing, Fs, Permissions, cwd};
 use std::memfs::{MemFs, root};
 use std::string::{println};
 use std::tempdir::{TempDir};
@@ -27,16 +27,18 @@ fn holds(dir: &Dir, path: &[u8], want: &[u8]) -> Result<Unit, ErrorKind> with
 // 0o700 and below, which no usual umask takes from.
 fn modes(d: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
     let own = Permissions::from_mode(0o600);
-    let w = d.create_with(b"key", Create { new: true, permissions: own })?;
+    let w = d.create_with(b"key", Create { existing: Existing::Refuse, permissions: own })?;
     w.write_all(b"first")?;
     w.close()?;
     assert_eq(mode(d, b"key"), Ok(0o600));
     assert(
-        d.create_with(b"key", Create { new: true }).map(|w| w.close()) is Err(AlreadyExists),
+        d.create_with(b"key", Create { existing: Existing::Refuse }).map(
+            |w| w.close(),
+        ) is Err(AlreadyExists),
         "taken",
     );
     // It stands there: emptied, or kept, with its own permissions.
-    d.create_with(b"key", Create { keep: true })?.close()?;
+    d.create_with(b"key", Create { existing: Existing::Keep })?.close()?;
     holds(d, b"key", b"first")?;
     d.create_with(b"key", Create { permissions: Permissions::from_mode(0o644) })?.close()?;
     holds(d, b"key", b"")?;
@@ -55,6 +57,18 @@ fn modes(d: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
     holds(d, b"key", b"third")?;
     assert_eq(d.copy(b"key", d, b"copy"), Ok(5));
     assert_eq(mode(d, b"copy"), Ok(0o600));
+    // Over a file more people may read, a new one, at the end of the link; over another, in place.
+    for (old, kept) in [(0o644, false), (0o600, true)] {
+        d.create_with(b"open", Create { permissions: Permissions::from_mode(old) })?.close()?;
+        d.hard_link(b"open", b"old_name")?;
+        d.symlink(b"open", b"to_open")?;
+        assert_eq(d.copy(b"key", d, b"to_open"), Ok(5));
+        assert_eq(mode(d, b"open")? & 0o077, 0);
+        assert(d.symlink_metadata(b"to_open")?.is_symlink(), "the link stays");
+        let same = d.metadata(b"open")?.same_file(d.metadata(b"old_name")?);
+        assert_eq(same, kept);
+        for n in &[b"open", b"old_name", b"to_open"] { d.remove(*n)? }
+    };
     d.write_atomic(b"new", b"n")?;
     assert_eq(mode(d, b"new")? & 0o600, 0o600);
     Ok(())
@@ -133,6 +147,56 @@ fn main() with Alloc, Panic, Reactor, Stdout, Sys {
     let dir = cwd().expect("the working directory");
     println(f"{all(&dir):?}");
     with Evented(slots()) { println(f"{all(&dir):?}") }
+}
+
+// A file system where a new file, one with no bytes yet, is of another group.
+handler OtherGroup: shared strict cross for Fs with Fs portable, Alloc portable {
+    fn fd_metadata_errno(f, b) {
+        let n = fd_metadata_errno(f, b)?;
+        // The record's length and its group.
+        if 40 <= b.len() && b[32] == 0 { b[16] = 7 };
+        Ok(n)
+    }
+    ..Fs
+}
+
+fn narrowed(d: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    for (was, own, other) in [
+        (0o640, 0o640, 0o600),
+        (0o664, 0o664, 0o644),
+        (0o604, 0o604, 0o600),
+        (0o755, 0o755, 0o755),
+    ] {
+        for (moves, want) in [(false, own), (true, other)] {
+            let how = Create {
+                existing: Existing::Refuse,
+                permissions: Permissions::from_mode(was),
+            };
+            let w = d.create_with(b"f", how)?;
+            w.write_all(b"x")?;
+            w.close()?;
+            if moves {
+                with OtherGroup;
+                d.copy(b"f", d, b"g")?;
+                d.write_atomic(b"f", b"y")?
+            } else {
+                d.copy(b"f", d, b"g")?;
+                d.write_atomic(b"f", b"y")?
+            };
+            assert_eq(mode(d, b"g"), Ok(want));
+            assert_eq(mode(d, b"f"), Ok(want));
+            assert_eq(d.names()?.len(), 2);
+            d.remove(b"f")?;
+            d.remove(b"g")?
+        }
+    };
+    Ok(())
+}
+
+#[test]
+fn another_group_gets_what_everyone_had() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(narrowed(&root().expect("a root")), Ok(()))
 }
 
 #[test]

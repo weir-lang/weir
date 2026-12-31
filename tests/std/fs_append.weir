@@ -1,10 +1,10 @@
 // `std::fs::Dir::append` under `std::memfs`: writes through several open files of one log each go to
-// the end it has then, cut short or not, a truncation in between included; `append_with`'s `new`
-// and its permissions; a failed write with every operation failing in turn; and an `Appender` as
+// the end it has then, cut short or not, a truncation in between included; `append_with`'s
+// permissions; a signal in the middle of a record; a failed write with every operation failing in turn; and an `Appender` as
 // the sink of a `WriteBuffer`, one write a record.
 use std::buf::{Buf};
 use std::error::{ErrorKind};
-use std::fs::{Create, Dir, Fs, Permissions};
+use std::fs::{Dir, Fs, Permissions};
 use std::io::{WriteBuffer};
 use std::memfs::{MemFs, root};
 use std::sim::{failing};
@@ -38,6 +38,27 @@ handler Threes: shared strict cross for Fs with Fs portable, Alloc portable {
     ..Fs
 }
 
+// A write interrupted after the first piece of each record.
+handler Signals(n: &Atomic<Int>): shared strict cross for Fs with Fs portable, Alloc portable {
+    fn write_at_errno(f, b, off) {
+        if self.n.fetch_add(1, SeqCst) % 3 == 1 { return Err(4) };
+        write_at_errno(f, if 2 < b.len() { &b[..2] } else { b }, off)
+    }
+    ..Fs
+}
+
+#[test]
+fn a_signal_leaves_no_half_of_a_record() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let n = atomic(0);
+    {
+        with Signals(&n);
+        assert_eq(beside(&dir), Ok(()))
+    };
+    assert(dir.read_all(b"log") == Ok(Buf::from_slice(b"one\ntwo\nthree\n")), "each whole")
+}
+
 fn cut(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
     with Threes { beside(dir)? };
     assert(dir.read_all(b"log")? == Buf::from_slice(b"one\ntwo\nthree\n"), "in order");
@@ -60,17 +81,8 @@ fn a_write_goes_to_the_end_there_is() with Alloc, Loopback, Panic {
 }
 
 fn made(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Free, Panic {
-    let how = Create { new: true, permissions: Permissions::from_mode(0o600) };
-    dir.append_with(b"n", how)?.close()?;
+    dir.append_with(b"n", Permissions::from_mode(0o600))?.close()?;
     assert_eq(dir.metadata(b"n")?.permissions().mode(), 0o600);
-    match dir.append_with(b"n", how) {
-        Err(AlreadyExists) => (),
-        Err(e) => return Err(e),
-        Ok(a) => {
-            a.close()?;
-            return Err(Other)
-        },
-    };
     // One that stands there keeps its permissions and its bytes.
     let a = dir.append(b"n")?;
     a.write_all(b"x")?;

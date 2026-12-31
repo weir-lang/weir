@@ -15,52 +15,47 @@ fn ms(n: Int) -> Duration {
     Duration::from_millis(n)
 }
 
-// A deadline alone, one open file against another.
+// A deadline alone, one task holding both.
 fn waits(dir: &Dir) -> Result<Unit, ErrorKind> with Clock portable migrates, Fs, Free, Panic {
-    let (a, b) = (dir.open(b"l")?, dir.open(b"l")?);
     let start = Instant::now();
-    let held = lock(a.fd(), Exclusive, None)?;
+    let held = lock(dir, b"l", Exclusive, None)?;
     // One that has passed still tries once.
-    assert(lock(b.fd(), Exclusive, Some(start)) is Err(TimedOut), "at once");
+    assert(lock(dir, b"l", Exclusive, Some(start)) is Err(TimedOut), "at once");
     assert_eq(start.elapsed(), Duration::ZERO);
     let end = Instant::after(ms(120));
-    assert(lock(b.fd(), Exclusive, Some(end)) is Err(TimedOut), "not to be had");
+    assert(lock(dir, b"l", Exclusive, Some(end)) is Err(TimedOut), "not to be had");
     assert_eq(start.elapsed(), ms(120));
     destroy held;
-    let _now = lock(b.fd(), Exclusive, Some(start))?;
+    let _now = lock(dir, b"l", Exclusive, Some(start))?;
     assert_eq(start.elapsed(), ms(120));
     Ok(())
 }
 
 // Holds the lock for 200 ms.
 fn holder(dir: &Dir) with Clock portable migrates, Fs {
-    let Ok(f) = dir.open(b"l") else { return };
-    let Ok(_held) = lock(f.fd(), Exclusive, None) else { return };
+    let Ok(_held) = lock(dir, b"l", Exclusive, None) else { return };
     event("held");
     sleep(ms(200));
     event("given back")
 }
 
-// Waits `wait` for it.
+// Waits `wait` for it, which comes at most 5 ms after it is given back.
 fn waiter(dir: &Dir, wait: Int) with Clock portable migrates, Fs {
-    let Ok(f) = dir.open(b"l") else { return };
     let start = Instant::now();
-    match lock(f.fd(), Exclusive, Some(Instant::after(ms(wait)))) {
-        Ok(_) => if start.elapsed() < ms(260) { event("had it") } else { event("late") },
+    match lock(dir, b"l", Exclusive, Some(Instant::after(ms(wait)))) {
+        Ok(_) => if start.elapsed() <= ms(205) { event("had it") } else { event("late") },
         Err(_) => event("gave up"),
     }
 }
 
 fn is_free(dir: &Dir) -> Bool with Fs {
-    let Ok(f) = dir.open(b"l") else { return false };
-    let r = try_lock(f.fd(), Exclusive);
+    let r = try_lock(dir, b"l", Exclusive);
     r is Ok(Some(_))
 }
 
 fn main() with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(3), CALM, || {
         let dir = disk_root().expect("the disk");
-        dir.write_all(b"l", b"").expect("l");
         waits(&dir).expect("waited");
         with Scope(open()) {
             fork(|| holder(&dir));
