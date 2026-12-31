@@ -1479,9 +1479,12 @@ impl Checker<'_> {
         let (callee, param) = match &e.kind {
             ExprKind::Call { callee, .. } => (
                 callee,
-                (self.idx.callee(callee).filter(|_| ctx.lookup(callee).is_none()))
-                    .and_then(|f| f.params.get(i))
-                    .map(|p| &p.name),
+                (self
+                    .idx
+                    .callee(callee)
+                    .filter(|_| ctx.lookup(callee).is_none()))
+                .and_then(|f| f.params.get(i))
+                .map(|p| &p.name),
             ),
             ExprKind::Perform { cap, op, .. } => (
                 op,
@@ -1490,14 +1493,19 @@ impl Checker<'_> {
                     _ => None,
                 })
                 .and_then(|d| d.ops.iter().find(|o| o.name == *op))
-                    .and_then(|o| o.params.get(i))
-                    .map(|p| &p.name),
+                .and_then(|o| o.params.get(i))
+                .map(|p| &p.name),
             ),
             _ => unreachable!("only a call or a perform keeps an operand"),
         };
         match param {
-            Some(p) => format!("`{callee}`, which may keep the borrow its parameter `{p}` is given"),
-            None => format!("`{callee}`, which may keep the borrow of argument {}", i + 1),
+            Some(p) => {
+                format!("`{callee}`, which may keep the borrow its parameter `{p}` is given")
+            }
+            None => format!(
+                "`{callee}`, which may keep the borrow of argument {}",
+                i + 1
+            ),
         }
     }
 

@@ -1152,12 +1152,9 @@ impl<'p> Checker<'p> {
         unique: &mut BTreeMap<usize, bool>,
     ) -> bool {
         self.owned_below(ctx, q)
-            && *unique
-                .entry(q.root)
-                .or_insert_with(|| {
-                    self.unique_shape_storage(ctx, flow, q.root)
-                        && !self.lent_beside(ctx, flow, q.root)
-                })
+            && *unique.entry(q.root).or_insert_with(|| {
+                self.unique_shape_storage(ctx, flow, q.root) && !self.lent_beside(ctx, flow, q.root)
+            })
     }
 
     /// Whether term `q` reads a field of its root borrow's referent through owned struct

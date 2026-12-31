@@ -623,12 +623,7 @@ impl<'p> Checker<'p> {
     /// What to write where `callee`, called at `span`, holds a loan of its capability parameter
     /// `a` where it enters `b` for a closure it is passed: one for an `Fn` bound says nothing of
     /// what it holds, so it is taken to hold all its row lets it (R-Canon clause 4).
-    fn held_by_passed(
-        &self,
-        callee: &str,
-        (a, b): (usize, usize),
-        span: Span,
-    ) -> Option<Note> {
+    fn held_by_passed(&self, callee: &str, (a, b): (usize, usize), span: Span) -> Option<Note> {
         let f = self.idx.fn_decl(callee)?;
         let (x, y) = (&f.caps.get(a)?.effect, &f.caps.get(b)?.effect);
         let i = (f.params.iter()).position(|p| {
