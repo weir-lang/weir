@@ -354,8 +354,8 @@ pub fn withdraw(m: &mut Machine, t: BoardId, i: Row<Key>) with Panic {
     }
 }
 
-// `slot_take` hands out `k`, which the device made ready: a sleep whose task was asked to cancel
-// since is cancelled (R-Device clause 7).
+// `slot_take` hands out `k`, which the device made ready: a sleep, or a timed park that nobody woke,
+// whose task was asked to cancel since is cancelled (R-Device clause 7).
 pub fn taken(m: &mut Machine, t: BoardId, k: ContId) with Panic {
     let On::Rest(Device, n) = m.frames.at(m.conts.at(k).top).on else { return };
     let r = *m.device.rests.at(n);
@@ -396,10 +396,11 @@ fn takes(m: &mut Machine, i: usize, how: End) -> (Flight, For, Way) with Watchin
     if parks { *m.tasks.boards.at_mut(f.table).keys.at_mut(f.key) = Key::Used };
     let woken = parks && was is Key::Woken;
     let asked = if parks { was is Key::Stopping(_) } else { f.once && f.cancel };
-    // A sleep's end carries nothing that a cancel would lose, so the request wins; on the simulated
-    // network the completion does.
+    // The end of a sleep, or of a timed park that nobody woke, carries nothing that a cancel would lose,
+    // so the request wins; of another op on the simulated network the completion does.
     let cancelled = asked
         && (sleeps
+            || parks
             || !request::enabled(m, f.op.op, &args)
             || !f.loopback && choose(m, Choice::DeviceCancel));
     let by = For {
@@ -467,8 +468,8 @@ fn complete(m: &mut Machine, i: usize, how: End) with Watching, Choose, World {
 fn lands(m: &mut Machine, f: Flight, w: Way, v: Option<Value>) with Stepping {
     let woken = w is Way::Woken(true);
     if let (Some(d), false) = (f.due, w is Way::Cancelled || woken) { m.device.sim.clock_to(d) };
-    let sleeps = f.op.op is builtin::Op::Device(Timeout);
-    let n = m.device.rests.push(Rest::Done { k: f.k, v, slept: f.once && sleeps });
+    let idle = f.op.op is builtin::Op::Device(Timeout) || w is Way::Woken(false);
+    let n = m.device.rests.push(Rest::Done { k: f.k, v, slept: f.once && idle });
     let row = *m.conts.at(f.k);
     let top = m.over(row.top, On::Rest(Family::Device, n));
     let to = m.conts.at_mut(f.k);
