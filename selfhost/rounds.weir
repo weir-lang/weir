@@ -42,7 +42,8 @@ impl Beliefs {
 }
 
 // What `prog` breaks, in the order it is found; `std`: what its `use` lines reach of std, `library`:
-// of each file its places name, whether it is std's. What is not judged is refused once. The
+// of each file its places name, whether it is std's. `broken`: a fault was told of it already, which may be
+// why some of it cannot be gone over. What is not judged is refused once. The
 // caller's handler of `Lose` hears between two units and two rounds whether the work is wanted still.
 // `judge` is the checker's `check_knowing`, or does more. `runs` answers what the `const`s at some
 // lines come to, as `ran` does.
@@ -50,10 +51,11 @@ pub fn judged(
     prog: &mut Program,
     std: &mut Heads,
     library: &[Bool],
+    broken: Bool,
     runs: fn(&mut Program, &[u32]) -> Buf<(u32, Outcome)> with Refuse any,
     judge: fn(&mut Program, &mut Heads, &mut Evaluated) with Report any, Refuse any,
 ) -> Buf<Found> with Alloc {alloc: tail} portable, Lose, Panic quiet, Refuse {
-    believed(prog, std, library, &mut Beliefs::new(), &mut Evaluated::new(), runs, judge)
+    believed(prog, std, library, broken, &mut Beliefs::new(), &mut Evaluated::new(), runs, judge)
 }
 
 // `judged`, which keeps in `held` what the last round believes at the places it asks for, and in `e`,
@@ -62,6 +64,7 @@ pub fn believed(
     prog: &mut Program,
     std: &mut Heads,
     library: &[Bool],
+    broken: Bool,
     held: &mut Beliefs,
     e: &mut Evaluated,
     runs: fn(&mut Program, &[u32]) -> Buf<(u32, Outcome)> with Refuse any,
@@ -110,7 +113,7 @@ pub fn believed(
         if replace(&mut e.ahead, false) || again { continue };
         for g in &gaps { outside(&g.what, &g.unit) };
         found.append(&mut stopped);
-        all_told(&*e, prog, &found, &by);
+        all_told(&*e, prog, &found, broken, &by);
         return found
     }
 }
@@ -123,12 +126,15 @@ struct Left {
 
 // Refuses a program that is told of no fault while some of it was not gone over, which `by` has. A `const`
 // that a fault blocked, and with it all that reads it, is refused where that very fault is not told.
-fn all_told(e: &Evaluated, prog: &Program, found: &[Found], by: &Units) with Panic, Refuse {
+fn all_told(e: &Evaluated, prog: &Program, found: &[Found], broken: Bool, by: &Units) with
+    Panic,
+    Refuse,
+{
     for (line, b) in &e.blocked {
         if found.iter().any(|f| f.rule == b.rule && f.at == b.at) { continue };
         outside(b"what reads a `const` whose fault is not told", name_of(prog, *line))
     };
-    if !found.is_empty() { return };
+    if broken || !found.is_empty() { return };
     for l in &by.left { outside(l.what.as_bytes(), by.named(l.of)) }
 }
 
