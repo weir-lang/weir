@@ -329,7 +329,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         raw.charged = charged;
         raw.len = len;
         raw.slots.split_off(&len);
-        self.mem = self.mem - before + charged;
+        self.mem = (self.mem - before).saturating_add(charged);
         self.within_memory()
     }
 
