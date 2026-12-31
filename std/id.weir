@@ -76,7 +76,8 @@ use slice::{IterMut};
 use string::{Fmt, put_str};
 
 /// A type whose values are numbered from 0: an integer, or a type over one that names the rows of
-/// one kind of table. Derive it for a tuple struct of one integer, `impl Id for TyId = DeriveId;`.
+/// one kind of table. Derive it for a tuple struct of one integer, `impl Id for TyId = DeriveId;`,
+/// or for an enum whose variants hold nothing, by [`DeriveVariantId`].
 ///
 /// The contract: `of(n)`, where it is `Some(i)`, has `i.index() == n`, and it is `Some` of every
 /// number below one it is `Some` of. An impl that breaks it makes a table answer another row, or
@@ -129,21 +130,57 @@ impl Id for u8 {
     }
 }
 
-/// Derived ids: a struct of one field is numbered as that field is, and an enum without payloads
-/// by its variants' places. Install it with `impl Id for TyId = DeriveId;`. A type of another
-/// shape has no ids: `of` is `None` for every number.
-impl DeriveId<T: reflect(Id) + copy> Id for T {
+// A derive's bound says what each field must be, not how many there are, so a struct of several is
+// taken; it has no ids, and the number it answers for each value is one no table takes room for.
+/// Derived ids of a struct of one field, numbered as that field is: `impl Id for TyId = DeriveId;`.
+/// An enum is refused, and [`DeriveVariantId`] is for one whose variants hold nothing. A struct of
+/// no field is number 0. One of several has no ids: `of` is `None` for every number, and `index`
+/// answers `usize::MAX`, for which every table here panics, answers `None` or asks for more memory
+/// than there is.
+impl DeriveId<T: reflect struct(Id) + copy> Id for T {
     fn of(n: usize) -> Option<T> {
-        // How many variants, and how many fields they have in all.
-        let (many, held) = (0usize, 0usize);
+        let held = 0usize;
+        comptime for _f in fields::<T>() { held +%= 1 };
+        if held == 1 || held == 0 && n == 0 { Some(T { [f]: f::of(n)? }) } else { None }
+    }
+
+    fn index(&self) -> usize {
+        let (held, n) = (0usize, 0usize);
+        comptime for f in fields::<T>() {
+            held +%= 1;
+            n = self.[f].index()
+        };
+        if held <= 1 { n } else { usize::MAX }
+    }
+}
+
+// What a payload would need for its variant to have a number of its own. No type has it.
+trait Nothing {
+    fn nothing() -> Self;
+}
+
+/// Derived ids of an enum whose variants hold nothing, numbered by their places:
+/// `impl Id for Side = DeriveVariantId;`. An enum with a payload in any variant is refused, for two
+/// of its values could have one number:
+///
+/// ```weir error R-Reflect
+/// use std::id::{DeriveVariantId, Id};
+///
+/// enum Either: forget copy {
+///     This(u8),
+///     That(u8),
+/// }
+///
+/// impl Id for Either = DeriveVariantId;
+///
+/// fn main() -> usize {
+///     Either::That(3).index()
+/// }
+/// ```
+impl DeriveVariantId<T: reflect(Nothing) + copy> Id for T {
+    fn of(n: usize) -> Option<T> {
         comptime for v in variants::<T>() {
-            many +%= 1;
-            comptime for _f in v.fields() { held +%= 1 }
-        }
-        comptime for v in variants::<T>() {
-            if many == 1 && held == 1 || held == 0 && n == v.index {
-                return Some([v] { [f]: f::of(n)? })
-            }
+            if n == v.index { return Some([v] { [f]: f::nothing() }) }
         }
         None
     }
@@ -151,10 +188,7 @@ impl DeriveId<T: reflect(Id) + copy> Id for T {
     fn index(&self) -> usize {
         comptime for v in variants::<T>() {
             match self {
-                [v](a) => {
-                    comptime for f in v.fields() { return a.[f].index() }
-                    return v.index
-                },
+                [v](_) => return v.index,
                 _ => (),
             }
         }
@@ -281,9 +315,8 @@ impl<I: Id, T: drops {Alloc}, r> Table<I, T> in r {
 impl<I, T: copy + owned, r> Table<I, T> in r {
     /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all rows, and
     /// an allocation only where `o` has more than there is room for. Refused the memory, the table
-    /// is as it was.
+    /// has no rows.
     pub fn copy_from(&mut self, o: &Table<I, T>) with Alloc in r {
-        self.rows.reserve(o.rows.len() -| self.rows.len());
         self.rows.clear();
         self.rows.extend_from_slice(&o.rows)
     }
@@ -444,11 +477,11 @@ impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
 
 impl<I, V: copy + owned, r> IdMap<I, V> in r {
     /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all there is
-    /// room for, and an allocation only where `o` has more. Refused the memory, the map is as it
-    /// was.
+    /// room for, and an allocation only where `o` has more. Refused the memory, the map is
+    /// empty.
     pub fn copy_from(&mut self, o: &IdMap<I, V>) with Alloc in r {
-        self.at.reserve(o.at.len() -| self.at.len());
         self.at.clear();
+        self.held = 0;
         self.at.extend_from_slice(&o.at);
         self.held = o.held
     }
