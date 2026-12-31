@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -90,9 +91,11 @@ enum { RD_IN = POLLIN, RD_OUT = POLLOUT, RD_ERR = POLLERR, RD_HUP = POLLHUP, RD_
 /* Kinds of pending entry. K_STEP: a readiness-backend op (epoll, kqueue) waiting on an fd. K_TIMER:
  * a readiness-backend TIMEOUT (no fd: a timer still runs when descriptors run out).
  * K_UCONNECT, K_UTIMEOUT and K_UOP: io_uring ops whose completion needs the entry (the socket, the
- * timespec the kernel still reads, the operands of a POLL or of an op with a deadline). Every other
- * io_uring op needs no entry. */
-enum { K_STEP = 1, K_TIMER, K_UCONNECT, K_UTIMEOUT, K_UOP };
+ * timespec the kernel still reads, the operands of a POLL or of an op with a deadline). K_UPOLL: a
+ * SEND_TO or RECV_FROM on io_uring, run by its call once the ring says its fd is ready, since the
+ * kernel's own ops of a message write to its header for as long as they wait. Every other io_uring
+ * op needs no entry. */
+enum { K_STEP = 1, K_TIMER, K_UCONNECT, K_UTIMEOUT, K_UOP, K_UPOLL };
 
 /* A socket address as the kernel takes and gives it. */
 typedef union {
@@ -148,6 +151,7 @@ typedef struct {
   uint32_t sq_entries, cq_mask;
   uint32_t local_tail;
   uint32_t pending; /* published SQEs the kernel has not consumed yet */
+  Entry *again;     /* the K_UPOLL entries to poll for anew, by `fnext` */
 } Uring;
 #endif
 
@@ -694,12 +698,13 @@ static void retire(Worker *w, Entry *e) {
 
 /* ---- the operations, one non-blocking attempt each ---- */
 
-/* A TCP socket, non-blocking and close-on-exec; -1 and errno on failure. */
-static int dev_socket(int family) {
+/* A TCP or UDP socket (`type`), non-blocking and close-on-exec, one of IPv6 for IPv6 alone; -1 and
+ * errno on failure. */
+static int dev_socket(int family, int type) {
 #if defined(__linux__)
-  int s = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  int s = socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 #else
-  int s = fd_own(socket(family, SOCK_STREAM, 0));
+  int s = fd_own(socket(family, type, 0));
 #endif
   int one = 1;
   if (s >= 0 && family == AF_INET6 && setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0) {
@@ -754,31 +759,41 @@ static int dev_accept(int fd) {
 #endif
 }
 
-static int conn_socket(Entry *e) {
-  WeirDevAddr to;
-  weir_dev_addr_read(e->op.buf, e->op.len, &to); /* `weir_dev_operand_err` admitted it */
+/* The address of record `buf` as one to connect or send to, `weir_dev_operand_err` having admitted
+ * it, into `*to`, and its length. */
+static socklen_t addr_sent(const void *buf, uint64_t len, SysAddr *to) {
+  WeirDevAddr a;
+  weir_dev_addr_read(buf, len, &a);
 #if defined(__APPLE__)
-  /* Linux connects a destination of 0.0.0.0 or :: to loopback (systems.md §11.5); BSD to the
-   * primary interface's address, where a loopback listener is not. */
-  if (weir_dev_addr_any(&to)) to = weir_dev_addr_loopback(to.family, to.port);
+  /* Linux takes a destination of 0.0.0.0 or :: for loopback (systems.md §11.5); BSD for the primary
+   * interface's address, where a loopback socket is not. */
+  if (weir_dev_addr_any(&a)) a = weir_dev_addr_loopback(a.family, a.port);
 #endif
-  e->salen = addr_to_sys(&to, &e->sa);
-  int fd = dev_socket(e->sa.any.sa_family);
+  return addr_to_sys(&a, to);
+}
+
+static int conn_socket(Entry *e) {
+  e->salen = addr_sent(e->op.buf, e->op.len, &e->sa);
+  int fd = dev_socket(e->sa.any.sa_family, SOCK_STREAM);
   if (fd < 0) return errno;
   e->fd = fd;
   return 0;
 }
 
-/* A listener on `addr`, whose port others share where `share`; -1 and errno. */
-static int listen_on(const WeirDevAddr *addr, int backlog, int share) {
+/* A listener with `backlog` on the address of `op`'s record, or with a `backlog` of 0 a UDP socket,
+ * whose port others share where `share`; -1 and errno. Only a listener takes SO_REUSEADDR, over what
+ * closed connections hold: with it two UDP sockets would take one port. */
+static int bind_on(const WeirDevOp *op, int backlog, int share) {
+  WeirDevAddr at;
+  weir_dev_addr_read(op->buf, op->len, &at); /* `weir_dev_operand_err` admitted it */
   SysAddr a;
-  socklen_t n = addr_to_sys(addr, &a);
-  int s = dev_socket(a.any.sa_family);
+  socklen_t n = addr_to_sys(&at, &a);
+  int s = dev_socket(a.any.sa_family, backlog ? SOCK_STREAM : SOCK_DGRAM);
   if (s < 0) return -1;
   int one = 1;
-  if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
+  if ((backlog && setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0) ||
       (share && setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) < 0) ||
-      bind(s, &a.any, n) < 0 || listen(s, backlog) < 0) {
+      bind(s, &a.any, n) < 0 || (backlog && listen(s, backlog) < 0)) {
     int err = errno;
     close(s);
     errno = err;
@@ -801,7 +816,50 @@ static int sock_name(int fd, int64_t peer, void *b, uint64_t cap, int64_t *val) 
   return weir_dev_addr_write(b, cap, &a);
 }
 
-/* CLOSE, LISTEN, SHUTDOWN, SOCKNAME: never block (a CLOSE that must bring a file's data to the
+/* Whether `fd` is a socket of datagrams: 1, 0 for one of a stream, -1 and errno for none. */
+static int sock_datagrams(int fd) {
+  int type = 0;
+  socklen_t n = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) < 0) return -1;
+  return type == SOCK_DGRAM;
+}
+
+#if defined(__APPLE__)
+#define KEEP_IDLE TCP_KEEPALIVE
+#else
+#define KEEP_IDLE TCP_KEEPIDLE
+#endif
+
+/* SET_OPTION with `set`, else GET_OPTION: 0 and `*val`, or an errno. `weir_dev_operand_err` admitted
+ * the option and its value. */
+static int sock_option(int fd, int64_t opt, const int64_t *set, int64_t *val) {
+  int datagrams = sock_datagrams(fd);
+  if (datagrams < 0) return errno;
+  if (!weir_dev_option_has(opt, datagrams)) return EOPNOTSUPP;
+  static const int names[] = {0, TCP_NODELAY, SO_KEEPALIVE, SO_RCVBUF, SO_SNDBUF, SO_BROADCAST};
+  int level = opt == WEIR_DEV_OPTION_NO_DELAY ? IPPROTO_TCP : SOL_SOCKET;
+  int keep = opt == WEIR_DEV_OPTION_KEEP_ALIVE;
+  int v = 0;
+  socklen_t n = sizeof v;
+  *val = 0;
+  if (set) {
+    int idle = (int)*set;
+    v = keep ? idle != 0 : idle;
+    if (setsockopt(fd, level, names[opt], &v, n) < 0) return errno;
+    return keep && idle && setsockopt(fd, IPPROTO_TCP, KEEP_IDLE, &idle, n) < 0 ? errno : 0;
+  }
+  if (getsockopt(fd, level, names[opt], &v, &n) < 0) return errno;
+  if (keep && v && getsockopt(fd, IPPROTO_TCP, KEEP_IDLE, &v, &n) < 0) return errno;
+  if (opt == WEIR_DEV_OPTION_NO_DELAY || opt == WEIR_DEV_OPTION_BROADCAST) v = v != 0;
+#if defined(__linux__)
+  /* Linux keeps twice what it was asked for, half of it for its own records (socket(7)). */
+  if (opt == WEIR_DEV_OPTION_RECV_BUFFER || opt == WEIR_DEV_OPTION_SEND_BUFFER) v /= 2;
+#endif
+  *val = v;
+  return 0;
+}
+
+/* CLOSE, LISTEN, BIND, SHUTDOWN, SOCKNAME, the options: never block (a CLOSE that must bring a file's data to the
  * device first runs on the file pool, `pooled`). A listener's shutdown is the host's: replacing
  * its socket would silently drop other workers' pending accepts from their kernel queues. */
 static int sync_step(Entry *e, int64_t *val) {
@@ -813,20 +871,32 @@ static int sync_step(Entry *e, int64_t *val) {
     *val = err;
     return err ? -1 : 1;
   }
-  case WEIR_DEV_LISTEN: {
-    /* `weir_dev_operand_err` admitted the address and a backlog of at least 1; the kernel caps a
-     * backlog at somaxconn, so one past INT_MAX is the same request. */
-    WeirDevAddr at;
-    weir_dev_addr_read(op->buf, op->len, &at);
-    r = listen_on(&at, op->x > INT_MAX ? INT_MAX : (int)op->x, op->y & WEIR_DEV_SHARE_PORT);
+  case WEIR_DEV_LISTEN:
+    /* `weir_dev_operand_err` admitted a backlog of at least 1; the kernel caps a backlog at
+     * somaxconn, so one past INT_MAX is the same request. */
+    r = bind_on(op, op->x > INT_MAX ? INT_MAX : (int)op->x, op->y & WEIR_DEV_SHARE_PORT);
     break;
-  }
+  case WEIR_DEV_BIND:
+    r = bind_on(op, 0, op->x & WEIR_DEV_SHARE_PORT);
+    break;
   case WEIR_DEV_SHUTDOWN:
+    /* Linux refuses a socket of datagrams, which has no connection, and stops its reads all the
+     * same. */
+    if (sock_datagrams((int)op->fd) == 1) {
+      *val = ENOTCONN;
+      return -1;
+    }
     /* `how` is 0, 1 or 2 (`weir_dev_operand_err`), SHUT_RD, SHUT_WR and SHUT_RDWR. */
     r = shutdown((int)op->fd, (int)op->x);
     break;
   case WEIR_DEV_SOCKNAME: {
     int err = sock_name((int)op->fd, op->x, op->buf, op->len, val);
+    if (err) *val = err;
+    return err ? -1 : 1;
+  }
+  case WEIR_DEV_SET_OPTION:
+  case WEIR_DEV_GET_OPTION: {
+    int err = sock_option((int)op->fd, op->x, op->op == WEIR_DEV_SET_OPTION ? &op->y : NULL, val);
     if (err) *val = err;
     return err ? -1 : 1;
   }
@@ -2646,6 +2716,51 @@ static int connect_step(Entry *e, int64_t *val) {
   return 1;
 }
 
+/* SEND_TO: the datagram's length, or -1 and errno. */
+static ssize_t send_to(const WeirDevOp *op) {
+  SysAddr to, own;
+  socklen_t n = addr_sent(op->buf2, op->len2, &to), m = sizeof own;
+  ssize_t r = sendto((int)op->fd, op->buf, (size_t)op->len, MSG_NOSIGNAL, &to.any, n);
+  if (r >= 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return r;
+  /* A kernel says of an IPv4 address to an IPv6 socket that there is no way there, or EINVAL. */
+  int err = errno;
+  if (getsockname((int)op->fd, &own.any, &m) == 0 && own.any.sa_family != to.any.sa_family &&
+      (own.any.sa_family == AF_INET || own.any.sa_family == AF_INET6))
+    err = EAFNOSUPPORT;
+  errno = err;
+  return -1;
+}
+
+/* RECV_FROM: the datagram's own length, its sender's record in `buf2`, or -1 and errno. */
+static ssize_t recv_from(const WeirDevOp *op) {
+  SysAddr by;
+  WeirDevAddr a;
+#if defined(__linux__)
+  socklen_t n = sizeof by;
+  ssize_t r = recvfrom((int)op->fd, op->buf, (size_t)op->len, MSG_TRUNC, &by.any, &n);
+#else
+  /* Darwin tells that one was cut and not by how much; what it says of the next one before may be of
+   * another receiver's. */
+  int whole = 0;
+  socklen_t n = sizeof whole;
+  getsockopt((int)op->fd, SOL_SOCKET, SO_NREAD, &whole, &n);
+  struct iovec part = {op->buf, (size_t)op->len};
+  struct msghdr m = {.msg_name = &by, .msg_namelen = sizeof by, .msg_iov = &part, .msg_iovlen = 1};
+  ssize_t r = recvmsg((int)op->fd, &m, 0);
+  n = m.msg_namelen;
+  if (r >= 0 && (m.msg_flags & MSG_TRUNC)) r = whole > r ? whole : r + 1;
+#endif
+  if (r < 0) return -1;
+  /* A connection's bytes have no sender. */
+  int err = n == 0 ? EINVAL : addr_of_sys(&by, &a);
+  if (err) {
+    errno = err;
+    return -1;
+  }
+  weir_dev_addr_write(op->buf2, op->len2, &a);
+  return r;
+}
+
 /* One attempt at any op except TIMEOUT. Returns 1 done (*val the result), -1 failed (*val errno),
  * 0 would block (e->wait the RD_ events to wait for, e->fd the fd). */
 static int step(Entry *e, int64_t *val) {
@@ -2674,6 +2789,14 @@ static int step(Entry *e, int64_t *val) {
       break;
     case WEIR_DEV_ACCEPT:
       n = dev_accept(fd);
+      need = RD_IN;
+      break;
+    case WEIR_DEV_SEND_TO:
+      n = send_to(op);
+      need = RD_OUT;
+      break;
+    case WEIR_DEV_RECV_FROM:
+      n = recv_from(op);
       need = RD_IN;
       break;
     case WEIR_DEV_POLL: {
@@ -2713,8 +2836,8 @@ static int step(Entry *e, int64_t *val) {
 }
 
 static int is_sync(int64_t op) {
-  return op == WEIR_DEV_CLOSE || op == WEIR_DEV_LISTEN || op == WEIR_DEV_SHUTDOWN ||
-         op == WEIR_DEV_SOCKNAME;
+  return op == WEIR_DEV_CLOSE || op == WEIR_DEV_LISTEN || op == WEIR_DEV_BIND || op == WEIR_DEV_SHUTDOWN ||
+         op == WEIR_DEV_SOCKNAME || op == WEIR_DEV_SET_OPTION || op == WEIR_DEV_GET_OPTION;
 }
 
 /* TIMEOUT, and PARK_TIMEOUT's timer, which rt.c completes `true` when a wake came first. */
@@ -2934,9 +3057,9 @@ static void ep_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
   t.kind = K_STEP;
   t.fd = (int)op->fd;
   int64_t val = 0;
-  uint32_t need = op->op == WEIR_DEV_SEND                                ? (uint32_t)RD_OUT
-                  : op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_ACCEPT ? (uint32_t)RD_IN
-                                                                         : 0;
+  uint32_t need = 0;
+  if (op->op == WEIR_DEV_SEND || op->op == WEIR_DEV_SEND_TO) need = RD_OUT;
+  if (op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_RECV_FROM || op->op == WEIR_DEV_ACCEPT) need = RD_IN;
   int r;
   int missing = need && watch_missing(w, t.fd, need);
   if (missing) {
@@ -3188,6 +3311,19 @@ static void uring_complete(Worker *w, uint64_t key, int32_t res) {
   if (res == -ECANCELED && e->timed && !e->asked) {
     /* Its deadline, not a request: the timeout and a cancel both come as ECANCELED. */
     ok = step_last(e, &val) == 1;
+  } else if (e->kind == K_UPOLL && res >= 0) {
+    int r = step(e, &val);
+    if (r == 0 && !e->asked) {
+      /* Another op took what there was. It waits on, by the next reap (`uring_poll_again`). */
+      e->fnext = w->u.again;
+      w->u.again = e;
+      return;
+    }
+    ok = r == 1;
+    if (r == 0) val = ECANCELED;
+  } else if (e->kind == K_UPOLL) {
+    ok = 0;
+    val = -res;
   } else if (e->kind == K_UOP) {
     ok = res >= 0;
     val = res >= 0 ? res : -res;
@@ -3334,6 +3470,49 @@ static void uring_connect(Worker *w, uint64_t key, const WeirDevOp *op) {
   uring_commit_until(w, e, s, weir_dev_until(op->op, op->x, op->y));
 }
 
+/* Has the ring tell when the fd of `e`, a K_UPOLL, has the events it waits for. */
+static void uring_poll(Worker *w, Entry *e) {
+  struct io_uring_sqe *s = sqe_get(w);
+  s->opcode = IORING_OP_POLL_ADD;
+  s->fd = e->fd;
+  s->poll32_events = e->wait;
+  s->user_data = e->key;
+  uring_commit_until(w, e, s, weir_dev_until(e->op.op, e->op.x, e->op.y));
+}
+
+/* The same for each that `uring_complete` found nothing for; one asked to cancel meanwhile ends. */
+static void uring_poll_again(Worker *w) {
+  while (w->u.again) {
+    Entry *e = w->u.again;
+    w->u.again = e->fnext;
+    if (e->asked) {
+      uint64_t key = e->key;
+      retire(w, e);
+      cq_push(w, key, 0, ECANCELED);
+    } else {
+      uring_poll(w, e);
+    }
+  }
+}
+
+/* SEND_TO and RECV_FROM: tried at once, and again when the fd is ready. */
+static void uring_datagram(Worker *w, uint64_t key, const WeirDevOp *op) {
+  Entry *e = entry_alloc(w);
+  e->key = key;
+  e->op = *op;
+  e->kind = K_UPOLL;
+  e->fd = (int)op->fd;
+  int64_t val = 0;
+  int r = step(e, &val);
+  if (r != 0) {
+    entry_free(w, e);
+    cq_push(w, key, r == 1, val);
+    return;
+  }
+  hash_insert(w, e);
+  uring_poll(w, e);
+}
+
 static void uring_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
   if (is_sync(op->op)) {
     /* A sync op (close above all) must not run ahead of earlier ops on the same fd: enter them. */
@@ -3347,6 +3526,10 @@ static void uring_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
   }
   if (op->op == WEIR_DEV_CONNECT) {
     uring_connect(w, key, op);
+    return;
+  }
+  if (op->op == WEIR_DEV_SEND_TO || op->op == WEIR_DEV_RECV_FROM) {
+    uring_datagram(w, key, op);
     return;
   }
   /* pread and pwrite fail ESPIPE on an fd that cannot seek (a socket, pipe or FIFO), where
@@ -3446,6 +3629,7 @@ static int uring_reap(Worker *w, WeirDevCqe *out, int max, int64_t until) {
   if (!w->wake_armed) uring_arm_wake(w);
   if (until && until != INT64_MAX) uring_arm_deadline(w, until);
   uring_drain(w);
+  uring_poll_again(w);
   pool_drain(w);
   int n = cq_drain(w, out, max);
   for (;;) {
@@ -3455,6 +3639,7 @@ static int uring_reap(Worker *w, WeirDevCqe *out, int max, int64_t until) {
     unsigned min = until && n == 0 && !w->woke && !overflow ? 1 : 0;
     uring_submit_pending(w, min, IORING_ENTER_GETEVENTS);
     uring_drain(w);
+    uring_poll_again(w);
     pool_drain(w);
     n += cq_drain(w, out + n, max - n);
     if (!until || n > 0 || w->woke) break;
@@ -3567,7 +3752,7 @@ void weir_dev_submit(int worker, uint64_t key, const WeirDevOp *op) {
     cq_push(w, key, 0, EINVAL);
     return;
   }
-  err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+  err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len, op->buf2, op->len2);
   if (err) {
     cq_push(w, key, 0, err);
     return;
@@ -3686,7 +3871,7 @@ static int poll_until(struct pollfd *p, nfds_t n, int64_t until) {
 }
 
 int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len, op->buf2, op->len2);
   if (err) {
     *val = err;
     return 0;
@@ -3737,7 +3922,7 @@ void weir_dev_cancel_fd_signal(int fd) { wake_post(fd); }
 void weir_dev_cancel_fd_close(int fd) { wake_close(fd); }
 
 int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len, op->buf2, op->len2);
   if (err) {
     *val = err;
     return 0;
@@ -3781,7 +3966,7 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
 }
 
 int weir_dev_try(const WeirDevOp *op, int64_t *val) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len, op->buf2, op->len2);
   if (err) {
     *val = err;
     return -1;
@@ -3798,6 +3983,12 @@ int weir_dev_try(const WeirDevOp *op, int64_t *val) {
       break;
     case WEIR_DEV_ACCEPT:
       n = dev_accept(fd); /* every listener is non-blocking */
+      break;
+    case WEIR_DEV_SEND_TO:
+      n = send_to(op);
+      break;
+    case WEIR_DEV_RECV_FROM:
+      n = recv_from(op);
       break;
     default:
       *val = EINVAL;

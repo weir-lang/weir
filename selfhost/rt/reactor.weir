@@ -10,7 +10,7 @@ use rt::epoll::{Epoll, Poller};
 use rt::futex::{Futex};
 use rt::net::{Bells, FileOps, IN, Sockets, answered, attempt, last};
 use rt::op::{Answer, Completion, EAGAIN, EALREADY, EINTR, EINVAL, EMFILE, ENFILE, ENOMEM, ENOSYS};
-use rt::op::{ACCEPT, CLOSE, EPERM, Flight, Landed, Op, READ_AT, RECV, Request, SEND, STATAT};
+use rt::op::{ACCEPT, CLOSE, EPERM, Flight, Landed, Op, READ_AT, RECV, RECV_FROM, Request, SEND, SEND_TO, STATAT};
 use rt::op::{WRITE_AT, is_file};
 use rt::pool::{Crew, here, post, started};
 use rt::sys::{At, Heap, bytes, halt};
@@ -462,10 +462,17 @@ export "C" fn weir_dev_cancel_fd_close(fd: i32) with Sockets {
     Sockets.close(fd);
 }
 
-// Tries a RECV, SEND or ACCEPT once, whatever its deadline: 1 done, -1 failed, 0 where it would wait.
-export "C" fn weir_dev_try(op: &Op, val: &mut i64) -> i32 with Sockets {
+// Tries a socket's op once, whatever its deadline: 1 done, -1 failed, 0 where it would wait.
+export "C" fn weir_dev_try(op: &Op, val: &mut i64) -> i32 with FileOps, Sockets {
     let (fd, lent) = (op.descriptor(), op.lent());
-    if let Err(e) = Request::read(op) { return given(Answer::failed(e), val) -% 1 };
+    let r = match Request::read(op) {
+        Ok(r) => r,
+        Err(e) => return given(Answer::failed(e), val) -% 1,
+    };
+    if op.code is SEND_TO | RECV_FROM {
+        let Ended(a) = attempt(&mut r) else { return 0 };
+        return if a.give(val) { 1 } else { -1 }
+    };
     loop {
         let r = match op.code {
             RECV => recv(fd, lent),

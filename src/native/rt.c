@@ -5338,7 +5338,7 @@ static int64_t pending_fd(const WeirPending *p) {
 // halves, up to its backlog, and `accept` pops the oldest. A file or directory descriptor names a
 // node of the simulated file tree below. An op's access happens at its completion: its reap, or
 // its `sys_run`.
-enum { DESC_CLOSED, DESC_LISTENER, DESC_CONN, DESC_FILE, DESC_DIR };
+enum { DESC_CLOSED, DESC_LISTENER, DESC_CONN, DESC_UDP, DESC_FILE, DESC_DIR };
 
 // A byte buffer: a connection's inbox (drained from the front) or a file's bytes.
 typedef struct WeirBytes {
@@ -5346,9 +5346,15 @@ typedef struct WeirBytes {
     size_t len, cap;
 } WeirBytes;
 
+// A datagram that reached a socket and nobody received yet.
+typedef struct WeirDatagram {
+    WeirDevAddr from;
+    WeirBytes data;
+} WeirDatagram;
+
 typedef struct WeirDesc {
     int64_t kind;
-    WeirDevAddr addr;      // a listener's or connection's own address
+    WeirDevAddr addr;      // a socket's own address
     int64_t backlog;       // the most server halves a listener queues
     int64_t *pend;         // a listener's queued server halves, oldest first
     int64_t npend, pendcap;
@@ -5363,8 +5369,11 @@ typedef struct WeirDesc {
     int err;
     int dialed;            // a connection's end CONNECT made: it holds its port against a LISTEN
     int stopped;           // a listener a read shutdown stopped: it takes no connection
-    int shares;            // a listener made with WEIR_DEV_SHARE_PORT
-    int64_t reached;       // how many connections reached a listener
+    int shares;            // a listener or UDP socket made with WEIR_DEV_SHARE_PORT
+    int64_t reached;       // how many connections or datagrams reached it
+    WeirDatagram *grams;   // a UDP socket's datagrams, oldest first
+    int64_t ngrams, gramcap;
+    int64_t options[6];    // a socket's options by their numbers, kept and answered with no effect
     WeirBytes data;        // a connection's inbox
     int64_t node;          // a file's or directory's node of the simulated tree
     int read, write;       // the access a file was opened for
@@ -5416,12 +5425,17 @@ void weir_rt_sim_entropy(uint8_t *b, uint64_t n) {
     sim_entropy_at += n;
 }
 
+// The bytes a socket's buffers are said to have until an option says otherwise.
+#define SIM_BUFFER 65536
+
 static int64_t desc_new(int64_t kind) {
     if (ndescs == descs_cap) {
         descs_cap = descs_cap ? descs_cap * 2 : 8;
         descs = (WeirDesc *)raw_grow(descs, (size_t)descs_cap, sizeof(WeirDesc));
     }
     descs[ndescs] = (WeirDesc){.kind = kind, .label = -1};
+    descs[ndescs].options[WEIR_DEV_OPTION_RECV_BUFFER] = SIM_BUFFER;
+    descs[ndescs].options[WEIR_DEV_OPTION_SEND_BUFFER] = SIM_BUFFER;
     return 3 + ndescs++;
 }
 
@@ -5503,7 +5517,8 @@ static int64_t dev_run_unlocked(const WeirPending *p, int64_t *val) {
 }
 
 // Decision 576: in-flight entry `i` of `t`, submitted by a thread that could not attach a worker
-// (`dev_me` gave `err`). LISTEN, CLOSE, SHUTDOWN and SOCKNAME act inside a worker's submit too and
+// (`dev_me` gave `err`). LISTEN, BIND, CLOSE, SHUTDOWN, SOCKNAME and the options act inside a worker's
+// submit too and
 // a file op is a blocking call on the file pool (decision 4134), so each runs here as a blocking
 // call with its own result. A timer, a sleep's or a timed park's, does not run here: a cancel or a
 // wake may end it first, by a task this thread may be the one to run, so it is listed with its
@@ -5531,8 +5546,9 @@ static void dev_submit_unattached(WeirSlotsRt *rt, int64_t i, const WeirPending 
         next_notify(rt, NULL, NULL, CHOICE_QUIET); // and one napping in `slot_reap` (`reap_nap`)
         return;
     }
-    if (p->op == WEIR_DEV_LISTEN || p->op == WEIR_DEV_CLOSE || p->op == WEIR_DEV_SHUTDOWN ||
-        p->op == WEIR_DEV_SOCKNAME || weir_dev_file_op(p->op)) {
+    if (p->op == WEIR_DEV_LISTEN || p->op == WEIR_DEV_BIND || p->op == WEIR_DEV_CLOSE ||
+        p->op == WEIR_DEV_SHUTDOWN || p->op == WEIR_DEV_SOCKNAME || p->op == WEIR_DEV_SET_OPTION ||
+        p->op == WEIR_DEV_GET_OPTION || weir_dev_file_op(p->op)) {
         ok = dev_run_unlocked(p, &val);
     }
     slot_ready(rt, i, slot_finish(rt, i, ok, val));
@@ -5574,15 +5590,15 @@ static int addr_serves(const WeirDesc *d, const WeirDevAddr *to) {
     return weir_dev_addr_any(&d->addr) && addr_loopback(to);
 }
 
-// The open listener a connect to `to` (`addr_reached`) reaches, as its fd, 0 when none. Of those that
-// serve it best and no read shutdown stopped, more than one where they share the port
-// (WEIR_DEV_SHARE_PORT), it is the one the fewest reached, the oldest of equals; the kernel spreads
-// connections over them by a hash.
-static int64_t listener_serving(const WeirDevAddr *to) {
+// The open socket of `kind`, DESC_LISTENER or DESC_UDP, that a connect or a datagram to `to`
+// (`addr_reached`) reaches, as its fd, 0 when none. Of those that serve it best and no read shutdown
+// stopped, more than one where they share the port (WEIR_DEV_SHARE_PORT), it is the one the fewest
+// reached, the oldest of equals; the kernel spreads what comes over them by a hash.
+static int64_t socket_serving(const WeirDevAddr *to, int64_t kind) {
     int64_t at = -1;
     int best = 0;
     for (int64_t i = 0; i < ndescs; i++) {
-        if (descs[i].kind != DESC_LISTENER || descs[i].stopped) continue;
+        if (descs[i].kind != kind || descs[i].stopped) continue;
         int s = addr_serves(&descs[i], to);
         if (s > best || (s && s == best && descs[i].reached < descs[at].reached)) {
             at = i;
@@ -5606,14 +5622,24 @@ static int listener_beside(const WeirDevAddr *addr, int shares) {
     return 0;
 }
 
-// The lowest port from 32768 no listener and no connection holds (the interpreter's `free_port`,
-// systems.md §27.7): what a LISTEN on port 0 binds and a CONNECT's own end takes. 0 when every
-// one is taken.
-static uint16_t sim_free_port(void) {
+// The same for a UDP socket on `addr`, whose ports are no listener's.
+static int udp_beside(const WeirDevAddr *addr, int shares) {
+    for (int64_t i = 0; i < ndescs; i++) {
+        if (descs[i].kind != DESC_UDP || (shares && descs[i].shares)) continue;
+        if (addr_overlaps(&descs[i].addr, addr)) return 1;
+    }
+    return 0;
+}
+
+// The lowest port from 32768 no listener and no connection holds, or with `udp` no UDP socket (the
+// interpreter's `free_port`, systems.md §27.7): what a LISTEN or BIND on port 0 binds and a
+// CONNECT's own end takes. 0 when every one is taken.
+static uint16_t sim_free_port(int udp) {
     for (uint32_t port = 32768; port <= 65535; port++) {
         int used = 0;
         for (int64_t i = 0; i < ndescs && !used; i++)
-            used = (descs[i].kind == DESC_LISTENER || descs[i].kind == DESC_CONN) &&
+            used = (udp ? descs[i].kind == DESC_UDP
+                        : descs[i].kind == DESC_LISTENER || descs[i].kind == DESC_CONN) &&
                    descs[i].addr.port == port;
         if (!used) return (uint16_t)port;
     }
@@ -6595,6 +6621,10 @@ void weir_rt_sim_close(int64_t fd) {
         if (peer && peer->kind == DESC_CONN) peer->peer_closed = 1;
     } else if (kind == DESC_LISTENER) {
         while (d->npend > 0) weir_rt_sim_close(backlog_pop(d));
+    } else if (kind == DESC_UDP) {
+        for (int64_t i = 0; i < d->ngrams; i++) bytes_free(&d->grams[i].data);
+        free(d->grams);
+        d->grams = NULL;
     } else if (kind == DESC_FILE) {
         SimNode *x = &fs_nodes[d->node];
         // A close of a file written through since its last sync syncs it first (decision 4508).
@@ -6638,6 +6668,11 @@ static int sim_receives(const WeirDesc *c) {
     return c->data.len > 0 || c->peer_closed || c->peer_done || c->shut_read || c->reset;
 }
 
+// Whether an operand of `p` is outside its op's domain, on every device alike: 0 or the errno.
+static int sim_operand_err(const WeirPending *p) {
+    return weir_dev_operand_err(p->op, p->x, p->y, p->b, (uint64_t)p->len, p->b2, (uint64_t)p->len2);
+}
+
 // Which of the events `mask` descriptor `d` has now, or an error or a hang-up, which a poll answers
 // unasked (the interpreter's `polled`; Linux's `tcp_poll` and `inet_csk_listen_poll`): nothing here
 // is ever full, so a connection always takes output.
@@ -6649,6 +6684,8 @@ static int64_t sim_polled(const WeirDesc *d, int64_t mask) {
         int ended = d->reset || (d->shut_write && (d->shut_read || d->peer_closed || d->peer_done));
         has = WEIR_DEV_POLLOUT | (sim_receives(d) ? WEIR_DEV_POLLIN : 0) |
               (ended ? WEIR_DEV_POLLHUP : 0) | (d->err ? WEIR_DEV_POLLERR : 0);
+    } else if (d->kind == DESC_UDP) {
+        has = WEIR_DEV_POLLOUT | (d->ngrams ? WEIR_DEV_POLLIN : 0);
     }
     return has & (mask | WEIR_DEV_POLL_UNASKED);
 }
@@ -6667,9 +6704,13 @@ uint8_t weir_rt_sim_enabled(const WeirPending *p) {
         const WeirDesc *c = desc_open(pending_fd(p));
         return !c || c->kind != DESC_CONN || sim_receives(c);
     }
+    case WEIR_DEV_RECV_FROM: {
+        const WeirDesc *s = desc_open(pending_fd(p));
+        return !s || s->kind != DESC_UDP || s->ngrams > 0 || sim_operand_err(p);
+    }
     case WEIR_DEV_POLL: {
         const WeirDesc *d = desc_open(pending_fd(p));
-        return !d || weir_dev_operand_err(p->op, p->x, p->y, NULL, 0) || sim_polled(d, p->x);
+        return !d || sim_operand_err(p) || sim_polled(d, p->x);
     }
     default:
         return 1;
@@ -6689,12 +6730,73 @@ static WeirCompletion res_of(int err, int64_t v) {
     return err ? res_err(err) : res_ok(v);
 }
 
+// Queues the `len` bytes at `b`, sent from `from`, at place `at` of UDP socket `d`'s datagrams.
+static void datagram_put(WeirDesc *d, int64_t at, const WeirDevAddr *from, const void *b, size_t len) {
+    if (d->ngrams == d->gramcap) {
+        d->gramcap = d->gramcap ? d->gramcap * 2 : 8;
+        d->grams = (WeirDatagram *)raw_grow(d->grams, (size_t)d->gramcap, sizeof(WeirDatagram));
+    }
+    memmove(d->grams + at + 1, d->grams + at, (size_t)(d->ngrams - at) * sizeof(WeirDatagram));
+    d->ngrams++;
+    d->grams[at] = (WeirDatagram){.from = *from};
+    bytes_grow(&d->grams[at].data, len);
+    if (len) memcpy(d->grams[at].data.p, b, len);
+}
+
+// Why `d`, no UDP socket, sends and receives no datagram.
+static int not_udp(const WeirDesc *d) {
+    return d->kind == DESC_LISTENER || d->kind == DESC_CONN ? EINVAL : ENOTSOCK;
+}
+
+// SEND_TO: the datagram joins the queue of the UDP socket its address reaches, or nobody's: it is
+// sent all the same. `slot_short_at` misplaces it by its draw `r` (R-Device clause 12), `p->y` then
+// `1 + r mod 3`: 1 lost, 2 twice, 3 before what is queued.
+static WeirCompletion sim_send_to(const WeirPending *p) {
+    const WeirDesc *d = desc_of(pending_fd(p));
+    if (d->kind != DESC_UDP) return res_err(not_udp(d));
+    WeirDevAddr to, from = d->addr;
+    weir_dev_addr_read(p->b2, (uint64_t)p->len2, &to);
+    if (to.family != from.family) return res_err(EAFNOSUPPORT);
+    // The most a packet of the family has room for.
+    if (p->len > (to.family == WEIR_DEV_ADDR_IPV6 ? 65527 : 65507)) return res_err(EMSGSIZE);
+    static const uint8_t all[4] = {255, 255, 255, 255};
+    if (to.family == WEIR_DEV_ADDR_IPV4 && !memcmp(to.ip, all, 4) &&
+        !d->options[WEIR_DEV_OPTION_BROADCAST])
+        return res_err(EACCES);
+    if (weir_dev_addr_any(&from)) from = weir_dev_addr_loopback(from.family, from.port);
+    to = addr_reached(to);
+    int64_t at = socket_serving(&to, DESC_UDP);
+    if (at && p->y != 1) {
+        WeirDesc *q = &descs[at - 3];
+        q->reached++;
+        datagram_put(q, p->y == 3 ? 0 : q->ngrams, &from, p->b, (size_t)p->len);
+        if (p->y == 2) datagram_put(q, q->ngrams, &from, p->b, (size_t)p->len);
+    }
+    return res_ok(p->len);
+}
+
+// RECV_FROM: the oldest datagram, what the buffer takes of it, and its sender's record; its own
+// length.
+static WeirCompletion sim_recv_from(const WeirPending *p) {
+    WeirDesc *d = desc_of(pending_fd(p));
+    if (d->kind != DESC_UDP) return res_err(not_udp(d));
+    WeirDatagram g = d->grams[0];
+    d->ngrams--;
+    memmove(d->grams, d->grams + 1, (size_t)d->ngrams * sizeof(WeirDatagram));
+    size_t n = g.data.len < (size_t)p->len ? g.data.len : (size_t)p->len;
+    if (n) memcpy((void *)p->b, g.data.p, n);
+    weir_dev_addr_write((void *)p->b2, (uint64_t)p->len2, &g.from);
+    int64_t whole = (int64_t)g.data.len;
+    bytes_free(&g.data);
+    return res_ok(whole);
+}
+
 // The completion of `p`, which `weir_rt_sim_enabled` admits: the interpreter's `device_io` without
 // faults. Counts are full: a recv or send moves all it can, a file access its whole range. An
 // operand outside the device's domain (`weir_dev_operand_err`) fails EINVAL, as on the real
 // backends.
 static WeirCompletion device_complete(const WeirPending *p) {
-    int bad = weir_dev_operand_err(p->op, p->x, p->y, p->b, (uint64_t)p->len);
+    int bad = sim_operand_err(p);
     if (bad) return res_err(bad);
     int64_t v = 0;
     switch (p->op) {
@@ -6708,7 +6810,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
     case WEIR_DEV_LISTEN: {
         WeirDevAddr addr;
         weir_dev_addr_read(p->b, (uint64_t)p->len, &addr);
-        if (!addr.port && !(addr.port = sim_free_port())) return res_err(EADDRINUSE);
+        if (!addr.port && !(addr.port = sim_free_port(0))) return res_err(EADDRINUSE);
         int shares = (int)(p->y & WEIR_DEV_SHARE_PORT);
         if (listener_beside(&addr, shares)) return res_err(EADDRINUSE);
         int64_t fd = desc_new(DESC_LISTENER);
@@ -6717,13 +6819,28 @@ static WeirCompletion device_complete(const WeirPending *p) {
         desc_of(fd)->shares = shares;
         return res_ok(fd);
     }
+    case WEIR_DEV_BIND: {
+        WeirDevAddr addr;
+        weir_dev_addr_read(p->b, (uint64_t)p->len, &addr);
+        if (!addr.port && !(addr.port = sim_free_port(1))) return res_err(EADDRINUSE);
+        int shares = (int)(p->x & WEIR_DEV_SHARE_PORT);
+        if (udp_beside(&addr, shares)) return res_err(EADDRINUSE);
+        int64_t fd = desc_new(DESC_UDP);
+        desc_of(fd)->addr = addr;
+        desc_of(fd)->shares = shares;
+        return res_ok(fd);
+    }
+    case WEIR_DEV_SEND_TO:
+        return sim_send_to(p);
+    case WEIR_DEV_RECV_FROM:
+        return sim_recv_from(p);
     case WEIR_DEV_CONNECT: {
         WeirDevAddr to;
         weir_dev_addr_read(p->b, (uint64_t)p->len, &to);
         to = addr_reached(to);
-        int64_t lfd = listener_serving(&to);
+        int64_t lfd = socket_serving(&to, DESC_LISTENER);
         if (!lfd || descs[lfd - 3].npend >= descs[lfd - 3].backlog) return res_err(ECONNREFUSED);
-        uint16_t port = sim_free_port();
+        uint16_t port = sim_free_port(0);
         if (!port) return res_err(EADDRNOTAVAIL);
         // Each end's own address: the client's a fresh port on loopback, the server's the address
         // it was reached at.
@@ -6734,6 +6851,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
         descs[c - 3].addr = weir_dev_addr_loopback(to.family, port);
         descs[c - 3].dialed = 1;
         descs[s - 3].addr = to;
+        memcpy(descs[s - 3].options, descs[lfd - 3].options, sizeof descs[s - 3].options);
         backlog_push(&descs[lfd - 3], s);
         descs[lfd - 3].reached++;
         descs[s - 3].label = descs[lfd - 3].label;
@@ -6845,6 +6963,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
             }
             return res_ok(0);
         }
+        if (c->kind == DESC_UDP) return res_err(ENOTCONN);
         if (c->kind != DESC_CONN) return res_err(ENOTSOCK);
         if (conn_gone(c)) return res_err(ENOTCONN);
         if (p->x != 1) c->shut_read = 1;
@@ -6855,12 +6974,21 @@ static WeirCompletion device_complete(const WeirPending *p) {
         }
         return res_ok(0);
     }
+    case WEIR_DEV_SET_OPTION:
+    case WEIR_DEV_GET_OPTION: {
+        WeirDesc *c = desc_of(pending_fd(p));
+        if (c->kind != DESC_LISTENER && c->kind != DESC_CONN && c->kind != DESC_UDP) return res_err(ENOTSOCK);
+        if (!weir_dev_option_has(p->x, c->kind == DESC_UDP)) return res_err(EOPNOTSUPP);
+        if (p->op == WEIR_DEV_GET_OPTION) return res_ok(c->options[p->x]);
+        c->options[p->x] = p->y;
+        return res_ok(0);
+    }
     case WEIR_DEV_SOCKNAME: {
         // `peer` 0 or 1 (`weir_dev_operand_err`); the peer's address once the connection is gone,
         // or a listener's, is ENOTCONN, as getpeername(2) answers.
         const WeirDesc *c = desc_of(pending_fd(p));
-        if (c->kind != DESC_LISTENER && c->kind != DESC_CONN) return res_err(ENOTSOCK);
-        if (p->x && (c->kind == DESC_LISTENER || conn_gone(c))) return res_err(ENOTCONN);
+        if (c->kind != DESC_LISTENER && c->kind != DESC_CONN && c->kind != DESC_UDP) return res_err(ENOTSOCK);
+        if (p->x && (c->kind != DESC_CONN || conn_gone(c))) return res_err(ENOTCONN);
         const WeirDevAddr *a = p->x ? &descs[c->peer - 3].addr : &c->addr;
         return res_of(weir_dev_addr_write((void *)p->b, (uint64_t)p->len, a), (int64_t)weir_dev_addr_len(a));
     }
@@ -6921,12 +7049,19 @@ int64_t weir_rt_sim_peer_label(const WeirPending *p) {
         const WeirDesc *q = c && c->kind == DESC_CONN && !c->peer_closed ? desc_open(c->peer) : NULL;
         return q ? q->label : -1;
     }
-    if (p->op == WEIR_DEV_CONNECT && !weir_dev_operand_err(p->op, p->x, p->y, p->b, (uint64_t)p->len)) {
+    if (p->op == WEIR_DEV_CONNECT && !sim_operand_err(p)) {
         WeirDevAddr to;
         weir_dev_addr_read(p->b, (uint64_t)p->len, &to);
         to = addr_reached(to);
-        int64_t lfd = listener_serving(&to);
+        int64_t lfd = socket_serving(&to, DESC_LISTENER);
         if (lfd) return descs[lfd - 3].label;
+    }
+    if (p->op == WEIR_DEV_SEND_TO && !sim_operand_err(p)) {
+        WeirDevAddr to;
+        weir_dev_addr_read(p->b2, (uint64_t)p->len2, &to);
+        to = addr_reached(to);
+        int64_t fd = socket_serving(&to, DESC_UDP);
+        if (fd) return descs[fd - 3].label;
     }
     return -1;
 }
@@ -7164,6 +7299,8 @@ static int dev_faultable(int64_t op) {
     case WEIR_DEV_WRITE_AT:
     case WEIR_DEV_CONNECT:
     case WEIR_DEV_POLL:
+    case WEIR_DEV_SEND_TO:
+    case WEIR_DEV_RECV_FROM:
         return 1;
     default:
         return 0;
@@ -7174,7 +7311,7 @@ static int dev_faultable(int64_t op) {
 // The bytes byte op `p` would move if it completed now and succeeded, or -1 when it is no byte op
 // or would fail (its errors then take precedence, as in the interpreter's `device_io`).
 int64_t weir_rt_sim_full(const WeirPending *p) {
-    if (weir_dev_operand_err(p->op, p->x, p->y, p->b, (uint64_t)p->len)) return -1;
+    if (sim_operand_err(p)) return -1;
     switch (p->op) {
     case WEIR_DEV_RECV: {
         const WeirDesc *c = desc_open(pending_fd(p));
@@ -7240,7 +7377,11 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
         if (s->pend.op == WEIR_DEV_TIMEOUT) weir_rt_sim_clock_to(s->pend.y);
         // What the op leaves unsynced is in its process's cache (R-Device clause 13).
         int64_t by = label_of(rt, s->cont, 0);
-        if (finish == FINISH_SHORT && (full = weir_rt_sim_full(&s->pend)) > 1) {
+        if (finish == FINISH_SHORT && s->pend.op == WEIR_DEV_SEND_TO) {
+            WeirPending q = s->pend;
+            q.y = 1 + (x % 3 + 3) % 3;
+            weir_rt_sim_complete(&q, by, &s->done);
+        } else if (finish == FINISH_SHORT && (full = weir_rt_sim_full(&s->pend)) > 1) {
             WeirPending q = s->pend;
             int64_t m = x % (full - 1);
             q.len = 1 + (m < 0 ? m + (full - 1) : m);
@@ -7253,7 +7394,7 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
     // A descriptor a `Loopback` completion makes carries its label (R-Device clause 14).
     int64_t op = s->pend.op;
     if (__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && !s->done.cancelled && s->done.tag == 0 &&
-        (op == WEIR_DEV_LISTEN || op == WEIR_DEV_CONNECT || op == WEIR_DEV_ACCEPT)) {
+        (op == WEIR_DEV_LISTEN || op == WEIR_DEV_CONNECT || op == WEIR_DEV_ACCEPT || op == WEIR_DEV_BIND)) {
         weir_rt_sim_label(s->done.val, label_of(rt, k, 0));
     }
     slot_set(s, tag_gen(slot_tag(s)), SLOT_DONE);
@@ -7540,15 +7681,15 @@ int64_t weir_rt_slot_fail_at(WeirSlots *t, int64_t n, int64_t e) {
 }
 
 // `slot_short_at[lb](self.s, n, r)`: completes it moving `1 + r mod (m - 1)` of the `m > 1` bytes a
-// byte op would move, else as `slot_reap_at`.
+// byte op would move, misplaces a datagram (`sim_send_to`), else as `slot_reap_at`.
 int64_t weir_rt_slot_short_at(WeirSlots *t, int64_t n, int64_t r) {
     return slot_finish_at(t, n, FINISH_SHORT, r);
 }
 
 // `slot_bytes_at[lb](self.s, n)` (R-Device clause 12): of the `n`th entry `slot_enabled` counts,
 // -1 when its op's kind has no fault (R-Device clause 9) or there is none; else the bytes a
-// `recv` or `send` would move whole now (`device_full`), 0 for any other op or one that would
-// fail first.
+// `recv` or `send` would move whole now (`device_full`), -2 for a datagram sent, 0 for any other op
+// or one that would fail first.
 int64_t weir_rt_slot_bytes_at(WeirSlots *t, int64_t n) {
     WeirSlotsRt *rt = rt_of(t);
     rt_enter();
@@ -7559,7 +7700,11 @@ int64_t weir_rt_slot_bytes_at(WeirSlots *t, int64_t n) {
         if (n-- > 0) continue;
         // A file op's faults are a disk's (systems.md §21.14): no network fault applies.
         int64_t op = s->pend.op;
-        if (dev_faultable(op) && op != WEIR_DEV_READ_AT && op != WEIR_DEV_WRITE_AT) {
+        // A datagram goes whole, and a world misplaces it instead.
+        if (op == WEIR_DEV_SEND_TO) {
+            r = -2;
+        } else if (dev_faultable(op) && op != WEIR_DEV_READ_AT && op != WEIR_DEV_WRITE_AT &&
+                   op != WEIR_DEV_RECV_FROM) {
             int64_t full = op == WEIR_DEV_RECV || op == WEIR_DEV_SEND ? weir_rt_sim_full(&s->pend) : 0;
             r = full < 0 ? 0 : full;
         }

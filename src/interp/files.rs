@@ -1159,7 +1159,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 .map_err(|e| errno(&e))
                 .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)),
             Desc::Dir { .. } | Desc::HostDir(_) => Err(EISDIR),
-            Desc::Listener(_) | Desc::Conn(_) => Err(ESPIPE),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => Err(ESPIPE),
             Desc::Closed => return ill("a size of a closed descriptor"),
         };
         Ok(n.map(bytes::usize_val))

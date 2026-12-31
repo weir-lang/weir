@@ -10,7 +10,7 @@ use rt::due::{applied};
 use rt::flags::{at_once, in_par, is_real};
 use rt::futex::{Futex};
 use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, ETIMEDOUT, Host, LISTEN, PARK_TIMEOUT, POLL};
-use rt::host::{READ_AT, RECV, RECV_FROM, SEND, SEND_TO, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT};
+use rt::host::{BIND, GET_OPTION, READ_AT, RECV, RECV_FROM, SEND, SEND_TO, SET_OPTION, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT};
 use rt::host::{Working, is_timer};
 use rt::op::{is_file};
 use rt::label::{label_of};
@@ -433,7 +433,7 @@ pub enum How: forget copy {
 
 // Whether a fault can befall op `op`.
 pub fn is_faultable(op: i64) -> Bool {
-    op is RECV | SEND | ACCEPT | READ_AT | WRITE_AT | CONNECT | POLL
+    op is RECV | SEND | ACCEPT | READ_AT | WRITE_AT | CONNECT | POLL | SEND_TO | RECV_FROM
 }
 
 // Completes op `i`, off the list. Under the runtime's lock.
@@ -456,7 +456,7 @@ pub fn complete(t: At<Table>, i: usize, how: How) with Working {
         run_simulated(t, at, how)
     };
     if loopback && s.done.cancelled == 0 && s.done.tag == 0 {
-        if op is LISTEN | CONNECT | ACCEPT { sim_label(s.done.val, label_of(t, s.cont)) }
+        if op is LISTEN | CONNECT | ACCEPT | BIND { sim_label(s.done.val, label_of(t, s.cont)) }
     };
     s.set(s.seen().gen(), DONE);
     ready(t, s.cont, (i +% 1).wrap());
@@ -490,7 +490,9 @@ fn run_simulated(t: At<Table>, at: At<Slot>, how: How) with Host {
     // What it leaves unsynced is of its process.
     let by = label_of(t, s.cont);
     let whole = s.pend.len;
-    if let How::Short(draw) = how {
+    if let How::Short(draw) = how && s.pend.op == SEND_TO {
+        s.pend.y = 1 +% (draw % 3 +% 3) % 3
+    } else if let How::Short(draw) = how {
         let full = sim_full(pend_at(at));
         if 1 < full {
             let m = draw % (full - 1);
@@ -605,13 +607,18 @@ pub fn submit_loose(t: At<Table>, i: usize, e: i64) with Working {
         let _ = notify(t, At(0), At(0), QUIET);
         return
     };
-    let (ok, val) = if s.pend.op is LISTEN | CLOSE | SHUTDOWN | SOCKNAME || is_file(s.pend.op) {
+    let (ok, val) = if is_prompt(s.pend.op) || is_file(s.pend.op) {
         run_blocking(&s.pend)
     } else {
         (false, e)
     };
     land(t, i, finish(t, i, ok, val));
     wake_all()
+}
+
+// The socket ops that never wait.
+fn is_prompt(op: i64) -> Bool {
+    op is LISTEN | BIND | CLOSE | SHUTDOWN | SOCKNAME | SET_OPTION | GET_OPTION
 }
 
 // Runs `p` as a call that blocks, with the runtime's lock left meanwhile.

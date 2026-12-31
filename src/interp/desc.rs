@@ -17,8 +17,12 @@ pub(super) const EPIPE: i64 = 32;
 pub(super) const EADDRINUSE: i64 = 98;
 pub(super) const ECONNREFUSED: i64 = 111;
 pub(super) const ENOTSOCK: i64 = 88;
+const EACCES: i64 = 13;
+const EMSGSIZE: i64 = 90;
+const EAFNOSUPPORT: i64 = 97;
 pub(super) const EADDRNOTAVAIL: i64 = 99;
 pub(super) const ENOTCONN: i64 = 107;
+pub(super) const EOPNOTSUPP: i64 = 95;
 pub(super) const ECONNRESET: i64 = 104;
 pub(super) const ETIMEDOUT: i64 = 110;
 
@@ -36,6 +40,7 @@ const POLL_HUP: i64 = 0x10;
 pub(super) struct Ask {
     pub(super) op: DeviceOp,
     fd: Option<usize>,
+    /// Of an `op_recv_from`, the room for its sender's record instead.
     mask: i64,
     pub(super) until: Option<i64>,
 }
@@ -159,6 +164,8 @@ pub(super) const MAX_FILE_BYTES: usize = 1 << 24;
 pub(super) enum Desc {
     /// `op_listen`: `op_accept` takes the connections queued for its address, up to its backlog.
     Listener(Listener),
+    /// A UDP socket (`op_bind`): `op_recv_from` takes the datagrams that reached it.
+    Udp(Udp),
     /// One end of a connection (`op_connect`): `op_recv` takes the bytes its peer sent.
     Conn(Conn),
     /// `op_openat` of a file: `op_read_at` and `op_write_at` read and write its bytes.
@@ -174,6 +181,58 @@ pub(super) enum Desc {
     Closed,
 }
 
+/// What `op_set_option` and `op_get_option` name (std/device.weir `OPTION_…`).
+const NO_DELAY: i64 = 1;
+const KEEP_ALIVE: i64 = 2;
+const RECV_BUFFER: i64 = 3;
+const SEND_BUFFER: i64 = 4;
+const BROADCAST: i64 = 5;
+
+/// Whether `v` is a value of option `opt` (rt_dev.h `weir_dev_option_ok`).
+pub(super) fn option_ok(opt: i64, v: i64) -> bool {
+    match opt {
+        NO_DELAY | BROADCAST => v == 0 || v == 1,
+        KEEP_ALIVE => (0..=i64::from(i16::MAX)).contains(&v),
+        RECV_BUFFER | SEND_BUFFER => (1..=i64::from(i32::MAX)).contains(&v),
+        _ => false,
+    }
+}
+
+/// A socket's options in the order of their numbers, kept and answered with no effect. An accepted
+/// connection has its listener's.
+#[derive(Clone, Copy)]
+pub(super) struct Options([i64; 5]);
+
+impl Options {
+    /// The bytes a socket's buffers are said to have until an option says otherwise.
+    const BUFFER: i64 = 65536;
+
+    fn new() -> Self {
+        Options([0, 0, Options::BUFFER, Options::BUFFER, 0])
+    }
+}
+
+impl Desc {
+    /// The place of socket option `opt`: `EINVAL` for no option, `ENOTSOCK` for a file or
+    /// directory, `EOPNOTSUPP` for an option this socket has not.
+    pub(super) fn option(&mut self, opt: i64) -> Result<&mut i64, i64> {
+        if !(NO_DELAY..=BROADCAST).contains(&opt) {
+            return Err(EINVAL);
+        }
+        let options = match self {
+            Desc::Listener(_) | Desc::Conn(_) if opt > SEND_BUFFER => return Err(EOPNOTSUPP),
+            Desc::Listener(l) => &mut l.options,
+            Desc::Conn(cn) => &mut cn.options,
+            Desc::Udp(u) if opt >= RECV_BUFFER => &mut u.options,
+            Desc::Udp(_) => return Err(EOPNOTSUPP),
+            Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => {
+                return Err(ENOTSOCK);
+            }
+        };
+        Ok(&mut options.0[(opt - NO_DELAY) as usize])
+    }
+}
+
 /// A socket descriptor's `label` is the label of the `Loopback` completion that made it (R-Device
 /// clause 14), -1 for one no `Loopback` completion made; a connection's server half takes its
 /// listener's until an `accept` hands it out. The socket ops (`listen`, `connect`, `accept`,
@@ -185,6 +244,7 @@ pub(super) struct Listener {
     shares: bool,
     /// How many connections reached it.
     reached: u64,
+    pub(super) options: Options,
     state: Listen,
     pub(super) label: i64,
 }
@@ -209,6 +269,7 @@ impl Listener {
             addr,
             shares,
             reached: 0,
+            options: Options::new(),
             state: Listen::On {
                 backlog,
                 pending: VecDeque::new(),
@@ -295,6 +356,102 @@ impl Listener {
     }
 }
 
+/// A socket of datagrams.
+#[derive(Clone)]
+pub(super) struct Udp {
+    pub(super) addr: SockAddr,
+    /// Whether it lets others that do too be bound to its address (`SHARE_PORT`).
+    shares: bool,
+    /// How many datagrams reached it.
+    reached: u64,
+    options: Options,
+    /// The datagrams nobody received yet, each with its sender's address, the oldest first.
+    inbox: VecDeque<(SockAddr, Vec<u8>)>,
+    pub(super) label: i64,
+}
+
+/// What becomes of a datagram on its way: it queues as ever, or a world misplaces it
+/// (`slot_short_at`, R-Device clause 12).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fate {
+    Last,
+    Lost,
+    Twice,
+    /// Before all that wait.
+    First,
+}
+
+impl Fate {
+    /// The one of a world's that `draw` stands for.
+    pub(super) fn drawn(draw: i64) -> Fate {
+        match draw.rem_euclid(3) {
+            0 => Fate::Lost,
+            1 => Fate::Twice,
+            _ => Fate::First,
+        }
+    }
+}
+
+impl Udp {
+    pub(super) fn new(addr: SockAddr, shares: bool, label: i64) -> Self {
+        Udp {
+            addr,
+            shares,
+            reached: 0,
+            options: Options::new(),
+            inbox: VecDeque::new(),
+            label,
+        }
+    }
+
+    /// Whether a bind of `a` takes its address (`EADDRINUSE`), as `Listener::overlaps`.
+    pub(super) fn overlaps(&self, a: SockAddr, shares: bool) -> bool {
+        !(self.shares && shares) && self.addr.overlaps(a)
+    }
+
+    /// The address a datagram of `len` bytes to `to` comes from, or why none may be sent: another
+    /// family, more than a packet has room for, or a broadcast no option allowed.
+    pub(super) fn sends(&self, to: SockAddr, len: usize) -> Result<SockAddr, i64> {
+        let most = if to.ip.is_ipv4() { 65507 } else { 65527 };
+        if !self.addr.is_like(to) {
+            Err(EAFNOSUPPORT)
+        } else if len > most {
+            Err(EMSGSIZE)
+        } else if to.ip == IpAddr::V4(Ipv4Addr::BROADCAST) && self.options.0[4] == 0 {
+            Err(EACCES)
+        } else {
+            Ok(self.addr.reached())
+        }
+    }
+
+    /// `bytes` from `from` reach it, misplaced as `fate` says; how many it keeps more.
+    pub(super) fn push(&mut self, from: SockAddr, bytes: Vec<u8>, fate: Fate) -> usize {
+        self.reached += 1;
+        let n = bytes.len();
+        match fate {
+            Fate::Lost => return 0,
+            Fate::First => self.inbox.push_front((from, bytes)),
+            Fate::Last => self.inbox.push_back((from, bytes)),
+            Fate::Twice => {
+                self.inbox.push_back((from, bytes.clone()));
+                self.inbox.push_back((from, bytes));
+                return 2 * n;
+            }
+        }
+        n
+    }
+
+    /// The oldest datagram and its sender, received.
+    pub(super) fn take(&mut self) -> Option<(SockAddr, Vec<u8>)> {
+        self.inbox.pop_front()
+    }
+
+    /// The bytes nobody received.
+    pub(super) fn unread(&self) -> usize {
+        self.inbox.iter().map(|(_, b)| b.len()).sum()
+    }
+}
+
 /// Which end of its connection a half is: the connect's own, bound to a port of its own without
 /// `SO_REUSEADDR` (rt_dev.c's client socket), or one a listener accepted, which shares its
 /// listener's address as the listener's `SO_REUSEADDR` lets it.
@@ -341,6 +498,7 @@ pub(super) struct Conn {
     inbox: VecDeque<u8>,
     link: Link,
     side: Side,
+    pub(super) options: Options,
     pub(super) label: i64,
     /// Its own address and its peer's (`op_sockname`).
     pub(super) local: SockAddr,
@@ -366,6 +524,7 @@ impl Conn {
                 incoming: Incoming::Open,
             },
             side,
+            options: Options::new(),
             label,
             local,
             remote,
@@ -651,13 +810,26 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             .map(|(_, l, i)| (i, l.full()))
     }
 
-    /// The lowest port from `EPHEMERAL_PORT` no listener and no connection holds: what a listen
-    /// on port 0 binds and a connect's own end takes (systems.md §27.7), deterministic.
-    pub(super) fn free_port(&self) -> Option<u16> {
+    /// The UDP socket a datagram to `to` (`SockAddr::reached`) reaches, as `listener_serving`.
+    pub(super) fn udp_serving(&self, to: SockAddr) -> Option<usize> {
+        (self.fds.iter().enumerate())
+            .filter_map(|(i, d)| match d {
+                Desc::Udp(u) => Some((u.addr.serves(to)?, u.reached, i)),
+                _ => None,
+            })
+            .min_by_key(|(serves, reached, _)| (std::cmp::Reverse(*serves), *reached))
+            .map(|(.., i)| i)
+    }
+
+    /// The lowest port from `EPHEMERAL_PORT` no listener and no connection holds, or with `udp`
+    /// no UDP socket: what a listen or a bind on port 0 binds and a connect's own end takes
+    /// (systems.md §27.7), deterministic.
+    pub(super) fn free_port(&self, udp: bool) -> Option<u16> {
         let used: std::collections::BTreeSet<u16> = (self.fds.iter())
             .filter_map(|d| match d {
-                Desc::Listener(l) => Some(l.addr.port),
-                Desc::Conn(cn) => Some(cn.local.port),
+                Desc::Listener(l) if !udp => Some(l.addr.port),
+                Desc::Conn(cn) if !udp => Some(cn.local.port),
+                Desc::Udp(u) if udp => Some(u.addr.port),
                 _ => None,
             })
             .collect();
@@ -704,10 +876,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(Ask {
             op,
             fd: self.fd_arg(args),
-            mask: if op == DeviceOp::Poll {
-                int(args.get(1))?
-            } else {
-                0
+            mask: match (op, args) {
+                (DeviceOp::Poll, _) => int(args.get(1))?,
+                (DeviceOp::RecvFrom, [_, _, from, _]) => self.span_arg(from)?.3 as i64,
+                _ => 0,
             },
             // The clock starts at 0: an instant before it has passed as that has.
             until: until.map(|u| u.max(0)),
@@ -715,12 +887,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Whether the op of `ask` completes now, its deadline aside: an `accept` needs a queued
-    /// connection or a stopped listener, a `recv` bytes or a closed peer, a `poll` an event it
+    /// connection or a stopped listener, a `recv` bytes or a closed peer, a `recv_from` a datagram, a `poll` an event it
     /// asks for. Every other op completes at once, and so does one the device refuses.
     pub(super) fn enabled_on(&self, ask: Ask) -> bool {
         match (ask.op, ask.fd.map(|f| &self.fds[f])) {
             (DeviceOp::Accept, Some(Desc::Listener(l))) => l.accepts(),
             (DeviceOp::Recv, Some(Desc::Conn(cn))) => cn.unread() > 0 || cn.at_eof(),
+            (DeviceOp::RecvFrom, Some(Desc::Udp(u))) => {
+                ask.mask < AddrField::LEN_V6 as i64 || !u.inbox.is_empty()
+            }
             (DeviceOp::Poll, Some(d)) => !poll_mask_ok(ask.mask) || polled(d, ask.mask) != 0,
             // A sleep on the calling thread, until its deadline (`Ask::sleep`).
             (DeviceOp::Timeout, None) => ask.until.is_none(),
@@ -760,6 +935,8 @@ pub(super) fn polled(d: &Desc, mask: i64) -> i64 {
     let has = match d {
         Desc::Listener(l) => l.events(),
         Desc::Conn(cn) => cn.events(),
+        Desc::Udp(u) if u.inbox.is_empty() => POLL_OUT,
+        Desc::Udp(_) => POLL_IN | POLL_OUT,
         Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => POLL_IN | POLL_OUT,
     };
     has & (mask | POLL_ERR | POLL_HUP)

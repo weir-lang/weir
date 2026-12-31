@@ -87,7 +87,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::HostDir(p) => std::fs::File::open(p)
                 .and_then(|d| d.sync_all())
                 .map_err(|e| errno(&e)),
-            Desc::Listener(_) | Desc::Conn(_) => Err(EINVAL),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => Err(EINVAL),
             Desc::Closed => return ill("a sync of a closed descriptor"),
         };
         if res.is_ok()

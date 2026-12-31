@@ -149,7 +149,11 @@ pub const ENOSYS: i32 = 38;
 
 pub const ETIME: i32 = 62;
 
+pub const EOPNOTSUPP: i32 = 95;
+
 pub const EAFNOSUPPORT: i32 = 97;
+
+pub const ENETUNREACH: i32 = 101;
 
 pub const ENOTCONN: i32 = 107;
 
@@ -200,6 +204,16 @@ impl Address {
         Address::read(bytes(l.at, l.len)).ok() ?? halt("an address was not looked at")
     }
 
+    // The same of the one whose record starts at `at`.
+    pub fn at(at: usize) -> Address {
+        Address::of(Lent { at, len: if bytes(at, 1) is [6] { 24 } else { 8 } })
+    }
+
+    // Whether it names a port, as what one sends to does.
+    pub fn has_port(&self) -> Bool {
+        self.0[0] >> 16 & 0xFFFF != 0
+    }
+
     pub fn family(&self) -> i32 {
         (self.0[0] & 0xFFFF).wrap()
     }
@@ -247,13 +261,41 @@ pub enum Request: forget copy {
     Poll { fd: i32, events: u32 },
     // After so many nanoseconds, more than none or it is over.
     Timer(i64),
+    // A datagram to the address whose record is at `to`.
+    SendTo { fd: i32, from: Lent, to: usize },
+    // One, with its sender's record put at `from`, which has room for the longest.
+    RecvFrom { fd: i32, into: Lent, from: usize },
     // The rest never waits for anything.
     Listen { on: Lent, backlog: i32, shared: Bool },
+    Bind { on: Lent, shared: Bool },
     Close { fd: i32, sync: Bool },
     Shutdown { fd: i32, how: i32 },
     Name { fd: i32, peer: Bool, into: Lent },
+    SetOption { fd: i32, option: i32, value: i32 },
+    GetOption { fd: i32, option: i32 },
     // One of the file system's, which are the other part's (src/native/rt_dev.c).
     File,
+}
+
+// What SET_OPTION and GET_OPTION name (rt_dev.h `WEIR_DEV_OPTION_…`).
+pub const NO_DELAY: i64 = 1;
+
+pub const KEEP_ALIVE: i64 = 2;
+
+pub const RECV_BUFFER: i64 = 3;
+
+pub const SEND_BUFFER: i64 = 4;
+
+pub const BROADCAST: i64 = 5;
+
+// Whether `v` is a value of `option`; a keep-alive's most is the kernel's.
+pub fn can_be(option: i64, v: i64) -> Bool {
+    match option {
+        NO_DELAY | BROADCAST => v is 0 | 1,
+        KEEP_ALIVE => 0 <= v <= 32767,
+        RECV_BUFFER | SEND_BUFFER => 1 <= v <= i64::from(i32::MAX),
+        _ => false,
+    }
 }
 
 // The events a POLL may ask for: POLLIN and POLLOUT.
@@ -266,7 +308,21 @@ impl Request {
         let (fd, lent, x) = (op.descriptor(), op.lent(), op.x);
         Ok(match op.code {
             // What no part of this runtime does yet.
-            BIND | SEND_TO | RECV_FROM | SET_OPTION | GET_OPTION | RESOLVE => return Err(ENOSYS),
+            RESOLVE => return Err(ENOSYS),
+            BIND => {
+                Address::read(bytes(op.buf, op.len))?;
+                if !(0 <= x <= 1) { return Err(EINVAL) };
+                Bind { on: lent, shared: x == 1 }
+            },
+            SEND_TO => {
+                if !Address::read(bytes(op.buf2, op.len2))?.has_port() { return Err(EINVAL) };
+                SendTo { fd, from: lent, to: op.buf2 }
+            },
+            // Room for the longest record, before anything is received.
+            RECV_FROM => {
+                if op.len2 < 24 { return Err(ERANGE) };
+                RecvFrom { fd, into: lent, from: op.buf2 }
+            },
             RECV => Recv { fd, into: lent },
             SEND => Send { fd, from: lent },
             // The kernel would take -1 for the file's own position.
@@ -274,10 +330,7 @@ impl Request {
             WRITE_AT if 0 <= x => WriteAt { fd, from: lent, at: x },
             ACCEPT => Accept(fd),
             CONNECT => {
-                // To a port that is none.
-                if Address::read(bytes(op.buf, op.len))?.0[0] >> 16 & 0xFFFF == 0 {
-                    return Err(EINVAL)
-                };
+                if !Address::read(bytes(op.buf, op.len))?.has_port() { return Err(EINVAL) };
                 Connect(lent)
             },
             LISTEN => {
@@ -296,6 +349,11 @@ impl Request {
             TIMEOUT | PARK_TIMEOUT => Timer(x),
             CLOSE => Close { fd, sync: op.y != 0 },
             SHUTDOWN if 0 <= x <= 2 => Shutdown { fd, how: x.wrap() },
+            SET_OPTION => {
+                if !can_be(x, op.y) { return Err(EINVAL) };
+                SetOption { fd, option: x.wrap(), value: op.y.wrap() }
+            },
+            GET_OPTION if NO_DELAY <= x <= BROADCAST => GetOption { fd, option: x.wrap() },
             SOCKNAME if 0 <= x <= 1 => Name { fd, peer: x == 1, into: lent },
             STATAT if !(0 <= x <= 1) => return Err(EINVAL),
             _ => if is_file(op.code) { File } else { return Err(EINVAL) },

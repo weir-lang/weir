@@ -17,7 +17,7 @@ use interp::task;
 use interp::value::{ObjId, Value};
 use interp::watch::{Watch, Watching};
 use interp::world::{Choice, Choose, World};
-use rt::simdev::{Addr, Handle};
+use rt::simdev::{Addr, Fate, Handle, can_be};
 use rt::simfs::{ENOENT, ENOSYS, Refused};
 use token::{IntTy};
 
@@ -71,7 +71,9 @@ pub fn run(m: &mut Machine, x: Builtin, args: &[Value], by: For) -> Value with
     };
     match r {
         Ok(g) => {
-            if let (Got::Opened(fd), true) = (g, by.loopback) && d is Listen | Connect | Accept {
+            if let (Got::Opened(fd), true) = (g, by.loopback)
+                && d is Listen | Connect | Accept | Bind
+            {
                 m.device.sim.label(fd, by.label)
             };
             let v = shown(g);
@@ -183,6 +185,7 @@ fn listed(b: &[u8], n: usize) -> &[u8] with Panic {
 
 const EINVAL: i64 = 22;
 const ENOTSOCK: i64 = 88;
+const ERANGE: i64 = 34;
 
 // Asks the host for `d`, as `asked` does the device; `None` where it is not the host's: it names no
 // descriptor of the host's, or the run has none of the host's files.
@@ -251,13 +254,26 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
         Cwd | Size | Sync | Realtime => (),
         // No descriptor of the host's is a socket.
         Recv | Send | Accept => return Some(Err(Refused::Errno(EINVAL))),
+        SetOption if !can_be(int(args[1]), int(args[2])) => {
+            return Some(Err(Refused::Errno(EINVAL)))
+        },
+        GetOption if !(1 <= int(args[1]) <= 5) => return Some(Err(Refused::Errno(EINVAL))),
+        SetOption | GetOption => return Some(Err(Refused::Errno(ENOTSOCK))),
         Shutdown | Sockname => return Some(Err(Refused::Errno(ENOTSOCK))),
         Poll => {
             let mask = int(args[1]);
             let known = mask != 0 && mask & !5 == 0;
             return Some(if known { Ok(Got::Number(mask)) } else { Err(Refused::Errno(EINVAL)) })
         },
-        SendTo | RecvFrom | SetOption | GetOption => return Some(Err(ENOSYS)),
+        SendTo => {
+            let to = view(m, args[2]);
+            let of = catch(|| Addr::of_record(&to));
+            let named = if let Ok(to) = of { to.port != 0 } else { false };
+            return Some(Err(Refused::Errno(if named { ENOTSOCK } else { EINVAL })))
+        },
+        RecvFrom => return Some(
+            Err(Refused::Errno(if room(args[2]) < 24 { ERANGE } else { ENOTSOCK })),
+        ),
         Listen | Connect | Bind | Resolve | Timeout | Now => return None,
     };
     let room = zeros(if let Some(v) = to { room(v) } else { 0 });
@@ -514,7 +530,40 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
             into(m, args[2], &b, r)
         },
         Linkat | SetSize | Lock => Err(ENOSYS),
-        Bind | SendTo | RecvFrom | SetOption | GetOption | Resolve => Err(ENOSYS),
+        Resolve => Err(ENOSYS),
+        Bind => {
+            let at = view(m, args[0]);
+            let flags = int(args[1]);
+            catch(|| Got::Opened(m.device.sim.bind(Addr::of_record(&at), flags)))
+        },
+        SendTo => {
+            let fd = handle(m, args[0]);
+            let b = view(m, args[1]);
+            let to = view(m, args[2]);
+            let fate = if let Fewer(r) = by.moves { Fate::drawn(r) } else { Fate::Last };
+            catch(|| Got::Count(m.device.sim.send_to(fd, &b, Addr::of_record(&to), fate)))
+        },
+        RecvFrom => {
+            let fd = handle(m, args[0]);
+            let (b, from) = (zeros(room(args[1])), zeros(room(args[2])));
+            let n = catch(|| m.device.sim.recv_from(fd, &mut b, &mut from))?;
+            into(m, args[1], &b, Ok(n.min(b.len())));
+            into(m, args[2], &from, Ok(if from[0] == 6 { 24 } else { 8 }));
+            Ok(Got::Count(n))
+        },
+        SetOption => {
+            let fd = handle(m, args[0]);
+            let (opt, v) = (int(args[1]), int(args[2]));
+            catch(|| {
+                m.device.sim.set_option(fd, opt, v);
+                Got::Nothing
+            })
+        },
+        GetOption => {
+            let fd = handle(m, args[0]);
+            let opt = int(args[1]);
+            catch(|| Got::Number(m.device.sim.option_of(fd, opt)))
+        },
         // A run is handed no directory but the tree's root.
         Preopen => Err(ENOENT),
         // Who completes it moves the clock.
@@ -554,6 +603,9 @@ pub fn enabled(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with Steppin
     match d {
         builtin::Op::Device(Accept) => m.device.sim.accepts(handle(m, args[0])),
         builtin::Op::Device(Recv) => m.device.sim.receives(handle(m, args[0])),
+        builtin::Op::Device(RecvFrom) => {
+            m.device.sim.receives_from(handle(m, args[0]), room(args[2]))
+        },
         // A file of the host's, which is none of the device's, is always ready.
         builtin::Op::Device(Poll) => m.device.sim.polls(handle(m, args[0]), int(args[1])),
         _ => true,

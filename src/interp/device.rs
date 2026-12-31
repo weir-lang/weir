@@ -3,7 +3,7 @@
 
 use super::desc::{
     Ask, Conn, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, EINVAL, ENOSYS, ENOTCONN, ENOTSOCK, EPIPE,
-    ETIMEDOUT, Listener, Shut, Side, SockAddr, poll_mask_ok, polled,
+    ETIMEDOUT, Fate, Listener, Shut, Side, SockAddr, Udp, option_ok, poll_mask_ok, polled,
 };
 use super::explain::How;
 use super::files::ERANGE;
@@ -287,12 +287,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `slot_bytes_at[lb](self.s, i)` (R-Device clause 12) of in-flight entry `j`: -1 when its op
     /// is no socket op or wait (R-Device clause 9; a file op's faults are a disk's, clause 13);
-    /// else the bytes a `recv` or `send` would move whole now, 0 for any other op or one that
-    /// would fail first.
+    /// -2 for an `op_send_to`, whose datagram goes whole; else the bytes a `recv` or `send` would
+    /// move whole now, 0 for any other op or one that would fail first.
     pub(super) fn loopback_bytes(&self, t: Id, j: usize) -> R<i64> {
         let e = &self.tables[t].view().inflight.get()[j];
-        if !matches!(e.op.kind(), DeviceKind::Socket | DeviceKind::Wait) {
-            return Ok(-1);
+        match e.op {
+            // A datagram goes whole, and a world misplaces it instead (`Fate`).
+            DeviceOp::SendTo => return Ok(-2),
+            DeviceOp::RecvFrom => return Ok(-1),
+            _ if !matches!(e.op.kind(), DeviceKind::Socket | DeviceKind::Wait) => return Ok(-1),
+            _ => {}
         }
         let conn = |v: &Value<'p>| self.fd_of(v).ok().and_then(|c| self.conn(c));
         let full = match (e.op, e.args.as_slice()) {
@@ -311,15 +315,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `slot_label_at[lb](self.s, i, peer)` (R-Device clause 14) of in-flight entry `j`: its own
     /// label, or with `peer` the label of the descriptor its op reaches: a connected socket's
-    /// peer for a `recv`, `send` or `poll`, the listener a `connect`'s address names; -1 for any
+    /// peer for a `recv`, `send` or `poll`, the socket a `connect`'s or `send_to`'s address names; -1 for any
     /// other op, a socket whose peer closed, or a `connect` no listener serves.
     pub(super) fn loopback_label(&mut self, t: Id, j: usize, peer: bool) -> R<i64> {
         let e = &self.tables[t].view().inflight.get()[j];
         if !peer {
             return Ok(self.conts[e.k].label);
         }
-        let to = match (e.op, e.args.first()) {
-            (DeviceOp::Connect, Some(addr)) => {
+        let to = match (
+            e.op,
+            e.args.get(if e.op == DeviceOp::SendTo { 2 } else { 0 }),
+        ) {
+            (DeviceOp::Connect | DeviceOp::SendTo, Some(addr)) => {
                 let addr = addr.clone();
                 SockAddr::of(&self.path_arg(&addr)?).ok()
             }
@@ -330,6 +337,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let at = |f: usize| match &self.fds[f] {
             Desc::Listener(l) => l.label,
             Desc::Conn(cn) => cn.label,
+            Desc::Udp(u) => u.label,
             _ => -1,
         };
         Ok(match (e.op, e.args.as_slice()) {
@@ -338,6 +346,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     Some(cn) => at(cn.peer),
                     None => -1,
                 }
+            }
+            (DeviceOp::SendTo, _) => {
+                (to.and_then(|to| self.udp_serving(to.reached()))).map_or(-1, at)
             }
             (DeviceOp::Connect, _) => {
                 (to.and_then(|to| self.listener_serving(to.reached()))).map_or(-1, |(l, _)| at(l))
@@ -717,15 +728,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(self.result_val(result_targs(op), Err(Value::Int(errno))));
         }
         let res: Result<Value<'p>, i64> = match op {
-            DeviceOp::Linkat
-            | DeviceOp::SetSize
-            | DeviceOp::Lock
-            | DeviceOp::Bind
-            | DeviceOp::SendTo
-            | DeviceOp::RecvFrom
-            | DeviceOp::SetOption
-            | DeviceOp::GetOption
-            | DeviceOp::Resolve => Err(ENOSYS),
+            DeviceOp::Linkat | DeviceOp::SetSize | DeviceOp::Lock | DeviceOp::Resolve => {
+                Err(ENOSYS)
+            }
+            DeviceOp::Bind => self.bind(&args, label)?,
+            DeviceOp::SendTo => self.send_to(&args, count)?,
+            DeviceOp::RecvFrom => self.recv_from(&args)?,
             DeviceOp::Close => {
                 let f = self.fd_of(&args[0])?;
                 self.close_fd(f).map(|()| Value::Unit)
@@ -762,7 +770,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let (backlog, flags) = (*backlog, *flags);
                 // Port 0 binds the lowest free port, which `op_sockname` reads back (§27.7).
                 let picked = match addr.port {
-                    0 => self.free_port(),
+                    0 => self.free_port(false),
                     p => Some(p),
                 }
                 .map(|port| addr.at(port));
@@ -773,7 +781,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     (self.fds.iter()).any(|d| match d {
                         Desc::Listener(l) => l.overlaps(addr, shares),
                         Desc::Conn(cn) => cn.holds(addr),
-                        Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => false,
+                        Desc::Udp(_)
+                        | Desc::File(_)
+                        | Desc::Dir { .. }
+                        | Desc::HostDir(_)
+                        | Desc::Closed => false,
                     })
                 };
                 match picked {
@@ -792,7 +804,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     Ok(a) => a.reached(),
                     Err(e) => return Ok(self.result_val(result_targs(op), Err(Value::Int(e)))),
                 };
-                match (self.listener_serving(to), self.free_port()) {
+                match (self.listener_serving(to), self.free_port(false)) {
                     _ if to.port == 0 => Err(EINVAL),
                     (None | Some((_, true)), _) => Err(ECONNREFUSED),
                     (Some(_), None) => Err(EADDRNOTAVAIL),
@@ -802,7 +814,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                             return ill("the descriptor serving a connect is no listener");
                         };
                         lst.queue(c + 1);
-                        let server = lst.label;
+                        let (server, options) = (lst.label, lst.options);
                         let here = to.own(port);
                         self.fds.push(Desc::Conn(Conn::new(
                             c + 1,
@@ -811,10 +823,26 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                             to,
                             Side::Connected,
                         )));
-                        self.fds
-                            .push(Desc::Conn(Conn::new(c, server, to, here, Side::Accepted)));
+                        let mut accepted = Conn::new(c, server, to, here, Side::Accepted);
+                        accepted.options = options;
+                        self.fds.push(Desc::Conn(accepted));
                         Ok(Value::Fd(c))
                     }
+                }
+            }
+            DeviceOp::SetOption | DeviceOp::GetOption => {
+                let s = self.fd_of(&args[0])?;
+                match (&args[1], args.get(2)) {
+                    (&Value::Int(opt), Some(&Value::Int(v))) => match self.fds[s].option(opt) {
+                        _ if !option_ok(opt, v) => Err(EINVAL),
+                        Ok(at) => {
+                            *at = v;
+                            Ok(Value::Unit)
+                        }
+                        Err(e) => Err(e),
+                    },
+                    (&Value::Int(opt), None) => self.fds[s].option(opt).map(|v| Value::Int(*v)),
+                    _ => return ill("an option and its value are integers"),
                 }
             }
             DeviceOp::Shutdown => self.shutdown(&args[0], &args[1])?,
@@ -899,6 +927,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     let _ = self.close_fd(s);
                 }
             }
+            Desc::Udp(u) => self.mem -= u.unread(),
             Desc::File(of) => return self.close_file(of),
             Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => {}
         }
@@ -990,6 +1019,99 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(Ok(bytes::usize_val(n)))
     }
 
+    /// `op_bind(addr, flags)`: a UDP socket; port 0 binds the lowest free one.
+    fn bind(&mut self, args: &[Value<'p>], label: Option<i64>) -> R<Result<Value<'p>, i64>> {
+        let addr = match SockAddr::of(&self.path_arg(&args[0])?) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
+        };
+        let shares = match args[1] {
+            Value::Int(f @ (0 | 1)) => f == 1,
+            _ => return Ok(Err(EINVAL)),
+        };
+        let port = match addr.port {
+            0 => self.free_port(true),
+            p => Some(p),
+        };
+        let taken = |a: SockAddr| {
+            (self.fds.iter()).any(|d| matches!(d, Desc::Udp(u) if u.overlaps(a, shares)))
+        };
+        let Some(addr) = port.map(|p| addr.at(p)).filter(|a| !taken(*a)) else {
+            return Ok(Err(EADDRINUSE));
+        };
+        let u = Udp::new(addr, shares, label.unwrap_or(-1));
+        Ok(Ok(Value::Fd(self.fds.push(Desc::Udp(u)))))
+    }
+
+    /// The UDP socket `fd` names, or why it sends and receives no datagram.
+    fn udp(&mut self, fd: &Value<'p>) -> R<Result<usize, i64>> {
+        let s = self.fd_of(fd)?;
+        Ok(match &self.fds[s] {
+            Desc::Udp(_) => Ok(s),
+            Desc::Listener(_) | Desc::Conn(_) => Err(EINVAL),
+            _ => Err(ENOTSOCK),
+        })
+    }
+
+    /// `op_send_to(s, b, addr, until)`: the datagram joins the queue of the UDP socket its address
+    /// reaches, or nobody's: it is sent all the same. `Count::Short` misplaces it (`Fate`).
+    fn send_to(&mut self, args: &[Value<'p>], count: Count) -> R<Result<Value<'p>, i64>> {
+        let to = match SockAddr::of(&self.path_arg(&args[2])?) {
+            Ok(a) if a.port != 0 => a,
+            _ => return Ok(Err(EINVAL)),
+        };
+        let s = match self.udp(&args[0])? {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
+        let (_, src, off, len) = self.span_arg(&args[1])?;
+        let Desc::Udp(u) = &self.fds[s] else {
+            return ill("a datagram from no UDP socket");
+        };
+        let from = match u.sends(to, len) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
+        };
+        let bytes = self.read_span(src, off, len)?;
+        self.pay_bytes(len)?;
+        let fate = match count {
+            Count::Short(r) => Fate::drawn(r),
+            Count::Explore | Count::Whole => Fate::Last,
+        };
+        if let Some(at) = self.udp_serving(to.reached())
+            && let Desc::Udp(u) = &mut self.fds[at]
+        {
+            self.mem += u.push(from, bytes, fate);
+        }
+        Ok(Ok(bytes::usize_val(len)))
+    }
+
+    /// `op_recv_from(s, b, from, until)`: the oldest datagram, what `b` takes of it, and its
+    /// sender's record; its own length.
+    fn recv_from(&mut self, args: &[Value<'p>]) -> R<Result<Value<'p>, i64>> {
+        let (to, by) = (self.span_mut_arg(&args[1])?, self.span_mut_arg(&args[2])?);
+        if by.2 < AddrField::LEN_V6 {
+            return Ok(Err(ERANGE));
+        }
+        let s = match self.udp(&args[0])? {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Desc::Udp(u) = &mut self.fds[s] else {
+            return ill("a datagram to no UDP socket");
+        };
+        let Some((from, bytes)) = u.take() else {
+            return ill("`op_recv_from` completed with no datagram");
+        };
+        self.mem -= bytes.len();
+        let n = bytes.len().min(to.2);
+        self.pay_bytes(n)?;
+        self.device_write(to, &bytes[..n])?;
+        let (rec, len) = from.record();
+        self.device_write(by, &rec[..len])?;
+        Ok(Ok(bytes::usize_val(bytes.len())))
+    }
+
     /// `op_shutdown(s, how)` (systems.md §27.7): shuts a connection's reading, writing or both
     /// down; a write shutdown makes its peer read end of file once its inbox is drained.
     /// `ENOTCONN` once the connection is over. On a listener a write shutdown changes nothing
@@ -1017,6 +1139,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }
                 Err(e) => return Ok(Err(e)),
             },
+            Desc::Udp(_) => return Ok(Err(ENOTCONN)),
             Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(ENOTSOCK)),
             Desc::Closed => return ill("a shutdown of a closed descriptor"),
         };
@@ -1051,8 +1174,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 Err(e) => return Ok(Err(e)),
             },
             Desc::Conn(cn) => cn.local,
-            Desc::Listener(_) if peer => return Ok(Err(ENOTCONN)),
+            Desc::Listener(_) | Desc::Udp(_) if peer => return Ok(Err(ENOTCONN)),
             Desc::Listener(l) => l.addr,
+            Desc::Udp(u) => u.addr,
             Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(ENOTSOCK)),
             Desc::Closed => return ill("an address of a closed descriptor"),
         };
