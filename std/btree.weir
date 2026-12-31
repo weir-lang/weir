@@ -433,21 +433,25 @@ fn descend_last<K, V>(m: &BTreeMap<K, V>, p: &mut Path, c: u32) {
 }
 
 // Leaves the levels whose slot is past their keys, so a cursor ends at its next key; one that
-// runs out of levels, or reaches its end position, is done (empty).
-fn settle<K, V>(m: &BTreeMap<K, V>, p: &mut Path) {
+// runs out of levels is done (empty).
+fn climb<K, V>(m: &BTreeMap<K, V>, p: &mut Path) {
     for _step in 0..DEPTH {
         let d = p.len -% 1;
         if d >= DEPTH { return };
         if usize::from(p.slot[d]) < len_of(m, p.node[d]) { break };
         p.len = d;
-    };
+    }
+}
+
+// Ends a cursor that has reached its end position.
+fn stop(p: &mut Path) {
     if p.len != 0 && top_node(p) == p.end_node && top_slot(p) == usize::from(p.end_slot) {
         p.len = 0
     }
 }
 
 // Moves a cursor past the key it is at: to the leftmost leaf of the child right of the key, or
-// along its leaf, then up past finished levels.
+// along its leaf, then up past finished levels. Whoever has an end position asks `stop` after.
 fn advance<K, V>(m: &BTreeMap<K, V>, p: &mut Path) {
     let d = p.len -% 1;
     if d >= DEPTH { return };
@@ -455,7 +459,7 @@ fn advance<K, V>(m: &BTreeMap<K, V>, p: &mut Path) {
     let s = usize::from(p.slot[d]) +% 1;
     p.slot[d] = s.wrap::<u32>();
     descend_first(m, p, kid_in(m, n, s));
-    settle(m, p);
+    climb(m, p)
 }
 
 // Moves a path back to the key before the one it ends at, or to the last key from past the end
@@ -477,14 +481,15 @@ fn retreat<K, V>(m: &BTreeMap<K, V>, p: &mut Path) {
     }
 }
 
-// The entry a cursor is at, and the cursor moved past it: an iterator's step.
+// The entry a cursor is at, and the cursor moved past it, as far as its end position.
 fn pull<K, V>(m: &BTreeMap<K, V>, p: &mut Path) -> usize {
     let e = front(m, p);
     advance(m, p);
+    stop(p);
     e
 }
 
-// The keys an iterator of both ends has left: `front` at the first, stopping at the key `back` is
+// The keys a range has left: `front` at the first, stopping at the key `back` is
 // at, the first one past the last (empty past them all). None is left once `front` is empty.
 struct Ends: forget copy {
     front: Path,
@@ -503,9 +508,34 @@ fn pull_back<K, V>(m: &BTreeMap<K, V>, at: &mut Ends) -> usize {
     front(m, &at.back)
 }
 
+// The `left` keys an iterator over a whole map has left, from the one `front` is at to the one
+// before `back`'s (the last, where `back` is empty). The count alone ends it.
+struct Whole: forget copy {
+    front: Path,
+    back: Path,
+    left: usize,
+}
+
 // Every key.
-fn all<K, V>(m: &BTreeMap<K, V>) -> Ends {
-    Ends { front: first_path(m), back: Path::EMPTY }
+fn all<K, V>(m: &BTreeMap<K, V>) -> Whole {
+    Whole { front: first_path(m), back: Path::EMPTY, left: m.entries.len() }
+}
+
+// The entry at the front, moved past.
+fn next_of<K, V>(m: &BTreeMap<K, V>, at: &mut Whole) -> usize {
+    if at.left == 0 { return MAX_LEN };
+    at.left -%= 1;
+    let e = key_in(m, top_node(&at.front), top_slot(&at.front));
+    advance(m, &mut at.front);
+    usize::from(e)
+}
+
+// The entry before the back, and the back moved to it.
+fn last_of<K, V>(m: &BTreeMap<K, V>, at: &mut Whole) -> usize {
+    if at.left == 0 { return MAX_LEN };
+    at.left -%= 1;
+    retreat(m, &mut at.back);
+    front(m, &at.back)
 }
 
 // A cursor at the first key.
@@ -593,7 +623,7 @@ fn lower<K: Ord, V>(m: &BTreeMap<K, V>, k: &K, past: Bool) -> Path {
         push(&mut p, n, j);
         n = kid_in(m, n, j);
     };
-    settle(m, &mut p);
+    climb(m, &mut p);
     p
 }
 
@@ -632,7 +662,8 @@ fn span<K: Ord, V>(m: &BTreeMap<K, V>, lo: Bound<&K>, hi: Bound<&K>) -> Ends {
             p.end_slot = top_slot(&end).wrap::<u32>();
         }
     };
-    settle(m, &mut p);
+    climb(m, &mut p);
+    stop(&mut p);
     Ends { front: p, back: end }
 }
 
@@ -1082,8 +1113,8 @@ impl<K: Ord, V> BTreeMap<K, V> {
     /// //> outcome: value ()
     /// //> trace:
     /// ```
-    pub fn range(&self, lo: Bound<&K>, hi: Bound<&K>) -> Iter<K, V> {
-        Iter { m: self, at: span(self, lo, hi) }
+    pub fn range(&self, lo: Bound<&K>, hi: Bound<&K>) -> MapRange<K, V> {
+        MapRange { m: self, at: span(self, lo, hi) }
     }
 
     /// [`BTreeMap::iter_mut`] over the entries whose keys lie between `lo` and `hi`, as
@@ -1632,11 +1663,11 @@ impl<K: drops {Alloc}, V: drops {Alloc}> Default for BTreeMap<K, V> {
     }
 }
 
-/// The iterator [`BTreeMap::iter`] and [`BTreeMap::range`] return: `(&key, &value)` in
-/// ascending key order, borrowing the map.
+/// The iterator [`BTreeMap::iter`] returns: `(&key, &value)` in ascending key order, from either
+/// end, borrowing the map.
 pub struct Iter<K, V>: forget {
     m: &BTreeMap<K, V>,
-    at: Ends,
+    at: Whole,
 }
 
 impl<K, V> Iterator for Iter<K, V> {
@@ -1644,7 +1675,7 @@ impl<K, V> Iterator for Iter<K, V> {
 
     fn next(&mut self) -> Option<(&K, &V)> {
         let m = self.m;
-        let e = pull(m, &mut self.at.front);
+        let e = next_of(m, &mut self.at);
         if e < m.entries.len() {
             match &m.entries[e] {
                 E(k, v) => Some((k, v)),
@@ -1660,6 +1691,51 @@ impl<K, V> DoubleEndedIterator for Iter<K, V> {
 
     fn next_back(&mut self) -> Option<(&K, &V)> {
         let m = self.m;
+        let e = last_of(m, &mut self.at);
+        if e < m.entries.len() {
+            match &m.entries[e] {
+                E(k, v) => Some((k, v)),
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl<K, V> ExactSizeIterator for Iter<K, V> {
+    fn len(&self) -> usize {
+        self.at.left
+    }
+}
+
+/// The iterator [`BTreeMap::range`] returns: `(&key, &value)` in ascending key order, from either
+/// end, borrowing the map. How many it has left is not known without a walk, so it has no `len`.
+pub struct MapRange<K, V>: forget {
+    m: &BTreeMap<K, V>,
+    at: Ends,
+}
+
+impl<K, V> Iterator for MapRange<K, V> {
+    type Item = (&K, &V);
+
+    fn next(&mut self) -> Option<(&K, &V)> {
+        let m = self.m;
+        let e = pull(m, &mut self.at.front);
+        if e < m.entries.len() {
+            match &m.entries[e] {
+                E(k, v) => Some((k, v)),
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl<K, V> DoubleEndedIterator for MapRange<K, V> {
+    type Item = (&K, &V);
+
+        let m = self.m;
+    fn next_back(&mut self) -> Option<(&K, &V)> {
         let e = pull_back(m, &mut self.at);
         if e < m.entries.len() {
             match &m.entries[e] {
@@ -1674,7 +1750,7 @@ impl<K, V> DoubleEndedIterator for Iter<K, V> {
 /// The iterator [`BTreeMap::keys`] returns: borrows of the keys in ascending order.
 pub struct Keys<K, V>: forget {
     m: &BTreeMap<K, V>,
-    at: Ends,
+    at: Whole,
 }
 
 impl<K, V> Iterator for Keys<K, V> {
@@ -1682,7 +1758,7 @@ impl<K, V> Iterator for Keys<K, V> {
 
     fn next(&mut self) -> Option<&K> {
         let m = self.m;
-        let e = pull(m, &mut self.at.front);
+        let e = next_of(m, &mut self.at);
         if e < m.entries.len() {
             match &m.entries[e] {
                 E(k, _) => Some(k),
@@ -1698,7 +1774,7 @@ impl<K, V> DoubleEndedIterator for Keys<K, V> {
 
     fn next_back(&mut self) -> Option<&K> {
         let m = self.m;
-        let e = pull_back(m, &mut self.at);
+        let e = last_of(m, &mut self.at);
         if e < m.entries.len() {
             match &m.entries[e] {
                 E(k, _) => Some(k),
@@ -1709,10 +1785,16 @@ impl<K, V> DoubleEndedIterator for Keys<K, V> {
     }
 }
 
-/// The iterator [`BTreeMap::values`] returns: borrows of the values in the order of their keys.
+impl<K, V> ExactSizeIterator for Keys<K, V> {
+    fn len(&self) -> usize {
+        self.at.left
+    }
+}
+
 pub struct Values<K, V>: forget {
+/// The iterator [`BTreeMap::values`] returns: borrows of the values in the order of their keys.
     m: &BTreeMap<K, V>,
-    at: Ends,
+    at: Whole,
 }
 
 impl<K, V> Iterator for Values<K, V> {
@@ -1720,7 +1802,7 @@ impl<K, V> Iterator for Values<K, V> {
 
     fn next(&mut self) -> Option<&V> {
         let m = self.m;
-        let e = pull(m, &mut self.at.front);
+        let e = next_of(m, &mut self.at);
         if e < m.entries.len() {
             match &m.entries[e] {
                 E(_, v) => Some(v),
@@ -1736,7 +1818,7 @@ impl<K, V> DoubleEndedIterator for Values<K, V> {
 
     fn next_back(&mut self) -> Option<&V> {
         let m = self.m;
-        let e = pull_back(m, &mut self.at);
+        let e = last_of(m, &mut self.at);
         if e < m.entries.len() {
             match &m.entries[e] {
                 E(_, v) => Some(v),
@@ -1747,8 +1829,14 @@ impl<K, V> DoubleEndedIterator for Values<K, V> {
     }
 }
 
-/// The cursor [`BTreeMap::iter_mut`] returns: each entry as `(&key, &mut value)` in ascending
+impl<K, V> ExactSizeIterator for Values<K, V> {
+    fn len(&self) -> usize {
+        self.at.left
+    }
+}
+
 /// key order, holding the map's loan.
+/// The cursor [`BTreeMap::iter_mut`] returns: each entry as `(&key, &mut value)` in ascending
 pub struct IterMut<K, V>: forget {
     m: &mut BTreeMap<K, V>,
     p: Path,
@@ -2002,8 +2090,8 @@ impl<K: Ord> BTreeSet<K> {
 
     /// An iterator over the keys between `lo` and `hi`, in ascending order (see
     /// [`BTreeMap::range`]); empty when `lo` lies past `hi`. O(log n) to start.
-    pub fn range(&self, lo: Bound<&K>, hi: Bound<&K>) -> SetIter<K> {
-        SetIter { m: &self.m, at: span(&self.m, lo, hi) }
+    pub fn range(&self, lo: Bound<&K>, hi: Bound<&K>) -> SetRange<K> {
+        SetRange { m: &self.m, at: span(&self.m, lo, hi) }
     }
 
     /// Removes and answers the stored key equal to `k`, or `None` (Rust's `take`). O(log n).
@@ -2203,11 +2291,11 @@ impl<K: drops {Alloc}> Default for BTreeSet<K> {
     }
 }
 
-/// The iterator [`BTreeSet::iter`] and [`BTreeSet::range`] return: borrows of the keys in
-/// ascending order, borrowing the set.
+/// The iterator [`BTreeSet::iter`] returns: borrows of the keys in ascending order, from either
+/// end, borrowing the set.
 pub struct SetIter<K>: forget {
     m: &BTreeMap<K, Unit>,
-    at: Ends,
+    at: Whole,
 }
 
 impl<K> Iterator for SetIter<K> {
@@ -2215,7 +2303,7 @@ impl<K> Iterator for SetIter<K> {
 
     fn next(&mut self) -> Option<&K> {
         let m = self.m;
-        let e = pull(m, &mut self.at.front);
+        let e = next_of(m, &mut self.at);
         key_at(m, e)
     }
 }
@@ -2225,6 +2313,39 @@ impl<K> DoubleEndedIterator for SetIter<K> {
 
     fn next_back(&mut self) -> Option<&K> {
         let m = self.m;
+        let e = last_of(m, &mut self.at);
+        key_at(m, e)
+    }
+}
+
+impl<K> ExactSizeIterator for SetIter<K> {
+    fn len(&self) -> usize {
+        self.at.left
+    }
+}
+
+/// The iterator [`BTreeSet::range`] returns: borrows of the keys in ascending order, from either
+/// end, borrowing the set. It has no `len`, as [`MapRange`] has none.
+pub struct SetRange<K>: forget {
+    m: &BTreeMap<K, Unit>,
+    at: Ends,
+}
+
+impl<K> Iterator for SetRange<K> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        let m = self.m;
+        let e = pull(m, &mut self.at.front);
+        key_at(m, e)
+    }
+}
+
+impl<K> DoubleEndedIterator for SetRange<K> {
+    type Item = &K;
+
+        let m = self.m;
+    fn next_back(&mut self) -> Option<&K> {
         let e = pull_back(m, &mut self.at);
         key_at(m, e)
     }
