@@ -2989,14 +2989,22 @@ impl<'p> Checker<'p> {
                 // Where a store through what it hands lands, as through a local holding it, at
                 // each of its `&mut` positions however deep (`&mut &mut Option<&mut &Int>`).
                 let deps = ctx.op_deps(flow, c, r);
-                let mut through = vec![ty.clone()];
-                through.extend(
-                    (self.holder_positions(&ty).list.iter())
-                        .filter(|p| p.kind == PosKind::Mut && self.carries_borrow(&p.ty))
-                        .map(|p| Ty::Borrow(Mutability::Mut, Box::new(p.ty.clone()), None)),
-                );
+                let mut through = vec![(ty.clone(), Taken::Stored)];
+                // A mutex it lends is written where only a shared loan lends it, too.
+                through.extend((self.holder_positions(&ty).list.iter()).filter_map(|p| {
+                    let (lent, to, taken) = match p.kind {
+                        PosKind::Mut => (Mutability::Mut, p.ty.clone(), Taken::Stored),
+                        PosKind::Lock if p.lent => {
+                            let cell = Ty::Mutex(Box::new(p.ty.clone()));
+                            (Mutability::Shared, cell, Taken::Cell)
+                        }
+                        _ => return None,
+                    };
+                    (self.carries_borrow(&p.ty))
+                        .then(|| (Ty::Borrow(lent, Box::new(to), None), taken))
+                }));
                 let nodes: BTreeSet<usize> = (through.iter())
-                    .flat_map(|t| self.frontier(ctx, flow, (Some(t), Taken::Stored), &deps))
+                    .flat_map(|(t, taken)| self.frontier(ctx, flow, (Some(t), *taken), &deps))
                     .filter(|&x| !ctx.loan_marker(x))
                     .collect();
                 if !nodes.is_empty() {
@@ -3029,10 +3037,11 @@ impl<'p> Checker<'p> {
                     reached.extend(deps.into_iter().flatten());
                     // Of an instance whose clauses are known here, only where one lends it.
                     let own: BTreeSet<usize> = c.node.into_iter().chain(c.state).collect();
-                    match self.instance_lends(ctx, flow, c).is_disjoint(&own) {
-                        true => (BTreeSet::new(), Some(Vec::new())),
-                        false => (own, self.lent_referents(c)),
-                    }
+                    let refs = match self.instance_lends(ctx, flow, c).is_disjoint(&own) {
+                        true => Some(Vec::new()),
+                        false => self.lent_referents(c),
+                    };
+                    (own, refs)
                 }
                 false => (BTreeSet::new(), Some(Vec::new())),
             })
