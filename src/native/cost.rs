@@ -324,6 +324,7 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::SlotFailAt
         | RtFn::SlotEndAt
         | RtFn::SlotShortAt
+        | RtFn::Resolves
         | RtFn::SysRun
         | RtFn::SysTry
         | RtFn::SysRunIn => Runtime,

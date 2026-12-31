@@ -1,0 +1,163 @@
+// surface-only A-fs-order-sim ✅ R-Path clause 2 (systems.md §11.13): which of two errors an op of two paths tells, a creation through a slash, and a descriptor of a directory, which stays that directory whatever takes its name, on every device as Linux answers. What is not as expected is an event
+//~ OUTCOME value 0
+//~ TRACE
+use std::device::{OPEN_CREATE, OPEN_DIR, OPEN_EXCL, OPEN_READ, OPEN_WRITE, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_REPLACE, op_close, op_cwd, op_linkat, op_mkdirat, op_openat, op_removeat, op_renameat, op_statat, op_symlinkat, sys_run};
+
+const EPERM: Int = 1;
+const ENOENT: Int = 2;
+const EXDEV: Int = 18;
+const ENOTDIR: Int = 20;
+const EISDIR: Int = 21;
+const EINVAL: Int = 22;
+const ENOTEMPTY: Int = 39;
+const ELOOP: Int = 40;
+
+const NEW: Int = OPEN_CREATE | OPEN_WRITE;
+
+fn is(what: Str, got: Int, want: Int) {
+    if got != want { event(what) }
+}
+
+fn code(r: Result<Unit, Int>) -> Int {
+    match r {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+// The error of opening `path`, 0 where it opens.
+fn opened(d: &Fd, path: &[u8], flags: Int) -> Int with Sys {
+    match sys_run(op_openat(d, path, flags, 0o644)) {
+        Ok(f) => {
+            is("close", code(sys_run(op_close(f))), 0);
+            0
+        },
+        Err(e) => e,
+    }
+}
+
+fn makes(d: &Fd, dirs: &[&[u8]]) with Sys {
+    for p in dirs { is("make", code(sys_run(op_mkdirat(d, *p, 0o755))), 0) }
+}
+
+fn removes(d: &Fd, paths: &[&[u8]]) with Sys {
+    for p in paths { is("remove", code(sys_run(op_removeat(d, *p))), 0) }
+}
+
+fn link(d: &Fd, from: &[u8], to: &[u8]) -> Int with Sys {
+    code(sys_run(op_linkat(d, from, to)))
+}
+
+fn links(d: &Fd, target: &[u8], path: &[u8]) with Sys {
+    is("a link", code(sys_run(op_symlinkat(d, target, path))), 0)
+}
+
+// `op_linkat` looks its first path up before it reaches the second's directory, `op_renameat` reaches
+// both first.
+fn two_paths(d: &Fd) with Sys {
+    is("make f", opened(d, b"f", NEW), 0);
+    makes(d, &[b"d", b"d/e"]);
+    links(d, b"o", b"o");
+    is("link nothing out", link(d, b"none", b"../x"), ENOENT);
+    is("link nothing beneath a file", link(d, b"none", b"f/x"), ENOENT);
+    is("link nothing through a loop", link(d, b"none", b"o/x"), ENOENT);
+    is("link f out", link(d, b"f", b"../x"), EXDEV);
+    for how in [RENAME_REPLACE, RENAME_NOREPLACE, RENAME_EXCHANGE] {
+        is("rename nothing out", code(sys_run(op_renameat(d, b"none", b"../x", how))), EXDEV);
+        is("beneath a file", code(sys_run(op_renameat(d, b"none", b"f/x", how))), ENOTDIR);
+        is("through a loop", code(sys_run(op_renameat(d, b"none", b"o/x", how))), ELOOP)
+    };
+    is("make d/e/g", opened(d, b"d/e/g", NEW), 0);
+    is(
+        "rename a file to what it is in",
+        code(sys_run(op_renameat(d, b"d/e/g", b"d", RENAME_REPLACE))),
+        ENOTEMPTY,
+    );
+    is(
+        "swap one, a slash after it, with what it is in",
+        code(sys_run(op_renameat(d, b"d/e/g/", b"d", RENAME_EXCHANGE))),
+        EINVAL,
+    );
+    is("link a directory and a slash up", link(d, b"d/e/", b"x"), EPERM);
+    // One that may be searched and not read.
+    is("make w", code(sys_run(op_mkdirat(d, b"w", 0o300))), 0);
+    is("link w and a slash", link(d, b"w/", b"x"), EPERM);
+    removes(d, &[b"w", b"d/e/g", b"d/e", b"d", b"o", b"f"])
+}
+
+fn created(d: &Fd) with Sys {
+    is("make t", opened(d, b"t", NEW), 0);
+    links(d, b"t/", b"file");
+    links(d, b"none/", b"nothing");
+    links(d, b"round/", b"round");
+    links(d, b"none", b"free");
+    is("create through a slash to a file", opened(d, b"file", NEW), EISDIR);
+    is("to nothing", opened(d, b"nothing", NEW), EISDIR);
+    is("to itself", opened(d, b"round", NEW), EISDIR);
+    is("open it", opened(d, b"file", OPEN_READ), ENOTDIR);
+    is("open nothing", opened(d, b"nothing", OPEN_READ), ENOENT);
+    is("open a loop", opened(d, b"round", OPEN_READ), ELOOP);
+    is("create what is above", opened(d, b"../", NEW | OPEN_EXCL), EXDEV);
+    is("create beneath a file", opened(d, b"t/x/", NEW), ENOTDIR);
+    removes(d, &[b"t", b"file", b"nothing", b"round", b"free"])
+}
+
+// Swaps `a`, held open, with `with`; the held one keeps what is in it.
+fn stays(d: &Fd, with_: &[u8]) with Sys {
+    match sys_run(op_openat(d, b"a", OPEN_DIR, 0)) {
+        Ok(a) => {
+            is("swap", code(sys_run(op_renameat(d, b"a", with_, RENAME_EXCHANGE))), 0);
+            is("its own", opened(&a, b"in", OPEN_READ), 0);
+            is("not another's", opened(&a, b"beside", OPEN_READ), ENOENT);
+            is("make in it", opened(&a, b"new", NEW), 0);
+            is("up from it", opened(&a, b"..", OPEN_DIR), EXDEV);
+            is("swap back", code(sys_run(op_renameat(d, b"a", with_, RENAME_EXCHANGE))), 0);
+            is("it is there", opened(d, b"a/new", OPEN_READ), 0);
+            removes(d, &[b"a/new"]);
+            is("close a", code(sys_run(op_close(a))), 0)
+        },
+        Err(e) => is("open a", e, 0),
+    }
+}
+
+fn held(d: &Fd) with Sys {
+    makes(d, &[b"a", b"b"]);
+    is("make a/in", opened(d, b"a/in", NEW), 0);
+    is("make b/beside", opened(d, b"b/beside", NEW), 0);
+    is("make beside", opened(d, b"beside", NEW), 0);
+    links(d, b"..", b"l");
+    links(d, b".", b"here");
+    stays(d, b"b");
+    stays(d, b"l");
+    stays(d, b"here");
+    removes(d, &[b"l", b"here", b"beside", b"b/beside", b"a/in"]);
+    match sys_run(op_openat(d, b"a", OPEN_DIR, 0)) {
+        Ok(a) => {
+            removes(d, &[b"a"]);
+            is("make in what is gone", opened(&a, b"x", NEW), ENOENT);
+            is(
+                "stat it",
+                match sys_run(op_statat(&a, b".", 1, &mut [0u8; 128])) {
+                    Ok(_) => 0,
+                    Err(e) => e,
+                },
+                0,
+            );
+            is("close it", code(sys_run(op_close(a))), 0)
+        },
+        Err(e) => is("open a", e, 0),
+    };
+    removes(d, &[b"b"])
+}
+
+fn main() -> Int with Sys {
+    match sys_run(op_cwd()) {
+        Ok(d) => {
+            two_paths(&d);
+            created(&d);
+            held(&d);
+            code(sys_run(op_close(d)))
+        },
+        Err(e) => e,
+    }
+}

@@ -1473,6 +1473,8 @@ struct M<'a, 'p, 't> {
     /// (systems.md §21.14): what a crash may take back. Changed only with `files`, so the
     /// accesses `files` records cover it.
     names_unsynced: Vec<files::NameChange>,
+    /// The host's directories the run was given, held from its start (`HostDirs`).
+    host_dirs: files::HostDirs,
     /// The label (R-Device clause 14) of the process whose device op runs now: its continuation's
     /// for an op a slot table completes, else 0. Each unsynced change records it (`by`).
     op_by: i64,
@@ -2034,6 +2036,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             fds: Tracked::new(Field::Fds, &log, Vec::new()),
             files: Tracked::new(Field::Files, &log, FsNode::tree(limits.world)),
             names_unsynced: Vec::new(),
+            host_dirs: files::HostDirs::hold(limits.world),
             op_by: 0,
             device_clock: Tracked::new(Field::DeviceClock, &log, vec![0]),
             sleepers: Tracked::new(Field::Sleepers, &log, vec![0]),

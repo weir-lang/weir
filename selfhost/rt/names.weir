@@ -6,7 +6,7 @@
 // to. A message that is not so built tells nothing.
 use std::buf::{Buf};
 use std::bytes::{ends_with, eq_ignore_ascii_case, lines, range, split, split_ascii_whitespace};
-use std::bytes::{starts_with, to_ascii_lowercase};
+use std::bytes::{split_once, starts_with, to_ascii_lowercase};
 use rt::op::{EINVAL};
 
 pub const NOENT: i32 = 2;
@@ -132,9 +132,9 @@ fn uncommented(line: &[u8], marks: &[u8]) -> &{line} [u8] {
     range(line, 0, end) ?? line
 }
 
-// Whether `name` is the host itself's, of which no server is asked (RFC 6761 6.3).
+// Whether `name`, with no dot at its end, is the host itself's, of which nobody is asked (RFC 6761 6.3).
 pub fn is_local(name: &[u8]) -> Bool with Alloc {
-    let small: Buf<u8> = to_ascii_lowercase(undotted(name));
+    let small: Buf<u8> = to_ascii_lowercase(name);
     &small[..] == b"localhost" || ends_with(&small, b".localhost")
 }
 
@@ -144,24 +144,29 @@ pub fn local(to: &mut Buf<Ip>) with Alloc {
 }
 
 // Whether `name` is an address as text, which is then in `to`; or an errno: one that is none and yet
-// looks like one, by a colon or a number at its end, is no host's.
+// looks like one, by a colon or a number at its end, is no host's, nor is one with nothing between two
+// dots or before the first.
 pub fn numeric(name: &[u8], to: &mut Buf<Ip>) -> Result<Bool, i32> with Alloc {
     if name.contains(&0) { return Err(EINVAL) };
     if let Some(ip) = read(name) {
         to.push(ip);
         return Ok(true)
     };
-    let last: &[u8] = b"";
-    for label in split(undotted(name), b'.') { last = label };
-    let number = !last.is_empty() && last.iter().all(|c| b'0' <= *c <= b'9')
-        || starts_with(last, b"0x") && last.iter().skip(2).all(|c| hex(*c) is Some(_));
-    if name.is_empty() || name.contains(&b':') || number { Err(NOENT) } else { Ok(false) }
+    let (last, empty): (&[u8], Bool) = (b"", false);
+    for label in split(undotted(name), b'.') {
+        last = label;
+        empty = empty || label.is_empty()
+    };
+    let number = last.iter().all(|c| b'0' <= *c <= b'9')
+        || (starts_with(last, b"0x") || starts_with(last, b"0X"))
+            && last.iter().skip(2).all(|c| hex(*c) is Some(_));
+    if empty || name.contains(&b':') || number { Err(NOENT) } else { Ok(false) }
 }
 
 // The addresses of `name` on the simulated network, whose one host is the program's.
 pub fn simulated(name: &[u8], to: &mut Buf<Ip>) -> Result<Unit, i32> with Alloc {
     if numeric(name, to)? { return Ok(()) };
-    if !is_local(name) { return Err(NOENT) };
+    if !is_local(undotted(name)) { return Err(NOENT) };
     local(to);
     Ok(())
 }
@@ -170,13 +175,38 @@ pub fn simulated(name: &[u8], to: &mut Buf<Ip>) -> Result<Unit, i32> with Alloc 
 
 // What /etc/resolv.conf says (resolv.conf(5)).
 pub struct Config {
-    pub servers: Buf<Ip>,
+    pub servers: Buf<Server>,
     // What a name with few dots is looked for under.
     pub search: Buf<Buf<u8>>,
     // With how many dots a name is tried as it is first.
     pub dots: usize,
     pub timeout: i64,
     pub attempts: usize,
+}
+
+// A name server, and what follows the `%` of a link-local one: its interface, by name or number.
+pub struct Server {
+    pub ip: Ip,
+    pub zone: Buf<u8>,
+}
+
+// The server that `text` is the address of.
+fn server(text: &[u8]) -> Option<Server> with Alloc {
+    let (ip, zone) = split_once(text, b'%') ?? (text, &b""[..]);
+    let ip = read(ip)?;
+    if zone.is_empty() == text.contains(&b'%') || ip.0[0] == 4 && !zone.is_empty() { return None };
+    Some(Server { ip, zone: Buf::from_slice(zone) })
+}
+
+// The number `text` is, in digits alone.
+pub fn number(text: &[u8]) -> Option<u32> {
+    if text.is_empty() || 9 < text.len() { return None };
+    let n = 0u32;
+    for &c in text {
+        if !(b'0' <= c <= b'9') { return None };
+        n = n *% 10 +% u32::from(c -% b'0')
+    };
+    Some(n)
 }
 
 const SECOND: i64 = 1_000_000_000;
@@ -193,8 +223,8 @@ pub fn configured(text: &[u8]) -> Config with Alloc {
         let words = split_ascii_whitespace(uncommented(line, b"#;"));
         let Some(first) = words.next() else { continue };
         if first == b"nameserver" {
-            if let Some(ip) = words.next() && let Some(r) = read(ip) && c.servers.len() < 3 {
-                c.servers.push(r)
+            if let Some(w) = words.next() && c.servers.len() < 3 && let Some(s) = server(w) {
+                c.servers.push(s)
             }
         } else if first == b"search" || first == b"domain" {
             // The last such line holds.
@@ -212,7 +242,9 @@ pub fn configured(text: &[u8]) -> Config with Alloc {
             }
         }
     };
-    if c.servers.is_empty() { c.servers.push(four(&[127, 0, 0, 1])) };
+    if c.servers.is_empty() {
+        c.servers.push(Server { ip: four(&[127, 0, 0, 1]), zone: Buf::new() })
+    };
     c
 }
 
@@ -314,6 +346,8 @@ pub enum Told {
     Cut,
     // The server could not say, or what it said is not well built.
     Failed,
+    // Nothing was said in the time there was.
+    Silent,
     // There is no such name.
     Unknown,
     // The addresses, none where the name has none of the family.

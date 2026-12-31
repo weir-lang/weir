@@ -3655,6 +3655,10 @@ fn until_real_backends() {
             "outcome: value 0\ntrace: \n",
         ),
         (
+            include_str!("corpus/accept/A-io-socket-kinds.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
             include_str!("corpus/accept/A-io-udp.w"),
             "outcome: value 0\ntrace: \n",
         ),

@@ -28,12 +28,17 @@ enum Way: copy {
 }
 
 struct World {
-    hosts: Str,
+    hosts: Buf<u8>,
     conf: Str,
     // Server 10.0.0.1, 10.0.0.2 and 10.0.0.3.
     ways: [Way; 3],
     now: i64,
+    due: i64,
+    // Where the last datagram went, by the scope of its address.
+    scopes: u64,
     drawn: u64,
+    // Whether the system has no number nobody can guess.
+    guessed: Bool,
     // The questions each was sent, and the sockets open.
     asked: [usize; 3],
     open: usize,
@@ -52,11 +57,14 @@ const SECOND: i64 = 1_000_000_000;
 
 fn world(ways: [Way; 3]) -> World with Alloc {
     World {
-        hosts: "127.0.0.1 localhost\n10.1.1.1 near\n",
+        hosts: Buf::from_slice(b"127.0.0.1 localhost\n10.1.1.1 near\n"),
         conf: "nameserver 10.0.0.1\nnameserver 10.0.0.2\nnameserver 10.0.0.3\noptions timeout:1\nsearch lan",
         ways,
         now: 0,
+        due: 30 *% SECOND,
+        scopes: 0,
         drawn: 0x5555_1111_2222_3333,
+        guessed: false,
         asked: [0; 3],
         open: 0,
         server: [0; 256],
@@ -110,19 +118,21 @@ fn named(q: &[u8]) -> Buf<u8> with Alloc, Panic {
 
 handler Play(mut w: &mut World) for Names with Alloc, Panic {
     fn file(path, to) {
+        if path == b"/sys/class/net/eth7/ifindex\0" { return to.extend_from_slice(b"7\n") };
         to.extend_from_slice(
-            if path == b"/etc/hosts\0" { self.w.hosts.as_bytes() } else { self.w.conf.as_bytes() },
+            if path == b"/etc/hosts\0" { &self.w.hosts[..] } else { self.w.conf.as_bytes() },
         )
     }
     fn draw() {
         self.w.drawn += 0x1_0001;
-        self.w.drawn
+        if self.w.guessed { None } else { Some(self.w.drawn) }
     }
     fn open(server, kind) {
         let r = [0u8; 24];
         server.record(&mut r);
         // Nothing leads to an address of 9.0.0.0/8.
         if r[4] == 9 { return -101 };
+        if r[4] == 0xFE { self.w.scopes = server.0[3] };
         let s = self.w.made;
         self.w.made += 1;
         self.w.open += 1;
@@ -204,9 +214,10 @@ handler Play(mut w: &mut World) for Names with Alloc, Panic {
 // The addresses of `name` in `w`, by what each ends in, IPv6's from 1000 on.
 fn found(w: &mut World, name: &[u8]) -> Result<Buf<i32>, i32> with Alloc, Panic {
     let all: Buf<Ip> = Buf::new();
+    let w_due = w.due;
     let r = {
         with Play(&mut *w);
-        resolve(name, &mut all)
+        resolve(name, false, w_due, &mut all)
     };
     // Whatever became of it, no socket stays open.
     assert_eq(w.open, 0);
@@ -229,7 +240,8 @@ fn a_name_is_looked_for_in_the_tables_first() with Alloc, Panic {
     let ways = [Has(1), Has(2), Has(3)];
     is(ways, b"near", &[1]);
     is(ways, b"NEAR.", &[1]);
-    is(ways, b"localhost", &[1]);
+    // Whatever the table says, and nobody is asked.
+    is(ways, b"localhost", &[1001, 1]);
     is(ways, b"a.localhost", &[1001, 1]);
     is(ways, b"::7", &[1007]);
     let w = world(ways);
@@ -256,7 +268,23 @@ fn the_next_server_is_asked_where_one_cannot_tell() with Alloc, Panic {
     w.conf = "nameserver 10.0.0.1\nnameserver 10.0.0.2\nnameserver 10.0.0.3\noptions timeout:1";
     assert_eq(found(&mut w, b"far.org") is Err(EAGAIN), true);
     assert_eq(w.now, 6 * SECOND);
-    for n in &w.asked { assert_eq(*n, 4) }
+    for n in &w.asked { assert_eq(*n, 4) };
+    // A name in silence is the last that is tried, however many domains there are.
+    let w = world([Silent, Silent, Silent]);
+    w.conf = "nameserver 10.0.0.1\noptions timeout:1\nsearch a b c d e f";
+    assert_eq(found(&mut w, b"far") is Err(EAGAIN), true);
+    assert_eq(w.now, 2 * SECOND);
+    assert_eq(w.asked[0], 4);
+    // And nothing goes on past the end of the look-up, one that never came to its turn among them.
+    let w = world([Silent, Silent, Silent]);
+    w.conf = "nameserver 10.0.0.1\nnameserver 10.0.0.2\noptions timeout:30 attempts:5";
+    assert_eq(found(&mut w, b"far") is Err(EAGAIN), true);
+    assert_eq(w.now, 30 * SECOND);
+    assert_eq(w.asked[1], 0);
+    let late = world([Has(1), Has(1), Has(1)]);
+    late.due = 0;
+    assert_eq(found(&mut late, b"far") is Err(EAGAIN), true);
+    assert_eq(late.asked[0], 0)
 }
 
 #[test]
@@ -280,7 +308,54 @@ fn a_short_name_is_looked_for_under_the_domains_first() with Alloc, Panic {
 #[test]
 fn an_address_nothing_leads_to_comes_last() with Alloc, Panic {
     let w = world([Silent, Silent, Silent]);
-    w.hosts = "9.0.0.1 many\n10.0.0.2 many\nfd00::3 many\n2001:db8::4 many\n10.0.0.5 many";
+    w.hosts = Buf::from_slice(
+        b"9.0.0.1 many\n10.0.0.2 many\nfd00::3 many\n2001:db8::4 many\n10.0.0.5 many",
+    );
     let got = assert_ok(found(&mut w, b"many"));
     assert_eq(&got[..] == &[1004i32, 2, 5, 1003, 1][..], true)
+}
+
+#[test]
+fn a_name_is_found_however_long_the_table() with Alloc, Panic {
+    let w = world([Broken, Broken, Broken]);
+    // Two million bytes of others before it.
+    w.hosts.clear();
+    for _ in 0..70_000 { w.hosts.extend_from_slice(b"0.0.0.0 an.advertiser.example\n") };
+    w.hosts.extend_from_slice(b"10.1.1.9 last\n");
+    let got = assert_ok(found(&mut w, b"last"));
+    assert_eq(&got[..] == &[9i32][..], true)
+}
+
+#[test]
+fn what_is_missing_ends_a_look_up_rather_than_hold_it() with Alloc, Panic {
+    let w = world([Has(1), Has(1), Has(1)]);
+    w.guessed = true;
+    assert_eq(found(&mut w, b"far.org") is Err(EAGAIN), true);
+    assert_eq(w.asked[0], 0)
+}
+
+#[test]
+fn a_link_local_server_is_reached_by_its_interface() with Alloc, Panic {
+    for (text, scope) in [
+        ("nameserver fe80::1%eth7", 7u64),
+        ("nameserver fe80::1%3", 3),
+        ("nameserver fe80::1", 0),
+    ] {
+        let w = world([Has(1), Has(1), Has(1)]);
+        w.conf = text;
+        let got = assert_ok(found(&mut w, b"far.org"));
+        assert_eq(got.len(), 2);
+        assert_eq(w.scopes, scope)
+    }
+}
+
+#[test]
+fn a_confined_program_asks_nobody() with Alloc, Panic {
+    let w = world([Has(1), Has(1), Has(1)]);
+    let all: Buf<Ip> = Buf::new();
+    with Play(&mut w);
+    assert_eq(resolve(b"localhost", true, i64::MAX, &mut all), Ok(()));
+    assert_eq(resolve(b"10.0.0.7", true, i64::MAX, &mut all), Ok(()));
+    assert_eq(resolve(b"near", true, i64::MAX, &mut all), Err(38));
+    assert_eq(all.len(), 3)
 }

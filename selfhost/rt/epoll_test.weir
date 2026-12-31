@@ -26,6 +26,9 @@ const AGAIN: i64 = -11;
 
 const EINPROGRESS: i64 = -115;
 
+// A socket of datagrams, every other being a stream's.
+const PACKETS: i32 = 6;
+
 const BELL: u32 = u32::MAX;
 
 fn world() -> World {
@@ -54,6 +57,9 @@ handler Wire(w: &World) for Sockets {
     }
     fn recv_from(_fd, _into, _from) {
         AGAIN
+    }
+    fn datagrams(fd) {
+        fd == PACKETS
     }
     fn socket(_family, _kind) {
         9
@@ -216,6 +222,25 @@ fn a_read_waits_for_its_event_and_is_not_tried_before() with Alloc, Panic {
     assert_eq(w.reads.load(SeqCst), reads + 1);
     p.cancel(4, &mut landed);
     assert_eq(all(&mut landed), Buf::from_slice(&[ended(5, 3), cancelled(4)]));
+    p.close()
+}
+
+#[test]
+fn a_short_datagram_may_have_another_behind_it() with Alloc, Panic {
+    let w = world();
+    with Wire(&w);
+    with Kernel(&w);
+    with Clock(&w);
+    with NoFiles;
+    with NoBell;
+    let (p, landed) = (assert_ok(open(4)), Landed::new());
+    p.submit(Flight::new(1, read(PACKETS)), i64::MAX, &mut landed);
+    w.arrives.store(3, SeqCst);
+    w.tell(6, IN);
+    p.turn(i64::MAX, &mut landed);
+    // No event tells of the second, which came with the first.
+    p.submit(Flight::new(2, read(PACKETS)), i64::MAX, &mut landed);
+    assert_eq(all(&mut landed), Buf::from_slice(&[ended(1, 3), ended(2, 3)]));
     p.close()
 }
 

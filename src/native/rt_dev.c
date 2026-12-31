@@ -446,8 +446,15 @@ static uint32_t *fdgen_at(int fd) { return fd_cell(g_fdgen, fd); }
 
 uint32_t weir_dev_closes(int fd) { return __atomic_load_n(fdgen_at(fd), __ATOMIC_ACQUIRE); }
 
+/* A generation is odd while its number is a socket of datagrams, which `fd_is_datagrams` makes it
+ * before anyone else has the number and a close undoes. */
+static int fd_datagrams(int fd) { return (int)(__atomic_load_n(fdgen_at(fd), __ATOMIC_ACQUIRE) & 1); }
+
+static void fd_is_datagrams(int fd) { __atomic_fetch_or(fdgen_at(fd), 1, __ATOMIC_ACQ_REL); }
+
 int weir_dev_close(int fd) {
-  __atomic_add_fetch(fdgen_at(fd), 1, __ATOMIC_ACQ_REL);
+  uint32_t *g = fdgen_at(fd);
+  __atomic_add_fetch(g, 2 - (__atomic_load_n(g, __ATOMIC_ACQUIRE) & 1), __ATOMIC_ACQ_REL);
   return close(fd);
 }
 
@@ -684,7 +691,8 @@ static void watch_learn(Worker *w, const Entry *e, int r, int64_t val) {
   if (e->fd < 0 || (uint32_t)e->fd >= w->wcap) return;
   Watch *wt = &w->watch[e->fd];
   if (r == 0) wt->ready &= ~e->wait;
-  else if (r == 1 && e->op.op == WEIR_DEV_RECV && (uint64_t)val < e->op.len) wt->ready &= ~(uint32_t)RD_IN;
+  else if (r == 1 && e->op.op == WEIR_DEV_RECV && (uint64_t)val < e->op.len && !fd_datagrams(e->fd))
+    wt->ready &= ~(uint32_t)RD_IN;
 }
 
 static void timer_remove(Worker *w, Entry *e);
@@ -801,6 +809,7 @@ static int bind_on(const WeirDevOp *op, int backlog, int share) {
     errno = err;
     return -1;
   }
+  if (!backlog) fd_is_datagrams(s);
   return s;
 }
 
@@ -1722,8 +1731,8 @@ int weir_dev_map_fault(void *addr) {
 }
 #endif
 
+/* OPENAT, its flags and mode in their domain (`operand_err`). */
 static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t mode, int64_t *val) {
-  if (!weir_dev_open_flags_ok(flags)) return EINVAL;
   FsPath p;
   int err = fs_split(&p, s, n);
   if (err) return err;
@@ -1867,7 +1876,11 @@ static int fs_link(int dir, char *from, size_t nf, char *to, size_t nt) {
   if (fs_dots(&f) || fs_dots(&t)) return EINVAL;
   int fd, tdir, fown, town, slash = f.end < f.n;
   if (slash) {
-    fd = fs_beneath(dir, f.s, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+#if defined(__APPLE__)
+    fd = fs_beneath(dir, f.s, O_SEARCH | O_CLOEXEC, 0);
+#else
+    fd = fs_beneath(dir, f.s, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+#endif
     err = fd < 0 ? errno : 0;
     fown = 1;
   } else {
@@ -1876,6 +1889,9 @@ static int fs_link(int dir, char *from, size_t nf, char *to, size_t nt) {
   if (err) return err;
   err = fs_parent(dir, &t, &tdir, &town);
   if (err) {
+    /* A name that is not there is told before a second path that leads nowhere. */
+    struct stat st;
+    if (!slash && fstatat(fd, f.s + f.start, &st, AT_SYMLINK_NOFOLLOW) < 0) err = errno;
     if (fown) close(fd);
     return err;
   }
@@ -1890,6 +1906,10 @@ static int fs_link(int dir, char *from, size_t nf, char *to, size_t nt) {
   if (linkat(fd, slash ? "." : f.s + f.start, tdir, t.s + t.start, 0) < 0) err = errno;
 #if defined(__APPLE__)
   if (slash && err == EISDIR) err = EPERM;
+#else
+  /* Landlock refuses a link between two directories by EXDEV before the file system says EPERM. */
+  struct stat a, b;
+  if (slash && err == EXDEV && fstat(fd, &a) == 0 && fstat(tdir, &b) == 0 && a.st_dev == b.st_dev) err = EPERM;
 #endif
   if (town) close(tdir);
   if (fown) close(fd);
@@ -2554,66 +2574,10 @@ int64_t weir_dev_fs_at(const WeirDevOp *op) {
 }
 
 /* The epoll and kqueue backends run READ_AT and WRITE_AT on the pool too. */
-/* Whether the process gave up what its root does not hold (`weir_dev_confine`): the tables and the
- * modules that a name is looked up by are out of its reach then. */
+/* Whether the process gave up what its root does not hold. */
 static int confined;
 
-/* The errno of `getaddrinfo`'s answer `r`. */
-static int resolve_err(int r) {
-  switch (r) {
-  case EAI_NONAME:
-#if defined(EAI_NODATA) && EAI_NODATA != EAI_NONAME
-  case EAI_NODATA:
-#endif
-#if defined(EAI_ADDRFAMILY)
-  case EAI_ADDRFAMILY:
-#endif
-    return ENOENT;
-  case EAI_AGAIN: return EAGAIN;
-  case EAI_MEMORY: return ENOMEM;
-  case EAI_SYSTEM: return errno;
-  default: return EIO;
-  }
-}
-
-/* RESOLVE by the system's resolver, which orders the addresses and gives up when it does: the
- * records in `to`, how many in `*val`. `name` has a NUL behind it. */
-static int resolve(const char *name, uint64_t len, uint8_t *to, uint64_t cap, int64_t *val) {
-  if (confined) return ENOSYS;
-  WeirDevAddr own[2];
-  int n = weir_dev_numeric(name, len, own);
-  if (n < 0) return -n;
-  struct addrinfo want = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM}, *all = NULL;
-  int r = n ? 0 : getaddrinfo(name, NULL, &want, &all);
-  if (r) n = weir_dev_localhost(name, len, own); /* a system that does not know it */
-  if (n) {
-    *val = n;
-    return weir_dev_addrs_write(to, cap, own, n);
-  }
-  if (r) return resolve_err(r);
-  int err = 0;
-  n = 0;
-  for (struct addrinfo *a = all; a && !err; a = a->ai_next) {
-    WeirDevAddr at = {0};
-    if (a->ai_family == AF_INET) {
-      at.family = WEIR_DEV_ADDR_IPV4;
-      memcpy(at.ip, &((const struct sockaddr_in *)(const void *)a->ai_addr)->sin_addr, 4);
-    } else if (a->ai_family == AF_INET6) {
-      const struct sockaddr_in6 *six = (const void *)a->ai_addr;
-      at.family = WEIR_DEV_ADDR_IPV6;
-      memcpy(at.ip, &six->sin6_addr, 16);
-      at.scope = six->sin6_scope_id;
-    } else {
-      continue;
-    }
-    uint64_t used = (uint64_t)n * WEIR_DEV_ADDR_LEN_V6;
-    err = weir_dev_addrs_write(to + used, cap - used, &at, 1);
-    n++;
-  }
-  freeaddrinfo(all);
-  *val = n;
-  return err || n ? err : ENOENT;
-}
+int weir_dev_confined(void) { return confined; }
 
 int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
   int fd = (int)op->fd;
@@ -2670,9 +2634,6 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
     break;
   case WEIR_DEV_SYMLINKAT:
     err = fs_symlink(fd, (char *)op->buf, (size_t)op->len, (char *)op->buf2, (size_t)op->len2);
-    break;
-  case WEIR_DEV_RESOLVE:
-    err = resolve((const char *)op->buf, op->len, (uint8_t *)op->buf2, op->len2, val);
     break;
   case WEIR_DEV_CLOSE:
     err = weir_dev_fs_close(fd, op->y != 0);
@@ -2744,6 +2705,38 @@ static int g_pool_threads;        /* threads started, written under g_pool_lock 
 /* 1 once a worker kept an io_uring, whose async workers may share the descriptor table (atomic). */
 static int g_ring_made;
 
+/* Hands the finished job `j` to its worker. */
+static void job_post(Job *j) {
+  j->next = NULL;
+  Worker *w = &g_workers[j->worker];
+  pthread_mutex_lock(&w->posted_lock);
+  if (w->posted_tail) w->posted_tail->next = j;
+  else w->posted_head = j;
+  w->posted_tail = j;
+  /* Published before `sleeping` is read (`weir_dev_wake`), as the owner sets `sleeping` before
+   * it reads `nposted`: one of the two sees the other. */
+  __atomic_store_n(&w->nposted, w->nposted + 1, __ATOMIC_SEQ_CST);
+  int worker = j->worker;
+  pthread_mutex_unlock(&w->posted_lock);
+  weir_dev_wake(worker);
+}
+
+/* Starts a detached thread at `body`, 0 or an errno. It takes no signal: they go to the program's
+ * threads. */
+static int thread_start(void *(*body)(void *)) {
+  sigset_t all, old;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &old);
+  pthread_t t;
+  pthread_attr_t at;
+  pthread_attr_init(&at);
+  pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+  int err = pthread_create(&t, &at, body, NULL);
+  pthread_attr_destroy(&at);
+  pthread_sigmask(SIG_SETMASK, &old, NULL);
+  return err;
+}
+
 static void *pool_main(void *arg) {
   (void)arg;
   for (;;) {
@@ -2756,40 +2749,16 @@ static void *pool_main(void *arg) {
     int64_t val = 0;
     j->ok = weir_dev_fs_run(&j->op, &val) == 1;
     j->val = val;
-    j->next = NULL;
-    Worker *w = &g_workers[j->worker];
-    pthread_mutex_lock(&w->posted_lock);
-    if (w->posted_tail) w->posted_tail->next = j;
-    else w->posted_head = j;
-    w->posted_tail = j;
-    /* Published before `sleeping` is read (`weir_dev_wake`), as the owner sets `sleeping` before
-     * it reads `nposted`: one of the two sees the other. */
-    __atomic_store_n(&w->nposted, w->nposted + 1, __ATOMIC_SEQ_CST);
-    int worker = j->worker;
-    pthread_mutex_unlock(&w->posted_lock);
-    weir_dev_wake(worker);
+    job_post(j);
   }
   return NULL;
 }
 
-/* Starts the pool's threads, under g_pool_lock; 0 once one runs, else pthread_create's errno. A
- * pool thread takes no signal: they go to the program's threads. */
+/* Starts the pool's threads, under g_pool_lock; 0 once one runs, else pthread_create's errno. */
 static int pool_start(void) {
   int err = 0;
-  sigset_t all, old;
-  sigfillset(&all);
-  pthread_sigmask(SIG_SETMASK, &all, &old);
-  while (g_pool_threads < POOL_THREADS) {
-    pthread_t t;
-    pthread_attr_t at;
-    pthread_attr_init(&at);
-    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    err = pthread_create(&t, &at, pool_main, NULL);
-    pthread_attr_destroy(&at);
-    if (err) break;
+  while (g_pool_threads < POOL_THREADS && !(err = thread_start(pool_main)))
     __atomic_store_n(&g_pool_threads, g_pool_threads + 1, __ATOMIC_RELEASE);
-  }
-  pthread_sigmask(SIG_SETMASK, &old, NULL);
   return g_pool_threads > 0 ? 0 : err;
 }
 
@@ -2840,6 +2809,284 @@ static void pool_drain(Worker *w) {
     free(j);
     j = next;
   }
+}
+
+/* ---- look-ups of names (RESOLVE, systems.md §28.5) ----
+ *
+ * `getaddrinfo` blocks for as long as a server lets it and cannot be stopped, so it runs on
+ * threads of its own, LOOK_THREADS at most at work, and a file op waits for none of them. Every
+ * look-up is over WEIR_DEV_LOOK_NS after it began: `look_clock` then answers it EAGAIN, and a
+ * thread still in the call is lost, to which another may be started in its place, LOOK_LOST at
+ * most. A lost thread that comes back finds its look-up answered and touches nothing of the
+ * caller's: it has a copy of the name, what the call found is its own, and the records are
+ * written to the op's buffer under `g_look_lock` by the one that answers. */
+#define LOOK_THREADS 4
+#define LOOK_LOST 28
+
+typedef struct Look Look;
+struct Look {
+  Look *next;   /* in `g_looks`, the unanswered ones by `due` */
+  int64_t due;  /* on NOW's clock */
+  Job *job;     /* its completion's, NULL for a caller that waits in `look_here` */
+  uint8_t *to;  /* the caller's buffer, until it is answered */
+  uint64_t cap;
+  int refs;     /* the list's, the thread's in the call, the caller's in `look_here` */
+  int taken, answered, ok;
+  int64_t val;
+  char name[];
+};
+
+static pthread_mutex_t g_look_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_look_work = PTHREAD_COND_INITIALIZER; /* one to take */
+static pthread_cond_t g_look_said = PTHREAD_COND_INITIALIZER; /* one answered, for `look_here` */
+static pthread_cond_t g_look_first;                           /* a first one, for `look_clock` */
+/* Under g_look_lock: the unanswered look-ups, and the threads at work or idle, those idle, and those
+ * lost. */
+static Look *g_looks;
+static int g_look_live, g_look_idle, g_look_lost;
+static int g_look_clock; /* 1 once `look_clock` runs; read by `weir_dev_table_shared` (atomic) */
+
+/* The errno of `getaddrinfo`'s answer `r`. */
+static int resolve_err(int r) {
+  switch (r) {
+  case EAI_NONAME:
+#if defined(EAI_NODATA) && EAI_NODATA != EAI_NONAME
+  case EAI_NODATA:
+#endif
+#if defined(EAI_ADDRFAMILY)
+  case EAI_ADDRFAMILY:
+#endif
+    return ENOENT;
+  case EAI_AGAIN: return EAGAIN;
+  case EAI_MEMORY: return ENOMEM;
+  case EAI_SYSTEM: return errno;
+  default: return EIO;
+  }
+}
+
+static void look_drop(Look *l) {
+  if (--l->refs == 0) free(l);
+}
+
+/* Answers `l`, under g_look_lock. */
+static void look_answer(Look *l, int err, int64_t n) {
+  Look **at = &g_looks;
+  while (*at != l) at = &(*at)->next;
+  *at = l->next;
+  l->answered = 1;
+  l->ok = !err;
+  l->val = err ? err : n;
+  if (l->job) {
+    l->job->ok = l->ok;
+    l->job->val = l->val;
+    job_post(l->job);
+  } else {
+    pthread_cond_broadcast(&g_look_said);
+  }
+  look_drop(l);
+}
+
+static Look *look_next(void) {
+  Look *l = g_looks;
+  while (l && l->taken) l = l->next;
+  return l;
+}
+
+/* The addresses of `all` as `*to`, the caller's to free; how many. */
+static int look_found(const struct addrinfo *all, WeirDevAddr **to) {
+  int n = 0;
+  for (const struct addrinfo *a = all; a; a = a->ai_next) n++;
+  *to = xcalloc((size_t)n + 1, sizeof **to);
+  n = 0;
+  for (const struct addrinfo *a = all; a; a = a->ai_next) {
+    WeirDevAddr *at = &(*to)[n];
+    if (a->ai_family == AF_INET) {
+      at->family = WEIR_DEV_ADDR_IPV4;
+      memcpy(at->ip, &((const struct sockaddr_in *)(const void *)a->ai_addr)->sin_addr, 4);
+    } else if (a->ai_family == AF_INET6) {
+      const struct sockaddr_in6 *six = (const void *)a->ai_addr;
+      at->family = WEIR_DEV_ADDR_IPV6;
+      memcpy(at->ip, &six->sin6_addr, 16);
+      at->scope = six->sin6_scope_id;
+    } else {
+      continue;
+    }
+    n++;
+  }
+  return n;
+}
+
+static void *look_main(void *arg) {
+  (void)arg;
+  pthread_mutex_lock(&g_look_lock);
+  for (;;) {
+    Look *l;
+    while (!(l = look_next())) {
+      g_look_idle++;
+      pthread_cond_wait(&g_look_work, &g_look_lock);
+      g_look_idle--;
+    }
+    l->taken = 1;
+    l->refs++;
+    pthread_mutex_unlock(&g_look_lock);
+    const struct addrinfo want = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
+    struct addrinfo *all = NULL;
+    WeirDevAddr *found = NULL;
+    int n = 0, r = getaddrinfo(l->name, NULL, &want, &all), err = r ? resolve_err(r) : 0;
+    if (!r) {
+      n = look_found(all, &found);
+      freeaddrinfo(all);
+      if (n == 0) err = ENOENT;
+    }
+    pthread_mutex_lock(&g_look_lock);
+    int late = l->answered;
+    if (!late) {
+      if (!err) err = weir_dev_addrs_write(l->to, l->cap, found, n);
+      look_answer(l, err, n);
+    }
+    look_drop(l);
+    free(found);
+    if (late) {
+      g_look_lost--;
+      if (g_look_live >= LOOK_THREADS) break;
+      g_look_live++;
+    }
+  }
+  pthread_mutex_unlock(&g_look_lock);
+  return NULL;
+}
+
+/* Starts a thread for each look-up that none waits to take, as many as may be; 0, or an errno where
+ * none is at work. Under g_look_lock. */
+static int look_staff(void) {
+  int more = -g_look_idle, err = 0;
+  for (const Look *l = g_looks; l; l = l->next) more += !l->taken;
+  for (; more > 0 && g_look_live < LOOK_THREADS && g_look_live + g_look_lost < LOOK_THREADS + LOOK_LOST; more--) {
+    if ((err = thread_start(look_main))) break;
+    g_look_live++;
+  }
+  return g_look_live + g_look_lost > 0 ? 0 : err;
+}
+
+static void *look_clock(void *arg) {
+  (void)arg;
+  pthread_mutex_lock(&g_look_lock);
+  for (;;) {
+    Look *l = g_looks;
+    if (!l) {
+      pthread_cond_wait(&g_look_first, &g_look_lock);
+      continue;
+    }
+    int64_t now = weir_dev_now();
+    if (now < l->due) {
+#if defined(__APPLE__)
+      struct timespec left = ns_to_ts(l->due - now);
+      pthread_cond_timedwait_relative_np(&g_look_first, &g_look_lock, &left);
+#else
+      struct timespec due = ns_to_ts(l->due);
+      pthread_cond_timedwait(&g_look_first, &g_look_lock, &due);
+#endif
+      continue;
+    }
+    if (l->taken) {
+      g_look_live--;
+      g_look_lost++;
+    }
+    look_answer(l, EAGAIN, 0);
+    look_staff();
+  }
+  return NULL;
+}
+
+/* A look-up that needs nobody asked: 1 with `*ok` and `*val`, else 0. */
+static int look_known(const WeirDevOp *op, int64_t *ok, int64_t *val) {
+  WeirDevAddr own[2];
+  int n = weir_dev_numeric(op->buf, op->len, own);
+  if (n == 0) n = weir_dev_localhost(op->buf, op->len, own);
+  if (n == 0 && weir_dev_confined()) n = -ENOSYS;
+  if (n == 0) return 0;
+  int err = n < 0 ? -n : weir_dev_addrs_write(op->buf2, op->len2, own, n);
+  *ok = !err;
+  *val = err ? err : n;
+  return 1;
+}
+
+/* Begins the look-up `op`, whose completion is `job` or NULL: it, or NULL and `*err`. Leaves
+ * g_look_lock held with it. */
+static Look *look_begin(const WeirDevOp *op, Job *job, int *err) {
+  Look *l = xcalloc(1, sizeof *l + (size_t)op->len + 1);
+  memcpy(l->name, op->buf, (size_t)op->len);
+  l->to = op->buf2;
+  l->cap = op->len2;
+  l->job = job;
+  l->refs = 1;
+  pthread_mutex_lock(&g_look_lock);
+  *err = 0;
+  if (!g_look_clock) {
+    pthread_condattr_t at;
+    pthread_condattr_init(&at);
+#if !defined(__APPLE__)
+    pthread_condattr_setclock(&at, CLOCK_MONOTONIC);
+#endif
+    pthread_cond_init(&g_look_first, &at);
+    pthread_condattr_destroy(&at);
+    *err = thread_start(look_clock);
+    if (!*err) __atomic_store_n(&g_look_clock, 1, __ATOMIC_RELEASE);
+  }
+  /* Read under the lock, so the list is in the order of `due`. */
+  l->due = weir_dev_now() + WEIR_DEV_LOOK_NS;
+  Look **at = &g_looks;
+  while (*at) at = &(*at)->next;
+  *at = l;
+  if (!*err) *err = look_staff();
+  if (*err) {
+    *at = NULL;
+    pthread_mutex_unlock(&g_look_lock);
+    free(l);
+    return NULL;
+  }
+  if (g_looks == l) pthread_cond_signal(&g_look_first);
+  pthread_cond_signal(&g_look_work);
+  return l;
+}
+
+/* The look-up `op` of `w` under `key`. */
+static void look_post(Worker *w, int worker, uint64_t key, const WeirDevOp *op) {
+  int64_t ok, val;
+  if (look_known(op, &ok, &val)) {
+    cq_push(w, key, ok, val);
+    return;
+  }
+  Job *j = xcalloc(1, sizeof *j);
+  j->worker = worker;
+  j->key = key;
+  int err;
+  if (look_begin(op, j, &err)) {
+    pthread_mutex_unlock(&g_look_lock);
+    return;
+  }
+  free(j);
+  cq_push(w, key, 0, err);
+}
+
+/* The look-up `op` of a thread with no worker, which waits for it: 1 and its value, or 0 and an
+ * errno. */
+static int look_here(const WeirDevOp *op, int64_t *val) {
+  int64_t ok;
+  if (look_known(op, &ok, val)) return (int)ok;
+  int err;
+  Look *l = look_begin(op, NULL, &err);
+  if (!l) {
+    *val = err;
+    return 0;
+  }
+  l->refs++;
+  while (!l->answered) pthread_cond_wait(&g_look_said, &g_look_lock);
+  *val = l->val;
+  int done = l->ok;
+  look_drop(l);
+  pthread_mutex_unlock(&g_look_lock);
+  return done;
 }
 
 /* A file op run as a blocking call on the calling thread: its paths copied into this thread's
@@ -2927,6 +3174,11 @@ static ssize_t send_to(const WeirDevOp *op) {
 
 /* RECV_FROM: the datagram's own length, its sender's record in `buf2`, or -1 and errno. */
 static ssize_t recv_from(const WeirDevOp *op) {
+  /* A connection's bytes have no sender, and are not to be lost for it. */
+  if (!fd_datagrams((int)op->fd)) {
+    if (sock_datagrams((int)op->fd) >= 0) errno = EINVAL;
+    return -1;
+  }
   SysAddr by;
   WeirDevAddr a;
 #if defined(__linux__)
@@ -2945,7 +3197,6 @@ static ssize_t recv_from(const WeirDevOp *op) {
   if (r >= 0 && (m.msg_flags & MSG_TRUNC)) r = whole > r ? whole : r + 1;
 #endif
   if (r < 0) return -1;
-  /* A connection's bytes have no sender. */
   int err = n == 0 ? EINVAL : addr_of_sys(&by, &a);
   if (err) {
     errno = err;
@@ -3910,7 +4161,9 @@ static int ensure(Worker *w) {
 }
 
 int weir_dev_table_shared(void) {
-  return __atomic_load_n(&g_pool_threads, __ATOMIC_ACQUIRE) > 0 || __atomic_load_n(&g_ring_made, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&g_pool_threads, __ATOMIC_ACQUIRE) > 0 ||
+         __atomic_load_n(&g_look_clock, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&g_ring_made, __ATOMIC_ACQUIRE);
 }
 
 /* Starts the table: no slot is touched until its first use (`ensure`). */
@@ -3935,6 +4188,18 @@ int weir_dev_init(int nworkers, const char *force) {
   return 0;
 }
 
+/* `weir_dev_operand_err` of `op`, without a call for the ops that move bytes and CLOSE. */
+static __attribute__((noinline)) int operand_err_of(const WeirDevOp *op) {
+  return weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len, op->buf2, op->len2);
+}
+
+static inline int operand_err(const WeirDevOp *op) {
+  if ((op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_SEND) && op->x == INT64_MAX) return 0;
+  if ((op->op == WEIR_DEV_READ_AT || op->op == WEIR_DEV_WRITE_AT) && op->x >= 0) return 0;
+  if (op->op == WEIR_DEV_CLOSE) return 0;
+  return operand_err_of(op);
+}
+
 void weir_dev_submit(int worker, uint64_t key, const WeirDevOp *op) {
   Worker *w = worker_of(worker);
   int err = ensure(w);
@@ -3946,12 +4211,13 @@ void weir_dev_submit(int worker, uint64_t key, const WeirDevOp *op) {
     cq_push(w, key, 0, EINVAL);
     return;
   }
-  err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len, op->buf2, op->len2);
+  err = operand_err(op);
   if (err) {
     cq_push(w, key, 0, err);
     return;
   }
-  if (pooled(op)) pool_post(w, worker, key, op);
+  if (op->op == WEIR_DEV_RESOLVE) look_post(w, worker, key, op);
+  else if (pooled(op)) pool_post(w, worker, key, op);
 #if defined(__linux__)
   else if (backend() == BACKEND_URING) uring_submit(w, key, op);
 #endif
@@ -4065,7 +4331,16 @@ static int poll_until(struct pollfd *p, nfds_t n, int64_t until) {
 }
 
 int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len, op->buf2, op->len2);
+  /* What most blocking calls of a socket are: no deadline, and nothing to wait for. */
+  if ((op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_SEND) && op->x == INT64_MAX) {
+    ssize_t n = op->op == WEIR_DEV_RECV ? recv((int)op->fd, op->buf, (size_t)op->len, 0)
+                                        : send((int)op->fd, op->buf, (size_t)op->len, MSG_NOSIGNAL);
+    if (n >= 0) {
+      *val = n;
+      return 1;
+    }
+  }
+  int err = operand_err(op);
   if (err) {
     *val = err;
     return 0;
@@ -4084,6 +4359,7 @@ int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
     *val = 0;
     return 1;
   }
+  if (op->op == WEIR_DEV_RESOLVE) return look_here(op, val);
   if (weir_dev_file_op(op->op)) return fs_run_here(op, val) == 1;
   Entry e;
   memset(&e, 0, sizeof e);
@@ -4116,7 +4392,7 @@ void weir_dev_cancel_fd_signal(int fd) { wake_post(fd); }
 void weir_dev_cancel_fd_close(int fd) { wake_close(fd); }
 
 int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len, op->buf2, op->len2);
+  int err = operand_err(op);
   if (err) {
     *val = err;
     return 0;
@@ -4160,7 +4436,7 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
 }
 
 int weir_dev_try(const WeirDevOp *op, int64_t *val) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len, op->buf2, op->len2);
+  int err = operand_err(op);
   if (err) {
     *val = err;
     return -1;
