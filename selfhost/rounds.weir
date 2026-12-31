@@ -7,7 +7,7 @@ use fill::{fill_homes};
 use std::map::{HashMap};
 use std::string::{String};
 use ast::{Item, Program};
-use check::evaluated::{Evaluated};
+use check::evaluated::{Blame, Evaluated};
 use check::report::{Found, Report, Rule, Told, told, unsaid};
 use elab::alone::{evaluable};
 use elab::cx::{Cx};
@@ -73,7 +73,7 @@ pub fn believed(
         e.wanted.clear();
         held.of.clear();
         let found: Buf<Found> = Buf::new();
-        let by = Units { rows: Buf::new(), names: Buf::new(), pass: 0 };
+        let by = Units { rows: Buf::new(), names: Buf::new(), left: Buf::new(), pass: 0 };
         // What a round refuses, the next may not.
         let gaps: Buf<Refusal> = Buf::new();
         let whole = {
@@ -110,8 +110,26 @@ pub fn believed(
         if replace(&mut e.ahead, false) || again { continue };
         for g in &gaps { outside(&g.what, &g.unit) };
         found.append(&mut stopped);
+        all_told(&*e, prog, &found, &by);
         return found
     }
+}
+
+// What a check did not go over, and how many items were told of by then: it is of the last.
+struct Left {
+    what: String,
+    of: usize,
+}
+
+// Refuses a program that is told of no fault while some of it was not gone over, which `by` has. A `const`
+// that a fault blocked, and with it all that reads it, is refused where that very fault is not told.
+fn all_told(e: &Evaluated, prog: &Program, found: &[Found], by: &Units) with Panic, Refuse {
+    for (line, b) in &e.blocked {
+        if found.iter().any(|f| f.rule == b.rule && f.at == b.at) { continue };
+        outside(b"what reads a `const` whose fault is not told", name_of(prog, *line))
+    };
+    if !found.is_empty() { return };
+    for l in &by.left { outside(l.what.as_bytes(), by.named(l.of)) }
 }
 
 // Of each file of `texts`, whether it is std's.
@@ -218,7 +236,7 @@ fn next(
             at.insert(d.line, k);
         }
     };
-    let (kept, apart): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+    let (kept, apart): (Buf<(u32, Blame)>, Buf<u32>) = (Buf::new(), Buf::new());
     for w in &e.wanted {
         // std's are judged by its own suite.
         if !w.number && of_std(&prog.places, library, w.line) {
@@ -235,12 +253,12 @@ fn next(
             };
             continue
         };
-        if bad[k] { kept.push(w.line) } else { ready.push(w.line) }
+        if let Some(b) = bad[k] { kept.push((w.line, b)) } else { ready.push(w.line) }
     };
     if !ready.is_empty() || !apart.is_empty() { return Next::Run(ready, apart, !kept.is_empty()) };
     if kept.is_empty() { return Next::Done };
-    for &line in &kept {
-        e.blocked.insert(line);
+    for &(line, b) in &kept {
+        e.blocked.insert(line, b);
     };
     Next::Again
 }
@@ -249,28 +267,32 @@ fn of_std(places: &Places, library: &[Bool], line: u32) -> Bool with Panic {
     places.get(line).and_then(|p| library.get(usize::from(p.file)).map(|l| *l)) ?? false
 }
 
-// Of each item, whether a fault was found in it or in what it names. What names an item without a
+// Of each item, a fault that was found in it or in what it names. What names an item without a
 // value is not judged, so a fault is of the item it is in, whichever is judged when it is found: one
 // laid on another would hide itself.
-fn tainted(e: &Evaluated, prog: &Program, by: &Units, found: &[Found]) -> Buf<Bool> with
+fn tainted(e: &Evaluated, prog: &Program, by: &Units, found: &[Found]) -> Buf<Option<Blame>> with
     Alloc,
     Panic,
 {
-    let out: Buf<Bool> = Buf::new();
+    let blame = |f: &Found| Blame { rule: f.rule, at: f.at };
+    let out: Buf<Option<Blame>> = Buf::new();
     // Where a name is declared twice no code is judged, so none is known to be right.
-    out.resize(e.names.len(), found.iter().any(|f| f.names));
-    let left: Buf<usize> = Buf::new();
+    out.resize(e.names.len(), found.iter().find(|f| f.names).map(blame));
+    let left: Buf<(usize, Blame)> = Buf::new();
     for f in found, i in 0.. {
-        if around(prog, f.at, &mut left) { continue };
-        let of = by.of(i);
-        for name in &e.names, k in 0.. {
-            if !of.is_empty() && name.as_bytes() == of { left.push(k) }
-        }
+        let of: Buf<usize> = Buf::new();
+        if !around(prog, f.at, &mut of) {
+            let unit = by.of(i);
+            for name in &e.names, k in 0.. {
+                if !unit.is_empty() && name.as_bytes() == unit { of.push(k) }
+            }
+        };
+        for &k in &of { left.push((k, blame(f))) }
     };
-    while let Some(to) = left.pop() {
-        if out[to] { continue };
-        out[to] = true;
-        for d in &e.edges { if usize::from(d.to) == to { left.push(usize::from(d.from)) } }
+    while let Some((to, b)) = left.pop() {
+        if out[to].is_some() { continue };
+        out[to] = Some(b);
+        for d in &e.edges { if usize::from(d.to) == to { left.push((usize::from(d.from), b)) } }
     };
     out
 }
@@ -406,6 +428,8 @@ fn words(n: &[u8], why: &Stopped, at: u32) -> Told with Alloc {
 struct Units {
     rows: Buf<(usize, usize)>,
     names: Buf<u8>,
+    // What was not gone over, which is told apart from the faults.
+    left: Buf<Left>,
     // How many passes over the code were started (`Report::pass`).
     pass: u32,
     // What `Report::naming` was told last.
@@ -421,7 +445,11 @@ impl Units {
 
     // The name of the item that report `i` was told of; empty where that is none.
     fn of(&self, i: usize) -> &[u8] with Panic {
-        let n = self.rows.partition_point(|r| r.1 <= i);
+        self.named(self.rows.partition_point(|r| r.1 <= i))
+    }
+
+    // The name of the last of the first `n`; empty where there is none.
+    fn named(&self, n: usize) -> &[u8] with Panic {
         if n == 0 { return b"" };
         let to = if n < self.rows.len() { self.rows[n].0 } else { self.names.len() };
         self.names.slice_checked(self.rows[n - 1].0, to)
@@ -436,6 +464,10 @@ handler Kept(out: &mut Buf<Found>, mut units: &mut Units, mut held: &mut Beliefs
 {
     fallible fn tells(rule, at, say) {
         let told = say();
+        if rule is Rule::Unjudged {
+            let Told { text, .. } = told;
+            return self.units.left.push(Left { what: text, of: self.units.rows.len() })
+        };
         let (pass, names) = (self.units.pass, self.units.named);
         self.out.push(Found { rule, at, told, pass, names })
     }

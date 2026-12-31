@@ -1,4 +1,4 @@
-// `carry-local` and `carry-param`: what a local or a parameter names goes into a carrier (a struct, a
+// `carry-local`, `carry-param` and `carry-const`: what a local or a parameter names goes into a carrier (a struct, a
 // tuple, an array, a `Buf`, an `Option`, a `Box`, an `Rc`, a `Mutex`), by value or by `&mut`, and every
 // use of it reads it there. A rule told of a local is often not told of the same storage behind an
 // element or a field.
@@ -7,7 +7,7 @@
 // generic's type arguments out, so there a carrier is an array, which needs none, or a struct where the
 // program says the type.
 use std::buf::{Buf};
-use std::bytes::{is_ascii_alphabetic, is_ascii_lowercase};
+use std::bytes::{is_ascii_alphabetic, is_ascii_digit, is_ascii_lowercase};
 use std::cmp::{DeriveEq, Eq};
 use std::rand::{Random, chance, index};
 use std::string::{String};
@@ -526,6 +526,42 @@ pub fn local(t: &mut Toks, s: &Shape, surface: Bool) -> Option<Unit> with Random
     let held = chance(0.4);
     let made = if surface { local_in(t, s, x, held)? } else { core_local(t, s, x, held)? };
     *t = completed(made, surface)?;
+    Some(())
+}
+
+// The `const`s that a body may have among its statements, `@` standing for a number that it reads, and how each is
+// read. A run says what most come to, and until then the check goes on without.
+const CONSTS: [(Str, Str); 6] = [
+    ("[u8; 2] = [@, 2]", "[0]"),
+    ("(u8, u8) = (@, 2)", ".0"),
+    ("Option<u8> = Some(@)", ".unwrap_or(0)"),
+    ("&[u8] = b\"cy\"", "[0]"),
+    ("Str = \"cy\"", ".as_bytes()"),
+    ("u8 = @", ""),
+];
+
+// A body reads a `const` of its own: in the place of a `u8` that it writes, or in a `let` that nothing reads.
+pub fn constant(t: &mut Toks, s: &Shape, surface: Bool) -> Option<Unit> with Random, Alloc, Panic {
+    if !surface { return None };
+    let ed = Edit::of(t, s);
+    let f = one(&ed.funs)?;
+    let (from, to) = (f.body + 1, s.mate[f.body]);
+    let n = fresh(t, "CY_K");
+    let (made, read) = one(&CONSTS)?;
+    let at: Buf<usize> = Buf::new();
+    for k in from..to { if t.at(k).ends_with(b"u8") && is_ascii_digit(t.at(k)[0]) { at.push(k) } };
+    let of = made.split_once("@");
+    let head = String::from_fmt(f"const {n}: ");
+    match (of, one(&at)) {
+        (Some((a, b)), Some(k)) if chance(0.7) => {
+            head.push_fmt(f"{a}{text(t, k, k + 1)}{b}; ");
+            ed.put(k, k + 1, String::from_fmt(f"{n}{read}"))
+        },
+        (Some((a, b)), _) => head.push_fmt(f"{a}1{b}; let {fresh(t, "_cy_k")} = {n}{read}; "),
+        (None, _) => head.push_fmt(f"{made}; let {fresh(t, "_cy_k")} = {n}{read}; "),
+    };
+    ed.put(from, from, head);
+    *t = completed(ed.done(&String::new())?, surface)?;
     Some(())
 }
 
