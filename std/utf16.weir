@@ -8,16 +8,38 @@
 //! characters.
 //!
 //! ```weir
-//! use std::string::{println};
-//! use std::utf16::{utf16_len, utf16_offset};
+//! use std::buf::{Buf};
+//! use std::iter::{FromIterator};
+//! use std::string::{String, println};
+//! use std::utf16::{decode_utf16, encode_utf16, utf16_len, utf16_offset};
 //!
-//! fn main() with Stdout {
-//!     let line = "x = \"😀é\";".as_bytes();
-//!     // `é` is at byte 9 and unit 7.
-//!     println(f"{utf16_len(&line[..9])} {utf16_offset(line, 7)} {utf16_offset(line, 40)}");
+//! // A file of little-endian UTF-16, as PowerShell's `>` and a registry export write one.
+//! fn read(file: &[u8]) -> String with Alloc {
+//!     let units: Buf<u16> = Buf::new();
+//!     for i in 0..file.len() / 2 {
+//!         let (low, high) = (file.get(2 *% i).copied() ?? 0, file.get(2 *% i +% 1).copied() ?? 0);
+//!         units.push(u16::from(high) << 8 | u16::from(low))
+//!     };
+//!     let text = match &units[..] {
+//!         // The byte-order mark.
+//!         [0xFEFF, text @ ..] => text,
+//!         text => text,
+//!     };
+//!     String::from_iter(decode_utf16(text).map(|c| c.unwrap_or('\u{FFFD}')))
 //! }
 //!
+//! fn main() with Alloc, Stdout {
+//!     read(b"\xff\xfeH\0i\0 \0\x3d\xd8\x00\xde").println();
+//!     let line = "x = \"😀é\";".as_bytes();
+//!     // `é` is at byte 9 and, for an editor, at column 7.
+//!     println(f"{utf16_len(&line[..9])} {utf16_offset(line, 7)} {utf16_offset(line, 40)}");
+//!     let units: Buf<u16> = encode_utf16("é😀".as_bytes()).collect();
+//!     println(f"{units:?}")
+//! }
+//!
+//! //> Hi 😀
 //! //> 7 Some(9) None
+//! //> [233, 55357, 56832]
 //! //> outcome: value ()
 //! //> trace:
 //! ```
@@ -26,7 +48,6 @@
 //! [`std::utf8::chars_lossy`] reads them. Units in a file or a packet are read from its bytes in the
 //! order it has them, [`std::wire`]'s `u16`s.
 use iter::{Iterator};
-use string::{String};
 use utf8::{CharsLossy, chars_lossy, seq_at, subpart_at, valid_up_to};
 
 // The units of the character that byte `lead` begins, none for a byte inside one.
@@ -109,32 +130,10 @@ pub struct Utf16Chars: copy {
 }
 
 /// The characters `units` spell, first to last, and `Err` with the unit for a surrogate that has no
-/// other beside it (Rust's `char::decode_utf16`). [`string_from_utf16`] is the whole text or the
-/// place it stops being one; with U+FFFD, or `?`, for what is no character:
-///
-/// ```weir
-/// use std::iter::{FromIterator};
-/// use std::string::{String};
-/// use std::utf16::{decode_utf16};
-///
-/// fn main() with Alloc, Stdout {
-///     let units: [u16; 4] = [0x68, 0xD83D, 0xDE00, 0xD800];
-///     String::from_iter(decode_utf16(&units).map(|c| c.unwrap_or('?'))).println()
-/// }
-///
-/// //> h😀?
-/// //> outcome: value ()
-/// //> trace:
-/// ```
+/// other beside it (Rust's `char::decode_utf16`): `c.unwrap_or('\u{FFFD}')` shows those as a reader
+/// of files does, `c?` refuses them.
 pub fn decode_utf16(units: &[u16]) -> Utf16Chars {
     Utf16Chars { units }
-}
-
-impl Utf16Chars {
-    /// The units not yet read, so how far it is: `units.len() - chars.rest().len()`.
-    pub fn rest(&self) -> &[u16] {
-        self.units
-    }
 }
 
 impl Iterator for Utf16Chars {
@@ -152,21 +151,6 @@ impl Iterator for Utf16Chars {
                 Some(char::from_u32(u32::from(*unit)).ok_or(*unit))
             },
             [] => None,
-        }
-    }
-}
-
-/// The text `units` spell, in a new string of region `r`, or `Err` with the index of the first
-/// surrogate that has no other beside it (Rust's `String::from_utf16`).
-pub fn string_from_utf16<r>(units: &[u16]) -> Result<String in r, usize> with Alloc in r {
-    let out: String in r = String::with_capacity(units.len());
-    let chars = decode_utf16(units);
-    loop {
-        let at = units.len() -% chars.rest().len();
-        match chars.next() {
-            Some(Ok(c)) => out.push(c),
-            Some(Err(_)) => return Err(at),
-            None => return Ok(out),
         }
     }
 }

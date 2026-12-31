@@ -5,7 +5,7 @@
 use std::buf::{Buf};
 use std::string::{String, println};
 use std::test::{assert_eq};
-use std::utf16::{decode_utf16, encode_utf16, string_from_utf16, utf16_len, utf16_offset};
+use std::utf16::{decode_utf16, encode_utf16, utf16_len, utf16_offset};
 use std::utf8::{ceil_char_boundary, floor_char_boundary};
 
 #[test]
@@ -31,7 +31,8 @@ fn scalars_and_back() with Alloc, Panic {
         let units: Buf<u16> = encode_utf16(&e[..n]).collect();
         assert_eq(units.len(), c.len_utf16());
         assert_eq(utf16_len(&e[..n]), units.len());
-        assert_eq(string_from_utf16(&units), Ok(String::from_fmt(&c)))
+        let back: Buf<Result<char, u16>> = decode_utf16(&units).collect();
+        assert_eq(back, Buf::from_slice(&[Ok(c)]))
     }
 }
 
@@ -64,7 +65,9 @@ fn lone_surrogates() with Alloc, Panic {
     let of: [u16; 4] = [0x61, 0xD83D, 0xDBFF, 0xDE00];
     for k in 0..64usize {
         let units: [u16; 3] = [of[k & 3], of[k >> 2 & 3], of[k >> 4 & 3]];
-        let (want, lone) = (String::new(), None);
+        let want = String::new();
+        // The surrogates with no other beside them, one after another.
+        let (lone, met) = (0u64, 0u64);
         let i = 0;
         while i < 3 {
             let u = u32::from(units[i]);
@@ -77,17 +80,17 @@ fn lone_surrogates() with Alloc, Panic {
                 i += 1
             } else {
                 want.push('\u{FFFD}');
-                if lone.is_none() { lone = Some(i) }
+                lone = lone << 16 | u64::from(u)
             };
             i += 1
         };
         let got = String::new();
-        for c in decode_utf16(&units) { got.push(c.unwrap_or('\u{FFFD}')) };
+        for c in decode_utf16(&units) {
+            if let Err(u) = c { met = met << 16 | u64::from(u) };
+            got.push(c.unwrap_or('\u{FFFD}'))
+        };
         assert_eq(got.as_bytes(), want.as_bytes());
-        assert_eq(string_from_utf16(&units), match lone {
-            Some(at) => Err(at),
-            None => Ok(want),
-        })
+        assert_eq(met, lone)
     }
 }
 
