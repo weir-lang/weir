@@ -12999,6 +12999,8 @@ Borrows handed together whose place paths are apart meet only through what they 
 
 **A-footprint-field-a-let-names-only-read** ✅ R-Footprint: a function that names the `&mut` a field holds by a `let`, and lends the name to one that only reads, writes nothing: the caller's shared borrow of the value outlives the call (value 4)
 
+**R-footprint-field-a-let-names-written-past-it** ❌ R-Loan: `f` names the `&mut` a field holds by a `let` and lends the name to one that writes past it: `f` writes what its parameter reaches, so the caller's shared borrow of that ends at the call (R-Footprint clause 12)
+
 **A-loan-hand-box-fields** ✅ R-Loan: disjoint fields of a box's contents handed together, `bump(&mut (*bx).a, &(*bx).b)` (decision 1310; formerly R-Loan)
 
 **R-loan-hand-box-overlap** ❌ R-Loan: `clear_all(&mut *bx, q)` with `q` a payload binder of `match &(*bx).o`: the box's contents cover their fields
