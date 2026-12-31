@@ -719,10 +719,11 @@ impl UdpSocket {
 
 /// Appends to `out` the addresses of the host `name`, each with `port`, in the order to try them
 /// in (the system resolver's, RFC 6724). A name that is an address in text, an IPv6 one with its
-/// `%` and scope number too, answers itself, with no lookup. `NotFound` for a name with no
-/// address, `WouldBlock` when the servers that know could not be asked or said nothing for 30
-/// seconds, which may pass, `OutOfRange` for a name of more than 4,096 addresses. After an error
-/// `out` is as it was.
+/// `%` and scope number too, answers itself, with no lookup; the short forms C reads, `127.1` or
+/// `0x7f000001`, are no address and no name. `NotFound` for a name with no address, `WouldBlock`
+/// when the servers that know could not be asked or said nothing for 30 seconds, which may pass,
+/// `InvalidInput` for one with a zero byte, `OutOfRange` for one of more than 4,096 addresses.
+/// After an error `out` is as it was.
 ///
 /// The system's resolver answers (`getaddrinfo`: `/etc/hosts`, then DNS), by `until` or not at
 /// all (`TimedOut`). `cancel_scope()` cannot end it, so the task ends only after it. In
@@ -752,15 +753,22 @@ pub fn resolve<r>(
         }
     };
     if n > room.len() / 24 { return Err(InputOutputError) };
+    if n == 0 { return Err(NotFound) };
+    // Room for all before the first, so that no refused allocation leaves some of them.
+    out.reserve(n);
+    let had = out.len();
     let left = n;
     for record in room.as_slice().chunks_exact(24) {
         if left == 0 { break };
         left -= 1;
-        let Some(a) = SocketAddr::from_record(record) else { return Err(InputOutputError) };
+        let Some(a) = SocketAddr::from_record(record) else {
+            out.truncate(had);
+            return Err(InputOutputError)
+        };
         a.port = port;
         out.push(a)
     };
-    if n == 0 { Err(NotFound) } else { Ok(()) }
+    Ok(())
 }
 
 // `port` at the address `name` writes, if it writes one: `1.2.3.4`, `::1`, `fe80::1%2`.
