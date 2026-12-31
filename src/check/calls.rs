@@ -4815,11 +4815,11 @@ impl<'p> Checker<'p> {
                         .find(|&r| ctx.locals[r].kind == LocalKind::Referent);
                     if let Some(r) = payload
                         && let Ty::Borrow(_, t, _) = ctx.locals[first].ty().clone()
-                        && self.idx.carries_borrow(&t)
+                        && self.carries_borrow(&t)
                         && self.idx.holds_param(&t)
                     {
                         let inner: BTreeSet<usize> = (holder.iter())
-                            .flat_map(|&h| flow.origins(h).iter().copied())
+                            .flat_map(|&h| ctx.held_in(flow, h).into_owned())
                             .filter(|o| !brought.contains(o) && !holder.contains(o))
                             .collect();
                         flow.add_origins(&ctx.locals, r, inner.iter().copied());
