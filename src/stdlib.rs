@@ -55,6 +55,7 @@ pub const FILES: &[(&str, &str)] = &[
     ("default.iface", include_str!("../std/default.iface")),
     ("deque.weir", include_str!("../std/deque.weir")),
     ("deque.iface", include_str!("../std/deque.iface")),
+    ("device.iface", include_str!("../std/device.iface")),
     ("device.weir", include_str!("../std/device.weir")),
     ("durable.weir", include_str!("../std/durable.weir")),
     ("durable.iface", include_str!("../std/durable.iface")),
