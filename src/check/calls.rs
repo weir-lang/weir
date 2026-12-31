@@ -3026,10 +3026,12 @@ impl<'p> Checker<'p> {
                 true => {
                     let deps = c.node.map(|n| flow.origins(n).iter().copied());
                     reached.extend(deps.into_iter().flatten());
-                    (
-                        c.node.into_iter().chain(c.state).collect(),
-                        self.lent_referents(c),
-                    )
+                    // Of an instance whose clauses are known here, only where one lends it.
+                    let own: BTreeSet<usize> = c.node.into_iter().chain(c.state).collect();
+                    match self.instance_lends(ctx, flow, c).is_disjoint(&own) {
+                        true => (BTreeSet::new(), Some(Vec::new())),
+                        false => (own, self.lent_referents(c)),
+                    }
                 }
                 false => (BTreeSet::new(), Some(Vec::new())),
             })
