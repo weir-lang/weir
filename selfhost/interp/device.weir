@@ -26,6 +26,7 @@ use rt::simdev::{Addr};
 use table::{Row};
 
 const ECONNRESET: i64 = 104;
+const ETIMEDOUT: i64 = 110;
 const EIO: i64 = 5;
 
 // The built-ins of `builtin::Sys` and `builtin::Disk`.
@@ -158,27 +159,41 @@ fn runs(m: &mut Machine, x: Blocking, again: Bool) -> Next with Watching, Choose
     let args = Buf::from_slice(m.kept(x.args));
     let stopped = is_stopped(m, x.table);
     // A cancel asked for before the call answers at once.
-    let ready = request::enabled(m, x.op.op, &args) && (again || !stopped);
-    // A sleep's end, and whether it is there: time passes only where nothing else can happen.
+    let refused = stopped && !again;
+    let sleep = delay(x.op, &args);
+    let enabled = !refused && sleep.is_none() && request::enabled(m, x.op.op, &args);
+    // The deadline of a sleep, or of an operation that is not enabled, and whether it is there: time
+    // passes only where nothing else can happen.
     let slept = again && m.tasks.slept;
-    let until = if !ready {
+    let until = if refused || enabled {
         None
     } else if slept {
         x.until
+    } else if let Some(d) = sleep {
+        Some(m.device.sim.deadline(d))
     } else {
-        delay(x.op, &args).map(|d| m.device.sim.deadline(d))
+        request::until(x.op.op, &args)
     };
-    let early = until.is_some_and(|u| !slept && !is_due(m, x.thread, u));
-    if stopped && (!ready || early || choose(m, Choice::DeviceCancel)) {
+    // One that had passed as the operation was tried waits for nobody. Where a cancel was asked for no
+    // deadline comes any more.
+    let over = !stopped
+        && until.is_some_and(
+            |u| slept || sleep.is_none() && u <= m.device.sim.now() || is_due(m, x.thread, u),
+        );
+    if stopped && (!enabled || choose(m, Choice::DeviceCancel)) {
         if let Some(t) = x.table { synced(m, Sync::Refused(t)) };
         return Next::Value(made(m, x.call.makes, name::NONE_VARIANT, &[]))
     };
-    // A sleep may end before what else could happen first does.
-    if !ready || early && !choose(m, Choice::Device) {
+    // A deadline may come before what else could happen first does.
+    if !enabled && !over && !(until.is_some() && choose(m, Choice::Device)) {
         return waits(m, Rest::Call(Blocking { until, ..x }))
     };
     if let Some(u) = until { m.device.sim.clock_to(u) };
-    let v = now(m, x.op, &args);
+    let v = if until.is_some() && sleep.is_none() {
+        request::fails(m, x.op, ETIMEDOUT)
+    } else {
+        now(m, x.op, &args)
+    };
     if x.table.is_some() { v = made(m, x.call.makes, name::SOME, &[v]) };
     // A thread that slept may go on after what its siblings did since it was due.
     if slept { after(m, v) } else { Next::Value(v) }
@@ -200,15 +215,23 @@ pub fn blocked(m: &Machine, t: BoardId) -> Bool {
 
 // The clock.
 
-// Whether thread `j`, which is about to go on, does since its sleep is over, a cancel aside. It
+// Whether thread `j`, which is about to go on, does since its deadline is there. It
 // counts as running from then on, which makes what waits for time to pass wait on.
 pub fn slept(m: &Machine, j: u32) -> Bool with Stepping {
     let Wait::Device(n) = m.tasks.threads.at(j).wait else { return false };
-    let Call(Blocking { until: Some(u), .. }) = *m.device.rests.at(n) else { return false };
-    is_due(m, j, u)
+    let Call(x) = *m.device.rests.at(n) else { return false };
+    let Some(u) = x.until else { return false };
+    !is_stopped(m, x.table) && !is_enabled(m, x) && is_due(m, j, u)
 }
 
-// Whether the sleep of thread `j` until `until` is over: none but sleepers can run, and no other's
+// Whether the operation that call `x` waits for can complete; that of a sleep never can, but by its
+// deadline.
+fn is_enabled(m: &Machine, x: Blocking) -> Bool with Stepping {
+    let args = m.kept(x.args);
+    delay(x.op, args).is_none() && request::enabled(m, x.op.op, args)
+}
+
+// Whether the deadline `until` of thread `j` is there: none but sleepers can run, and no other's
 // end, nor a timer's in flight, comes first.
 fn is_due(m: &Machine, j: u32, until: i64) -> Bool with Stepping {
     for i in m.tasks.threads.ids() { if i != j && is_awake(m, i) { return false } };
@@ -220,27 +243,28 @@ fn is_awake(m: &Machine, i: u32) -> Bool with Stepping {
     match m.tasks.threads.at(i).wait {
         Running => true,
         Device(n) => match *m.device.rests.at(n) {
-            Call(Blocking { until: Some(_), table, .. }) => is_stopped(m, table),
+            Call(x) => is_stopped(m, x.table) || is_enabled(m, x),
             _ => can_run(m, i),
         },
         _ => can_run(m, i),
     }
 }
 
-// When the first of the sleepers that no cancel wakes is due.
-fn next_wake(m: &Machine) -> Option<i64> with Panic {
+// When the first of the sleepers that nothing else lets go on is due.
+fn next_wake(m: &Machine) -> Option<i64> with Stepping {
     let first: Option<i64> = None;
     for t in &m.tasks.threads {
         let Wait::Device(n) = t.wait else { continue };
-        let Call(Blocking { until: Some(u), table, .. }) = *m.device.rests.at(n) else { continue };
-        if !is_stopped(m, table) { first = Some((first ?? u).min(u)) }
+        let Call(x) = *m.device.rests.at(n) else { continue };
+        let Some(u) = x.until else { continue };
+        if !is_stopped(m, x.table) && !is_enabled(m, x) { first = Some((first ?? u).min(u)) }
     };
     first
 }
 
-// The timer in flight that is due first, by its place; none of the simulated network's, which
-// completes only when the program says.
-fn first_timer(m: &Machine) -> Option<(i64, usize)> with Panic {
+// The timer in flight, or the wait at its deadline, that is due first, by its place; none of the
+// simulated network's, which completes only when the program says.
+fn first_timer(m: &Machine) -> Option<(i64, usize)> with Stepping {
     let first: Option<(i64, usize)> = None;
     for f in &m.device.flights, i in 0.. {
         if f.loopback { continue };
@@ -253,11 +277,8 @@ fn first_timer(m: &Machine) -> Option<(i64, usize)> with Panic {
 pub fn ready(m: &Machine, n: u32) -> Bool with Stepping {
     match *m.device.rests.at(n) {
         Call(x) => {
-            if is_stopped(m, x.table) { return true };
-            match x.until {
-                Some(u) => is_due(m, x.thread, u),
-                None => request::enabled(m, x.op.op, m.kept(x.args)),
-            }
+            if is_stopped(m, x.table) || is_enabled(m, x) { return true };
+            if let Some(u) = x.until { is_due(m, x.thread, u) } else { false }
         },
         // Another thread may have completed the last one.
         Reap { of: t, .. } => {
@@ -283,7 +304,8 @@ pub fn idle(m: &mut Machine) -> Bool with Watching, Choose {
     let v = match w {
         Way::Cancelled => None,
         Way::Woken(b) => Some(Value::Bool(b)),
-        _ => Some(Value::Unit),
+        Way::Fails(e) => Some(request::fails(m, f.op, e)),
+        Way::Runs => Some(Value::Unit),
     };
     lands(m, f, w, v);
     true
@@ -291,9 +313,19 @@ pub fn idle(m: &mut Machine) -> Bool with Watching, Choose {
 
 // What is in flight.
 
-// When `f` is due; `None`: now, as a timed park that a wake reached is.
-fn due(m: &Machine, f: Flight) -> Option<i64> with Panic {
-    if f.op.op is builtin::Op::Sys(ParkTimeout) && key(m, f) is Key::Woken { None } else { f.due }
+// When time completes `f`: a timer's end, or that of a wait for what is not there yet. `None`: it
+// completes now, as a timed park that a wake reached does, or no time completes it, as a wait with no
+// deadline or on the simulated network, whose time is the program's.
+fn due(m: &Machine, f: Flight) -> Option<i64> with Stepping {
+    if f.op.op is builtin::Op::Sys(ParkTimeout) && key(m, f) is Key::Woken { return None };
+    if f.due.is_some() { return f.due };
+    let args = m.kept(f.args);
+    let until = request::until(f.op.op, args)?;
+    if f.loopback || f.once && f.cancel || request::enabled(m, f.op.op, args) {
+        None
+    } else {
+        Some(until)
+    }
 }
 
 fn key(m: &Machine, f: Flight) -> Key with Panic {
@@ -304,11 +336,10 @@ fn key(m: &Machine, f: Flight) -> Key with Panic {
 // cancel was asked for.
 fn completes(m: &Machine, f: Flight, wake: Option<i64>) -> Bool with Stepping {
     if f.once && f.cancel { return true };
-    let first = match (due(m, f), wake) {
-        (Some(d), Some(w)) => d <= w,
-        _ => true,
-    };
-    first && request::enabled(m, f.op.op, m.kept(f.args))
+    match due(m, f) {
+        Some(d) => wake.is_none_or(|w| d <= w),
+        None => request::enabled(m, f.op.op, m.kept(f.args)),
+    }
 }
 
 // The places of those of table `t` that can complete now, the oldest first; of the simulated network
@@ -318,6 +349,18 @@ fn completing(m: &Machine, t: BoardId, loopback: Bool) -> Buf<usize> with Steppi
     let out: Buf<usize> = Buf::new();
     for f in &m.device.flights, i in 0.. {
         if f.table == t && (f.loopback || !loopback) && completes(m, *f, wake) { out.push(i) }
+    };
+    out
+}
+
+// The places of the waits of table `t` on the simulated network that have a deadline, enabled or not,
+// the oldest first.
+fn timed(m: &Machine, t: BoardId) -> Buf<usize> with Stepping {
+    let out: Buf<usize> = Buf::new();
+    for f in &m.device.flights, i in 0.. {
+        if f.table == t && f.loopback && request::given_until(f.op.op, m.kept(f.args)).is_some() {
+            out.push(i)
+        }
     };
     out
 }
@@ -366,11 +409,12 @@ pub fn taken(m: &mut Machine, t: BoardId, k: ContId) with Panic {
 }
 
 // How an operation in flight ends: as the device completes it, or, on the simulated network, with
-// the program's error or fewer bytes.
+// the program's error or fewer bytes, or, a wait, with the program's error in place of its deadline.
 enum End: forget copy {
     Device,
     Fail(i64),
     Short(i64),
+    Until(i64),
 }
 
 // What becomes of an operation that ends.
@@ -396,12 +440,10 @@ fn takes(m: &mut Machine, i: usize, how: End) -> (Flight, For, Way) with Watchin
     if parks { *m.tasks.boards.at_mut(f.table).keys.at_mut(f.key) = Key::Used };
     let woken = parks && was is Key::Woken;
     let asked = if parks { was is Key::Stopping(_) } else { f.once && f.cancel };
+    let enabled = request::enabled(m, f.op.op, &args);
     // A sleep's end carries nothing that a cancel would lose, so the request wins; on the simulated
     // network the completion does.
-    let cancelled = asked
-        && (sleeps
-            || !request::enabled(m, f.op.op, &args)
-            || !f.loopback && choose(m, Choice::DeviceCancel));
+    let cancelled = asked && (sleeps || !enabled || !f.loopback && choose(m, Choice::DeviceCancel));
     let by = For {
         moves: match how {
             Short(r) => Moves::Fewer(r),
@@ -413,8 +455,14 @@ fn takes(m: &mut Machine, i: usize, how: End) -> (Flight, For, Way) with Watchin
     };
     if cancelled { return (f, by, Way::Cancelled) };
     let error = match how {
+        Until(e) => Some(e),
         Fail(e) => if fails_with(f.op).is_some() { Some(e) } else { None },
         Short(_) => None,
+        // Nothing came by its deadline.
+        Device if !enabled => {
+            f.due = request::until(f.op.op, &args);
+            Some(ETIMEDOUT)
+        },
         Device => fault(m, f.op),
     };
     let w = if parks {
@@ -495,6 +543,11 @@ pub fn slot(
         let of = completing(m, t, true);
         of.as_slice().get(usize::try_from(int(b, args[1])) ?? of.len()).copied()
     };
+    // The same of those that have a deadline.
+    let nth_timed = |m: &Machine| {
+        let of = timed(m, t);
+        of.as_slice().get(usize::try_from(int(b, args[1])) ?? of.len()).copied()
+    };
     let n = match op {
         Submit => {
             submits(m, t, b, args, loopback);
@@ -517,16 +570,22 @@ pub fn slot(
                 None => -1,
             }
         },
-        // No simulated wait has a deadline yet, so there is none to count or end.
-        Timed | EndAt => 0,
-        UntilAt => i64::MAX,
-        ReapAt | FailAt | ShortAt => {
+        Timed => count(timed(m, t).len()),
+        UntilAt => match nth_timed(m) {
+            Some(i) => {
+                let f = m.device.flights[i];
+                request::given_until(f.op.op, m.kept(f.args)) ?? i64::MAX
+            },
+            None => i64::MAX,
+        },
+        ReapAt | FailAt | ShortAt | EndAt => {
             let how = match op {
                 FailAt => End::Fail(int(b, args[2])),
                 ShortAt => End::Short(int(b, args[2])),
+                EndAt => End::Until(int(b, args[2])),
                 _ => End::Device,
             };
-            match nth(m) {
+            match if op is EndAt { nth_timed(m) } else { nth(m) } {
                 Some(i) => {
                     complete(m, i, how);
                     1

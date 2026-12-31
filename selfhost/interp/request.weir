@@ -17,7 +17,7 @@ use interp::task;
 use interp::value::{ObjId, Value};
 use interp::watch::{Watch, Watching};
 use interp::world::{Choice, Choose, World};
-use rt::simdev::{Addr, Handle, forever};
+use rt::simdev::{Addr, Handle};
 use rt::simfs::{ENOENT, ENOSYS, Refused};
 use token::{IntTy};
 
@@ -354,16 +354,6 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
     Watching,
     Choose,
 {
-    // The operand of each that is its deadline.
-    let until = match d {
-        Accept | Connect => Some(args[1]),
-        Recv | Send | Poll => Some(args[2]),
-        _ => None,
-    };
-    if let Some(v) = until {
-        let until = int(v);
-        catch(|| forever(until))?
-    };
     match d {
         Recv => {
             let fd = handle(m, args[0]);
@@ -541,11 +531,31 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
     }
 }
 
-// Whether the device can complete `d` on `args` now: an accept and a receive may have to wait.
+// The deadline that `d` was given with `args`, its last operand, as it is; `None` for none (R-Device
+// clause 10).
+pub fn given_until(d: builtin::Op, args: &[Value]) -> Option<i64> with Alloc, Throw<Stopped> {
+    match d {
+        builtin::Op::Device(Accept | Connect | Recv | Send | Poll | SendTo | RecvFrom) => (),
+        _ => return None,
+    };
+    let until = int(*args.last()?);
+    if until == i64::MAX { None } else { Some(until) }
+}
+
+// The instant of the device's clock at which that wait ends. The clock starts at 0: one before it has
+// passed as that has.
+pub fn until(d: builtin::Op, args: &[Value]) -> Option<i64> with Alloc, Throw<Stopped> {
+    given_until(d, args).map(|u| u.max(0))
+}
+
+// Whether the device can complete `d` on `args` now, its deadline aside: an accept, a receive and a
+// poll may have to wait.
 pub fn enabled(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with Stepping {
     match d {
         builtin::Op::Device(Accept) => m.device.sim.accepts(handle(m, args[0])),
         builtin::Op::Device(Recv) => m.device.sim.receives(handle(m, args[0])),
+        // A file of the host's, which is none of the device's, is always ready.
+        builtin::Op::Device(Poll) => m.device.sim.polls(handle(m, args[0]), int(args[1])),
         _ => true,
     }
 }

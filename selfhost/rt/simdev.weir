@@ -33,11 +33,6 @@ impl Eq for Handle = DeriveEq;
 
 // ── Addresses ──
 
-// A wait's deadline, which no simulated wait has yet.
-pub fn forever(until: i64) with Throw<Refused> {
-    if until != i64::MAX { throw(ENOSYS) }
-}
-
 pub struct Addr: forget copy {
     pub ip: u32,
     pub port: u16,
@@ -104,6 +99,21 @@ impl Ports {
         while self.from < self.held.len() && self.held[self.from] != 0 { self.from += 1 };
         EPHEMERAL.checked_add(u16::try_from(self.from)?)
     }
+}
+
+// ── Events ──
+//
+// What a poll finds of a socket, as Linux's `poll(2)` numbers them. Nothing here is ever full, so a
+// connection always takes output.
+
+const IN: i64 = 1;
+const OUT: i64 = 4;
+const ERR: i64 = 8;
+const HUP: i64 = 16;
+
+// Whether a poll may ask for the events `mask`.
+fn is_asked(mask: i64) -> Bool {
+    mask != 0 && mask & !(IN | OUT) == 0
 }
 
 // ── Connections ──
@@ -183,6 +193,18 @@ impl Conn {
         self.link is Up { no_write: false, incoming: Open | Done, .. }
     }
 
+    fn events(&self) -> i64 {
+        let ended = match self.link {
+            Up { no_read, no_write, incoming } => no_write && (no_read || !(incoming is Open)),
+            _ => true,
+        };
+        (if self.receives() { IN | OUT } else { OUT }) | (if ended {
+            HUP
+        } else {
+            0
+        }) | (if self.link is Refusing { ERR } else { 0 })
+    }
+
     // Whether both directions ended: it has no peer then, and nothing left to shut.
     fn is_over(&self) -> Bool {
         !(self.link is Up { no_write: false, .. } | Up { incoming: Open, .. })
@@ -232,6 +254,14 @@ impl Listener {
         match &self.waiting {
             Some(q) => self.backlog <= q.len(),
             None => true,
+        }
+    }
+
+    // One that a read shutdown stopped is a closed socket.
+    fn events(&self) -> i64 {
+        match &self.waiting {
+            Some(q) => if q.is_empty() { 0 } else { IN },
+            None => OUT | HUP,
         }
     }
 }
@@ -557,11 +587,25 @@ impl Sim {
         8
     }
 
-    // Everything asked for is ready: input, 1, output, 4, or both.
-    pub fn poll(&mut self, fd: Handle, mask: i64) -> i64 with Panic, Throw<Refused> {
-        if mask == 0 || mask & !5 != 0 { throw(EINVAL) };
-        self.row(fd);
-        mask
+    // Which events of `mask`, input, 1, output, 4, or both, `fd` has, or an error or a hang-up, which a
+    // poll answers unasked. A file is always ready.
+    fn polled(&self, fd: Handle, mask: i64) -> Option<i64> {
+        let has = match self.desc(fd)? {
+            Listener(l) => l.events(),
+            Conn(c) => c.events(),
+            _ => IN | OUT,
+        };
+        Some(has & (mask | ERR | HUP))
+    }
+
+    // Whether a poll of `fd` is answered now, or refused.
+    pub fn polls(&self, fd: Handle, mask: i64) -> Bool {
+        !is_asked(mask) || self.polled(fd, mask) != Some(0)
+    }
+
+    pub fn poll(&self, fd: Handle, mask: i64) -> i64 with Throw<Refused> {
+        if !is_asked(mask) { throw(EINVAL) };
+        self.polled(fd, mask) ?? throw(NOT_OPEN)
     }
 
     // ── Labels ──

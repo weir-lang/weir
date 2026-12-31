@@ -67,6 +67,7 @@
 #define WAKE_KEY ((UINT64_C(1) << 63) | 1)
 #define DEADLINE_KEY ((UINT64_C(1) << 63) | 3)
 #define CANCEL_TAG ((UINT64_C(1) << 63) | 2)
+#define LINK_TAG ((UINT64_C(1) << 63) | 4)
 #define EP_WAKE UINT64_MAX
 
 enum { BACKEND_NONE, BACKEND_URING, BACKEND_EPOLL, BACKEND_KQUEUE };
@@ -87,11 +88,11 @@ enum { RD_IN = POLLIN, RD_OUT = POLLOUT, RD_ERR = POLLERR, RD_HUP = POLLHUP, RD_
 #endif
 
 /* Kinds of pending entry. K_STEP: a readiness-backend op (epoll, kqueue) waiting on an fd. K_TIMER:
- * a readiness-backend TIMEOUT, on its worker's deadline heap (no fd: a timer still runs when
- * descriptors run out).
- * K_UCONNECT and K_UTIMEOUT: io_uring ops whose completion needs the entry (the socket, the
- * timespec the kernel still reads). Every other io_uring op needs no entry. */
-enum { K_STEP = 1, K_TIMER, K_UCONNECT, K_UTIMEOUT };
+ * a readiness-backend TIMEOUT (no fd: a timer still runs when descriptors run out).
+ * K_UCONNECT, K_UTIMEOUT and K_UOP: io_uring ops whose completion needs the entry (the socket, the
+ * timespec the kernel still reads, the operands of a POLL or of an op with a deadline). Every other
+ * io_uring op needs no entry. */
+enum { K_STEP = 1, K_TIMER, K_UCONNECT, K_UTIMEOUT, K_UOP };
 
 typedef struct Entry Entry;
 struct Entry {
@@ -102,14 +103,17 @@ struct Entry {
   uint32_t wait;        /* RD_ events the entry waits for */
   int started;          /* CONNECT: socket made and connect issued */
   int linked;           /* on its fd's wait list */
+  int timed;            /* on the worker's deadline heap; io_uring: a linked timeout ends it */
+  int asked;            /* io_uring: its cancel was requested */
   Entry *hnext;         /* key bucket chain */
   Entry *wnext, *wprev; /* the fd's wait list */
   Entry *fnext;         /* free list */
   struct sockaddr_in sa;
   struct timespec ts;
-  int64_t due;          /* K_TIMER: CLOCK_MONOTONIC deadline, ns */
-  uint64_t seq;         /* K_TIMER: submission order, which breaks deadline ties */
-  uint32_t heap_at;     /* K_TIMER: index in the worker's timer heap */
+  /* On the worker's deadline heap (`timed`): */
+  int64_t due;          /* CLOCK_MONOTONIC deadline, ns */
+  uint64_t seq;         /* submission order, which breaks deadline ties */
+  uint32_t heap_at;     /* index in the heap */
 };
 
 /* An fd's registration on one worker's epoll set or kqueue: edge-triggered and kept between ops, so
@@ -175,7 +179,8 @@ typedef struct {
 #else
   struct kevent ev[64];
 #endif
-  /* readiness timers: a binary min-heap of K_TIMER entries by (due, seq) */
+  /* the readiness backends' deadlines, a TIMEOUT's or a wait's: a binary min-heap of `timed`
+   * entries by (due, seq) */
   Entry **timers;
   uint32_t ntimers, timer_cap;
   uint64_t timer_seq;
@@ -674,7 +679,7 @@ static void timer_remove(Worker *w, Entry *e);
  * nothing. */
 static void retire(Worker *w, Entry *e) {
   if (e->linked) wl_unlink(w, e);
-  if (e->kind == K_TIMER) timer_remove(w, e);
+  if (e->timed && e->kind <= K_TIMER) timer_remove(w, e);
   hash_remove(w, e);
   entry_free(w, e);
 }
@@ -2773,14 +2778,23 @@ static void timer_remove(Worker *w, Entry *e) {
   timer_sift(w, i);
 }
 
+/* Puts `e` on the deadline heap, due at `due`. */
+static void timer_add(Worker *w, Entry *e, int64_t due) {
+  if (w->ntimers == w->timer_cap) {
+    w->timer_cap = w->timer_cap ? 2 * w->timer_cap : 64;
+    w->timers = xrealloc(w->timers, w->timer_cap * sizeof *w->timers);
+  }
+  e->timed = 1;
+  e->due = due;
+  e->seq = w->timer_seq++;
+  timer_place(w, w->ntimers++, e);
+  timer_sift(w, e->heap_at);
+}
+
 static void ep_timer(Worker *w, uint64_t key, const WeirDevOp *op) {
   if (op->x <= 0) {
     cq_push(w, key, 1, 0);
     return;
-  }
-  if (w->ntimers == w->timer_cap) {
-    w->timer_cap = w->timer_cap ? 2 * w->timer_cap : 64;
-    w->timers = xrealloc(w->timers, w->timer_cap * sizeof *w->timers);
   }
   Entry *e = entry_alloc(w);
   e->key = key;
@@ -2788,22 +2802,38 @@ static void ep_timer(Worker *w, uint64_t key, const WeirDevOp *op) {
   e->op = *op;
   e->fd = -1;
   int64_t now = weir_dev_now();
-  e->due = op->x > INT64_MAX - now ? INT64_MAX : now + op->x;
-  e->seq = w->timer_seq++;
   hash_insert(w, e);
-  timer_place(w, w->ntimers++, e);
-  timer_sift(w, e->heap_at);
+  timer_add(w, e, op->x > INT64_MAX - now ? INT64_MAX : now + op->x);
 }
 
-/* Completes every timer whose deadline has passed, earliest first. */
+/* The one try more an op gets once its deadline is there: `step`'s answer, ETIMEDOUT where it would
+ * still block. A CONNECT's socket is closed then. One begun only now gets a second look: a
+ * connection to this host is made by the time connect(2) returns, which says EINPROGRESS. */
+static int step_last(Entry *e, int64_t *val) {
+  int fresh = e->op.op == WEIR_DEV_CONNECT && !e->started;
+  int r = step(e, val);
+  if (r == 0 && fresh) r = step(e, val);
+  if (r != 0) return r;
+  if (e->op.op == WEIR_DEV_CONNECT) weir_dev_close(e->fd);
+  *val = ETIMEDOUT;
+  return -1;
+}
+
+/* Completes every timer and wait whose deadline has passed, earliest first. */
 static void ep_timers_fire(Worker *w) {
   if (w->ntimers == 0) return;
   int64_t now = weir_dev_now();
   while (w->ntimers > 0 && w->timers[0]->due <= now) {
     Entry *e = w->timers[0];
     uint64_t key = e->key;
+    int64_t val = 0;
+    int r = 1;
+    if (e->kind == K_STEP) {
+      r = step_last(e, &val);
+      watch_learn(w, e, r < 0 && val == ETIMEDOUT ? 0 : r, val);
+    }
     retire(w, e);
-    cq_push(w, key, 1, 0);
+    cq_push(w, key, r == 1, val);
   }
 }
 
@@ -2867,12 +2897,22 @@ static void ep_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
                   : op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_ACCEPT ? (uint32_t)RD_IN
                                                                          : 0;
   int r;
-  if (need && watch_missing(w, t.fd, need)) {
+  int missing = need && watch_missing(w, t.fd, need);
+  if (missing) {
     t.wait = need;
     r = 0;
   } else {
     r = step(&t, &val);
     watch_learn(w, &t, r, val);
+  }
+  int64_t until = INT64_MAX;
+  if (r == 0) {
+    until = weir_dev_until(op->op, op->x, op->y);
+    if (until != INT64_MAX && until <= weir_dev_now()) {
+      /* One not tried yet is: something may have come that no event told of. */
+      val = ETIMEDOUT;
+      r = missing || op->op == WEIR_DEV_CONNECT ? step_last(&t, &val) : -1;
+    }
   }
   if (r != 0) {
     cq_push(w, key, r == 1, val);
@@ -2881,6 +2921,7 @@ static void ep_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
   Entry *e = entry_alloc(w);
   *e = t;
   hash_insert(w, e);
+  if (until != INT64_MAX) timer_add(w, e, until);
   wl_push(w, e);
   int err = watch_sync(w, e->fd);
   if (err) {
@@ -3103,7 +3144,15 @@ static void uring_complete(Worker *w, uint64_t key, int32_t res) {
   }
   int64_t ok;
   int64_t val;
-  if (e->kind == K_UCONNECT) {
+  if (res == -ECANCELED && e->timed && !e->asked) {
+    /* Its deadline, not a request: the timeout and a cancel both come as ECANCELED. */
+    ok = step_last(e, &val) == 1;
+  } else if (e->kind == K_UOP) {
+    ok = res >= 0;
+    val = res >= 0 ? res : -res;
+    /* The kernel tells a peer's shutdown (POLLRDHUP) unasked too, which poll(2) does not. */
+    if (ok && e->op.op == WEIR_DEV_POLL) val &= e->op.x | WEIR_DEV_POLL_UNASKED;
+  } else if (e->kind == K_UCONNECT) {
     if (res < 0) {
       weir_dev_close(e->fd);
       ok = 0;
@@ -3196,6 +3245,32 @@ static void uring_timeout(Worker *w, uint64_t key, const WeirDevOp *op) {
   uring_commit(w);
 }
 
+/* Publishes `s`, the entry `sqe_get` gave for the op of `e`, to end at `until` (INT64_MAX: when it
+ * does): a timeout at that instant is linked behind it, which the kernel arms once it tried the op
+ * and which cancels it. One enter takes both, since a chain ends with the enter that took its head,
+ * so there is room for both first; `s` is not published yet and stays where it is. */
+static void uring_commit_until(Worker *w, Entry *e, struct io_uring_sqe *s, int64_t until) {
+  if (until == INT64_MAX) {
+    uring_commit(w);
+    return;
+  }
+  Uring *u = &w->u;
+  if (u->local_tail + 1 - __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE) >= u->sq_entries) {
+    uring_submit_pending(w, 0, 0);
+  }
+  e->timed = 1;
+  e->ts = ns_to_ts(until);
+  s->flags = IOSQE_IO_LINK;
+  uring_commit(w);
+  s = sqe_get(w);
+  s->opcode = IORING_OP_LINK_TIMEOUT;
+  s->addr = (uint64_t)(uintptr_t)&e->ts;
+  s->len = 1;
+  s->timeout_flags = IORING_TIMEOUT_ABS;
+  s->user_data = LINK_TAG;
+  uring_commit(w);
+}
+
 static void uring_connect(Worker *w, uint64_t key, const WeirDevOp *op) {
   Entry *e = entry_alloc(w);
   e->key = key;
@@ -3207,6 +3282,7 @@ static void uring_connect(Worker *w, uint64_t key, const WeirDevOp *op) {
     cq_push(w, key, 0, err);
     return;
   }
+  e->started = 1;
   hash_insert(w, e);
   struct io_uring_sqe *s = sqe_get(w);
   s->opcode = IORING_OP_CONNECT;
@@ -3214,7 +3290,7 @@ static void uring_connect(Worker *w, uint64_t key, const WeirDevOp *op) {
   s->addr = (uint64_t)(uintptr_t)&e->sa;
   s->off = sizeof e->sa;
   s->user_data = key;
-  uring_commit(w);
+  uring_commit_until(w, e, s, weir_dev_until(op->op, op->x, op->y));
 }
 
 static void uring_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
@@ -3244,18 +3320,21 @@ static void uring_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
   struct io_uring_sqe *s = sqe_get(w);
   s->user_data = key;
   s->fd = (int32_t)op->fd;
+  int64_t until = INT64_MAX;
   switch (op->op) {
   case WEIR_DEV_RECV:
     s->opcode = IORING_OP_RECV;
     s->addr = (uint64_t)(uintptr_t)op->buf;
     s->len = (uint32_t)op->len;
     s->msg_flags = 0;
+    until = op->x;
     break;
   case WEIR_DEV_SEND:
     s->opcode = IORING_OP_SEND;
     s->addr = (uint64_t)(uintptr_t)op->buf;
     s->len = (uint32_t)op->len;
     s->msg_flags = MSG_NOSIGNAL;
+    until = op->x;
     break;
   case WEIR_DEV_READ_AT:
     s->opcode = IORING_OP_READ;
@@ -3272,19 +3351,33 @@ static void uring_submit(Worker *w, uint64_t key, const WeirDevOp *op) {
   case WEIR_DEV_ACCEPT:
     s->opcode = IORING_OP_ACCEPT;
     s->accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+    until = op->x;
     break;
   case WEIR_DEV_POLL:
     s->opcode = IORING_OP_POLL_ADD;
     s->poll32_events = (uint32_t)op->x;
+    until = op->y;
     break;
   default:
     fatal("io_uring_submit: unknown op", 0);
   }
   assert(op->len <= UINT32_MAX);
-  uring_commit(w);
+  if (until == INT64_MAX && op->op != WEIR_DEV_POLL) {
+    uring_commit(w);
+    return;
+  }
+  Entry *e = entry_alloc(w);
+  e->key = key;
+  e->op = *op;
+  e->kind = K_UOP;
+  e->fd = (int)op->fd;
+  hash_insert(w, e);
+  uring_commit_until(w, e, s, until < 0 ? 0 : until);
 }
 
 static void uring_cancel(Worker *w, uint64_t key) {
+  Entry *e = hash_find(w, key);
+  if (e) e->asked = 1;
   struct io_uring_sqe *s = sqe_get(w);
   s->opcode = IORING_OP_ASYNC_CANCEL;
   s->addr = key;
@@ -3530,6 +3623,27 @@ static void run_abandon(Entry *e) {
   if (e->op.op == WEIR_DEV_CONNECT && e->started) weir_dev_close(e->fd);
 }
 
+/* poll(2) of the `n` descriptors `p` until `until` on NOW's clock, INT64_MAX for ever, through
+ * signals: how many met an event, 0 once the clock is there, or -1 and errno. */
+static int poll_until(struct pollfd *p, nfds_t n, int64_t until) {
+  for (;;) {
+    int r;
+    if (until == INT64_MAX) {
+      r = poll(p, n, -1);
+    } else {
+      int64_t left = until - weir_dev_now();
+      if (left <= 0) return 0;
+#if defined(__linux__)
+      struct timespec ts = ns_to_ts(left);
+      r = ppoll(p, n, &ts, NULL);
+#else
+      r = poll(p, n, ns_to_ms(left)); /* rounded up: the clock is read again */
+#endif
+    }
+    if (r > 0 || (r < 0 && errno != EINTR)) return r;
+  }
+}
+
 int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
   int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
   if (err) {
@@ -3555,20 +3669,21 @@ int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
   memset(&e, 0, sizeof e);
   e.op = *op;
   e.fd = (int)op->fd;
-  for (;;) {
+  int64_t until = weir_dev_until(op->op, op->x, op->y);
+  int last = until != INT64_MAX && weir_dev_now() >= until;
+  while (!last) {
     int r = step(&e, val);
-    if (r == 1) return 1;
-    if (r < 0) return 0;
+    if (r != 0) return r == 1;
     struct pollfd p = {.fd = e.fd, .events = (short)e.wait};
-    for (;;) {
-      if (poll(&p, 1, -1) >= 0) break;
-      if (errno != EINTR) {
-        *val = errno;
-        run_abandon(&e);
-        return 0;
-      }
+    r = poll_until(&p, 1, until);
+    if (r < 0) {
+      *val = errno;
+      run_abandon(&e);
+      return 0;
     }
+    last = r == 0;
   }
+  return step_last(&e, val) == 1;
 }
 
 /* A wake descriptor (`wake_make`), never drained. */
@@ -3590,53 +3705,38 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
   if (op->op == WEIR_DEV_TIMEOUT) {
     /* The delay is waited on the cancel descriptor alone, against the monotonic clock. */
     int64_t now = weir_dev_now(), delay = op->x > 0 ? op->x : 0;
-    int64_t end = delay > INT64_MAX - now ? INT64_MAX : now + delay;
-    for (;;) {
-      int64_t left = end - weir_dev_now();
-      if (left <= 0) {
-        *val = 0;
-        return 1;
-      }
-#if defined(__linux__)
-      struct timespec ts = ns_to_ts(left);
-      int r = ppoll(&p[1], 1, &ts, NULL);
-#else
-      int r = poll(&p[1], 1, ns_to_ms(left)); /* rounded up: the clock is read again */
-#endif
-      if (r > 0) return -1;
-      if (r < 0 && errno != EINTR) {
-        *val = errno;
-        return 0;
-      }
-    }
+    int r = poll_until(&p[1], 1, delay > INT64_MAX - now ? INT64_MAX : now + delay);
+    *val = r < 0 ? errno : 0;
+    return r > 0 ? -1 : r == 0;
   }
   Entry e;
   memset(&e, 0, sizeof e);
   e.op = *op;
   e.fd = (int)op->fd;
+  int64_t until = weir_dev_until(op->op, op->x, op->y);
+  int last = until != INT64_MAX && weir_dev_now() >= until;
   int asked = 0;
-  for (;;) {
+  while (!last) {
     /* Tried before each wait, and once after a request: a completion the kernel has ready wins
      * over it, as on the simulated device. */
     int r = step(&e, val);
-    if (r == 1) return 1;
-    if (r < 0) return 0;
+    if (r != 0) return r == 1;
     if (asked) {
       run_abandon(&e);
       return -1;
     }
     p[0] = (struct pollfd){.fd = e.fd, .events = (short)e.wait};
     p[1].revents = 0;
-    for (;;) {
-      if (poll(p, 2, -1) >= 0) break;
-      if (errno != EINTR) {
-        *val = errno;
-        run_abandon(&e);
-        return 0;
-      }
+    r = poll_until(p, 2, until);
+    if (r < 0) {
+      *val = errno;
+      run_abandon(&e);
+      return 0;
     }
     asked = (p[1].revents & POLLIN) != 0;
+    last = r == 0;
   }
+  return step_last(&e, val) == 1;
 }
 
 int weir_dev_try(const WeirDevOp *op, int64_t *val) {
