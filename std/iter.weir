@@ -27,9 +27,10 @@
 //! ```
 //!
 //! A consumer that drops items (`count`, `find`, `last`, `nth`, `min`, `max` and their `_by`
-//! forms) takes items that free no memory: a number, a `Str`, a borrow. An adapter drops what it
-//! passes over by its source's row, and a closure what it is handed by its caller's, so over
-//! items that own memory, the `String`s of a `Buf`'s `into_iter()`, each has another spelling:
+//! forms, the comparisons of two iterators and `is_sorted`) takes items that free no memory: a
+//! number, a `Str`, a borrow. An adapter drops what it passes over by its source's row, and a
+//! closure what it is handed by its caller's, so over items that own memory, the `String`s of a
+//! `Buf`'s `into_iter()`, each has another spelling:
 //! `filter(p).next()` for `find(p)`, `skip(n).next()` for `nth(n)`, `map(|x| destroy x).count()`
 //! for `count()`, and `reduce` for the others:
 //!
@@ -81,6 +82,8 @@ use tuple::{};
 /// A source of items pulled one at a time; `for x in it` loops until `next` returns `None`.
 /// Adaptors take the iterator by value; consumers borrow it (`&mut self`), so the caller drops
 /// what is left, and an owning iterator (`v.into_iter()`) is consumed under the caller's `Free`.
+/// To go on with an iterator after an adaptor, adapt its pulls (Rust's `by_ref`):
+/// `from_fn(|| it.next()).take(3)` leaves the rest in `it`.
 ///
 /// An iterator of your own is a `next`; `for` and the adaptors come with it, and `sum` answers
 /// 3 + 2 + 1:
@@ -254,7 +257,8 @@ pub trait Iterator {
     }
 
     /// The items until the first `None`, then `None` for good, whatever this iterator does
-    /// after it (Rust's `fuse`). Every std iterator already stays exhausted.
+    /// after it (Rust's `fuse`). A range's and a collection's stay exhausted by themselves, and so
+    /// does what the adaptors make of them; [`from_fn`]'s closure may answer again.
     fn fuse(self) -> Fuse<Self> {
         Fuse { inner: self, done: false }
     }
@@ -264,7 +268,8 @@ pub trait Iterator {
         Enumerate { inner: self, i: 0usize }
     }
 
-    /// Items of both iterators pulled in step, as pairs, ending with the shorter.
+    /// Items of both iterators pulled in step, as pairs, ending with the shorter. This one is
+    /// pulled first, so where `other` is the shorter, one item of this has been pulled and dropped.
     ///
     /// ```weir
     /// fn main() -> Int with Panic {
@@ -351,6 +356,28 @@ pub trait Iterator {
     /// [`Iterator::fold`] stopping at the first `Err` `f` answers, which it returns with nothing
     /// pulled after its item (Rust's `try_fold`); the accumulator is then dropped, so it is
     /// `forget`.
+    ///
+    /// The sum of the words that are numbers, or the place of the first that is not:
+    ///
+    /// ```weir
+    /// use std::string::{println};
+    ///
+    /// fn total(words: &[Str]) -> Result<Int, usize> {
+    ///     words.iter().enumerate().try_fold(0, |sum, (i, w)| {
+    ///         let Ok(n) = w.as_bytes().parse_int() else { return Err(i) };
+    ///         *sum +%= n;
+    ///         Ok(())
+    ///     })
+    /// }
+    ///
+    /// fn main() with Stdout {
+    ///     println(f"{total(&["4", "38"]):?} {total(&["4", "x", "y"]):?}")
+    /// }
+    ///
+    /// //> Ok(42) Err(1)
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
     fn try_fold<B: forget, X: owned, F: Fn(&mut B, Self::Item) -> Result<Unit, X>>(
         &mut self,
         init: B,
@@ -596,7 +623,8 @@ pub trait Iterator {
     // do, with their message, where the checked op answers `None`; the `wrapping_` forms are `+%`
     // and `*%` (decision 12640).
     /// The items added; 0 of an empty iterator. Halts with "integer overflow" when the total
-    /// leaves the item type, as `+` does; `wrapping_sum` wraps instead.
+    /// leaves the item type, as `+` does; `wrapping_sum` wraps instead. Items are integers: floats
+    /// are added by `fold(0.0, |t, x| { *t += x })`.
     ///
     /// `100 + 28` leaves `i8`: `wrapping_sum` comes round to -128, and `sum` halts the run, as
     /// the root's `Panic` handler does with every trap:
@@ -937,7 +965,7 @@ pub trait ExactSizeIterator {
 // A free function: as a method it would bound `Self` by both traits (Rust's `where Self:
 // ExactSizeIterator + DoubleEndedIterator`), which a provided method cannot (decision 10540).
 /// The index, from the front, of the last item `p` accepts, pulling from the back no further
-/// (Rust's `Iterator::rposition`): `rposition(v.iter(), |x| *x == 0)`.
+/// (Rust's `Iterator::rposition`): `v.iter().rposition(|x| *x == 0)`.
 pub fn rposition<I: DoubleEndedIterator + ExactSizeIterator, P: Fn(I::Item) -> Bool>(
     it: &mut I,
     p: P,
@@ -1402,10 +1430,11 @@ const FIRST_ROOM: usize = 1 << 20;
 // to write.
 /// The items in order in a new buffer in region `r`, as [`Iterator::collect`]'s, its storage
 /// taken once: the iterator knows how many are left ([`ExactSizeIterator`]), where `collect`
-/// grows as they come, moving what it holds at each step. For the `iter()` of a slice, a `Buf`,
-/// a `Deque`, a `HashMap` or a range `a..b` of `Int`, `usize`, `u32` or `u64`, and what `map`,
-/// `copied`, `cloned`, `inspect`, `enumerate`, `zip`, `take`, `skip`, `chain` and `rev` make of
-/// one. Any other iterator, a range `a..=b` or a `filter` among them, is refused (`R-Canon`:
+/// grows as they come, moving what it holds at each step. Those that know are the `iter()` of a
+/// slice, a `Buf`, a `Deque`, a `HashMap`, a `HashSet` or a range `a..b` of `Int`, `usize`, `u32`
+/// or `u64`, the collections' `into_iter()`, a slice's `chunks`, `chunks_exact` and `windows`, and
+/// what `map`, `copied`, `cloned`, `inspect`, `enumerate`, `zip`, `take`, `skip`, `chain` and `rev`
+/// make of one. An iterator that does not, a range `a..=b` or a `filter`, is refused (`R-Canon`:
 /// `ExactSizeIterator` is not its): use `collect`.
 ///
 /// At most 1 MiB is reserved ahead of the items, and past that the buffer grows, so a length

@@ -16,7 +16,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `if !seen.contains(&x) { seen.push(x) }`, a scan of a `Buf` for each element | `seen.insert(x)` on a `HashSet`, `true` where `x` is new; it iterates in the order of insertion until a `remove` | 1 |
 | `for _ in 0..n { v.push(0) }` | `v.resize(n, 0)`; `v.resize_with(n, \|\| Buf::new())` for values each made anew | 1 |
 | a second `Buf` filled with the elements to keep, a `while` that calls `remove(i)` | `v.retain(\|x\| …)`, one pass in place; `HashMap`, `HashSet` and `Deque` have it too | 1 |
-| a loop that overwrites `last` at each match, or counts down | `v.iter().rfind(\|x\| …)`; its index is `std::iter`'s `rposition(v.iter(), \|x\| …)` | 1 |
+| a loop that overwrites `last` at each match, or counts down | `v.iter().rfind(\|x\| …)`; its index is `v.iter().rposition(\|x\| …)` | 1 |
 | `match o { Some(v) => v, None => d }`, `o.unwrap_or(d)`, `o.unwrap_or_else(\|\| d)` on an `Option` | `o ?? d`: `d` is evaluated only on `None`, with no closure | 1 |
 | `match m.get(&k) { Some(v) => *v, None => 0 }` | `m.get(&k).copied() ?? 0`; `cloned()` for a `Clone` value | 1 |
 | `m.get(&String::from_str(w))`, or `get_mut(&w)` then `insert(w, 1)` with `w` made from bytes: an owned key built to look one up | `m.get_view(w.as_bytes())`, `m.get_or_insert_view(b, \|b\| (key, 0))`: a `String` or `Buf<u8>` key looked up by its bytes, a struct key by a view of its own (`std::cmp::KeyView`), the key made only on a miss | 1 |
