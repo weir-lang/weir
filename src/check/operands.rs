@@ -74,6 +74,10 @@ impl Checker<'_> {
         if ctx.clause.is_some() || ctx.self_state.is_some() {
             return None;
         }
+        // Where a write ended a loan the pointer leads there still, though no loan says so.
+        if (flow.reach(origins).iter()).any(|&x| ctx.ended_loan(x).is_some()) {
+            return None;
+        }
         let mut out = Lent::default();
         match (c, ty) {
             (Some(c), _) => self.captures(ctx, flow, c, origins, &mut out)?,

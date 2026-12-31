@@ -1145,10 +1145,10 @@ fn content_at(cx: &Cx, r: &Run, s: &Spot) -> Option<Spot> with Alloc, Panic {
 
 // The first two of `args` and then `insts` of which code given the one writes what is the other's to
 // reach.
-fn meet_any(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, insts: &Buf<Arg>) -> Option<(usize, usize)> with
-    Alloc,
-    Panic,
-{
+fn meet_any(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, insts: &Buf<Arg>) -> Option<(
+    usize,
+    usize,
+)> with Alloc, Panic {
     let n = args.len();
     let at = |k: usize| -> &Arg { if k < n { &args[k] } else { &insts[k -| n] } };
     let all = n +| insts.len();
@@ -1177,6 +1177,9 @@ fn parted(cx: &mut Cx, r: &mut Run, a: &Arg, b: &Arg) -> Bool with Alloc, Panic 
 
 fn reached_by(cx: &mut Cx, r: &mut Run, a: &Arg) -> Option<Lent> with Alloc, Panic {
     if a.v == NONE || !a.cells.is_empty() { return None };
+    // Where a write ended a loan the pointer leads there still, though no loan says so.
+    let had = r.of(a.v);
+    if r.u.has_ended(&had) { return None };
     if let Some(b) = a.code { return operands::code(cx, r, b) };
     let Ty::Borrow(m, u) = cx.ty(a.ty) else {
         return if cx.ty(a.ty) is Ty::Fn(_) { None } else { operands::value(cx, r, &a.of, a.ty) }
@@ -1185,9 +1188,6 @@ fn reached_by(cx: &mut Cx, r: &mut Run, a: &Arg) -> Option<Lent> with Alloc, Pan
     if let Some(s) = &a.at {
         at.push(s.clone())
     } else {
-        // One to elements whose loan a write ended is to them still.
-        let had = r.of(a.v);
-        if !r.u.lost_parts(&had).is_empty() { return None };
         for d in &r.u.top(&r.u.own(&a.of)) { at.push(r.u.loan(d)?.at.clone()) }
     };
     operands::borrow(cx, r, &at, u, m is Mutability::Mut)

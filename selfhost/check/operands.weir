@@ -5,6 +5,7 @@ use std::buf::{Buf};
 use std::clone::{Clone};
 use std::id::{BitSet};
 use ast::{Mutability};
+use check::carry;
 use check::cx::{Cx, LocalId};
 use check::excl;
 use check::excl::{Spot};
@@ -77,7 +78,8 @@ pub fn borrow(cx: &mut Cx, r: &Run, at: &Buf<Spot>, t: TyId, written: Bool) -> O
 
 // What a value of type `t` that holds `of`, no borrow itself, reaches: the place of each loan it holds.
 pub fn value(cx: &mut Cx, r: &Run, of: &BitSet<Dep>, t: TyId) -> Option<Lent> with Alloc, Panic {
-    if cx.here.clause.is_some() || !cx.here.fields.is_empty() || holds_locked(cx, t) { return None };
+    if cx.here.clause.is_some() || !cx.here.fields.is_empty() { return None };
+    if holds_locked(cx, t) || carry::carries(cx, t).any() { return None };
     let held: Buf<TyId> = Buf::new();
     into::positions(cx, t, &mut held);
     if held.iter().any(|b| !(cx.ty(*b) is Ty::Borrow(_, _))) { return None };
@@ -103,8 +105,9 @@ fn leads(cx: &mut Cx, r: &Run, at: &Spot, t: TyId, written: Bool, out: &mut Lent
     Alloc,
     Panic,
 {
-    // What a lock there lets it write is said by no place.
-    if holds_locked(cx, t) || !at.behind.is_empty() { return None };
+    // What a lock there lets it write is said by no place, nor what an owner runs, which a type parameter's
+    // value may be.
+    if holds_locked(cx, t) || carry::carries(cx, t).any() || !at.behind.is_empty() { return None };
     if at.base.is_empty() && at.route.is_none() { return None };
     let held: Buf<TyId> = Buf::new();
     into::positions(cx, t, &mut held);
@@ -176,7 +179,12 @@ fn captures(cx: &mut Cx, r: &mut Run, b: usize, out: &mut Lent) -> Option<()> wi
                     captures(cx, r, c, out)?;
                     continue
                 };
-                reads(cx, r, Place { root: l, steps: Span::none(), past: false, handle: None }, out)?;
+                reads(
+                    cx,
+                    r,
+                    Place { root: l, steps: Span::none(), past: false, handle: None },
+                    out,
+                )?;
                 continue
             },
             Act::Code(l) if outer.contains(&l) => {
