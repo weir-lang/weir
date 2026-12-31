@@ -14,10 +14,10 @@ use rt::block::{block_giving, block_on, deadlock, device_turn, is_woken, may_be_
 use rt::block::{gives_way, is_turn_due, turn_beside};
 use rt::due::{keep_no_more, keep_on, note, take, tell};
 use rt::flight::{How, complete, each_loopback, each_timed, is_all_simulated, is_cancelled, is_faultable};
-use rt::flight::{list, reap_listed, submit_loose, take_loopback, until_of, wake_reapers};
+use rt::flight::{list, reap_listed, submit_loose, nth_until, take_loopback, wake_reapers};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::group::{};
-use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, RECV_FROM, SEND, SEND_TO, TIMEOUT, WRITE_AT, Working, is_timer};
+use rt::host::{Host, PARK_TIMEOUT, POLL, READ_AT, RECV, RECV_FROM, SEND, SEND_TO, TIMEOUT, WRITE_AT, Working, is_timer};
 use rt::label::{is_killed, label_in, label_of, label_out};
 use rt::park::{cancel_named, group_of, plain, was_cancelled};
 use rt::shard::{AWAKE, Duty, OPEN, any, choose_self, look, free_slot, my_shard, naps, next, notify, notify_quiet, quiet};
@@ -858,6 +858,8 @@ export "C" fn weir_rt_slot_bytes_at(t: usize, n: i64) -> i64 with Futex, Host {
         let op = s.get().pend.op;
         // A datagram goes whole, and a world misplaces it instead (`weir_rt_slot_short_at`).
         if op == SEND_TO { return -2 };
+        // Nothing but what a world held back is there.
+        if op is RECV_FROM | POLL && sim_only_held(pend_at(s)) { return -3 };
         if !is_faultable(op) || op is READ_AT | WRITE_AT | RECV_FROM { return -1 };
         let full = if op is RECV | SEND { sim_full(pend_at(s)) } else { 0 };
         if full < 0 { 0 } else { full }
@@ -878,14 +880,10 @@ export "C" fn weir_rt_slot_timed(t: usize) -> i64 with Futex {
 
 // The deadline of the `n`th of those, as its op was given it.
 export "C" fn weir_rt_slot_until_at(t: usize, n: i64) -> i64 with Futex {
-    let until = i64::MAX;
     enter();
-    each_timed(table(t), |i, p| {
-        if i == n { until = until_of(p) };
-        i < n
-    });
+    let until = nth_until(table(t), n);
     leave();
-    until
+    until ?? i64::MAX
 }
 
 // Ends it with error `e`, having moved nothing.

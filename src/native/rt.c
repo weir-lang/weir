@@ -2718,6 +2718,12 @@ _Static_assert(sizeof(WeirSlotsRt) == 9016 && _Alignof(WeirSlotsRt) <= 8,
 _Static_assert(sizeof(WeirSlot) == 160 && _Alignof(WeirSlot) <= 8, "slot layout (src/layout.rs `SLOT_BYTES`)");
 enum { WEIR_SLOTS_STATE = 9016, WEIR_SLOTS_ALIGN = 8 };
 
+// The last answer of `slot_until_at`: its table's id, 0 since a list changed, the number of the wait
+// among those with a deadline and its index + 1. Under the runtime lock.
+static struct {
+    int64_t table, n, at;
+} timed_last;
+
 // A block of `size` bytes through table `t`'s backing pair, or `p` given back through it: the
 // table's storage (src/layout.rs `SLOTS_STATE`, `slot_chunk`). A user handler's trampoline runs
 // its clause, so the runtime lock is never held across it.
@@ -5422,6 +5428,7 @@ typedef struct WeirDesc {
     int64_t reached;       // how many connections or datagrams reached it
     WeirDatagram *grams;   // a UDP socket's datagrams, oldest first
     int64_t ngrams, gramcap;
+    int64_t nheld;         // of them the last, held back: the next that comes goes before them
     int64_t options[6];    // a socket's options by their numbers, kept and answered with no effect
     WeirBytes data;        // a connection's inbox
     int64_t node;          // a file's or directory's node of the simulated tree
@@ -6964,7 +6971,7 @@ static int not_udp(const WeirDesc *d) {
 
 // SEND_TO: the datagram joins the queue of the UDP socket its address reaches, or nobody's: it is
 // sent all the same. `slot_short_at` misplaces it by its draw `r` (R-Device clause 12), `p->y` then
-// `1 + r mod 3`: 1 lost, 2 twice, 3 before what is queued.
+// `1 + r mod 3`: 1 lost, 2 twice, 3 held back, behind the next that comes.
 static WeirCompletion sim_send_to(const WeirPending *p) {
     const WeirDesc *d = desc_of(pending_fd(p));
     if (d->kind != DESC_UDP) return res_err(not_udp(d));
@@ -6983,8 +6990,14 @@ static WeirCompletion sim_send_to(const WeirPending *p) {
     if (at && p->y != 1) {
         WeirDesc *q = &descs[at - 3];
         q->reached++;
-        datagram_put(q, p->y == 3 ? 0 : q->ngrams, &from, p->b, (size_t)p->len);
-        if (p->y == 2) datagram_put(q, q->ngrams, &from, p->b, (size_t)p->len);
+        if (p->y == 3) {
+            datagram_put(q, q->ngrams, &from, p->b, (size_t)p->len);
+            q->nheld++;
+        } else {
+            datagram_put(q, q->ngrams - q->nheld, &from, p->b, (size_t)p->len);
+            if (p->y == 2) datagram_put(q, q->ngrams - q->nheld, &from, p->b, (size_t)p->len);
+            q->nheld = 0; // now queued behind it
+        }
     }
     return res_ok(p->len);
 }
@@ -6996,6 +7009,7 @@ static WeirCompletion sim_recv_from(const WeirPending *p) {
     if (d->kind != DESC_UDP) return res_err(not_udp(d));
     WeirDatagram g = d->grams[0];
     d->ngrams--;
+    if (d->nheld > d->ngrams) d->nheld = d->ngrams;
     memmove(d->grams, d->grams + 1, (size_t)d->ngrams * sizeof(WeirDatagram));
     size_t n = g.data.len < (size_t)p->len ? g.data.len : (size_t)p->len;
     if (n) memcpy((void *)p->b, g.data.p, n);
@@ -7003,6 +7017,12 @@ static WeirCompletion sim_recv_from(const WeirPending *p) {
     int64_t whole = (int64_t)g.data.len;
     bytes_free(&g.data);
     return res_ok(whole);
+}
+
+// Whether `a` is an IPv6 address that stands for an IPv4 one, which no socket of IPv6 alone is bound to.
+static int addr_mapped(const WeirDevAddr *a) {
+    static const uint8_t mapped[12] = {[10] = 0xff, [11] = 0xff};
+    return a->family == WEIR_DEV_ADDR_IPV6 && !memcmp(a->ip, mapped, sizeof mapped);
 }
 
 // The completion of `p`, which `weir_rt_sim_enabled` admits: the interpreter's `device_io` without
@@ -7026,6 +7046,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
         weir_dev_addr_read(p->b, (uint64_t)p->len, &addr);
         if (!addr.port && !(addr.port = sim_free_port(0))) return res_err(EADDRINUSE);
         int shares = (int)(p->y & WEIR_DEV_SHARE_PORT);
+        if (addr_mapped(&addr)) return res_err(EINVAL);
         if (listener_beside(&addr, shares)) return res_err(EADDRINUSE);
         int64_t fd = desc_new(DESC_LISTENER);
         desc_of(fd)->addr = addr;
@@ -7038,6 +7059,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
         weir_dev_addr_read(p->b, (uint64_t)p->len, &addr);
         if (!addr.port && !(addr.port = sim_free_port(1))) return res_err(EADDRINUSE);
         int shares = (int)(p->x & WEIR_DEV_SHARE_PORT);
+        if (addr_mapped(&addr)) return res_err(EINVAL);
         if (udp_beside(&addr, shares)) return res_err(EADDRINUSE);
         int64_t fd = desc_new(DESC_UDP);
         desc_of(fd)->addr = addr;
@@ -7275,6 +7297,13 @@ void weir_rt_sim_complete(const WeirPending *p, int64_t by, WeirCompletion *out)
     fs_by = 0;
 }
 
+// Whether `p`, a RECV_FROM or a poll for reading, is enabled by datagrams held back alone.
+uint8_t weir_rt_sim_only_held(const WeirPending *p) {
+    if (sim_operand_err(p) || (p->op == WEIR_DEV_POLL && p->x != WEIR_DEV_POLLIN)) return 0;
+    const WeirDesc *d = desc_open(pending_fd(p));
+    return d && d->kind == DESC_UDP && d->nheld && d->nheld == d->ngrams;
+}
+
 int64_t weir_rt_sim_peer_label(const WeirPending *p) {
     if (p->op == WEIR_DEV_RECV || p->op == WEIR_DEV_SEND || p->op == WEIR_DEV_POLL) {
         const WeirDesc *c = desc_open(pending_fd(p));
@@ -7380,6 +7409,7 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
             if (rt->inflight_tail) slot_at(rt, rt->inflight_tail - 1)->next_free = i + 1;
             else __atomic_store_n(&rt->inflight_head, i + 1, __ATOMIC_RELAXED);
             rt->inflight_tail = i + 1;
+            timed_last.table = 0;
             listed_wake(); // a reaper's `listed_ready` may hold now
         }
         rt_leave();
@@ -7492,6 +7522,7 @@ static void inflight_unlink(WeirSlotsRt *rt, int64_t prev, int64_t j) {
     if (prev) slot_at(rt, prev - 1)->next_free = s->next_free;
     else __atomic_store_n(&rt->inflight_head, s->next_free, __ATOMIC_RELAXED);
     if (rt->inflight_tail == j) rt->inflight_tail = prev;
+    timed_last.table = 0;
 }
 
 // Unlinks the `n`th (from 0, in submission order) listed `Loopback` entry that completes now
@@ -7920,8 +7951,8 @@ int64_t weir_rt_slot_short_at(WeirSlots *t, int64_t n, int64_t r) {
 
 // `slot_bytes_at[lb](self.s, n)` (R-Device clause 12): of the `n`th entry `slot_enabled` counts,
 // -1 when its op's kind has no fault (R-Device clause 9) or there is none; else the bytes a
-// `recv` or `send` would move whole now (`device_full`), -2 for a datagram sent, 0 for any other op
-// or one that would fail first.
+// `recv` or `send` would move whole now (`device_full`), -2 for a datagram sent, -3 for a receive or
+// poll that only datagrams held back enable, 0 for any other op or one that would fail first.
 int64_t weir_rt_slot_bytes_at(WeirSlots *t, int64_t n) {
     WeirSlotsRt *rt = rt_of(t);
     rt_enter();
@@ -7935,6 +7966,8 @@ int64_t weir_rt_slot_bytes_at(WeirSlots *t, int64_t n) {
         // A datagram goes whole, and a world misplaces it instead.
         if (op == WEIR_DEV_SEND_TO) {
             r = -2;
+        } else if ((op == WEIR_DEV_RECV_FROM || op == WEIR_DEV_POLL) && weir_rt_sim_only_held(&s->pend)) {
+            r = -3;
         } else if (dev_faultable(op) && op != WEIR_DEV_READ_AT && op != WEIR_DEV_WRITE_AT &&
                    op != WEIR_DEV_RECV_FROM) {
             int64_t full = op == WEIR_DEV_RECV || op == WEIR_DEV_SEND ? weir_rt_sim_full(&s->pend) : 0;
@@ -7958,15 +7991,21 @@ int64_t weir_rt_slot_timed(WeirSlots *t) {
 }
 
 // `slot_until_at[lb](self.s, n)`: the deadline of the `n`th of those, in submission order, as its op
-// was given it; INT64_MAX when there is none.
+// was given it; INT64_MAX when there is none. A world asks for each in turn: from the last one on, all
+// of them cost one walk.
 int64_t weir_rt_slot_until_at(WeirSlots *t, int64_t n) {
     WeirSlotsRt *rt = rt_of(t);
     rt_enter();
     int64_t r = INT64_MAX;
-    for (int64_t j = rt->inflight_head; j && n >= 0; j = slot_at(rt, j - 1)->next_free) {
+    int on = timed_last.table == rt->id && timed_last.n <= n;
+    int64_t i = on ? timed_last.n : 0;
+    for (int64_t j = on ? timed_last.at : rt->inflight_head; j && n >= 0; j = slot_at(rt, j - 1)->next_free) {
         const WeirSlot *s = slot_at(rt, j - 1);
-        if (!slot_timed(s) || n-- > 0) continue;
+        if (!slot_timed(s) || i++ < n) continue;
         r = pending_until(&s->pend);
+        timed_last.table = rt->id;
+        timed_last.n = n;
+        timed_last.at = j;
         break;
     }
     rt_leave();

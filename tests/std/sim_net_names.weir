@@ -20,7 +20,7 @@ not-an-address db
 
 fn show(name: Str) with Alloc, Net, Stdout {
     let addrs: Buf<SocketAddr> = Buf::new();
-    let r = resolve(name.as_bytes(), PORT, &mut addrs);
+    let r = resolve(name.as_bytes(), PORT, &mut addrs, None);
     println(f"{name:?}: {r:?} {addrs:?}")
 }
 
@@ -45,12 +45,37 @@ fn many_addresses() with Alloc, Loopback, Panic {
     let net = Network { fail: 0, short: 0, latency: 0, cut: 0, hosts };
     net_world(0, Draws::Seed(1), net, || {
         let addrs: Buf<SocketAddr> = Buf::from_slice(&[SocketAddr::any(1)]);
-        resolve(b"n", PORT, &mut addrs).expect("addresses");
+        resolve(b"n", PORT, &mut addrs, None).expect("addresses");
         assert_eq(addrs.len(), 19);
         for i in 0..18u8 {
             assert_eq(addrs[usize::from(i) + 1], SocketAddr::v4(127, 0, 1, i, PORT))
         }
     })
+}
+
+// A look-up that takes too long ends at the deadline, and nothing is tried after it.
+#[test]
+fn a_late_look_up() with Alloc, Loopback, Panic {
+    let late = atomic(0);
+    for seed in 0..10 {
+        let net = Network { fail: 0, short: 0, latency: 100, cut: 0 };
+        net_world(0, Draws::Seed(seed), net, || {
+            let start = Instant::now();
+            let until = Instant::after(Duration::from_nanos(50));
+            let addrs: Buf<SocketAddr> = Buf::new();
+            let r = resolve(b"localhost", PORT, &mut addrs, Some(until));
+            let took = start.elapsed().as_nanos();
+            if r is Err(TimedOut) {
+                let _ = late.fetch_add(1, SeqCst);
+                assert_eq((took, addrs.len()), (50, 0));
+                let r = Socket::connect_host(b"localhost", PORT, Some(until));
+                assert(r is Err(TimedOut), "late too")
+            } else {
+                assert(took <= 50, "not late, and after the deadline")
+            }
+        })
+    };
+    assert(late.load(SeqCst) > 0, "none was late")
 }
 
 // The first of a name's two addresses is behind a cut link, and answers nothing: it takes half of

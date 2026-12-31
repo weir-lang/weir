@@ -61,6 +61,11 @@ impl Ip {
         }
     }
 
+    // Whether it is of IPv6 and stands for one of IPv4, which no socket of IPv6 alone is bound to.
+    fn is_mapped(self) -> Bool {
+        if let V6(0, low, _) = self { low >> 32 == 0xFFFF } else { false }
+    }
+
     fn is_like(self, o: Ip) -> Bool {
         (self is V4(_)) == (o is V4(_))
     }
@@ -413,6 +418,8 @@ struct Udp {
     // How many datagrams reached it.
     reached: u64,
     inbox: Deque<Datagram>,
+    // How many of those, the last, are held back: the next that comes goes before them.
+    held: usize,
 }
 
 // What becomes of a datagram on its way: it queues as ever, or a world misplaces it.
@@ -420,8 +427,8 @@ pub enum Fate: forget copy {
     Last,
     Lost,
     Twice,
-    // Before all that wait.
-    First,
+    // Held back: behind the next that comes.
+    Held,
 }
 
 impl Fate {
@@ -430,7 +437,7 @@ impl Fate {
         match (draw % 3 +% 3) % 3 {
             0 => Lost,
             1 => Twice,
-            _ => First,
+            _ => Held,
         }
     }
 }
@@ -666,6 +673,7 @@ impl Sim {
         if !(flags is 0 | 1) { throw(EINVAL) };
         let backlog = usize::try_from(backlog) ?? 0;
         if backlog == 0 { throw(EINVAL) };
+        if addr.ip.is_mapped() { throw(EINVAL) };
         if addr.port == 0 { addr.port = self.ports.free() ?? throw(EADDRINUSE) };
         let shares = flags == 1;
         if self.is_taken(addr, shares) { throw(EADDRINUSE) };
@@ -704,6 +712,7 @@ impl Sim {
     pub fn bind(&mut self, addr: Addr, flags: i64) -> Handle with Alloc, Panic, Throw<Refused> {
         if !(flags is 0 | 1) { throw(EINVAL) };
         let shares = flags == 1;
+        if addr.ip.is_mapped() { throw(EINVAL) };
         if addr.port == 0 { addr.port = self.udp_ports.free() ?? throw(EADDRINUSE) };
         for &fd in &self.bound {
             if let Some(Udp(u)) = self.desc(fd) && !(shares && u.shares) && u.addr.overlaps(addr) {
@@ -711,7 +720,7 @@ impl Sim {
             }
         };
         self.udp_ports.hold(addr.port);
-        let u = Udp { addr, shares, reached: 0, inbox: Deque::new() };
+        let u = Udp { addr, shares, reached: 0, inbox: Deque::new(), held: 0 };
         let fd = self.add(Desc::Udp(u), false);
         self.bound.push(fd);
         fd
@@ -739,8 +748,18 @@ impl Sim {
         {
             u.reached +%= 1;
             let d = || Datagram { from, bytes: Buf::from_slice(b) };
-            if fate is First { u.inbox.push_front(d()) } else { u.inbox.push_back(d()) };
-            if fate is Twice { u.inbox.push_back(d()) }
+            if fate is Held {
+                u.inbox.push_back(d());
+                u.held += 1
+            } else {
+                let at = u.inbox.len() - u.held;
+                // What was held back joins the queue right behind it.
+                u.held = 0;
+                for _ in 0..if fate is Twice { 2 } else { 1 } {
+                    let one = d();
+                    if at <= u.inbox.len() { u.inbox.insert(at, one) }
+                }
+            }
         };
         b.len()
     }
@@ -750,6 +769,14 @@ impl Sim {
         match self.desc(fd) {
             Some(Udp(u)) => room < 24 || !u.inbox.is_empty(),
             _ => true,
+        }
+    }
+
+    // Whether datagrams are there for `fd` and each is held back.
+    pub fn is_held(&self, fd: Handle) -> Bool {
+        match self.desc(fd) {
+            Some(Udp(u)) => 0 < u.held && u.held == u.inbox.len(),
+            _ => false,
         }
     }
 
@@ -763,6 +790,7 @@ impl Sim {
         let r = self.row(fd);
         let Udp(u) = &mut r.desc else { throw(r.desc.no_datagrams()) };
         let d = u.inbox.pop_front() ?? throw(Refused::Ill("a receive of no datagram completed"));
+        u.held = u.held.min(u.inbox.len());
         let n = to.len().min(d.bytes.len());
         to[..n].copy_from_slice(&d.bytes[..n]);
         d.from.record(from);

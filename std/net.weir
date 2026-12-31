@@ -145,8 +145,8 @@ pub effect Net : Tasks + Fs default portable migrates cross {
         until: Int,
     ) -> Result<usize, Int>;
     /// [`resolve`]: how many records of 24 bytes were written into `b`, `ERANGE` when they do not
-    /// fit. Never cancelled by a deadline.
-    once fn resolve_errno(name: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+    /// fit.
+    once fn resolve_errno(name: &[u8], b: &mut [u8], until: Int) -> Result<usize, Int>;
 }
 
 /// Which directions of a connection [`Socket::shutdown`] ends [from Rust's
@@ -366,9 +366,8 @@ impl Socket {
     /// behind a broken route, leaves the next its share. With `None` it takes the system's two
     /// minutes.
     ///
-    /// The system's resolver cannot be interrupted, so the lookup itself, 30 seconds at most, may
-    /// outlast `until`: then the answer is `TimedOut`, late, and nothing is tried. An address in
-    /// text needs no lookup and is a [`Socket::connect`].
+    /// The lookup counts too: one that is over at `until` is `TimedOut`, and nothing is tried. An
+    /// address in text needs none and is a [`Socket::connect`].
     pub fn connect_host(
         name: &[u8],
         port: u16,
@@ -376,10 +375,8 @@ impl Socket {
     ) -> Result<Socket, ErrorKind> with Net, Alloc portable {
         if let Some(a) = literal(name, port) { return Socket::connect(a, until) };
         let addrs: Buf<SocketAddr> = Buf::new();
-        let found = resolve(name, port, &mut addrs);
-        // A name that is not there is known, however late; no server's answer in time is not.
-        if let Err(e) = found { if e != WouldBlock || until.is_none() { return Err(e) } };
-        let failed = WouldBlock;
+        resolve(name, port, &mut addrs, until)?;
+        let failed = NotFound;
         let others = addrs.len();
         for a in &addrs {
             let end = None;
@@ -392,9 +389,6 @@ impl Socket {
                 Ok(s) => return Ok(s),
                 Err(e) => failed = e,
             }
-        };
-        if failed == WouldBlock {
-            if let Some(t) = until { if t.left().is_none() { failed = TimedOut } }
         };
         Err(failed)
     }
@@ -730,13 +724,14 @@ impl UdpSocket {
 /// seconds, which may pass, `OutOfRange` for a name of more than 4,096 addresses. After an error
 /// `out` is as it was.
 ///
-/// The system's resolver answers (`getaddrinfo`: `/etc/hosts`, then DNS). It cannot be
-/// interrupted, so this takes no deadline, and `cancel_scope()` ends the task only after it. In
+/// The system's resolver answers (`getaddrinfo`: `/etc/hosts`, then DNS), by `until` or not at
+/// all (`TimedOut`). `cancel_scope()` cannot end it, so the task ends only after it. In
 /// `std::sim::net_world` a name is `localhost` or one of `Network`'s `hosts`.
 pub fn resolve<r>(
     name: &[u8],
     port: u16,
     out: &mut Buf<SocketAddr> in r,
+    until: Option<Instant>,
 ) -> Result<Unit, ErrorKind> with Net, Alloc in r portable {
     if let Some(a) = literal(name, port) {
         out.push(a);
@@ -745,8 +740,9 @@ pub fn resolve<r>(
     // Room for 16 addresses; a name with more is asked again with twice the room.
     let room: Buf<u8> in r = Buf::new();
     room.resize_with(384, || 0);
+    let end = instant(until);
     let n = loop {
-        match resolve_errno(name, &mut room[..]) {
+        match resolve_errno(name, &mut room[..], end) {
             Ok(n) => break n,
             Err(ERANGE) if room.len() < MOST_ROOM => {
                 let more = room.len() *| 2;
@@ -1083,12 +1079,12 @@ pub handler Evented(
             slot_submit(self.s, w, k, op_recv_from(s, b, from, until))
         }
     }
-    once fn resolve_errno(name: &[u8], b: &mut [u8]) cont k {
+    once fn resolve_errno(name: &[u8], b: &mut [u8], until: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_resolve(name, b))
+            slot_submit(self.s, w, k, op_resolve(name, b, until))
         }
     }
     once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
@@ -1452,11 +1448,11 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
             None => Err(125),
         }
     }
-    tail fn resolve_errno(name: &[u8], b: &mut [u8]) {
+    tail fn resolve_errno(name: &[u8], b: &mut [u8], until: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_resolve(name, b))
+            sys_run(op_resolve(name, b, until))
         }
     }
     tail fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) {

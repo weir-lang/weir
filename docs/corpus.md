@@ -10795,7 +10795,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-loopback-cancel-completion-first** ✅ On the root's `Loopback` a cancel request races nothing: an enabled `recv` asked to cancel completes with its data, and an `accept` no connection reaches is cancelled, its guard running; one outcome, 11, with no `device-cancel` choice, where A-io-cancel-completion-wins's `Reactor` has both paths
 
-**A-io-loopback-datagrams** ✅ On the root's `Loopback` the program misplaces a datagram (R-Device clause 12): `slot_short_at[lb](self.s, i, r)` of an `op_send_to` loses it (`r mod 3` of 0), doubles it (1) or puts it before what is queued (2), and the sender hears its length each time. `slot_bytes_at` answers -2 for an `op_send_to` and -1 for an `op_recv_from`, and `slot_label_at` the label of the socket bound where it goes, -1 where none is
+**A-io-loopback-datagrams** ✅ On the root's `Loopback` the program misplaces a datagram (R-Device clause 12): `slot_short_at[lb](self.s, i, r)` of an `op_send_to` loses it (`r mod 3` of 0), doubles it (1) or holds it back behind the next that comes (2). `slot_bytes_at` answers -2 for an `op_send_to`, -1 for an `op_recv_from`, and -3 for one that only what was held back answers
 
 **A-io-loopback-echo** ✅ A client sends one byte over a loopback connection; the server receives it, echoes it back and the client reads the echo
 
@@ -10814,6 +10814,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-io-loopback-timed-none** ✅ On the root's `Loopback` a table whose ops in flight have no deadline has no timed wait: `slot_timed[lb](self.s)` answers 0, `slot_until_at[lb](self.s, 0)` the `Int` maximum, which is no deadline, and `slot_end_at[lb](self.s, 0, 110)` 0, ending nothing, so the listen in flight completes as ever (R-Device clause 11)
 
 **A-io-loopback-until** ✅ On the root's `Loopback` a deadline is the program's to keep (R-Device clause 11): `slot_timed[lb](self.s)` counts the waits in flight that have one, enabled or not, in submission order, `slot_until_at[lb](self.s, i)` answers the `i`th's as its op was given it, past or not, and `slot_end_at[lb](self.s, i, e)` ends it with `Err(e)`, moving nothing, an enabled one too, whose byte is the next receive's. The device ends none by itself: with nothing enabled `slot_enabled` answers 0 whatever the deadlines, and an index at the count ends nothing
+
+**A-io-loopback-until-order** ✅ `slot_until_at[lb](self.s, i)` numbers the waits with a deadline in the order they were submitted, whatever order it is asked in, and anew once one of them ended, was completed or another was submitted (R-Device clause 11): five accepts until 10 to 50, the third ended, then the first, one until 60 submitted meanwhile
 
 **A-io-now-timer-history** ✅ R-Sys clause 2, R-Device clause 10: an executor reads the clock with `sys_run[sy](op_now())` in a `tail` clause while timeouts it submitted are in flight; the simulated clock is the path's timer history, the latest deadline of the timers completed so far whatever their order (§4 device clock), so it never goes back and a task that slept `d` reads at least `d` more
 

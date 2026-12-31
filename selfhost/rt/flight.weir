@@ -6,11 +6,12 @@
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
+use std::raw::{ptr_addr};
 use rt::due::{applied};
 use rt::flags::{at_once, in_par, is_real};
 use rt::futex::{Futex};
 use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, ETIMEDOUT, Host, LISTEN, PARK_TIMEOUT, POLL};
-use rt::host::{BIND, GET_OPTION, READ_AT, RECV, RECV_FROM, SEND, SEND_TO, SET_OPTION, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT};
+use rt::host::{BIND, GET_OPTION, READ_AT, RECV, RECV_FROM, RESOLVE, SEND, SEND_TO, SET_OPTION, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT};
 use rt::host::{Working, is_timer};
 use rt::op::{is_file};
 use rt::label::{label_of};
@@ -230,7 +231,8 @@ pub fn list(t: At<Table>, i: usize) {
     } else {
         slot(t, table.last -% 1).get().next = i +% 1
     };
-    table.last = i +% 1
+    table.last = i +% 1;
+    timed().of = 0
 }
 
 // Takes slot `i` off the list, whose place there is after slot `before`, if any is before it.
@@ -243,7 +245,8 @@ fn unlist(t: At<Table>, before: Option<usize>, i: usize) {
         },
         None => table.first.store(next, Relaxed),
     };
-    if table.last == i +% 1 { table.last = before.map(|b| b +% 1) ?? 0 }
+    if table.last == i +% 1 { table.last = before.map(|b| b +% 1) ?? 0 };
+    timed().of = 0
 }
 
 // Whether the simulated device has `s`, listed.
@@ -260,7 +263,7 @@ fn is_asked(s: &Slot) -> Bool {
 // takes none (R-Device clause 10).
 pub fn until_of(p: &Pending) -> i64 {
     match p.op {
-        RECV | SEND | ACCEPT | CONNECT | SEND_TO | RECV_FROM => p.x,
+        RECV | SEND | ACCEPT | CONNECT | SEND_TO | RECV_FROM | RESOLVE => p.x,
         POLL => p.y,
         _ => i64::MAX,
     }
@@ -332,6 +335,39 @@ pub fn each_timed(t: At<Table>, f: fn(i64, &Pending) -> Bool) {
         if !f(n, &s.get().pend) { return };
         n +%= 1
     }
+}
+
+// The last answer of `nth_until`: its table, 0 since a list changed, its number and its slot + 1. Under
+// the runtime's lock.
+struct Timed: forget copy {
+    of: usize,
+    n: i64,
+    at: usize,
+}
+
+static TIMED: Timed;
+
+fn timed() -> &mut Timed {
+    At::<Timed>(ptr_addr(TIMED)).get()
+}
+
+// The deadline of the `n`th of those, as its op was given it. A world asks for each in turn: from the
+// last one on, all of them cost one walk.
+pub fn nth_until(t: At<Table>, n: i64) -> Option<i64> {
+    let last = timed();
+    let on = last.of == t.0 && last.n <= n;
+    let i = if on { last.n } else { 0 };
+    let from = if on { last.at } else { t.get().first.load(Relaxed) };
+    if n < 0 { return None };
+    for (at, s) in (Listed { t, j: from }) {
+        if !is_timed(s.get()) { continue };
+        if i == n {
+            *last = Timed { of: t.0, n, at: at +% 1 };
+            return Some(until_of(&s.get().pend))
+        };
+        i +%= 1
+    };
+    None
 }
 
 // Takes the `n`th of `each_loopback`'s off the list, or of `each_timed`'s.

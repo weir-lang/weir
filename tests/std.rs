@@ -841,6 +841,11 @@ const SEARCHED_WORLDS: [Searched; 18] = [
         want: &["value 6", "value 1", "value 2"],
     },
     Searched {
+        path: "tests/std/search_net_reorder.weir",
+        paths: 7,
+        want: &["value 123", "value 132", "value 213"],
+    },
+    Searched {
         path: "tests/std/search_net_udp.weir",
         paths: 7,
         want: &[

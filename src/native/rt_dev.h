@@ -156,7 +156,7 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *                                             sender's record in `buf2`
  *   SET_OPTION          fd, x=option, y=value  0
  *   GET_OPTION          fd, x=option          its value
- *   RESOLVE             buf/len=name, buf2/len2=out  how many WEIR_DEV_ADDR_LEN_V6-byte records
+ *   RESOLVE             buf/len=name, buf2/len2=out, x=until  how many WEIR_DEV_ADDR_LEN_V6-byte records
  *                                             it wrote
  *   REALTIME            (none)                CLOCK_REALTIME in ns, saturating (weir_dev_realtime;
  *                                             never submitted)
@@ -310,6 +310,7 @@ static inline int64_t weir_dev_until(int64_t op, int64_t x, int64_t y) {
   case WEIR_DEV_CONNECT:
   case WEIR_DEV_SEND_TO:
   case WEIR_DEV_RECV_FROM:
+  case WEIR_DEV_RESOLVE:
     until = x;
     break;
   case WEIR_DEV_POLL:
@@ -671,7 +672,8 @@ const char *weir_dev_confine(int64_t held);
 /* Whether it was called. */
 int weir_dev_confined(void);
 
-/* How long a look-up of a name (RESOLVE) takes at most, in ns, after which the op is EAGAIN;
+/* How long a look-up of a name (RESOLVE) takes at most, in ns, after which the op is EAGAIN, or
+ * ETIMEDOUT at an `until` before that;
  * selfhost/rt/pool.weir has the same. */
 #ifndef WEIR_DEV_LOOK_NS
 #define WEIR_DEV_LOOK_NS INT64_C(30000000000)

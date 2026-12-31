@@ -1194,6 +1194,7 @@ static WeirDevOp look_of(const char *name, uint8_t *to, uint64_t cap) {
   o.len = strlen(name);
   o.buf2 = to;
   o.len2 = cap;
+  o.x = INT64_MAX;
   return o;
 }
 
@@ -1229,6 +1230,19 @@ static void test_look_ups(void) {
   }
   int64_t took = weir_dev_now() - began;
   CHECK(took >= WEIR_DEV_LOOK_NS && took < 5 * WEIR_DEV_LOOK_NS, "eight look-ups that hang took %ld ns", (long)took);
+  /* A deadline before that ends one, whether a thread had it or, with four at work, none. */
+  for (int i = 0; i < 6; i++) {
+    WeirDevOp o = look_of("hang", to[i], 48);
+    if (i > 3) o.x = weir_dev_now() + WEIR_DEV_LOOK_NS / 4;
+    submit(0, 730 + (uint64_t)i, &o);
+  }
+  began = weir_dev_now();
+  for (int i = 4; i < 6; i++) {
+    c = wait_key(0, 730 + (uint64_t)i);
+    CHECK(c.ok == 0 && c.val == ETIMEDOUT, "a look-up with a deadline: ok=%ld val=%ld", (long)c.ok, (long)c.val);
+  }
+  CHECK(weir_dev_now() - began < WEIR_DEV_LOOK_NS * 3 / 4, "a look-up went past its deadline");
+  for (int i = 0; i < 4; i++) wait_key(0, 730 + (uint64_t)i);
   /* The threads that hang are not waited for. */
   look_is("two", 48, 1, 2, 4);
   look_is("hang", 48, 0, EAGAIN, 0x5a);

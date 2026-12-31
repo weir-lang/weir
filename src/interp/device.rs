@@ -148,6 +148,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
             _ => None,
         };
+        self.tables.parts_mut(t).timed = None;
         self.tables.parts_mut(t).inflight.get_mut().push(InFlight {
             slot: i,
             k,
@@ -250,6 +251,21 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         e.args.last().expect("a wait has a deadline").clone()
     }
 
+    /// The `n`th of `timed_loopback`. A world asks for each in turn, so the place of the last is
+    /// kept (`TableParts::timed`), and all of them cost one walk.
+    pub(super) fn nth_timed(&mut self, t: Id, n: usize) -> Option<usize> {
+        let view = self.tables[t].view();
+        let (mut i, from) = view.timed.filter(|&(i, _)| i <= n).unwrap_or((0, 0));
+        let j = (view.inflight.get().iter().enumerate().skip(from))
+            .filter(|(_, e)| e.loopback && e.ask.until.is_some())
+            .find_map(|(j, _)| {
+                i += 1;
+                (i > n).then_some(j)
+            })?;
+        self.tables.parts_mut(t).timed = Some((n, j));
+        Some(j)
+    }
+
     /// The timer in flight, or wait with a deadline, in any table with the earliest deadline
     /// (`deadline_of`): the deadline, the table and the entry's index, the oldest table and entry
     /// among equals. A `Loopback` timer is not one: it completes only when the program reaps it
@@ -288,13 +304,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `slot_bytes_at[lb](self.s, i)` (R-Device clause 12) of in-flight entry `j`: -1 when its op
     /// is no socket op or wait (R-Device clause 9; a file op's faults are a disk's, clause 13);
-    /// -2 for an `op_send_to`, whose datagram goes whole; else the bytes a `recv` or `send` would
+    /// -2 for an `op_send_to`, whose datagram goes whole; -3 for an `op_recv_from` or a poll that only
+    /// a datagram held back (`Fate::Held`) answers; else the bytes a `recv` or `send` would
     /// move whole now, 0 for any other op or one that would fail first.
     pub(super) fn loopback_bytes(&self, t: Id, j: usize) -> R<i64> {
         let e = &self.tables[t].view().inflight.get()[j];
         match e.op {
             // A datagram goes whole, and a world misplaces it instead (`Fate`).
             DeviceOp::SendTo => return Ok(-2),
+            DeviceOp::RecvFrom | DeviceOp::Poll if self.only_held(e.ask) => return Ok(-3),
             DeviceOp::RecvFrom => return Ok(-1),
             _ if !matches!(e.op.kind(), DeviceKind::Socket | DeviceKind::Wait) => return Ok(-1),
             _ => {}
@@ -450,6 +468,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Some(_) => Some(self.loopback_bytes(t, j)?),
             None => None,
         };
+        self.tables.parts_mut(t).timed = None;
         let e = (self.tables.parts_mut(t).inflight.get_mut()).remove(j);
         // A timed park's key is used up however its entry ends (R-Device clause 6).
         let timer = match e.op.kind() {
@@ -761,7 +780,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 return Ok(Value::Unit);
             }
             DeviceOp::Listen => {
-                let addr = match SockAddr::of(&self.path_arg(&args[0])?) {
+                let addr = match SockAddr::bound(&self.path_arg(&args[0])?) {
                     Ok(a) => a,
                     Err(e) => return Ok(self.result_val(result_targs(op), Err(Value::Int(e)))),
                 };
@@ -1022,7 +1041,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `op_bind(addr, flags)`: a UDP socket; port 0 binds the lowest free one.
     fn bind(&mut self, args: &[Value<'p>], label: Option<i64>) -> R<Result<Value<'p>, i64>> {
-        let addr = match SockAddr::of(&self.path_arg(&args[0])?) {
+        let addr = match SockAddr::bound(&self.path_arg(&args[0])?) {
             Ok(a) => a,
             Err(e) => return Ok(Err(e)),
         };

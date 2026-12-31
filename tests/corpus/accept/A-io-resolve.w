@@ -1,9 +1,9 @@
 // corpus.md §5.R.8 A-io-resolve ✅ `op_resolve` writes a host's addresses, 24 bytes each at port 0, and answers how many. An address as text is its own; `localhost` and the names under it are ::1 and 127.0.0.1; what looks like an address and is none, or has two dots in a row, has no host (2), a name with a NUL in it is `EINVAL` (22), and one record's room is too little for two and none for one (34)
-// Alike on every device: nobody is asked.
+// Alike on every device: nobody is asked, so each is over by its deadline, 0.
 //~ OUTCOME value 0
 fn check(got: Int, want: Int, what: Str) -> Unit { if got == want { () } else { event(what) } }
 fn count(r: Result<usize, Int>) -> Int { match r { Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e } }
-fn asked[sy: Sys](name: &Slice u8, b: &mut Slice u8) -> Int { count(sys_run[sy](op_resolve(name, b))) }
+fn asked[sy: Sys](name: &Slice u8, b: &mut Slice u8) -> Int { count(sys_run[sy](op_resolve(name, b, 0))) }
 fn octet(b: &Slice u8, i: usize) -> Int { if i < b.len { wrap<u8, Int>(load_le<u8>(b, i)) } else { 0 -% 1 } }
 fn same(got: &Slice u8, want: &Slice u8) -> Bool {
     let ok = true;

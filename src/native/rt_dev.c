@@ -2815,7 +2815,7 @@ static void pool_drain(Worker *w) {
  *
  * `getaddrinfo` blocks for as long as a server lets it and cannot be stopped, so it runs on
  * threads of its own, LOOK_THREADS at most at work, and a file op waits for none of them. Every
- * look-up is over WEIR_DEV_LOOK_NS after it began: `look_clock` then answers it EAGAIN, and a
+ * look-up is over WEIR_DEV_LOOK_NS after it began, or at its `until`: `look_clock` then answers it, and a
  * thread still in the call is lost, to which another may be started in its place, LOOK_LOST at
  * most. A lost thread that comes back finds its look-up answered and touches nothing of the
  * caller's: it has a copy of the name, what the call found is its own, and the records are
@@ -2825,13 +2825,14 @@ static void pool_drain(Worker *w) {
 
 typedef struct Look Look;
 struct Look {
-  Look *next;   /* in `g_looks`, the unanswered ones by `due` */
+  Look *next;   /* in `g_looks`, the unanswered ones by `due`, by age where they are equal */
   int64_t due;  /* on NOW's clock */
   Job *job;     /* its completion's, NULL for a caller that waits in `look_here` */
   uint8_t *to;  /* the caller's buffer, until it is answered */
   uint64_t cap;
   int refs;     /* the list's, the thread's in the call, the caller's in `look_here` */
   int taken, answered, ok;
+  int late;     /* the errno at `due`: ETIMEDOUT at the op's `until`, else EAGAIN */
   int64_t val;
   char name[];
 };
@@ -2992,7 +2993,7 @@ static void *look_clock(void *arg) {
       g_look_live--;
       g_look_lost++;
     }
-    look_answer(l, EAGAIN, 0);
+    look_answer(l, l->late, 0);
     look_staff();
   }
   return NULL;
@@ -3033,14 +3034,17 @@ static Look *look_begin(const WeirDevOp *op, Job *job, int *err) {
     *err = thread_start(look_clock);
     if (!*err) __atomic_store_n(&g_look_clock, 1, __ATOMIC_RELEASE);
   }
-  /* Read under the lock, so the list is in the order of `due`. */
+  int64_t until = weir_dev_until(op->op, op->x, op->y);
   l->due = weir_dev_now() + WEIR_DEV_LOOK_NS;
+  l->late = until <= l->due ? ETIMEDOUT : EAGAIN;
+  if (until < l->due) l->due = until;
   Look **at = &g_looks;
-  while (*at) at = &(*at)->next;
+  while (*at && (*at)->due <= l->due) at = &(*at)->next;
+  l->next = *at;
   *at = l;
   if (!*err) *err = look_staff();
   if (*err) {
-    *at = NULL;
+    *at = l->next;
     pthread_mutex_unlock(&g_look_lock);
     free(l);
     return NULL;

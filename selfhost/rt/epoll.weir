@@ -82,12 +82,11 @@ struct Watch: forget copy {
     closes: u32 = 0,
 }
 
-// An op on the list of `fd`, until one of `events` or its alarm.
+// An op on the list of `fd`, until one of `events` or the alarm under its key.
 struct Wait: forget copy {
     request: Request,
     fd: i32,
     events: u32,
-    alarm: Option<Place>,
     next: Option<Place>,
     back: Option<Place>,
 }
@@ -222,11 +221,10 @@ impl Poller {
     {
         let next = self.watch(fd).first;
         let (key, request) = f.lend();
-        let w = Wait { request, fd, events, alarm: None, next, back: None };
+        let w = Wait { request, fd, events, next, back: None };
         let p = self.waits.insert(key, w);
         if until != i64::MAX {
-            let a = self.arm(key, until, Some(p));
-            self.waits.at(p).alarm = Some(a)
+            self.arm(key, until, Some(p));
         };
         if let Some(n) = next { self.waits.at(n).back = Some(p) };
         self.watch(fd).first = Some(p);
@@ -237,8 +235,9 @@ impl Poller {
     // Takes the op at `p` off its list, for its answer.
     fn retire(&mut self, p: Place) -> Flight {
         let key = self.waits.key(p);
-        let Wait { request, fd, alarm, next, back, .. } = self.waits.remove(p);
-        if let Some(a) = alarm { self.disarm(a) };
+        let Wait { request, fd, next, back, .. } = self.waits.remove(p);
+        // Most waits are in no program's timers.
+        if self.timers.len() != 0 && let Some(a) = self.alarms.find(key) { self.disarm(a) };
         if let Some(n) = next { self.waits.at(n).back = back };
         if let Some(b) = back {
             self.waits.at(b).next = next
@@ -347,14 +346,13 @@ impl Poller {
     }
 
     // A deadline at `due` for the op under `key`, of `wait` or a timer.
-    fn arm(&mut self, key: u64, due: i64, wait: Option<Place>) -> Place with Alloc {
+    fn arm(&mut self, key: u64, due: i64, wait: Option<Place>) with Alloc {
         let at = self.timers.len();
         let of = self.alarms.insert(key, Alarm { at, wait });
         let t = Timer { due, after: self.began, of };
         self.began +%= 1;
         self.timers.push(t);
-        self.settle(at, t);
-        of
+        self.settle(at, t)
     }
 
     // Takes the deadline at `p` out of the heap.
