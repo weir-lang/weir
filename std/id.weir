@@ -3,6 +3,7 @@
 //! one id type alone, so an id of one table indexes no other:
 //!
 //! - [`Table<I, T>`](Table): rows, each named by the `I` that adding it answered;
+//! - [`Slab<I, T>`](Slab): the same of rows that are also taken out, whose places are given again;
 //! - [`IdMap<I, V>`](IdMap): a value for some of the ids, each at its place in one buffer, for the
 //!   ids of another table;
 //! - [`BitSet<I>`](BitSet): a set of ids, or of small integers (`BitSet<u32>`), a bit each;
@@ -65,7 +66,7 @@
 //! [`Table::at`] asks for `Panic`, as `v[i]` does; [`Table::get`] answers an `Option`, for an id
 //! that came from outside, out of a file or a request.
 use buf::{Buf, BufIter};
-use clone::{Clone};
+use clone::{Clone, DeriveClone};
 use cmp::{Eq, Hash, Hasher, KeyView};
 use debug::{Debug};
 use iter::{ExactSizeIterator, Iterator, RangeInclusive};
@@ -525,6 +526,178 @@ impl<I: Id, V> Iterator for IdMapIter<I, V> {
             let k = self.k;
             self.k += 1;
             if let Some(v) = &at[k] { return Some((I::of(k)?, v)) }
+        }
+        None
+    }
+}
+
+/// Rows of `T` that come and go, each named by the `I` that adding it answered: a [`Table`] whose
+/// rows are taken out singly, so its other ids go on naming their rows, and the place of a row
+/// taken out is given to the next one. For what an arena of objects, handles or requests needs: a
+/// row lives as long as something says so, and the memory is that of the most there were at once.
+///
+/// [`Slab::insert`] and [`Slab::remove`] are O(1), and the latter allocates nothing. The last place
+/// left is the first given again, so equal programs give equal ids.
+///
+/// An id outlives its row: past its [`Slab::remove`] it names nothing until its place is taken,
+/// then the row that took it. Where a stale id may be used, keep in it a count that each row has
+/// anew. Every row is one tag larger than in a [`Table`] and read past a test of it; a table of
+/// small rows read everywhere, whose removals are rare, may want its own list of free ids instead.
+///
+/// ```weir
+/// use std::id::{DeriveId, Id, Slab};
+///
+/// struct Conn(u32): forget copy;
+///
+/// impl Id for Conn = DeriveId;
+///
+/// fn main() -> usize with Alloc, Panic {
+///     let open: Slab<Conn, Str> = Slab::new();
+///     let a = open.insert("a");
+///     let b = open.insert("b");
+///     let gone = open.remove(a);
+///     let c = open.insert("c");
+///     event(gone.is_some() && open.remove(b).is_some() && open.remove(b).is_none());
+///     event(*open.at(c));
+///     open.len()
+/// }
+///
+/// //> outcome: value 1
+/// //> trace: true, "c"
+/// ```
+pub struct Slab<I, T> {
+    slots: Buf<Slot<T>>,
+    // The free place given next.
+    free: Option<usize>,
+    // How many are `Held`.
+    held: usize,
+}
+
+enum Slot<T> {
+    Held(T),
+    // The free place given after this one; the last one names itself.
+    Vacant(usize),
+}
+
+impl<I, T> Slab<I, T> {
+    /// The number of rows it holds.
+    pub fn len(&self) -> usize {
+        self.held
+    }
+
+    /// `true` when it holds no row.
+    pub fn is_empty(&self) -> Bool {
+        self.held == 0
+    }
+}
+
+impl<I: Id, T> Slab<I, T> {
+    /// The row `i` names, or a `panic` when there is none.
+    pub fn at(&self, i: I) -> &{self} T with Panic {panic: raise} {
+        match &self.slots[i.index()] {
+            Held(x) => x,
+            Vacant(_) => panic("this id names no row"),
+        }
+    }
+
+    /// The row `i` names, to change in place, or a `panic` when there is none.
+    pub fn at_mut(&mut self, i: I) -> &{self} mut T with Panic {panic: raise} {
+        match &mut self.slots[i.index()] {
+            Held(x) => x,
+            Vacant(_) => panic("this id names no row"),
+        }
+    }
+
+    /// The row `i` names, or `None`.
+    pub fn get(&self, i: I) -> Option<&{self} T> {
+        match self.slots[..].get(i.index())? {
+            Held(x) => Some(x),
+            Vacant(_) => None,
+        }
+    }
+
+    /// The row `i` names, to change in place, or `None`.
+    pub fn get_mut(&mut self, i: I) -> Option<&{self} mut T> {
+        match self.slots[..].get_mut(i.index())? {
+            Held(x) => Some(x),
+            Vacant(_) => None,
+        }
+    }
+
+    /// Takes out the row `i` names, whose place the next [`Slab::insert`] gives, or answers `None`
+    /// when there is none, as when it was taken out before.
+    pub fn remove(&mut self, i: I) -> Option<T> {
+        let k = i.index();
+        let slot = self.slots[..].get_mut(k)?;
+        if slot is Vacant(_) { return None };
+        let Held(x) = replace(slot, Vacant(self.free.unwrap_or(k))) else { return None };
+        self.free = Some(k);
+        self.held -%= 1;
+        Some(x)
+    }
+
+    /// Each row's id and the row, in the order of the ids. O(the most rows there were at once).
+    pub fn iter(&self) -> SlabIter<I, T> {
+        SlabIter { slots: &self.slots, at: 0 }
+    }
+}
+
+impl<I: Id, T: drops {Alloc}, r> Slab<I, T> in r {
+    /// An empty slab; it allocates nothing until the first [`Slab::insert`].
+    pub fn new() -> Slab<I, T> in r with Alloc in r {
+        Slab { slots: Buf::new(), free: None, held: 0 }
+    }
+
+    /// Adds `x` and answers its id, that of the last row taken out whose place is still free, else
+    /// one no row had. A `panic` when `I` has no more: at 2^32 rows at once for one over a `u32`.
+    /// Amortised O(1); it allocates only where no place is free.
+    pub fn insert(&mut self, x: T) -> I with Alloc in r, Panic {panic: raise} {
+        let k = self.free.unwrap_or(self.slots.len());
+        let i = next(k) on_abort { destroy x };
+        match self.slots[..].get_mut(k) {
+            Some(slot) => {
+                let after = if let Vacant(after) = slot { *after } else { k };
+                *slot = Held(x);
+                self.free = if after == k { None } else { Some(after) }
+            },
+            None => self.slots.push(Held(x)),
+        };
+        self.held +%= 1;
+        i
+    }
+}
+
+impl<I: Id, T: drops {Free}, r> Slab<I, T> in r {
+    /// Keeps the rows `keep` accepts, with their ids, and destroys the others, in the order of the
+    /// ids: the sweep of a collection. O(the most rows there were at once).
+    pub fn retain(&mut self, keep: fn(I, &T) -> Bool) with Free in r {
+        for k in 0..self.slots.len() {
+            if k >= self.slots.len() { return };
+            let Held(x) = &self.slots[k] else { continue };
+            let Some(i) = I::of(k) else { return };
+            if keep(i, x) { continue };
+            self.held -%= 1;
+            self.slots[k] = Vacant(self.free.unwrap_or(k));
+            self.free = Some(k)
+        }
+    }
+}
+
+/// The iterator [`Slab::iter`] returns.
+pub struct SlabIter<I, T>: forget {
+    slots: &Buf<Slot<T>>,
+    at: usize,
+}
+
+impl<I: Id, T> Iterator for SlabIter<I, T> {
+    type Item = (I, &T);
+
+    fn next(&mut self) -> Option<(I, &T)> {
+        let slots = self.slots;
+        while self.at < slots.len() {
+            let k = self.at;
+            self.at += 1;
+            if let Held(x) = &slots[k] { return Some((I::of(k)?, x)) }
         }
         None
     }
@@ -1002,6 +1175,14 @@ const FULL: Str = "a list interner holds fewer than 2^32 lists and elements";
 impl<I, T: Clone> Clone for Table<I, T> {
     fn clone(&self) -> Table<I, T> with Alloc {
         Table { rows: self.rows.clone() }
+    }
+}
+
+impl<T: Clone> Clone for Slot<T> = DeriveClone;
+
+impl<I, T: Clone> Clone for Slab<I, T> {
+    fn clone(&self) -> Slab<I, T> with Alloc {
+        Slab { slots: self.slots.clone(), free: self.free, held: self.held }
     }
 }
 

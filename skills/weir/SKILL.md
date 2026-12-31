@@ -154,7 +154,7 @@ In a pattern `&` stands before a name or a variant, `Some(&x)`, `&Some(x)`: `for
 
 Conversions: `u64::from(x)` where every value fits, `u8::try_from(x)` an `Option`, `x.wrap::<Int>()` the low bits, `n.nearest::<f64>()`. `Int` is 64 bits, signed; `len()` is a `usize`.
 
-Text: a literal is a `Str`, built text a `String`, from `String::from_str("…")` or `String::from_fmt(f"…")`. A part of either is bytes, `&[u8]`, through `s.as_bytes()`, with methods to split, trim and parse. `&buf` passes a `Buf<u8>` as `&[u8]`. A width known at run time: `s.push_padded(&n, width, ' ')`.
+Text: a literal is a `Str`, built text a `String`, from `String::from_str("…")` or `String::from_fmt(f"…")`. A part of either is bytes, `&[u8]`, through `s.as_bytes()`, with methods to split, trim and parse. `&buf` passes a `Buf<u8>` as `&[u8]`. A width known at run time: `f"{Spec { width }.int(&n)}"` (`std::string::Spec`).
 
 ### Effects, handlers, errors, cleanup
 
@@ -306,7 +306,7 @@ In a test:
 | Need | Item |
 |---|---|
 | collections | `std::buf::Buf`, `std::map::HashMap`, `std::btree::BTreeMap` (ordered), `std::set::HashSet`, `std::deque::Deque`, `std::heap::BinaryHeap`; `std::cmp::{min, max, Reverse}` |
-| rows named by a number; each distinct value numbered once | `std::id::{Table, IdMap, BitSet, Interner}` |
+| rows named by a number; each distinct value numbered once | `std::id::{Table, Slab, IdMap, BitSet, Interner}` |
 | a value out of a field behind `&mut` | `std::default::take` |
 | flags, `--help`, subcommands | `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli` |
 | stdin | `std::io::{read_line, read_line_within, read_to_end}` |
@@ -317,8 +317,8 @@ In a test:
 | a tree walked, removed; a directory for a while | `std::fs::Walk`, `dir.remove_dir_all(p)`, `std::tempdir::TempDir` |
 | another program run; a loop on several threads | `std::command::{Command, search_path}`; `std::parallel::{map, Threaded}` |
 | time | `std::time::{Clock, Duration, Instant, sleep}` |
-| logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard` |
-| random | `std::rand::{Random, below}`, answered by `XoshiroRandom(Xoshiro::seed(1))` |
+| logging | `std::log::{Log, info, warn}`, by `ToStderr(Info)` or `Discard` |
+| random | `std::rand::{Random, below}`, by `XoshiroRandom(Xoshiro::seed(1))` |
 | formats | `std::json`, `std::toml`, `std::wire` (binary), `std::regex`, `std::hash` |
 | tests | `std::test::{assert, assert_eq, assert_ok, assert_err, assert_some, expect_panic}`; arguments, `std::env::GivenEnv` |
 

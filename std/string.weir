@@ -1098,23 +1098,6 @@ impl<r> String in r {
         append_fmt(&mut self.bytes, x)
     }
 
-    /// Appends `x` right-aligned: after as many `fill` `char`s as bring it to `width` code
-    /// points (none when it is already as wide), as [`padded`] writes it, with no allocation
-    /// but the string's own. A literal width is a hole's, `f"{x:>5}"`; this takes one known only
-    /// at run time.
-    pub fn push_padded<T: Display>(&mut self, x: &T, width: usize, fill: char) with Alloc in r {
-        self.push_fmt(&padded(x, fill, 3, width, 0))
-    }
-
-    /// Appends `x` in fixed notation with `digits` fraction digits: its exact value rounded
-    /// half to even, as Rust's `{:.N}` prints it; a `-` on any negative value (`-0.0`, and one
-    /// that rounds to zero, included); `NaN`, `inf` and `-inf` as `Display` writes them. An
-    /// `f32` widens exactly: `push_fixed(f64::from(y), n)`. A literal digit count is a hole's
-    /// precision, `f"{x:.3}"`; this takes one known only at run time.
-    pub fn push_fixed(&mut self, x: f64, digits: usize) with Alloc in r {
-        self.push_fmt(&float_fmt(&x, ' ', 32, 0, digits))
-    }
-
     /// A copy with each character lowercased by Unicode's full case mapping, without locale
     /// (Rust's `str::to_lowercase`, but for its final-sigma rule: `Σ` lowers to `σ` everywhere);
     /// one allocation of its length first, more where a mapping grows the text.
@@ -1649,11 +1632,11 @@ pub struct IntFmt<T> {
     width: usize,
 }
 
-/// [`IntFmt`] of `x` with a spec's `fill`, `flags` (as decision 10600 lays them out; a
-/// precision is ignored, as Rust ignores it on an integer) and `width`. Writes the sign (`-`, or
-/// `+` under `+`), the prefix `0x`, `0b` or `0o` under `#`, then the digits; with `0`, zeros
-/// between those to the width, else `fill` on the side the alignment leaves, the left when none
-/// is given. No allocation.
+/// [`IntFmt`] of `x` with the `fill`, `flags` and `width` that the literal of a hole names; a
+/// program that computes them writes [`Spec::int`]. Writes the sign (`-`, or `+` under `+`), the
+/// prefix `0x`, `0b` or `0o` under `#`, then the digits; with `0`, zeros between those to the
+/// width, else `fill` on the side the alignment leaves, the left when none is given. No
+/// allocation.
 pub fn int_fmt<T: FmtInt>(x: &T, fill: char, flags: u32, width: usize) -> IntFmt<T> {
     IntFmt { x, fill, flags, width }
 }
@@ -1720,8 +1703,9 @@ pub struct FloatFmt<T> {
     precision: usize,
 }
 
-/// [`FloatFmt`] of `x` with a spec's `fill`, `flags` (as decision 10600 lays them out),
-/// `width` and `precision`. Writes the sign (`-` on a negative value, `-0.0` included, or `+`
+/// [`FloatFmt`] of `x` with the `fill`, `flags`, `width` and `precision` that the literal of a
+/// hole names; a program that computes them writes [`Spec::float`]. Writes the sign (`-` on a
+/// negative value, `-0.0` included, or `+`
 /// under `+`; none on a NaN), then the magnitude: with a precision, that many fraction digits of
 /// its exact value rounded half to even (`{:.2}`), or under `e`/`E` that many after the first
 /// significant digit with an exponent (`1.23e4`); else as `Display` writes it, or under `e`/`E`
@@ -1864,8 +1848,8 @@ pub struct Padded<T> {
     precision: usize,
 }
 
-/// [`Padded`] of `x` with a spec's `fill`, `flags` (as decision 10600 lays them out), `width`
-/// and `precision`: `x`'s text cut to its first `precision` `char`s when one is given (Rust cuts
+/// [`Padded`] of `x` with the `fill`, `flags`, `width` and `precision` that the literal of a hole
+/// names; a program that computes them writes [`Spec::text`]. It is `x`'s text cut to its first `precision` `char`s when one is given (Rust cuts
 /// a `str` so; a type of yours is cut too, where Rust leaves the precision to its impl), with
 /// `fill` on the side the alignment leaves to make `width` `char`s, the right when none is
 /// given. No allocation: with a width, `x` is formatted twice, first only to count.
@@ -1895,6 +1879,119 @@ impl<T: Display> Display for Padded<T> {
             self.x.fmt()
         };
         put_fill(self.fill, after)
+    }
+}
+
+/// Which side of its width a [`Spec`] puts a value on: `<`, `^` and `>` in a hole.
+pub enum Align: copy {
+    Left,
+    /// Between the fill, the odd `char` of it after.
+    Center,
+    Right,
+}
+
+/// How a [`Spec`] writes the digits of a number, named after Rust's traits.
+pub enum Form: copy {
+    Decimal,
+    /// `x`, of an integer, as each down to `Octal`; a float is written as [`Form::Decimal`].
+    LowerHex,
+    /// `X`.
+    UpperHex,
+    /// `b`.
+    Binary,
+    /// `o`.
+    Octal,
+    /// `e`, of a float, as `UpperExp`; an integer is written as [`Form::Decimal`].
+    LowerExp,
+    /// `E`.
+    UpperExp,
+}
+
+/// A format specification made at run time: a width, a precision or a type the program computes,
+/// where a hole's is written out (`f"{n:>5}"`). A field left out asks for nothing, and
+/// [`Spec::int`], [`Spec::float`] and [`Spec::text`] make of a borrowed value the text such a
+/// hole writes: a [`Display`] value, so it goes where any does, into another hole, [`println`],
+/// [`String::push_fmt`] or [`append_fmt`] of a `Buf<u8>`. No allocation.
+///
+/// ```weir
+/// use std::string::{Align, Spec, println};
+///
+/// fn main() with Stdout {
+///     let (width, digits) = (8, 2);
+///     let column = Spec { width };
+///     let price = Spec { width, precision: Some(digits) };
+///     let name = Spec { width, align: Some(Align::Left), fill: '.' };
+///     println(f"{name.text("tea")}{column.int(&12)}{price.float(&3.14159)}");
+///     println(f"{name.text("coffee")}{column.int(&-7)}{price.float(&12.5)}");
+/// }
+///
+/// //> tea.....      12    3.14
+/// //> coffee..      -7   12.50
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct Spec: copy {
+    /// The `char`s to fill to; a longer text is written whole.
+    pub width: usize = 0,
+    /// A float's digits after the point, its exact value rounded half to even, and the most
+    /// `char`s of a text; an integer ignores it, as in Rust.
+    pub precision: Option<usize> = None,
+    /// The side, or for `None` a hole's own: numbers on the right, text on the left.
+    pub align: Option<Align> = None,
+    /// What fills the width.
+    pub fill: char = ' ',
+    /// `0`: zeros after the sign and the prefix fill the width of a number, whatever `fill` and
+    /// `align` are.
+    pub zeros: Bool = false,
+    /// `+`: the sign of a number that is not negative is written too.
+    pub plus: Bool = false,
+    /// `#`: `0x`, `0b` or `0o` before the digits of an integer in that form.
+    pub prefix: Bool = false,
+    /// The type.
+    pub form: Form = Form::Decimal,
+}
+
+impl Spec {
+    /// `n` as the hole `{n:spec}` of an integer writes it.
+    pub fn int<T: FmtInt>(self, n: &T) -> IntFmt<T> {
+        let form = match self.form {
+            Form::LowerHex => 256,
+            Form::UpperHex => 512,
+            Form::Binary => 768,
+            Form::Octal => 1024,
+            Form::Decimal | Form::LowerExp | Form::UpperExp => 0,
+        };
+        int_fmt(n, self.fill, self.flags() | form, self.width)
+    }
+
+    /// `x` as the hole `{x:spec}` of a float writes it.
+    pub fn float<T: FmtFloat>(self, x: &T) -> FloatFmt<T> {
+        let form = match self.form {
+            Form::LowerExp => 1280,
+            Form::UpperExp => 1536,
+            _ => 0,
+        };
+        float_fmt(x, self.fill, self.flags() | form, self.width, self.precision.unwrap_or(0))
+    }
+
+    /// `x` as the hole `{x:spec}` of a type that is no number writes it: its [`Display`] text cut
+    /// to the precision and filled to the width. A number goes to the left here, unlike in
+    /// [`Spec::int`]. With a width, `x` is formatted twice, first only to count.
+    pub fn text<T: Display>(self, x: &T) -> Padded<T> {
+        padded(x, self.fill, self.flags(), self.width, self.precision.unwrap_or(0))
+    }
+
+    // The flags of decision 10600, but for the type.
+    fn flags(self) -> u32 {
+        let align = match self.align {
+            None => 0u32,
+            Some(Align::Left) => 1,
+            Some(Align::Center) => 2,
+            Some(Align::Right) => 3,
+        };
+        let on = |asked: Bool, bit: u32| if asked { bit } else { 0 };
+        let given = self.precision.is_some();
+        align | on(self.plus, 4) | on(self.prefix, 8) | on(self.zeros, 16) | on(given, 32)
     }
 }
 
