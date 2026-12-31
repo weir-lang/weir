@@ -8,7 +8,7 @@
 //! use std::parallel::{Threaded, fold, for_each_chunk_mut, map};
 //! use std::string::{println};
 //!
-//! fn main() with Alloc, Lock, Panic, Stdout, Threads {
+//! fn main() with Alloc, Panic, Stdout, Threads {
 //!     // Eight threads at most, this one among them.
 //!     with Threaded(atomic(8));
 //!     let squares = map(10, |i| i * i);
@@ -61,14 +61,16 @@
 use buf::{Buf};
 use num::{};
 use option::{};
-use raw::{destroy_raw, ptr_mut, ptr_offset, ptr_slice_mut, ptr_write, slice_ptr};
+use raw::{destroy_raw, ptr_mut, ptr_offset, ptr_read, ptr_slice_mut, ptr_write, slice_ptr};
 use slice::{};
 
 /// The threads a parallel loop may use. A function with a loop of this module in it has
 /// `Parallel` in its row, and its caller installs [`Threaded`] or [`Sequential`].
 ///
-/// A handler of another kind (threads that stay, tasks of an executor) decides only how fast a loop
-/// is: the loops share the work out themselves, and do themselves what `run` leaves undone.
+/// A program's own handler (one that caps another, or counts loops) decides only how fast a loop is:
+/// the loops share the work out themselves, and do themselves what `run` leaves undone. `run` keeps
+/// `f` no longer than its own call and does not suspend, so neither threads that wait for work
+/// from one loop to the next nor the tasks of an executor around it can take `f`.
 pub effect Parallel default portable migrates cross {
     /// How many threads a loop begun here would have, the calling one among them.
     fn width() -> usize;
@@ -92,13 +94,15 @@ pub handler Sequential: shared cross for Parallel {
 // The most branches a `par` has (docs/core.md R-Par clause 3).
 const WIDEST: usize = 256;
 
-/// Runs loops on up to `free` threads, the calling one among them: `with Threaded(atomic(8));`. For
-/// a program that has the machine to itself that is one a CPU, `std::thread::cpu_count()`.
+/// Runs a loop on up to `free` threads, the calling one among them: `with Threaded(atomic(8));` starts
+/// 7 at most. For a program that has the machine to itself that is one a CPU,
+/// `std::thread::cpu_count()`.
 ///
-/// The number is of all the loops under the handler together, and `free` counts what is left of it:
-/// a loop takes from it the threads it starts, and each gives itself back as it ends. So a loop
-/// inside an item of another starts threads only where the outer one left some, and is else a plain
-/// loop, and tasks that begin loops at once share the same threads. A loop has 256 at most.
+/// Those 7 are for all the loops under the handler together: a loop takes from `free` the threads
+/// it starts, and each gives itself back as it ends. So however loops nest, 8 threads run them, and
+/// a loop inside an item of another is a plain one where the outer has taken all. What is not
+/// counted is a thread that comes with a loop of its own: 4 tasks that each begin one, on 4 threads
+/// of a [`std::task::Pool`], have the 7 beside them, 11 in all. A loop has 256 at most.
 ///
 /// Where the system refuses a thread, the others do its share.
 pub handler Threaded(free: Atomic<usize>): shared cross for Parallel with th: Threads {
@@ -133,57 +137,64 @@ pub handler Threaded(free: Atomic<usize>): shared cross for Parallel with th: Th
 // so that `fold` joins the same parts however many there are.
 const PIECES: usize = 1024;
 
-// The numbers below `n` cut into `count` pieces of the same size, give or take one, each handed out
-// once, the lowest first. Which thread takes a piece decides nothing of what comes out: every piece
-// below the one that ends the loop is run to its end.
+// The numbers `lo..hi` of piece `k` of those below `n`, cut into `count` pieces of the same size, give
+// or take one.
+fn piece(n: usize, count: usize, k: usize) -> (usize, usize) {
+    if count <= k { return (0, 0) };
+    let (each, over) = (n / count, n % count);
+    let lo = k *% each +% k.min(over);
+    (lo, lo +% each +% (if k < over { 1 } else { 0 }))
+}
+
+// The numbers below `n` cut into `count` pieces, each handed out once, the lowest first. Which thread
+// takes a piece decides nothing of what comes out: every piece below the one that ends the loop is run
+// to its end.
 struct Cut {
     n: usize,
     count: usize,
     next: Atomic<usize>,
     // The lowest piece that ended the loop, `count` while none has.
     last: Atomic<usize>,
-    // The lowest piece that panicked, and what it said.
-    why: Mutex<Option<(usize, Str)>>,
+    // The first of `count` slots, one for each piece, for what it panicked with: a slot is written by
+    // the thread that took its piece, and read once no thread works on the loop.
+    words: Atomic<Ptr<Option<Str>> in foreign>,
 }
 
 impl Cut {
-    fn new(n: usize, most: usize) -> Cut {
-        let count = n.min(most);
-        Cut { n, count, next: atomic(0), last: atomic(count), why: mutex(None) }
+    // `words` holds nothing, and is the loop's until it has ended.
+    fn new(n: usize, words: &mut [Option<Str>; PIECES]) -> Cut {
+        let count = n.min(PIECES);
+        let p: Ptr<Option<Str>> in foreign = slice_ptr(&words[..]);
+        unsafe { Cut { n, count, next: atomic(0), last: atomic(count), words: atomic(p) } }
     }
 
-    // The numbers `lo..hi` of piece `k`.
     fn piece(&self, k: usize) -> (usize, usize) {
-        let count = self.count;
-        if count <= k { return (0, 0) };
-        let (each, over) = (self.n / count, self.n % count);
-        let lo = k *% each +% k.min(over);
-        (lo, lo +% each +% (if k < over { 1 } else { 0 }))
+        piece(self.n, self.count, k)
     }
 
-    // The next piece, none once the loop has ended.
+    // The next piece, none once the loop has ended. A caller that finds none left adds nothing to
+    // `next`, which so passes `count` by the threads there are at most and never comes round.
     fn claim(&self) -> Option<usize> {
-        let k = self.next.fetch_add(1, Relaxed);
-        if self.last.load(Relaxed) <= k { None } else { Some(k) }
+        let (next, last) = unsafe { (&self.next, &self.last) };
+        if self.count <= next.load(Relaxed) { return None };
+        let k = next.fetch_add(1, Relaxed);
+        if last.load(Relaxed) <= k { None } else { Some(k) }
     }
 
-    // Piece `k` ended with a panic that said `m`.
-    fn failed(&self, k: usize, m: Str) with Lock {
-        self.end_at(k);
-        self.why.with_lock(|w| {
-            let first = if let Some((j, _)) = w { k < *j } else { true };
-            if first { *w = Some((k, m)) }
-        })
+    // Piece `k`, which the caller took, ended with a panic that said `m`.
+    fn failed(&self, k: usize, m: Str) {
+        unsafe { ptr_write(ptr_offset(self.words.load(Relaxed), k), Some(m)) };
+        self.end_at(k)
     }
 
     // Has no piece after `k` begin.
     fn end_at(&self, k: usize) {
-        let _ = self.last.fetch_min(k, Relaxed);
+        let _ = (unsafe { &self.last }).fetch_min(k, Relaxed);
     }
 
     // Calls `f` with each number of the pieces it takes, until none is left: what each thread of a
     // loop does.
-    fn each(&self, f: fn(usize) within edges {A} with Panic {panic: raise}) with Lock {
+    fn each(&self, f: fn(usize) within edges {A} with Panic {panic: raise}) {
         while let Some(k) = self.claim() {
             let (lo, hi) = self.piece(k);
             let said = with Said {
@@ -199,7 +210,7 @@ impl Cut {
         &self,
         found: &Atomic<usize>,
         p: fn(usize) -> Bool within edges {A} with Panic {panic: raise},
-    ) with Lock {
+    ) {
         while let Some(k) = self.claim() {
             let (lo, hi) = self.piece(k);
             let said = with Said {
@@ -216,25 +227,66 @@ impl Cut {
         }
     }
 
-    // What `step` makes of `start` and the numbers of piece `k`.
-    fn folded<A: owned + drops {Alloc}>(
-        &self,
-        k: usize,
-        start: fn() -> A within edges {A} with Panic {panic: raise},
-        step: fn(&mut A, usize) within edges {A} with Panic {panic: raise},
-    ) -> A with Alloc, Panic {panic: raise} {
-        let a = start();
-        let (lo, hi) = self.piece(k);
-        for i in lo..hi { step(&mut a, i) };
-        a
+    // What the piece that ended the loop said, if it panicked. For the calling thread, once no other
+    // works on the loop.
+    fn said(&self) -> Option<Str> {
+        let k = (unsafe { &self.last }).load(Relaxed);
+        if self.count <= k { return None };
+        unsafe { ptr_read(ptr_offset(self.words.load(Relaxed), k)) }
     }
+}
 
-    // What the piece that ended the loop said, if it panicked.
-    fn said(&self) -> Option<Str> with Lock {
-        match self.why.with_lock(|w| *w) {
-            Some((k, m)) if k == self.last.load(Relaxed) => Some(m),
-            _ => None,
-        }
+// What `step` makes of `start` and the numbers of piece `k`.
+fn folded<A: owned + drops {Alloc}>(
+    n: usize,
+    count: usize,
+    k: usize,
+    start: fn() -> A within edges {A} with Panic {panic: raise},
+    step: fn(&mut A, usize) within edges {A} with Panic {panic: raise},
+) -> A with Alloc, Panic {panic: raise} {
+    let a = start();
+    let (lo, hi) = piece(n, count, k);
+    for i in lo..hi { step(&mut a, i) };
+    a
+}
+
+// `parts` joined in order.
+fn joined<A: owned + drops {Alloc}>(
+    parts: Buf<A>,
+    join: fn(&mut A, A) within edges {A} with Panic {panic: raise},
+) -> Result<A, Str> with Alloc {
+    let all: Option<A> = None;
+    let said = with Said {
+        for a in parts.into_iter() {
+            if let Some(t) = &mut all { join(t, a) } else { all = Some(a) }
+        };
+        None
+    };
+    match said {
+        Some(m) => Err(m),
+        None => all.ok_or(""),
+    }
+}
+
+// The same of parts made one by one, on one thread.
+fn fold_alone<A: owned + drops {Alloc}>(
+    n: usize,
+    count: usize,
+    start: fn() -> A within edges {} with Panic {panic: raise},
+    step: fn(&mut A, usize) within edges {} with Panic {panic: raise},
+    join: fn(&mut A, A) within edges {A} with Panic {panic: raise},
+) -> Result<A, Str> with Alloc {
+    let all: Option<A> = None;
+    let said = with Said {
+        for k in 0..count {
+            let a = folded(n, count, k, start, step);
+            if let Some(t) = &mut all { join(t, a) } else { all = Some(a) }
+        };
+        None
+    };
+    match said {
+        Some(m) => Err(m),
+        None => all.ok_or(""),
     }
 }
 
@@ -246,7 +298,7 @@ handler Said for Panic -> Option<Str> {
 }
 
 // Storage whose slots the threads of one loop write, each slot by the one thread that took its
-// piece: the module's only `unsafe` code.
+// piece: with `Cut`'s slots for words, the module's only `unsafe` code.
 //
 // `p` is the first of `len` slots, in chunks of `size` but for a shorter last one, and `cut` cuts
 // the chunks into pieces. What reaches a slot (`each`, `chunks`, `fill`) takes its pieces from
@@ -263,18 +315,22 @@ struct Lent<T>: destruct unsafe portable(T) {
 
 impl<T, r> Lent<T> in r {
     // The elements of `xs`, which the caller holds until the loop has ended.
-    fn of(xs: &mut [T], size: usize, most: usize) -> Lent<T> in r requires 0usize < size {
+    fn of(
+        xs: &mut [T],
+        size: usize,
+        words: &mut [Option<Str>; PIECES],
+    ) -> Lent<T> in r requires 0usize < size {
         let len = xs.len();
         let more = if len % size == 0 { 0 } else { 1 };
         let p: Ptr<T> in r = slice_ptr(&*xs);
-        unsafe { Lent { p: atomic(p), len, size, cut: Cut::new(len / size +% more, most) } }
+        unsafe { Lent { p: atomic(p), len, size, cut: Cut::new(len / size +% more, words) } }
     }
 
     // The storage of `out`, which is empty, and stays so until all of it is written.
-    fn room(out: &mut Buf<T> in r, most: usize) -> Lent<T> in r {
+    fn room(out: &mut Buf<T> in r, words: &mut [Option<Str>; PIECES]) -> Lent<T> in r {
         let p: Ptr<T> in r = slice_ptr(out.as_slice());
         let len = out.cap;
-        unsafe { Lent { p: atomic(p), len, size: 1, cut: Cut::new(len, most) } }
+        unsafe { Lent { p: atomic(p), len, size: 1, cut: Cut::new(len, words) } }
     }
 
     fn claim(&self) -> Option<usize> {
@@ -291,7 +347,7 @@ impl<T, r> Lent<T> in r {
     }
 
     // Calls `f` with each slot of the pieces it takes, and its number.
-    fn each(&self, f: fn(usize, &mut T) within edges {A} with Panic {panic: raise}) with Lock {
+    fn each(&self, f: fn(usize, &mut T) within edges {A} with Panic {panic: raise}) {
         let p = self.first();
         while let Some(k) = self.claim() {
             let (lo, hi) = self.piece(k);
@@ -304,7 +360,7 @@ impl<T, r> Lent<T> in r {
     }
 
     // Calls `f` with each chunk of the pieces it takes, and its number.
-    fn chunks(&self, f: fn(usize, &mut [T]) within edges {A} with Panic {panic: raise}) with Lock {
+    fn chunks(&self, f: fn(usize, &mut [T]) within edges {A} with Panic {panic: raise}) {
         let p = self.first();
         while let Some(k) = self.claim() {
             let (lo, hi) = self.piece(k);
@@ -330,7 +386,7 @@ impl<T: owned + drops {Free}, r> Lent<T> in r {
         &self,
         whole: &[Atomic<Bool>],
         f: fn(usize) -> T within edges {} with Panic {panic: raise},
-    ) with Lock, Free in r {
+    ) with Free in r {
         let p = self.first();
         while let Some(k) = self.claim() {
             let (lo, hi) = self.piece(k);
@@ -363,12 +419,85 @@ impl<T: owned + drops {Free}, r> Lent<T> in r {
     }
 }
 
-// Each loop below calls its work once more after `run`, for what a handler that called it on no thread
-// would have left.
+// Each loop below is a plain one where it has one thread, whose items no closure for others reads. Else it
+// calls its work once more after `run`, for what a handler that called it on no thread would have left.
 
-// How many pieces to cut a loop into whose answer does not show them: on one thread, one.
-fn pieces() -> usize with Parallel {
-    if Parallel.width() < 2 { 1 } else { PIECES }
+// The loops on one thread, each answering what a panic in it says. They are functions of their own, so
+// that what their items read is not lent to other threads, and the compiler keeps it in registers.
+
+fn each_alone(n: usize, f: fn(usize) within edges {} with Panic {panic: raise}) -> Option<Str> {
+    with Said {
+        for i in 0..n { f(i) };
+        None
+    }
+}
+
+fn each_mut_alone<T: owned>(
+    xs: &mut [T],
+    f: fn(usize, &mut T) within edges {} with Panic {panic: raise},
+) -> Option<Str> {
+    with Said {
+        for x in xs, i in 0.. { f(i, x) };
+        None
+    }
+}
+
+fn chunks_alone<T: owned>(
+    xs: &mut [T],
+    size: usize,
+    f: fn(usize, &mut [T]) within edges {} with Panic {panic: raise},
+) -> Option<Str> {
+    with Said {
+        let (at, k) = (0, 0);
+        while at < xs.len() {
+            let to = at.saturating_add(size).min(xs.len());
+            if at <= to && to <= xs.len() { f(k, &mut xs[at..to]) };
+            at = to;
+            k +%= 1
+        };
+        None
+    }
+}
+
+fn map_alone<T: owned + drops {Alloc}, r>(
+    out: &mut Buf<T> in r,
+    n: usize,
+    f: fn(usize) -> T within edges {} with Panic {panic: raise},
+) -> Option<Str> with Alloc in r {
+    with Said {
+        let i = 0;
+        out.resize_with(n, || {
+            let x = f(i);
+            i +%= 1;
+            x
+        });
+        None
+    }
+}
+
+fn find_alone(
+    n: usize,
+    p: fn(usize) -> Bool within edges {} with Panic {panic: raise},
+) -> Result<Option<usize>, Str> {
+    let hit: Option<usize> = None;
+    let said = with Said {
+        for i in 0..n {
+            if p(i) {
+                hit = Some(i);
+                break
+            }
+        };
+        None
+    };
+    match said {
+        Some(m) => Err(m),
+        None => Ok(hit),
+    }
+}
+
+// Whether a loop begun here has the calling thread alone.
+fn alone() -> Bool with Parallel {
+    Parallel.width() < 2
 }
 
 /// Calls `f` with each number below `n`, several at once (rayon's `(0..n).into_par_iter()
@@ -376,10 +505,14 @@ fn pieces() -> usize with Parallel {
 /// of its own for it, [`for_each_mut`] and [`map`] need neither.
 pub fn for_each(n: usize, f: fn(usize) within edges {} portable with Panic {panic: raise}) with
     Parallel,
-    Lock portable,
     Panic {panic: raise},
 {
-    let cut = Cut::new(n, pieces());
+    if alone() {
+        if let Some(m) = each_alone(n, f) { Panic.panic(m) };
+        return
+    };
+    let words = [None; PIECES];
+    let cut = Cut::new(n, &mut words);
     Parallel.run(cut.count, || cut.each(f));
     cut.each(f);
     if let Some(m) = cut.said() { Panic.panic(m) }
@@ -392,8 +525,13 @@ pub fn for_each(n: usize, f: fn(usize) within edges {} portable with Panic {pani
 pub fn for_each_mut<T: owned + portable>(
     xs: &mut [T],
     f: fn(usize, &mut T) within edges {} portable with Panic {panic: raise},
-) with Parallel, Lock portable, Panic {panic: raise} {
-    let lent = Lent::of(xs, 1, pieces());
+) with Parallel, Panic {panic: raise} {
+    if alone() {
+        if let Some(m) = each_mut_alone(xs, f) { Panic.panic(m) };
+        return
+    };
+    let words = [None; PIECES];
+    let lent = Lent::of(xs, 1, &mut words);
     let cut = unsafe { &lent.cut };
     Parallel.run(cut.count, || lent.each(f));
     lent.each(f);
@@ -403,14 +541,19 @@ pub fn for_each_mut<T: owned + portable>(
 /// Calls `f` with the number of each chunk of `size` elements of `xs`, the last shorter where `size`
 /// does not divide the length, and the chunk, several at once (rayon's
 /// `par_chunks_mut(size).enumerate()`): the rows of an image, the blocks of a vector. `size` must be
-/// above 0. It allocates nothing.
+/// above 0. It allocates nothing. `f` writes a chunk by `for x in chunk, i in 0.. { *x = … }`, not
+/// by index (the module's page says why).
 pub fn for_each_chunk_mut<T: owned + portable>(
     xs: &mut [T],
     size: usize,
     f: fn(usize, &mut [T]) within edges {} portable with Panic {panic: raise},
-) with Parallel, Lock portable, Panic {panic: raise} requires 0usize < size {
-    let most = pieces();
-    let lent = Lent::of(xs, size, most);
+) with Parallel, Panic {panic: raise} requires 0usize < size {
+    if alone() {
+        if let Some(m) = chunks_alone(xs, size, f) { Panic.panic(m) };
+        return
+    };
+    let words = [None; PIECES];
+    let lent = Lent::of(xs, size, &mut words);
     let cut = unsafe { &lent.cut };
     Parallel.run(cut.count, || lent.chunks(f));
     lent.chunks(f);
@@ -419,14 +562,16 @@ pub fn for_each_chunk_mut<T: owned + portable>(
 
 /// What `f` makes of each number below `n`, in their order (rayon's `map` and `collect`), several
 /// made at once and each written to its place in the answer. Two allocations, one of them of 1 KiB
-/// at most, whatever `f` allocates apart.
+/// at most (one in all on one thread), whatever `f` allocates apart. The answer is in the region of
+/// an `Alloc` that threads may share, as the root's is and an arena's is not: for storage in an
+/// arena, make it there and fill it by [`for_each_mut`].
 ///
 /// ```weir
 /// use std::parallel::{Parallel, Threaded, map};
 /// use std::string::{println};
 ///
 /// // The sum of numbers, each read by itself, or the first word that is none.
-/// fn total(words: &[Str]) -> Result<u64, Str> with Alloc portable, Lock portable, Panic, Parallel {
+/// fn total(words: &[Str]) -> Result<u64, Str> with Alloc portable, Panic, Parallel {
 ///     let read = map(words.len(), |i| {
 ///         let word = words[i];
 ///         word.as_bytes().parse_u64().map_err(|_| word)
@@ -436,7 +581,7 @@ pub fn for_each_chunk_mut<T: owned + portable>(
 ///     Ok(sum)
 /// }
 ///
-/// fn main() with Alloc, Lock, Panic, Stdout, Threads {
+/// fn main() with Alloc, Panic, Stdout, Threads {
 ///     with Threaded(atomic(2));
 ///     println(f"{total(&["20", "15", "7"]):?} {total(&["1", "two", "3", "four"]):?}")
 /// }
@@ -448,9 +593,14 @@ pub fn for_each_chunk_mut<T: owned + portable>(
 pub fn map<T: owned + portable + drops {Alloc}, r>(
     n: usize,
     f: fn(usize) -> T within edges {} portable with Panic {panic: raise},
-) -> Buf<T> in r with Parallel, Lock portable, Alloc in r portable, Panic {panic: raise} {
+) -> Buf<T> in r with Parallel, Alloc in r portable, Panic {panic: raise} {
     let out: Buf<T> in r = Buf::with_capacity(n);
-    let lent = Lent::room(&mut out, pieces());
+    if alone() {
+        if let Some(m) = map_alone(&mut out, n, f) { Panic.panic(m) };
+        return out
+    };
+    let words = [None; PIECES];
+    let lent = Lent::room(&mut out, &mut words);
     let cut = unsafe { &lent.cut };
     let whole: Buf<Atomic<Bool>> in r = Buf::with_capacity(cut.count);
     whole.resize_with(cut.count, || atomic(false));
@@ -478,25 +628,23 @@ pub fn map<T: owned + portable + drops {Alloc}, r>(
 /// A sum over a slice whose additions cost less than the test of its index is faster by blocks:
 /// `n` the number of blocks, and `step` a plain loop over one.
 ///
-/// Two allocations, one of at most 1,024 values and one of 1 KiB at most.
+/// Two allocations, one of at most 1,024 values and one of 1 KiB at most; on one thread, none.
 pub fn fold<A: owned + portable + drops {Alloc}>(
     n: usize,
     start: fn() -> A within edges {} portable with Panic {panic: raise},
     step: fn(&mut A, usize) within edges {} portable with Panic {panic: raise},
     join: fn(&mut A, A) within edges {A} with Panic {panic: raise},
-) -> A with Parallel, Lock portable, Alloc portable, Panic {panic: raise} {
-    let cut = Cut::new(n, PIECES);
-    let parts = map(cut.count.max(1), |k| cut.folded(k, start, step));
-    let all: Option<A> = None;
-    let said = with Said {
-        for a in parts.into_iter() {
-            if let Some(t) = &mut all { join(t, a) } else { all = Some(a) }
-        };
-        None
+) -> A with Parallel, Alloc portable, Panic {panic: raise} {
+    // An empty fold is one piece of no numbers.
+    let count = n.min(PIECES).max(1);
+    let r = if alone() {
+        fold_alone(n, count, start, step, join)
+    } else {
+        joined(map(count, |k| folded(n, count, k, start, step)), join)
     };
-    match all {
-        Some(a) if said.is_none() => a,
-        _ => Panic.panic(said ?? ""),
+    match r {
+        Ok(a) => a,
+        Err(m) => Panic.panic(m),
     }
 }
 
@@ -507,7 +655,7 @@ pub fn fold<A: owned + portable + drops {Alloc}>(
 /// ```weir
 /// use std::parallel::{Threaded, find};
 ///
-/// fn main() -> Bool with Lock, Panic, Threads {
+/// fn main() -> Bool with Panic, Threads {
 ///     with Threaded(atomic(4));
 ///     let taken = [0usize, 1, 2, 4, 5];
 ///     find(100, |i| !taken.contains(&i)) is Some(3)
@@ -519,8 +667,15 @@ pub fn fold<A: owned + portable + drops {Alloc}>(
 pub fn find(
     n: usize,
     p: fn(usize) -> Bool within edges {} portable with Panic {panic: raise},
-) -> Option<usize> with Parallel, Lock portable, Panic {panic: raise} {
-    let cut = Cut::new(n, pieces());
+) -> Option<usize> with Parallel, Panic {panic: raise} {
+    if alone() {
+        match find_alone(n, p) {
+            Ok(hit) => return hit,
+            Err(m) => Panic.panic(m),
+        }
+    };
+    let words = [None; PIECES];
+    let cut = Cut::new(n, &mut words);
     let found = atomic(n);
     Parallel.run(cut.count, || cut.seek(&found, p));
     cut.seek(&found, p);

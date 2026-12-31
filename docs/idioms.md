@@ -1818,11 +1818,11 @@ fn steps(n: usize) -> usize with Panic {
 }
 
 // The steps of each number below `n`.
-fn all_steps(n: usize) -> Buf<usize> with Alloc portable, Lock portable, Panic, Parallel {
+fn all_steps(n: usize) -> Buf<usize> with Alloc portable, Panic, Parallel {
     map(n, |i| steps(i))
 }
 
-fn main() -> usize with Alloc, Lock, Panic, Threads {
+fn main() -> usize with Alloc, Panic, Threads {
     with Threaded(atomic(4));
     all_steps(28)[27]
 }

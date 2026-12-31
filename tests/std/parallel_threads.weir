@@ -1,5 +1,5 @@
-// How many threads `std::parallel::Threaded` lets run at once: what it was given, for loops inside
-// loops together too, and all of them back once a loop has ended.
+// How many threads `std::parallel::Threaded` runs a loop and those inside it on: what it was given at
+// most, and all of them back once a loop has ended.
 use std::parallel::{Parallel, Sequential, Threaded, for_each, map};
 use std::string::{println};
 use std::test::{assert, assert_eq};
@@ -12,7 +12,7 @@ fn counted(now: &Atomic<usize>, most: &Atomic<usize>, f: fn()) {
     let _ = now.fetch_sub(1, SeqCst);
 }
 
-fn nested(outer: usize, inner: usize) -> usize with Free, Lock portable, Panic, Parallel {
+fn nested(outer: usize, inner: usize) -> usize with Free, Panic, Parallel {
     let (now, most, ran) = (atomic(0), atomic(0), atomic(0));
     for_each(
         outer,
@@ -28,7 +28,7 @@ fn nested(outer: usize, inner: usize) -> usize with Free, Lock portable, Panic, 
 }
 
 #[test]
-fn never_more_than_given() with Free, Lock, Panic, Threads {
+fn never_more_than_given() with Free, Panic, Threads {
     for jobs in 0..5 {
         with Threaded(atomic(jobs));
         let start = Parallel.width();
@@ -40,17 +40,18 @@ fn never_more_than_given() with Free, Lock, Panic, Threads {
     }
 }
 
-// What an outer loop of two items leaves is the inner ones'.
+// An item sees what its loop left: 3 of 4, and the one more that the other item's thread gives back if
+// it has ended.
 #[test]
-fn an_inner_loop_takes_what_is_left() with Alloc, Lock, Panic, Threads {
+fn an_inner_loop_takes_what_is_left() with Alloc, Panic, Threads {
     with Threaded(atomic(4));
     let widths = map(2, |_| Parallel.width());
-    for w in &widths { assert_eq(*w, 3) }
+    for w in &widths { assert(*w == 3 || *w == 4, "what the outer loop left") };
     with Sequential;
     for w in &map(2, |_| Parallel.width()) { assert_eq(*w, 1) }
 }
 
-fn main() with Free, Lock, Panic, Stdout, Threads {
+fn main() with Free, Panic, Stdout, Threads {
     with Threaded(atomic(3));
     println(f"{nested(4, 4) <= 3} {Parallel.width()}")
 }

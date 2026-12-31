@@ -1,11 +1,11 @@
 // What `std::parallel` allocates: nothing for `for_each`, `for_each_mut`, `for_each_chunk_mut` and
-// `find`, two blocks for `map` and `fold` however many items there are; and each of those refused in
+// `find`, two blocks at most for `map` and `fold` however many items there are; and each of those refused in
 // turn, which leaves nothing behind.
 use std::parallel::{Parallel, Sequential, Threaded, find, fold, for_each, for_each_chunk_mut, for_each_mut, map};
 use std::string::{println};
 use std::test::{assert_eq, assert_no_alloc};
 
-fn free_loops() with Free, Lock portable, Panic, Parallel {
+fn free_loops() with Free, Panic, Parallel {
     let sum = atomic(0);
     for_each(100, |i| {
         let _ = sum.fetch_add(i, Relaxed);
@@ -18,7 +18,7 @@ fn free_loops() with Free, Lock portable, Panic, Parallel {
 }
 
 #[test]
-fn loops_allocate_nothing() with Alloc, Lock, Panic, Threads {
+fn loops_allocate_nothing() with Alloc, Panic, Threads {
     with Sequential { assert_no_alloc(|| free_loops()) };
     with Threaded(atomic(3)) { assert_no_alloc(|| free_loops()) }
 }
@@ -50,34 +50,30 @@ fn blocks(f: fn() with Alloc portable) -> usize with Alloc portable {
     }
 }
 
-fn two_each() with Alloc portable, Free, Lock portable, Panic, Parallel {
+fn blocks_are(of_map: usize, of_fold: usize) with Alloc portable, Free, Panic, Parallel {
     for n in [1, 10, 1500] {
-        assert_eq(
-            blocks(|| {
-                let _ = map(n, |i| i);
-            }),
-            2,
-        );
-        assert_eq(
-            blocks(|| {
-                let _ = fold(n, || 0, |a, i| { *a += i }, |a, b| { *a += b });
-            }),
-            2,
-        )
+        let m = blocks(|| {
+            let _ = map(n, |i| i);
+        });
+        assert_eq(m, of_map);
+        let f = blocks(|| {
+            let _ = fold(n, || 0, |a, i| { *a += i }, |a, b| { *a += b });
+        });
+        assert_eq(f, of_fold)
     }
 }
 
 #[test]
-fn map_and_fold_take_two_blocks() with Alloc, Lock, Panic, Threads {
-    with Sequential { two_each() };
-    with Threaded(atomic(2)) { two_each() }
+fn map_and_fold_take_two_blocks_at_most() with Alloc, Panic, Threads {
+    with Sequential { blocks_are(1, 0) };
+    with Threaded(atomic(2)) { blocks_are(2, 2) }
 }
 
-fn main() with Alloc, Lock, Panic, Stdout {
+fn main() with Alloc, Panic, Stdout {
     with Sequential;
     println(f"{blocks(|| { let _ = map(20, |i| i); })}")
 }
 
-//> 2
+//> 1
 //> outcome: value ()
 //> trace:
