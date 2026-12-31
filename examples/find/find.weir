@@ -6,8 +6,9 @@
 //
 // It walks the directories it is given, or the working directory, past what `.gitignore` and
 // `.ignore` files leave out (in a git repository or not, but none above the working directory), past
-// hidden files and past those that hold a NUL byte, and searches the files on several threads. What it prints is in the order of the paths, the same at every run. Its
-// status is 0 when a line was found, 1 when none was and 2 when something could not be read.
+// hidden files and past those that hold a NUL byte, and searches the files on several threads. What
+// it prints is in the order of the paths, the same at every run. Its status is 0 when a line was
+// found, 1 when none was and 2 when something could not be read.
 use std::buf::{Buf};
 use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, from_env, misuse, opt, parse};
 use std::default::{take};
@@ -19,6 +20,7 @@ use std::string::{String, eprintln};
 use std::task::{Pool};
 use std::tempdir::{TempDir};
 use std::test::{assert_eq};
+use std::thread::{cpu_count};
 use lines::{Count, Lines, Matcher, Matching, Name, Style};
 use ordered::{Ordered};
 use search::{Search};
@@ -52,7 +54,7 @@ struct Find {
     hidden: Bool,
     no_ignore: Bool,
     text: Bool,
-    threads: usize,
+    threads: Option<usize>,
 }
 
 impl Args for Find = DeriveArgs;
@@ -79,7 +81,7 @@ impl Options for Find {
             flag("hidden", "search hidden files too"),
             flag("no-ignore", "read no .gitignore and no .ignore"),
             flag("text", "search files that hold a NUL byte as any other").short('a'),
-            opt("threads", "N", "search N files at once").short('j').or("8"),
+            opt("threads", "N", "search on N threads; one a CPU when not given").short('j'),
         ];
         &OPTS
     }
@@ -91,7 +93,7 @@ struct Plan {
     out: Ordered,
 }
 
-fn planned(o: &Find, terminal: Bool) -> Result<Plan, Error> with Alloc {
+fn planned(o: &Find, threads: usize, terminal: Bool) -> Result<Plan, Error> with Alloc {
     let capital = String::from_utf8_lossy(&o.pattern).chars().any(|c| c.is_uppercase());
     let how = Matching {
         ignore_case: o.ignore_case || o.smart_case && !capital,
@@ -114,14 +116,7 @@ fn planned(o: &Find, terminal: Bool) -> Result<Plan, Error> with Alloc {
     let matcher = Matcher::new(&o.pattern, how)?;
     let filter = Filter::new(o.hidden, !o.no_ignore);
     for g in &o.glob { filter.glob(g) };
-    let search = Search {
-        matcher,
-        style,
-        filter,
-        text: o.text,
-        threads: o.threads,
-        failed: atomic(false),
-    };
+    let search = Search { matcher, style, filter, text: o.text, threads, failed: atomic(false) };
     Ok(Plan { search, out: Ordered::new(style.between(), terminal) })
 }
 
@@ -156,8 +151,9 @@ fn main() -> ExitCode with
     Threads,
 {
     let o: Find = from_env("find", "print the lines of files that match a pattern");
-    if o.threads == 0 { misuse(&o, "find", "--threads is at least 1") };
-    let plan = match planned(&o, Terminal.stdout()) {
+    let threads = o.threads ?? cpu_count();
+    if threads == 0 { misuse(&o, "find", "--threads is at least 1") };
+    let plan = match planned(&o, threads, Terminal.stdout()) {
         Ok(plan) => plan,
         Err(e) => {
             eprintln(f"find: {e}");
@@ -166,7 +162,7 @@ fn main() -> ExitCode with
     };
     with Blocking;
     with StdoutWrite;
-    with Pool(slots(), o.threads, atomic(false)) {
+    with Pool(slots(), threads, atomic(false)) {
         if o.paths.is_empty() {
             match cwd() {
                 Ok(dir) => plan.search.under(&mut plan.out, &dir, b"", b"", false),
@@ -208,7 +204,7 @@ fn printed(line: &[Str], paths: &[&[u8]]) -> (Buf<u8>, u8) with
     Threads,
 {
     let Ok(o) = parse::<Find>("find", "", line) else { panic("the options are refused") };
-    let Ok(plan) = planned(&o, false) else { panic("the pattern is refused") };
+    let Ok(plan) = planned(&o, 2, false) else { panic("the pattern is refused") };
     let empty: Buf<u8> = Buf::new();
     let out = mutex(empty);
     with Blocking;
@@ -221,7 +217,7 @@ fn printed(line: &[Str], paths: &[&[u8]]) -> (Buf<u8>, u8) with
         dir.write_all(*path, *text).expect("a file")
     };
     with SharedBufWrite(&out);
-    with Pool(slots(), o.threads, atomic(false)) {
+    with Pool(slots(), 2, atomic(false)) {
         for path in paths { plan.search.under(&mut plan.out, dir, b"", *path, paths.len() == 1) }
     };
     let code = plan.finish().code;
@@ -230,14 +226,14 @@ fn printed(line: &[Str], paths: &[&[u8]]) -> (Buf<u8>, u8) with
 
 #[test]
 fn output_is_in_the_order_of_the_paths() with Alloc, Lock, Panic, Reactor, Stderr, Sys, Threads {
-    let (out, code) = printed(&["-j2", "-n", "foo"], &[b""]);
+    let (out, code) = printed(&["-n", "foo"], &[b""]);
     assert_eq(&out[..], b"a/one:1:x foo\na/two:1:foo\nc:2:foo\n");
     assert_eq(code, 0)
 }
 
 #[test]
 fn context_is_set_apart_between_files() with Alloc, Lock, Panic, Reactor, Stderr, Sys, Threads {
-    let (out, code) = printed(&["-j2", "-C1", "foo"], &[b"a", b"c"]);
+    let (out, code) = printed(&["-C1", "foo"], &[b"a", b"c"]);
     assert_eq(&out[..], b"a/one:x foo\na/one-bar\n--\na/two:foo\n--\nc-\nc:foo\n");
     assert_eq(code, 0)
 }
@@ -259,7 +255,7 @@ fn what_is_named_is_searched_though_ignored() with
     Sys,
     Threads,
 {
-    let (out, code) = printed(&["-j2", "foo"], &[b"c", b"out"]);
+    let (out, code) = printed(&["foo"], &[b"c", b"out"]);
     assert_eq(&out[..], b"c:foo\nout/foo:foo\n");
     assert_eq(code, 0)
 }
@@ -281,7 +277,7 @@ fn a_binary_file_that_is_named_is_said_to_match() with
 
 #[test]
 fn nothing_found_is_status_1() with Alloc, Lock, Panic, Reactor, Stderr, Sys, Threads {
-    let (out, code) = printed(&["-j2", "nowhere"], &[b""]);
+    let (out, code) = printed(&["nowhere"], &[b""]);
     assert_eq(&out[..], b"");
     assert_eq(code, 1)
 }
