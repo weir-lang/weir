@@ -5207,6 +5207,11 @@ int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
       *val = n;
       return 1;
     }
+    /* A socket tells of a reset once, so what it said is the answer: another try would read an end. */
+    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && errno != ENOTSOCK) {
+      *val = errno;
+      return 0;
+    }
   }
   if (op->op == WEIR_DEV_CLOSE) {
     *val = weir_dev_fs_close((int)op->fd, op->y != 0);
