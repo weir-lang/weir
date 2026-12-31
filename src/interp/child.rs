@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use super::desc::{Ask, Desc, EINVAL, ENOSYS, EPIPE, FileRef, OpenFile, poll_mask_ok};
+use super::desc::{Ask, Desc, EINVAL, ENOSYS, EPIPE, FileRef, OpenFile, Programs, poll_mask_ok};
 use super::files::DirRef;
 use super::sched::SimState;
 use super::*;
@@ -572,14 +572,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// `op_search_path()`: the host's directories in a run that has its files, else what finds the
-    /// programs of the simulated tree's `bin`.
+    /// programs of `bin` in the directory that `op_cwd` answers there.
     pub(super) fn search_path(&mut self, loopback: bool) -> Result<Value<'p>, i64> {
         let of = match self.left.world {
             Some(h) if self.is_hosted() && !loopback => {
                 let path = h.vars.iter().find(|(n, _)| n == b"PATH");
-                Some(host::search_path(path.map_or(&[][..], |(_, v)| v))?)
+                Programs::Host(host::search_path(path.map_or(&[][..], |(_, v)| v))?)
             }
-            _ => None,
+            _ => Programs::Sim(self.sim_cwd(loopback)),
         };
         Ok(Value::Fd(self.fds.push(Desc::Search(of))))
     }
@@ -623,8 +623,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(Err(EINVAL));
         }
         let found = match of {
-            Some(dirs) => host::find_program(dirs, &name).map(FileRef::Host),
-            None => self.sim_program(&name).map(FileRef::Sim),
+            Programs::Host(dirs) => host::find_program(dirs, &name).map(FileRef::Host),
+            &Programs::Sim(cwd) => self.sim_program(cwd, &name).map(FileRef::Sim),
         };
         Ok(found.map(|file| Value::Fd(self.fds.push(Desc::File(OpenFile::to_run(file))))))
     }

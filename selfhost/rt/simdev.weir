@@ -298,7 +298,7 @@ enum Desc {
     Child(ProcId),
     Pipe(ProcId, usize),
     // What finds the programs of directory `bin` at the tree's root.
-    Search,
+    Search(NodeId),
     Closed,
 }
 
@@ -449,7 +449,7 @@ impl Sim {
                 let now = self.clock;
                 self.procs.at_mut(p).close_pipe(i, now)
             },
-            Dir(_) | Search | Closed => (),
+            Dir(_) | Search(_) | Closed => (),
         }
     }
 
@@ -685,12 +685,17 @@ impl Sim {
     pub fn is_opaque(&self, fd: Handle) -> Bool {
         match self.desc(fd) {
             Some(File(f)) => !f.read && !f.write,
-            d => d is Some(Desc::Search),
+            d => d is Some(Desc::Search(_)),
         }
     }
 
     pub fn search_path(&mut self) -> Handle with Alloc, Panic {
-        self.add(Desc::Search, false)
+        self.search_path_in(self.tree.root())
+    }
+
+    // What finds the programs of `bin` in directory `cwd`.
+    pub fn search_path_in(&mut self, cwd: NodeId) -> Handle with Alloc, Panic {
+        self.add(Desc::Search(cwd), false)
     }
 
     // The program `name` of search path `fd`, to run and nothing else.
@@ -699,8 +704,9 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        if !(self.row(fd).desc is Desc::Search) { throw(EINVAL) };
-        let node = self.tree.program(name);
+        let Desc::Search(cwd) = &self.row(fd).desc else { throw(EINVAL) };
+        let cwd = *cwd;
+        let node = self.tree.program(cwd, name);
         self.add(
             Desc::File(OpenFile {
                 node,
