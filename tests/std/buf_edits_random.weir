@@ -1,0 +1,200 @@
+// Random runs of `Buf`'s edits against the same edits made by rebuilding a plain buffer with pushes,
+// the two compared after each: elements that own storage in `owned`, `copy` ones in `bytes`. The
+// draws are a fixed generator's, a seed a test.
+use std::buf::{Buf};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+struct Draw {
+    z: u64,
+}
+
+impl Draw {
+    // Below `n`, or 0 when it is 0.
+    fn below(&mut self, n: usize) -> usize {
+        self.z = self.z *% 6364136223846793005 +% 1442695040888963407;
+        let x = (self.z / 4294967296).wrap::<usize>();
+        if n == 0 { 0 } else { x % n }
+    }
+
+    // A range of `0..n`, often short.
+    fn range(&mut self, n: usize) -> (usize, usize) {
+        let lo = self.below(n +% 1);
+        let most = n -| lo;
+        let most = if self.below(4) == 0 || most < 4 { most } else { 4 };
+        (lo, lo +% self.below(most +% 1))
+    }
+}
+
+fn text(n: usize) -> String with Alloc {
+    String::from_fmt(&n)
+}
+
+// `n` new texts, in a buffer with a few slots to spare.
+fn some(d: &mut Draw, n: usize) -> Buf<String> with Alloc {
+    let v = Buf::with_capacity(n +% d.below(3));
+    for _ in 0..n { v.push(text(d.below(1000))) };
+    v
+}
+
+fn put(to: &mut Buf<String>, from: &[String]) with Alloc {
+    for x in from { to.push(x.clone()) }
+}
+
+// `v` with `by` in the place of `lo..hi`, and what stood there.
+fn rebuilt(v: &Buf<String>, lo: usize, hi: usize, by: &Buf<String>) -> (
+    Buf<String>,
+    Buf<String>,
+) with Alloc, Panic {
+    let (to, out) = (Buf::new(), Buf::new());
+    put(&mut to, &v[..lo]);
+    put(&mut to, by);
+    put(&mut to, &v[hi..]);
+    put(&mut out, &v[lo..hi]);
+    (to, out)
+}
+
+// Whether the text ends in an even digit.
+fn is_even(x: &String) -> Bool {
+    if let [.., b] = x.as_bytes() { *b % 2 == 0 } else { true }
+}
+
+fn owned(seed: u64, steps: usize) -> usize with Alloc, Panic {
+    let d = Draw { z: seed };
+    let v: Buf<String> = Buf::new();
+    let plain: Buf<String> = Buf::new();
+    let work = 0;
+    for _ in 0..steps {
+        let (lo, hi) = d.range(v.len());
+        match d.below(8) {
+            0 | 1 => {
+                let n = d.below(6);
+                let by = some(&mut d, n);
+                let (to, out) = rebuilt(&plain, lo, hi, &by);
+                v.swap_range_checked(lo, hi, &mut by);
+                assert_eq(by, out);
+                plain = to
+            },
+            2 => {
+                v.remove_range_checked(lo, hi);
+                let (to, _out) = rebuilt(&plain, lo, hi, &Buf::new());
+                plain = to
+            },
+            3 => {
+                let (even, odd) = (Buf::new(), Buf::new());
+                for x in &plain { (if is_even(x) { &mut even } else { &mut odd }).push(x.clone()) };
+                let out = Buf::new();
+                out.extend(v.drain_if(|x| is_even(x)));
+                assert_eq(out, even);
+                plain = odd
+            },
+            4 => {
+                v.retain(|x| !is_even(x) || x.byte_len() < 3);
+                let left = Buf::new();
+                for x in &plain { if !is_even(x) || x.byte_len() < 3 { left.push(x.clone()) } };
+                plain = left
+            },
+            5 => {
+                // Taken apart from both ends and put together again.
+                let (front, back) = (Buf::new(), Buf::new());
+                let it = v.into_iter();
+                while let Some(x) = it.next() {
+                    front.push(x);
+                    if let Some(x) = it.next_back() { back.push(x) }
+                };
+                back.reverse();
+                assert(front.len() - back.len() < 2, "taken unevenly");
+                front.append(&mut back);
+                v = front
+            },
+            6 => v.shrink_to(d.below(12)),
+            _ => {
+                let n = d.below(5);
+                let more = some(&mut d, n);
+                put(&mut plain, &more);
+                if !v.try_append(&mut more) { v.append(&mut more) };
+                assert_eq(more.len(), 0)
+            },
+        };
+        assert(v == plain, "the edit and the rebuilt differ");
+        work += v.len()
+    };
+    work
+}
+
+fn bytes(seed: u64, steps: usize) -> usize with Alloc, Panic {
+    let d = Draw { z: seed };
+    let v: Buf<u8> = Buf::new();
+    let plain: Buf<u8> = Buf::new();
+    let work = 0;
+    for _ in 0..steps {
+        let (lo, hi) = d.range(v.len());
+        let next: Buf<u8> = Buf::new();
+        match d.below(4) {
+            0 => {
+                let by: Buf<u8> = Buf::new();
+                for _ in 0..d.below(9) { by.push(d.below(256).wrap::<u8>()) };
+                for &b in &plain[..lo] { next.push(b) };
+                for &b in &by { next.push(b) };
+                for &b in &plain[hi..] { next.push(b) };
+                let fits = next.len() <= v.capacity();
+                if lo <= hi && hi <= v.len { assert_eq(v.try_replace_range(lo, hi, &by), fits) };
+                if !fits { v.replace_range_checked(lo, hi, &by) }
+            },
+            1 => {
+                v.extend_from_within_checked(lo, hi);
+                for &b in &plain { next.push(b) };
+                for &b in &plain[lo..hi] { next.push(b) }
+            },
+            2 => {
+                let n = d.below(40);
+                let fits = v.try_resize(n, 7);
+                assert_eq(fits, n <= v.capacity());
+                for i in 0..if fits { n } else { plain.len() } {
+                    next.push(if i < plain.len() { plain[i] } else { 7 })
+                }
+            },
+            _ => {
+                v.remove_range_checked(lo, hi);
+                for &b in &plain[..lo] { next.push(b) };
+                for &b in &plain[hi..] { next.push(b) }
+            },
+        };
+        plain = next;
+        assert(v == plain, "the edit and the rebuilt differ");
+        work += v.len()
+    };
+    work
+}
+
+fn main() with Alloc, Panic, Stdout {
+    println(f"{owned(1, 60)} {bytes(1, 60)}")
+}
+
+#[test]
+fn owned_elements() with Alloc, Panic {
+    for seed in 2..5 {
+        owned(seed, 60);
+    }
+}
+
+#[test]
+fn owned_elements_again() with Alloc, Panic {
+    owned(17210, 200);
+}
+
+#[test]
+fn copied_elements() with Alloc, Panic {
+    for seed in 2..5 {
+        bytes(seed, 60);
+    }
+}
+
+#[test]
+fn copied_elements_again() with Alloc, Panic {
+    bytes(17210, 200);
+}
+
+//> 337 1326
+//> outcome: value ()
+//> trace:

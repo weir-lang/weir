@@ -3435,6 +3435,8 @@ impl<'p> Checker<'p> {
                 o == h
                     || own.contains(&o)
                     || (ctx.gone_past(&Vec::from_iter(own.iter().copied()))).contains(&o)
+                    // A loan what it holds already holds ends for it too.
+                    || ctx.loan_marker(o) && flow.reach(own).contains(&o)
                     // None moves into storage the `&mut` that reaches it.
                     || (ctx.nodes.loans.get(&o))
                         .is_some_and(|l| {
@@ -3442,11 +3444,13 @@ impl<'p> Checker<'p> {
                             l.excl && flow.reach(&lies.chain(l.base.iter().copied()).collect()).contains(&h)
                         })
             };
+            // Reached by the type of a borrow, or not, it holds none its own type does not.
+            let holds = ctx.stood_ty(h).is_none_or(|t| self.carries_borrow(t));
             // Held again only where this very storage holds it: an array and what its element's
             // `&mut` points to are both the argument's own.
             let held_again = |a: &Again<'_>, o: usize| {
                 a.holders.contains(&h) && a.origins.contains(&o) && flow.origins(h).contains(&o)
-                    || a.within.contains(&o) && held_here(o)
+                    || a.within.contains(&o) && (!holds || held_here(o))
             };
             let mut kept: BTreeSet<usize> = (origins.iter().copied())
                 .filter(|&o| !again.as_ref().is_some_and(|a| held_again(a, o)))
@@ -3537,12 +3541,7 @@ impl<'p> Checker<'p> {
             }
         }
         let answer = Some(h) == ctx.answer;
-        // A parameter's stand-in is judged at the exits alone, whatever its value points to
-        // there (`leave_unit`); the rest of the seam (handler storage and what lies below it,
-        // capability state) only gains, judged where it lands.
-        let outer = ctx.handler_storage(h)
-            || ctx.self_stands.contains(&h)
-            || ctx.seam_position(h) && ctx.locals[h].kind != LocalKind::Referent;
+        let outer = ctx.only_gains(h);
         let cap_state = outer && ctx.locals[h].kind == LocalKind::State;
         if (answer || outer) && !ctx.locals[h].captured && !origins.is_empty() {
             let bad = if answer {

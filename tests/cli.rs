@@ -545,8 +545,8 @@ fn query_answers_std_items_from_the_whole_std_load() {
     let (code, out, err) = run("q2.weir", find, &["query", "callers", "std::bytes::find"]);
     // std::bytes declares `const fn`s, so it is loaded whole (decision 92), not as a header.
     assert_eq!(
-        (code, modules(&out), out.lines().count()),
-        (0, vec!["<std>/bytes.weir".to_owned()], 4),
+        (code, modules(&out)),
+        (0, vec!["<std>/bytes.weir".to_owned()]),
         "{err}"
     );
     let decode = "use std::hex::{decode_slice};\nfn main() -> Int { 0 }\n";

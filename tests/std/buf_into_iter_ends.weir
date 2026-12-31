@@ -1,0 +1,62 @@
+// `Buf::into_iter` pulled from both ends in every order, the pulls meeting anywhere or stopping early:
+// what comes out, the count left at each pull, and that every element is destroyed once (each is a
+// `String` of its own, so a leak or a second drop ends the run in a violation). Then the same over
+// `[u8; 0]`, whose slots have no size, and the adapters that need both ends.
+use std::buf::{Buf};
+use std::iter::{rposition};
+use std::string::{String, joined, println};
+use std::test::{assert, assert_eq};
+
+fn texts(n: usize) -> Buf<String> with Alloc {
+    let v = Buf::with_capacity(n +% 1);
+    for i in 0..n { v.push(String::from_fmt(&i)) };
+    v
+}
+
+// Pulls `pulls` times, the binary digits of `order` saying from which end, and compares each item
+// with the place it had.
+fn pulled(n: usize, pulls: usize, order: usize) with Alloc, Panic {
+    let it = texts(n).into_iter();
+    let (lo, hi, left) = (0usize, n, order);
+    for _ in 0..pulls {
+        assert_eq(it.len(), hi - lo);
+        let back = left % 2 == 1;
+        left /= 2;
+        let got = if back { it.next_back() } else { it.next() };
+        if lo == hi {
+            assert(got.is_none(), "an item past the end");
+            continue
+        };
+        if back { hi -= 1 } else { lo += 1 };
+        assert_eq(got, Some(String::from_fmt(&(if back { hi } else { lo - 1 }))))
+    }
+}
+
+// Every order of up to one pull more than there are items.
+fn every_order(n: usize) with Alloc, Panic {
+    let orders = 1usize;
+    for pulls in 0..n + 2 {
+        for order in 0..orders { pulled(n, pulls, order) };
+        orders *= 2
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    for n in 0..4 { every_order(n) };
+    let back: Buf<String> = texts(4).into_iter().rev().collect();
+    println(&joined(&back, " "));
+    let zeros: Buf<Int> = Buf::from_slice(&[7, 0, 0, 8]);
+    let zeros = zeros.into_iter();
+    println(&rposition(&mut zeros, |x| x == 0));
+    let units: Buf<[u8; 0]> = Buf::new();
+    for _ in 0..3 { units.push([]) };
+    let it = units.into_iter();
+    assert(it.next_back().is_some() && it.next().is_some(), "two of three");
+    assert_eq(it.len(), 1);
+    assert(it.next().is_some() && it.next().is_none() && it.next_back().is_none(), "the third");
+}
+
+//> 3 2 1 0
+//> Some(2)
+//> outcome: value ()
+//> trace:

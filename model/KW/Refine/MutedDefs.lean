@@ -1537,6 +1537,8 @@ mut_register mut_noteWrite
 theorem mut_noteReachesAll (r) : PS p md (noteReachesAll r) fun _ => True := by
   unfold noteReachesAll; mut_tac
 mut_register mut_noteReachesAll
+theorem mut_noteLent (q f) : PS p md (noteLent q f) fun _ => True := by unfold noteLent; mut_tac
+mut_register mut_noteLent
 theorem mut_noteHanded (a t os f) : PS p md (noteHanded a t os f) fun _ => True := by
   unfold noteHanded; mut_tac
 mut_register mut_noteHanded
@@ -1552,6 +1554,9 @@ theorem mut_resultLoan (t os l) : PS p md (resultLoan t os l) fun _ => True := b
 mut_register mut_resultLoan
 theorem mut_opDepsOf (ci r) : PS p md (opDepsOf ci r) fun _ => True := by unfold opDepsOf; mut_tac
 mut_register mut_opDepsOf
+theorem mut_instanceLends (q ci) : PS p md (instanceLends q ci) fun _ => True := by
+  unfold instanceLends; mut_tac
+mut_register mut_instanceLends
 theorem mut_lentAt (a t os) : PS p md (lentAt a t os) fun _ => True := by
   unfold lentAt; mut_tac
 mut_register mut_lentAt

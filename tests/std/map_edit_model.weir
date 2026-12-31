@@ -1,0 +1,209 @@
+// `HashMap<Key, String>` against a `Buf` of pairs kept in the map's order, under operations drawn
+// by a fixed-seed LCG: `try_insert`, `insert_within_capacity`, `remove_if`, `remove`,
+// `shift_remove`, `drain_if` pulled to its end or left early, `get_pair_mut`, `retain`,
+// `shrink_to_fit`. After each the whole map is compared, forward and backward, and every key
+// looked up (`weir build` it and give an argument for the long runs). Keys and values own memory. A key hashes by its number, or every key alike, so that
+// one probe run holds them all. The value is the entries met on the way.
+use std::buf::{Buf};
+use std::cmp::{Eq, Hash, Hasher};
+use std::env::{args_len};
+use std::map::{HashMap};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+struct Key {
+    name: String,
+    id: u64,
+    alike: Bool,
+}
+
+impl Eq for Key {
+    fn eq(&self, o: &Key) -> Bool {
+        self.name == o.name
+    }
+}
+
+impl Hash for Key {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(if self.alike { 7 } else { self.id })
+    }
+}
+
+struct Pair {
+    id: u64,
+    v: String,
+}
+
+fn draw(s: &mut u64, n: u64) -> u64 with Panic {
+    *s = *s *% 6364136223846793005 +% 1442695040888963407;
+    (*s >> 33) % n
+}
+
+fn key(id: u64, alike: Bool) -> Key with Alloc {
+    Key { name: String::from_fmt(f"key {id}"), id, alike }
+}
+
+fn at(model: &Buf<Pair>, id: u64) -> usize ensures result <= model.len {
+    for p in model, i in 0.. { if p.id == id { return i } };
+    model.len()
+}
+
+// Whether a removal gave the value of the model's pair.
+fn gave(got: Option<String>, want: Pair) -> Bool with Free {
+    got.is_some_and(|v| v == want.v)
+}
+
+fn same(m: &HashMap<Key, String>, model: &Buf<Pair>) with Free, Panic {
+    assert_eq(m.len(), model.len());
+    assert_eq(m.iter().len(), model.len());
+    let i = 0;
+    for (k, v) in m {
+        assert(i < model.len() && k.id == model[i].id && v == &model[i].v, "an entry differs");
+        assert(m.get(k).is_some_and(|x| x == v), "a held key is not found");
+        i += 1
+    };
+    assert_eq(i, model.len());
+    for (k, _) in m.iter().rev() {
+        i -= 1;
+        assert(k.id == model[i].id, "an entry differs backward")
+    };
+    assert_eq(i, 0)
+}
+
+fn run(seed: u64, alike: Bool, keys: u64, steps: Int) -> usize with Alloc, Panic {
+    let s = seed;
+    let met = 0;
+    let m: HashMap<Key, String> = HashMap::new();
+    let model: Buf<Pair> = Buf::new();
+    for step in 0..steps {
+        let id = draw(&mut s, keys);
+        let k = key(id, alike);
+        let v = String::from_fmt(&step);
+        let i = at(&model, id);
+        match draw(&mut s, 24) {
+            0..8 => match m.try_insert(k, v) {
+                Ok(x) => {
+                    x.push_str("!");
+                    assert(i == model.len(), "try_insert of a held key");
+                    model.push(Pair { id, v: String::from_fmt(f"{step}!") })
+                },
+                Err((k, v)) => {
+                    assert(
+                        i < model.len() && k.id == id && v == String::from_fmt(&step),
+                        "gives back",
+                    )
+                },
+            },
+            8..12 => {
+                let room = model.len() < m.capacity();
+                match m.insert_within_capacity(k, v) {
+                    Ok(Some(old)) => {
+                        assert(i < model.len() && old == model[i].v, "the old value");
+                        model[i].v = String::from_fmt(&step)
+                    },
+                    Ok(None) => {
+                        assert(i == model.len() && room, "a new key where there was room");
+                        model.push(Pair { id, v: String::from_fmt(&step) })
+                    },
+                    Err((k, _)) => assert(!room && i == model.len() && k.id == id, "no room"),
+                }
+            },
+            12..15 => {
+                let goes = step % 3 != 0;
+                let got = m.remove_if(&k, |x| {
+                    x.push_str("?");
+                    goes
+                });
+                assert_eq(got.is_some(), goes && i < model.len());
+                if i < model.len() {
+                    model[i].v.push_str("?");
+                    if goes { assert(gave(got, model.swap_remove(i)), "the value removed") }
+                }
+            },
+            15..18 => {
+                let got = m.shift_remove(&k);
+                assert_eq(got.is_some(), i < model.len());
+                if i < model.len() { assert(gave(got, model.remove(i)), "the value removed") }
+            },
+            18 => {
+                let got = m.remove(&k);
+                if i < model.len() { assert(gave(got, model.swap_remove(i)), "the value removed") }
+            },
+            19 | 20 => {
+                let cut = draw(&mut s, 5);
+                let pulls = if cut == 0 { 1 } else { model.len() };
+                let taken = m.drain_if(|k, v| {
+                    v.push_str(".");
+                    k.id % 5 == cut
+                });
+                let j = 0;
+                for x in &mut model { x.v.push_str(".") };
+                for p in &model {
+                    if p.id % 5 != cut || j == pulls { continue };
+                    let Some((k, v)) = taken.next() else { Panic.panic("too few taken") };
+                    assert(k.id == p.id && v == p.v, "an entry taken differs");
+                    j += 1
+                };
+                if j < pulls { assert(taken.next().is_none(), "too many taken") };
+                met += j;
+                destroy taken;
+                model.retain(|p| p.id % 5 != cut)
+            },
+            21 => {
+                let id2 = draw(&mut s, keys);
+                let j = at(&model, id2);
+                let two = m.get_pair_mut(&k, &key(id2, alike));
+                assert_eq(two.is_some(), i < model.len() && j < model.len() && i != j);
+                if let Some(p) = two {
+                    p.0.push_str("a");
+                    p.1.push_str("b");
+                    if i < model.len() { model[i].v.push_str("a") };
+                    if j < model.len() { model[j].v.push_str("b") }
+                }
+            },
+            22 => {
+                m.retain(|k, _| k.id % 7 != 3);
+                model.retain(|p| p.id % 7 != 3)
+            },
+            _ => {
+                m.shrink_to_fit();
+                assert_eq(m.capacity(), m.len())
+            },
+        };
+        same(&m, &model)
+    };
+    // By value from both ends in turn.
+    let left = model.len();
+    let it = m.into_iter();
+    while let Some(p) = model.pop() {
+        assert(it.next_back().is_some_and(|(k, v)| k.id == p.id && v == p.v), "into_iter's last");
+        if model.is_empty() { break };
+        let p = model.remove_checked(0);
+        assert(it.next().is_some_and(|(k, v)| k.id == p.id && v == p.v), "into_iter's first")
+    };
+    assert_eq(it.len(), 0);
+    met + left
+}
+
+#[test]
+fn few_keys() with Alloc, Panic {
+    run(1, false, 6, 60);
+}
+
+#[test]
+fn keys_that_hash_alike() with Alloc, Panic {
+    run(5, true, 20, 30);
+}
+
+// With an argument, what a native run has time for: long runs, over more keys than a group.
+fn main() -> usize with Alloc, Env, Panic {
+    if args_len() == 0 { return run(11, false, 40, 60) };
+    for seed in 0..200u64 {
+        run(seed, false, 5 + seed, 2000);
+        run(seed, true, 5 + seed / 4, 1000);
+    };
+    0
+}
+
+//> outcome: value 18
+//> trace:

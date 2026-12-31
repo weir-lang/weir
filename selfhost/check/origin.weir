@@ -707,6 +707,8 @@ pub struct Trace {
     // What was told of an abort that ends the scope of a borrowed local: the holder, that local, and where
     // it got the borrow.
     pub cut: Buf<(LocalId, LocalId, u32)>,
+    // Whether a closure's body is not there again where it runs, the unit being too large.
+    pub cut_short: Bool,
     // The `&mut`s around a closure, a row of `bodies`, through which it only reads.
     peeks: Buf<(usize, LocalId)>,
     // The functions that one of those hands an `&mut` of such a local, and as which parameter.
@@ -837,6 +839,7 @@ impl Trace {
             copies: Buf::new(),
             elides: Buf::new(),
             cut: Buf::new(),
+            cut_short: false,
             peeks: Buf::new(),
             lent_on: Buf::new(),
             unlocked: Buf::new(),
@@ -2694,8 +2697,9 @@ pub fn hands_task(cx: &Cx, k: u32) -> Bool with Panic {
     rows(&cx.prog.params, o.params).iter().any(|p| !(p.held is Held::No))
 }
 
-// The most rows a unit has for the bodies of closures to be gone over again where they run.
-const MOST: usize = 4_000;
+// The most rows a unit has for the bodies of closures to be gone over again where they run: one that runs
+// others twice makes twice as many of each.
+const MOST: usize = 1_000_000;
 
 // The body of closure `b` runs from here: once with the operands `args`, where it is called by name
 // (W-ClosureBorrow clause 4), else any number of times, on what its captures are by now (clause 6).
@@ -2717,7 +2721,10 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
     if args.is_none() && !b.through && !b.tasks || b.code.hi.0 == 0 { return };
     let (lo, hi) = (usize::from(b.code.lo.0), usize::from(b.code.hi.0));
     let t = &cx.here.trace;
-    if t.rows.len() + (t.nodes[hi].hi - t.nodes[lo].lo) > MOST { return };
+    if t.rows.len() + (t.nodes[hi].hi - t.nodes[lo].lo) > MOST {
+        cx.here.trace.cut_short = true;
+        return
+    };
     let from = at(cx);
     follows(cx, from);
     acts(cx, Act::Runs(if args.is_some() { None } else { Some(b.row) }, of), line);
@@ -3033,6 +3040,9 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
         cx.here.trace.stack.push(NONE);
         return
     };
+    // Of an operand that never comes to a value nothing is known, nor asked.
+    let asked = cx.here.tries == 0 && !cx.here.dead && !cx.here.answerless;
+    if asked && cx.here.unknown.is_none() && cx.types.has_error(t) { cx.here.unknown = Some(line) };
     // A table depends on what its frames are of, and a `with`'s answer may bring an owner.
     let holds = cx.borrows(t)
         || cx.types.has_regions(t)

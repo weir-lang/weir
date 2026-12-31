@@ -4251,7 +4251,7 @@ impl<'p> Checker<'p> {
                 self.err(
                     Rule::Envelope,
                     cl.span,
-                    format!("clause `{}` calls op argument `{g}` where R-Edge admits only {env}; an op argument's callback may take {may}", cl.op),
+                    format!("clause `{}` calls op argument `{g}` where R-Edge admits only {env}; an op argument's callback may take {may}: {}", cl.op, eff::to_admit(*env, &format!("where `{}` declares `{}`", h.effect, cl.op))),
                 );
             }
         }

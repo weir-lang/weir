@@ -274,6 +274,23 @@ impl InferTable {
         }
     }
 
+    /// Whether `ty` holds an unsuffixed literal's open type, at any depth.
+    pub fn holds_literal(&self, ty: &ITy) -> bool {
+        self.any_unsolved(ty, &|v| self.vars[v.0 as usize].literal.is_some())
+    }
+
+    /// `default_literal` of each literal's open type `ty` holds.
+    pub fn default_literals_in(&mut self, ty: &ITy) {
+        let found = std::cell::RefCell::new(Vec::new());
+        self.any_unsolved(ty, &|v| {
+            found.borrow_mut().push(v);
+            false
+        });
+        for v in found.into_inner() {
+            self.default_literal(&ITy::Var(v));
+        }
+    }
+
     /// Creates a fresh region unification variable that defaults to `default` (usually the ambient region).
     pub fn fresh_reg(&mut self, default: &str) -> IRegion {
         let idx = self.reg_vars.len() as u32;

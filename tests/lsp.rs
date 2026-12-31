@@ -4574,6 +4574,7 @@ const HEAP_METHODS: &[&str] = &[
     "iter",
     "into_buf",
     "pop",
+    "try_push",
     "replace_top",
     "update_top",
     "into_sorted_buf",

@@ -51,7 +51,7 @@ use string::{String, Display, Fmt, put_str, put_utf8_lossy};
 use unicode::{is_alphabetic, is_alphanumeric, is_whitespace};
 use ucd::{Class, ClassError, class, class_by_value, fold_orbit, fold_overlaps, is_word_char, next_folded, perl_digit, perl_space, perl_word};
 use scan;
-use scan::{Block};
+use scan::{Block, byte_rank};
 use slice::{fill};
 use utf8::{char_at, valid_up_to};
 
@@ -5464,35 +5464,6 @@ const LIMIT_LITERAL_LEN: usize = 100;
 const LIMIT_TOTAL: usize = 250;
 const LIMIT_CROSS: usize = 64;
 
-// How common each byte is in text, the rarer the lower (regex-syntax's `BYTE_FREQUENCIES`,
-// memchr's ranking of a needle's bytes).
-const BYTE_RANK: [u8; 256] = byte_ranks();
-
-// The ranks, sixteen bytes a row; every byte from 0xC0 up ranks 255.
-fn byte_ranks() -> [u8; 256] {
-    let rows: [&[u8]; 12] = [
-        b"\x37\x34\x33\x32\x31\x30\x2f\x2e\x2d\x67\xf2\x42\x43\xe5\x2c\x2b",
-        b"\x2a\x29\x28\x27\x26\x25\x24\x23\x22\x21\x38\x20\x1f\x1e\x1d\x1c",
-        b"\xff\x94\xa4\x95\x88\xa0\x9b\xad\xdd\xde\x86\x7a\xe8\xca\xd7\xe0",
-        b"\xd0\xdc\xcc\xbb\xb7\xb3\xb1\xa8\xb2\xc8\xe2\xc3\x9a\xb8\xae\x7e",
-        b"\x78\xbf\x9d\xc2\xaa\xbd\xa2\xa1\x96\xc1\x8e\x89\xab\xb0\xb9\xa7",
-        b"\xba\x70\xaf\xc0\xbc\x9c\x8c\x8f\x7b\x85\x80\x93\x8a\x92\x72\xdf",
-        b"\x97\xf9\xd8\xee\xec\xfd\xe3\xda\xe6\xf7\x87\xb4\xf1\xe9\xf6\xf4",
-        b"\xe7\x8b\xf5\xf3\xfb\xeb\xc9\xc4\xf0\xd6\x98\xb6\xcd\xb5\x7f\x1b",
-        b"\xd4\xd3\xd2\xd5\xe4\xc5\xa9\x9f\x83\xac\x69\x50\x62\x60\x61\x51",
-        b"\xcf\x91\x74\x73\x90\x82\x99\x79\x6b\x84\x6d\x6e\x7c\x6f\x52\x6c",
-        b"\x76\x8d\x71\x81\x77\x7d\xa5\x75\x5c\x6a\x53\x48\x63\x5d\x41\x4f",
-        b"\xa6\xed\xa3\xc7\xbe\xe1\xd1\xcb\xc6\xd9\xdb\xce\xea\xf8\x9e\xef",
-    ];
-    let t = [255u8; 256];
-    for i in 0..12usize { for j in 0..16usize { t[(i *% 16 +% j) & 255] = at8(rows[i], j) } }
-    t
-}
-
-fn rank(b: u8) -> u8 {
-    BYTE_RANK[usize::from(b)]
-}
-
 fn at8(b: &[u8], i: usize) -> u8 {
     if i < b.len() { b[i] } else { 0 }
 }
@@ -5775,7 +5746,7 @@ fn optimize<r>(s: &Seq in r) -> Seq in r with Alloc in r {
     if t.len() > 0 {
         let fix = t.common_prefix();
         let first = t.lit(0);
-        if origlen > 1 && fix in 1..=3 && first.len() > 0 && rank(first[0]) < 200 {
+        if origlen > 1 && fix in 1..=3 && first.len() > 0 && byte_rank(first[0]) < 200 {
             return keep_first(&t, 1, true)
         };
         let isfast = t.all_exact() && t.len() <= 16;
@@ -5824,7 +5795,7 @@ fn trimmed<r>(t: &Seq in r) -> Option<Seq in r> with Alloc in r {
 fn poisoned<r>(t: &Seq in r) -> Bool {
     for i in 0..t.len() {
         let l = t.lit(i);
-        if l.len() == 0 || l.len() == 1 && rank(l[0]) >= 250 { return true }
+        if l.len() == 0 || l.len() == 1 && byte_rank(l[0]) >= 250 { return true }
     }
     false
 }
@@ -6044,7 +6015,7 @@ fn lits_none<r>() -> Lits in r with Alloc in r {
 // How often byte `b` comes in text, about 2^22 times its frequency: from its rank, doubling
 // every sixteen ranks, the most common (rank 255) about a quarter.
 fn weight(b: u8) -> u64 {
-    let r = usize::from(rank(b));
+    let r = usize::from(byte_rank(b));
     (16 +% (r & 15)).wrap::<u64>() *% POW2[(r >> 4) & 15]
 }
 
