@@ -3761,10 +3761,10 @@ fn par_fanout_src(branches: usize, width: ParWidth) -> String {
     )
 }
 
-/// A `par` inside `unsafe { }` in a handler's `finally` still marks the handler's frame shared,
-/// so the `Open` executor driven from outside keeps it on one thread, as without `unsafe`.
+/// A `par` inside `unsafe { }` in a handler's `finally` still marks the handler's frame shared, so
+/// each thread asks for its own copy of the per-drive fields, as without `unsafe`.
 #[test]
-fn par_inside_unsafe_keeps_its_verdict() {
+fn par_inside_unsafe_still_shares_its_frame() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/corpus/accept/A-io-accept-field-operand.w");
     let src = std::fs::read_to_string(path).expect("read case");
@@ -3779,48 +3779,45 @@ fn par_inside_unsafe_keeps_its_verdict() {
         "        } };\n        loop {",
         1,
     );
-    let blockers = |src: &str| {
+    let shared = |src: &str| {
         let an = analysis(src);
-        let pars = native::emit_llvm(&typed(&an), EmitOpts::new(an.sources()))
-            .expect("in slice")
-            .pars;
-        pars.into_iter().map(|p| p.blocker).collect::<Vec<_>>()
+        let made =
+            native::emit_llvm(&typed(&an), EmitOpts::new(an.sources())).expect("in slice");
+        let blockers: Vec<_> = made.pars.into_iter().map(|p| p.blocker).collect();
+        assert_eq!(blockers, vec![None]);
+        made.ir.matches("@weir_rt_comm").count()
     };
-    let plain = blockers(&src);
-    assert_eq!(plain, vec![Some("Open".to_string())]);
-    assert_eq!(blockers(&wrapped), plain);
+    let plain = shared(&src);
+    assert!(plain > 1, "a declaration and a call");
+    assert_eq!(shared(&wrapped), plain);
 }
 
-/// A handler whose clause holds a `par` keeps it on one thread only for a handler outside it that
-/// drives (`FnBuilder::note_par_handler`): one whose clauses all run in place is no drive,
-/// whether `tail` or a `linear` clause ending in `resume` (decision 11020), while one holding its
-/// continuation in a queue is named. Both run as the interpreter does.
+/// A `par` runs on threads whatever handler is installed outside its own, one that drives its body
+/// included, as no suspension leaves a branch towards it (`FnBuilder::note_par_handler`). Each
+/// runs as the interpreter does.
 #[test]
-fn par_kept_on_one_thread_only_by_a_driving_handler() {
+fn par_runs_on_threads_under_any_handler() {
     let fan = r#"
 effect Fan { tail op fill() -> Int; }
 handler Fanout[th: Threads](out: Atomic[Int]) for Fan shared strict cross {
     tail fill() { par[th] i in 0..2 { fetch_add(&self.out, i, SeqCst); }; atomic_load(&self.out, SeqCst) }
 }
 "#;
-    for (label, outer, install, blocker) in [
+    for (label, outer, install) in [
         (
             "tail",
             "effect T { tail op t() -> Unit; }\nhandler F for T { tail t() { () } }",
             "F",
-            None,
         ),
         (
             "linear, in place",
             "effect T { linear op t() -> Unit; }\nhandler F for T { linear t() cont k { resume k(()) } }",
             "F",
-            None,
         ),
         (
             "linear, queued",
             "effect T { linear op t() -> Unit; }\nhandler F(mut q: Queue[Unit, linear]) for T {\n    linear t() cont k { push(self.q, k); let j = pop(self.q); resume j(()) }\n    finally { drop_empty(self.q) }\n}",
             "F(queue())",
-            Some("F"),
         ),
     ] {
         let src = format!(
@@ -3831,7 +3828,7 @@ handler Fanout[th: Threads](out: Atomic[Int]) for Fan shared strict cross {
             .expect("in slice")
             .pars;
         let got: Vec<_> = pars.into_iter().map(|p| p.blocker).collect();
-        assert_eq!(got, vec![blocker.map(str::to_string)], "{label}");
+        assert_eq!(got, vec![None], "{label}");
         in_slice(label, &src);
     }
 }

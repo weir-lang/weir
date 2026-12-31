@@ -16,7 +16,12 @@ pub(super) struct Sim<'p> {
     pub(super) asks: bool,
     /// Its `M::point` while it is parked.
     pub(super) point: Option<&'p Expr>,
+    /// The CPUs it may run on, bit `i` for CPU `i` of the machine's two (`M::threads_op`).
+    pub(super) cpus: u8,
 }
+
+/// Every CPU of the interpreter's machine.
+pub(super) const CPUS: u8 = 0b11;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SimState {
@@ -397,6 +402,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let parent_strand = self.hb.here();
         let first = self.fork()?;
         let mut strands = vec![first];
+        let cpus = self.sims[self.cur_sim].cpus;
         for b in 1..n {
             let strand = self.fork()?;
             strands.push(strand);
@@ -418,6 +424,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 state: SimState::Ready,
                 asks: body.begins_at_next(),
                 point: self.point,
+                cpus,
             });
         }
         self.groups.push(ParGroup {
@@ -436,6 +443,42 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.hb.par_start(first);
         let mode = self.block(body, benv);
         self.yield_point(mode)
+    }
+
+    /// An op of the root's `Threads` (W-Root clause 10). The machine has two CPUs, refuses no thread,
+    /// and measures no stack; a name is checked and goes nowhere.
+    pub(super) fn threads_op(&mut self, op: &str, args: &[Value<'p>]) -> R<Value<'p>> {
+        const EINVAL: Value<'static> = Value::Int(22);
+        let done = [Ty::Unit, Ty::Int];
+        Ok(match op {
+            "start" | "stack_size" => Value::Unit,
+            "threads_refused" | "cpu_quota" => bytes::usize_val(0),
+            "name_errno" => {
+                let name = self.path_arg(&args[0])?;
+                let fits = name.len() <= 15 && !name.contains(&0);
+                self.result_val(done, if fits { Ok(Value::Unit) } else { Err(EINVAL) })
+            }
+            "pin_errno" => {
+                let asked = self.path_arg(&args[0])?.first().map_or(0, |b| b & CPUS);
+                if asked != 0 {
+                    let now = self.cur_sim;
+                    self.sims[now].cpus = asked;
+                }
+                self.result_val(done, if asked != 0 { Ok(Value::Unit) } else { Err(EINVAL) })
+            }
+            "cpus_errno" => {
+                let (o, off, cap) = self.span_mut_arg(&args[0])?;
+                let res = if cap < 8 || cap % 8 != 0 {
+                    Err(EINVAL)
+                } else {
+                    let mask = u64::from(self.sims[self.cur_sim].cpus).to_le_bytes();
+                    self.write_span(o, off, &mask)?;
+                    Ok(bytes::usize_val(mask.len()))
+                };
+                self.result_val([Ty::Fixed(IntTy::Usize), Ty::Int], res)
+            }
+            _ => return ill(format!("`Threads` has no op `{op}`")),
+        })
     }
 
     pub(super) fn branch_done(&mut self, group: Id, cells: Vec<Id>) -> R<Mode<'p>> {

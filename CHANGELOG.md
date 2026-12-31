@@ -10,6 +10,9 @@ The first public release.
 
 ### Added
 
+- **A program goes on where the system has no thread for it.** A `par`, `Pool`, `Evented` or `Blocking` whose threads the system refuses (`ulimit -u`, a container's `pids.max`) runs on those it got, where it ended with `thread start failed`. `Threads.threads_refused()` and `WEIR_RT=--report` say how many.
+- **`std::thread`.** `set_name`, `pin`, `cpus` and `cpu_count` for the calling thread and those it starts, and `Threads.stack_size(bytes)` for the workers of an executor or the branches of a `par` started next. `cpu_count` counts a container's CPU limit.
+- **A server with a thread for each CPU runs on them all when `weir build` compiles it with a listener outside**: a `par` whose branches could reach an executor installed around it ran on one thread before, with a note.
 - **`Terminal`.** `Terminal.stdout()`, `.stdin()` and `.stderr()` say whether that stream is a terminal, Rust's `IsTerminal`; the root supplies the effect to `main`. The name is now the prelude's: a program with an effect of its own called `Terminal` renames it.
 - **`nopause`.** `limit nopause = edges { A };` is the prelude's: `fn mix() within nopause` may allocate, do I/O and abort, but never pauses. The name is now the prelude's: a program with a limit of its own called `nopause` renames it.
 - **wgrep prints as ripgrep does on a terminal**: colours, line numbers and a heading a file, plain lines into a pipe. It takes ripgrep's `--color`, `-A`/`-B`/`-C`, `-v`, `-o`, `-w`, `-x`, `-S`, `-e`, `-m`, `-q`, `-g`, `-t`/`-T`, `-u`, `--column`, `--vimgrep`, `--count-matches`, `--files-without-match` and more (`wgrep --help`).
@@ -249,6 +252,7 @@ The first public release.
 - `std::sync`: a task cancelled while waiting on a `Notify` or a `Channel` kept its place in the wait queue, so the next notification woke no one: a later receiver could wait with a value buffered, and a waiting sender's value could be dropped unsent. A cancelled waiter now leaves the queue, or passes on a notification it had already been given.
 - `std::durable`: a journal read that failed was taken for the end of the journal, so a recorded operation ran again; it halts now, as a failed write always did. `append` refuses a record whose body passes 16 MiB, which the journal could not read back, instead of writing it and losing it and every record after it on replay.
 - A `par` whose thread the system refused ended the compiled program with `thread start failed`, so `std::net::Blocking`, which asks for 256, could not run under a process limit. The calling thread runs the branches left now, after its own, and the run's first refusal is a line on standard error: `weir: the system refused a thread: Resource temporarily unavailable (2 of 7 started)`.
+- A file operation of an executor failed with `EAGAIN` where the system refused the runtime's file threads one; it runs on the calling thread now.
 - `std::net`: `Evented` given zero workers cancelled every task at its first wait; it now runs the tasks on the installing thread, as its documentation says.
 - `std::sim`: `SimRandom` given a negative seed drew negative numbers ever after, so `fault(p)` was always true and `pick` left its range; every draw is in range now, and every seed in `0..2^31` keeps its sequence.
 - `std::lockfree`: a thread's first pin of a `LockFreeMap` published its record with an ordering weaker than the reclamation argument assumes; it is `SeqCst` now. `LockFreeMap::new` with a bucket count above 2^63 no longer loops forever.

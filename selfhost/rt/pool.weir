@@ -5,6 +5,7 @@
 // buffer is the program's, lent until the answer is reaped.
 use std::raw::{fn_addr, ptr_addr};
 use std::deque::{Deque};
+use rt::cpus::{take_first};
 use rt::door::{Door};
 use rt::futex::{Condition, Futex, Word, lock, unlock};
 use rt::net::{Bells, FileOps};
@@ -41,21 +42,15 @@ fn work() -> (Word, Condition, &mut Work) {
 pub effect Crew {
     // Starts a thread that runs the C function at `body` for ever: 0 or an errno.
     fn start(body: usize) -> i32;
+    // Gives the calling thread, one of these, a name and CPUs that are not those of whose op started it.
+    fn settle();
 }
 
-extern "C" fn c_create(
-    thread: &mut u64,
-    how: &[u64; 8],
-    body: usize,
-    with_: usize,
-) -> i32 with {block} link "pthread_create";
+extern "C" fn c_start(body: usize) -> i32 with {block} link "rt_thread_apart";
 
-extern "C" fn c_how(how: &mut [u64; 8]) -> i32 with {block} link "pthread_attr_init";
+extern "C" fn c_name(what: i32, name: &[u8; 16]) -> i32 with {block} link "prctl";
 
-extern "C" fn c_detached(
-    how: &mut [u64; 8],
-    is: i32,
-) -> i32 with {block} link "pthread_attr_setdetachstate";
+const SET_NAME: i32 = 15;
 
 extern "C" fn c_mask(
     how: i32,
@@ -70,16 +65,25 @@ handler CCrew: link shared for Crew {
     fn start(body) {
         let old = [0u64; 16];
         let _ = c_mask(SETMASK, &[u64::MAX; 16], Some(&mut old));
-        let (thread, how) = (0u64, [0u64; 8]);
-        let _ = c_how(&mut how);
-        let _ = c_detached(&mut how, 1);
-        let e = c_create(&mut thread, &how, body, 0);
+        let e = c_start(body);
         let _ = c_mask(SETMASK, &old, None);
         e
     }
+    fn settle() {
+        let _ = c_name(SET_NAME, b"weir-files\0\0\0\0\0\0");
+        take_first()
+    }
 }
 
-export "C" fn weir_dev_pool_main(_with: usize) -> usize with Alloc, Bells, FileOps, Futex, Heap {
+export "C" fn weir_dev_pool_main(_with: usize) -> usize with
+    Alloc,
+    Bells,
+    Crew,
+    FileOps,
+    Futex,
+    Heap,
+{
+    settle();
     let (held, wanted, q) = work();
     loop {
         lock(held);
@@ -93,18 +97,17 @@ export "C" fn weir_dev_pool_main(_with: usize) -> usize with Alloc, Bells, FileO
     }
 }
 
-// Under the pool's lock: sees that a thread runs, or answers why none does.
-fn staffed(q: &mut Work) -> i32 with Alloc, Crew {
+// Under the pool's lock: sees to it that a thread runs, or answers `false`. The next op asks again.
+fn staffed(q: &mut Work) -> Bool with Alloc, Crew {
     let n = q.threads.load(Relaxed);
-    if n != 0 { return 0 };
+    if n != 0 { return true };
     q.jobs = Deque::new();
     while n < THREADS {
-        let e = start(ptr_addr(fn_addr(weir_dev_pool_main)));
-        if e != 0 { return if n == 0 { e } else { 0 } };
+        if start(ptr_addr(fn_addr(weir_dev_pool_main))) != 0 { break };
         n +%= 1;
         q.threads.store(n, Release)
-    }
-    0
+    };
+    n != 0
 }
 
 // Whether a thread of the pool's shares the descriptor table.
@@ -113,23 +116,25 @@ pub fn started() -> Bool {
     q.threads.load(Acquire) != 0
 }
 
-// Leaves `f`, the op `op`, to the pool, which posts its answer to `door`.
+// Leaves `f`, the op `op`, to the pool, which posts its answer to `door`; or, where the system has no
+// thread for the pool, runs it here.
 pub fn post(f: Flight, op: &Op, door: Door, landed: &mut Landed) with
     Alloc {alloc: tail},
     Crew,
+    FileOps,
     Futex,
     Heap,
 {
     let (held, wanted, q) = work();
     lock(held);
-    let e = staffed(q);
-    if e == 0 {
-        let (key, _) = f.lend();
-        q.jobs.push_back(Job { door, key, op: Named::new(op) });
-        wanted.signal(false)
-    } else {
-        landed.end(f, Answer::failed(e))
+    let has = staffed(q);
+    if !has {
+        unlock(held);
+        return landed.end(f, here(op))
     };
+    let (key, _) = f.lend();
+    q.jobs.push_back(Job { door, key, op: Named::new(op) });
+    wanted.signal(false);
     unlock(held)
 }
 
