@@ -412,14 +412,21 @@ impl Checker<'_> {
         reserved: bool,
     ) -> usize {
         let l = ctx.loan_node(LoanAt::Borrow(e.id), || site.name());
+        // What a path of one storage says, a route through no field adds nothing to.
+        let vague = lp.base.len() != 1 || known(&lp.path).len() != lp.path.len();
+        let deep = |b: &Expr| matches!(b.kind, ExprKind::Field(..) | ExprKind::Deref(..));
+        let asked = vague || !flow.routes.is_empty();
         lp.route = match &site {
-            LoanSite::Borrow(_, place) => self.route(ctx, flow, place),
-            LoanSite::Copy(_, b) => self.route_past(ctx, flow, b, 1),
+            LoanSite::Borrow(_, place) => match &place.kind {
+                ExprKind::Field(b, _) | ExprKind::Deref(b, _) if asked || deep(b) => {
+                    self.route(ctx, flow, place)
+                }
+                _ => None,
+            },
+            LoanSite::Copy(_, b) if asked || deep(b) => self.route_past(ctx, flow, b, 1),
             _ => None,
         };
-        // One loan stands for every take of its site still held, so none says where it lies. And
-        // what a path of one storage says, a route through no field adds nothing to.
-        let vague = lp.base.len() != 1 || known(&lp.path).len() != lp.path.len();
+        // One loan stands for every take of its site still held, so none says where it lies.
         match &lp.route {
             Some(r)
                 if (vague && !r.by.is_empty() || r.tells()) && flow.origins.is_unheld(l) =>
