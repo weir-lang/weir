@@ -353,7 +353,9 @@ pub handler Durable<E: effect>: shared strict cross for E with
         let a = to_bytes(&args);
         match replay(op, a.as_bytes()) {
             // A `match`: std calls no `Result::expect`, which is behind a lazy `use` line.
-            Some(b) => match from_bytes::<R>(b.as_bytes()) {
+            // With no limit: the record passed its checksum, so this program encoded these bytes, of
+            // a value however deep or empty.
+            Some(b) => match from_bytes_with::<R>(b.as_bytes(), Limits::none()) {
                 Ok(r) => r,
                 Err(_) => Panic.panic("durable: the journal holds an answer this op cannot decode"),
             },
