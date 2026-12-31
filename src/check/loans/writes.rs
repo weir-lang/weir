@@ -340,7 +340,7 @@ impl Checker<'_> {
         // Not what only its shared borrows lend, which they freeze.
         let loans = ctx.handed_loans(flow, std::slice::from_ref(&held));
         let frozen = ctx.frozen_storage(&loans);
-        let mut landed = self.mut_reach(ctx, flow, holders.clone(), Grain::Atoms);
+        let mut landed = self.mut_reach(ctx, flow, holders.clone());
         landed.retain(|x| !holders.contains(x) && !frozen.contains(x) && !ctx.loan_marker(*x));
         let msg = || {
             "the body run under the lock writes, through what the payload holds, what a cross-thread child captures".to_string()
