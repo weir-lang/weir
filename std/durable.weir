@@ -73,7 +73,7 @@ use codec::{Encode, Decode, Encoder, Decoder, Limits, from_bytes_with, to_bytes}
 use cmp::{Eq, Hash, DeriveEq, DeriveHash};
 use debug::{Debug, DeriveDebug};
 use fs::{Fs, Dir, Writer};
-use error::{Error, ErrorKind, InvalidData};
+use error::{Error, ErrorKind, InvalidData, NotFound, UnexpectedEof};
 use effect::{Op};
 use hash::{crc32c};
 use string::{Display, Fmt, put_str};
@@ -210,8 +210,10 @@ pub struct Log: linear {
     // how many, and their bytes, each `[len: u32][answer]`.
     refused: Atomic<Int>,
     kept: Atomic<Int>,
-    // How many refused answers of the record at `at` replay has answered.
+    // How many refused answers of the record at `at` replay has answered, and where in its body
+    // the next answer is, 0 before the first.
     replayed: Atomic<Int>,
+    place: Atomic<Int>,
 }
 
 fn abandon(log: Log) with Fs {
@@ -221,7 +223,7 @@ fn abandon(log: Log) with Fs {
 impl Log {
     /// Closes the journal. Reopen it to replay from the beginning.
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
-        let Log { file, workflow: _w, seed: _s, end: _e, at: _a, n: _n, pending: _p, refused: _r, kept: _k, replayed: _y } = self;
+        let Log { file, workflow: _w, seed: _s, end: _e, at: _a, n: _n, pending: _q, refused: _r, kept: _k, replayed: _y, place: _p } = self;
         file.close()
     }
 }
@@ -232,21 +234,37 @@ impl Log {
 /// fails answers the device's error; a file it refuses answers `InvalidData` carrying the
 /// [`JournalError`]: no journal of this format, another workflow's, or a record damaged in its
 /// middle. A torn last record is no error: replay ends before it, and the next record overwrites it.
+///
+/// What it finds whole may not be on the disk: the run before may have been killed before its sync,
+/// or stopped by one that failed, after which the kernel reads the bytes back but writes them no
+/// more. So it writes the last record again and syncs it, and begins a journal with no record
+/// anew: every answer it replays is durable, whatever the run before met.
 pub fn open_journal(dir: &Dir, workflow: Workflow) -> Result<Log, Error<JournalError>> with Fs {
     let name = workflow.name();
-    let file = dir.open_or_create(&name)?;
-    let found = match scan(&file, workflow) {
-        Ok(found) => found,
-        Err(e) => {
-            let _ = file.close();
-            return Err(e)
+    let ours = header(workflow);
+    let seed = u32_at(&ours, 20);
+    let (file, end) = match dir.open_rw(&name) {
+        Ok(file) => match scan(&file, &ours, workflow) {
+            Ok(end) => if end == HEADER {
+                // Its header, or its name in `dir`, may be what no sync will write.
+                file.close()?;
+                dir.remove(&name)?;
+                (begin(dir, &name, &ours)?, HEADER)
+            } else {
+                (file, end)
+            },
+            Err(e) => {
+                let _ = file.close();
+                return Err(e)
+            },
         },
+        Err(NotFound) => (begin(dir, &name, &ours)?, HEADER),
+        Err(e) => return Err(Error::Kind(e)),
     };
     if let Err(e) = dir.sync() {
         let _ = file.close();
         return Err(Error::Kind(e))
     };
-    let (seed, end) = found;
     Ok(Log {
         file,
         workflow,
@@ -258,6 +276,7 @@ pub fn open_journal(dir: &Dir, workflow: Workflow) -> Result<Log, Error<JournalE
         refused: atomic(0),
         kept: atomic(0),
         replayed: atomic(0),
+        place: atomic(0),
     })
 }
 
@@ -491,36 +510,51 @@ fn read_full(f: &Writer, b: &mut [u8], off: usize) -> Result<usize, ErrorKind> w
     Ok(done)
 }
 
-// Checks the header of `f`, writing it when the file is empty or holds only a torn one, then
-// the records: the header's CRC and where the whole records end.
-fn scan(f: &Writer, workflow: Workflow) -> Result<(u32, usize), Error<JournalError>> with Fs {
-    let ours = header(workflow);
-    let seed = u32_at(&ours, 20);
+// A new journal at `name` beneath `dir`, its header durable.
+fn begin(dir: &Dir, name: &[u8], header: &[u8; 24]) -> Result<Writer, ErrorKind> with Fs {
+    let file = dir.create_new(name)?;
+    let r = file.write_all_at(header, 0).and_then(|_| file.sync());
+    if let Err(e) = r {
+        let _ = file.close();
+        return Err(e)
+    };
+    Ok(file)
+}
+
+// Checks the header of `f` against `ours`, `workflow`'s, then the records, and makes the last
+// durable: where the whole records end, `HEADER` where there is none or only a torn header.
+fn scan(f: &Writer, ours: &[u8; 24], workflow: Workflow) -> Result<usize, Error<JournalError>> with
+    Fs,
+{
+    let seed = u32_at(ours, 20);
     let size = f.size()?;
     let h = [0u8; 24];
     let got = read_full(f, &mut h, 0)?;
-    if got < HEADER || !same(&h, &ours) {
-        if size <= HEADER && torn(&h, &ours, got) {
-            f.write_all_at(&ours, 0)?;
-            f.sync()?;
-            return Ok((seed, HEADER))
-        };
+    if got < HEADER || !same(&h, ours) {
+        if size <= HEADER && torn(&h, ours, got) { return Ok(HEADER) };
         return Err(Error::new(InvalidData, refused(&h, got, workflow)))
     };
     let w = Window { bytes: [0u8; 256], base: 0, have: 0 };
     let off = HEADER;
+    let last = HEADER;
     let n = 0;
     while off < size {
         let Some(len) = w.record(f, seed, off, n)? else {
             if w.whole_after(f, seed, off, size, n)? {
                 return Err(Error::new(InvalidData, Corrupt(off)))
             };
-            return Ok((seed, off))
+            break
         };
+        last = off;
         off = off +% FRAME +% len;
         n +%= 1
     };
-    Ok((seed, off))
+    if last < off {
+        // The records before the last are durable: each was before the next was written.
+        w.rewrite(f, last, off -% last)?;
+        f.sync()?
+    };
+    Ok(off)
 }
 
 fn same(a: &[u8; 24], b: &[u8; 24]) -> Bool {
@@ -608,6 +642,23 @@ impl Window {
         Ok(Some(c))
     }
 
+    // Writes the `n` bytes of `f` from `off` again, as they are, so that a sync writes them.
+    fn rewrite(&mut self, f: &Writer, off: usize, n: usize) -> Result<Unit, ErrorKind> with Fs {
+        let at = off;
+        let left = n;
+        while left > 0 {
+            self.base = at;
+            self.have = read_full(f, &mut self.bytes[..], at)?;
+            let k = if left < self.have { left } else { self.have };
+            let b = &self.bytes;
+            if k == 0 || k > b.len() { return Err(UnexpectedEof) };
+            f.write_all_at(&b[..k], at)?;
+            at = at +% k;
+            left = left -% k
+        };
+        Ok(())
+    }
+
     // The body length of the whole record of step `step` at `off` of `f`, or `None`.
     fn record(
         &mut self,
@@ -688,16 +739,26 @@ fn next_answer(log: &Log, op: Op, args: &[u8]) -> Option<Buf<u8>> with Fs, Alloc
     };
     let off = log.at.load(SeqCst).wrap::<usize>();
     if off >= log.end { return None };
-    let Ok(read) = read_record(log, off) else {
-        Panic.panic("durable: the journal could not be read")
+    // The record is read and checked whole for its first answer. For a later one its beginning and
+    // the answer are read alone: a step refused n times would read its record n times.
+    let place = log.place.load(SeqCst).wrap::<usize>();
+    let (len, body) = if place == 0 {
+        let Ok(read) = read_record(log, off) else {
+            Panic.panic("durable: the journal could not be read")
+        };
+        let Some(body) = read else { Panic.panic("durable: the journal changed under the run") };
+        (body.len(), body)
+    } else {
+        let none: Buf<u8> = Buf::new();
+        let len = u32_at(&piece(log, off, &none, 0, 4)[..], 0).wrap::<usize>();
+        if len < BODY || args.len() > len - BODY { Panic.panic(OTHER_OP) };
+        (len, piece(log, off +% FRAME, &none, 0, BODY +% args.len()))
     };
-    let Some(body) = read else { Panic.panic("durable: the journal changed under the run") };
     let b = body.as_bytes();
-    let id = u32_at(b, 0);
     let alen = u32_at(b, 4).wrap::<usize>();
     let p = 8usize;
-    if id != op_id(op) || alen != args.len() || alen > b.len() - BODY {
-        Panic.panic("durable: the journal records another op here; the code changed under it")
+    if u32_at(b, 0) != op_id(op) || alen != args.len() || alen > b.len() - BODY {
+        Panic.panic(OTHER_OP)
     };
     for i in 0..alen {
         if b[p +% i] != args[i] {
@@ -708,32 +769,46 @@ fn next_answer(log: &Log, op: Op, args: &[u8]) -> Option<Buf<u8>> with Fs, Alloc
     };
     // The refused answers, then the settled one: answer the next the workflow has not had.
     let refused = u32_at(b, p +% alen).wrap::<Int>();
-    let done = log.replayed.load(SeqCst);
-    let r = p +% alen +% 4;
-    let answer: Buf<u8> = Buf::new();
-    for _ in 0..done { r = refusal_end(b, r) };
-    if done < refused {
-        let e = refusal_end(b, r);
-        answer.extend_from_slice(&b[(r +% 4)..e]);
+    let r = if place == 0 { p +% alen +% 4 } else { place };
+    if r > len { Panic.panic(OTHER_LAYOUT) };
+    if log.replayed.load(SeqCst) < refused {
+        if len - r < 4 { Panic.panic(OTHER_LAYOUT) };
+        let l = u32_at(&piece(log, off +% FRAME, &body, r, 4)[..], 0).wrap::<usize>();
+        if l > len - r - 4 { Panic.panic(OTHER_LAYOUT) };
+        let answer = piece(log, off +% FRAME, &body, r +% 4, l);
         let _ = log.replayed.fetch_add(1, SeqCst);
+        log.place.store((r +% 4 +% l).wrap::<Int>(), SeqCst);
         return Some(answer)
     };
-    answer.extend_from_slice(&b[r..]);
-    log.at.store(off.wrap::<Int>() +% FRAME.wrap::<Int>() +% b.len().wrap::<Int>(), SeqCst);
+    let answer = piece(log, off +% FRAME, &body, r, len - r);
+    log.at.store((off +% FRAME +% len).wrap::<Int>(), SeqCst);
     let _ = log.n.fetch_add(1, SeqCst);
     log.replayed.store(0, SeqCst);
+    log.place.store(0, SeqCst);
     Some(answer)
 }
 
-// Where the refused answer at `r` of the body `b` ends; halts when it runs past the body, which
-// a record passing its check does only when its writer had another layout.
-fn refusal_end(b: &[u8], r: usize) -> usize with Panic {
-    if r > b.len() || b.len() - r < 4 {
-        Panic.panic("durable: the journal holds a record of another layout")
-    };
-    let l = u32_at(b, r).wrap::<usize>();
-    if l > b.len() - r - 4 { Panic.panic("durable: the journal holds a record of another layout") };
-    r +% 4 +% l
+const OTHER_OP: Str = "durable: the journal records another op here; the code changed under it";
+
+// A record that passes its check holds this only when its writer had another layout.
+const OTHER_LAYOUT: Str = "durable: the journal holds a record of another layout";
+
+// The `n` bytes at `at` of a record's body, which begins at `off` of the journal: from `have`, the
+// body's first bytes, where it has them, else from the file.
+fn piece(log: &Log, off: usize, have: &Buf<u8>, at: usize, n: usize) -> Buf<u8> with
+    Fs,
+    Alloc portable,
+    Panic,
+{
+    let b = have.as_bytes();
+    if at <= b.len() && n <= b.len() - at { return Buf::from_slice(&b[at..][..n]) };
+    let out: Buf<u8> = Buf::new();
+    out.resize(n, 0u8);
+    match read_full(&log.file, out.as_bytes_mut(), off +% at) {
+        Ok(got) if got == n => out,
+        Ok(_) => Panic.panic("durable: the journal changed under the run"),
+        Err(_) => Panic.panic("durable: the journal could not be read"),
+    }
 }
 
 // Writes a refused answer where its step's record will hold it, past the journal's end and

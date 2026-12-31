@@ -6681,15 +6681,15 @@ trace: boot
 `weir run` takes the common answer of every draw: no crash. The search:
 
 ```text explore --stop-on-failure
-paths: 10 (stopped at failure), inconclusive: 0
-coin: 8
+paths: 9 (stopped at failure), inconclusive: 0
+coin: 7
 rare arms: 1
-  #8 crash: the machine crashed before write_at
+  #7 crash: the machine crashed before write_at
 outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
 
-```text coins 8
+```text coins 7
 outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
@@ -6717,9 +6717,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 193 (all), inconclusive: 0
+paths: 199 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 193 paths
+  value 1001: 199 paths
 ```
 
 With a payment service that refuses the first two tries, the search also cuts the power as a wait begins or ends. The refusals are the outside world's, kept in the ledger across boots, so a boot after a cut meets the second refusal, waits again and is charged on its third try overall, under the charge's key:
@@ -6744,9 +6744,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 181 (all), inconclusive: 0
+paths: 197 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 181 paths
+  value 1001: 197 paths
 ```
 
 `examples/durable/threads.weir` runs the same `checkout` on real files: `weir build examples/durable/threads.weir -o checkout`, then `./checkout crash` (the process dies as the order ships) and `./checkout` (it ships, and the card is charged once). Kill it with `kill -9` anywhere instead and the same holds for every operation whose record reached the disk.
