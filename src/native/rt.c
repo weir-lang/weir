@@ -6821,6 +6821,7 @@ typedef struct SimProc {
     size_t nwhen[2], when_cap[2];
     int held[3];          // its streams that are pipes whose end the child descriptor has
     int read[2];          // its outputs that are pipes this side still has an end of
+    int errors;           // the output its errors go to: 1, or 0 where that is its output
     WeirBytes input;      // unread
     int fed;              // nobody can write to its input any more
     int64_t trapped, left, end; // when it began to ignore SIGTERM, left one behind, ended; INT64_MAX
@@ -6906,14 +6907,15 @@ static void proc_run(SimProc *c) {
         switch (s.kind) {
         case STEP_OUT:
         case STEP_ERR:
-            if ((to = proc_write(c, s.kind == STEP_ERR, s.len + 1))) {
+            if ((to = proc_write(c, s.kind == STEP_ERR ? c->errors : 0, s.len + 1))) {
                 memcpy(to, s.text, s.len);
                 to[s.len] = '\n';
             }
             break;
         case STEP_FILL_OUT:
         case STEP_FILL_ERR:
-            if ((to = proc_write(c, s.kind == STEP_FILL_ERR, (size_t)s.n))) memset(to, 'x', (size_t)s.n);
+            if ((to = proc_write(c, s.kind == STEP_FILL_ERR ? c->errors : 0, (size_t)s.n)))
+                memset(to, 'x', (size_t)s.n);
             break;
         case STEP_ARGS:
             proc_say(c, 0, c->args.p, c->args.len);
@@ -7094,7 +7096,8 @@ static int sim_find_program(int64_t fd, const uint8_t *name, size_t n, int64_t *
 static int sim_spawn(int64_t prog, int64_t cwd, const uint8_t *b, size_t len, int64_t *v) {
     static const char magic[] = "#!sim\n";
     if (len < WEIR_DEV_SPEC_HEAD || (b[0] & ~WEIR_DEV_SPAWN_GROUP) || b[1] > WEIR_DEV_STREAM_BYTES ||
-        b[2] > WEIR_DEV_STREAM_PIPE || b[3] > WEIR_DEV_STREAM_PIPE || sim_u32(b + 4) == 0)
+        b[2] > WEIR_DEV_STREAM_PIPE || (b[3] > WEIR_DEV_STREAM_PIPE && b[3] != WEIR_DEV_STREAM_OUTPUT) ||
+        sim_u32(b + 4) == 0)
         return EINVAL;
     SimProc c = {.trapped = INT64_MAX, .left = INT64_MAX, .end = INT64_MAX, .at = sim_clock};
     size_t at = WEIR_DEV_SPEC_HEAD, pos = 0;
@@ -7127,6 +7130,7 @@ static int sim_spawn(int64_t prog, int64_t cwd, const uint8_t *b, size_t len, in
     }
     for (int i = 0; i < 3; i++) c.held[i] = b[1 + i] == WEIR_DEV_STREAM_PIPE;
     for (int i = 0; i < 2; i++) c.read[i] = c.held[i + 1];
+    c.errors = b[3] != WEIR_DEV_STREAM_OUTPUT;
     c.fed = !c.held[0];
     c.group = b[0] & WEIR_DEV_SPAWN_GROUP;
     bytes_append(&c.input, b + at, len - at);

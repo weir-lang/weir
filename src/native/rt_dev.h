@@ -225,8 +225,15 @@ enum {
 #define WEIR_DEV_SPEC_HEAD 12
 /* Its flag: the child leads a process group of its own. */
 #define WEIR_DEV_SPAWN_GROUP 1
-/* A stream: this process's, /dev/null, a pipe, and of the input the record's bytes. */
-enum { WEIR_DEV_STREAM_INHERIT = 0, WEIR_DEV_STREAM_NULL = 1, WEIR_DEV_STREAM_PIPE = 2, WEIR_DEV_STREAM_BYTES = 3 };
+/* A stream: this process's, /dev/null, a pipe, of the input the record's bytes, and of the errors
+ * what the output is. */
+enum {
+  WEIR_DEV_STREAM_INHERIT = 0,
+  WEIR_DEV_STREAM_NULL = 1,
+  WEIR_DEV_STREAM_PIPE = 2,
+  WEIR_DEV_STREAM_BYTES = 3,
+  WEIR_DEV_STREAM_OUTPUT = 4,
+};
 
 /* RECV of a child descriptor answers a record: a byte, 1 or 2, and that output's next bytes, or 0
  * and how the child ended, a little-endian u16: what it exited with, or 256 and its signal, and 128
