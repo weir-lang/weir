@@ -110,7 +110,7 @@ Open a "Soundness hole" issue (its template asks for each item):
 
 - `weir explore file` runs every `coin()` and scheduler path of a program (`--max-paths`, `--total-fuel` to go further, `--max-fuel` for longer paths); `weir run --unchecked` shows what a rejection protects.
 - The random program generator: `just gen <n> <start>` checks `n` generated programs from seed `start` and explores each accepted one under every monitor; failures are minimised into `target/generate-failures/`.
-- The program-mutation fuzzer: `just mutate <secs>` edits every accepted program of the corpus and examples with small AST operators and explores each mutant the checker accepts (`WEIR_MUT_SEED` for a fresh seed); findings are minimised into `target/mutate-failures/`.
+- The program-mutation fuzzer: `just mutate <secs>` edits every accepted program of the corpus and examples with small AST operators and explores each mutant the checker accepts (`WEIR_MUT_SEED` for a fresh seed); findings are minimised into `target/mutate-failures/`. `just mutate-carriers` and `just self-fuzz` put a local or a parameter of a refused case in a struct, an array or a `Buf`, against either checker.
 - AFL++ targets ([fuzz/README.md](fuzz/README.md)): `just fuzz <target>` with `full`, `io` or `kernel` (generator choice sequences), their `-accepted` forms, or `weir`/`w` (program text).
 - The native differential: `WEIR_NATIVE_N=<n> cargo test --release --test native generated_programs_differential` compiles generated programs and compares each with the interpreter.
 

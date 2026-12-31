@@ -1,0 +1,71 @@
+// surface-only R-spawn-parent-writes-under-a-lock-what-its-payload-points-to-surface ❌ R-Spawn: the parent locks a mutex that holds an `&mut`, and writes by it beside a task that reads the place: in the callback, in a callee, and in a closure handed on
+// The lock keeps the payload, not what an `&mut` in it leads to, from who reaches that by another way (R-Spawn clause 13, decision 17166).
+//~ ERROR R-Spawn @27
+//~ ERROR R-Spawn @43
+//~ ERROR R-Spawn @59
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope};
+struct P { v: Int }
+fn lk(m: &Mutex<&mut P>) with Lock {
+    m.with_lock(|y| {
+        y.v = 5
+    })
+}
+fn run<F: Fn()>(f: F) with F::E {
+    f()
+}
+fn here() -> Int with Lock, Alloc, Reactor, Sys, Threads {
+    let s = P { v: 0 };
+    let r = &mut s;
+    let m = mutex(r);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            with Scope(open()) {
+                fork(|| {
+                    let _y = s.v;
+                });
+                m.with_lock(|y| { y.v = 5 });
+            };
+        })
+    };
+    s.v
+}
+fn called() -> Int with Lock, Alloc, Reactor, Sys, Threads {
+    let s = P { v: 0 };
+    let r = &mut s;
+    let m = mutex(r);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            with Scope(open()) {
+                fork(|| {
+                    let _y = s.v;
+                });
+                lk(&m);
+            };
+        })
+    };
+    s.v
+}
+fn closure() -> Int with Lock, Alloc, Reactor, Sys, Threads {
+    let s = P { v: 0 };
+    let r = &mut s;
+    let m = mutex(r);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            with Scope(open()) {
+                fork(|| {
+                    let _y = s.v;
+                });
+                run(|| {
+                    m.with_lock(|y| {
+                        y.v = 5
+                    })
+                });
+            };
+        })
+    };
+    s.v
+}
+fn main() -> Int with Lock, Alloc, Reactor, Sys, Threads {
+    here() +% called() +% closure()
+}

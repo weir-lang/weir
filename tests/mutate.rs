@@ -4,7 +4,9 @@
 //! through an alias, a statement moved under a guard or into a spawned child, a widened type, a
 //! renamed binder. This harness applies such edits (`tests/mutator/`) to every program the
 //! repository has (`tests/corpus/{accept,reject}/*.w`, the ```weir blocks of docs/core-examples.md,
-//! `examples/core/*.w`, `tests/std/*.weir` elaborated with the std they load), prints each mutant with `weir::print`, and judges it: a mutant the checker
+//! `examples/core/*.w`, `tests/std/*.weir` elaborated with the std they load), prints each mutant with `weir::print`, and judges it. A case of
+//! `tests/surface/` first has a local or a parameter put in a carrier (`mutator::carry`), and is then judged as it stands or
+//! elaborated and edited on. A mutant the checker
 //! accepts must run every explored path without a monitor firing or an ill-formed construct,
 //! and neither the checker nor the interpreter may panic, overflow its stack or hang.
 //!
@@ -14,7 +16,8 @@
 //! `WORKER_RSS` after a mutant is replaced by a fresh one. Each finding class (seed,
 //! finding, last operator) is minimised once (delta debugging over items, statements, clauses
 //! and wrappers, keeping it accepted and failing the same way) into
-//! `target/mutate-failures/<seed>-<i>.w`, the mutant as generated in `<seed>-<i>.orig.w`.
+//! `target/mutate-failures/<seed>-<i>.w`, the mutant as generated in `<seed>-<i>.orig.w`, or
+//! `.orig.weir` of the surface, whose minimised program is what it elaborates to.
 //!
 //! Env: `WEIR_MUT_SEED` (default 1); `WEIR_MUT_N` mutants (default 1000, the debug smoke
 //! budget); `WEIR_MUT_SECS` wall clock instead (with `WEIR_MUT_N` too, whichever ends first);
@@ -22,7 +25,8 @@
 //! mutant (default 30); `WEIR_MUT_SHRINK_SECS` for all minimisation (default 60, 0 disables);
 //! `WEIR_MUT_SHRINK` judged candidates per finding (default 2000); `WEIR_MUT_ONLY` seeds whose
 //! name or text contains one of its comma-separated words; `WEIR_MUT_OPS` the comma-separated
-//! operators in play. `WEIR_MUT_REPLAY=<i>` prints mutant `i` and its verdict. The exit status
+//! operators in play (with `carry-local,carry-param` alone, most mutants are the surface's).
+//! `WEIR_MUT_REPLAY=<i>` prints mutant `i` and its verdict. The exit status
 //! is nonzero when anything was found.
 
 mod common;
@@ -51,6 +55,7 @@ use weir::Analysis;
 use weir::check::Index;
 use weir::conform::{Node, Walk};
 use weir::interp::{self, ExploreBudget, Limits, Monitor};
+use weir::package::FsLoader;
 use weir::por::Reduction;
 
 /// Paths explored per accepted mutant, and the fuel per path: mutants that loop must stay cheap.
@@ -65,6 +70,13 @@ const LIMITS: Limits = Limits {
 /// the seeds its mutants use instead of loading and elaborating every one again.
 const SEEDS_FILE: &str = "WEIR_MUT_SEEDS_FILE";
 
+/// Whether the sets that judge the same mutants every run, the smoke in every landing's gate and
+/// `just mutate-set` in `check`, have the carry operators too. At c2f3fab9ee one in 1,000 of their
+/// mutants is a finding. `true` the day an hour of carriers finds nothing in either checker (`just
+/// mutate-carriers 3600`, `just self-fuzz 3600`: the `carriers:` line); it costs the smoke 1.5 s more
+/// on 8 cores.
+const FIXED_SETS_CARRY: bool = false;
+
 struct SeedSet {
     seeds: Vec<Seed>,
     /// Indices of accepted programs, and of `tests/corpus/reject` cases: a reject case is a
@@ -72,6 +84,10 @@ struct SeedSet {
     /// into a child) may make it accepted and wrong.
     accepts: Vec<usize>,
     rejects: Vec<usize>,
+    /// The same of `tests/surface`, and the reject cases of both that stop when run unchecked: what a
+    /// carrier hides from the checker there, a run finds.
+    surface: [Vec<usize>; 2],
+    firing: [Vec<usize>; 2],
     /// Per seed, whether mutants may start from it (`usable`).
     usable: Vec<bool>,
     /// The operators in play.
@@ -86,15 +102,28 @@ impl SeedSet {
             Ok(list) => (list.split(','))
                 .map(|n| n.parse().unwrap_or_else(|e| panic!("WEIR_MUT_OPS: {e}")))
                 .collect(),
-            Err(_) => Op::ALL.to_vec(),
+            Err(_) => {
+                let carries = FIXED_SETS_CARRY || std::env::var_os("WEIR_MUT_SECS").is_some();
+                (Op::ALL.into_iter())
+                    .filter(|o| carries || !o.is_carry())
+                    .collect()
+            }
         };
-        let (rejects, accepts): (Vec<usize>, Vec<usize>) =
-            (0..seeds.len()).partition(|&i| seeds[i].reject);
+        let those = |surface: bool, reject: bool| {
+            let is = |&i: &usize| seeds[i].surface == surface && seeds[i].reject == reject;
+            (0..seeds.len()).filter(is).collect::<Vec<usize>>()
+        };
+        let firing = |mut of: Vec<usize>| {
+            of.retain(|&i| seeds[i].text.contains("UNCHECKED violation"));
+            of
+        };
         SeedSet {
+            firing: [firing(those(false, true)), firing(those(true, true))],
+            accepts: those(false, false),
+            rejects: those(false, true),
+            surface: [those(true, false), those(true, true)],
             usable,
             seeds,
-            accepts,
-            rejects,
             ops,
         }
     }
@@ -104,9 +133,13 @@ impl SeedSet {
     fn load(run_seed: u64, mutants: Option<Range<u64>>) -> SeedSet {
         let only = std::env::var("WEIR_MUT_ONLY").ok();
         let pats: Option<Vec<&str>> = only.as_deref().map(|o| o.split(',').collect());
-        let seeds = mutator::load_seeds(|name, text| {
+        let keep = |name: &str, text: &str| {
             (pats.as_ref()).is_none_or(|ps| ps.iter().any(|p| name.contains(p) || text.contains(p)))
-        });
+        };
+        let mut seeds = mutator::load_seeds(keep);
+        if (SeedSet::new(Vec::new(), Vec::new()).ops.iter()).any(|o| o.is_carry()) {
+            seeds.extend(mutator::load_surface_seeds(keep));
+        }
         assert!(
             pats.is_none() || !seeds.is_empty(),
             "WEIR_MUT_ONLY matches no seed"
@@ -125,7 +158,7 @@ impl SeedSet {
         let usable = |s: usize| {
             *judged[s].get_or_init(|| {
                 let seed = &self.seeds[s];
-                seed.reject || matches!(judge(&seed.text), Verdict::Clean)
+                seed.reject || matches!(judge(&seed.text, seed.surface), Verdict::Clean)
             })
         };
         match mutants {
@@ -143,22 +176,35 @@ impl SeedSet {
             .collect()
     }
 
-    /// A seed for one mutant: a quarter of them start from a reject case.
+    /// A seed for one mutant: a quarter of them start from a reject case. One in five is a surface
+    /// case. Where only carry operators are in play, three in four are, and nine in ten start from a
+    /// reject case that stops when run.
     fn pick(&self, rng: &mut Rng) -> usize {
-        let from = if self.accepts.is_empty() || (!self.rejects.is_empty() && rng.chance(25)) {
-            &self.rejects
+        let carries = self.ops.iter().all(|o| o.is_carry());
+        let share = if carries { 75 } else { 20 };
+        let surface = !self.surface[1].is_empty() && rng.chance(share);
+        let (accepts, rejects) = if surface {
+            (&self.surface[0], &self.surface[1])
         } else {
-            &self.accepts
+            (&self.accepts, &self.rejects)
         };
-        from[rng.below(from.len())]
+        let from = if (carries || surface) && rng.chance(90) {
+            &self.firing[usize::from(surface)]
+        } else if rng.chance(25) {
+            rejects
+        } else {
+            accepts
+        };
+        (rng.pick(from).copied()).unwrap_or_else(|| rng.below(self.seeds.len()))
     }
 
-    /// Each seed as a `<reject> <usable> <text bytes> <name>` line followed by its text.
+    /// Each seed as a `<reject> <surface> <usable> <text bytes> <name>` line followed by its text.
     fn write(&self, path: &Path) {
         let mut out = String::new();
         for (s, &u) in self.seeds.iter().zip(&self.usable) {
-            let (r, u) = (u8::from(s.reject), u8::from(u));
-            out.push_str(&format!("{r} {u} {} {}\n{}", s.text.len(), s.name, s.text));
+            let (r, f, u) = (u8::from(s.reject), u8::from(s.surface), u8::from(u));
+            let head = format!("{r} {f} {u} {} {}\n", s.text.len(), s.name);
+            out.push_str(&(head + &s.text));
         }
         std::fs::write(path, out).expect("write the workers' seeds");
     }
@@ -168,13 +214,18 @@ impl SeedSet {
         let all = std::fs::read_to_string(path).expect("read the parent's seeds");
         let (mut rest, mut seeds, mut usable) = (all.as_str(), Vec::new(), Vec::new());
         while let Some((head, tail)) = rest.split_once('\n') {
-            let mut f = head.splitn(4, ' ');
+            let mut f = head.splitn(5, ' ');
             let mut flag = || f.next().expect("seed header") == "1";
-            let (reject, u) = (flag(), flag());
+            let (reject, surface, u) = (flag(), flag(), flag());
             let len: usize = f.next().and_then(|n| n.parse().ok()).expect("seed length");
             let name = f.next().expect("seed name");
             let (text, after) = tail.split_at(len);
-            seeds.push(Seed::new(name.to_string(), text.to_string(), reject));
+            seeds.push(Seed::new(
+                name.to_string(),
+                text.to_string(),
+                reject,
+                surface,
+            ));
             usable.push(u);
             rest = after;
         }
@@ -188,6 +239,8 @@ struct Mutant {
     seed: usize,
     ops: Vec<Applied>,
     text: String,
+    /// The text is a surface program.
+    surface: bool,
 }
 
 /// The generator of mutant `i` of run `run_seed`.
@@ -200,15 +253,34 @@ fn start(seeds: &SeedSet, rng: &mut Rng, usable: impl Fn(usize) -> bool) -> Opti
     (0..32).map(|_| seeds.pick(rng)).find(|&s| usable(s))
 }
 
-/// Mutant `i` of run `seed`: a usable seed program and a chain of one to four operators.
+/// Mutant `i` of run `seed`: a usable seed program and a chain of one to four operators. Of a surface
+/// seed the carry operators edit the text, and a quarter are then elaborated and edited on.
 fn mutant(seeds: &SeedSet, run_seed: u64, i: u64) -> Option<Mutant> {
     let mut rng = mutant_rng(run_seed, i);
     let s = start(seeds, &mut rng, |s| seeds.usable[s])?;
-    let mut p = seeds.seeds[s].parsed().prog.clone();
+    let seed = &seeds.seeds[s];
+    let mut carried = Vec::new();
+    let mut p = if seed.surface {
+        let mut text = seed.text.clone();
+        carried = mutator::carry_surface(&mut text, &mut rng, &seeds.ops);
+        if !carried.is_empty() && !rng.chance(25) {
+            return Some(Mutant {
+                seed: s,
+                ops: carried,
+                text,
+                surface: true,
+            });
+        }
+        let core = mutator::elaborated(&text)?;
+        weir::Analysis::new("seed.w", &core).into_program().ok()?
+    } else {
+        seed.parsed().prog.clone()
+    };
     let len =
         1 + usize::from(rng.chance(50)) + usize::from(rng.chance(25)) + usize::from(rng.chance(10));
     let mut m = Mut::new(rng, &seeds.seeds);
-    let ops = mutator::mutate(&mut p, &mut m, len, &seeds.ops);
+    let mut ops = carried;
+    ops.extend(mutator::mutate(&mut p, &mut m, len, &seeds.ops));
     if ops.is_empty() {
         return None;
     }
@@ -216,6 +288,7 @@ fn mutant(seeds: &SeedSet, run_seed: u64, i: u64) -> Option<Mutant> {
         seed: s,
         ops,
         text: weir::print::program(&p),
+        surface: false,
     })
 }
 
@@ -387,8 +460,10 @@ impl FromStr for Status {
 }
 
 enum Verdict {
-    Unparsed,
-    Rejected,
+    /// No program, for this rule of the parser's or the elaborator's.
+    Unparsed(String),
+    /// Refused, first for this rule.
+    Rejected(String),
     /// Accepted, and every explored path ended in an outcome or ran out of fuel.
     Clean,
     Finding {
@@ -400,21 +475,23 @@ enum Verdict {
 impl Verdict {
     fn status(&self) -> Status {
         match self {
-            Verdict::Unparsed => Status::Unparsed,
-            Verdict::Rejected => Status::Rejected,
+            Verdict::Unparsed(_) => Status::Unparsed,
+            Verdict::Rejected(_) => Status::Rejected,
             Verdict::Clean => Status::Clean,
             Verdict::Finding { kind, .. } => Status::Found(kind.clone()),
         }
     }
 }
 
-/// `src` analysed; a panic doing so is the checker's.
-fn analyse(src: &str) -> Result<Analysis, Failure> {
-    caught(|| Analysis::new("mutant.w", src)).map_err(Failure::CheckerPanic)
+/// `src`, of Core W or of the `surface`, analysed; a panic doing so is the checker's.
+fn analyse(src: &str, surface: bool) -> Result<Analysis, Failure> {
+    let path = if surface { "mutant.weir" } else { "mutant.w" };
+    caught(|| Analysis::load(path, src, &FsLoader, Default::default()))
+        .map_err(Failure::CheckerPanic)
 }
 
-fn judge(src: &str) -> Verdict {
-    match analyse(src) {
+fn judge(src: &str, surface: bool) -> Verdict {
+    match analyse(src, surface) {
         Ok(an) => judge_in(&an),
         Err(f) => Verdict::Finding {
             kind: Kind::of(&f),
@@ -441,8 +518,11 @@ fn judge_in(an: &Analysis) -> Verdict {
         detail,
     };
     match check_explore(an, explore) {
-        Err(_) => Verdict::Unparsed,
-        Ok(Oracle::Rejected(_)) => Verdict::Rejected,
+        Err(weir::Failure::Parse(_)) => Verdict::Unparsed("W-Parse".to_string()),
+        Err(weir::Failure::Surface(es)) => {
+            Verdict::Unparsed(es.first().map_or(String::new(), |e| e.rule.to_string()))
+        }
+        Ok(Oracle::Rejected(r)) => Verdict::Rejected(r.diags[0].rule.to_string()),
         Ok(Oracle::Explored(_)) => Verdict::Clean,
         Ok(Oracle::Unsound(f)) => finding(&f, f.to_string()),
         Ok(Oracle::Stopped {
@@ -465,7 +545,8 @@ fn fail_dir() -> PathBuf {
     d
 }
 
-/// Writes `<seed>-<i>.w` (minimised) and `<seed>-<i>.orig.w`; returns the minimised path.
+/// Writes `<seed>-<i>.w` (minimised) and `<seed>-<i>.orig.w`, or `.orig.weir`; returns the minimised
+/// path.
 fn write_finding(f: &Found, run_seed: u64, orig: &str, min: &str) -> PathBuf {
     let header = format!(
         "// mutate: {} on {} by {} (mutant {}, WEIR_MUT_SEED={run_seed})\n// {}\n",
@@ -477,8 +558,9 @@ fn write_finding(f: &Found, run_seed: u64, orig: &str, min: &str) -> PathBuf {
     );
     let dir = fail_dir();
     let base = format!("{}-{}", f.seed, f.i);
+    let ext = if f.surface { "weir" } else { "w" };
     std::fs::write(
-        dir.join(format!("{base}.orig.w")),
+        dir.join(format!("{base}.orig.{ext}")),
         format!("{header}{orig}"),
     )
     .expect("write");
@@ -522,6 +604,15 @@ struct Found {
     detail: String,
     /// The mutant's text, for findings that killed the worker.
     text: Option<String>,
+    /// The mutant is a surface program.
+    surface: bool,
+}
+
+/// What a finding on `text` is minimised from: Core W, that of a surface program where it `fails` too.
+fn to_shrink(text: &str, surface: bool, fails: &mut dyn FnMut(&str) -> bool) -> String {
+    let core = surface.then(|| mutator::elaborated(text)).flatten();
+    core.filter(|c| fails(c))
+        .unwrap_or_else(|| text.to_string())
 }
 
 /// One worker process: reads `m <i>` (judge mutant `i`) and `s <i> <budget> <secs>`
@@ -556,12 +647,15 @@ fn worker(run_seed: u64) {
         let ops = chain(&m.ops);
         match cmd {
             "m" => {
-                _ = writeln!(out, "g\t{i}\t{name}\t{ops}\t{}", esc(&m.text));
+                let of = if m.surface { "weir" } else { "w" };
+                _ = writeln!(out, "g\t{i}\t{name}\t{ops}\t{of}\t{}", esc(&m.text));
                 _ = out.flush();
-                let v = judge(&m.text);
+                let v = judge(&m.text, m.surface);
                 let detail = match &v {
-                    Verdict::Finding { detail, .. } => detail.as_str(),
-                    Verdict::Unparsed | Verdict::Rejected | Verdict::Clean => "",
+                    Verdict::Finding { detail: s, .. }
+                    | Verdict::Unparsed(s)
+                    | Verdict::Rejected(s) => s.as_str(),
+                    Verdict::Clean => "",
                 };
                 let status = v.status();
                 _ = writeln!(out, "r\t{i}\t{status}\t{name}\t{ops}\t{}", esc(detail));
@@ -569,7 +663,7 @@ fn worker(run_seed: u64) {
             "s" => {
                 let budget: usize = words.next().and_then(|w| w.parse().ok()).unwrap_or(2000);
                 let secs: u64 = words.next().and_then(|w| w.parse().ok()).unwrap_or(30);
-                let Verdict::Finding { kind, detail } = judge(&m.text) else {
+                let Verdict::Finding { kind, detail } = judge(&m.text, m.surface) else {
                     _ = writeln!(out, "s\t{i}\t");
                     continue;
                 };
@@ -580,15 +674,13 @@ fn worker(run_seed: u64) {
                     kind: kind.clone(),
                     detail,
                     text: None,
+                    surface: m.surface,
                 };
                 write_finding(&f, run_seed, &m.text, &m.text);
                 let deadline = Instant::now() + Duration::from_secs(secs);
-                let (min, _) = mutator::minimise(
-                    &m.text,
-                    budget,
-                    deadline,
-                    &mut |t| matches!(judge(t), Verdict::Finding { kind: k, .. } if k == kind),
-                );
+                let mut fails = |t: &str| matches!(judge(t, false), Verdict::Finding { kind: k, .. } if k == kind);
+                let from = to_shrink(&m.text, m.surface, &mut fails);
+                let (min, _) = mutator::minimise(&from, budget, deadline, &mut fails);
                 let path = write_finding(&f, run_seed, &m.text, &min);
                 _ = writeln!(out, "s\t{i}\t{}", path.display());
             }
@@ -601,7 +693,7 @@ fn worker(run_seed: u64) {
 /// `WEIR_MUT_ONE=<file>`: judge one program and exit (the crash minimiser's probe, which reads
 /// only how the process ends).
 fn one(path: &str) {
-    judge(&std::fs::read_to_string(path).expect("read"));
+    judge(&std::fs::read_to_string(path).expect("read"), false);
 }
 
 /// How far past its timeout, in wall time, a mutant whose worker has used less CPU than the
@@ -716,6 +808,8 @@ struct Rec {
     detail: String,
     /// The mutant, kept for findings.
     text: Option<String>,
+    /// The mutant is a surface program.
+    surface: bool,
     /// Wall time to judge it.
     secs: f64,
     /// CPU time the worker spent on it, where procfs tells (`Proc::cpu`).
@@ -760,25 +854,28 @@ fn drive(
         let cpu_began = p.cpu();
         let used = |p: &Proc| (cpu_began.zip(p.cpu())).map(|(a, b)| b.saturating_sub(a));
         let mut deadline = began + timeout;
-        let mut made: Option<(String, Vec<Applied>, String)> = None;
+        let mut made: Option<(String, Vec<Applied>, String, bool)> = None;
         let rec = loop {
             match reply(&p, deadline) {
                 Reply::Line(l) => {
                     let f: Vec<&str> = l.splitn(6, '\t').collect();
                     match f.as_slice() {
-                        ["g", _, seed, o, text] => {
-                            made = Some((seed.to_string(), parse_chain(o), unesc(text)));
+                        ["g", _, seed, o, of, text] => {
+                            let of = *of == "weir";
+                            made = Some((seed.to_string(), parse_chain(o), unesc(text), of));
                         }
                         ["r", _, status, seed, o, detail] => {
                             let status: Status = status.parse().expect("worker status");
                             let found = matches!(status, Status::Found(_));
+                            let made = made.take();
                             break Rec {
+                                surface: made.as_ref().is_some_and(|m| m.3),
                                 i: i as u64,
                                 status,
                                 seed: seed.to_string(),
                                 ops: parse_chain(o),
                                 detail: unesc(detail),
-                                text: made.take().filter(|_| found).map(|m| m.2),
+                                text: made.filter(|_| found).map(|m| m.2),
                                 secs: began.elapsed().as_secs_f64(),
                                 cpu: used(&p).map(|d| d.as_secs_f64()),
                             };
@@ -804,7 +901,7 @@ fn drive(
                     let cpu = used(&p).map(|d| d.as_secs_f64());
                     let old = std::mem::replace(&mut p, spawn_worker(run_seed, seeds));
                     let err = old.kill();
-                    let (seed, ops, text) = made.take().unwrap_or_default();
+                    let (seed, ops, text, surface) = made.take().unwrap_or_default();
                     break Rec {
                         i: i as u64,
                         status: Status::Found(what),
@@ -812,6 +909,7 @@ fn drive(
                         ops,
                         detail: err,
                         text: Some(text),
+                        surface,
                         secs: began.elapsed().as_secs_f64(),
                         cpu,
                     };
@@ -849,7 +947,8 @@ fn minimise_crash(
             Err(e) => panic!("spawn probe: {e}"),
         }
     };
-    let (min, _) = mutator::minimise(&text, budget, deadline, &mut dies);
+    let from = to_shrink(&text, f.surface, &mut dies);
+    let (min, _) = mutator::minimise(&from, budget, deadline, &mut dies);
     _ = std::fs::remove_file(&probe);
     write_finding(f, run_seed, &text, &min)
 }
@@ -944,7 +1043,7 @@ fn main() -> ExitCode {
                 chain(&m.ops),
                 m.text
             );
-            let an = match analyse(&m.text) {
+            let an = match analyse(&m.text, m.surface) {
                 Ok(an) => an,
                 Err(f) => {
                     println!("{}: {f}", Kind::of(&f));
@@ -952,8 +1051,8 @@ fn main() -> ExitCode {
                 }
             };
             match judge_in(&an) {
-                Verdict::Unparsed => println!("unparsed"),
-                Verdict::Rejected => {
+                Verdict::Unparsed(rule) => println!("unparsed: {rule}"),
+                Verdict::Rejected(_) => {
                     let sm = an.sources();
                     for d in &an.report().expect("parses").diags {
                         println!("{}", sm.show(d));
@@ -997,12 +1096,16 @@ fn main() -> ExitCode {
     // Tallies.
     let mut by_op: BTreeMap<Op, (usize, usize, usize)> = BTreeMap::new();
     let mut by_kind: BTreeMap<Kind, usize> = BTreeMap::new();
+    let mut by_rule: BTreeMap<&str, usize> = BTreeMap::new();
     let (mut accepted, mut unparsed, mut harness) = (0, 0, 0);
     let mut found: Vec<Found> = Vec::new();
     for r in &recs {
         let acc = r.status.accepted();
         accepted += usize::from(acc);
         unparsed += usize::from(r.status == Status::Unparsed);
+        if matches!(r.status, Status::Unparsed | Status::Rejected) {
+            *by_rule.entry(&r.detail).or_default() += 1;
+        }
         if r.status == Status::Harness {
             harness += 1;
             println!("harness error on mutant {}: {}", r.i, r.detail);
@@ -1023,6 +1126,7 @@ fn main() -> ExitCode {
                 kind: kind.clone(),
                 detail: r.detail.clone(),
                 text: r.text.clone(),
+                surface: r.surface,
             });
         }
     }
@@ -1096,6 +1200,15 @@ fn main() -> ExitCode {
             f.detail.lines().next().unwrap_or("")
         );
     }
+    // The measure of how near either checker is to no holes, one line to compare days by
+    // (selfhost/fuzz.weir prints the same): mutants, findings, and their classes by seed and monitor.
+    if by_op.keys().all(|o| o.is_carry()) {
+        let kinds: BTreeSet<(&str, &Kind)> = classes
+            .keys()
+            .map(|(seed, kind, _)| (seed.as_str(), kind))
+            .collect();
+        println!("carriers: {}, {}, {}", recs.len(), found.len(), kinds.len());
+    }
     let yields: Vec<String> = by_op
         .iter()
         .map(|(op, (applied, acc, fd))| {
@@ -1119,6 +1232,10 @@ fn main() -> ExitCode {
         "mutate: per-operator yield (accepted/applied): {}",
         yields.join(", ")
     );
+    let mut rules: Vec<(&str, usize)> = by_rule.into_iter().collect();
+    rules.sort_by_key(|&(r, n)| (std::cmp::Reverse(n), r));
+    let rules: Vec<String> = rules.iter().map(|(r, n)| format!("{r} {n}")).collect();
+    println!("mutate: rejected by: {}", rules.join(", "));
     if !kinds.is_empty() {
         println!("mutate: findings by monitor: {}", kinds.join(", "));
     }
@@ -1151,7 +1268,8 @@ fn main() -> ExitCode {
                 f.i,
                 f.text.as_deref().unwrap_or("")
             );
-            std::fs::write(dir.join(format!("{}-{}.w", f.seed, f.i)), text).expect("write");
+            let ext = if f.surface { "weir" } else { "w" };
+            std::fs::write(dir.join(format!("{}-{}.{ext}", f.seed, f.i)), text).expect("write");
         }
     }
     _ = std::fs::remove_file(seeds);

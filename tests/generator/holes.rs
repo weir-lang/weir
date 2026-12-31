@@ -463,6 +463,8 @@ holes! { |o, d|
     value_holds_both 30 [Loan] (o);
     callee_tells 30 [Loan, Store] (o);
     getter_past_row 30 [Loan] (o);
+    element_leads_on 30 [Loan] (o);
+    lock_payload_mut 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
     lent_past_name 30 [Loan] (o);
@@ -18205,6 +18207,82 @@ impl<S: Source> Gen<S> {
             "fn {name}() -> Int {{ let c = [1]; let q = slice_sub_mut<Int>(array_view_mut(&mut c), 0usize, 1usize); let v = [{row} {{ {made} }}]; let g = {grid} {{ rows: slice_sub_mut<{row}>(array_view_mut(&mut v), 0usize, 1usize) }}; if 0usize < g.rows.len {{ let r = slice_ref<{row}>(&*g.rows, 0usize); if 0usize < (*r).cells.len {{ let a = slice_ref<Int>(&*(*r).cells, 0usize); {write} }} else {{ 0 }} }} else {{ 0 }} }}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17131 (R-Loan clause 15, R-Store clause 4): a range of a slice whose elements
+    /// hold `&mut`s is handed on, and the callee writes through one, keeps what one leads to, or
+    /// stores past one in a struct; then what it reached is written or read: R-Loan; unchecked,
+    /// frozen-referent. The twin, one draw in three, has a callee that only reads: accepted,
+    /// quiet.
+    fn element_leads_on(&mut self, out: &mut Vec<String>) {
+        let [w, f, name] = ["ElW", "el_f", "element_leads_on"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let (callee, body) = match self.rng.below(3) {
+            0 => {
+                let put = if twin { "let k = **e; ()" } else { "**e = 9" };
+                (
+                    format!(
+                        "fn {f}(v: &mut Slice &mut Int) -> Unit {{ if 0usize < v.len {{ let e = slice_ref_mut<&mut Int>(v, 0usize); {put} }} else {{ () }} }}"
+                    ),
+                    format!(
+                        "let a = [&mut n]; let q = slice_sub_mut<&mut Int>(array_view_mut(&mut a), 0usize, 1usize); let r = {{ if 0usize < q.len {{ let e = slice_ref<&mut Int>(&*q, 0usize); &**e }} else {{ return 0 }} }}; {f}(&mut *q); *r"
+                    ),
+                )
+            }
+            1 => {
+                let put = if twin { "let k = **e; ()" } else { "*o = &**e" };
+                (
+                    format!(
+                        "fn {f}(o: &mut &Int, v: &Slice &mut Int) -> Unit {{ if 0usize < v.len {{ let e = slice_ref<&mut Int>(v, 0usize); {put} }} else {{ () }} }}"
+                    ),
+                    format!(
+                        "let a = [&mut n]; let r = &c; {f}(&mut r, slice_sub<&mut Int>(array_view(&a), 0usize, 1usize)); n = 22; *r"
+                    ),
+                )
+            }
+            _ => {
+                self.items
+                    .push(format!("struct {w}: forget {{ t: &mut &Int, k: Int }}"));
+                let put = if twin { "let k = *v; ()" } else { "*q.t = v" };
+                (
+                    format!("fn {f}(q: {w}, v: &Int) -> Unit {{ {put} }}"),
+                    format!(
+                        "let p = &c; let a = [&mut p]; let q = slice_sub_mut<&mut &Int>(array_view_mut(&mut a), 0usize, 1usize); if 0usize < q.len {{ let e = slice_ref_mut<&mut &Int>(q, 0usize); {f}({w} {{ t: &mut **e, k: 1 }}, &n) }} else {{ () }}; n = 22; *p"
+                    ),
+                )
+            }
+        };
+        self.items.push(callee);
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let c = 1; let n = 2; {body} }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17135 (R-Store clause 9): a lock's callback stores a borrow of `n` through the
+    /// `&mut` the payload is, or holds beside a number; then `n` is written and `r` read: R-Loan;
+    /// unchecked, frozen-referent. The twin, one draw in three, stores one of `c`: accepted,
+    /// quiet.
+    fn lock_payload_mut(&mut self, out: &mut Vec<String>) {
+        let Some(lk) = self.root_cap(CapK::Lock) else {
+            return;
+        };
+        let [g, name] = ["LpG", "lock_payload_mut"].map(|n| self.fresh(n));
+        let from = if self.rng.below(3) == 0 { "c" } else { "n" };
+        let (payload, made, at) = match self.rng.below(2) {
+            0 => ("&mut &Int".to_string(), "&mut r".to_string(), "**q"),
+            _ => {
+                self.items
+                    .push(format!("struct {g}: forget {{ m: &mut &Int, k: Int }}"));
+                (g.clone(), format!("{g} {{ m: &mut r, k: 1 }}"), "*(*q).m")
+            }
+        };
+        self.items.push(format!(
+            "fn {name}[lk: Lock]() -> Int {{ let c = 1; let n = 2; let r = &c; {{ let m = mutex<{payload}>({made}); lk.with_lock(&m, |q: &mut {payload}| -> Unit {{ {at} = &{from} }}) }}; n = 22; *r }}"
+        ));
+        let call = Val::int(format!("{name}[{lk}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

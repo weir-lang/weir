@@ -28,7 +28,7 @@ struct Holds {
 // What alone may borrow of a value of `t`, or of what that lends.
 pub fn only(cx: &mut Cx, t: TyId) -> Option<Only> with Alloc, Panic {
     let t = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { t };
-    let h = holds(cx, t);
+    let h = holds(cx, t, false);
     if h.borrows { return None };
     if !h.boxes {
         let (first, others) = h.params.split_first()?;
@@ -43,7 +43,7 @@ pub fn only(cx: &mut Cx, t: TyId) -> Option<Only> with Alloc, Panic {
     let names: Buf<Name> = Buf::new();
     for f in fs { names.push(f.name) };
     for &u in &us, &n in &names {
-        let h = holds(cx, u);
+        let h = holds(cx, u, false);
         if h.boxes { return Some(Only::Boxes(Some((d, n)))) }
     };
     Some(Only::Boxes(None))
@@ -51,17 +51,23 @@ pub fn only(cx: &mut Cx, t: TyId) -> Option<Only> with Alloc, Panic {
 
 // Whether a value of `t` may borrow, whatever its type parameters stand for.
 pub fn borrows(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    let Holds { boxes, borrows, .. } = holds(cx, t);
+    let Holds { boxes, borrows, .. } = holds(cx, t, false);
     boxes || borrows
 }
 
 // The type parameters by whose values one of `t` may borrow.
 pub fn params(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
-    let Holds { params, .. } = holds(cx, t);
+    let Holds { params, .. } = holds(cx, t, false);
     params
 }
 
-fn holds(cx: &mut Cx, t: TyId) -> Holds with Alloc, Panic {
+// The type parameters whose values lie in one of `t` or where its borrows lead.
+pub fn led_params(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
+    let Holds { params, .. } = holds(cx, t, true);
+    params
+}
+
+fn holds(cx: &mut Cx, t: TyId, past: Bool) -> Holds with Alloc, Panic {
     let out = Holds { params: Buf::new(), boxes: false, borrows: false };
     let left: Buf<TyId> = Buf::new();
     let met: HashSet<TyId> = HashSet::new();
@@ -70,7 +76,11 @@ fn holds(cx: &mut Cx, t: TyId) -> Holds with Alloc, Panic {
         match cx.ty(t) {
             Boxed(_, u) | Ref(_, u) | Ptr(_, u) | Slice(u) | Gen(_, u) => left.push(u),
             Rc(_, _, u) | Mutex(u) | Array(_, u) => left.push(u),
-            Borrow(_, _) | Owner(_, _, _) | Slots(_, _) | NewSlots | Fn(_) => out.borrows = true,
+            Borrow(_, u) => {
+                out.borrows = true;
+                if past { left.push(u) }
+            },
+            Owner(_, _, _) | Slots(_, _) | NewSlots | Fn(_) => out.borrows = true,
             Dyn(_, _, marked, _) => out.boxes |= marked,
             Param(p) => if !cx.prog.tparam(p).owned && !out.params.contains(&p) {
                 out.params.push(p)

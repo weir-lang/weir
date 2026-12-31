@@ -634,7 +634,7 @@ impl Checker<'_> {
         // another there was taken through being that one's origin alone (`q = &mut *(*x).r`
         // reaches no `*x`).
         let behind = |from: BTreeSet<usize>| {
-            let mut reached = self.mut_reach(ctx, flow, from.clone(), Grain::Nodes);
+            let mut reached = self.mut_reach(ctx, flow, from.clone());
             let lent: BTreeSet<usize> = (reached.iter())
                 .flat_map(|&x| {
                     let own = Vec::from_iter(taken(flow.origins(x)));
@@ -1497,9 +1497,16 @@ impl Checker<'_> {
         let l = ctx.locals.len();
         ctx.locals
             .push(LocalInfo::node(what.clone(), LocalKind::Loan, ctx.level));
+        let base = BTreeSet::from([e]);
+        // A shared one freezes what the `&mut`s its elements hold point to, as of any place
+        // (clause 14).
+        let behind = match excl {
+            true => BTreeSet::new(),
+            false => self.behind_mut(ctx, flow, &base),
+        };
         let lp = LoanPlace {
-            base: BTreeSet::from([e]),
-            behind: BTreeSet::new(),
+            base,
+            behind,
             path: Vec::new(),
             depth: None,
             may: ctx.given_whole(&via),
@@ -1946,7 +1953,7 @@ impl Checker<'_> {
         base: &BTreeSet<usize>,
     ) -> BTreeSet<usize> {
         let storage = |x: usize| !ctx.loan_marker(x) && ctx.locals[x].kind != LocalKind::Frame;
-        let reached = self.mut_reach(ctx, flow, base.clone(), Grain::Nodes);
+        let reached = self.mut_reach(ctx, flow, base.clone());
         (reached.into_iter())
             .filter(|&x| !base.contains(&x) && storage(x))
             .collect()
