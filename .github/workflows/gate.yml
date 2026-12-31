@@ -62,7 +62,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - id: plan
         run: |
-          echo "matrix=$(python3 scripts/gate_shards.py plan 13 5)" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(python3 scripts/gate_shards.py plan 12)" >> "$GITHUB_OUTPUT"
           echo "base=$(git merge-base HEAD origin/master)" >> "$GITHUB_OUTPUT"
       - run: cargo test --locked --profile gate --no-run
       - name: the suites of selfhost/, and the programs they share
@@ -99,17 +99,20 @@ jobs:
       - name: Toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: ./.github/actions/clang
+      # The image has a `clang` of its own, 18, and some cases stand for a user's, found on PATH.
+      - name: The clang on PATH is that one
+        run: mkdir -p ~/clang && ln -s "$(command -v "$WEIR_CLANG")" ~/clang/clang && echo ~/clang >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v8
         with:
           name: built
           path: /tmp
-      - name: Unpack, every source older than the build
+      - name: Unpack, every source and directory older than the build
         run: |
-          git ls-files -z | xargs -0 touch -h -d 2020-01-01
+          find . -path ./.git -prune -o -exec touch -h -d 2020-01-01 {} +
           tar --zstd -xf /tmp/built.tar.zst && rm /tmp/built.tar.zst
       - run: .github/monitor.sh python3 scripts/gate_shards.py run ${{ matrix.part.suites }}
 
-  # What a landing blesses it holds the branch to: a file that moves fails it.
+  # What a landing blesses it holds the branch to: a file that moves fails it, and the run keeps the patch.
   blessed:
     name: the generated files are the tree's
     runs-on: ubuntu-24.04
@@ -124,4 +127,12 @@ jobs:
           tool: just
       - uses: Swatinem/rust-cache@v2
       - run: .github/monitor.sh just rebless --but-model
-      - run: git diff --stat --exit-code
+      # What moved, to be applied with `git apply` in place of a blessing on one's own machine.
+      - run: git add -A && git diff --cached --binary > /tmp/blessed.patch && git diff --cached --stat --exit-code
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() }}
+        with:
+          name: blessed
+          path: /tmp/blessed.patch
+          retention-days: 7
+          if-no-files-found: ignore
