@@ -3,10 +3,10 @@
 // two-way algorithm from the front and from the back, and matches placed at every offset around the
 // 32 and 128 starts it tests at once. Then each of a sample of scalars, as its UTF-8 encoding.
 use std::buf::{Buf};
-use std::bytes::{Finder, find, rfind};
+use std::bytes::{Finder, find, rfind, split_str};
 use std::rand::{Xoshiro};
 use std::string::{println};
-use std::test::{assert_eq};
+use std::test::{assert, assert_eq};
 
 // The first and the last place of `p`, not empty, in `b`.
 fn places(b: &[u8], p: &[u8]) -> (Option<usize>, Option<usize>) with Panic {
@@ -155,6 +155,35 @@ fn past_decoys() with Alloc, Panic {
             assert_eq(find(&b, p), Some(at));
             b[at + 3] = b'?';
             assert_eq(find(&b, p), None)
+        }
+    }
+}
+
+// `split_str` tests 64 starts in place, the last of them by a window that begins before the rest:
+// one separator at each place of a text around those lengths, after one that ended a field.
+#[test]
+fn fields() with Alloc, Panic {
+    for sep in [&b", "[..], b",;-", b",,,,,,,,,"] {
+        let m = sep.len();
+        for n in [2usize, 15, 17, 34, 70] {
+            for at in (0..n).iter().step_by(if n < 18 { 1 } else { 5 }) {
+                let b: Buf<u8> = Buf::new();
+                b.push(b'x');
+                b.extend_from_slice(sep);
+                b.resize(b.len() + n, b'.');
+                // Whole, or cut short by the end of the text: then no separator.
+                for i in 0..m { if at + i < n { b[1 + m + at + i] = sep[i] } };
+                let rest = &b[1 + m..];
+                let it = split_str(&b, sep);
+                assert_eq(it.next(), Some(b"x"));
+                if at + m <= n {
+                    assert_eq(it.next(), Some(&rest[..at]));
+                    assert_eq(it.next(), Some(&rest[at + m..]))
+                } else {
+                    assert_eq(it.next(), Some(rest))
+                };
+                assert(it.next().is_none(), "no field after the last")
+            }
         }
     }
 }

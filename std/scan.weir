@@ -374,38 +374,53 @@ const NEAR: usize = 2;
 // view's last block shifted to start at `i`: no copy of a tail. A view under 64 bytes is one
 // tail block.
 fn search<N: Needle>(b: &[u8], from: usize, nd: &N) -> usize with Isa {
-    let n = b.len();
-    let i = from;
-    if n < 64 {
-        let m = nd.hits(&Block::tail_here(b, i, 0));
-        return if m != 0 { first(i, m) } else { n }
-    };
-    let k: usize = 0;
-    while k < NEAR && i <= n - 64 {
-        let m = nd.hits(&Block::load(b, i));
-        if m != 0 { return first(i, m) };
-        i += 64;
-        k +%= 1;
-    }
-    if k == NEAR { i -%= (i -% b.align_offset(32)) & 31 };
-    if 128 <= n {
-        while i <= n - 128 {
-            if round(b, i, nd) { break };
-            i += 128;
+    Block::search_here(b, from, nd)
+}
+
+impl Block {
+    // `search`, its code in the caller.
+    #[inline(always)]
+    fn search_here<N: Needle>(b: &[u8], from: usize, nd: &N) -> usize with Isa {
+        let n = b.len();
+        let i = from;
+        if n < 64 {
+            let m = nd.hits(&Block::tail_here(b, i, 0));
+            return if m != 0 { first(i, m) } else { n }
+        };
+        let k: usize = 0;
+        while k < NEAR && i <= n - 64 {
+            let m = nd.hits(&Block::load(b, i));
+            if m != 0 { return first(i, m) };
+            i += 64;
+            k +%= 1;
         }
-    };
-    while i <= n - 64 {
-        let m = nd.hits(&Block::load(b, i));
-        if m != 0 { return first(i, m) };
-        i += 64;
+        if k == NEAR { i -%= (i -% b.align_offset(32)) & 31 };
+        if 128 <= n {
+            while i <= n - 128 {
+                if round(b, i, nd) { break };
+                i += 128;
+            }
+        };
+        while i <= n - 64 {
+            let m = nd.hits(&Block::load(b, i));
+            if m != 0 { return first(i, m) };
+            i += 64;
+        }
+        if i < n {
+            let j = n - 64;
+            let s = (i -% j).wrap::<u64>();
+            let m = if s < 64 { nd.hits(&Block::load(b, j)) >> s } else { 0 };
+            if m != 0 { return first(i, m) };
+        };
+        n
     }
-    if i < n {
-        let j = n - 64;
-        let s = (i -% j).wrap::<u64>();
-        let m = if s < 64 { nd.hits(&Block::load(b, j)) >> s } else { 0 };
-        if m != 0 { return first(i, m) };
-    };
-    n
+
+    /// [`find_in`] with its code in the caller, for a kernel whose views are short: there the call,
+    /// and the jumps to and from it, cost as much as the search. Each use is a copy of the search.
+    #[inline(always)]
+    pub fn find_here(b: &[u8], from: usize, c: u8) -> usize with Isa {
+        Block::search_here(b, from, &One { c })
+    }
 }
 
 /// The offset of the first `c` in `b` at or after `from`, or `b.len()` when there is none
@@ -426,7 +441,58 @@ pub fn find(b: &[u8], from: usize, c: u8) -> usize {
         i += 64;
         k +%= 1;
     }
+    if n < 64 { return short(b, i, c) };
     find_far(b, i, c)
+}
+
+// `find` in a view under 64 bytes, by windows of 16 bytes, of 8 or of 4, the last one ending where
+// the view does and its places before `i` left out. A tail copied into a block instead is loaded
+// before its stores have landed, a stall longer than this search.
+fn short(b: &[u8], from: usize, c: u8) -> usize {
+    let n = b.len();
+    let i = from;
+    if 16 <= n {
+        let end = n - 16;
+        let cs = Simd::<u8, 16>::splat(c);
+        while i < n {
+            let at = if i < end { i } else { end };
+            let m = Simd::<u8, 16>::load(b, at).simd_eq(
+                cs,
+            ).to_bits() >> ((i -% at).wrap::<u64>() & 63);
+            if m != 0 { return near(i, m) };
+            i +%= 16
+        }
+    } else if 8 <= n {
+        let end = n - 8;
+        while i < n {
+            let at = if i < end { i } else { end };
+            let m = same_bytes(load_le::<u64>(b, at), c) >> ((i -% at).wrap::<u64>() *% 8 & 63);
+            if m != 0 { return i +% (m.trailing_zeros() / 8).wrap::<usize>() };
+            i +%= 8
+        }
+    } else if 4 <= n {
+        let end = n - 4;
+        while i < n {
+            let at = if i < end { i } else { end };
+            let m = same_bytes(u64::from(load_le::<u32>(b, at)), c) & 0xFFFF_FFFF;
+            let m = m >> ((i -% at).wrap::<u64>() *% 8 & 63);
+            if m != 0 { return i +% (m.trailing_zeros() / 8).wrap::<usize>() };
+            i +%= 4
+        }
+    } else {
+        while i < n {
+            if b[i] == c { return i };
+            i +%= 1
+        }
+    };
+    n
+}
+
+// The top bit of each byte of `x` that is `c`, and no other: no borrow crosses from byte to byte.
+fn same_bytes(x: u64, c: u8) -> u64 {
+    let low = 0x7F7F_7F7F_7F7F_7F7Fu64;
+    let y = x ^ u64::from(c) *% 0x0101_0101_0101_0101;
+    !((y & low) +% low | y | low)
 }
 
 // The first hit of `m`, a mask of the window at `at`. The searches test their `NEAR` blocks at
