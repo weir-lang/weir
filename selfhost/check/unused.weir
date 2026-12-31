@@ -1,6 +1,7 @@
 // R-UnusedCap: a capability parameter that its unit's code never names or hands on and its
 // signature does not need.
 use std::buf::{Buf};
+use std::set::{HashSet};
 use std::string::{String};
 use ast;
 use ast::{Block, CapArg, DestroyExpr, Expr, Guard, Inside, NewInit, Program, Stmt};
@@ -8,7 +9,7 @@ use builtin;
 use check::canon::{is_trait, row_of};
 use check::cx::{Bound, Cx};
 use check::decl::{CapParam, Handler, Item, TParam};
-use check::kind::{Owns};
+use check::kind::{Owns, parts_of};
 use check::numbers::{Renumber, To};
 use check::report::{Checking, Cure, Rule, told};
 use check::show;
@@ -20,33 +21,61 @@ use place::{Place as Where};
 use table::{Span, rows};
 
 // A `destroy` of a local called `local` in the code of `unit`, or a `destroy_raw`, by its own name.
-pub struct Ending: forget copy {
+pub struct Ending {
     unit: Name,
     local: Name,
     // What the value owns; `None` where its type is not known.
     owns: Option<Owns>,
     // Whether it is a box of code.
     code: Bool,
+    // The effects that the drop glue it runs takes capabilities of; `None` where its type does not say.
+    glue: Option<Buf<EffectId>>,
 }
 
 // Notes what `d` destroys: its glue and its storage's `Free` take capabilities it need not name.
 pub fn ends(cx: &mut Cx, d: &DestroyExpr) with Alloc, Panic {
     let local = cx.names.of(d.var.as_bytes());
-    let (owns, code): (Option<Owns>, Bool) = (None, false);
+    let (owns, code, glue): (Option<Owns>, Bool, Option<Buf<EffectId>>) = (None, false, None);
     if let Some(Bound::Local(l)) = cx.lookup(local) {
         let t = cx.local_of(l).ty;
         owns = owned(cx, t);
-        code = cx.ty(t) is Ty::Dyn(_, _, _, _)
+        code = cx.ty(t) is Ty::Dyn(_, _, _, _);
+        glue = glue_of(cx, t)
     };
     let unit = cx.here.unit;
-    cx.endings.push(Ending { unit, local, owns, code })
+    cx.endings.push(Ending { unit, local, owns, code, glue })
 }
 
 // Notes the same of a `destroy_raw` of a slot of type `t`, called by `callee`.
 pub fn slot_ends(cx: &mut Cx, callee: Name, t: TyId) with Alloc, Panic {
-    let (unit, owns) = (cx.here.unit, owned(cx, t));
-    cx.endings.push(Ending { unit, local: callee, owns, code: false })
+    let (unit, owns, glue) = (cx.here.unit, owned(cx, t), glue_of(cx, t));
+    cx.endings.push(Ending { unit, local: callee, owns, code: false, glue })
 }
+
+// The effects of the capabilities that the drop glue of a value of type `t` takes, that of what it owns too:
+// `None` where a type in it, a parameter's or code's, does not say.
+fn glue_of(cx: &mut Cx, t: TyId) -> Option<Buf<EffectId>> with Alloc, Panic {
+    let out: Buf<EffectId> = Buf::new();
+    let left: Buf<TyId> = Buf::from_slice(&[t]);
+    let met: HashSet<TyId> = HashSet::new();
+    while let Some(t) = left.pop() {
+        if !met.insert(t) { continue };
+        // One that grows without end.
+        if met.len() > MOST { return None };
+        match cx.ty(t) {
+            Ty::Named(d, _, _) => {
+                if let Some(cs) = cx.prog.data(d).drop { effects(cx, cs, &mut out) };
+                parts_of(&cx.prog, &mut cx.types, t, &mut left)
+            },
+            Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) | Ty::Rc(_, _, u) => left.push(u),
+            _ => if cx.owns(t).any(Owns::RUNS.and(Owns::MAY_OWN)) { return None },
+        }
+    };
+    Some(out)
+}
+
+// How many types a walk of one goes over before nothing is said of it.
+const MOST: usize = 256;
 
 impl Renumber for Ending {
     fn renumber(&mut self, to: To) with Panic {
@@ -255,7 +284,8 @@ fn taken(
         };
         let last = if let Some(f) = unnamed.free { is_last(f) } else { false };
         let frees = last && !unnamed.free.is_some_and(|f| is_named(f));
-        let glue = unnamed.glue.iter().any(|&w| is_last(w) && !is_named(w));
+        let takes = |w: EffectId| -> Bool { is_last(w) && !is_named(w) };
+        let glue = unnamed.glue.iter().any(|w| takes(*w));
         let met = false;
         for d in &cx.endings {
             if d.unit != n || d.local != x { continue };
@@ -263,7 +293,9 @@ fn taken(
             let Some(o) = d.owns else { return frees || glue };
             // Only the root's capabilities are known to serve what a box of code frees.
             if d.code && last && u.name != name::MAIN { return true };
-            if frees && o.any(Owns::FREED) || glue && o.any(Owns::RUNS) { return true }
+            let runs = o.any(Owns::RUNS)
+                && if let Some(ws) = &d.glue { ws.iter().any(|w| takes(*w)) } else { glue };
+            if frees && o.any(Owns::FREED) || runs { return true }
         };
         // In a form that was not judged.
         if !met && (frees || glue) { return true }
