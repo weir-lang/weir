@@ -493,6 +493,36 @@ impl Ring {
     {
         let r = *f.request();
         let timed = until != i64::MAX;
+        // What most ops are: nothing of them is kept.
+        if !timed {
+            let sqe = match r {
+                Recv { fd, into } => Sqe { code: RECV, fd, at: into.at, len: moves(into), key: 0 },
+                Send { fd, from } => {
+                    Sqe {
+                        code: SEND,
+                        fd,
+                        at: from.at,
+                        len: moves(from),
+                        flags: NOSIGNAL.wrap(),
+                        key: 0,
+                    }
+                },
+                _ => return self.submit_other(f, until, landed),
+            };
+            let (key, _) = f.lend();
+            return self.push(Sqe { key, ..sqe }, landed)
+        };
+        self.submit_other(f, until, landed)
+    }
+
+    fn submit_other(&mut self, f: Flight, until: i64, landed: &mut Landed) with
+        Alloc {alloc: tail},
+        FileOps,
+        Sockets,
+        Uring,
+    {
+        let r = *f.request();
+        let timed = until != i64::MAX;
         // One call of the kernel's takes both, or the link is cut between them.
         if timed { self.make_room(2, landed) };
         let chain = if timed { LINKED } else { 0 };
@@ -602,7 +632,7 @@ impl Ring {
         let least = if waits && !self.woke && !kept { 1 } else { 0 };
         self.submit_pending(least, EVENTS, landed);
         self.land(landed);
-        self.wait_again(landed);
+        if !self.again.is_empty() { self.wait_again(landed) };
         replace(&mut self.woke, false)
     }
 }

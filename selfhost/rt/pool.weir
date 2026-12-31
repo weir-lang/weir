@@ -5,13 +5,14 @@
 // buffer is the program's, lent until the answer is reaped.
 //
 // A look-up of a name waits for a server rather than a disk, and has threads of its own, which no file op
-// waits for. It is over `LOOK_UP` after it was asked for, whether its turn came or not.
+// waits for. It is over `LOOK_UP` after it was asked for or at its deadline: the resolver looks at the
+// clock, and for those whose turn has not come one thread more does.
 use std::raw::{fn_addr, ptr_addr, ptr_from_addr};
 use std::deque::{Deque};
 use rt::door::{Door};
 use rt::futex::{Condition, Futex, Word, lock, unlock};
 use rt::net::{Bells, FileOps};
-use rt::op::{Answer, Completion, Flight, Landed, Op, RESOLVE, paths};
+use rt::op::{Answer, Completion, EAGAIN, ETIMEDOUT, Flight, Landed, Op, RESOLVE, paths};
 use rt::sys::{At, Heap, copy, out_of_memory};
 
 const THREADS: u32 = 4;
@@ -26,6 +27,8 @@ struct Work {
     held: Atomic<u32>,
     // Signalled once a job.
     wanted: [Atomic<u32>; 2],
+    // Signalled for a look-up that waits for its turn.
+    waits: [Atomic<u32>; 2],
     threads: Atomic<u32>,
     jobs: Deque<Job>,
 }
@@ -143,11 +146,45 @@ export "C" fn weir_dev_pool_main(at: usize) -> usize with
     }
 }
 
+// The place of the look-up whose end is the first of those that wait for their turn, and that end.
+fn first(q: &Work) -> Option<(usize, i64)> {
+    let best: Option<(usize, i64)> = None;
+    for j in &q.jobs, i in 0usize.. {
+        if best.is_none_or(|b| j.op.op.x < b.1) { best = Some((i, j.op.op.x)) }
+    };
+    best
+}
+
+// Ends each look-up whose turn has not come by its end.
+export "C" fn weir_dev_look_up_clock(at: usize) -> usize with Alloc, Bells, Futex, Heap {
+    let (held, _, q) = parts(at);
+    let waits = Condition::new(at +% 12);
+    lock(held);
+    loop {
+        let Some((i, end)) = first(q) else {
+            waits.wait(held, None);
+            continue
+        };
+        if now() < end {
+            waits.wait(held, Some(end));
+            continue
+        };
+        let Some(job) = q.jobs.remove(i) else { continue };
+        job.op.dropped();
+        let e = if job.op.op.y != 0 { ETIMEDOUT } else { EAGAIN };
+        job.door.post(Completion::new(job.key, Answer::failed(e)))
+    }
+}
+
 // Under the pool's lock: sees that a thread runs, or answers why none does.
 fn staffed(q: &mut Work, at: usize) -> i32 with Alloc, Crew {
     let n = q.threads.load(Relaxed);
     if n != 0 { return 0 };
     q.jobs = Deque::new();
+    if at == look_ups() {
+        let e = start(ptr_addr(fn_addr(weir_dev_look_up_clock)), at);
+        if e != 0 { return e }
+    };
     while n < THREADS {
         let e = start(ptr_addr(fn_addr(weir_dev_pool_main)), at);
         if e != 0 { return if n == 0 { e } else { 0 } };
@@ -180,7 +217,8 @@ pub fn post(f: Flight, op: &Op, door: Door, landed: &mut Landed) with
     if e == 0 {
         let (key, _) = f.lend();
         q.jobs.push_back(Job { door, key, op: Named::new(op) });
-        wanted.signal(false)
+        wanted.signal(false);
+        if op.code == RESOLVE { Condition::new(at +% 12).signal(false) }
     } else {
         landed.end(f, Answer::failed(e))
     };
@@ -198,8 +236,12 @@ struct Named: forget copy {
 impl Named {
     fn new(op: &Op) -> Named with Futex, Heap {
         let op = *op;
-        // By the clock, as the deadline of any other op.
-        if op.code == RESOLVE { op.x = now() +| LOOK_UP };
+        // The end of a look-up is in its `x`, and whether that is the one it was given in its `y`.
+        if op.code == RESOLVE {
+            let (until, end) = (op.until(), now() +| LOOK_UP);
+            op.x = until.min(end);
+            op.y = if until <= end { 1 } else { 0 }
+        };
         let (first, second) = paths(op.code);
         if !first { return Named { op, copies: 0 } };
         let room = op.len +% 1;
@@ -210,6 +252,10 @@ impl Named {
         Named { op, copies }
     }
 
+    fn dropped(self) with Heap {
+        if self.copies != 0 { free(self.copies) }
+    }
+
     // Runs it and lets its copies go.
     fn run(self) -> Answer with FileOps, Heap, Lookup {
         let val = 0;
@@ -218,7 +264,7 @@ impl Named {
         } else {
             FileOps.run(&self.op, &mut val) == 1
         };
-        if self.copies != 0 { free(self.copies) };
+        self.dropped();
         Answer::of(if ok { val } else { 0 -% val })
     }
 }

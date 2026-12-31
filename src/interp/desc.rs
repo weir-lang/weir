@@ -127,6 +127,16 @@ impl SockAddr {
         (rec, len)
     }
 
+    /// The address record `b` starts with, as one a socket is bound to: an IPv6 one that stands for
+    /// an IPv4 one is `EINVAL`, as to a socket of IPv6 alone.
+    pub(super) fn bound(b: &[u8]) -> Result<SockAddr, i64> {
+        let a = SockAddr::of(b)?;
+        match a.ip {
+            IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() => Err(EINVAL),
+            _ => Ok(a),
+        }
+    }
+
     /// The host at `ip`, at no port.
     pub(super) fn host(ip: IpAddr) -> SockAddr {
         SockAddr {
@@ -397,6 +407,8 @@ pub(super) struct Udp {
     options: Options,
     /// The datagrams nobody received yet, each with its sender's address, the oldest first.
     inbox: VecDeque<(SockAddr, Vec<u8>)>,
+    /// How many of them, the last, are held back: the next that comes goes before them.
+    held: usize,
     pub(super) label: i64,
 }
 
@@ -407,8 +419,8 @@ pub(super) enum Fate {
     Last,
     Lost,
     Twice,
-    /// Before all that wait.
-    First,
+    /// Held back: behind the next that comes (`Udp::held`).
+    Held,
 }
 
 impl Fate {
@@ -417,7 +429,7 @@ impl Fate {
         match draw.rem_euclid(3) {
             0 => Fate::Lost,
             1 => Fate::Twice,
-            _ => Fate::First,
+            _ => Fate::Held,
         }
     }
 }
@@ -430,6 +442,7 @@ impl Udp {
             reached: 0,
             options: Options::new(),
             inbox: VecDeque::new(),
+            held: 0,
             label,
         }
     }
@@ -461,22 +474,35 @@ impl Udp {
         }
         self.reached += 1;
         let n = bytes.len();
-        match fate {
-            Fate::Lost => {}
-            Fate::First => self.inbox.push_front((from, bytes)),
-            Fate::Last => self.inbox.push_back((from, bytes)),
-            Fate::Twice => {
-                self.inbox.push_back((from, bytes.clone()));
-                self.inbox.push_back((from, bytes));
-                return 2 * n;
-            }
+        if fate == Fate::Held {
+            self.inbox.push_back((from, bytes));
+            self.held += 1;
+            return n;
         }
-        n
+        // What was held back joins the queue right behind it.
+        let at = self.inbox.len() - self.held;
+        self.held = 0;
+        let twice = (fate == Fate::Twice).then(|| bytes.clone());
+        self.inbox.insert(at, (from, bytes));
+        match twice {
+            Some(again) => {
+                self.inbox.insert(at + 1, (from, again));
+                2 * n
+            }
+            None => n,
+        }
+    }
+
+    /// Whether datagrams are there and each of them is held back.
+    pub(super) fn only_held(&self) -> bool {
+        self.held > 0 && self.held == self.inbox.len()
     }
 
     /// The oldest datagram and its sender, received.
     pub(super) fn take(&mut self) -> Option<(SockAddr, Vec<u8>)> {
-        self.inbox.pop_front()
+        let oldest = self.inbox.pop_front();
+        self.held = self.held.min(self.inbox.len());
+        oldest
     }
 
     /// The bytes nobody received.
@@ -919,6 +945,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             DeviceKind::Socket | DeviceKind::Wait => {
                 Some(int(args.last())?).filter(|&u| u != i64::MAX)
             }
+            // A look-up of a name is nobody's wait on the simulated device, and has one all the same.
+            DeviceKind::Prompt if op == DeviceOp::Resolve => {
+                Some(int(args.last())?).filter(|&u| u != i64::MAX)
+            }
             DeviceKind::Timer
             | DeviceKind::Parked
             | DeviceKind::FileAccess
@@ -953,6 +983,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             (DeviceOp::Timeout, None) => ask.until.is_none(),
             _ => true,
         }
+    }
+
+    /// Whether `ask` is of a UDP socket's datagrams alone and all it has are held back.
+    pub(super) fn only_held(&self, ask: Ask) -> bool {
+        let reads = match ask.op {
+            DeviceOp::RecvFrom => ask.mask >= AddrField::LEN_V6 as i64,
+            _ => ask.mask == POLL_IN,
+        };
+        reads && matches!(ask.fd.map(|f| &self.fds[f]), Some(Desc::Udp(u)) if u.only_held())
     }
 
     /// The descriptor an `&Fd` or owned `Fd` first operand names, if it has one.

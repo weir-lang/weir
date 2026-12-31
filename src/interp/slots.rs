@@ -103,6 +103,10 @@ pub(super) struct TableParts<'p> {
     row: Row,
     /// Device ops in flight: each keeps its continuation until `slot_reap` completes it.
     pub(super) inflight: Res<Vec<InFlight<'p>>>,
+    /// Of the waits with a deadline in `inflight`, the last one asked for by its number and its
+    /// place there (`M::nth_timed`); `None` since `inflight` changed. Unrecorded: it says nothing
+    /// that `inflight` does not.
+    pub(super) timed: Option<(usize, usize)>,
     /// The table's blocking calls (`sys_run_in`), one resource with `inflight`: a cancel
     /// request reaches both.
     pub(super) blocking: Res<Blocking>,
@@ -194,6 +198,7 @@ impl<'p> SlotTable<'p> {
                 running: Total::new(Field::Running(t), log),
                 row: Row::default(),
                 inflight: Res::new(Vec::new(), Key::At(Field::Inflight, t), log),
+                timed: None,
                 blocking: Res::new(Blocking::default(), Key::At(Field::Inflight, t), log),
                 done: Total::new(Field::Done(t), log),
                 labels: Total::new(Field::Labels(t), log),
