@@ -354,6 +354,25 @@ static SLOTS: LazyLock<Mutex<Slots>> = LazyLock::new(|| {
 /// A slot was given back, or a `par_map` has no item left.
 static FREED: Condvar = Condvar::new();
 
+/// How long an item runs that `trim` follows: one that takes gigabytes takes longer.
+const TRIMMED: Duration = Duration::from_secs(1);
+
+/// Gives the system the pages glibc keeps of what was freed: a worker's arena keeps all it ever
+/// held, and the workers of `native` kept 53 GB of what lowering selfhost/ had freed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim() {
+    // SAFETY: glibc's `int malloc_trim(size_t pad)` moves and frees no block, and locks each
+    // arena it reads.
+    unsafe extern "C" {
+        safe fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // Whether it gave any back is of no use here.
+    let _ = malloc_trim(0);
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim() {}
+
 /// One of `SLOTS`, held while an item runs and given back when it ends or panics.
 struct Slot(Instant);
 
@@ -385,6 +404,9 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         let took = self.0.elapsed();
+        if took >= TRIMMED {
+            trim();
+        }
         let mut slots = Slots::lock();
         slots.held -= 1;
         if took > slots.longest {
