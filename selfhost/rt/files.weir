@@ -5,14 +5,14 @@ use std::bytes::{};
 use std::cmp::{Ord};
 use std::raw::{ptr_addr, ptr_offset, ptr_slice_mut, slice_ptr};
 use std::slice::{sort_unstable_by};
-use rt::confine::{confined};
+use rt::confine::{};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::handed::{preopen};
 use rt::maps::{Leases, Memory, hold, let_go};
 use rt::op::{CLOSE, CWD, FSTAT, LINKAT, LIST, LOCK, MKDIRAT, OPENAT, Op, PREOPEN, READLINKAT, READ_AT, REMOVEAT};
-use rt::op::{RENAMEAT, RESOLVE, SET_SIZE, SIZE, STATAT, SYMLINKAT, SYNC, WRITE_AT};
+use rt::op::{RENAMEAT, SET_SIZE, SIZE, STATAT, SYMLINKAT, SYNC, WRITE_AT};
 use rt::paths::{APPEND, BADF, CLOEXEC, CREAT, EXCL, Errno, FOLDER, Files, HERE, INTR, INVAL, ISDIR};
-use rt::paths::{KEEP_SIZE, LOCK_EXCLUSIVE, LOCK_SHARED, Moment, NOCTTY, NODEV, NOENT, NONBLOCK, NOSYS, Name, PERM};
+use rt::paths::{KEEP_SIZE, LOCK_EXCLUSIVE, LOCK_SHARED, Moment, NOCTTY, NODEV, NOENT, NONBLOCK, Name, PERM};
 use rt::paths::{Opened, PATH, Path, RANGE, RDWR, REMOVEDIR, SOCKET, SPIPE, Stat, TRUNC, UNLOCK, WRONLY};
 use rt::paths::{XDEV, directory, failure, nofollow};
 use rt::sys::{At, bytes, bytes_mut, halt};
@@ -22,15 +22,11 @@ pub effect Device {
     fn close(fd: i32) -> Result<Unit, Errno>;
     // How often a descriptor of `fd`'s number was closed.
     fn closes(fd: i32) -> u32;
-    // RESOLVE, by the servers of names: how many addresses.
-    fn addresses(op: &Op) -> Result<i64, Errno>;
 }
 
 extern "C" fn c_close(fd: i32) -> i32 with {block} link "weir_dev_close";
 
 extern "C" fn c_closes(fd: i32) -> u32 with {block} link "weir_dev_closes";
-
-extern "C" fn c_resolve(op: &Op, val: &mut i64) -> i32 with {block} link "weir_dev_resolve";
 
 handler CDevice: link shared for Device {
     fn close(fd) {
@@ -38,11 +34,6 @@ handler CDevice: link shared for Device {
     }
     fn closes(fd) {
         c_closes(fd)
-    }
-    fn addresses(op) {
-        let n = 0;
-        let e = c_resolve(op, &mut n);
-        if e == 0 { Ok(n) } else { Err(Errno(e)) }
     }
 }
 
@@ -556,8 +547,6 @@ fn run(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Futex, Leases, 
         LINKAT => nothing(name_again(op)),
         SET_SIZE => nothing(set_size(fd, op.x, op.y)),
         LOCK => nothing(lock_file(fd, op.x)),
-        // What a program was not handed, the system's tables among it, a confined one does not reach.
-        RESOLVE => if confined() { Err(NOSYS) } else { addresses(op) },
         READ_AT | WRITE_AT => loop {
             let r = positioned(op);
             if r != Err(INTR) { return r }

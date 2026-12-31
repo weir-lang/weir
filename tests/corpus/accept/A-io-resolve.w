@@ -1,6 +1,5 @@
-// corpus.md §5.R.8 A-io-resolve ✅ `op_resolve` writes a host's addresses, 24 bytes each at port 0, and answers how many. An address as text is its own; `localhost` has at least one, a loopback; what looks like an address and is none has no host (2), a name with a NUL in it is `EINVAL` (22), and one record's room is too little for two and none for one (34)
-// Alike on every device: on a real one the host's own table says which of 127.0.0.1 and ::1
-// `localhost` is, so the case asks only for a loopback.
+// corpus.md §5.R.8 A-io-resolve ✅ `op_resolve` writes a host's addresses, 24 bytes each at port 0, and answers how many. An address as text is its own; `localhost` and the names under it are ::1 and 127.0.0.1; what looks like an address and is none, or has two dots in a row, has no host (2), a name with a NUL in it is `EINVAL` (22), and one record's room is too little for two and none for one (34)
+// Alike on every device: nobody is asked.
 //~ OUTCOME value 0
 fn check(got: Int, want: Int, what: Str) -> Unit { if got == want { () } else { event(what) } }
 fn count(r: Result<usize, Int>) -> Int { match r { Ok(n) => wrap<usize, Int>(n), Err(e) => 0 -% e } }
@@ -25,9 +24,19 @@ fn main[sy: Sys]() -> Int {
     check(if loopback(slice(&*all, 0, 24)) { 1 } else { 0 }, 1, "its record");
     check(asked[sy](b"2001:DB8::192.0.2.33", all), 1, "a long one");
     check(if same(slice(&*all, 0, 24), b"\x06\x00\x00\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x21\x00\x00\x00\x00") { 1 } else { 0 }, 1, "its record");
-    let n = asked[sy](b"localhost", all);
-    check(if n >= 1 { 1 } else { 0 }, 1, "localhost");
+    check(asked[sy](b"localhost", all), 2, "localhost");
+    check(octet(&*all, 0), 6, "its first");
     check(if loopback(slice(&*all, 0, 24)) { 1 } else { 0 }, 1, "a loopback");
+    check(octet(&*all, 24), 4, "its second");
+    check(if loopback(slice(&*all, 24, 48)) { 1 } else { 0 }, 1, "a loopback");
+    check(asked[sy](b"a.b.LocalHost.", all), 2, "a name under it");
+    check(asked[sy](b"localhost..", all), 0 -% 2, "two dots at its end");
+    check(asked[sy](b"a..localhost", all), 0 -% 2, "two dots");
+    check(asked[sy](b".localhost", all), 0 -% 2, "a dot first");
+    check(asked[sy](b".", all), 0 -% 2, "a dot alone");
+    check(asked[sy](b"0X7f000001", all), 0 -% 2, "a number in capitals");
+    check(octet(&*all, 0), 6, "what a refusal leaves");
+    check(asked[sy](b"localhost", slice_mut(all, 0, 47)), 0 -% 34, "room for one of two");
     check(asked[sy](b"127.0.0.1", slice_mut(all, 0, 23)), 0 -% 34, "no room");
     check(asked[sy](b"127.0.0.1", slice_mut(all, 0, 24)), 1, "its room");
     check(asked[sy](b"", all), 0 -% 2, "no name");

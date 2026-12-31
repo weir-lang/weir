@@ -67,6 +67,9 @@ pub(super) fn resolved(name: &[u8]) -> Result<Vec<IpAddr>, i64> {
         return Ok(vec![ip]);
     }
     let name = name.strip_suffix('.').unwrap_or(&name).to_ascii_lowercase();
+    if name.split('.').any(str::is_empty) {
+        return Err(ENOENT);
+    }
     if name == "localhost" || name.ends_with(".localhost") {
         return Ok(vec![Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()]);
     }
@@ -453,10 +456,13 @@ impl Udp {
 
     /// `bytes` from `from` reach it, misplaced as `fate` says; how many it keeps more.
     pub(super) fn push(&mut self, from: SockAddr, bytes: Vec<u8>, fate: Fate) -> usize {
+        if matches!(fate, Fate::Lost) {
+            return 0;
+        }
         self.reached += 1;
         let n = bytes.len();
         match fate {
-            Fate::Lost => return 0,
+            Fate::Lost => {}
             Fate::First => self.inbox.push_front((from, bytes)),
             Fate::Last => self.inbox.push_back((from, bytes)),
             Fate::Twice => {

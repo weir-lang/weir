@@ -9827,6 +9827,9 @@ void weir_rt_init_sealed(int argc, char **argv) {
     weir_rt_init(argc, argv);
 }
 
+// Before an `op_resolve`, for the runtime in Weir, whose resolver this links; C's is `getaddrinfo`.
+void weir_rt_resolves(void) {}
+
 // `weir build --confine` (systems.md §26.4): C `main` calls it after `weir_rt_init`, before
 // `main`'s body, with the root authority's bits; a kernel lacking a mechanism the program needs
 // halts the binary here, naming it. The harness's `--alloc-count-file` is opened now, since the

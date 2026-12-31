@@ -4,7 +4,7 @@
 // An op answers as the kernel does: its value, or an errno below 0.
 use std::raw::{ptr_addr};
 use rt::op::{Address, Answer, BROADCAST, EAFNOSUPPORT, EAGAIN, EBADF, EINPROGRESS, EINTR, EINVAL};
-use rt::op::{ENETUNREACH, ENOTCONN, EOPNOTSUPP, ETIMEDOUT, INET6, KEEP_ALIVE, Lent, NO_DELAY, Op};
+use rt::op::{EMSGSIZE, ENETUNREACH, ENOTCONN, EOPNOTSUPP, ETIMEDOUT, INET6, KEEP_ALIVE, Lent, NO_DELAY, Op};
 use rt::op::{READ_AT, RECV_BUFFER, Request, SEND_BUFFER, WRITE_AT};
 use rt::sys::{At, bytes_mut, halt};
 
@@ -36,6 +36,8 @@ pub effect Sockets {
     // A count that every close of `fd` raises, whichever thread's: a close takes the descriptor out
     // of every kernel queue, so what a queue knows of the number holds while the count stands.
     fn closes(fd: i32) -> u32;
+    // Whether `fd` is a socket of datagrams that `socket` made.
+    fn datagrams(fd: i32) -> Bool;
 }
 
 extern "C" fn errno_at() -> usize link "__errno_location" {
@@ -171,6 +173,10 @@ pub fn timespec(ns: i64) -> [i64; 2] {
 // By the low bits of its number: that two share a count makes a queue ask once more.
 const COUNTS: usize = 1 << 16;
 
+// The descriptors that share theirs with none below them, whose counts are odd while they are sockets of
+// datagrams.
+const COUNTED: i64 = 1 << 16;
+
 static CLOSES: [Atomic<u32>; 65536];
 
 fn count(fd: i32) -> &Atomic<u32> {
@@ -193,7 +199,11 @@ handler CSockets: link shared for Sockets {
         answered(c_recvfrom(fd, into.at, into.len, DONTWAIT | WHOLE, &mut from.0, &mut len))
     }
     fn socket(family, kind) {
-        answered(i64::from(c_socket(family, kind | OURS, 0)))
+        let fd = answered(i64::from(c_socket(family, kind | OURS, 0)));
+        if 0 <= fd && i64::from(kind) == DATAGRAMS && fd < COUNTED {
+            count(fd.wrap()).fetch_or(1, AcqRel);
+        };
+        fd
     }
     fn accept(fd) {
         answered(i64::from(c_accept(fd, None, None, OURS)))
@@ -247,11 +257,19 @@ handler CSockets: link shared for Sockets {
     }
     // Counted before it is made: the number may be another's as soon as it is.
     fn close(fd) {
-        count(fd).fetch_add(1, AcqRel);
+        let n = count(fd);
+        // The count is even again.
+        let odd = if i64::from(fd) < COUNTED { n.load(Acquire) & 1 } else { 0 };
+        n.fetch_add(2 -% odd, AcqRel);
         answered(i64::from(c_close(fd)))
     }
     fn closes(fd) {
         count(fd).load(Acquire)
+    }
+    fn datagrams(fd) {
+        if i64::from(fd) < COUNTED { return count(fd).load(Acquire) & 1 == 1 };
+        let (v, len) = (0i32, 4u32);
+        c_getsockopt(fd, SOCKET, TYPE, &mut v, &mut len) == 0 && i64::from(v) == DATAGRAMS
     }
 }
 
@@ -313,15 +331,6 @@ handler CFileOps: link shared for FileOps {
     }
 }
 
-// As C's: -1 for a failure, which errno says.
-export "C" fn weir_dev_close(fd: i32) -> i32 with Sockets {
-    if close(fd) < 0 { -1 } else { 0 }
-}
-
-export "C" fn weir_dev_closes(fd: i32) -> u32 with Sockets {
-    closes(fd)
-}
-
 // ── One try ──
 
 // epoll's and poll's bits of an event.
@@ -353,10 +362,11 @@ fn interrupted(r: i64) -> Bool {
 
 fn sent(fd: i32, from: Lent, to: &Address) -> i64 with Sockets {
     let n = send_to(fd, from, to);
-    // The kernel says of an IPv4 address to an IPv6 socket that there is no way there.
-    if n != 0 -% i64::from(ENETUNREACH) || to.family() == INET6 { return n };
+    // The kernel says of an address of the other family that there is no way there, or that so much has
+    // no room.
+    if n != 0 -% i64::from(ENETUNREACH) && n != 0 -% i64::from(EMSGSIZE) { return n };
     let own = Address([0; 4]);
-    if name(fd, false, &mut own) == 0 && own.family() == INET6 {
+    if name(fd, false, &mut own) == 0 && own.family() != to.family() {
         0 -% i64::from(EAFNOSUPPORT)
     } else {
         n
@@ -364,10 +374,14 @@ fn sent(fd: i32, from: Lent, to: &Address) -> i64 with Sockets {
 }
 
 fn received(fd: i32, into: Lent, from: usize) -> i64 with Sockets {
+    // A connection's bytes have no sender, and are not to be lost for it.
+    if !datagrams(fd) {
+        let e = get(fd, SOCKET, TYPE);
+        return if e < 0 { e } else { 0 -% i64::from(EINVAL) }
+    };
     let by = Address([0; 4]);
     let n = recv_from(fd, into, &mut by);
     if n < 0 { return n };
-    // A connection's bytes have no sender.
     if by.record(bytes_mut(from, 24)) < 0 { 0 -% i64::from(EINVAL) } else { n }
 }
 

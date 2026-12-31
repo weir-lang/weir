@@ -10807,6 +10807,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-loopback-reap-earliest** ✅ `slot_reap[lb]` on the root's `Loopback` makes no `device` choice: the first in the device's order completes, so four in-flight timeouts of 40, 30, 20 and 10 ns, submitted in that order, complete earliest deadline first on every path, one outcome where `slot_reap[rx]` explores several (A-io-completion-order)
 
+**A-io-loopback-share-lost** ✅ Of the simulated sockets that share a port the one the fewest datagrams reached gets the next (R-Device clause 12), and a datagram that `slot_short_at` loses reached none: of 1, 2 and 3, 1 lost, the first socket has 2 and the second 3
+
 **A-io-loopback-short-at** ✅ On the root's `Loopback` the program takes an enabled byte op short: `slot_short_at[lb](self.s, 0, 4)` moves `1 + 4 mod (m - 1)` of the `m > 1` bytes the oldest entry could move, all of `m <= 1`, and completes any other op whole; a 4-byte send moves 2, a recv of those 2 moves 1, the next recv the last 1: one outcome, 211, with no `device-short` choice; an index at the count answers 0
 
 **A-io-loopback-timed-none** ✅ On the root's `Loopback` a table whose ops in flight have no deadline has no timed wait: `slot_timed[lb](self.s)` answers 0, `slot_until_at[lb](self.s, 0)` the `Int` maximum, which is no deadline, and `slot_end_at[lb](self.s, 0, 110)` 0, ending nothing, so the listen in flight completes as ever (R-Device clause 11)
@@ -11079,9 +11081,11 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-options** ✅ `op_set_option` and `op_get_option` name a socket's options by numbers of their own: no delay (1), keep-alive (2, idle seconds, 0 off), the receive and send buffers (3, 4, bytes) and broadcast (5). What is set is what is read, an accepted connection has its listener's, another option or a value none takes is `EINVAL` (22), broadcast, which a stream has not, `EOPNOTSUPP` (95), and a directory `ENOTSOCK` (88)
 
-**A-io-resolve** ✅ `op_resolve` writes a host's addresses, 24 bytes each at port 0, and answers how many. An address as text is its own; `localhost` has at least one, a loopback; what looks like an address and is none has no host (2), a name with a NUL in it is `EINVAL` (22), and one record's room is too little for two and none for one (34)
+**A-io-resolve** ✅ `op_resolve` writes a host's addresses, 24 bytes each at port 0, and answers how many. An address as text is its own; `localhost` and the names under it are ::1 and 127.0.0.1; what looks like an address and is none, or has two dots in a row, has no host (2), a name with a NUL in it is `EINVAL` (22), and one record's room is too little for two and none for one (34)
 
 **A-io-share-port** ✅ `op_listen` with `SHARE_PORT` (1) takes an address that others hold with it, and connections spread over them: of 16 each listener accepts some and together all. One listener that does not share, first or second, keeps the address to itself (`EADDRINUSE`, 98)
+
+**A-io-socket-kinds** ✅ `op_recv_from` of a connection is `EINVAL` (22) and takes nothing: what was sent is there for `op_recv`. `op_send_to` an address of the other family is `EAFNOSUPPORT` (97) however long the datagram, one past what a packet has room for too
 
 **A-io-udp** ✅ `op_bind` opens a socket of datagrams, `op_send_to` sends one and `op_recv_from` receives the oldest with its sender's record: each comes whole, an empty one too, and one longer than the room for it answers its own length, its rest lost. A wait with none there times out (110), `sys_try` answers `None`, a datagram to nobody is sent all the same, one past 65507 bytes is `EMSGSIZE` (90), one to the other family `EAFNOSUPPORT` (97), and a sender's room under 24 bytes `ERANGE` (34)
 

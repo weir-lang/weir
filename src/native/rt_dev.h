@@ -383,7 +383,8 @@ static inline int weir_dev_addrs_write(void *buf, uint64_t cap, const WeirDevAdd
 
 /* RESOLVE of a `name` that no table and no server is asked for: 1 for an address as text, now `*a`,
  * port 0; -EINVAL for one with a NUL in it; -ENOENT for one that is no such text and yet looks like
- * one, by a colon or a number at its end; and 0 for a name to look up. */
+ * one, by a colon or a number at its end, or that has nothing between two dots or before the first;
+ * and 0 for a name to look up. */
 static inline int weir_dev_numeric(const char *name, uint64_t len, WeirDevAddr *a) {
   if (memchr(name, 0, len)) return -EINVAL;
   memset(a, 0, sizeof *a);
@@ -398,13 +399,15 @@ static inline int weir_dev_numeric(const char *name, uint64_t len, WeirDevAddr *
   }
   uint64_t end = len && name[len - 1] == '.' ? len - 1 : len, at = end;
   while (at && name[at - 1] != '.') at--;
-  int hex = end - at >= 2 && name[at] == '0' && name[at + 1] == 'x';
+  int empty = 0;
+  for (uint64_t i = 0; i < end; i++) empty |= name[i] == '.' && (i == 0 || i + 1 == end || name[i - 1] == '.');
+  int hex = end - at >= 2 && name[at] == '0' && (name[at + 1] | 0x20) == 'x';
   int number = at < end;
   for (uint64_t i = at + (hex ? 2 : 0); i < end; i++) {
     char c = name[i], l = (char)(c | 0x20);
     number &= (c >= '0' && c <= '9') || (hex && l >= 'a' && l <= 'f');
   }
-  return !len || number || memchr(name, ':', len) ? -ENOENT : 0;
+  return !end || empty || number || memchr(name, ':', len) ? -ENOENT : 0;
 }
 
 /* The addresses `a` of a `name` that is the host's own, `localhost` or one under it, which no server
@@ -665,5 +668,13 @@ int weir_dev_table_shared(void);
  * (`native::confine::Authority`'s bits: 1 network, 2 files). Before any worker or pool thread
  * starts. NULL when confined, else the halt line naming what the kernel lacks or refused. */
 const char *weir_dev_confine(int64_t held);
+/* Whether it was called. */
+int weir_dev_confined(void);
+
+/* How long a look-up of a name (RESOLVE) takes at most, in ns, after which the op is EAGAIN;
+ * selfhost/rt/pool.weir has the same. */
+#ifndef WEIR_DEV_LOOK_NS
+#define WEIR_DEV_LOOK_NS INT64_C(30000000000)
+#endif
 
 #endif

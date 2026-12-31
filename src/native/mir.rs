@@ -1684,6 +1684,9 @@ rt_fns! {
     /// perform site: one truth, where `SlotCompletion` and `SlotHand` move a `WeirResult`.
     SlotCompletionBool = "weir_rt_slot_completion_bool" () -> I8;
     SlotHandBool = "weir_rt_slot_hand_bool" (I8) -> Void;
+    /// Before an `op_resolve`: the program's one mention of the resolver of the runtime in Weir,
+    /// which a program without it is linked without.
+    Resolves = "weir_rt_resolves" () -> Void;
     SysRun = "weir_rt_sys_run" (I64, Ptr, Ptr, I64, Ptr, I64, I64, I64, Ptr) -> Void;
     SysTry = "weir_rt_sys_try" (I64, Ptr, Ptr, I64, Ptr, I64, I64, I64, Ptr) -> I8;
     SysRunIn = "weir_rt_sys_run_in" (Ptr, I64, Ptr, Ptr, I64, Ptr, I64, I64, I64, Ptr) -> I8;
