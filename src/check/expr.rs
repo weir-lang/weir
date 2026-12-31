@@ -831,9 +831,18 @@ impl<'p> Checker<'p> {
                 ExprInfo::of(Ty::Unit)
             }
             ExprKind::Destroy { caps, var } => {
+                let held = match ctx.lookup(var) {
+                    Some(&Binding::Local(id)) => {
+                        Some((ctx.locals[id].ty().clone(), flow.origins(id).clone()))
+                    }
+                    _ => None,
+                };
                 let info = self.check_destroy(ctx, flow, caps.as_deref(), var, span);
                 // Drop glue may write through what the value holds.
-                self.forget_unknown_writes(ctx, flow);
+                match &held {
+                    Some((ty, origins)) => self.forget_ended(ctx, flow, ty, origins),
+                    None => self.forget_unknown_writes(ctx, flow),
+                }
                 info
             }
             ExprKind::Closure {
@@ -953,8 +962,10 @@ impl<'p> Checker<'p> {
                         .call_args
                         .get(&loans::reserved_operand(e).id)
                         .is_some_and(|u| u.reserved);
-                if !variant && !reserved_view && self.carries_borrow(&info.ty) {
-                    self.result_loan(ctx, flow, (e, &info.ty, lent), &mut info.origins);
+                if !variant && !reserved_view {
+                    if self.carries_borrow(&info.ty) {
+                        self.result_loan(ctx, flow, (e, &info.ty, lent), &mut info.origins);
+                    }
                     // A built-in's operand took its loan where it was written.
                     if Builtin::from_name(callee).is_none() {
                         self.kept_operands(ctx, flow, (e, args), &info);
@@ -966,8 +977,8 @@ impl<'p> Checker<'p> {
                 let mut info = self.check_perform(ctx, flow, (cap, op, e.id), args, span);
                 if self.carries_borrow(&info.ty) {
                     self.result_loan(ctx, flow, (e, &info.ty, None), &mut info.origins);
-                    self.kept_operands(ctx, flow, (e, args), &info);
                 }
+                self.kept_operands(ctx, flow, (e, args), &info);
                 info
             }
             ExprKind::With {
@@ -3562,6 +3573,11 @@ impl<'p> Checker<'p> {
                     "`self` or what its fields borrow, which outlive this code"
                 };
                 let msg = format!("this may store a borrow of {it} into {into}");
+                self.err(Rule::Store, span, msg);
+            } else if ctx.self_ty.is_some() && origins.iter().any(|&o| !ctx.shape_node(o)) {
+                // Nor what outlives drop glue: the storage is the caller's, who sees no call
+                // that says so (R-Store clause 19).
+                let msg = "a borrow is stored outside local storage, where its origin cannot be confined";
                 self.err(Rule::Store, span, msg);
             }
         }

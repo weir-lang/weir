@@ -2283,6 +2283,16 @@ impl<'p> Checker<'p> {
             );
         }
         msg.push_str(": the code receiving them takes them for distinct storage");
+        // What an earlier call may have kept of it, as no signature says that it does not.
+        let kept = (g.reach.iter())
+            .flat_map(|&h| flow.origins(h))
+            .filter(|l| {
+                (ctx.nodes.loans.get(l)).is_some_and(|l| common.iter().any(|x| l.base.contains(x)))
+            })
+            .find_map(|l| ctx.nodes.kept_by.get(l));
+        if let Some(by) = kept {
+            let _ = write!(msg, "; {} reaches them by an earlier call of {by}", who(j));
+        }
         // A holder that borrows only in boxed closures: by type, since a `dyn` box marked `&`
         // may capture `&` copies (R-Dyn clause 3), as Rust's `Box<dyn Fn + 'a>`.
         let boxed = (common.iter()).find_map(|&x| {

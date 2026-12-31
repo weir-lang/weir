@@ -935,12 +935,18 @@ impl<'p> Checker<'p> {
             resume: b.resume,
             facts: hi.facts,
         });
-        let summary = InstSummary {
+        let mut summary = InstSummary {
             why: b.why,
             handler,
             ..s
         };
-        if !bound {
+        if bound {
+            if let Some(hi) = &mut summary.handler {
+                let held = self.canon_bound_loans(h);
+                let facts = std::sync::Arc::make_mut(&mut hi.facts);
+                facts.esc.loans.caps.extend(held);
+            }
+        } else {
             self.canon_glue(h, &summary);
             self.check_canon_conformance(h, &summary);
         }

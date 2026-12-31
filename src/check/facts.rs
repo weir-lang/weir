@@ -1054,7 +1054,14 @@ impl<'p> Checker<'p> {
                     writes.extend(self.held_writes(ctx, flow, id, ws));
                     unknown = true;
                 }
-                _ => unknown = true,
+                _ => {
+                    // An `&mut` it holds may be of what a borrow here reaches.
+                    if self.shows_mut(ty) {
+                        let o = &origins[i];
+                        writes.extend(self.value_writes(ctx, flow, (&None, ty, o), ws));
+                    }
+                    unknown = true;
+                }
             }
         }
         if unknown {
@@ -1065,9 +1072,60 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Drop glue ran for a value of type `ty` with origins `origins`: it writes through the
+    /// `&mut`s that holds, and what is unknown.
+    pub(super) fn forget_ended(
+        &self,
+        ctx: &Ctx,
+        flow: &mut Flow,
+        ty: &Ty,
+        origins: &BTreeSet<usize>,
+    ) {
+        if self.shows_mut(ty) {
+            let ws = (Grain::Atoms, Writes::All);
+            let writes = self.value_writes(ctx, flow, (&None, ty, origins), ws);
+            self.forget_reached(ctx, flow, &writes);
+        }
+        self.forget_unknown_writes(ctx, flow);
+    }
+
+    /// Whether a value of type `ty` holds an `&mut` that the type says: what one of this code's
+    /// type parameters may hold came from its caller, and is of nothing lent here.
+    fn shows_mut(&self, ty: &Ty) -> bool {
+        let tps = self.scope.tparams.tps();
+        self.has_mut_borrow(ty) && {
+            let known: Vec<(String, Ty)> = (TypeParam::types(&self.scope.tparams.list))
+                .map(|tp| (tp.name.clone(), Ty::Unit))
+                .collect();
+            known.is_empty() || self.idx.has_mut_borrow_with(&ty.subst_ty(&known), tps)
+        }
+    }
+
+    /// Whether a local beside borrow `root` holds an `&mut` through which code may write what
+    /// `root` points to: one lent from it, which a later use of `root` ends (R-Loan). One of an
+    /// element below that writes no field of it.
+    fn lent_beside(&self, ctx: &Ctx, flow: &Flow, root: usize) -> bool {
+        let ws = (Grain::Atoms, Writes::All);
+        let at = flow.origins(root);
+        let lies_in = |x: usize| !ctx.is_element(x) || at.contains(&x);
+        let below = |x: &usize| match ctx.nodes.loans.get(x) {
+            _ if ctx.shape_node(*x) => true,
+            Some(l) => !l.base.iter().any(|&b| lies_in(b)),
+            None => !lies_in(*x),
+        };
+        (ctx.locals.iter().enumerate()).any(|(id, l)| {
+            let ty = l.ty();
+            id != root && flow.get(id) && !matches!(ty, Ty::Fn(..)) && self.shows_mut(ty) && {
+                let mut writes = self.value_writes(ctx, flow, (&None, ty, flow.origins(id)), ws);
+                writes.retain(|x| !below(x));
+                !writes.is_empty() && self.reaches(ctx, flow, root, &writes)
+            }
+        })
+    }
+
     /// Code whose writes are unknown writes all storage a handle may reach (R-OverflowFact
     /// clause 8): every field read through a borrow dies but those `handle_free` says no handle
-    /// reaches, which only an `&mut` beside the borrow (R-Loan) or lent from it can write.
+    /// reaches, which only an `&mut` beside the borrow (R-Loan) can write.
     pub(super) fn forget_unknown_writes(&self, ctx: &Ctx, flow: &mut Flow) {
         let fields = ctx.fields.borrow();
         let mut unique: BTreeMap<usize, bool> = BTreeMap::new();
@@ -1080,8 +1138,9 @@ impl<'p> Checker<'p> {
     /// Whether field term `q`, read through a borrow, lies in unique shape-holding storage: in
     /// the referent of its borrow local, through owned struct fields, the referent holds a
     /// shape, and the borrow reaches no non-unique path. No handle reaches that storage
-    /// (R-ShapeStable clauses 1 and 8), and an `&mut` reaching it would be a loan beside the
-    /// borrow (R-Loan). `unique` caches the answer per borrow local.
+    /// (R-ShapeStable clauses 1 and 8), and an `&mut` reaching it is a loan beside the borrow
+    /// (R-Loan), which no local holds (`lent_beside`). `unique` caches the answer per borrow
+    /// local.
     fn handle_free(
         &self,
         ctx: &Ctx,
@@ -1092,7 +1151,10 @@ impl<'p> Checker<'p> {
         self.owned_below(ctx, q)
             && *unique
                 .entry(q.root)
-                .or_insert_with(|| self.unique_shape_storage(ctx, flow, q.root))
+                .or_insert_with(|| {
+                    self.unique_shape_storage(ctx, flow, q.root)
+                        && !self.lent_beside(ctx, flow, q.root)
+                })
     }
 
     /// Whether term `q` reads a field of its root borrow's referent through owned struct

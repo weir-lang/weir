@@ -561,7 +561,17 @@ impl<'p> Checker<'p> {
             return out;
         }
         let who = format!("`{callee}`");
-        out.caps = self.caps_loans(Some(ctx), &loans.caps, (got, None), (&who, labels), span);
+        for &(a, b, hold) in &loans.caps {
+            let told = self.diags.len();
+            let one = VecSet::from_iter([(a, b, hold)]);
+            out.caps
+                .union(self.caps_loans(Some(ctx), &one, (got, None), (&who, labels), span));
+            if self.diags.len() > told
+                && let Some(n) = self.held_by_passed(callee, (a, b), span)
+            {
+                self.diags[told].notes.push(n);
+            }
+        }
         for (a, g, hold) in &loans.calls {
             let Some(ga) = got.get(*a) else { continue };
             let lent = hold.lent(ga);
@@ -608,6 +618,34 @@ impl<'p> Checker<'p> {
             self.held_over(ctx, (&lent, *hold), &run, &why, span, &mut out);
         }
         out
+    }
+
+    /// What to write where `callee`, called at `span`, holds a loan of its capability parameter
+    /// `a` where it enters `b` for a closure it is passed: one for an `Fn` bound says nothing of
+    /// what it holds, so it is taken to hold all its row lets it (R-Canon clause 4).
+    fn held_by_passed(
+        &self,
+        callee: &str,
+        (a, b): (usize, usize),
+        span: Span,
+    ) -> Option<Note> {
+        let f = self.idx.fn_decl(callee)?;
+        let (x, y) = (&f.caps.get(a)?.effect, &f.caps.get(b)?.effect);
+        let i = (f.params.iter()).position(|p| {
+            let Ty::Param(t) = &p.ty else { return false };
+            (TypeParam::types(&f.tparams).filter(|tp| tp.name == *t))
+                .flat_map(|tp| &tp.bound.canon)
+                .map(|c| self.idx.trait_row(&c.effect))
+                .any(|row| row.contains(&x.as_str()) && row.contains(&y.as_str()))
+        })?;
+        Some(Note {
+            span,
+            msg: format!(
+                "what is passed for `{}` may hold `{x}` where it enters `{y}`: write a `for` loop in place of a closure, or have `{callee}` take a `fn(…)`, which says what its closure holds",
+                f.params[i].name
+            ),
+            surface: None,
+        })
     }
 
     /// R-Loan and R-NoReentry for a loan `hold` of the instances `lent`, held by code this code
