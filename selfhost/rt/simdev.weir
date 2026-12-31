@@ -10,8 +10,9 @@ use std::cmp::{DeriveEq, Eq};
 use std::deque::{Deque};
 use std::id::{DeriveId, Id, Table};
 use std::result::{catch};
-use rt::simfs::{Access, NodeId, Opened, Refused, Stat, Told, Tree};
-use rt::simfs::{EBADF, EINVAL, EIO, EISDIR, ERANGE};
+use rt::simchild::{Proc, Spec};
+use rt::simfs::{Access, NodeId, Opened, Refused, Rename, Stat, Told, Tree};
+use rt::simfs::{EAGAIN, EBADF, EINVAL, EIO, EISDIR, ENOSYS, ENOTDIR, ERANGE};
 
 const ESPIPE: Refused = Refused::Errno(29);
 const EPIPE: Refused = Refused::Errno(32);
@@ -44,6 +45,15 @@ const ANY: u32 = 0;
 const LOOPBACK: u32 = 0x7f00_0001;
 
 impl Addr {
+    // Of the record `b` starts with (docs/systems.md §27.2).
+    pub fn of_record(b: &[u8]) -> Addr with Throw<Refused> {
+        match b {
+            [4, 0, ..] if 8 <= b.len() => Addr { ip: load_be(b, 4), port: load_le(b, 2) },
+            [6, 0, ..] if 24 <= b.len() => throw(ENOSYS),
+            _ => throw(EINVAL),
+        }
+    }
+
     // Whether two sockets, one at each, would share an address.
     fn overlaps(self, o: Addr) -> Bool {
         self.port == o.port && (self.ip == o.ip || self.ip == ANY || o.ip == ANY)
@@ -90,6 +100,21 @@ impl Ports {
         while self.from < self.held.len() && self.held[self.from] != 0 { self.from += 1 };
         EPHEMERAL.checked_add(u16::try_from(self.from)?)
     }
+}
+
+// ── Events ──
+//
+// What a poll finds of a socket, as Linux's `poll(2)` numbers them. Nothing here is ever full, so a
+// connection always takes output.
+
+const IN: i64 = 1;
+const OUT: i64 = 4;
+const ERR: i64 = 8;
+const HUP: i64 = 16;
+
+// Whether a poll may ask for the events `mask`.
+fn is_asked(mask: i64) -> Bool {
+    mask != 0 && mask & !(IN | OUT) == 0
 }
 
 // ── Connections ──
@@ -169,6 +194,18 @@ impl Conn {
         self.link is Up { no_write: false, incoming: Open | Done, .. }
     }
 
+    fn events(&self) -> i64 {
+        let ended = match self.link {
+            Up { no_read, no_write, incoming } => no_write && (no_read || !(incoming is Open)),
+            _ => true,
+        };
+        (if self.receives() { IN | OUT } else { OUT }) | (if ended {
+            HUP
+        } else {
+            0
+        }) | (if self.link is Refusing { ERR } else { 0 })
+    }
+
     // Whether both directions ended: it has no peer then, and nothing left to shut.
     fn is_over(&self) -> Bool {
         !(self.link is Up { no_write: false, .. } | Up { incoming: Open, .. })
@@ -220,6 +257,14 @@ impl Listener {
             None => true,
         }
     }
+
+    // One that a read shutdown stopped is a closed socket.
+    fn events(&self) -> i64 {
+        match &self.waiting {
+            Some(q) => if q.is_empty() { 0 } else { IN },
+            None => OUT | HUP,
+        }
+    }
 }
 
 // ── Descriptors ──
@@ -228,17 +273,30 @@ struct OpenFile {
     node: NodeId,
     read: Bool,
     write: Bool,
+    // Whether each write through it goes at the file's end.
+    append: Bool,
+    // Its lock, as `op_lock` numbers one: none 0, shared 1, exclusive 2.
+    lock: i64,
     // Whether a write through it is not synced, which its close does.
     dirty: Bool,
     // The file's bytes as a mapping took them.
     snapshot: Buf<u8>,
 }
 
+struct ProcId(u32): forget copy;
+
+impl Id for ProcId = DeriveId;
+
 enum Desc {
     Listener(Listener),
     Conn(Conn),
     File(OpenFile),
     Dir(NodeId),
+    // A child, and the end of its pipe of a stream that it handed out.
+    Child(ProcId),
+    Pipe(ProcId, usize),
+    // What finds the programs of directory `bin` at the tree's root.
+    Search,
     Closed,
 }
 
@@ -252,6 +310,8 @@ struct Row {
 
 pub struct Sim {
     rows: Table<Handle, Row>,
+    // Each child that was started, which outlives its descriptors.
+    procs: Table<ProcId, Proc>,
     // The listeners that take connections.
     listening: Buf<Handle>,
     ports: Ports,
@@ -276,6 +336,7 @@ impl Sim {
     pub fn new() -> Sim with Alloc, Panic {
         Sim {
             rows: Table::new(),
+            procs: Table::new(),
             listening: Buf::new(),
             ports: Ports { held: Buf::new(), from: 0 },
             tree: Tree::new(EPOCH),
@@ -378,7 +439,15 @@ impl Sim {
                 if f.dirty { self.tree.sync(f.node) };
                 self.tree.closed(f.node)
             },
-            Dir(_) | Closed => (),
+            Child(p) => {
+                let now = self.clock;
+                self.procs.at_mut(p).close(now)
+            },
+            Pipe(p, i) => {
+                let now = self.clock;
+                self.procs.at_mut(p).close_pipe(i, now)
+            },
+            Dir(_) | Search | Closed => (),
         }
     }
 
@@ -419,9 +488,15 @@ impl Sim {
     }
 
     // Port 0 is one the device picks.
-    pub fn listen(&mut self, addr: Addr, backlog: i64) -> Handle with Alloc, Panic, Throw<Refused> {
+    pub fn listen(&mut self, addr: Addr, backlog: i64, flags: i64) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !(flags is 0 | 1) { throw(EINVAL) };
         let backlog = usize::try_from(backlog) ?? 0;
         if backlog == 0 { throw(EINVAL) };
+        if flags != 0 { throw(ENOSYS) };
         if addr.port == 0 { addr.port = self.ports.free() ?? throw(EADDRINUSE) };
         if self.is_taken(addr) { throw(EADDRINUSE) };
         self.ports.hold(addr.port);
@@ -470,21 +545,44 @@ impl Sim {
     }
 
     // Whether a receive from `fd` is answered now.
-    pub fn receives(&self, fd: Handle) -> Bool {
-        match self.conn(fd) {
-            Some(c) => c.receives(),
-            None => true,
+    pub fn receives(&self, fd: Handle, until: i64) -> Bool with Panic {
+        match self.desc(fd) {
+            Some(Conn(c)) => c.receives(),
+            Some(Child(_) | Pipe(_, 1 | 2)) => self.has_come(fd, until),
+            _ => true,
         }
     }
 
     // How many bytes came; 0 is the end, or `to`'s.
-    pub fn recv(&mut self, fd: Handle, to: &mut [u8]) -> usize with Panic, Throw<Refused> {
-        let Conn(c) = &mut self.row(fd).desc else { throw(EINVAL) };
-        c.take(to)
+    pub fn recv(&mut self, fd: Handle, to: &mut [u8]) -> usize with Free, Panic, Throw<Refused> {
+        let now = self.clock;
+        match &mut self.row(fd).desc {
+            Conn(c) => c.take(to),
+            Child(p) => {
+                let p = *p;
+                self.procs.at_mut(p).record(now, to)
+            },
+            Pipe(_, 0) => throw(EBADF),
+            Pipe(p, i) => {
+                let (p, i) = (*p, *i);
+                self.procs.at_mut(p).read(i, now, to)
+            },
+            _ => throw(EINVAL),
+        }
     }
 
     pub fn send(&mut self, fd: Handle, from: &[u8]) -> usize with Alloc, Panic, Throw<Refused> {
-        let Conn(c) = &self.row(fd).desc else { throw(EINVAL) };
+        let c = match &self.row(fd).desc {
+            Conn(c) => c,
+            Pipe(p, 0) => {
+                let (p, now) = (*p, self.clock);
+                self.procs.at_mut(p).feed(from, now);
+                return from.len()
+            },
+            Pipe(_, _) => throw(EBADF),
+            Child(_) => throw(ENOTSOCK),
+            _ => throw(EINVAL),
+        };
         if !c.sends() { throw(EPIPE) };
         let peer = c.peer;
         let stands = match self.conn_mut(peer) {
@@ -537,11 +635,120 @@ impl Sim {
         8
     }
 
-    // Everything asked for is ready: input, 1, output, 4, or both.
-    pub fn poll(&mut self, fd: Handle, mask: i64) -> i64 with Panic, Throw<Refused> {
-        if mask == 0 || mask & !5 != 0 { throw(EINVAL) };
-        self.row(fd);
-        mask
+    // Which events of `mask`, input, 1, output, 4, or both, `fd` has, or an error or a hang-up, which a
+    // poll answers unasked. A file is always ready.
+    fn polled(&self, fd: Handle, mask: i64) -> Option<i64> with Panic {
+        let has = match self.desc(fd)? {
+            Listener(l) => l.events(),
+            Conn(c) => c.events(),
+            Pipe(_, 0) => OUT,
+            Child(_) | Pipe(_, _) => if self.has_come(fd, i64::MAX) { IN } else { 0 },
+            _ => IN | OUT,
+        };
+        Some(has & (mask | ERR | HUP))
+    }
+
+    // Whether a poll of `fd` is answered now, or refused.
+    pub fn polls(&self, fd: Handle, mask: i64) -> Bool with Panic {
+        !is_asked(mask) || self.polled(fd, mask) != Some(0)
+    }
+
+    pub fn poll(&self, fd: Handle, mask: i64) -> i64 with Panic, Throw<Refused> {
+        if !is_asked(mask) { throw(EINVAL) };
+        self.polled(fd, mask) ?? throw(NOT_OPEN)
+    }
+
+    // ── Children ──
+
+    // Starts the program that file `prog` holds, in directory `cwd`, as the record `spec` asks.
+    pub fn spawn(&mut self, prog: Handle, cwd: Handle, spec: &[u8]) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let spec = Spec::of(spec);
+        if self.dir(cwd).is_none() { throw(ENOTDIR) };
+        let file = match &self.row(prog).desc {
+            File(f) => {
+                let n = f.node;
+                if self.tree.runs(n) { Some(self.tree.bytes(n)) } else { None }
+            },
+            _ => None,
+        };
+        let p = Proc::new(file, spec, self.clock);
+        self.add(Desc::Child(self.procs.push(p)), false)
+    }
+
+    pub fn search_path(&mut self) -> Handle with Alloc, Panic {
+        self.add(Desc::Search, false)
+    }
+
+    // The program `name` of search path `fd`, to run and nothing else.
+    pub fn find_program(&mut self, fd: Handle, name: &[u8]) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !(self.row(fd).desc is Desc::Search) { throw(EINVAL) };
+        let node = self.tree.program(name);
+        self.add(
+            Desc::File(OpenFile {
+                node,
+                read: false,
+                write: false,
+                append: false,
+                lock: 0,
+                dirty: false,
+                snapshot: Buf::new(),
+            }),
+            false,
+        )
+    }
+
+    // The pipe of child `fd`'s stream, as a descriptor of its own.
+    pub fn child_pipe(&mut self, fd: Handle, stream: i64) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let p = self.child(fd);
+        let i = self.procs.at_mut(p).take_pipe(stream);
+        self.add(Desc::Pipe(p, i), false)
+    }
+
+    pub fn kill(&mut self, fd: Handle, sig: i64) with Alloc, Panic, Throw<Refused> {
+        let (p, now) = (self.child(fd), self.clock);
+        self.procs.at_mut(p).kill(sig, now)
+    }
+
+    fn child(&mut self, fd: Handle) -> ProcId with Panic, Throw<Refused> {
+        match &self.row(fd).desc {
+            Child(p) => *p,
+            _ => throw(EINVAL),
+        }
+    }
+
+    pub fn is_childs(&self, fd: Handle) -> Bool {
+        self.desc(fd) is Some(Child(_) | Pipe(_, _))
+    }
+
+    // When the child that `fd` is of answers a receive from it, or a poll for input, by itself; `None`
+    // where it does not, and for any other descriptor.
+    pub fn comes(&self, fd: Handle, until: i64) -> Option<i64> with Panic {
+        match self.desc(fd)? {
+            Child(p) => self.procs.at(*p).comes(self.clock, until),
+            Pipe(p, i) => self.procs.at(*p).pipe_comes(*i),
+            _ => None,
+        }
+    }
+
+    // The same of a poll for the events `mask`.
+    pub fn poll_comes(&self, fd: Handle, mask: i64) -> Option<i64> with Panic {
+        if is_asked(mask) && mask & IN != 0 { self.comes(fd, i64::MAX) } else { None }
+    }
+
+    fn has_come(&self, fd: Handle, until: i64) -> Bool with Panic {
+        self.comes(fd, until).is_some_and(|t| t <= self.clock)
     }
 
     // ── Labels ──
@@ -588,14 +795,15 @@ impl Sim {
         self.add(Desc::Dir(n), owes)
     }
 
-    pub fn open(&mut self, dir: Handle, path: &[u8], flags: i64) -> Handle with
+    pub fn open(&mut self, dir: Handle, path: &[u8], flags: i64, mode: i64) -> Handle with
         Alloc,
         Panic,
         Throw<Refused>,
     {
         let dir = self.dir(dir);
         let how = Access::of(flags) ?? throw(EINVAL);
-        match self.tree.open(dir, path, how) {
+        if mode & !0o777 != 0 { throw(EINVAL) };
+        match self.tree.open(dir, path, how, mode.wrap()) {
             Dir(n) => self.open_dir(n),
             File(n) => {
                 let snapshot = if how.map {
@@ -603,28 +811,73 @@ impl Sim {
                 } else {
                     Buf::new()
                 };
-                let Access { read, write, .. } = how;
-                let f = OpenFile { node: n, read, write, dirty: false, snapshot };
+                let Access { read, write, append, .. } = how;
+                let f = OpenFile { node: n, read, write, append, lock: 0, dirty: false, snapshot };
                 let owes = self.tree.owes(n);
                 self.add(Desc::File(f), owes)
             },
         }
     }
 
-    pub fn mkdir(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
-        self.tree.mkdir(self.dir(dir), path)
+    pub fn mkdir(&mut self, dir: Handle, path: &[u8], mode: i64) with Alloc, Panic, Throw<Refused> {
+        if mode & !0o777 != 0 { throw(EINVAL) };
+        self.tree.mkdir(self.dir(dir), path, mode.wrap())
     }
 
     pub fn remove(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
         self.tree.remove(self.dir(dir), path)
     }
 
-    pub fn rename(&mut self, dir: Handle, from: &[u8], to: &[u8]) with
+    pub fn rename(&mut self, dir: Handle, from: &[u8], to: &[u8], how: i64) with
         Alloc,
         Panic,
         Throw<Refused>,
     {
-        self.tree.rename(self.dir(dir), from, to)
+        let how = Rename::of(how) ?? throw(EINVAL);
+        self.tree.rename(self.dir(dir), from, to, how)
+    }
+
+    pub fn link(&mut self, dir: Handle, from: &[u8], to: &[u8]) with Alloc, Panic, Throw<Refused> {
+        self.tree.link(self.dir(dir), from, to)
+    }
+
+    // Makes `fd`'s file `len` bytes long. `reserve` is checked and no more: the tree has no blocks.
+    pub fn set_size(&mut self, fd: Handle, len: usize, reserve: i64) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !is_offset(len) || !(reserve is 0 | 1) { throw(EINVAL) };
+        let n = match self.desc(fd) {
+            Some(File(f)) if f.write => f.node,
+            None => throw(NOT_OPEN),
+            _ => throw(EINVAL),
+        };
+        if self.tree.resize(n, len) && let File(f) = &mut self.rows.at_mut(fd).desc {
+            f.dirty = true
+        }
+    }
+
+    // Gives `fd` the lock `how` of its file in place of the one it has, which it loses too where another
+    // descriptor's refuses it, as Linux's `flock` does.
+    pub fn lock(&mut self, fd: Handle, how: i64) with Panic, Throw<Refused> {
+        if !(0 <= how <= 2) { throw(EINVAL) };
+        let n = match self.desc(fd) {
+            Some(File(f)) => f.node,
+            Some(Dir(_)) => throw(EISDIR),
+            None => throw(NOT_OPEN),
+            _ => throw(EINVAL),
+        };
+        let refused = false;
+        for other in self.rows.ids() {
+            if other == fd { continue };
+            if let File(f) = &self.rows.at(other).desc && f.node == n {
+                // Two locks go together where neither is exclusive.
+                refused |= f.lock != 0 && how != 0 && 2 < f.lock + how
+            }
+        };
+        if let File(f) = &mut self.rows.at_mut(fd).desc { f.lock = if refused { 0 } else { how } };
+        if refused { throw(EAGAIN) }
     }
 
     pub fn symlink(&mut self, dir: Handle, target: &[u8], path: &[u8]) with
@@ -730,7 +983,12 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        self.tree.write(self.at(fd, off, from.len(), true), off, from);
+        let n = self.at(fd, off, from.len(), true);
+        let off = match self.desc(fd) {
+            Some(File(f)) if f.append => self.tree.bytes(n).len(),
+            _ => off,
+        };
+        self.tree.write(n, off, from);
         if !from.is_empty() && let File(f) = &mut self.rows.at_mut(fd).desc { f.dirty = true };
         from.len()
     }
@@ -747,12 +1005,22 @@ impl Sim {
     //
     // Whole, now; `None` where it would fail.
 
-    pub fn recv_room(&self, fd: Handle, len: usize) -> Option<usize> {
-        Some(self.conn(fd)?.inbox.len().min(len))
+    // A child's record is whole always.
+    pub fn recv_room(&self, fd: Handle, len: usize) -> Option<usize> with Panic {
+        match self.desc(fd)? {
+            Conn(c) => Some(c.inbox.len().min(len)),
+            Pipe(p, i @ (1 | 2)) => Some(self.procs.at(*p).unread(*i, self.clock).min(len)),
+            _ => None,
+        }
     }
 
-    pub fn send_room(&self, fd: Handle, len: usize) -> Option<usize> {
-        if self.conn(fd)?.sends() { Some(len) } else { None }
+    pub fn send_room(&self, fd: Handle, len: usize) -> Option<usize> with Panic {
+        let sends = match self.desc(fd)? {
+            Conn(c) => c.sends(),
+            Pipe(p, 0) => !self.procs.at(*p).ended(self.clock),
+            _ => false,
+        };
+        if sends { Some(len) } else { None }
     }
 
     pub fn read_room(&self, fd: Handle, off: usize, len: usize) -> Option<usize> with Panic {

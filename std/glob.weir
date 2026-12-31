@@ -25,7 +25,10 @@
 //!
 //! [`glob_in`] differs from the crate's `glob` in what `std::fs` allows. A pattern is resolved
 //! beneath the [`Dir`] it is handed, and an absolute one yields a single [`GlobError`] for `/`,
-//! `LeavesDirectory`, as does any `..` that would leave the `Dir`. A listed name's kind comes with
+//! `LeavesDirectory`, as does a `..` that would leave the `Dir` and a name written out that is a link
+//! out of it; a wildcard passes over such a `..`. Under
+//! [`MatchOptions::require_literal_leading_dot`] a component that starts with a `.` lists the hidden
+//! names it matches, where the crate's lists none of them. A listed name's kind comes with
 //! the listing ([`Dir::read_dir`]), so no name is opened to learn whether it is a directory; a
 //! symbolic link is followed where it is matched, so a link to a directory counts as one (as the
 //! crate's `stat` does), but `**` does not descend through it, so a link to an ancestor ends no
@@ -62,6 +65,9 @@ const ENTIRE_PATTERN_DOESNT_MATCH: u8 = 2;
 
 const SLASH: u32 = 0x2F;
 const DOT: u32 = 0x2E;
+
+// The stars of a pattern `matches_from` remembers a failure of.
+const STARS: usize = 64;
 
 /// How [`Pattern::matches_with`] compares (the crate's `MatchOptions`).
 pub struct MatchOptions: copy {
@@ -151,6 +157,7 @@ impl Display for Pattern {
 
 // The character at byte `i` of `b` and its width: a UTF-8 character, else the byte, escaped.
 fn unit_at(b: &[u8], i: usize) -> (u32, usize) {
+    if i < b.len() && b[i] < 0x80 { return (u32::from(b[i]), 1) };
     match char_at(b, i) {
         Some((c, w)) => (u32::from(c), w),
         None => if i < b.len() { (ESCAPE +% u32::from(b[i]), 1) } else { (0, 1) },
@@ -321,9 +328,11 @@ impl<r> Pattern in r {
         self.matches_with(s, MatchOptions::new())
     }
 
-    /// Whether `s` matches, compared as `o` says.
+    /// Whether `s` matches, compared as `o` says. In no more steps than `s` has characters times
+    /// the pattern's, whatever the two hold, while the pattern has at most 64 `*` and `**`.
     pub fn matches_with(&self, s: &[u8], o: MatchOptions) -> Bool {
-        self.matches_from(true, s, 0, 0, o) == MATCH
+        let dead = [0usize; STARS];
+        self.matches_from(true, s, 0, 0, 0, &mut dead, o) == MATCH
     }
 
     /// Whether the path `p` matches, with [`MatchOptions::new`]'s options: its bytes, matched as
@@ -340,37 +349,58 @@ impl<r> Pattern in r {
     // The crate's `matches_from`: the tokens from `ti` on against `file` from byte `at` on.
     // Each `*` tries the shortest match first and recurses on the rest, so the recursion is as
     // deep as the pattern has stars.
+    //
+    // A star that met what it may not match, a separator or a leading dot, had tried every place up to
+    // there, and an earlier star comes back to it at places further on alone. So `dead[j]`, the place
+    // after the one that stopped the `j`th star, is all there is to remember for none to be tried
+    // twice (the crate tries them again, a power of the text's length with the stars for exponent).
+    // `star` is how many stars stand before `ti`.
     fn matches_from(
         &self,
         follows: Bool,
         file: &[u8],
         at: usize,
         ti: usize,
+        star: usize,
+        dead: &mut [usize; STARS],
         o: MatchOptions,
     ) -> u8 {
         let follows_separator = follows;
         let pos = at;
         let k = ti;
+        let star = star;
         while k < self.tokens.len() {
             let token = self.tokens.get(k);
             let next = k +% 1;
             match token {
                 AnySequence | AnyRecursiveSequence => {
                     let recursive = token == AnyRecursiveSequence;
-                    let m = self.matches_from(follows_separator, file, pos, next, o);
+                    let j = star;
+                    star +%= 1;
+                    if j < STARS && pos < dead[j] { return SUB_PATTERN_DOESNT_MATCH };
+                    let m = self.matches_from(follows_separator, file, pos, next, star, dead, o);
                     if m != SUB_PATTERN_DOESNT_MATCH { return m };
                     while pos < file.len() {
                         let (c, w) = unit_at(file, pos);
                         pos +%= w;
-                        if follows_separator && o.require_literal_leading_dot && c == DOT {
-                            return SUB_PATTERN_DOESNT_MATCH
-                        };
+                        let hidden = follows_separator && o.require_literal_leading_dot && c == DOT;
                         follows_separator = c == SLASH;
-                        if recursive && !follows_separator { continue };
-                        if !recursive && o.require_literal_separator && follows_separator {
+                        if hidden
+                            || !recursive && o.require_literal_separator && follows_separator
+                        {
+                            if j < STARS { dead[j] = pos };
                             return SUB_PATTERN_DOESNT_MATCH
                         };
-                        let m = self.matches_from(follows_separator, file, pos, next, o);
+                        if recursive && !follows_separator { continue };
+                        let m = self.matches_from(
+                            follows_separator,
+                            file,
+                            pos,
+                            next,
+                            star,
+                            dead,
+                            o,
+                        );
                         if m != SUB_PATTERN_DOESNT_MATCH { return m }
                     }
                 },
@@ -605,14 +635,16 @@ impl<r> Paths in r {
         if path.as_bytes() == b"." { PathBuf::from_bytes(name) } else { path.as_path().join(name) }
     }
 
-    // Whether `p` exists, a link followed, and then whether it is a directory.
-    fn exists(&self, p: &PathBuf in r) -> Option<u8> with Fs {
+    // Whether `p` exists, a link followed, and then whether it is a directory; the error where it leads
+    // out of the directory walked.
+    fn exists(&self, p: &PathBuf in r) -> Result<Option<u8>, ErrorKind> with Fs {
         let b = p.as_bytes();
-        if b.len() == 0 { return None };
+        if b.len() == 0 { return Ok(None) };
         match self.dir.metadata(b) {
-            Ok(m) => Some(if m.is_dir() { YES } else { NO }),
-            Err(NotADirectory) | Err(NotFound) | Err(LeavesDirectory) => None,
-            Err(_) => Some(UNKNOWN),
+            Ok(m) => Ok(Some(if m.is_dir() { YES } else { NO })),
+            Err(NotADirectory) | Err(NotFound) => Ok(None),
+            Err(LeavesDirectory) => Err(LeavesDirectory),
+            Err(_) => Ok(Some(UNKNOWN)),
         }
     }
 
@@ -625,12 +657,14 @@ impl<r> Paths in r {
         let p = self.patterns.get_ref(idx);
         if !p.has_metachars {
             let s = p.as_bytes();
+            // A `.` or a `..` is there where the directory before it is.
             let special = s == b"." || s == b"..";
             let next = Paths::child(&path, s);
-            if special {
-                if self.is_dir(&path, dir) { self.add(idx, next, UNKNOWN) }
-            } else if let Some(d) = self.exists(&next) {
-                self.add(idx, next, d)
+            if special && !self.is_dir(&path, dir) { return };
+            match if s == b"." { Ok(Some(YES)) } else { self.exists(&next) } {
+                Ok(Some(d)) => self.add(idx, next, d),
+                Ok(None) => (),
+                Err(error) => self.todo.push(Failed(GlobError { path: next, error })),
             };
             return
         };
@@ -656,7 +690,6 @@ impl<r> Paths in r {
             let d = if kind.is_dir() { YES } else if kind.is_symlink() { LINK } else { NO };
             let n = e.into_file_name();
             let b = n.as_bytes();
-            if o.require_literal_leading_dot && 0 < b.len() && b[0] == b'.' { continue };
             let next = if path.as_bytes() == b"." {
                 PathBuf::from_buf(n)
             } else {
@@ -675,8 +708,11 @@ impl<r> Paths in r {
             if !lead { return };
             let dot = p.matches_with(b".", o);
             let dotdot = p.matches_with(b"..", o);
-            if dot { self.add(idx, path.as_path().join(b"."), UNKNOWN) };
-            if dotdot { self.add(idx, path.as_path().join(b".."), UNKNOWN) }
+            if dot { self.add(idx, path.as_path().join(b"."), YES) };
+            if dotdot {
+                let up: PathBuf in r = path.as_path().join(b"..");
+                if let Ok(Some(d)) = self.exists(&up) { self.add(idx, up, d) }
+            }
         }
     }
 
@@ -733,30 +769,27 @@ impl<r> Paths in r {
             };
             let idx = idx;
             let dir = dir;
+            let Some(name) = path.as_path().file_name() else { continue };
             if self.recursive_at(idx) {
                 // Consecutive `**` components are one.
                 let next = idx;
                 while self.recursive_at(next +% 1) { next +%= 1 };
                 let is_dir = self.is_dir(&path, dir);
+                // A hidden name `**` may not match is for the component after it alone.
+                let hidden = self.options.require_literal_leading_dot && name.starts_with(b".");
+                let taken = is_dir && !hidden;
                 // A linked directory matches `**` but is not descended: a link to an ancestor
                 // would make the walk a loop.
-                if is_dir && dir != LINK {
+                if taken && dir != LINK {
                     // A directory matches `**`: its names go on against it.
                     self.todo.push(
                         Item(Entry { path: path.clone(), idx: next, dir: YES, step: FILL }),
                     )
                 };
                 dir = if is_dir { YES } else { NO };
-                if is_dir {
-                    if next == last { return Some(Ok(path)) };
-                    idx = next +% 1
-                } else if next == last {
-                    continue
-                } else {
-                    idx = next +% 1
-                }
+                if next == last { if taken { return Some(Ok(path)) } else { continue } };
+                idx = next +% 1
             };
-            let Some(name) = path.as_path().file_name() else { continue };
             if !self.matches_at(idx, name) { continue };
             if idx == last {
                 if !self.require_dir || self.is_dir(&path, dir) { return Some(Ok(path)) }

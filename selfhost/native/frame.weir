@@ -17,6 +17,7 @@
 // call, and what a continuation keeps for as long as its header, which it follows.
 use std::buf::{Buf};
 use std::id::{BitSet, DeriveId, Id, Table};
+use std::iter::{successors};
 use native::mir::{Mir, Inst, Rep, Reg, Val, Slot, Label, Run, Until, HEADER};
 use native::mir::{bytes, each_def, ends};
 use native::pieces::{Work, Use, each_operand};
@@ -313,9 +314,9 @@ pub fn param_at(w: &Work, f: usize, i: usize) -> u64 with Panic {
     let at = if w.is_task(f) { HEADER } else { 8 };
     for k in 0..i {
         let r = w.reps[g.params.at + k];
-        at = at.next_multiple_of(align_of(r)) + bytes(r)
+        at = at.align_up(align_of(r)) + bytes(r)
     }
-    if i < g.params.len { at.next_multiple_of(align_of(w.reps[g.params.at + i])) } else { at }
+    if i < g.params.len { at.align_up(align_of(w.reps[g.params.at + i])) } else { at }
 }
 
 // What an instruction does to a variable, in the order it does it.
@@ -822,10 +823,8 @@ fn read_later(s: &Scan, span: Run, across: Bool) -> Sets with Alloc, Panic {
                     Writes(_, false) | Starts(_) | Ends(_) | Parts(_) => (),
                 }
             };
-            let next = s.before[b];
-            while let Some(e) = next {
+            for e in successors(s.before[b], |e| s.edges[e].before) {
                 let x = s.edges[e];
-                next = x.before;
                 let to = usize::from(x.from);
                 if (across || x.runs_on) && all.outs[to].union_with(&live) {
                     stale[to] = true;
@@ -861,11 +860,8 @@ fn held_open(s: &Scan, span: Run) -> Sets with Alloc, Panic {
                     Reads(_) | Writes(_, _) | Made(_) | Parts(_) => (),
                 }
             };
-            let next = s.after[b];
-            while let Some(e) = next {
-                let x = s.edges[e];
-                next = x.after;
-                let to = usize::from(x.to);
+            for e in successors(s.after[b], |e| s.edges[e].after) {
+                let to = usize::from(s.edges[e].to);
                 if all.ins[to].union_with(&open) {
                     stale[to] = true;
                     more = true
@@ -952,14 +948,13 @@ fn beside(p: &mut Plan, s: &Scan, u: usize, read: &Sets, held: &Sets) with Alloc
         let open = held.ins[b].clone();
         let acts = s.acts_of[b].of(&s.acts);
         // Which `Starts` and `Ends` changed something, to go back over them.
-        let changed: Buf<Bool> = Buf::new();
-        for a in acts {
-            changed.push(match *a {
+        let changed: Buf<Bool> = acts.iter().map(
+            |a| match *a {
                 Starts(n) => open.insert(n),
                 Ends(n) => open.remove(n),
                 _ => false,
-            })
-        };
+            },
+        ).collect_exact();
         let live = read.outs[b].clone();
         for i in (0..acts.len()).iter().rev() {
             match acts[i] {
@@ -1117,7 +1112,7 @@ fn laid_out(w: &Work, f: usize, p: &mut Plan) -> (u64, u64) with Alloc, Panic {
     for v in p.vars.ids() {
         let x = p.vars.at_mut(v);
         if !x.kept || !x.anywhere { continue };
-        let at = end.next_multiple_of(x.align);
+        let at = end.align_up(x.align);
         x.at = Some(at);
         end = at + x.size;
         always.push((at, end));
@@ -1134,13 +1129,13 @@ fn laid_out(w: &Work, f: usize, p: &mut Plan) -> (u64, u64) with Alloc, Panic {
     if p.align < align { p.align = align };
     if task {
         let (n, align) = placed(w, p, p.first + 1, 0, &Buf::new());
-        let at = end.next_multiple_of(align);
+        let at = end.align_up(align);
         p.past[1] = at;
         end = at + n;
         if p.align < align { p.align = align }
     };
     moved(w, p, p.first, 0);
-    let size = end.next_multiple_of(p.align);
+    let size = end.align_up(p.align);
     p.size = Some(size);
     (size, p.align)
 }
@@ -1156,7 +1151,7 @@ fn placed(w: &Work, p: &mut Plan, u: usize, low: u64, always: &Buf<(u64, u64)>) 
         let Some((k, _)) = w.pieces[c].of else { continue };
         if p.vars.at(VarId(k.0)).at.is_some() { continue };
         let (n, align) = placed(w, p, c, 0, &Buf::new());
-        let past = HEADER.next_multiple_of(align);
+        let past = HEADER.align_up(align);
         p.past[c - p.first] = past;
         let x = p.vars.at_mut(VarId(k.0));
         x.size = past + n;
@@ -1179,10 +1174,10 @@ fn placed(w: &Work, p: &mut Plan, u: usize, low: u64, always: &Buf<(u64, u64)>) 
             if let Some(at) = y.at { taken.push((at, at + y.size)) }
         };
         taken.sort_by(|a, b| a.0 < b.0);
-        let at = low.next_multiple_of(x.align);
+        let at = low.align_up(x.align);
         for &(from, to) in &taken {
             if at + x.size <= from { break };
-            if at < to { at = to.next_multiple_of(x.align) }
+            if at < to { at = to.align_up(x.align) }
         };
         p.vars.at_mut(v).at = Some(at);
         if end < at + x.size { end = at + x.size };

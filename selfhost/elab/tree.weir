@@ -10,7 +10,9 @@
 // millions of steps allocate only what the deepest path holds.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq, max};
+use std::default::{take};
 use std::id::{ListInterner};
+use std::iter::{successors};
 use std::map::{HashMap};
 use std::slice::{reverse, sort, sort_by};
 use elab::cx::{Cx};
@@ -251,7 +253,7 @@ fn judged(
     };
     if tree.is_none() { return Err(Bound) };
     if let Some(f) = w.strings.take() { return Err(f) };
-    if !w.mixed.is_empty() { return Err(Mixed(replace(&mut w.mixed, Buf::new()))) };
+    if !w.mixed.is_empty() { return Err(Mixed(take(&mut w.mixed))) };
     // The tree tests what the first arm does first, and so meets another value no arm takes.
     if !whole || w.missing.is_some() {
         let (bare, met): (Buf<ResolvedId>, Buf<ResolvedId>) = (Buf::new(), Buf::new());
@@ -598,12 +600,8 @@ impl Work {
     // What `r`, its cells all taken, binds: the names met on the way first.
     fn bound(&mut self, r: Row, occs: Span<OccId>) -> Span<Bound> with Alloc, Panic {
         let from = end(&self.m.binds);
-        let at = r.links;
-        while let Some(i) = at {
-            let l = self.links[i];
-            self.m.binds.push(l.bound);
-            at = l.before
-        };
+        let links = &self.links;
+        for i in successors(r.links, |i| links[i].before) { self.m.binds.push(links[i].bound) };
         reverse(&mut self.m.binds[from.at..]);
         for c in 0..occs.count() {
             if let Pat::Bind(by) = self.cell(r, c) {
@@ -924,8 +922,7 @@ fn chain(cx: &Cx, w: &mut Work, occs: Span<OccId>, rs: Span<Row>) -> TreeId with
     };
     if w.mixes {
         for c in 0..occs.count() {
-            let ps: Buf<ResolvedId> = Buf::new();
-            for &r in rows(&w.rows, rs) { ps.push(w.id(r, c)) };
+            let ps: Buf<ResolvedId> = rows(&w.rows, rs).iter().map(|&r| w.id(r, c)).collect_exact();
             agree(cx, w, &ps)
         }
     };
@@ -1102,13 +1099,7 @@ fn slots(w: &mut Work, rs: Span<Row>, c: usize, n: u32, at: OccId) -> Bool with 
 }
 
 fn rebuilds(w: &Work, r: Row, at: OccId) -> Bool with Panic {
-    let l = r.links;
-    while let Some(i) = l {
-        let k = w.links[i];
-        if w.m.within(k.bound.at, at) { return true };
-        l = k.before
-    };
-    false
+    successors(r.links, |i| w.links[i].before).any(|i| w.m.within(w.links[i].bound.at, at))
 }
 
 // The rows of a matrix that take each value of a test, by their places, on `Work::takes`: those
@@ -1440,8 +1431,7 @@ fn ints(
         kept.push(srs);
         held.push(Held { lo, hi, first, suffix })
     };
-    let order: Buf<usize> = Buf::new();
-    for i in 0..held.len() { order.push(i) };
+    let order: Buf<usize> = (0..held.len()).iter().collect_exact();
     sort_by(&mut order[..], |a, b| (held[*a].first, held[*a].lo) < (held[*b].first, held[*b].lo));
     let cases: Buf<IntCase> = Buf::new();
     for &i in &order {

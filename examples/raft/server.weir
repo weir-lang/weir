@@ -15,6 +15,7 @@ use std::map::{HashMap};
 use std::sync::{Notify};
 use std::fs::{Dir};
 use std::error::{ErrorKind};
+use std::io::{read_rest};
 use std::net::{Addr, Listener, Net, Shutdown, Socket};
 use std::sim::{Crash, crash_point, net_world, node, disk_root, Network, Draws};
 use std::rand::{Draw};
@@ -228,7 +229,7 @@ fn ticker(inbox: &Arc<Inbox>, tick: Int) with Net, Lock portable, Alloc portable
 // Queues `ev` for the stepping task and rings it.
 fn post(inbox: &Arc<Inbox>, ev: Event) with Net, Lock portable, Alloc portable {
     let slot = Some(ev);
-    inbox.q.with_lock(|q| if let Some(e) = replace(&mut slot, None) { q.push_back(e) });
+    inbox.q.with_lock(|q| if let Some(e) = slot.take() { q.push_back(e) });
     inbox.bell.notify_one()
 }
 
@@ -529,9 +530,7 @@ fn finish(st: &mut Stepper) -> Bool with
             // No mailbox: the connection closed.
             if let Some(mb) = st.mail.get(&(a.tag >> 32)) {
                 let slot = Some(a);
-                mb.answers.with_lock(
-                    |q| if let Some(x) = replace(&mut slot, None) { q.push_back(x) },
-                );
+                mb.answers.with_lock(|q| if let Some(x) = slot.take() { q.push_back(x) });
                 mb.bell.notify_one()
             }
         }
@@ -613,13 +612,7 @@ fn answer_in_pieces(req: &[u8]) -> Buf<u8> with Alloc, Loopback, Panic, Lock {
                 if s.send_all(one).is_err() { break };
             }
             let _shut = s.shutdown(Shutdown::Write);
-            let chunk = [0u8; 64];
-            loop {
-                match s.recv(&mut chunk) {
-                    Ok(n) => if n == 0 { break } else { got.extend_from_slice(&chunk[..n]) },
-                    Err(_) => break,
-                }
-            }
+            let _ = read_rest(&mut got, usize::MAX, |b| s.recv(b));
         };
         stop();
         got

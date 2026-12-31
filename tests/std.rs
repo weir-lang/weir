@@ -494,7 +494,8 @@ fn next_addr(f: AddrField) -> Option<AddrField> {
     match f {
         AddrField::Family => Some(AddrField::Port),
         AddrField::Port => Some(AddrField::Ip),
-        AddrField::Ip => None,
+        // `Addr` is an IPv4 one, which has no scope.
+        AddrField::Ip | AddrField::Scope => None,
     }
 }
 
@@ -1375,8 +1376,9 @@ struct Timed {
 /// `Closed`, or `Timeout` where the device ran the timer out first, never a value and never a
 /// wait left parked (`tests/std/pool_timed_cancel.weir`, 111 and 211); a `stop()` under
 /// `net::Evented` cancels a task in a 10 s timed wait, or the timer completes first
-/// (`tests/std/evented_timed_stop.weir`).
-const TIMED_WAITS: [Timed; 4] = [
+/// (`tests/std/evented_timed_stop.weir`); a signal ends the child another thread waits for, or the
+/// child's own end was first (`tests/std/command_raced_signal.weir`).
+const TIMED_WAITS: [Timed; 5] = [
     Timed {
         path: "tests/std/pool_timed_race.weir",
         counted: false,
@@ -1400,6 +1402,11 @@ const TIMED_WAITS: [Timed; 4] = [
         path: "tests/std/evented_timed_stop.weir",
         counted: false,
         want: &["value 0", "value 210000000000"],
+    },
+    Timed {
+        path: "tests/std/command_raced_signal.weir",
+        counted: false,
+        want: &["value 1003", "value 271"],
     },
 ];
 

@@ -721,9 +721,11 @@ pub fn threads_of(workers: usize) -> usize {
 /// `Threads`): `slots()` is its task table, `workers` must be at least 1 (with none a spawned
 /// task never runs) and counts threads, not tasks: more than 256 is 256, the most the runtime
 /// holds, and any number of tasks run on them, so a limit on what is open or in flight at once is
-/// a [`std::sync::Semaphore`]'s; `stopped` must start unset. `now` reads the monotonic clock and
-/// `sleep` parks the task on the reactor's timer, both in nanoseconds. The `with` ends once the body
-/// and every task have ended.
+/// a [`std::sync::Semaphore`]'s; `stopped` must start unset. [`std::thread::cpu_count`] is how many
+/// workers can compute at once; the workers have the name and the CPUs of the thread of the `with`
+/// ([`std::thread`]), and where the system has fewer threads to give, the pool runs on those it got.
+/// `now` reads the monotonic clock and `sleep` parks the task on the reactor's timer, both in
+/// nanoseconds. The `with` ends once the body and every task have ended.
 ///
 /// The `with` waits for every task, those still asleep when the body ends too; the body answers
 /// how many finished:
@@ -883,11 +885,15 @@ pub handler Pool(
             // whose join is parked first, so the scope's exit goes on (R-Device clause 15). A
             // join's own continuation is never parked here, and never cancelled.
             if slot_joined_parked(self.s) {
-                let k = slot_take_joined_parked(self.s);
-                cancel k
+                par[th] _i in 0..1 {
+                    let k = slot_take_joined_parked(self.s);
+                    cancel k
+                }
             } else if slot_parked(self.s) {
-                let k = slot_take_parked(self.s);
-                cancel k
+                par[th] _i in 0..1 {
+                    let k = slot_take_parked(self.s);
+                    cancel k
+                }
             } else {
                 break
             }

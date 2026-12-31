@@ -215,6 +215,10 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::EnvProgram
         | RtFn::StdinRead
         | RtFn::IsTerminal
+        | RtFn::Thread
+        | RtFn::StackSize
+        | RtFn::ThreadsRefused
+        | RtFn::CpuQuota
         | RtFn::OutUnit
         | RtFn::OutInt
         | RtFn::OutUint
@@ -272,6 +276,8 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::SlotEnabled
         | RtFn::SlotBytesAt
         | RtFn::SlotLabelAt
+        | RtFn::SlotTimed
+        | RtFn::SlotUntilAt
         | RtFn::SlotCompletion
         | RtFn::SlotHand
         | RtFn::SlotCompletionBool
@@ -320,6 +326,7 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::SlotGroupCancel
         | RtFn::SlotReapAt
         | RtFn::SlotFailAt
+        | RtFn::SlotEndAt
         | RtFn::SlotShortAt
         | RtFn::SysRun
         | RtFn::SysTry

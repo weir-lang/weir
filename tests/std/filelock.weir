@@ -1,0 +1,93 @@
+// `std::filelock` between locks of one file, which exclude each other as two programs' do, in one task
+// too: which kinds stand together, one that fails taking nothing from those that stand; the file read
+// and written through its lock, a lock kept in a struct; what is no lock file; every operation failing
+// in turn. What waits is filelock_tasks.weir's.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::filelock::{Exclusive, FileLock, Shared, try_lock};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::sim::{failing};
+use std::test::{assert, assert_eq};
+
+fn is_free(dir: &Dir) -> Result<Bool, ErrorKind> with Fs {
+    let held = try_lock(dir, b"l", Exclusive)?;
+    Ok(held.is_some())
+}
+
+fn kinds(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Panic {
+    {
+        let a = try_lock(dir, b"l", Shared)?;
+        {
+            let b = try_lock(dir, b"l", Shared)?;
+            assert(a.is_some() && b.is_some(), "readers beside each other");
+            assert(!is_free(dir)?, "no writer beside them")
+        };
+        // A writer that asked and got none has taken nothing from the reader that is left.
+        assert(!is_free(dir)?, "none beside one")
+    };
+    let held = try_lock(dir, b"l", Exclusive)?;
+    assert(held.is_some(), "both given back");
+    assert(try_lock(dir, b"l", Shared)?.is_none(), "no reader beside a writer");
+    destroy held;
+    assert(is_free(dir)?, "given back");
+    dir.mkdir(b"d")?;
+    assert(try_lock(dir, b"d", Shared) is Err(IsADirectory), "a directory");
+    assert(try_lock(dir, b"../l", Shared) is Err(LeavesDirectory), "outside");
+    assert(try_lock(dir, b"none/l", Shared) is Err(NotFound), "no directory");
+    Ok(())
+}
+
+// A file and its lock in one value.
+struct Store {
+    lock: FileLock,
+}
+
+impl Store {
+    fn open(dir: &Dir) -> Result<Store, ErrorKind> with Fs {
+        match try_lock(dir, b"data", Exclusive)? {
+            Some(lock) => Ok(Store { lock }),
+            None => Err(WouldBlock),
+        }
+    }
+}
+
+fn written(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    dir.write_all(b"data", b"old one")?;
+    let s = Store::open(dir)?;
+    assert(Store::open(dir) is Err(WouldBlock), "one at a time");
+    // What it holds stays until it is cut.
+    assert_eq(s.lock.file().size(), Ok(7));
+    s.lock.file().set_len(0)?;
+    s.lock.file_mut().write_all(b"a")?;
+    s.lock.file_mut().write_all(b"b")?;
+    s.lock.file().write_all_at(b"c", 2)?;
+    let Store { lock } = s;
+    lock.close()?;
+    assert(dir.read_all(b"data")? == Buf::from_slice(b"abc"), "through the lock");
+    assert(Store::open(dir).is_ok(), "closed");
+    Ok(())
+}
+
+#[test]
+fn a_failed_operation_leaves_no_lock() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    for n in 0..4 {
+        let (got, failed) = failing(n, 5, || is_free(&dir));
+        assert_eq(failed, n < 3);
+        assert_eq(got, if n < 2 { Err(InputOutputError) } else { Ok(true) });
+        assert_eq(is_free(&dir), Ok(true))
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    assert_eq(kinds(&dir), Ok(()));
+    assert_eq(written(&dir), Ok(()));
+    0
+}
+
+//> outcome: value 0
+//> trace:

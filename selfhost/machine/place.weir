@@ -17,6 +17,7 @@ use std::buf::{Buf};
 use std::cmp::{Reverse, max, min};
 use std::heap::{BinaryHeap};
 use std::id::{BitSet};
+use std::iter::{successors};
 use native::mir::{Cast, Fun, Inst, Label, Mir, Reg, Rep, Slot, Val, bytes, each_def, each_use, is_vector, written};
 use native::mir::{Lane};
 use native::mir::{Global, Un, param};
@@ -626,7 +627,7 @@ impl Plan {
             self.regs.pushed
         });
         if calls || self.anchored || 16 <= self.size {
-            self.size = up(self.size + pushed, 16) - pushed
+            self.size = (self.size + pushed).align_up(16) - pushed
         };
         self.low = if calls || self.anchored || self.regs.below < self.size { self.size } else { 0 }
     }
@@ -963,11 +964,11 @@ impl Plan {
         for &(size, k) in &self.sized {
             let align = f.slots.of(&m.slots)[usize::from(k)].align.wrap::<u32>();
             // As C aligns an array of 16 bytes or more, which `ptr_align_offset` of one shows.
-            let at = up(self.size, max(align, if 16 <= size { 16 } else { 1 }));
+            let at = self.size.align_up(max(align, if 16 <= size { 16 } else { 1 }));
             self.slots[usize::from(k)] = at;
             self.size = at + size
         };
-        self.size = up(self.size, 8)
+        self.size = self.size.align_up(8)
     }
 
     // Adds the lives of the variables among the `count` slots.
@@ -1091,12 +1092,10 @@ impl Plan {
     // The instruction that stores to the variable of `w` what a reader of its value would find there
     // in its place: the next in the text, but for those after which nothing reads it.
     fn until_store(&self, m: &Mir, f: Fun, w: Move) -> u32 with Alloc, Panic {
-        let next = w.next;
         let to = self.lives[w.value].to;
-        while let Some(n) = next {
-            let s = self.moves[n];
-            if to <= double(s.at) || !self.is_done(m, f, s.at, w.value) { return s.at };
-            next = s.next
+        for n in successors(w.next, |n| self.moves[n].next) {
+            let at = self.moves[n].at;
+            if to <= double(at) || !self.is_done(m, f, at, w.value) { return at }
         };
         0x7FFF_FFFF
     }
@@ -2082,10 +2081,6 @@ impl Plan {
 // The rank of the smallest place that holds `n` bytes, at most 64.
 fn class(n: u64) -> usize {
     if n <= 8 { 0 } else if n <= 16 { 1 } else if n <= 32 { 2 } else { 3 }
-}
-
-fn up(n: u32, align: u32) -> u32 with Panic {
-    (n + (align - 1)) & !(align - 1)
 }
 
 // What the call `i` passes arguments in.

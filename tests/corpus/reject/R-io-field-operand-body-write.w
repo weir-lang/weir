@@ -36,7 +36,7 @@ fn main[rx: Reactor, th: Threads, al: Alloc, sy: Sys, p: Panic]() -> Int {
         Ok(d) => {
             let name: Array[1] u8 = array_repeat(0u8, 1);
             let named = byte_put(array_view_mut(&mut name), 0, 102u8);
-            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15)) {
+            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15, 0o644)) {
                 Ok(fd) => {
                     with ex = Ex[rx, th](slots[al](), array_view(&buf)) {
                         ex.spawn(|| -> Unit { let r = ex.wr(&fd); () });

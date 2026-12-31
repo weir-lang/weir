@@ -115,6 +115,15 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `struct RectOf { w: Int, h: Int }` whose one use is the payload of `Rect(RectOf)`; `Rect(Int, Int)` whose arms must know which is the width | `enum Shape { Rect { w: Int, h: Int }, … }`, built `Shape::Rect { w, h }` and matched `Rect { w, .. }` | 31 |
 | `Opts { a: o.a, b: o.b, depth: 3 }`, or `let S { b, c, .. } = s; S { a: x, b, c }`, to change one field | `Opts { depth: 3, ..o }`, `S { a: x, ..s }`; `o.depth = 3` where `o` itself is to change | 31 |
 | `with Tally(&mut n) { … }` around some of the code that uses a value, to count what the value holds; `Buf::with_capacity[a](n)`; a search for `reset` on an arena | the work in an arena of its own, made under the handler: `with Tally(&mut n); let own = arena(); with own { … }`; a new arena for the next round | 33 |
+| `replace(&mut self.lines, Buf::new())`, a field read behind a `&mut` and left empty | `take(&mut self.lines)` (`std::default`), for any type with a `Default`; `replace` for a value of your choosing | 34 |
+| `Buf::with_capacity(v.len())` and a loop that pushes one item for each | `v.iter().map(f).collect_exact()`: the storage is taken once; `collect()` where the length is not known. Keep the loop where the body leaves the function, or lends what it goes over to a call that writes it | 34 |
+| `while let Some(n) = next { …; next = nodes[n].next }` | `for n in successors(first, \|n\| nodes[n].next) { … }`, `.any(…)`, `.find(…)`; keep the `while` where the body writes the nodes | 34 |
+| `partition_point`, then a `while` over what has the same key; `while end < v.len() && v[end].k == v[at].k { end += 1 }` | `for x in v.equal_range_by(\|x\| x.k.cmp(&k))` over a sorted slice; `for run in v.chunk_by(\|a, b\| a.k == b.k)` | 34 |
+| `Buf::from_slice(s.as_bytes())` of a `String` built for its bytes | `s.into_bytes()`: no copy | 34 |
+| `if m.contains_key(&k) { … } else { m.insert(k, v); … }` | `if m.try_insert(k, v).is_err() { … }`: one lookup, and the `Err` gives both back | 34 |
+| `v.reverse(); while let Some(x) = v.pop() { … }` to take each element in order; `reverse`, `truncate`, `reverse` to drop the first ones | `for x in v.into_iter() { … }`; `v.remove_range(0, n)` | 34 |
+| a second `Buf` for a body whose length is written before it | `put_prefixed(&mut out, Prefix::Varint, \|out\| …)` (`std::wire`) | 34 |
+| `if n < 64 { 1 << n } else { 0 }`, `(at + align - 1) & !(align - 1)` | `1u64.unbounded_shl(n)`, `at.align_up(align)`, which panics where `align` is no power of two | 34 |
 
 ## 1. One case: `let … else`, `if let`, `?`, `??`, a method
 
@@ -749,7 +758,7 @@ fn main() -> Int with Alloc, Lock {
 //> trace:
 ```
 
-A `Mutex`'s payload is taken out with `replace`, which leaves an empty one: `let words = total.with_lock(|t| replace(t, Buf::new()));` after a scope whose tasks filled it.
+A `Mutex`'s payload is taken out with `std::default::take`, which leaves an empty one: `let words = total.with_lock(|t| take(t));` after a scope whose tasks filled it.
 
 ## 11. A handler lends the state it writes inward
 
@@ -2159,6 +2168,76 @@ fn main() with Alloc, Panic, Stdout {
 //> 2 numbers, 0 blocks left
 //> 4 numbers, 0 blocks left
 //> 6 numbers, 0 blocks left
+//> outcome: value ()
+//> trace:
+```
+
+## 34. What std says in a call: a value taken, a chain, a run
+
+A loop that follows links, one that measures a run of equal keys, and a copy of a buffer that is about to go each have a call that says what they do. `take` moves a value out from behind a `&mut`. `successors` pulls the next link as the loop asks for it and borrows what the links are in until the loop ends, so a body that writes there stays a `while`. `collect_exact` takes its storage once, from the length the iterator knows.
+
+```weir
+use std::buf::{Buf};
+use std::default::{take};
+use std::iter::{successors};
+use std::map::{HashMap};
+use std::string::{String, println};
+
+struct Dir: copy {
+    name: Str,
+    within: Option<usize>,
+}
+
+struct Batch {
+    lines: Buf<String>,
+}
+
+impl Batch {
+    // What was gathered; an empty buffer stays in its place.
+    fn send(&mut self) -> Buf<String> with Alloc {
+        take(&mut self.lines)
+    }
+}
+
+// The path of `dirs[n]`, from the root down.
+fn path(dirs: &[Dir], n: usize) -> String with Alloc, Panic {
+    let up: Buf<usize> = successors(Some(n), |n| dirs[n].within).collect();
+    let out = String::new();
+    for &k in up.iter().rev() { out.push_fmt(f"/{dirs[k].name}") };
+    out
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let dirs = [
+        Dir { name: "usr", within: None },
+        Dir { name: "lib", within: Some(0) },
+        Dir { name: "std", within: Some(1) },
+    ];
+    let b = Batch { lines: Buf::new() };
+    for n in 0..dirs.len() { b.lines.push(path(&dirs, n)) };
+    let sent = b.send();
+    let sizes: Buf<usize> = sent.iter().map(|s| s.byte_len()).collect_exact();
+    println(f"{sent.len()} sent, {b.lines.len()} left, {sizes:?}");
+
+    // Sorted by their line.
+    let marks = [(1, "a"), (3, "b"), (3, "c"), (7, "d")];
+    for run in marks.chunk_by(|a, b| a.0 == b.0) { println(f"line {run[0].0}: {run.len()}") };
+    println(f"{marks.equal_range_by(|m| m.0.cmp(&3)):?}");
+
+    let owner: HashMap<Buf<u8>, usize> = HashMap::new();
+    for s in sent.into_iter(), n in 0.. {
+        // The map keeps the bytes the text had.
+        if owner.try_insert(s.into_bytes(), n).is_err() { println("a path twice") }
+    };
+    println(f"{owner.get_view(b"/usr/lib").copied():?}")
+}
+
+//> 3 sent, 0 left, [4, 8, 12]
+//> line 1: 1
+//> line 3: 2
+//> line 7: 1
+//> [(3, "b"), (3, "c")]
+//> Some(1)
 //> outcome: value ()
 //> trace:
 ```

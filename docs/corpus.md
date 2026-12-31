@@ -3932,7 +3932,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-io-write-at-zero-grows** ✅ a zero-length `write_at` changes nothing, even past the end: a read after a zero-length write at 3 finds an empty file (value 0)
 
-**R-sys-local-like-op-result** ❌ R-Linear: a local named like a device op hides it from no call (decision 3913), so `sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4))` runs the device op, and its `Result<Fd, Int>` holds a descriptor nothing closes (R-Sys before, when the local shadowed the op in the checker alone)
+**R-sys-local-like-op-result** ❌ R-Linear: a local named like a device op hides it from no call (decision 3913), so `sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0))` runs the device op, and its `Result<Fd, Int>` holds a descriptor nothing closes (R-Sys before, when the local shadowed the op in the checker alone)
 
 **R-sys-op-arity** ❌ W-Arity: `sys_run` takes its device op with every argument the op declares, so `op_close` with none is refused, and an unchecked run refuses it too
 
@@ -10779,7 +10779,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-listen-any-serves-loopback** ✅ A listener on `0.0.0.0:p` takes the connections to every address of the simulated host, `127.0.0.0/8`: a connect to `127.0.0.1:p`, to `127.0.0.2:p` and to `0.0.0.0:p` (the host itself, as on Linux) each queues on it, and it accepts all three
 
-**R-io-listen-port-int** ❌ W-Type: `op_listen`'s port is a `u16` and its address a `u32` (R-Device clause 9), so an `Int` port, which could name none, is no operand; unchecked, the device refuses the operands as ill-formed
+**R-io-listen-port-int** ❌ W-Type: `op_listen`'s address is a record of bytes (R-Device clause 9), so an `Int` port, which names no address, is no operand; unchecked, the device refuses the operands as ill-formed
 
 **A-io-listen-port-range** ✅ `op_listen` on port 0 binds the lowest free port from 32768, which `op_sockname` reads back, on a loopback address and on `0.0.0.0` (systems.md §27.7, superseding decision 560's `EINVAL`); a port past 65535 is no `u16`
 
@@ -10806,6 +10806,10 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-io-loopback-reap-earliest** ✅ `slot_reap[lb]` on the root's `Loopback` makes no `device` choice: the first in the device's order completes, so four in-flight timeouts of 40, 30, 20 and 10 ns, submitted in that order, complete earliest deadline first on every path, one outcome where `slot_reap[rx]` explores several (A-io-completion-order)
 
 **A-io-loopback-short-at** ✅ On the root's `Loopback` the program takes an enabled byte op short: `slot_short_at[lb](self.s, 0, 4)` moves `1 + 4 mod (m - 1)` of the `m > 1` bytes the oldest entry could move, all of `m <= 1`, and completes any other op whole; a 4-byte send moves 2, a recv of those 2 moves 1, the next recv the last 1: one outcome, 211, with no `device-short` choice; an index at the count answers 0
+
+**A-io-loopback-timed-none** ✅ On the root's `Loopback` a table whose ops in flight have no deadline has no timed wait: `slot_timed[lb](self.s)` answers 0, `slot_until_at[lb](self.s, 0)` the `Int` maximum, which is no deadline, and `slot_end_at[lb](self.s, 0, 110)` 0, ending nothing, so the listen in flight completes as ever (R-Device clause 11)
+
+**A-io-loopback-until** ✅ On the root's `Loopback` a deadline is the program's to keep (R-Device clause 11): `slot_timed[lb](self.s)` counts the waits in flight that have one, enabled or not, in submission order, `slot_until_at[lb](self.s, i)` answers the `i`th's as its op was given it, past or not, and `slot_end_at[lb](self.s, i, e)` ends it with `Err(e)`, moving nothing, an enabled one too, whose byte is the next receive's. The device ends none by itself: with nothing enabled `slot_enabled` answers 0 whatever the deadlines, and an index at the count ends nothing
 
 **A-io-now-timer-history** ✅ R-Sys clause 2, R-Device clause 10: an executor reads the clock with `sys_run[sy](op_now())` in a `tail` clause while timeouts it submitted are in flight; the simulated clock is the path's timer history, the latest deadline of the timers completed so far whatever their order (§4 device clock), so it never goes back and a task that slept `d` reads at least `d` more
 
@@ -11003,7 +11007,11 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-choice-operand** ❌ W-Type, W-Arity: `choice` takes one `Int`, the number of answers; a `Bool` count and a call with two counts are rejected
 
-**A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `u16`, `u32` or `usize` operand has that type, as for every other built-in's parameter
+**A-device-child** ✅ A child descriptor answers its records in the order of their instants, its outputs' bytes and then its end, again and again; the pipe handed out has its bytes and its end; a signal after the end is `ESRCH` (3), a record cut short, a stream that is no pipe and signal 0 are `EINVAL` (22), a file with no execute bit is `EACCES` (13), one that is no program `ENOEXEC` (8), a send to a child `ENOTSOCK` (88) and a receive past its deadline `ETIMEDOUT` (110)
+
+**A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
+
+**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: an IPv6 address record, a listen that shares its port. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
 
 **A-disk-close-clean-descriptor** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree (§4 *Device disk*): a close syncs only a descriptor written through since its last successful sync, so closing a clean descriptor of a file leaves another descriptor's writes to it unsynced, as natively, where no `fdatasync` runs; one path
 
@@ -11017,6 +11025,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-disk-names-shared-dir** ✅ R-Device clause 13 on the root's `Loopback` tree (§4 *Device disk*): a sync of a directory makes durable each earlier name change sharing a directory with one it makes durable, so a crash never takes back a change a durable one rests on; one path
 
+**A-disk-set-size-and-link** ✅ R-Device clause 13 over `op_set_size` and `op_linkat` on the root's `Loopback` tree (§4 *Device disk*): a length changed since the last sync goes back whole with a crash, or is kept, and never tears, two ways; the close of the descriptor it was changed through makes it durable. A second name of a file is a change of names, which a crash takes back and the file keeps its first
+
 **A-disk-settle** ✅ R-Device clause 13 on the root's `Loopback` tree: a write is unsynced until `op_sync` or a syncing close; `disk_unsynced[lb](-1)` answers in how many ways a crash can leave the first file holding such writes, and `disk_settle[lb](-1, how)` leaves it as a crash would, lost, kept, or torn three ways (the last write cut to its first half, missing its first half, or missing its second half with the file as long as if written, a missing byte zero past the old end); `disk_lose[lb](f, 0)` leaves the writes readable but never durable, a later sync succeeding without them and any crash taking them back, and `disk_lose[lb](f, 1)` takes them back now; one path
 
 **A-disk-settle-process** ✅ R-Device clause 13 × clause 14 on the root's `Loopback` tree: an unsynced write or name change is in the page cache of the process whose op made it, the label of its op's continuation; `disk_settle[lb](who, how)` settles `who`'s items only, its name changes with every one sharing a directory with them, earlier or later, whoever made it, then each file holding a write of its; a sync that answers `Ok` makes the file's writes durable whoever made them; one path
@@ -11026,6 +11036,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-disk-sync-reports-failure** ✅ R-Device clause 13 on the root's `Loopback` tree: `disk_lose[lb](f, how)` leaves an error the next `op_sync` through each descriptor of `f`'s file or directory open at the failure reports, `Err(5)`, changing nothing else, as Linux's errseq reports a writeback error once to each open file description; a descriptor opened before any reported it owes it too, one opened after does not; the sync after it succeeds, and what was doomed stays doomed; a crash settling the file or the directory's names takes the node's error, not a descriptor's; one path
 
 **A-env-exit-root** ✅ W-Root clause 4: in the simulated world the root's `Env` has no argument, no variable, no listed variable and no program name (`Err(2)`), a name holding `=` is `EINVAL`, and the root's `Exit.exit(3)` unwinds `main` through its guard before the run ends `exit 3`
+
+**A-env-search-path** ✅ W-Root clause 4: the environment opens nothing: in the simulated world the root's `Env` has no `PATH` (`Err(2)`), and `op_search_path` answers all the same, by the device's own search path (R-Path clause 11), which has no program there (`ENOENT`, 2)
 
 **A-exit-code-caught** ✅ W-Root clause 4: a handler of `Exit` catches an exit as any `raise` (its clause's value is the `with`'s), and `main` returning `ExitCode` ends the run `exit <code>`, the normal path to a status
 
@@ -11055,6 +11067,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-fs-preopen-sim** ✅ R-Path clause 3: `op_preopen(name)` opens a directory the root was handed by name; the simulated world is handed none, so every name answers `ENOENT`, under `Sys` and under `Loopback`, and `op_cwd` stays the one directory there
 
+**A-fs-search-path-sim** ✅ R-Path clause 11: `op_find_program` finds in the search path, `bin` of the simulated tree, a program to run, by a link too; a file with no execute bit is `EACCES` (13), a name no directory has `ENOENT` (2), one that is no single component `EINVAL` (22), as is a directory descriptor in the search path's place. The program is not read by its descriptor (`EBADF`, 9), and the search path is no directory (`ENOTDIR`, 20)
+
 **R-fs-statat-path-short** ❌ R-Path: `op_statat(&d, &f, &mut rec)` gives the directory, the path and the buffer but leaves out `follow`; a path op written with fewer operands than it takes is R-Path whichever it left out (R-Path clause 1, whose list holds `op_statat`)
 
 **A-fs-symlink-long-sim** ✅ `op_symlinkat` on the simulated tree refuses a target of `PATH_MAX` (4096) bytes or more with `ENAMETOOLONG`, as `symlink(2)` does, so no link is made that `op_readlinkat` could not read back; a target of 4095 bytes is made and read back whole.
@@ -11064,6 +11078,12 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-fs-tree-sim** ✅ R-Path on the simulated tree: a directory made, a file created, written, sized, closed with its error observed, listed in byte order, renamed into the directory, read back there, removed; each errno edge answers as Linux does
 
 **R-held-task-callee-throw-outside** ❌ R-Held: a task calls a function that throws through the handler outside it
+
+**A-io-until-run** ✅ A wait's `until` (R-Device clause 10) under `sys_run`: with nothing to complete it an `op_recv`, `op_accept` or `op_poll` answers `ETIMEDOUT` (110) once the clock is at the deadline, not before, and one whose deadline is past does at once; an op that can complete does whatever its deadline, one past included, and what a timed-out wait left waits for the next: no byte and no connection is lost. `sys_try` never waits, so it answers `None` whatever the deadline
+
+**A-io-until-submit** ✅ R-Device clause 10, §4 device clock: an `op_recv` in flight until 1 ms, beside a sleep of 1 ms after which another task sends it a byte. At the same instant either comes first: the byte (10), or the deadline, which moves nothing, so the byte is the next `op_recv`'s (21). A wait asked to cancel before its deadline is cancelled and not timed out (its guard adds 100), and an `op_accept` beside it times out (`Err(110)`) with the clock at its deadline
+
+**A-io-until-threads** ✅ R-Device clause 10, R-Sys clause 7: a deadline of a blocking call is on the device's one clock, as a sleep on another thread is. A `sys_run` receive until 2 ms and a sibling that sends at 2 ms meet at that instant, so either comes first, and the byte is this receive's (1) or the next one's (2); a `sys_run_in` receive until 1 ms, before the byte, times out (10) while its siblings wait, and one in a table whose cancel is requested answers `None` (100), its deadline a minute off or not
 
 **A-par-branch-throw-caught-inside** ✅ R-par-branch-throw-outside's fix: each branch installs the handler it throws through
 

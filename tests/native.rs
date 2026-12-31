@@ -8,6 +8,8 @@ mod base64;
 mod bind;
 #[path = "native/cgu.rs"]
 mod cgu;
+#[path = "native/children.rs"]
+mod children;
 #[path = "native/claims.rs"]
 mod claims;
 #[path = "native/cleanup.rs"]
@@ -3482,8 +3484,8 @@ fn lockfree_map_on_threads() {
 fn accept_without_connector_deadlocks() {
     let src = r#"
 fn main[sy: Sys]() -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 9090u16, 4)) {
-        Ok(l) => match sys_run[sy](op_accept(&l)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x82\x23\x7f\x00\x00\x01", 4, 0)) {
+        Ok(l) => match sys_run[sy](op_accept(&l, 9223372036854775807)) {
             Ok(s) => { sys_run[sy](op_close(s)); sys_run[sy](op_close(l)); 1 },
             Err(e) => { sys_run[sy](op_close(l)); e }
         },
@@ -3610,6 +3612,45 @@ fn cancelled_timeout_unwinds_real_backends() {
     for opts in [O0, O2] {
         run_real_backends(&Bin::build(src, opts), None, &[], 5, want);
     }
+}
+
+/// A wait's `until` (R-Device clause 10) on the real backends, by blocking calls and in flight: what
+/// the simulated device answers for the same programs, which end in no order of the clock's.
+#[test]
+fn until_real_backends() {
+    for (src, want) in [
+        (
+            include_str!("corpus/accept/A-io-until-run.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-until-submit.w"),
+            "outcome: value 1121\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-loopback-until.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+    ] {
+        run_real_backends(&Bin::build(src, O2), None, &[], 3, want);
+    }
+}
+
+/// Deadlines raced with what they wait for (`tests/native/until_race.w`): no byte and no connection
+/// is lost, twice or out of order, on either backend and on the simulated device; and no data race.
+#[test]
+fn until_race_loses_nothing() {
+    let src = include_str!("native/until_race.w");
+    let want = "outcome: value 4400\ntrace: late\n";
+    let bin = Bin::build(src, O2);
+    let sim = bin.run(Device::Sim, &[]);
+    assert_eq!(String::from_utf8_lossy(&sim.stdout), want, "sim");
+    run_real_backends(&bin, None, &[], 3, want);
+    if tsan_skipped() {
+        return;
+    }
+    let tsan = Bin::build(src, O2_TSAN);
+    run_real_backends(&tsan, Some(Sanitizer::Thread), &[], 1, want);
 }
 
 /// Decision 3994: a listed entry's completion wakes every waiter its device access may let go
@@ -3761,10 +3802,10 @@ fn par_fanout_src(branches: usize, width: ParWidth) -> String {
     )
 }
 
-/// A `par` inside `unsafe { }` in a handler's `finally` still marks the handler's frame shared,
-/// so the `Open` executor driven from outside keeps it on one thread, as without `unsafe`.
+/// A `par` inside `unsafe { }` in a handler's `finally` still marks the handler's frame shared, so
+/// each thread asks for its own copy of the per-drive fields, as without `unsafe`.
 #[test]
-fn par_inside_unsafe_keeps_its_verdict() {
+fn par_inside_unsafe_still_shares_its_frame() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/corpus/accept/A-io-accept-field-operand.w");
     let src = std::fs::read_to_string(path).expect("read case");
@@ -3779,48 +3820,45 @@ fn par_inside_unsafe_keeps_its_verdict() {
         "        } };\n        loop {",
         1,
     );
-    let blockers = |src: &str| {
+    let shared = |src: &str| {
         let an = analysis(src);
-        let pars = native::emit_llvm(&typed(&an), EmitOpts::new(an.sources()))
-            .expect("in slice")
-            .pars;
-        pars.into_iter().map(|p| p.blocker).collect::<Vec<_>>()
+        let made =
+            native::emit_llvm(&typed(&an), EmitOpts::new(an.sources())).expect("in slice");
+        let blockers: Vec<_> = made.pars.into_iter().map(|p| p.blocker).collect();
+        assert_eq!(blockers, vec![None]);
+        made.ir.matches("@weir_rt_comm").count()
     };
-    let plain = blockers(&src);
-    assert_eq!(plain, vec![Some("Open".to_string())]);
-    assert_eq!(blockers(&wrapped), plain);
+    let plain = shared(&src);
+    assert!(plain > 1, "a declaration and a call");
+    assert_eq!(shared(&wrapped), plain);
 }
 
-/// A handler whose clause holds a `par` keeps it on one thread only for a handler outside it that
-/// drives (`FnBuilder::note_par_handler`): one whose clauses all run in place is no drive,
-/// whether `tail` or a `linear` clause ending in `resume` (decision 11020), while one holding its
-/// continuation in a queue is named. Both run as the interpreter does.
+/// A `par` runs on threads whatever handler is installed outside its own, one that drives its body
+/// included, as no suspension leaves a branch towards it (`FnBuilder::note_par_handler`). Each
+/// runs as the interpreter does.
 #[test]
-fn par_kept_on_one_thread_only_by_a_driving_handler() {
+fn par_runs_on_threads_under_any_handler() {
     let fan = r#"
 effect Fan { tail op fill() -> Int; }
 handler Fanout[th: Threads](out: Atomic[Int]) for Fan shared strict cross {
     tail fill() { par[th] i in 0..2 { fetch_add(&self.out, i, SeqCst); }; atomic_load(&self.out, SeqCst) }
 }
 "#;
-    for (label, outer, install, blocker) in [
+    for (label, outer, install) in [
         (
             "tail",
             "effect T { tail op t() -> Unit; }\nhandler F for T { tail t() { () } }",
             "F",
-            None,
         ),
         (
             "linear, in place",
             "effect T { linear op t() -> Unit; }\nhandler F for T { linear t() cont k { resume k(()) } }",
             "F",
-            None,
         ),
         (
             "linear, queued",
             "effect T { linear op t() -> Unit; }\nhandler F(mut q: Queue[Unit, linear]) for T {\n    linear t() cont k { push(self.q, k); let j = pop(self.q); resume j(()) }\n    finally { drop_empty(self.q) }\n}",
             "F(queue())",
-            Some("F"),
         ),
     ] {
         let src = format!(
@@ -3831,7 +3869,7 @@ handler Fanout[th: Threads](out: Atomic[Int]) for Fan shared strict cross {
             .expect("in slice")
             .pars;
         let got: Vec<_> = pars.into_iter().map(|p| p.blocker).collect();
-        assert_eq!(got, vec![blocker.map(str::to_string)], "{label}");
+        assert_eq!(got, vec![None], "{label}");
         in_slice(label, &src);
     }
 }

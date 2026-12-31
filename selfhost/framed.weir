@@ -7,13 +7,13 @@
 // over the program. A callback and a `dyn` box show no body: each may perform every op of what it is
 // given. A task runs in none of the code that hands it over.
 use std::buf::{Buf};
+use std::graph::{Components, Edges};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
 use ast::{Block, Call, CapArg, CapParam, Clause, Closure, Expr, FieldInit, Guard, Held, Item, Kind};
 use ast::{MatchArm, Moved, NewInit, OnAbortExpr, OpDecl, Param, Program, Stmt, Ty, TypeParam};
 use ast::{WithExpr, bare};
-use check::cycles::{Edge, components};
 use check::parts::{Naming, names_of};
 use elab::name::{Name, Names};
 
@@ -1291,7 +1291,7 @@ fn decided(cx: &mut Cx, t: &Trees) -> Buf<Marked> with Alloc, Panic {
         let of = cycles(cx, t);
         for &i in &may {
             let s = &cx.sites[i];
-            if of[s.unit] == of[s.callee] { all.push((s.unit, s.nth)) }
+            if of.of(s.unit) == of.of(s.callee) { all.push((s.unit, s.nth)) }
         }
     };
     let out: Buf<Marked> = Buf::new();
@@ -1313,11 +1313,11 @@ fn decided(cx: &mut Cx, t: &Trees) -> Buf<Marked> with Alloc, Panic {
 
 // The component each unit is in, of the calls outside tasks: a `destroy` runs the glue of any struct
 // that its item names, as those it names do in turn.
-fn cycles(cx: &mut Cx, t: &Trees) -> Buf<u32> with Alloc, Panic {
+fn cycles(cx: &mut Cx, t: &Trees) -> Components<u32> with Alloc, Panic {
     let units = count(cx.units.len());
     spread(cx, t);
-    let edges: Buf<Edge> = Buf::new();
-    for r in &cx.ran { if !r.held { edges.push(Edge { from: r.from, to: r.to }) } };
+    let edges: Buf<(u32, u32)> = Buf::new();
+    for r in &cx.ran { if !r.held { edges.push((r.from, r.to)) } };
     // Two nodes for each item follow the units: what it names has glue, and has a consumer.
     let first: Buf<u32> = Buf::new();
     let nodes = units;
@@ -1337,20 +1337,18 @@ fn cycles(cx: &mut Cx, t: &Trees) -> Buf<u32> with Alloc, Panic {
             with Mentioned(&mut cx.names, &mut of) { names_of(i) };
             for x in &of {
                 let Some(a) = place(cx, cx.decls.get(x).copied()) else { continue };
-                edges.push(Edge { from, to: node(a) });
-                edges.push(Edge { from: from + 1, to: node(a) + 1 })
+                edges.push((from, node(a)));
+                edges.push((from + 1, node(a) + 1))
             };
             let Item::Struct(s) = i else { continue };
             ranges.insert(from, (start, edges.len()));
             let own = cx.names.of(s.name.as_bytes());
             if let Some(&Decl::Data(d)) = cx.decls.get(&own) && let Some(g) = cx.datas[d].glue {
-                edges.push(Edge { from, to: g })
+                edges.push((from, g))
             };
             if let Some(f) = &s.on_abort {
                 let f = cx.names.of(f.as_bytes());
-                if let Some(&Decl::Fn(f)) = cx.decls.get(&f) {
-                    edges.push(Edge { from: from + 1, to: f })
-                }
+                if let Some(&Decl::Fn(f)) = cx.decls.get(&f) { edges.push((from + 1, f)) }
             }
         }
     };
@@ -1360,15 +1358,15 @@ fn cycles(cx: &mut Cx, t: &Trees) -> Buf<u32> with Alloc, Panic {
         // Glue is run for `self`: it ends what that is made of, and one like it only by naming it.
         let within: Buf<u32> = Buf::new();
         match ranges.get(&from) {
-            Some(&(a, b)) => for x in &edges[a..b] { if x.from == from { within.push(x.to) } },
+            Some(&(a, b)) => for &(f, to) in &edges[a..b] { if f == from { within.push(to) } },
             None => within.push(from),
         };
         for &to in &within {
-            if e.free_glue { edges.push(Edge { from: u, to }) };
-            if e.free_consumers { edges.push(Edge { from: u, to: to + 1 }) }
+            if e.free_glue { edges.push((u, to)) };
+            if e.free_consumers { edges.push((u, to + 1)) }
         }
     };
-    components(usize::from(nodes), &edges[..])
+    Edges::from_pairs(usize::from(nodes), &edges).components()
 }
 
 // Where `d` is declared.

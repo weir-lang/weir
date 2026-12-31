@@ -6,6 +6,7 @@
 // of the thread's fault handlers, and as many bytes more as who starts the thread asks for.
 use std::raw::{ptr_addr};
 use std::num::{};
+use rt::flags::{stack_asked};
 use rt::sys::{At, zero};
 
 extern "C" fn c_mmap(
@@ -40,31 +41,54 @@ const GUARD_INSTALL: i32 = 102;
 
 const GUARD: usize = 4096;
 
-// A resumed task runs on its thread's own stack, and chains of them are deep.
-pub const STACK: usize = 8 << 20;
+// What a stack has that nobody asked a size of. A resumed task runs on its thread's own, and chains of
+// them are deep.
+const STACK: usize = 8 << 20;
+
+// No less, whatever the program asks for: what the runtime and std call runs there too.
+const LEAST: usize = 262_144;
+
+// The bytes of a stack that `asked` were asked for, 0 for none. Half of all addresses is more than a
+// process can map, and refuses every thread.
+pub fn sized(asked: usize) -> usize {
+    if asked == 0 { return STACK };
+    (asked.max(LEAST).min(!0usize >> 1) +% GUARD -% 1) & (0 -% GUARD)
+}
 
 pub const HANDLERS: usize = 65_536;
 
-// Mappings of threads that are over, or 0: to start one takes the kernel less. A program asks for one
-// count of bytes past the handlers' stack alone, so all are of one size.
+// Mappings of threads that are over, of at most `KEPT` bytes of stack: to start one takes the kernel less,
+// and larger ones would hold too much. Each is its stack's lowest address and, in the bits a page's
+// address has free, how many pages the stack has; or 0. A program asks for one count of bytes past the
+// handlers' stack alone.
 static SPARE: [Atomic<usize>; 8];
+
+// What a stack of the size nobody asked for has, and 1 MiB for what C's library takes of one.
+const KEPT: usize = STACK + (1 << 20);
 
 fn spare() -> &[Atomic<usize>; 8] {
     let s: At<[Atomic<usize>; 8]> = At(ptr_addr(SPARE));
     s.get()
 }
 
-// The lowest address of a thread's stack, whose mapping has `above` bytes of zeros past the stack of
-// its handlers; or 0.
-pub fn room(above: usize) -> usize {
+// The lowest address of a stack of `stacked` bytes, whose mapping has `above` bytes of zeros past the
+// stack of the thread's handlers; or 0.
+pub fn room(stacked: usize, above: usize) -> usize {
     for s in spare() {
+        if KEPT < stacked { break };
         if s.load(Relaxed) == 0 { continue };
-        let lo = s.swap(0, Acquire);
-        if lo == 0 { continue };
-        zero(lo +% STACK +% HANDLERS, above);
+        let kept = s.swap(0, Acquire);
+        if kept == 0 { continue };
+        let (lo, has) = (kept & (0 -% GUARD), (kept & (GUARD -% 1)) *% GUARD);
+        if has != stacked {
+            // Of a size asked for before.
+            unmapped(lo, has, above);
+            continue
+        };
+        zero(lo +% stacked +% HANDLERS, above);
         return lo
     };
-    let whole = GUARD +% STACK +% HANDLERS +% above;
+    let whole = GUARD +% stacked +% HANDLERS +% above;
     let at = c_mmap(0, whole, READ_WRITE, ANONYMOUS, -1, 0);
     if at +% 1 == 0 { return 0 };
     // A guard that is no mapping of its own costs the kernel less, where it has them (Linux 6.13).
@@ -76,12 +100,73 @@ pub fn room(above: usize) -> usize {
 }
 
 // The mapping whose stack starts at `lo` is no thread's.
-pub fn give_back(lo: usize, above: usize) {
+pub fn give_back(lo: usize, stacked: usize, above: usize) {
+    let kept = lo | stacked / GUARD;
     for s in spare() {
-        if s.load(Relaxed) == 0 && s.compare_exchange(0, lo, Release, Relaxed).is_ok() { return }
+        if KEPT < stacked { break };
+        if s.load(Relaxed) == 0 && s.compare_exchange(0, kept, Release, Relaxed).is_ok() { return }
     };
-    let _ = c_munmap(lo -% GUARD, GUARD +% STACK +% HANDLERS +% above);
+    unmapped(lo, stacked, above)
 }
+
+fn unmapped(lo: usize, stacked: usize, above: usize) {
+    let _ = c_munmap(lo -% GUARD, GUARD +% stacked +% HANDLERS +% above);
+}
+
+// ── The stack a thread is on ──
+
+// Its size, 0 until it is asked for on the first thread.
+#[thread_local]
+static HAS: usize;
+
+// Said of a thread as it starts.
+pub fn starts_on(stacked: usize) {
+    *At::of(HAS).get() = stacked
+}
+
+extern "C" fn c_limit(what: i32, to: &mut [usize; 2]) -> i32 link "getrlimit" {
+    to[0].wrap::<i32>() ^ what
+}
+
+const LIMIT_OF_STACK: i32 = 3;
+
+extern "C" fn c_on_stack(end: usize, run: usize, with_: usize) link "rt_on_stack" {
+    let _ = end ^ run ^ with_;
+}
+
+extern "C" fn c_guard_move(lo: usize, hi: usize, was: &mut [usize; 2]) link "weir_rt_guard_move" {
+    was[0] = lo ^ hi;
+}
+
+// Where the program asked for a larger stack than this thread has, calls the C function `run(with_)` on
+// one of that size and `extra` bytes, on this thread: `true`. `false`, and no call, where it has as much
+// or the system has no room for one.
+pub fn on_asked(run: usize, with_: usize, extra: usize, above: usize) -> Bool {
+    let asked = stack_asked().load(Relaxed);
+    if asked == 0 { return false };
+    let has = At::of(HAS).get();
+    if *has == 0 {
+        let l = [0usize; 2];
+        // No limit is all ones.
+        *has = if c_limit(LIMIT_OF_STACK, &mut l) == 0 { l[0] } else { usize::MAX }
+    };
+    let had = *has;
+    if sized(asked) <= had { return false };
+    let stacked = sized(asked) +% extra;
+    let lo = room(stacked, above);
+    if lo == 0 { return false };
+    let guard = [0usize; 2];
+    c_guard_move(lo -% GUARD, lo, &mut guard);
+    *At::of(HAS).get() = stacked;
+    c_on_stack(lo +% stacked, run, with_);
+    *At::of(HAS).get() = had;
+    let none = [0usize; 2];
+    c_guard_move(guard[0], guard[1], &mut none);
+    give_back(lo, stacked, above);
+    true
+}
+
+// ── Its heap ──
 
 extern "C" fn reserve() -> Bool link "weir_rt_pages_reserve" {
     true

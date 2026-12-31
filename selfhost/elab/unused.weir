@@ -7,6 +7,7 @@
 // lowered, an unresolved name may be meant for an import, and the item nothing reaches may be what
 // the fix calls.
 use std::buf::{Buf};
+use std::default::{take};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{Display, Fmt, String};
@@ -56,19 +57,14 @@ pub fn accepted_only(found: &mut Buf<Diagnostic>) with Free {
 
 // Puts each warning of `ds` before the first error that is after it; the errors stay in their order.
 pub fn in_place(ds: &mut Buf<Diagnostic>) with Alloc, Free {
-    let (errors, warnings): (Buf<Diagnostic>, Buf<Diagnostic>) = (Buf::new(), Buf::new());
-    for d in replace(ds, Buf::new()).into_iter() {
-        if d.severity == Severity::Error { errors.push(d) } else { warnings.push(d) }
-    };
+    let (errors, warnings) = take(ds).into_iter().partition(|d| d.severity == Severity::Error);
     warnings.sort_by_key(|d| start(d));
-    warnings.reverse();
+    let warnings = warnings.into_iter().peekable();
     for e in errors.into_iter() {
-        while warnings.last().is_some_and(|w| start(w) < start(&e)) {
-            if let Some(w) = warnings.pop() { ds.push(w) }
-        };
+        while let Some(w) = warnings.next_if(|w| start(w) < start(&e)) { ds.push(w) };
         ds.push(e)
     };
-    while let Some(w) = warnings.pop() { ds.push(w) }
+    for w in warnings { ds.push(w) }
 }
 
 fn start(d: &Diagnostic) -> (u32, u32) {
@@ -117,9 +113,9 @@ fn variables(cx: &Cx, out: &mut Buf<Diagnostic>) with Alloc, Panic {
     let sites: HashMap<(u32, u32), Sites> = HashMap::new();
     for &at in &cx.uses.binders {
         let k = (at.file, at.lo);
-        if read.contains(&k) || sites.contains_key(&k) || misnamed(cx, at) { continue };
-        sites.insert(k, Sites { others: Buf::new(), writes: Buf::new() });
-        left.push(at)
+        if read.contains(&k) || misnamed(cx, at) { continue };
+        let none = Sites { others: Buf::new(), writes: Buf::new() };
+        if sites.try_insert(k, none).is_ok() { left.push(at) }
     };
     for u in &cx.uses.rows {
         let Local(at) = u.of else { continue };
@@ -164,8 +160,7 @@ fn variable(cx: &Cx, at: Place, s: &Sites) -> Diagnostic with Alloc, Panic {
     } else {
         String::from_fmt(f"`{x}` is assigned but never read")
     };
-    let edits: Buf<Edit> = Buf::new();
-    for &w in &s.writes { edits.push(renames(cx, w)) };
+    let edits: Buf<Edit> = s.writes.iter().map(|&w| renames(cx, w)).collect_exact();
     edits.push(renames(cx, at));
     for &o in &s.others { edits.push(renames(cx, o)) };
     let d = warned(Rule::UnusedVar, at, f"{what}; if that is meant, write `{to}`");
@@ -213,13 +208,12 @@ fn imports(cx: &Cx, r: &Reached, names: &HashMap<Item, Buf<Item>>, out: &mut Buf
     for i in all { used.push(is_named(cx, i, &texts, &enums)) };
     rescue(cx, all, names, &mut used);
     let k = 0usize;
-    while k < all.len() {
-        let end = k + 1;
-        while end < all.len() && all[end].line == all[k].line { end += 1 };
-        if !r.stands(FileId(all[k].line.file)) && used[k..end].iter().any(|u| !*u) {
-            out.push(line(cx, &all[k..end], &used[k..end]))
-        };
-        k = end
+    for names in all.chunk_by(|a, b| a.line == b.line) {
+        let used = &used[k..k + names.len()];
+        k += names.len();
+        if !r.stands(FileId(names[0].line.file)) && used.contains(false) {
+            out.push(line(cx, names, used))
+        }
     }
 }
 
@@ -291,8 +285,7 @@ fn line(cx: &Cx, all: &[Import], used: &[Bool]) -> Diagnostic with Alloc, Panic 
     for i in all, &u in used { if !u { names.push(i.bound) } };
     let first = names[0];
     let (many, them) = if names.len() == 1 { ("", "it") } else { ("s", "them") };
-    let said: Buf<String> = Buf::new();
-    for &at in &names { said.push(shown(cx, at)) };
+    let said: Buf<String> = names.iter().map(|&at| shown(cx, at)).collect_exact();
     let d = warned(
         Rule::UnusedImport,
         first,

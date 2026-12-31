@@ -41,7 +41,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
     let one: Array[1] u8 = array_repeat(0u8, 1);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            match sys_run[sy](op_openat(&d, array_view(&f), 6)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 6, 0o644)) {
                 Ok(fd) => {
                     let w = sys_run[sy](op_write_at(&fd, array_view(&data), 0usize));
                     sys_run[sy](op_close(fd));
@@ -57,7 +57,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
             let lslash: Array[2] u8 = array_repeat(0u8, 2);
             put_str[p](array_view_mut(&mut lslash), 0, "l/");
             check(count(sys_run[sy](op_readlinkat(&d, array_view(&lslash), array_view_mut(&mut two)))) == 0 -% 20, "link slash: ENOTDIR");
-            let read = match sys_run[sy](op_openat(&d, array_view(&l), 1)) {
+            let read = match sys_run[sy](op_openat(&d, array_view(&l), 1, 0o644)) {
                 Ok(fd) => {
                     let n = count(sys_run[sy](op_read_at(&fd, array_view_mut(&mut back), 0usize)));
                     sys_run[sy](op_close(fd));
@@ -67,15 +67,15 @@ fn main[sy: Sys, p: Panic]() -> Int {
             };
             check(both(read == 3, match byte_get(array_view(&back), 2) { Some(b) => b == 99u8, None => false }), "followed: abc");
             let looped = unit(sys_run[sy](op_symlinkat(&d, array_view(&lp), array_view(&lp))));
-            check(both(looped == 0, opened[sy](sys_run[sy](op_openat(&d, array_view(&lp), 1))) == 40), "loop: ELOOP");
+            check(both(looped == 0, opened[sy](sys_run[sy](op_openat(&d, array_view(&lp), 1, 0o644))) == 40), "loop: ELOOP");
             check(unit(sys_run[sy](op_symlinkat(&d, array_view(&abs), array_view(&gone)))) == 18, "absolute: EXDEV");
             check(unit(sys_run[sy](op_symlinkat(&d, array_view(&up), array_view(&out)))) == 0, "out made");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&out), 1))) == 18, "out followed: EXDEV");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&out), 1, 0o644))) == 18, "out followed: EXDEV");
             let dangling = unit(sys_run[sy](op_symlinkat(&d, array_view(&nothing), array_view(&gone))));
-            check(both(dangling == 0, opened[sy](sys_run[sy](op_openat(&d, array_view(&gone), 1))) == 2), "dangling: ENOENT");
-            check(unit(sys_run[sy](op_mkdirat(&d, array_view(&l)))) == 17, "taken: EEXIST");
+            check(both(dangling == 0, opened[sy](sys_run[sy](op_openat(&d, array_view(&gone), 1, 0o644))) == 2), "dangling: ENOENT");
+            check(unit(sys_run[sy](op_mkdirat(&d, array_view(&l), 0o755))) == 17, "taken: EEXIST");
             check(unit(sys_run[sy](op_removeat(&d, array_view(&l)))) == 0, "link removed");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 1))) == 0, "target kept");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 1, 0o644))) == 0, "target kept");
             sys_run[sy](op_close(d));
             0
         },
