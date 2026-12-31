@@ -27,7 +27,7 @@
 // before it builds). Errors are `Throw<Fail>` inside, a `Fail` being static text and a span, so
 // throwing allocates nothing; `read` catches the first and makes the `TomlError`.
 use buf::{Buf};
-use bytes::{contains, decimal_tail, find, find_byte, hex_digit, is_ascii_alphanumeric, is_ascii_digit, parse_f64};
+use bytes::{contains, decimal_tail, digit_value, find, find_byte, hex_digit, is_ascii_alphanumeric, is_ascii_digit, parse_f64};
 use clone::{Clone, DeriveClone};
 use cmp::{Eq, DeriveEq, Hasher};
 use debug::{Debug, DeriveDebug};
@@ -2796,10 +2796,8 @@ fn int_class(text: &[u8], radix: u32) -> IntClass {
     let hi: u64 = 0;
     let lo: u64 = 0;
     while i < text.len() {
-        let d = match hex_digit(text[i]) {
-            Some(d) => d,
-            None => 0,
-        };
+        // The decoder checks a decimal number's bytes only at its ends and beside each `_`.
+        let Some(d) = digit_value(text[i], radix) else { return IntClass::Wide(Over::Int) };
         let Some((h, l)) = mul_add(hi, lo, u64::from(radix), u64::from(d)) else {
             return IntClass::Wide(Over::Int)
         };
@@ -3195,8 +3193,11 @@ fn error_of<r>(f: Fail, src: &[u8]) -> TomlError in r with Alloc in r {
     TomlError::new(msg, f.span, src)
 }
 
-// The whole reader: text to tree, or the first error; `edit` reports overflow as `toml_edit`.
+// The whole reader: text to tree, or the first error; `edit` reports overflow as `toml_edit`. What
+// follows it may take `src` for UTF-8, as the crate's `&str` is.
 fn read<r>(src: &[u8], edit: Bool) -> Result<Table in r, TomlError in r> with Alloc in r {
+    let text = Utf8View::prefix(src).len();
+    if text != src.len() { return Err(error_of(fail("invalid UTF-8", "", sp(text, text)), src)) }
     let built = catch(|| {
         let b: B in r = B { evs: parse_events(src), pos: 0, edit, overflow: Buf::new() };
         let root = build_document(&mut b, src);
@@ -3219,9 +3220,11 @@ fn read<r>(src: &[u8], edit: Bool) -> Result<Table in r, TomlError in r> with Al
 }
 
 /// Parses a TOML document, as `toml::from_str::<toml::Table>` does: the root table, or the
-/// first error, with the crate's message and span. A number too large for its type (an integer
-/// past `i64`, a float past `f64`) is reported after the whole text parsed, the first in sorted
-/// key order, as serde visits the crate's table; any syntax or table error wins over it.
+/// first error, with the crate's message and span. Bytes that are not UTF-8, which the crate is
+/// never given, are the error `invalid UTF-8` at the first of them, whatever else is wrong. A
+/// number too large for its type (an integer past `i64`, a float past `f64`) is reported after the
+/// whole text parsed, the first in sorted key order, as serde visits the crate's table; any syntax
+/// or table error wins over it.
 ///
 /// Time and memory are in proportion to the text's length, and brackets, a key's dots and a
 /// header's each nest at most 80 levels, so a table is no deeper than a stack takes to drop or
