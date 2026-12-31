@@ -585,7 +585,7 @@ impl Lending {
     }
 
     // What the nodes `from` hold themselves, and for some elements the storage they lie in.
-    fn held(&self, from: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+    pub fn held(&self, from: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
         let out: BitSet<Dep> = BitSet::new();
         for d in from {
             out.union_with(&self.live(d));
@@ -2300,6 +2300,25 @@ impl Lending {
         // Of a place below, all that is known is that they are somewhere there.
         let buffers = at.base.iter().all(|x| self.stood(cx, x).is_some_and(|t| is_buffer(cx, t)));
         if at.path.is_empty() && buffers { at.goes(At::Elements) }
+    }
+
+    // `at` is some elements of type `u`: where those that lie there are of another, these are further below, by
+    // steps that nothing says.
+    pub fn lies_under(&self, cx: &mut Cx, at: &mut Spot, u: TyId) with Alloc, Panic {
+        if known(&at.path) != at.path.len() { return };
+        let picked = at.path.last() is Some(At::Elements);
+        let path = Buf::from_slice(
+            &at.path[..if picked { at.path.len() - 1 } else { at.path.len() }],
+        );
+        let u = one_of(cx, u);
+        for x in &at.base {
+            let t = self.stood(cx, x).and_then(|t| self.at_path(cx, t, &path)) ?? continue;
+            t = one_of(cx, t);
+            if picked || is_buffer(cx, t) {
+                t = stored_in(cx, t).map(|t| one_of(cx, t)) ?? continue
+            };
+            if !into::may_be(cx, u, t) { return at.goes(At::Any) }
+        }
     }
 
     // Whether the place `at`, or its field `of`, is an `&mut`.

@@ -1392,11 +1392,14 @@ fn stores_in_one(cx: &mut Cx, r: &mut Run, a: &Arg) with Alloc, Panic {
         there.union_with(&r.u.behind_all(cx, &own));
     };
     let of = if let Borrow(_, u) = cx.ty(a.ty) { u } else { a.ty };
-    // Some elements it has are stored by their loan, and what lies among them as it is.
-    let had: BitSet<Dep> = BitSet::new();
-    for h in &r.u.whole(&all(&a.of)) {
-        if h.end == LIVE {
-            had.insert(h.of);
+    // Some elements it has are stored by their loan, and what lies among them as it is. One that came with none
+    // has what it was handed with: this call may have put some there by now.
+    let had = a.apart.clone();
+    if !r.u.parts_among(&had, false).is_empty() {
+        for h in &r.u.whole(&all(&a.of)) {
+            if h.end == LIVE {
+                had.insert(h.of);
+            }
         }
     };
     stores_between(cx, r, (&there, &had), &own, (of, direct))
@@ -1489,11 +1492,8 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
             if !within { continue };
             let brought = b.apart.clone();
             if cx.ty(b.ty) is Ty::Borrow(_, _) {
-                // The borrow itself is not stored where it leads, nor what the payload was borrowed through.
                 let own = r.live(b.v);
-                brought.difference_with(&r.u.above(&own));
-                // Of one that a type parameter's value has, nothing says what else it brings.
-                if to.is_empty() { brought.difference_with(&own) };
+
                 let its: BitSet<Dep> = BitSet::new();
                 for d in &there {
                     for &u in &types_at(cx, r, d) {
@@ -1504,6 +1504,13 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
                         }
                     }
                 };
+                // The borrow itself is not stored where it leads, nor what the payload was borrowed through,
+                // which the payload has none of.
+                let past = r.u.above(&own);
+                past.difference_with(&r.u.held(&its));
+                brought.difference_with(&past);
+                // Of one that a type parameter's value has, nothing says what else it brings.
+                if to.is_empty() { brought.difference_with(&own) };
                 for d in &b.reach {
                     if its.contains(d)
                         || r.u.loan(d).is_some_and(|l| excl::meets(&l.at.base, &its))
@@ -2206,6 +2213,7 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
             r.u.past_loan(cx, l, t, excl)
         };
         if s.base.is_empty() { continue };
+        if ranged && let Some(u) = into::referent(cx, t) { r.u.lies_under(cx, &mut s, u) };
         if first {
             at = s
         } else if (ranged || !excl) && at.path != s.path {
@@ -2228,6 +2236,7 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
             let s = lent(cx, r, a.v, &of);
             if s.base.is_empty() { continue };
             r.u.within(cx, &mut s, field);
+            if let Some(u) = into::referent(cx, t) { r.u.lies_under(cx, &mut s, u) };
             if first { at = s } else { at.joins(&s) };
             first = false
         }
