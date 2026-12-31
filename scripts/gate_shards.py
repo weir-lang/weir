@@ -7,6 +7,9 @@ The binaries are those `just land` runs: cargo's, but for the sweeps scripts/lan
   gate_shards.py plan <shards>                   the matrix, as JSON: a name and its suites each
   gate_shards.py run <suite>[:<i>/<n>]…          runs them on the built tree, each one after another
                                                  whatever failed before it, and exits 1 if any did
+  gate_shards.py said <run id | gate/<name>>     what a run on GitHub found: its commit, then each red
+                                                 job with the first case that failed; exits 1 unless
+                                                 all are green, 3 while it runs
 """
 
 import json
@@ -93,6 +96,41 @@ def run(args: list[str]) -> int:
     return 1 if failed else 0
 
 
+def gh(*args: str) -> str:
+    return subprocess.run(["gh", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+
+
+# A case that failed, as libtest and as tests/common `run_cases` print it, and what else ends a job.
+FAILED = re.compile(r"^(?:test (.+) \.\.\. FAILED|FAIL (\S.*)|(error(?:\[\w+\])?: .+)|##\[error\](.+))$")
+
+
+def first_failure(job: int) -> str:
+    log = gh("api", "--allow-escape-sequences", f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs")
+    lines = (re.sub(r"^\S+Z ", "", l) for l in log.splitlines())
+    found = [next(filter(None, m.groups())) for m in map(FAILED.match, lines) if m]
+    return found[0] if found else "no line of its log names a failure"
+
+
+def said(run: str) -> int:
+    if not run.isdigit():
+        runs = json.loads(gh("run", "list", "--branch", run, "--workflow", "gate.yml", "--limit", "1", "--json", "databaseId"))
+        if not runs:
+            raise SystemExit(f"gate_shards: no run of the branch {run}")
+        run = str(runs[0]["databaseId"])
+    r = json.loads(gh("run", "view", run, "--json", "headSha,headBranch,status,jobs"))
+    jobs = r["jobs"]
+    red = [j for j in jobs if j["conclusion"] in ("failure", "timed_out", "cancelled")]
+    green = sum(j["conclusion"] == "success" for j in jobs)
+    for j in red:
+        why = first_failure(j["databaseId"]) if j["conclusion"] == "failure" else j["conclusion"]
+        print(f"{j['name']}: {why}")
+    left = f", {len(jobs) - green - len(red)} still to end" if r["status"] != "completed" else ""
+    print(f"{r['headBranch']} {r['headSha']}: {green} of {len(jobs)} jobs green, {len(red)} red{left} (run {run})")
+    if r["status"] != "completed":
+        return 3
+    return 0 if green == len(jobs) else 1
+
+
 def main(argv: list[str]) -> int:
     match argv:
         case ["plan", shards]:
@@ -100,6 +138,8 @@ def main(argv: list[str]) -> int:
             return 0
         case ["run", *args] if args:
             return run(args)
+        case ["said", which]:
+            return said(which)
     print(__doc__, file=sys.stderr)
     return 2
 
