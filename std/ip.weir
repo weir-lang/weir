@@ -27,7 +27,7 @@
 //! fewer, and answers `None` for the rest; `Display` writes the canonical text (RFC 5952 for
 //! IPv6), which `parse` reads back to the same address. Both take `O(1)` memory and allocate
 //! nothing.
-use cmp::{DeriveEq, DeriveHash, DeriveOrd, Eq, Hash, Ord};
+use cmp::{DeriveEq, DeriveHash, DeriveOrd, Eq, Hash, Hasher, Ord, Order};
 use debug::{Debug};
 use option::{};
 use string::{Display, Fmt, put_str};
@@ -386,15 +386,36 @@ impl Debug for IpAddr {
 pub struct SocketAddr: copy forget {
     pub ip: IpAddr,
     pub port: u16,
-    // 0 for an IPv4 address.
+    // An IPv6 address's; what is here beside an IPv4 one, put in `ip` later, says nothing, so every
+    // reader but the record's asks `scope_id()`.
     scope: u32,
 }
 
-impl Eq for SocketAddr = DeriveEq;
+impl Eq for SocketAddr {
+    fn eq(&self, o: &SocketAddr) -> Bool {
+        self.port == o.port && self.ip == o.ip && self.scope_id() == o.scope_id()
+    }
+}
 
-impl Ord for SocketAddr = DeriveOrd;
+impl Ord for SocketAddr {
+    fn cmp(&self, o: &SocketAddr) -> Order {
+        match self.ip.cmp(&o.ip) {
+            Equal => match self.port.cmp(&o.port) {
+                Equal => self.scope_id().cmp(&o.scope_id()),
+                r => r,
+            },
+            r => r,
+        }
+    }
+}
 
-impl Hash for SocketAddr = DeriveHash;
+impl Hash for SocketAddr {
+    fn hash(&self, h: &mut Hasher) {
+        self.ip.hash(h);
+        self.port.hash(h);
+        self.scope_id().hash(h)
+    }
+}
 
 // The device's address record (std/device.weir `op_sockname`), one `const` a field of the
 // compiler's `AddrField`: the family, a zero, the port little-endian, the octets in order, then an
@@ -434,7 +455,10 @@ impl SocketAddr {
     /// The number of the network interface an IPv6 link-local address is on, written after `%`;
     /// 0 when none is named, and for every IPv4 address.
     pub const fn scope_id(self) -> u32 {
-        self.scope
+        match self.ip {
+            V4(_) => 0,
+            V6(_) => self.scope,
+        }
     }
 
     /// This address on network interface `id`; an IPv4 address as it is, which has no scope.
