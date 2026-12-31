@@ -29,7 +29,7 @@ use check::frames::{nested_from};
 use check::gets::{handles_of, part};
 use check::limits::{bit, row_of as admitted_by};
 use check::loan::{fields_lend};
-use check::migrate::{Cause, FIELDS, Mover, Sum};
+use check::migrate::{BACKINGS, Cause, FIELDS, Mover, Sum};
 use check::moves::{Hold};
 use check::nature::{Nature, matters, says};
 use check::parts::{Part, Visit, walk};
@@ -343,7 +343,7 @@ pub fn clauses(
     let body = Body {
         aborts: !a.steady,
         suspends: !a.still,
-        moves: !pins(false) && !pins(true) && !a.branched,
+        moves: !pins(false) && !pins(true),
         pinned: pins(false),
         endless: !a.ends,
     };
@@ -432,10 +432,7 @@ pub fn clauses(
     if let Some(v) = v { backed(cx, f, h, "finally enters the backing of ", &[v], out) };
     let all = units.clone();
     if let Some(v) = v { all.push(v) };
-    let why = Why::new();
-    for &v in &all {
-        moved(cx, by, &of, v, |m, q| q == FIELDS && !(m is Mover::Callback(_)), &mut why)
-    };
+    let why = across(cx, by, &of, id, &all, FIELDS);
     for &v in &all {
         if v == usize::MAX { continue };
         if by.moves[v].is_lent(Hold::Fields) { why.always = true };
@@ -444,7 +441,29 @@ pub fn clauses(
     };
     if why.holds() {
         append_fmt(out, f"holds what its fields borrow across a migration: {why.text()}\n")
+    };
+    for p in rows(&cx.prog.params, h.fields), k in 0u32.. {
+        let why = across(cx, by, &of, id, &all, BACKINGS + k);
+        if why.holds() {
+            append_fmt(out, f"holds `{show::text(cx, p.name)}` across a migration: {why.text()}\n")
+        }
     }
+}
+
+// Why the task moves while a unit of handler `id`, one of `us`, holds `what` of its state, as `Sum::whys`
+// numbers that: by what the unit does, or as a body that it resumes does.
+fn across(cx: &Cx, by: &Told, of: &Of, id: HandlerId, us: &[usize], what: u32) -> Why with
+    Alloc,
+    Panic,
+{
+    let why = Why::new();
+    for &v in us { moved(cx, by, of, v, |m, q| q == what && !(m is Mover::Callback(_)), &mut why) };
+    if of.body.moves {
+        for (ends, says) in [(false, "resume not pinned"), (true, "resume migrates")] {
+            if by.f.kept.contains(&(id, ends, what)) { why.join(&Why::of(String::from_str(says))) }
+        }
+    };
+    why
 }
 
 fn edges(a: Bool, s: Bool) -> Str {
@@ -898,7 +917,7 @@ fn held(cx: &Cx, by: &Told, of: &Of, cs: &Buf<Clause>, units: &Buf<usize>, out: 
         if v == usize::MAX { continue };
         let op = show::text(cx, c.op);
         let why = Why::new();
-        moved(cx, by, of, v, |m, q| q != FIELDS && !(m is Mover::Callback(_)), &mut why);
+        moved(cx, by, of, v, |m, q| q < BACKINGS && !(m is Mover::Callback(_)), &mut why);
         for i in 0..c.params.len { if by.moves[v].is_lent(Hold::Behind(i)) { why.always = true } };
         if why.holds() { args.push((op.clone(), why)) };
         let why = Why::new();
