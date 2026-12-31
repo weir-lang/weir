@@ -1,0 +1,148 @@
+// `std::id`'s `Slab` against the plainest model of it, a list of the rows in use and a stack of the
+// places given back: random insertions, removals, changes and sweeps, some of them under an
+// allocator that refuses at once. The rows are owned texts, so the monitors see one lost or freed
+// twice.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::id::{DeriveId, Id, Slab};
+use std::string::{String};
+use std::test::{assert, assert_eq, expect_panic};
+
+struct Row(u32): forget copy;
+
+impl Id for Row = DeriveId;
+
+struct Model {
+    // The text of each place, `None` where it was given back.
+    at: Buf<Option<usize>>,
+    // The last given back last.
+    back: Buf<usize>,
+}
+
+impl Model {
+    fn insert(&mut self, n: usize) -> usize with Alloc, Panic {
+        let k = self.back.pop().unwrap_or(self.at.len());
+        if k == self.at.len() { self.at.push(Some(n)) } else { self.at[k] = Some(n) };
+        k
+    }
+
+    fn remove(&mut self, k: usize) -> Option<usize> with Alloc, Panic {
+        if self.at.len() <= k { return None };
+        let was = replace(&mut self.at[k], None);
+        if was.is_some() { self.back.push(k) };
+        was
+    }
+
+    fn check(&self, s: &Slab<Row, String>) with Alloc, Panic {
+        let rows: Buf<(usize, usize)> = Buf::new();
+        for (k, x) in self.at.iter().enumerate() { if let Some(n) = x { rows.push((k, *n)) } };
+        assert_eq(s.len(), rows.len());
+        assert_eq(s.is_empty(), rows.is_empty());
+        let seen = 0;
+        for (i, x) in s.iter() {
+            assert_eq(i.index(), rows[seen].0);
+            assert(*x == text(rows[seen].1), "the row of the id");
+            seen += 1
+        };
+        assert_eq(seen, rows.len());
+        for k in 0..self.at.len() + 1 {
+            let held = k < self.at.len() && self.at[k].is_some();
+            assert_eq(s.get(Row(k.wrap())).is_some(), held)
+        }
+    }
+}
+
+fn text(n: usize) -> String with Alloc {
+    String::from_fmt(&n)
+}
+
+#[test]
+fn as_its_model_does() with Alloc, Panic {
+    let s: Slab<Row, String> = Slab::new();
+    let m = Model { at: Buf::new(), back: Buf::new() };
+    let seed = 7u64;
+    for step in 0..60usize {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        let draw = (seed >> 33).wrap::<usize>();
+        let k = draw / 8 % (m.at.len() + 1);
+        match draw % 8 {
+            0..=3 => {
+                let x = text(step);
+                if draw / 64 % 3 == 0 {
+                    // Refused only where the buffer must grow, and then nothing is changed.
+                    if let Some(i) = (with FailAfter(0) { Some(s.insert(x)) }) {
+                        assert_eq(i.index(), m.insert(step))
+                    }
+                } else {
+                    assert_eq(s.insert(x).index(), m.insert(step))
+                }
+            },
+            4 | 5 => {
+                let was = m.remove(k).map(|n| text(n));
+                assert(s.remove(Row(k.wrap())) == was, "what was there, once")
+            },
+            6 => if let Some(x) = s.get_mut(Row(k.wrap())) {
+                *x = text(step);
+                m.at[k] = Some(step)
+            },
+            _ => if step % 3 == 0 {
+                s.retain(|i, _| i.index() % 3 != 1);
+                for k in 0..m.at.len() {
+                    if k % 3 == 1 {
+                        m.remove(k);
+                    }
+                }
+            },
+        };
+        m.check(&s)
+    };
+    let copy = s.clone();
+    m.check(&copy);
+    let next = copy.insert(text(1000));
+    assert_eq(next.index(), s.insert(text(1000)).index())
+}
+
+#[test]
+fn a_row_given_back_is_no_row() with Alloc, Panic {
+    let s: Slab<Row, String> = Slab::new();
+    let i = s.insert(text(1));
+    s.at_mut(i).push('!');
+    assert(s.at(i).eq_str("1!"), "changed in place");
+    assert(s.remove(i).is_some() && s.remove(i).is_none(), "taken once");
+    assert_eq(
+        expect_panic(|| {
+            s.at(i);
+        }),
+        "this id names no row",
+    );
+    assert_eq(expect_panic(|| { s.at_mut(i).clear() }), "this id names no row");
+    expect_panic(|| {
+        s.at(Row(9));
+    });
+    assert(s.remove(Row(9)).is_none(), "no such place")
+}
+
+// The 257th row at once has no `u8` left; a place given back does.
+#[test]
+fn an_id_type_with_no_more_numbers() with Alloc, Panic {
+    let s: Slab<u8, Unit> = Slab::new();
+    for _ in 0..256 {
+        s.insert(());
+    };
+    let m = expect_panic(|| {
+        s.insert(());
+    });
+    assert_eq(m, "a table has no more rows than its id type has numbers");
+    assert(s.remove(40).is_some(), "a row of no size");
+    assert_eq(s.insert(()), 40);
+    assert_eq(s.len(), 256)
+}
+
+fn main() with Alloc, Panic {
+    as_its_model_does();
+    a_row_given_back_is_no_row();
+    an_id_type_with_no_more_numbers()
+}
+
+//> outcome: value ()
+//> trace:

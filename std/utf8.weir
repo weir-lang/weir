@@ -96,21 +96,37 @@ pub fn walk(b: &[u8], from: usize) -> usize ensures result <= b.len {
 /// the validation, `while let Some((c, w)) = char_at(b, i) { …; i +%= w }` walking UTF-8 a
 /// character at a time.
 pub fn char_at(b: &[u8], i: usize) -> Option<(char, usize)> ensures Some((_, w)) => w <= 4 {
-    let w = seq_at(b, i);
-    if w == 0 || w > 4 || i >= b.len() { return None };
-    let lead: u32 = match w {
-        1 => 0x7f,
-        2 => 0x1f,
-        3 => 0x0f,
-        _ => 0x07,
+    if i >= b.len() { return None };
+    let b0 = b[i];
+    if b0 < 128 { return Some((char::from(b0), 1)) };
+    multi_at(b, i, b0)
+}
+
+// `char_at` where `b0`, the byte at `i`, is not ASCII: `seq_at`'s tests, each byte's bits taken as
+// it passes.
+fn multi_at(b: &[u8], i: usize, b0: u8) -> Option<(char, usize)> ensures Some((_, w)) => w <= 4 {
+    let n = b.len();
+    let j = i +% 1;
+    if j >= n || !(b0 in 194..=244) { return None };
+    let b1 = b[j];
+    if !second_ok(b0, b1) { return None };
+    let v = u32::from(b1 & 63);
+    if b0 < 224 {
+        let c = char::from_u32(u32::from(b0 & 31) << 6 | v)?;
+        return Some((c, 2))
     };
-    let v = u32::from(b[i]) & lead;
-    for k in 1..w {
-        let j = i +% k;
-        if j < b.len() { v = v << 6 | u32::from(b[j] & 0x3f) }
+    let k = i +% 2;
+    if k >= n || !is_cont(b[k]) { return None };
+    v = v << 6 | u32::from(b[k] & 63);
+    if b0 < 240 {
+        let c = char::from_u32(u32::from(b0 & 15) << 12 | v)?;
+        return Some((c, 3))
     };
-    let c = char::from_u32(v)?;
-    Some((c, w))
+    let l = i +% 3;
+    if l >= n || !is_cont(b[l]) { return None };
+    v = v << 6 | u32::from(b[l] & 63);
+    let c = char::from_u32(u32::from(b0 & 7) << 18 | v)?;
+    Some((c, 4))
 }
 
 /// The length of the longest UTF-8 prefix of `b`: `b.len()` exactly when all of `b` is UTF-8.
@@ -512,11 +528,22 @@ pub fn char_count(b: &[u8]) -> usize {
     let i = 0usize;
     while i < n {
         let e = i +% valid_up_to(&b[i..]);
-        for k in i..e { if k < n && !is_cont(b[k]) { c +%= 1 } };
+        if e -% i < 16 {
+            for k in i..e { if k < n && !is_cont(b[k]) { c +%= 1 } }
+        } else if i <= e <= n {
+            // Of a slice, which the compiler counts by vectors.
+            for &x in &b[i..e] { if !is_cont(x) { c +%= 1 } }
+        };
+        let none = e == i;
         i = e;
         if i < n {
             c +%= 1;
-            i +%= subpart_at(b, i)
+            i +%= subpart_at(b, i);
+            // Errors side by side: a byte that starts no sequence needs no call to say so.
+            while none && i < n && seq_len(b[i]) == 0 {
+                c +%= 1;
+                i += 1
+            }
         }
     };
     c

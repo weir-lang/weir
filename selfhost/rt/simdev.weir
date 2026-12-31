@@ -396,9 +396,11 @@ struct OpenFile {
     write: Bool,
     // Whether each write through it goes at the file's end.
     append: Bool,
+    // Whether its close brings nothing to the device.
+    unsynced: Bool,
     // Its lock, as `op_lock` numbers one: none 0, shared 1, exclusive 2.
     lock: i64,
-    // Whether a write through it is not synced, which its close does.
+    // Whether a write through it is not synced, which its close does but where `unsynced`.
     dirty: Bool,
     // The file's bytes as a mapping took them.
     snapshot: Buf<u8>,
@@ -457,7 +459,7 @@ enum Desc {
     Child(ProcId),
     Pipe(ProcId, usize),
     // What finds the programs of directory `bin` at the tree's root.
-    Search,
+    Search(NodeId),
     Closed,
 }
 
@@ -473,6 +475,8 @@ struct Row {
 
 pub struct Sim {
     rows: Table<Handle, Row>,
+    // Those that are open, in no order: a run that opens and closes many looks at no other.
+    open: Buf<Handle>,
     // Each child that was started, which outlives its descriptors.
     procs: Table<ProcId, Proc>,
     // The listeners that take connections.
@@ -504,6 +508,7 @@ impl Sim {
     pub fn new() -> Sim with Alloc, Panic {
         Sim {
             rows: Table::new(),
+            open: Buf::new(),
             procs: Table::new(),
             listening: Buf::new(),
             ports: Ports { held: Buf::new(), from: 0 },
@@ -587,7 +592,9 @@ impl Sim {
     }
 
     fn add(&mut self, desc: Desc, owes: Bool) -> Handle with Alloc, Panic {
-        self.rows.push(Row { desc, label: -1, owes, options: Options([0, 0, BUFFER, BUFFER, 0]) })
+        let fd = self.rows.push(Row { desc, label: -1, owes, options: Options([0, 0, BUFFER, BUFFER, 0]) });
+        self.open.push(fd);
+        fd
     }
 
     // Closes `fd`. A connection's peer reads the end, those that wait at a listener close with it, and a
@@ -595,6 +602,9 @@ impl Sim {
     pub fn close(&mut self, fd: Handle) with Alloc, Panic, Throw<Refused> {
         let r = self.row(fd);
         let was = replace(&mut r.desc, Desc::Closed);
+        if let Some(i) = self.open.position(|o| *o == fd) {
+            let _ = self.open.swap_remove(i);
+        };
         match was {
             Udp(u) => {
                 self.udp_ports.leave(u.addr.port);
@@ -610,7 +620,7 @@ impl Sim {
                 self.stop(fd, waiting)
             },
             File(f) => {
-                if f.dirty { self.tree.sync(f.node) };
+                if f.dirty && !f.unsynced { self.tree.sync(f.node) };
                 self.tree.closed(f.node)
             },
             Child(p) => {
@@ -621,7 +631,7 @@ impl Sim {
                 let now = self.clock;
                 self.procs.at_mut(p).close_pipe(i, now)
             },
-            Dir(_) | Search | Closed => (),
+            Dir(_) | Search(_) | Closed => (),
         }
     }
 
@@ -676,13 +686,11 @@ impl Sim {
                 return true
             }
         };
-        self.ports.is_held(a.port)
-            && self.rows.iter().any(
-                |r| match &r.desc {
-                    Conn(c) => c.dialed && c.here.overlaps(a),
-                    _ => false,
-                },
-            )
+        if !self.ports.is_held(a.port) { return false };
+        for &fd in &self.open {
+            if let Some(Conn(c)) = self.desc(fd) && c.dialed && c.here.overlaps(a) { return true }
+        };
+        false
     }
 
     // Port 0 is one the device picks.
@@ -996,7 +1004,12 @@ impl Sim {
     }
 
     pub fn search_path(&mut self) -> Handle with Alloc, Panic {
-        self.add(Desc::Search, false)
+        self.search_path_in(self.tree.root())
+    }
+
+    // What finds the programs of `bin` in directory `cwd`.
+    pub fn search_path_in(&mut self, cwd: NodeId) -> Handle with Alloc, Panic {
+        self.add(Desc::Search(cwd), false)
     }
 
     // The program `name` of search path `fd`, to run and nothing else.
@@ -1005,14 +1018,16 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        if !(self.row(fd).desc is Desc::Search) { throw(EINVAL) };
-        let node = self.tree.program(name);
+        let Desc::Search(cwd) = &self.row(fd).desc else { throw(EINVAL) };
+        let cwd = *cwd;
+        let node = self.tree.program(cwd, name);
         self.add(
             Desc::File(OpenFile {
                 node,
                 read: false,
                 write: false,
                 append: false,
+                unsynced: false,
                 lock: 0,
                 dirty: false,
                 snapshot: Buf::new(),
@@ -1132,8 +1147,17 @@ impl Sim {
                 } else {
                     Buf::new()
                 };
-                let Access { read, write, append, .. } = how;
-                let f = OpenFile { node: n, read, write, append, lock: 0, dirty: false, snapshot };
+                let Access { read, write, append, unsynced, .. } = how;
+                let f = OpenFile {
+                    node: n,
+                    read,
+                    write,
+                    append,
+                    unsynced,
+                    lock: 0,
+                    dirty: false,
+                    snapshot,
+                };
                 let owes = self.tree.owes(n);
                 self.add(Desc::File(f), owes)
             },
@@ -1190,7 +1214,7 @@ impl Sim {
             _ => throw(EINVAL),
         };
         let refused = false;
-        for other in self.rows.ids() {
+        for &other in &self.open {
             if other == fd { continue };
             if let File(f) = &self.rows.at(other).desc && f.node == n {
                 // Two locks go together where neither is exclusive.
@@ -1371,7 +1395,7 @@ impl Sim {
     pub fn lose(&mut self, fd: Handle, how: i64) -> Bool with Alloc, Panic {
         let r = self.rows.as_slice().get(fd.index()) ?? return false;
         let n = r.node() ?? return false;
-        for fd in self.rows.ids() {
+        for &fd in &self.open {
             let r = self.rows.at_mut(fd);
             if r.node() == Some(n) { r.owes = true }
         };
@@ -1405,7 +1429,7 @@ impl Desc {
     fn is_opaque(&self) -> Bool {
         match self {
             File(f) => !f.read && !f.write,
-            d => d is Desc::Search,
+            d => d is Desc::Search(_),
         }
     }
 }

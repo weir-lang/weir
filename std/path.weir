@@ -26,7 +26,7 @@
 //! U+FFFD (Rust's `path.display()`), and [`Debug`] as Rust's `{:?}` of a path: `"a/b"`, a byte
 //! that is not UTF-8 as `\xFF`.
 use buf::{Buf};
-use bytes::{rfind_byte};
+use bytes::{rfind_byte, split};
 use clone::{Clone, DeriveClone};
 use cmp::{Eq, Ord, Less, Equal, Greater, Hash, Hasher};
 use debug::{Debug, put_debug_str};
@@ -562,9 +562,64 @@ impl Path {
         Some(out)
     }
 
+    /// The path at its shortest, by its text alone (Go's `path.Clean`): no `.`, no repeated or trailing
+    /// `/`, each `..` taken out with the name before it. A `..` with none before it stays, `../a`, but
+    /// after a leading `/`, whose parent is itself: `/a` of `/../a`. Never empty: `.` of `a/..` and of
+    /// the empty path. So two ways to write a file's name in a build file, a manifest or a URL are one
+    /// key. As [`Path::normalize_lexically`], which refuses a path that climbs, it says nothing of links:
+    /// where `b` is one, `a/b/../c` is not `a/c`.
+    ///
+    /// ```weir
+    /// use std::path::{Path};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     for p in [b"./a//b/../c/", b"../../x/../y", b"/../etc", b"a/.."] {
+    ///         println(&Path::new(p).clean())
+    ///     }
+    /// }
+    ///
+    /// //> a/c
+    /// //> ../../y
+    /// //> /etc
+    /// //> .
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn clean<r>(self) -> PathBuf in r with Alloc in r {
+        let out: Buf<u8> in r = Buf::with_capacity(self.b.len() +| 1);
+        self.clean_into(&mut out);
+        PathBuf { b: out }
+    }
+
+    /// Appends the bytes of [`Path::clean`] to `out`: for many paths by one buffer.
+    pub fn clean_into<r>(self, out: &mut Buf<u8> in r) with Alloc in r {
+        let start = out.len();
+        if self.has_root() { out.push(b'/') };
+        let base = out.len();
+        // No `..` takes back what stands before `floor`.
+        let floor = base;
+        for part in split(self.b, b'/') {
+            if part.is_empty() || part == b"." { continue };
+            if part == b".." {
+                if floor < out.len() {
+                    let kept = rfind_byte(tail(out.as_bytes(), floor), b'/') ?? 0;
+                    out.truncate(floor +| kept);
+                    continue
+                };
+                if start < base { continue }
+            };
+            if base < out.len() { out.push(b'/') };
+            out.extend_from_slice(part);
+            if part == b".." { floor = out.len() }
+        };
+        if out.len() == start { out.push(b'.') }
+    }
+
     /// The path with each `..` and the name before it taken out, and `.`s and repeated `/`s with
     /// them (Rust's `normalize_lexically`): `a/c` of `a/b/../c`, the empty path of `a/..`; a leading
-    /// `.` stays. `None` when a `..` climbs above where the path starts, `../a` or `/..`. It tells
+    /// `.` stays. `None` when a `..` climbs above where the path starts, `../a` or `/..`, which
+    /// [`Path::clean`] keeps. It tells
     /// paths written differently apart from different ones, in a build file or a URL, and nothing of
     /// where a path resolves: where `b` is a symbolic link, `a/b/../c` is not `a/c`. What keeps a
     /// program beneath a directory is the [`std::fs::Dir`] it opens the path from, not this.

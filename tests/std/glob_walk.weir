@@ -2,9 +2,10 @@
 // tree on disk: the tree of the crate's tests/glob-std.rs without its symbolic links (MemFs has
 // none), and each table line is a pattern and the paths the crate yielded for it, recorded by
 // a Rust probe (spikes/r10620-path/walk.rs) in a scratch directory. Then what differs by design:
-// an absolute pattern and a `..` past the directory are a `GlobError` (`LeavesDirectory`), a
-// directory that cannot be listed is one and the walk goes on, and a name that is not UTF-8 is
-// matched.
+// an absolute pattern, a `..` past the directory and a name that links out of it are a `GlobError`
+// (`LeavesDirectory`), a directory that cannot be listed is one and the walk goes on, a name that is
+// not UTF-8 is matched, and where a leading `.` is to be literal a component that has one lists the
+// hidden names (the crate, asked for `i/qwe/.*`, answers `.` and `..` alone).
 use std::fs::{Fs, Dir};
 use std::glob::{MatchOptions, Paths, PatternError, glob_in, glob_in_with};
 use std::error::{ErrorKind};
@@ -177,6 +178,18 @@ fn edges(dir: &Dir) with Fs, Alloc portable, Panic, Free {
     assert_eq(walk(dir, "/*", o).as_bytes(), b"!/");
     assert_eq(walk(dir, "/aaa", o).as_bytes(), b"!/");
     assert_eq(walk(dir, "../*", o).as_bytes(), b"!..");
+    assert_eq(walk(dir, "../aaa", o).as_bytes(), b"!..");
+    assert_eq(walk(dir, "aaa/../../x", o).as_bytes(), b"!aaa/../..");
+    // A wildcard did not ask for what is above.
+    assert_eq(walk(dir, ".*", o).as_bytes(), b"./.");
+    dir.symlink(b"../../out", b"ccc/link").expect("a link out");
+    assert_eq(walk(dir, "ccc/link", o).as_bytes(), b"!ccc/link");
+    assert_eq(walk(dir, "ccc/*", o).as_bytes(), b"ccc/link");
+    // One error for each directory that has it, and nothing for a link to itself.
+    assert_eq(walk(dir, "*/link", o).as_bytes(), b"!ccc/link");
+    dir.symlink(b"loop", b"ccc/loop").expect("a loop");
+    assert_eq(walk(dir, "ccc/loop", o).as_bytes(), b"");
+    assert_eq(walk(dir, "ccc/loop/x", o).as_bytes(), b"");
     // A name that is not UTF-8, which the crate skips.
     dir.write_all(b"xyz/w\xff", b"").expect("write");
     assert_eq(walk(dir, "xyz/w?", o).as_bytes(), b"xyz/w\xef\xbf\xbd");
@@ -190,6 +203,25 @@ fn edges(dir: &Dir) with Fs, Alloc portable, Panic, Free {
         b"attempting to read `/` resulted in an error: Path leaves the directory it is resolved beneath (paths are relative to that directory and stay beneath it; `std::fs::named` opens one the command line names)",
     );
     assert(paths.next().is_none(), "one error, then the end");
+}
+
+// A leading `.` that is to be literal: `**` neither answers a hidden directory nor enters one.
+#[test]
+fn hidden_names_are_named() with Alloc portable, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("root");
+    dir.create_dir_all(b".git/hooks").expect("mkdir");
+    dir.create_dir_all(b"src/.cache").expect("mkdir");
+    for f in &[b".gitignore", b".git/hooks/a", b"src/.env", b"src/a", b"src/.cache/a"] {
+        dir.write_all(*f, b"").expect("write")
+    };
+    let o = MatchOptions { require_literal_leading_dot: true };
+    assert_eq(walk(&dir, ".git*", o).as_bytes(), b".git .gitignore");
+    assert_eq(walk(&dir, ".git/*", o).as_bytes(), b".git/hooks");
+    assert_eq(walk(&dir, "**/.env", o).as_bytes(), b"src/.env");
+    assert_eq(walk(&dir, "**/.cache/*", o).as_bytes(), b"src/.cache/a");
+    assert_eq(walk(&dir, "**/a", o).as_bytes(), b"src/a");
+    assert_eq(walk(&dir, "**", o).as_bytes(), b"src")
 }
 
 #[test]
@@ -209,7 +241,7 @@ const PLAIN: [(Str, Str); 72] = [
     ("r/**/another/a.md", "r/another/a.md r/one/another/a.md"),
     ("", ""),
     (".", "."),
-    ("..", ".."),
+    ("..", "!.."),
     ("aaa", "aaa"),
     ("aaa/", "aaa"),
     ("a", ""),
@@ -280,7 +312,7 @@ const LITERAL: [(Str, Str); 8] = [
     ("i/**/*d*", ""),
     ("i/**/*e*", "i/qwe i/qwe/eee"),
     ("i/qwe/*", "i/qwe/eee"),
-    ("i/qwe/.*", "i/qwe/.. i/qwe/."),
+    ("i/qwe/.*", "i/qwe/.. i/qwe/. i/qwe/.aaa i/qwe/.bbb"),
     ("R/ONE/*.MD", ""),
     ("*", "aaa bbb ccc i r xyz"),
 ];

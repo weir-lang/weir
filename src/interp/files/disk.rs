@@ -19,6 +19,9 @@ enum Settle {
     /// Of a file, every change of its length kept and every write lost: the length went to the
     /// journal and the data nowhere.
     Lengths,
+    /// Of a file, its oldest write lost and every later change kept: the disk wrote them in another
+    /// order than the program, which no sync between them forbids.
+    Hole,
 }
 
 /// What of a file's last unsynced write a torn outcome puts on the disk, its first half being
@@ -37,11 +40,13 @@ enum Tear {
 }
 
 impl Settle {
-    /// `how` read totally for a file's unsynced writes `ws`: the outcome past the others, where
-    /// they have it (`lengths_part`), and else as `of` says.
+    /// `how` read totally for a file's unsynced writes `ws`: the outcomes past the others, where
+    /// they have them (`lengths_part`, then `has_hole`), and else as `of` says.
     fn of_file(how: i64, ws: &[Unsynced]) -> Settle {
         if lengths_part(ws) && how == tears(ws) {
             Settle::Lengths
+        } else if has_hole(ws) && how == file_outcomes(ws) - 1 {
+            Settle::Hole
         } else {
             Settle::of(how)
         }
@@ -192,7 +197,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 .map(|i| match how {
                     Settle::Lost => true,
                     Settle::Kept => cs[i].doomed,
-                    Settle::Torn(_) | Settle::Lengths => cs[i].doomed || Some(i) == last,
+                    Settle::Torn(_) | Settle::Lengths | Settle::Hole => {
+                        cs[i].doomed || Some(i) == last
+                    }
                 })
                 .collect();
             if self.notes.is_some() {
@@ -425,6 +432,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Vec::new();
         };
         let last = unsynced.iter().rposition(|w| !w.doomed);
+        let first = oldest(unsynced);
         (unsynced.iter().enumerate())
             .map(|(i, w)| {
                 let t = self.write_text(n, w);
@@ -433,6 +441,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     _ if w.doomed => format!("lost: {t} (its sync failed)"),
                     Settle::Lost => format!("lost: {t}"),
                     Settle::Lengths if w.to.is_none() => format!("lost: {t}"),
+                    Settle::Hole if Some(i) == first => format!("lost: {t}"),
                     Settle::Torn(_) if Some(i) == last && w.to.is_some() => format!("lost: {t}"),
                     Settle::Torn(tear) if Some(i) == last => match tear {
                         Tear::Prefix if h == 0 => format!("lost: {t}"),
@@ -444,7 +453,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                             "torn: {t}: the first {h} on the disk, the last {rest} not, the file as long as if they were"
                         ),
                     },
-                    Settle::Kept | Settle::Torn(_) | Settle::Lengths => format!("kept: {t}"),
+                    Settle::Kept | Settle::Torn(_) | Settle::Lengths | Settle::Hole => {
+                        format!("kept: {t}")
+                    }
                 }
             })
             .collect()
@@ -465,10 +476,26 @@ fn names_outcomes<'c>(cs: impl Iterator<Item = &'c NameChange>) -> i64 {
 /// back, as `Settle::of` numbers them: lost (only that when every write is doomed), kept, and
 /// the last write not doomed torn to its first half, to its second half, and, when it grew the
 /// file, to its first half at full length. A write of one byte does not tear, nor a change of
-/// size: its only torn outcome takes it back whole, none when it is the only write not doomed. The
-/// last outcome is `Settle::Lengths`, where that is none of the others.
+/// size: its only torn outcome takes it back whole, none when it is the only write not doomed. After
+/// them come `Settle::Lengths`, where that is none of the others, and `Settle::Hole`.
 fn file_outcomes(ws: &[Unsynced]) -> i64 {
-    tears(ws) + i64::from(lengths_part(ws))
+    tears(ws) + i64::from(lengths_part(ws)) + i64::from(has_hole(ws))
+}
+
+/// Whether `ws` hold two writes not doomed, of which the disk may write the later alone, which is
+/// not all kept: not where a later one covers the oldest.
+fn has_hole(ws: &[Unsynced]) -> bool {
+    let mut live = ws.iter().filter(|w| !w.doomed && w.to.is_none());
+    let Some(first) = live.next() else {
+        return false;
+    };
+    let covers = |w: &Unsynced| w.off <= first.off && first.off + first.len <= w.off + w.len;
+    live.clone().next().is_some() && !live.any(covers)
+}
+
+/// The oldest write of `ws` not doomed, which `Settle::Hole` loses.
+fn oldest(ws: &[Unsynced]) -> Option<usize> {
+    ws.iter().position(|w| !w.doomed && w.to.is_none())
 }
 
 /// Whether `ws` hold a change of length and a write, neither doomed, which the disk may part and no
@@ -506,6 +533,7 @@ fn tears(ws: &[Unsynced]) -> i64 {
 /// and than a torn one, stays as it is.
 fn settle_writes(bytes: &mut Vec<u8>, writes: &[Unsynced], how: Settle) {
     let last = writes.iter().rposition(|w| !w.doomed);
+    let first = oldest(writes);
     let whole = |i: usize| {
         !writes[i].doomed
             && match how {
@@ -513,6 +541,7 @@ fn settle_writes(bytes: &mut Vec<u8>, writes: &[Unsynced], how: Settle) {
                 Settle::Kept => true,
                 Settle::Torn(_) => Some(i) != last,
                 Settle::Lengths => writes[i].to.is_some(),
+                Settle::Hole => Some(i) != first,
             }
     };
     // The oldest write not kept whole: every older one stays as it is.
@@ -520,12 +549,8 @@ fn settle_writes(bytes: &mut Vec<u8>, writes: &[Unsynced], how: Settle) {
         return;
     };
     let mut data = Vec::with_capacity(writes.len() - from);
-    for w in writes[from..].iter().rev() {
-        let keep = match how {
-            Settle::Lost => false,
-            Settle::Lengths => w.to.is_some(),
-            Settle::Kept | Settle::Torn(_) => true,
-        } && !w.doomed;
+    for (i, w) in writes.iter().enumerate().skip(from).rev() {
+        let keep = whole(i) || matches!(how, Settle::Torn(_)) && Some(i) == last;
         data.push(keep.then(|| bytes[w.off..w.off + w.len].to_vec()));
         w.undo(bytes);
     }

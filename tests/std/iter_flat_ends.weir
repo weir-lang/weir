@@ -1,0 +1,92 @@
+// When `flat_map` and `flatten` are done with an inner iterator: it is dropped at its own end,
+// before the next one is made, and never pulled again, so that one which starts again after its
+// `None` is met once; so is an outer one. Itertools' and Rust's `flatten` tests of both ends of
+// the outer iterator: no inner one, only empty ones, an empty one first and last.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::test::{assert_eq};
+
+struct Few {
+    left: Int,
+} drop {
+    event("dropped")
+}
+
+impl Iterator for Few {
+    type Item = Int;
+
+    fn next(&mut self) -> Option<Int> {
+        if self.left == 0 {
+            event("ended");
+            return None
+        };
+        self.left -%= 1;
+        Some(self.left)
+    }
+}
+
+fn few(n: Int) -> Few {
+    event("made");
+    Few { left: n }
+}
+
+fn drained<I: Iterator<Item = Int>>(it: I) -> Buf<Int> with Alloc, I::E {
+    let out: Buf<Int> = Buf::new();
+    while let Some(x) = it.next() { out.push(x) };
+    out
+}
+
+fn main() {
+    let it = [1, 1].iter().flat_map(|n| few(*n));
+    for _ in 0..4 { if it.next().is_some() { event("item") } };
+    event("flatten");
+    let it = [0, 1].iter().map(|n| few(*n)).flatten();
+    for _ in 0..3 { if it.next().is_some() { event("item") } };
+    event("left early");
+    let it = [2, 2].iter().flat_map(|n| few(*n));
+    if it.next().is_some() { event("item") };
+}
+
+// 1, 2, `None`, and again.
+struct Again {
+    n: Int,
+}
+
+impl Iterator for Again {
+    type Item = Int;
+
+    fn next(&mut self) -> Option<Int> {
+        self.n = (self.n +% 1) % 3;
+        if self.n == 0 { None } else { Some(self.n) }
+    }
+}
+
+#[test]
+fn an_inner_one_that_starts_again() with Alloc, Panic {
+    let twice = [0, 0].iter().flat_map(|n| Again { n: *n });
+    for x in [1, 2, 1, 2] { assert_eq(twice.next(), Some(x)) };
+    assert_eq((twice.next(), twice.next()), (None, None));
+    let twice = [0, 0].iter().map(|n| Again { n: *n }).flatten();
+    assert_eq((twice.count(), twice.count()), (4, 0))
+}
+
+#[test]
+fn an_outer_one_that_starts_again() with Alloc, Panic {
+    let it = Again { n: 0 }.flat_map(|n| (0..n).iter());
+    assert_eq((it.count(), it.count()), (3, 0));
+    let it = Again { n: 0 }.map(|n| (0..n).iter()).flatten();
+    assert_eq((it.count(), it.count()), (3, 0))
+}
+
+#[test]
+fn empty_ones_anywhere() with Alloc, Panic {
+    for lens in [&[][..], &[0], &[0, 0], &[0, 2], &[2, 0], &[0, 1, 0, 0, 3, 0]] {
+        let want: Buf<Int> = Buf::new();
+        for &n in lens { for i in 0..n { want.push(i) } };
+        assert_eq(drained(lens.iter().flat_map(|n| (0..*n).iter())), want.clone());
+        assert_eq(drained(lens.iter().map(|n| (0..*n).iter()).flatten()), want)
+    }
+}
+
+//> outcome: value ()
+//> trace: made, item, ended, dropped, made, item, ended, dropped, flatten, made, ended, dropped, made, item, ended, dropped, left early, made, item, dropped

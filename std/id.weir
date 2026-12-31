@@ -3,6 +3,7 @@
 //! one id type alone, so an id of one table indexes no other:
 //!
 //! - [`Table<I, T>`](Table): rows, each named by the `I` that adding it answered;
+//! - [`Slab<I, T>`](Slab): the same of rows that are also taken out, whose places are given again;
 //! - [`IdMap<I, V>`](IdMap): a value for some of the ids, each at its place in one buffer, for the
 //!   ids of another table;
 //! - [`BitSet<I>`](BitSet): a set of ids, or of small integers (`BitSet<u32>`), a bit each;
@@ -65,7 +66,7 @@
 //! [`Table::at`] asks for `Panic`, as `v[i]` does; [`Table::get`] answers an `Option`, for an id
 //! that came from outside, out of a file or a request.
 use buf::{Buf, BufIter};
-use clone::{Clone};
+use clone::{Clone, DeriveClone};
 use cmp::{Eq, Hash, Hasher, KeyView};
 use debug::{Debug};
 use iter::{ExactSizeIterator, Iterator, RangeInclusive};
@@ -76,7 +77,8 @@ use slice::{IterMut};
 use string::{Fmt, put_str};
 
 /// A type whose values are numbered from 0: an integer, or a type over one that names the rows of
-/// one kind of table. Derive it for a tuple struct of one integer, `impl Id for TyId = DeriveId;`.
+/// one kind of table. Derive it for a tuple struct of one integer, `impl Id for TyId = DeriveId;`,
+/// or for an enum whose variants hold nothing, by [`DeriveVariantId`].
 ///
 /// The contract: `of(n)`, where it is `Some(i)`, has `i.index() == n`, and it is `Some` of every
 /// number below one it is `Some` of. An impl that breaks it makes a table answer another row, or
@@ -129,15 +131,57 @@ impl Id for u8 {
     }
 }
 
-/// Derived ids: a struct of one field is numbered as that field is, and an enum without payloads
-/// by its variants' places. Install it with `impl Id for TyId = DeriveId;`. A type of another
-/// shape has no ids: `of` is `None` for every number.
-impl DeriveId<T: reflect(Id) + copy> Id for T {
+// A derive's bound says what each field must be, not how many there are, so a struct of several is
+// taken; it has no ids, and the number it answers for each value is one no table takes room for.
+/// Derived ids of a struct of one field, numbered as that field is: `impl Id for TyId = DeriveId;`.
+/// An enum is refused, and [`DeriveVariantId`] is for one whose variants hold nothing. A struct of
+/// no field is number 0. One of several has no ids: `of` is `None` for every number, and `index`
+/// answers `usize::MAX`, for which every table here panics, answers `None` or asks for more memory
+/// than there is.
+impl DeriveId<T: reflect struct(Id) + copy> Id for T {
+    fn of(n: usize) -> Option<T> {
+        let held = 0usize;
+        comptime for _f in fields::<T>() { held +%= 1 };
+        if held == 1 || held == 0 && n == 0 { Some(T { [f]: f::of(n)? }) } else { None }
+    }
+
+    fn index(&self) -> usize {
+        let (held, n) = (0usize, 0usize);
+        comptime for f in fields::<T>() {
+            held +%= 1;
+            n = self.[f].index()
+        };
+        if held <= 1 { n } else { usize::MAX }
+    }
+}
+
+// What a payload would need for its variant to have a number of its own. No type has it.
+trait Nothing {
+    fn nothing() -> Self;
+}
+
+/// Derived ids of an enum whose variants hold nothing, numbered by their places:
+/// `impl Id for Side = DeriveVariantId;`. An enum with a payload in any variant is refused, for two
+/// of its values could have one number:
+///
+/// ```weir error R-Reflect
+/// use std::id::{DeriveVariantId, Id};
+///
+/// enum Either: forget copy {
+///     This(u8),
+///     That(u8),
+/// }
+///
+/// impl Id for Either = DeriveVariantId;
+///
+/// fn main() -> usize {
+///     Either::That(3).index()
+/// }
+/// ```
+impl DeriveVariantId<T: reflect(Nothing) + copy> Id for T {
     fn of(n: usize) -> Option<T> {
         comptime for v in variants::<T>() {
-            let fields = 0usize;
-            comptime for _f in v.fields() { fields +%= 1 };
-            if fields == 1 || fields == 0 && n == v.index { return Some([v] { [f]: f::of(n)? }) }
+            if n == v.index { return Some([v] { [f]: f::nothing() }) }
         }
         None
     }
@@ -145,10 +189,7 @@ impl DeriveId<T: reflect(Id) + copy> Id for T {
     fn index(&self) -> usize {
         comptime for v in variants::<T>() {
             match self {
-                [v](a) => {
-                    comptime for f in v.fields() { return a.[f].index() }
-                    return v.index
-                },
+                [v](_) => return v.index,
                 _ => (),
             }
         }
@@ -274,7 +315,8 @@ impl<I: Id, T: drops {Alloc}, r> Table<I, T> in r {
 
 impl<I, T: copy + owned, r> Table<I, T> in r {
     /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all rows, and
-    /// an allocation only where `o` has more than there is room for.
+    /// an allocation only where `o` has more than there is room for. Refused the memory, the table
+    /// has no rows.
     pub fn copy_from(&mut self, o: &Table<I, T>) with Alloc in r {
         self.rows.clear();
         self.rows.extend_from_slice(&o.rows)
@@ -338,6 +380,28 @@ impl<I> ExactSizeIterator for Ids<I> {
 
 /// A `V` for some ids: [`HashMap`]'s operations at an array's price, where the ids are dense, as
 /// a [`Table`]'s are. It takes room for every id up to the greatest it has held.
+///
+/// The depth of each node a walk has reached, the nodes being another table's rows:
+///
+/// ```weir
+/// use std::id::{IdMap};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let depth: IdMap<u32, usize> = IdMap::new();
+///     depth.insert(4, 1);
+///     depth.insert(1, 0);
+///     if let Some(d) = depth.get_mut(4) { *d +%= 1 };
+///     for (node, d) in &depth { println(f"{node}: {d}") };
+///     println(f"{depth.len()} {depth.contains_key(3)}")
+/// }
+///
+/// //> 1: 0
+/// //> 4: 2
+/// //> 2 false
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct IdMap<I, V> {
     at: Buf<Option<V>>,
     // How many of them are `Some`.
@@ -414,7 +478,8 @@ impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
 
 impl<I, V: copy + owned, r> IdMap<I, V> in r {
     /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all there is
-    /// room for.
+    /// room for, and an allocation only where `o` has more. Refused the memory, the map is
+    /// empty.
     pub fn copy_from(&mut self, o: &IdMap<I, V>) with Alloc in r {
         self.at.clear();
         self.held = 0;
@@ -461,6 +526,181 @@ impl<I: Id, V> Iterator for IdMapIter<I, V> {
             let k = self.k;
             self.k += 1;
             if let Some(v) = &at[k] { return Some((I::of(k)?, v)) }
+        }
+        None
+    }
+}
+
+/// Rows of `T` that come and go, each named by the `I` that adding it answered: a [`Table`] whose
+/// rows are taken out singly, so its other ids go on naming their rows, and the place of a row
+/// taken out is given to the next one. For what an arena of objects, handles or requests needs: a
+/// row lives as long as something says so, and the memory is that of the most there were at once.
+///
+/// [`Slab::insert`] and [`Slab::remove`] are O(1), and the latter allocates nothing. The last place
+/// left is the first given again, so equal programs give equal ids.
+///
+/// An id outlives its row: past its [`Slab::remove`] it names nothing until its place is taken,
+/// then the row that took it. Where a stale id may be used, keep in it a count that each row has
+/// anew. Every row is one tag larger than in a [`Table`] and read past a test of it; a table of
+/// small rows read everywhere, whose removals are rare, may want its own list of free ids instead.
+///
+/// ```weir
+/// use std::id::{DeriveId, Id, Slab};
+/// use std::string::{println};
+///
+/// struct Conn(u32): forget copy;
+///
+/// impl Id for Conn = DeriveId;
+///
+/// fn main() -> usize with Alloc, Stdout, Panic {
+///     let open: Slab<Conn, Str> = Slab::new();
+///     let a = open.insert("a");
+///     let b = open.insert("b");
+///     let gone = open.remove(a);
+///     let c = open.insert("c");
+///     println(&(gone.is_some() && open.remove(b).is_some() && open.remove(b).is_none()));
+///     println(open.at(c));
+///     open.len()
+/// }
+///
+/// //> true
+/// //> c
+/// //> outcome: value 1
+/// //> trace:
+/// ```
+pub struct Slab<I, T> {
+    slots: Buf<Slot<T>>,
+    // The free place given next.
+    free: Option<usize>,
+    // How many are `Held`.
+    held: usize,
+}
+
+enum Slot<T> {
+    Held(T),
+    // The free place given after this one; the last one names itself.
+    Vacant(usize),
+}
+
+impl<I, T> Slab<I, T> {
+    /// The number of rows it holds.
+    pub fn len(&self) -> usize {
+        self.held
+    }
+
+    /// `true` when it holds no row.
+    pub fn is_empty(&self) -> Bool {
+        self.held == 0
+    }
+}
+
+impl<I: Id, T> Slab<I, T> {
+    /// The row `i` names, or a `panic` when there is none.
+    pub fn at(&self, i: I) -> &{self} T with Panic {panic: raise} {
+        match &self.slots[i.index()] {
+            Held(x) => x,
+            Vacant(_) => panic("this id names no row"),
+        }
+    }
+
+    /// The row `i` names, to change in place, or a `panic` when there is none.
+    pub fn at_mut(&mut self, i: I) -> &{self} mut T with Panic {panic: raise} {
+        match &mut self.slots[i.index()] {
+            Held(x) => x,
+            Vacant(_) => panic("this id names no row"),
+        }
+    }
+
+    /// The row `i` names, or `None`.
+    pub fn get(&self, i: I) -> Option<&{self} T> {
+        match self.slots[..].get(i.index())? {
+            Held(x) => Some(x),
+            Vacant(_) => None,
+        }
+    }
+
+    /// The row `i` names, to change in place, or `None`.
+    pub fn get_mut(&mut self, i: I) -> Option<&{self} mut T> {
+        match self.slots[..].get_mut(i.index())? {
+            Held(x) => Some(x),
+            Vacant(_) => None,
+        }
+    }
+
+    /// Takes out the row `i` names, whose place the next [`Slab::insert`] gives, or answers `None`
+    /// when there is none, as when it was taken out before.
+    pub fn remove(&mut self, i: I) -> Option<T> {
+        let k = i.index();
+        let slot = self.slots[..].get_mut(k)?;
+        if slot is Vacant(_) { return None };
+        let Held(x) = replace(slot, Vacant(self.free.unwrap_or(k))) else { return None };
+        self.free = Some(k);
+        self.held -%= 1;
+        Some(x)
+    }
+
+    /// Each row's id and the row, in the order of the ids. O(the most rows there were at once).
+    pub fn iter(&self) -> SlabIter<I, T> {
+        SlabIter { slots: &self.slots, at: 0 }
+    }
+}
+
+impl<I: Id, T: drops {Alloc}, r> Slab<I, T> in r {
+    /// An empty slab; it allocates nothing until the first [`Slab::insert`].
+    pub fn new() -> Slab<I, T> in r with Alloc in r {
+        Slab { slots: Buf::new(), free: None, held: 0 }
+    }
+
+    /// Adds `x` and answers its id, that of the last row taken out whose place is still free, else
+    /// one no row had. A `panic` when `I` has no more: at 2^32 rows at once for one over a `u32`.
+    /// Amortised O(1); it allocates only where no place is free.
+    pub fn insert(&mut self, x: T) -> I with Alloc in r, Panic {panic: raise} {
+        let k = self.free.unwrap_or(self.slots.len());
+        let i = next(k) on_abort { destroy x };
+        match self.slots[..].get_mut(k) {
+            Some(slot) => {
+                let after = if let Vacant(after) = slot { *after } else { k };
+                *slot = Held(x);
+                self.free = if after == k { None } else { Some(after) }
+            },
+            None => self.slots.push(Held(x)),
+        };
+        self.held +%= 1;
+        i
+    }
+}
+
+impl<I: Id, T: drops {Free}, r> Slab<I, T> in r {
+    /// Keeps the rows `keep` accepts, with their ids, and destroys the others, in the order of the
+    /// ids: the sweep of a collection. O(the most rows there were at once).
+    pub fn retain(&mut self, keep: fn(I, &T) -> Bool) with Free in r {
+        for k in 0..self.slots.len() {
+            if k >= self.slots.len() { return };
+            let Held(x) = &self.slots[k] else { continue };
+            let Some(i) = I::of(k) else { return };
+            if keep(i, x) { continue };
+            self.held -%= 1;
+            self.slots[k] = Vacant(self.free.unwrap_or(k));
+            self.free = Some(k)
+        }
+    }
+}
+
+/// The iterator [`Slab::iter`] returns.
+pub struct SlabIter<I, T>: forget {
+    slots: &Buf<Slot<T>>,
+    at: usize,
+}
+
+impl<I: Id, T> Iterator for SlabIter<I, T> {
+    type Item = (I, &T);
+
+    fn next(&mut self) -> Option<(I, &T)> {
+        let slots = self.slots;
+        while self.at < slots.len() {
+            let k = self.at;
+            self.at += 1;
+            if let Held(x) = &slots[k] { return Some((I::of(k)?, x)) }
         }
         None
     }
@@ -734,6 +974,34 @@ impl<I: Id, T> Interner<I, T> {
         v
     }
 
+    /// The value `i` names, or `None`: for an id read from outside, which may be anything.
+    ///
+    /// ```weir
+    /// use std::id::{Interner};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Panic, Stdout {
+    ///     let words: Interner<u32, Str> = Interner::new();
+    ///     for w in ["to", "be", "to"] { words.id(w); };
+    ///     // Numbers out of a file.
+    ///     for n in [1u32, 2] {
+    ///         match words.get(n) {
+    ///             Some(w) => println(*w),
+    ///             None => println(f"no word {n}"),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// //> be
+    /// //> no word 2
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn get(&self, i: I) -> Option<&{self} T> {
+        let (v, _) = self.ids.entry_at(i.index())?;
+        Some(v)
+    }
+
     /// The values in the order they were met, which is their ids'.
     pub fn iter(&self) -> MapKeys<T, I> {
         self.ids.keys()
@@ -913,6 +1181,14 @@ impl<I, T: Clone> Clone for Table<I, T> {
     }
 }
 
+impl<T: Clone> Clone for Slot<T> = DeriveClone;
+
+impl<I, T: Clone> Clone for Slab<I, T> {
+    fn clone(&self) -> Slab<I, T> with Alloc {
+        Slab { slots: self.slots.clone(), free: self.free, held: self.held }
+    }
+}
+
 impl<I, V: Clone> Clone for IdMap<I, V> {
     fn clone(&self) -> IdMap<I, V> with Alloc {
         IdMap { at: self.at.clone(), held: self.held }
@@ -929,6 +1205,23 @@ impl<I> Clone for BitSet<I> {
 impl<I, T: Eq> Eq for Table<I, T> {
     fn eq(&self, o: &Table<I, T>) -> Bool {
         self.rows == o.rows
+    }
+}
+
+/// Two maps are equal when the same ids map to equal values, whatever either once held.
+impl<I, V: Eq> Eq for IdMap<I, V> {
+    fn eq(&self, o: &IdMap<I, V>) -> Bool {
+        if self.held != o.held { return false };
+        // As many are held, so each that `self` holds found equal in `o` is all of them.
+        for a in &self.at, k in 0.. {
+            let Some(v) = a else { continue };
+            if o.at.len() <= k { return false };
+            match &o.at[k] {
+                Some(w) if v.eq(w) => (),
+                _ => return false,
+            }
+        };
+        true
     }
 }
 
@@ -952,5 +1245,47 @@ impl<I> Debug for BitSet<I> {
         show(self.first, 0);
         for &w in &self.rest, i in 1.. { show(w, i) };
         put_str("}")
+    }
+}
+
+/// Shown as a list of the rows, `[a, b]`, the first being row 0; a table of `u8` too, where a
+/// `Buf<u8>` is a byte string.
+impl<I, T: Debug> Debug for Table<I, T> {
+    fn debug(&self) with Fmt {
+        put_str("[");
+        for x in &self.rows, i in 0.. {
+            if i != 0 { put_str(", ") };
+            x.debug()
+        };
+        put_str("]")
+    }
+}
+
+/// Shown as a map from the ids' numbers, `{1: a, 4: b}`, least first.
+impl<I, V: Debug> Debug for IdMap<I, V> {
+    fn debug(&self) with Fmt {
+        put_str("{");
+        let first = true;
+        for a in &self.at, k in 0usize.. {
+            let Some(v) = a else { continue };
+            if !first { put_str(", ") };
+            first = false;
+            k.debug();
+            put_str(": ");
+            v.debug()
+        };
+        put_str("}")
+    }
+}
+
+/// Shown as a list of the values, `[a, b]`, in the order of their ids, the first being number 0.
+impl<I, T: Debug> Debug for Interner<I, T> {
+    fn debug(&self) with Fmt {
+        put_str("[");
+        for x in self.ids.keys(), i in 0.. {
+            if i != 0 { put_str(", ") };
+            x.debug()
+        };
+        put_str("]")
     }
 }

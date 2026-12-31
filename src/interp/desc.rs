@@ -229,9 +229,8 @@ pub(super) enum Desc {
     /// A process of the host's, which its close ends.
     HostChild(child::host::HostChild),
     HostPipe(child::host::HostPipe),
-    /// `op_search_path`: what finds programs, in the host's directories or, `None`, in the
-    /// simulated tree's `bin`.
-    Search(Option<std::sync::Arc<Vec<std::fs::File>>>),
+    /// `op_search_path`: what finds programs.
+    Search(Programs),
     Closed,
 }
 
@@ -886,6 +885,8 @@ pub(super) struct OpenFile {
     pub(super) write: bool,
     /// Each write through it goes at the file's end.
     pub(super) append: bool,
+    /// Its close brings nothing to the device (`op_openat`'s `UNSYNCED`).
+    pub(super) unsynced: bool,
     /// Its lock of a simulated file; the host keeps a host file's.
     pub(super) lock: Lock,
     /// A write through it completed since its last successful sync: what its close brings to
@@ -900,6 +901,15 @@ pub(super) struct OpenFile {
     pub(super) snapshot: Option<Id>,
 }
 
+/// Where a search path finds its programs.
+#[derive(Clone)]
+pub(super) enum Programs {
+    /// In the host's directories that `PATH` names.
+    Host(std::sync::Arc<Vec<std::fs::File>>),
+    /// In `bin` of this directory of the simulated tree.
+    Sim(usize),
+}
+
 impl OpenFile {
     /// Program `file`, open to be run and for nothing else.
     pub(super) fn to_run(file: FileRef) -> OpenFile {
@@ -908,11 +918,17 @@ impl OpenFile {
             read: false,
             write: false,
             append: false,
+            unsynced: false,
             lock: Lock::None,
             dirty: false,
             failed: false,
             snapshot: None,
         }
+    }
+
+    /// Whether its close first brings what was written through it to the device.
+    pub(super) fn owes_sync(&self) -> bool {
+        self.dirty && !self.unsynced
     }
 }
 

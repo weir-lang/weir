@@ -1,0 +1,71 @@
+// Five tasks wait on a `std::sync::Semaphore`, one after another, and some are cancelled where they
+// wait: whichever those are, the first, the last or ones between, the others are served in the
+// order they came, and a permit nobody waits for is kept. A place in the queue is looked for by
+// halves, so each of the 32 choices makes another search.
+use std::iter::{Range};
+use std::sim::{Draws, world};
+use std::string::{println};
+use std::sync::{Semaphore};
+use std::task::{Scope};
+use std::test::{assert_eq};
+use std::time::{Clock};
+
+const WAITERS: usize = 5;
+
+// Those of the bits of `gone` are cancelled before anything is released: the others in the order
+// they were served, as digits, then the permits left.
+fn served(gone: usize) -> usize with Alloc, Lock, Panic {
+    let s: Semaphore = Semaphore::new(0);
+    let order = atomic(0usize);
+    world(0, Draws::Seed(1), || {
+        with Scope(open());
+        for i in 0..WAITERS {
+            fork(|| {
+                with Scope(open());
+                fork(|| {
+                    Clock.sleep(i.wrap::<Int>());
+                    s.acquire();
+                    order.store(order.load(Relaxed) * 10 + i + 1, Relaxed)
+                });
+                Clock.sleep(10);
+                if gone >> i & 1 == 1 { cancel_scope() }
+            })
+        };
+        Clock.sleep(20);
+        for _i in 0..WAITERS {
+            s.release();
+            Clock.sleep(1)
+        }
+    });
+    order.load(Relaxed) * 10 + s.available_permits()
+}
+
+fn each_served(choices: Range<usize>) with Alloc, Lock, Panic {
+    for gone in choices {
+        let (want, left) = (0, 0);
+        for i in 0..WAITERS {
+            if gone >> i & 1 == 0 { want = want * 10 + i + 1 } else { left += 1 }
+        };
+        assert_eq(served(gone), want * 10 + left)
+    }
+}
+
+const HALF: usize = 1 << WAITERS - 1;
+
+#[test]
+fn whichever_are_cancelled_but_the_last() with Alloc, Lock, Panic {
+    each_served(0..HALF)
+}
+
+#[test]
+fn whichever_are_cancelled_with_the_last() with Alloc, Lock, Panic {
+    each_served(HALF..2 * HALF)
+}
+
+fn main() with Alloc, Lock, Panic, Stdout {
+    println(f"{served(0)} {served(0b00010)} {served(0b10101)}")
+}
+
+//> 123450 13451 243
+//> outcome: value ()
+//> trace:

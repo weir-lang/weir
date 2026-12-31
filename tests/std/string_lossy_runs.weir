@@ -1,0 +1,66 @@
+// `String::push_utf8_lossy` against the characters `std::utf8::chars_lossy` reads one by one: a
+// valid run of each length about the 8 bytes copied one by one and the 128 past which the vector
+// check goes on, each before every way a sequence may be wrong. Then the vectors of Rust's
+// `test_from_utf8_lossy` (library/alloctests/tests/string.rs).
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use std::utf8::{chars_lossy};
+
+const WRONG: [&[u8]; 6] = [
+    b"",
+    b"\xff",
+    b"\xe2\x82",
+    b"\xed\xa0\x80",
+    b"\xf0\x9f\x98",
+    b"\x80\xc0",
+];
+
+fn runs(from: usize, to: usize, unit: &[u8]) with Alloc, Panic {
+    for n in from..to {
+        for wrong in &WRONG {
+            let b: Buf<u8> = Buf::from_slice(b"a");
+            for _ in 0..n { b.extend_from_slice(unit) };
+            b.extend_from_slice(*wrong);
+            b.extend_from_slice(b"z");
+            let want = String::from_iter(chars_lossy(&b));
+            assert_eq(String::from_utf8_lossy(&b), want)
+        }
+    }
+}
+
+fn main() with Alloc, Panic {
+    let v: [(&[u8], Str); 9] = [
+        (b"hello", "hello"),
+        (b"Hello\xC2 There\xFF Goodbye", "Hello\u{FFFD} There\u{FFFD} Goodbye"),
+        (b"Hello\xC0\x80 There\xE6\x83 Goodbye", "Hello\u{FFFD}\u{FFFD} There\u{FFFD} Goodbye"),
+        (b"\xF5foo\xF5\x80bar", "\u{FFFD}foo\u{FFFD}\u{FFFD}bar"),
+        (b"\xF1foo\xF1\x80bar\xF1\x80\x80baz", "\u{FFFD}foo\u{FFFD}bar\u{FFFD}baz"),
+        (b"\xF4foo\xF4\x80bar\xF4\xBFbaz", "\u{FFFD}foo\u{FFFD}bar\u{FFFD}\u{FFFD}baz"),
+        (b"\xF0\x80\x80\x80foo\xF0\x90\x80\x80bar", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}foo\u{10000}bar"),
+        (b"\xED\xA0\x80foo\xED\xBF\xBFbar", "\u{FFFD}\u{FFFD}\u{FFFD}foo\u{FFFD}\u{FFFD}\u{FFFD}bar"),
+        (b"", ""),
+    ];
+    for (b, want) in &v { assert_eq(String::from_utf8_lossy(*b).as_bytes(), want.as_bytes()) }
+}
+
+#[test]
+fn short_runs() with Alloc, Panic {
+    runs(0, 20, b"b");
+    runs(0, 8, "é€".as_bytes())
+}
+
+#[test]
+fn runs_the_vectors_end() with Alloc, Panic {
+    // An `a` comes first.
+    runs(126, 130, b"b")
+}
+
+#[test]
+fn runs_of_long_characters() with Alloc, Panic {
+    runs(1, 3, "😀".as_bytes());
+    runs(30, 34, "😀".as_bytes())
+}
+
+//> outcome: value ()
+//> trace:

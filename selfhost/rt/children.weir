@@ -321,6 +321,9 @@ const PIPE: u8 = 2;
 
 const BYTES: u8 = 3;
 
+// Of the errors: what the output is.
+const OUTPUT: u8 = 4;
+
 // The addresses of the arguments and of the variables, a 0 after each, and what follows them.
 struct Texts: forget {
     args: At<usize>,
@@ -332,7 +335,9 @@ struct Texts: forget {
 // Of the record `b`, or EINVAL. Its texts stay where they are, each with its NUL.
 fn texts(b: &[u8]) -> Result<Texts, i32> with Heap {
     let [flags, i, o, e, ..] = b else { return Err(EINVAL) };
-    if b.len() < HEAD || 1 < *flags || BYTES < *i || PIPE < *o || PIPE < *e { return Err(EINVAL) };
+    if b.len() < HEAD || 1 < *flags || BYTES < *i || PIPE < *o || PIPE < *e && *e != OUTPUT {
+        return Err(EINVAL)
+    };
     let nargs = usize::from(load_le::<u32>(b, 4));
     let n = nargs +% usize::from(load_le::<u32>(b, 8));
     // Each has its NUL at least.
@@ -693,6 +698,8 @@ fn started(prog: i32, cwd: i32, b: &[u8], t: &Texts, c: &mut Child) -> Result<Un
             s.prog = prog;
             s.cwd = cwd;
             s.streams = streams;
+            // The descriptor of its output twice, or this process's own output.
+            if b[3] == OUTPUT { s.streams[2] = if 0 <= streams[1] { streams[1] } else { 1 } };
             s.leads = b[0] == 1;
             s.script = head[0] == SCRIPT;
             begin(at)

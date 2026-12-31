@@ -2552,6 +2552,8 @@ trace: joined
 
 `weir explore` runs every interleaving of the two workers, and each ends in 140. A scope's tasks are the executor's, so a fork-join nested in another, or written in a library, starts no thread.
 
+A task waits on its own executor and on no other. `Pool` serves `Tasks` alone, so a task that reads a file cannot use the `Fs` of the function that starts it: ``error[R-Held]: this task may suspend on `Fs`, which is not its executor``. Its closure begins `with Blocking;`, `std::fs`'s handler, and then each read holds the task's thread as a system call does. Under `std::net::Evented` (lesson 20) `Net` serves files and tasks alike. docs/idioms.md §35 and §36 have whole programs of both kinds of work, many files and several child processes; for files alone the loops of `std::parallel` do without tasks.
+
 ### Writing an executor
 
 The prelude executors are ordinary handlers, and you can write your own. A real one keeps its tasks in a `Slots` table, a continuation table in the handler's state, which `slots()` makes and `std::sched`'s `slot_…` built-ins work. Waiting tasks submit their I/O to the root `Reactor`, the one capability that drives the device, through `std::device`'s operations:
@@ -3424,7 +3426,7 @@ outcome: value 0
 trace: drop, bad
 ```
 
-`std::codec` is this lesson's derive at full size: `DeriveEncode` and `DeriveDecode` describe a value to whatever handles `Encoder` or `Decoder`, and JSON is one such format. `from_json` reads an object's keys in whatever order they come, since the reader seeks each field by name. A missing `Option` field reads as `None`. A failure is a `DecodeError` that says what was expected and where.
+`std::codec` is this lesson's derive at full size: `DeriveEncode` and `DeriveDecode` describe a value to whatever handles `Encoder` or `Decoder`, and JSON is one such format. `from_json` reads an object's keys in whatever order they come, since the reader seeks each field by name. A missing `Option` field reads as `None`. A failure is a `DecodeError` that says what was expected and where. Writing fails only for a map whose key JSON cannot say; `Point` has no map, so `expect` it is.
 
 ```weir
 use std::codec::{Encode, Decode, DeriveEncode, DeriveDecode, to_json, from_json};
@@ -3440,13 +3442,13 @@ impl Encode for Point = DeriveEncode;
 
 impl Decode for Point = DeriveDecode;
 
-fn main() -> Int with Alloc, Stdout {
+fn main() -> Int with Alloc, Panic, Stdout {
     match from_json::<Point>(b"{\"y\": 2, \"x\": 1}") {
-        Ok(p) => println(&to_json(&p)),
+        Ok(p) => println(&to_json(&p).expect("text")),
         Err(e) => println(&e),
     };
     match from_json::<Point>(b"{\"x\": 1,\n \"y\": true}") {
-        Ok(p) => println(&to_json(&p)),
+        Ok(p) => println(&to_json(&p).expect("text")),
         Err(e) => println(&e),
     };
     0
@@ -5643,6 +5645,8 @@ note: `F::E` is needed here too
   |     ^^^^
 ```
 
+The third way has one limit: nothing may wait in such a closure, so none reads a file, sleeps or receives, nor does the closure of an iterator's `map`. A function whose callback waits takes it the first way, `f: fn(A) -> R`, or its caller writes a `for` loop (docs/idioms.md §23).
+
 `Option` and `Result` call their closure before they return, so they take it the first way, as a `fn(…)` parameter, and the closure may use the capabilities where it is written: `Some(41).map(|x| x + 1)` traps under `main`'s `Panic`. `map` transforms the value if there is one, `filter` keeps it only if a test holds, `map_err` transforms the error, and `unwrap_or_else` makes a fallback only when it is needed; each closure may read `main`'s locals:
 
 ```weir
@@ -6040,6 +6044,49 @@ trace:
 
 The root buffers standard input, so a line costs no system call (natively one `read` fills 64 KiB). A socket has no such buffer, and a `recv` answers whatever bytes have arrived, half a line or three. `std::io`'s `ReadBuffer` is that buffer for any source: `let r = ReadBuffer::new();`, then `r.next_line(|b| conn.recv(b, None))?` answers the next line as a view, `None` at the end, the closure reading the source whenever the 4096 bytes held run out. A line longer than the buffer is `Err(TooLong)`, so a peer that never sends a `\n` costs no memory; `r.read_line(&mut line, max, |b| conn.recv(b, None))` appends one of up to `max` bytes, and `r.read_exact(&mut body, |b| conn.recv(b, None))` reads the bytes that follow the lines. A whole file is simpler still: `read_all` it and loop over `std::bytes`'s `lines`.
 
+
+### The row of a function over files
+
+`line_count` above has `Alloc portable` in its row, and most programs of files have a word more. `Fs` alone admits an executor that moves a waiting task to another thread, so everything the function holds across a read must be able to move. A `BufWrite` around it is not, and the message asks for `Write: portable`, which that handler cannot be. `Fs local` says that the function goes on in the thread it started in:
+
+```weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::io::{BufWrite, Write, write_fmt};
+use std::memfs::{MemFs, root};
+use std::string::{print};
+
+// Writes the size and the name of each file of `dir`.
+pub fn sizes(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Fs local portable, Write {
+    for entry in &dir.read_dir()? {
+        let text = dir.read_all(entry.file_name())?;
+        write_fmt(f"{text.len()} {entry.file_name()}\n")?
+    };
+    Ok(())
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"one").expect("a written");
+    dir.write_all(b"b", b"three").expect("b written");
+    let out: Buf<u8> = Buf::new();
+    with BufWrite(&mut out) { sizes(&dir).expect("the sizes") };
+    print(&out)
+}
+```
+
+```text
+3 a
+5 b
+outcome: value ()
+trace:
+```
+
+`portable` is `pub`'s price: a `pub fn` is checked against its signature alone, so the signature says that its `Alloc` and its `Fs` may serve several threads, which std's file operations ask. Without `pub` the row is `Alloc, Fs local, Write`, and the checker works out the rest.
+
+Try it: write `Fs` for `Fs local portable`. ``error[R-Bound]: `sizes` is `pub`, and its body needs `Write: portable` ``, and the `with BufWrite` in `main` is refused with it. docs/idioms.md §37 has the row for each kind of caller, and a name for it.
 
 ## 25. Searching for bugs
 
@@ -6524,8 +6571,85 @@ trace: boot, boot, fatal:the store is corrupt: its index commits a record its lo
 One rare arm: the machine crashed before `put`'s `log.sync()`, after the commit made the index durable. The crash lost the log's unsynced record (the common arm, which the line under it names: `disk0` is the world's directory), so the next boot read an index counting a record its log does not hold. The commit must come after the record is durable: with `commit` moved after `log.sync()`, `Search(2)` runs all 1010 histories, and every one keeps every acknowledged put (597 end with three puts, 413 with a put the disk failed, the program's `-1`). The directory sync in `commit` is needed too: without it, the rename that commits is a name change no sync made durable, a crash takes it back, and the search finds an acknowledged put lost, again with one rare arm, on path 17; its explanation lists what the crash took back: the creations of `log` and `index.tmp`, and the rename of `index.tmp` to `index`. `weir run --coins <path> --explain-path`, and the native binary run with `WEIR_RT='--report --coins <path>'`, replay a found path exactly, as in lesson 25.
 
 A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under the 50 seeds from 101 on, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 116. Built natively, 2000 seeds run in under a tenth of a second and break it 72 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
+A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under 50 seeds, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 40. Built natively, 2000 seeds run in under a tenth of a second and break it 55 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
 
 The store never names the simulation, so the same `store.weir` runs on the real file system: `examples/kvstore/threads.weir` boots it under `std::fs::Blocking` in the directory it runs in, `io_uring.weir` under `Evented` (io_uring or epoll). A first run makes the three puts, a second recovers them; `weir build -O examples/kvstore/threads.weir -o kv && WEIR_RT=--report ./kv` prints `outcome: value 3` both times.
+
+**Every cut, with nothing drawn.** A store whose run is short needs no search. `std::sim::every_cut(make, run, check)` calls `run` once for each file operation it makes and cuts the power at that one, and calls `check` for each state the disk may then be in: every name and every write that no sync made durable lost, kept or torn. `weir test` runs it. The log below keeps a checksum beside each number, since a torn record looks like any other; `told` stands outside the disk, as `acked` did.
+
+```weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::hash::{crc32};
+use std::memfs::{MemFs};
+use std::sim::{every_cut};
+use std::test::{assert};
+use std::wire::{Cursor, put_u32_le};
+
+// A log of numbers: four bytes each, then their CRC-32, so that a half-written one shows.
+fn read(dir: &Dir) -> Result<Buf<u32>, ErrorKind> with Alloc, Fs local {
+    let all: Buf<u32> = Buf::new();
+    let text = match dir.read_all(b"log") {
+        Err(NotFound) => return Ok(all),
+        r => r?,
+    };
+    let c = Cursor::new(&text);
+    while let (Some(n), Some(sum)) = (c.get_u32_le(), c.get_u32_le()) {
+        if sum != check(n) { break };
+        all.push(n)
+    };
+    Ok(all)
+}
+
+fn check(n: u32) -> u32 {
+    crc32(0, &n.to_le_bytes())
+}
+
+// Writes `n` as record `at`, over what a power cut left there. `Ok` once it is on the disk.
+fn append(dir: &Dir, at: usize, n: u32) -> Result<Unit, ErrorKind> with Alloc, Fs local, Panic {
+    let record: Buf<u8> = Buf::new();
+    put_u32_le(&mut record, n);
+    put_u32_le(&mut record, check(n));
+    let log = dir.open_or_create(b"log")?;
+    log.write_all_at(&record, at * 8)?;
+    // The bytes, then the name of a new file.
+    log.close()?;
+    dir.sync()
+}
+
+const NUMBERS: [u32; 3] = [7, 8, 9];
+
+#[test]
+fn what_was_acknowledged_is_there_after_any_power_cut() with Alloc portable, Loopback, Panic {
+    with MemFs(slots());
+    let told = atomic(0usize);
+    every_cut(
+        // Before each run: the disk as it is to be found. Everything here is durable.
+        |_dir| told.store(0, SeqCst),
+        // The run that is cut: it notes what it was told, outside the disk.
+        |dir| {
+            for &n in &NUMBERS, at in 0.. {
+                if append(dir, at, n).is_err() { return };
+                told.store(at + 1, SeqCst)
+            }
+        },
+        // The next start: what must hold of what is left.
+        |dir, _done| {
+            let all = read(dir).expect("the log opens");
+            assert(told.load(SeqCst) <= all.len(), "a number was acknowledged and is lost");
+            assert(NUMBERS.starts_with(&all), "the log holds something else")
+        },
+    )
+}
+```
+
+```text test
+test what_was_acknowledged_is_there_after_any_power_cut: ok
+1 tests: 1 passed, 0 failed
+```
+
+Try it: delete `dir.sync()` from `append` and answer `log.close()`. The bytes of the first number are on the disk and the name `log` is not, and the test halts with `a number was acknowledged and is lost`. Delete the test of `sum` instead, and a torn record is read as a number: `the log holds something else`. Over the `store` above, run natively for its many outcomes, the same three closures find the commit that came before its record. What `every_cut` leaves to `disk_world` are operations that fail and a program that is started again after one.
 
 **Three classic bugs.** A program that retries a failed `sync` has lost data: the failure left what it was to make durable readable but off the disk for good, and the retry succeeds without writing it (PostgreSQL met this in 2018 as "fsyncgate", and now treats a failed `fsync` as fatal). `tests/std/search_fsync_retry.weir` is such a log; the search finds the acknowledged record a crash then loses, with two rare arms, the failed sync and the crash, and `tests/std/search_failed_sync.weir` shows what reads see meanwhile. Writing a new file and renaming it over the old, the usual way to replace a file whole, is durable only once the directory is synced: `tests/std/search_dir_sync.weir` leaves that out, and one crash takes the rename back. A log that trusts a record because it looks whole needs a checksum, and must compare it: `tests/std/search_torn_record.weir` never does, and the search finds the crash that leaves a record's tag on the disk and zeros after it, the file as long as if the record were whole.
 
@@ -6875,8 +6999,10 @@ fn main() -> Int with Alloc, Loopback, Panic {
 
 ```text explore
 paths: 255 (all), inconclusive: 0
+paths: 182 (all), inconclusive: 0
 outcome: every path ends in an outcome
   value 1001: 255 paths
+  value 1001: 182 paths
 ```
 
 `examples/durable/threads.weir` runs the same `checkout` on real files: `weir build examples/durable/threads.weir -o checkout`, then `./checkout crash` (the process dies as the order ships) and `./checkout` (it ships, and the card is charged once). Kill it with `kill -9` anywhere instead and the same holds for every operation whose record reached the disk.

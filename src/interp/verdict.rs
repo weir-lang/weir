@@ -422,6 +422,8 @@ pub struct Host {
     /// the paths the arguments name: each name and the absolute host path it names, names
     /// distinct.
     pub dirs: Vec<(Vec<u8>, std::path::PathBuf)>,
+    /// The directory parts the arguments name that are no directory: handed, and `ENOENT`.
+    pub missing: Vec<Vec<u8>>,
     /// `None`: the run's file ops reach the host's files themselves (`weir run`, one path with
     /// real effects). `Some`: they reach an overlay over this snapshot of them, so every path
     /// starts from the same files and none writes the host (`weir explore`, `weir test`).

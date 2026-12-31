@@ -1,0 +1,223 @@
+// A garbage collector: a heap of objects that name each other in any way, rings among them, freed by
+// mark and sweep.
+//
+//   weir run examples/heap.weir
+//   weir test examples/heap.weir     random graphs, against the plainest answer
+//
+// In Weir every value has one owner, and is freed when that owner is done with it. Some data has no
+// such owner: a node of a graph that the program goes on changing, an object of a language it
+// interprets. Counted handles (`std::rc::Rc`) share an owner, but two objects that name each other
+// keep each other's count above zero for ever. The plan here is another one:
+//
+//   - The heap owns every object, by value, in a table of rows. That is all the ownership there is.
+//   - Everybody else, the objects among them, names an object by its row, a small `copy` number. A
+//     name borrows nothing, so a ring is as easy to build as a list.
+//   - An object is dead when no name leads to it any more, starting from those the program says it
+//     holds, its *roots*. `collect` finds out which are left and drops the other rows.
+//
+// The price: a name is no proof. `at` asks for `Panic`, and an object that was collected too early is
+// a panic, or the row's next tenant; never memory that was freed. One rule prevents it, and it is the
+// heart of any collector: *whoever may start a collection first puts all it still needs among the
+// roots*. Here only `make` starts one, so it is told in one place.
+use std::buf::{Buf};
+use std::id::{BitSet, DeriveId, Id, Slab};
+use std::string::{String, println};
+use std::test::{assert_eq};
+
+// The name of an object: its row in `Heap::rows`. The field is private to this module, so no other
+// can make a name up.
+struct Name(u32): forget copy;
+
+impl Id for Name = DeriveId;
+
+struct Object {
+    // An object owns what is its own as any value does: this text is freed with the row.
+    label: String,
+    // And names what it shares.
+    links: Buf<Name>,
+}
+
+struct Heap {
+    // A `Slab` gives a row to each value and takes it back: the next object reuses the place.
+    rows: Slab<Name, Object>,
+    // What the program holds, last in first out as its scopes are.
+    roots: Buf<Name>,
+    // A collection starts when there are this many objects.
+    limit: usize,
+    // How many collections there were, and the most objects at once.
+    collections: usize,
+    most: usize,
+}
+
+// Fewer objects than this are not worth a collection.
+const FIRST_LIMIT: usize = 64;
+
+impl Heap {
+    fn new() -> Heap with Alloc {
+        Heap { rows: Slab::new(), roots: Buf::new(), limit: FIRST_LIMIT, collections: 0, most: 0 }
+    }
+
+    // A new object that names `links`, itself a root until `release`.
+    //
+    // This is the rule of the header. A caller may have made the `links` a moment ago and hold them
+    // nowhere but in its own variables, which the collector does not see: `make` puts them among the
+    // roots before it collects.
+    fn make(&mut self, label: &[u8], links: &[Name]) -> Name with Alloc, Panic {
+        if self.limit <= self.rows.len() {
+            let held = self.roots.len();
+            self.roots.extend_from_slice(links);
+            self.collect();
+            self.roots.truncate(held);
+            // Twice what is left. So the work of a collection, which is that of looking at all that is
+            // left, is paid for by as many new objects: a constant amount for each.
+            self.limit = (self.rows.len() * 2).max(FIRST_LIMIT)
+        };
+        let object = Object {
+            label: String::from_utf8_lossy(label),
+            links: Buf::from_slice(links),
+        };
+        let name = self.rows.insert(object);
+        self.most = self.most.max(self.rows.len());
+        self.roots.push(name);
+        name
+    }
+
+    fn link(&mut self, from: Name, to: Name) with Alloc, Panic {
+        self.rows.at_mut(from).links.push(to)
+    }
+
+    // The roots to come back to: `let before = heap.held(); …; heap.release(before)`.
+    fn held(&self) -> usize {
+        self.roots.len()
+    }
+
+    // Lets go of the roots since `held` answered `before`. Nothing is freed yet: what they alone led to
+    // is what the next collection does not find.
+    fn release(&mut self, before: usize) with Free {
+        self.roots.truncate(before)
+    }
+
+    // Frees every object that no root leads to.
+    fn collect(&mut self) with Alloc, Panic {
+        let marked = self.mark();
+        // The sweep. A row is dropped as any value is, so an object's text and links are freed here
+        // with nothing written for it, and a file or a socket in one would be closed.
+        self.rows.retain(|name, _| marked.contains(name));
+        self.collections += 1
+    }
+
+    // The objects that the roots lead to.
+    fn mark(&self) -> BitSet<Name> with Alloc, Panic {
+        let marked: BitSet<Name> = BitSet::new();
+        // Those that are marked and whose links are still to be followed. A list, and not a recursion:
+        // a chain of a million objects would be a million calls deep.
+        let pending = self.roots.clone();
+        while let Some(name) = pending.pop() {
+            // `insert` answers whether it is new. That is what ends the walk of a ring.
+            if marked.insert(name) { pending.extend_from_slice(&self.rows.at(name).links) }
+        };
+        marked
+    }
+}
+
+// Three objects in a ring, of which only the first stays a root.
+fn ring(heap: &mut Heap) -> Name with Alloc, Panic {
+    let a = heap.make(b"a", &[]);
+    let before = heap.held();
+    let b = heap.make(b"b", &[a]);
+    let c = heap.make(b"c", &[b]);
+    heap.link(a, c);
+    heap.release(before);
+    a
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let heap = Heap::new();
+    let before = heap.held();
+    let a = ring(&mut heap);
+    // Nobody but `a` is a root, and `a` leads to all three.
+    heap.collect();
+    println(f"held by one of them: {heap.rows.len()} objects");
+    let c = heap.rows.at(a).links[0];
+    println(f"{heap.rows.at(a).label} names {heap.rows.at(c).label}");
+    // They go on naming each other. No root leads there, so they go, where counts would keep them.
+    heap.release(before);
+    heap.collect();
+    println(f"held by none: {heap.rows.len()} objects");
+
+    // A program that runs for long, and never says that it is done with anything.
+    for _ in 0..1000 {
+        let before = heap.held();
+        ring(&mut heap);
+        heap.release(before)
+    };
+    println(f"3000 made, {heap.most} at most at once, {heap.collections} collections")
+}
+
+// What is left after each of many collections is what the roots lead to, by a walk that has nothing in
+// common with `mark`: one that goes over all objects until nothing changes.
+#[test]
+fn keeps_what_the_roots_lead_to() with Alloc, Panic {
+    let heap = Heap::new();
+    let seed = 1u64;
+    let below = |n: usize| {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        (seed >> 33).wrap::<usize>() % n
+    };
+    for round in 0..6 {
+        for n in 0..12 {
+            let links: Buf<Name> = Buf::new();
+            for _ in 0..below(3) {
+                if 0 < heap.held() { links.push(heap.roots[below(heap.held())]) }
+            };
+            heap.make(String::from_fmt(f"{round}.{n}").as_bytes(), &links);
+            // Links made later are what makes rings.
+            heap.link(heap.roots[below(heap.held())], heap.roots[below(heap.held())])
+        };
+        for _ in 0..8 {
+            heap.roots.swap_remove_checked(below(heap.held()));
+        };
+
+        let reached: BitSet<Name> = BitSet::new();
+        for &name in &heap.roots {
+            reached.insert(name);
+        };
+        loop {
+            let before = reached.len();
+            for (name, o) in heap.rows.iter() {
+                if reached.contains(name) {
+                    for &l in &o.links {
+                        reached.insert(l);
+                    }
+                }
+            };
+            if reached.len() == before { break }
+        };
+        heap.collect();
+        assert_eq(heap.rows.len(), reached.len());
+        for (name, _) in heap.rows.iter() { assert_eq(reached.contains(name), true) }
+    }
+}
+
+// The rule of `make`: what it is given to name is held by nobody else when it collects.
+#[test]
+fn what_a_new_object_names_is_kept() with Alloc, Panic {
+    let heap = Heap::new();
+    for _ in 0..FIRST_LIMIT * 2 {
+        let before = heap.held();
+        let a = heap.make(b"a", &[]);
+        heap.release(before);
+        let b = heap.make(b"b", &[a]);
+        let named = heap.rows.at(b).links[0];
+        assert_eq(heap.rows.at(named).label.as_bytes(), b"a");
+        heap.release(before)
+    };
+    assert_eq(heap.collections > 1, true)
+}
+
+//> held by one of them: 3 objects
+//> a names c
+//> held by none: 0 objects
+//> 3000 made, 64 at most at once, 49 collections
+//> outcome: value ()
+//> trace:

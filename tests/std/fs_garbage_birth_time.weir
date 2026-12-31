@@ -1,0 +1,36 @@
+// A record whose birth time has 2^32 - 1 nanoseconds, as the root of an old btrfs volume has (`/etc`
+// on some machines): that time is unknown, and all else of the record is read.
+use std::error::{Unsupported};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::test::{assert, assert_err, assert_ok};
+
+handler GarbageBirth: shared strict cross for Fs with Fs portable {
+    fn metadata_errno(dir, path, b) {
+        let r = metadata_errno(dir, path, b);
+        for i in 120..124 {
+            let _ = b.set(i, 0xff);
+        }
+        r
+    }
+    ..Fs
+}
+
+fn read(dir: &Dir) with Alloc portable, Fs, Panic portable {
+    with GarbageBirth;
+    let m = assert_ok(dir.metadata(b"etc"));
+    assert(m.is_dir(), "its kind is read");
+    assert(m.modified().is_ok(), "its other times are read");
+    assert(assert_err(m.created()) == Unsupported, "its birth time is unknown")
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.mkdir(b"etc").expect("a directory");
+    read(&dir);
+    0
+}
+
+//> outcome: value 0
+//> trace:

@@ -2,7 +2,7 @@
 // left to end, so that no destruction holds the host's stack however deep the value is.
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
-use std::id::{Table};
+use std::id::{Slab};
 use interp::memory::{Is};
 use interp::value::{AreaId, ObjId, Value};
 
@@ -28,8 +28,7 @@ pub struct Row {
 }
 
 pub struct State {
-    pub rows: Table<u32, Row>,
-    free: Buf<u32>,
+    pub rows: Slab<u32, Row>,
 }
 
 impl Clone for Row = DeriveClone;
@@ -37,23 +36,18 @@ impl Clone for State = DeriveClone;
 
 impl State {
     pub fn new() -> State with Alloc {
-        State { rows: Table::new(), free: Buf::new() }
+        State { rows: Slab::new() }
     }
 
     // A row for a destruction that has nothing left yet.
     pub fn open(&mut self, supply: Buf<Value>, then: Value) -> u32 with Alloc, Panic {
-        let row = Row { left: Buf::new(), supply, then };
-        if let Some(n) = self.free.pop() {
-            *self.rows.at_mut(n) = row;
-            return n
-        };
-        self.rows.push(row)
+        self.rows.insert(Row { left: Buf::new(), supply, then })
     }
 
     // Row `n` is done: what it answers.
     pub fn close(&mut self, n: u32) -> Value with Alloc, Panic {
-        self.free.push(n);
-        self.rows.at(n).then
+        let row = self.rows.remove(n).expect("a destruction ends once");
+        row.then
     }
 
     pub fn push(&mut self, n: u32, x: Left) with Alloc, Panic {

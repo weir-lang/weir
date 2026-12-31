@@ -1,0 +1,256 @@
+// Edges of `std::fs`. Under `std::memfs`: `create_dir_all` of a path with a `..` in it, whose answers are Rust
+// 1.101's on disk (but for `e/./`, which Rust does not make); a path past the longest the kernel takes, cut into parts at any of its slashes; writes
+// a signal interrupts at every turn; a `Listing` after an error; how many writes a `BufferedWriter` of
+// large pieces makes; and a device file, which `Special` stands in for.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs, LineBlocks, Listing, Walk};
+use std::memfs::{MemFs, root};
+use std::sim::{failing};
+use std::test::{assert, assert_eq};
+
+fn climbing(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Free, Panic {
+    dir.write_all(b"f", b"x")?;
+    // What is missing before a `..` is made too, as a shell's `mkdir -p` does.
+    assert_eq(dir.create_dir_all(b"d/a/../b"), Ok(()));
+    assert_eq(dir.try_exists(b"d/a"), Ok(true));
+    assert_eq(dir.try_exists(b"d/b"), Ok(true));
+    assert_eq(dir.create_dir_all(b"d/q/.."), Ok(()));
+    assert_eq(dir.try_exists(b"d/q"), Ok(true));
+    assert_eq(dir.create_dir_all(b"d/a/r/../../s/./t"), Ok(()));
+    assert_eq(dir.try_exists(b"d/s/t"), Ok(true));
+    assert_eq(dir.create_dir_all(b"e/./"), Ok(()));
+    assert_eq(dir.try_exists(b"e"), Ok(true));
+    assert_eq(dir.create_dir_all(b"f/.."), Err(NotADirectory));
+    assert_eq(dir.create_dir_all(b"f/q/.."), Err(NotADirectory));
+    assert_eq(dir.create_dir_all(b"d/.."), Ok(()));
+    assert_eq(dir.create_dir_all(b"x/../../y"), Err(LeavesDirectory));
+    Ok(())
+}
+
+#[test]
+fn a_tree_is_made_past_a_dot_dot() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(climbing(&root().expect("a root")), Ok(()))
+}
+
+// `start`, with slashes after it until it is `n` bytes long.
+fn slashed(start: &[u8], n: usize) -> Buf<u8> with Alloc {
+    let p: Buf<u8> = Buf::from_slice(start);
+    p.resize(n, b'/');
+    p
+}
+
+#[test]
+fn a_long_path_is_cut_at_any_slash() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.create_dir_all(b"a/b").expect("a/b");
+    // The cut at the last slash, and one before the last two.
+    for n in &[4096usize, 4098] {
+        for last in &[b"", b"b"] {
+            let p = slashed(b"a", *n);
+            p.extend_from_slice(*last);
+            let w = Walk::new(&p);
+            let seen = w.next(&dir).expect("walked");
+            assert_eq(seen.is_some(), last.is_empty())
+        }
+    }
+}
+
+// Every read and write is interrupted before it is made, and moves at most 3 bytes.
+handler Signals(turn: &Atomic<Int>): shared strict cross for Fs with Fs portable, Alloc portable {
+    fn read_at_errno(f, b, off) {
+        if self.turn.fetch_add(1, SeqCst) % 2 == 0 { return Err(4) };
+        let n = b.len().min(3);
+        read_at_errno(f, &mut b[..n], off)
+    }
+    fn write_at_errno(f, b, off) {
+        if self.turn.fetch_add(1, SeqCst) % 2 == 0 { return Err(4) };
+        write_at_errno(f, &b[..b.len().min(3)], off)
+    }
+    ..Fs
+}
+
+fn interrupted(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    let turn = atomic(0);
+    with Signals(&turn);
+    dir.write_all(b"f", b"one\ntwo\nthree")?;
+    dir.write_atomic(b"g", b"one\ntwo\nthree")?;
+    assert(dir.read_all(b"f")? == Buf::from_slice(b"one\ntwo\nthree"), "the file");
+    let g = dir.open(b"g")?;
+    let (n, r) = (0usize, LineBlocks::with_block(4));
+    while let Some(b) = r.next(&g)? { n += b.len() };
+    assert_eq(n, 13);
+    Ok(())
+}
+
+#[test]
+fn a_signal_ends_no_write() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(interrupted(&root().expect("a root")), Ok(()))
+}
+
+// A listing that failed holds no name of the directory listed before.
+#[test]
+fn a_failed_listing_is_empty() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"f", b"").expect("f");
+    let l = Listing::new();
+    assert_eq(dir.list(&mut l), Ok(1));
+    let (got, failed) = failing(0, 5, || dir.list(&mut l));
+    assert(failed, "the listing failed");
+    assert_eq(got, Err(InputOutputError));
+    assert_eq(l.len(), 0);
+    assert(l.get(0).is_none(), "nothing in it")
+}
+
+// Counts the writes.
+handler Writes(n: &Atomic<Int>): shared strict cross for Fs with Fs portable, Alloc portable {
+    fn write_at_errno(f, b, off) {
+        let _ = self.n.fetch_add(1, SeqCst);
+        write_at_errno(f, b, off)
+    }
+    ..Fs
+}
+
+// The writes `all` takes in three pieces, the first of `small` bytes.
+fn pieces(dir: &Dir, all: &[u8], small: usize) -> Result<Int, ErrorKind> with
+    Fs,
+    Alloc portable,
+    Panic,
+{
+    let n = atomic(0);
+    {
+        with Writes(&n);
+        let w = dir.create(b"f")?.buffered();
+        w.write_all(&all[..small])?;
+        w.write_all(&all[small..10000])?;
+        w.write_all(&all[10000..])?;
+        w.close()?
+    };
+    assert(dir.read_all(b"f")?.as_bytes() == all, "each byte in its place");
+    Ok(n.load(SeqCst))
+}
+
+// A piece as large as the buffer goes to the file in one write where nothing is held.
+#[test]
+fn a_large_piece_is_one_write() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let all: Buf<u8> = Buf::new();
+    for i in 1..=20usize { all.extend_from_slice(&[i.wrap::<u8>(); 1000]) };
+    assert_eq(pieces(&dir, &all, 0), Ok(2));
+    // The buffer filled, the rest of the piece, the other piece.
+    assert_eq(pieces(&dir, &all, 1), Ok(3))
+}
+
+// A device file: metadata of its kind, and a sync that says EINVAL, there being no disk to bring anything to.
+handler Special: shared strict cross for Fs with Fs portable, Alloc portable {
+    fn symlink_metadata_errno(dir, path, b) {
+        let r = symlink_metadata_errno(dir, path, b);
+        if r.is_ok() && path == b"null" && 8 <= b.len() {
+            // A character device, of anyone to read and write.
+            store_le(b, 4, 0o020666u32)
+        };
+        r
+    }
+    fn sync_errno(_f) {
+        Err(22)
+    }
+    ..Fs
+}
+
+fn special(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    dir.write_all(b"null", b"xy")?;
+    with Special;
+    // No file is put in its place.
+    assert_eq(dir.write_atomic(b"null", b"z"), Err(InvalidInput));
+    dir.symlink(b"null", b"l")?;
+    assert_eq(dir.write_atomic(b"l", b"z"), Err(InvalidInput));
+    assert_eq(dir.names()?.len(), 2);
+    assert_eq(dir.read_all(b"null")?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_device_is_never_replaced() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(special(&root().expect("a root")), Ok(()))
+}
+
+// Names of one letter each `n` long, joined to `at` by a slash.
+fn under(at: &[u8], c: u8, n: usize) -> Buf<u8> with Alloc {
+    let p: Buf<u8> = Buf::from_slice(at);
+    p.push(b'/');
+    p.resize(p.len() +| n, c);
+    p
+}
+
+// Coming back up a tree is by the path the caller gave, whatever is in it: two slashes, a `..`, a link that
+// leads beside its own directory.
+#[test]
+fn a_way_back_up_is_by_the_path_given() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let p: Buf<u8> = Buf::new();
+    p.resize(200, b'p');
+    let real = under(&p, b'q', 60);
+    let doubled = under(&under(&p, b'/', 1), b'q', 60);
+    let up = Buf::from_slice(&p[..]);
+    up.extend_from_slice(b"/r/../");
+    up.resize(up.len() + 60, b'q');
+    let link = under(&p, b'l', 60);
+    let to: Buf<u8> = Buf::from_slice(b"../");
+    to.extend_from_slice(&real);
+    for &given in &[&doubled, &up, &link] {
+        for d in &[b"/b/c", b"/z/y"] {
+            let made = real.clone();
+            made.extend_from_slice(*d);
+            dir.create_dir_all(&made).expect("a tree")
+        };
+        let _ = dir.create_dir_all(&under(&p, b'r', 1));
+        let _ = dir.symlink(&to, &link);
+        let w = Walk::new(given);
+        let n = 0;
+        while let Some(_) = w.next(&dir).expect("walked") { n += 1 };
+        assert_eq(n, 4);
+        let inside = Buf::from_slice(&given[..]);
+        inside.extend_from_slice(b"/b");
+        assert_eq(dir.remove_dir_all(&inside), Ok(()));
+        if given.as_bytes() != link.as_bytes() { assert_eq(dir.remove_dir_all(given), Ok(())) }
+    }
+}
+
+// Refuses a `:` in a name, as FAT does, and the right to list any directory.
+handler Fat: shared strict cross for Fs with Fs portable, Alloc portable {
+    fn mkdir_errno(dir, path, mode) {
+        if path.contains(&b':') { return Err(22) };
+        mkdir_errno(dir, path, mode)
+    }
+    fn open_errno(_dir, _path, _flags, _mode) {
+        Err(13)
+    }
+    ..Fs
+}
+
+#[test]
+fn a_directory_is_made_or_why_not() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.mkdir(b"d").expect("d");
+    with Fat;
+    assert_eq(dir.create_dir_all(b"d/a:b"), Err(InvalidInput));
+    // There, though it may not be listed.
+    assert_eq(dir.create_dir_all(b"d"), Ok(()));
+    assert_eq(dir.create_dir_all(b"d/.."), Ok(()))
+}
+
+fn main() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    climbing(&root().expect("a root")).expect("made")
+}
+
+//> outcome: value ()
+//> trace:

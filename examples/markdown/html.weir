@@ -1,0 +1,385 @@
+// The page: the blocks and the tokens of their texts written as HTML, laid out as CommonMark's own
+// programs write it.
+use blocks::{Block, Document, Kind, parse};
+use inlines::{Inlines, Tag, Token};
+use std::buf::{Buf};
+use std::percent::{AsciiSet, UNRESERVED};
+use std::scan::{bits, blocks};
+use std::string::{append_fmt};
+use std::test::{assert_eq};
+use syntax::{Align, Span, unescape};
+
+/// The HTML of `source`, Markdown as CommonMark 0.31.2 defines it with GitHub's tables and
+/// strikethrough. Raw HTML is passed on as it is, and so is any link: the page of a source that is
+/// not trusted needs a sanitizer after it.
+///
+/// Two limits keep a page from growing as the square of its source, as cmark's do. The destinations
+/// and titles that reference links repeat may come to the length of the source or 100,000 bytes,
+/// whichever is more; a reference past that is left as its text, `![a][b]`, so an image held in a
+/// long `data:` URL is one to link in place. And 500,000 cells at most are added to rows shorter
+/// than their table's header.
+pub fn to_html(source: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let doc = parse(source);
+    let page = Page {
+        out: Buf::with_capacity(source.len() + source.len() / 4),
+        inlines: Inlines::new(source.len()),
+        unescaped: Buf::new(),
+    };
+    page.blocks(&doc);
+    let Page { out, .. } = page;
+    out
+}
+
+struct Page {
+    out: Buf<u8>,
+    inlines: Inlines,
+    // Storage used again.
+    unescaped: Buf<u8>,
+}
+
+// A container that is being written.
+struct Frame: copy {
+    end: usize,
+    kind: Kind,
+    // Whether the paragraphs of an item are written without their tags.
+    tight: Bool = false,
+}
+
+// What a link's destination keeps: the characters of a URL, and `%`, which may start an escape.
+const URL: AsciiSet = UNRESERVED.add_all(b"!#$%'()*+,/:;=?@");
+
+impl Page {
+    fn blocks(&mut self, doc: &Document) with Alloc, Panic {
+        let open: Buf<Frame> = Buf::new();
+        let i = 0;
+        loop {
+            while let Some(&frame) = open.last() && frame.end == i {
+                self.close(frame.kind);
+                open.pop();
+            }
+            if i == doc.blocks.len() { break };
+            let block = doc.blocks[i];
+            i += 1;
+            let outer = open.last().copied();
+            match block.kind {
+                Quote => {
+                    self.line("<blockquote>\n");
+                    open.push(Frame { end: block.end, kind: Quote })
+                },
+                kind @ List { start, loose } => {
+                    match start {
+                        None => self.line("<ul>\n"),
+                        Some(1) => self.line("<ol>\n"),
+                        Some(n) => {
+                            self.line("");
+                            append_fmt(&mut self.out, f"<ol start=\"{n}\">\n")
+                        },
+                    }
+                    open.push(Frame { end: block.end, kind, tight: !loose })
+                },
+                Item => {
+                    self.line("<li>");
+                    let tight = outer.is_some_and(|f| f.tight);
+                    open.push(Frame { end: block.end, kind: Item, tight })
+                },
+                Paragraph if outer.is_some_and(|f| f.tight) => self.text(doc, block.text),
+                Paragraph => {
+                    self.line("<p>");
+                    self.text(doc, block.text);
+                    self.put("</p>\n")
+                },
+                Heading(level) => {
+                    self.line("");
+                    append_fmt(&mut self.out, f"<h{level}>");
+                    self.text(doc, block.text);
+                    append_fmt(&mut self.out, f"</h{level}>\n")
+                },
+                Code { info } => {
+                    self.line("<pre><code");
+                    let info = info.of(&doc.text);
+                    if let Some(end) = info.find_any(b" \t") { info = &info[..end] };
+                    if !info.is_empty() {
+                        self.put(" class=\"language-");
+                        self.unescape(info);
+                        self.put("\"")
+                    };
+                    self.put(">");
+                    escape(block.text.of(&doc.text), &mut self.out);
+                    self.put("</code></pre>\n")
+                },
+                RawHtml => {
+                    self.line("");
+                    self.out.extend_from_slice(block.text.of(&doc.text))
+                },
+                Rule => self.line("<hr />\n"),
+                Table { aligns, columns } => {
+                    self.table(
+                        doc,
+                        &doc.blocks[i..block.end],
+                        &doc.aligns[aligns..aligns + columns],
+                    );
+                    i = block.end
+                },
+                Row | Cell | Nothing => (),
+            }
+        }
+    }
+
+    fn close(&mut self, kind: Kind) with Alloc {
+        match kind {
+            Quote => self.line("</blockquote>\n"),
+            List { start: None, .. } => self.line("</ul>\n"),
+            List { .. } => self.line("</ol>\n"),
+            Item => self.put("</li>\n"),
+            _ => (),
+        }
+    }
+
+    // `rows` are the blocks inside the table: each row and its cells, the header first.
+    fn table(&mut self, doc: &Document, rows: &[Block], aligns: &[Align]) with Alloc, Panic {
+        self.line("<table>\n<thead>\n");
+        let (rows_met, column) = (0usize, 0usize);
+        for &block in rows {
+            if block.kind is Row {
+                if 0 < rows_met { self.put("</tr>\n") };
+                if rows_met == 1 { self.put("</thead>\n<tbody>\n") };
+                self.put("<tr>\n");
+                rows_met += 1;
+                column = 0;
+                continue
+            };
+            let tag = if rows_met == 1 { "th" } else { "td" };
+            append_fmt(&mut self.out, f"<{tag}");
+            match aligns[column] {
+                Unset => (),
+                Left => self.put(" align=\"left\""),
+                Center => self.put(" align=\"center\""),
+                Right => self.put(" align=\"right\""),
+            }
+            column += 1;
+            self.put(">");
+            self.text(doc, block.text);
+            append_fmt(&mut self.out, f"</{tag}>\n")
+        }
+        self.put(
+            if rows_met == 1 {
+                "</tr>\n</thead>\n</table>\n"
+            } else {
+                "</tr>\n</tbody>\n</table>\n"
+            },
+        )
+    }
+
+    // Writes `s`, at the start of a line.
+    fn line(&mut self, s: Str) with Alloc {
+        if !(self.out.last().copied() is None | Some(b'\n')) { self.out.push(b'\n') };
+        self.put(s)
+    }
+
+    fn put(&mut self, s: Str) with Alloc {
+        self.out.extend_from_str(s)
+    }
+
+    // Writes a text's words and marks.
+    fn text(&mut self, doc: &Document, span: Span) with Alloc, Panic {
+        let text = &doc.text[..span.hi];
+        self.inlines.read(text, span.lo, &doc.references);
+        let n = 0;
+        while n < self.inlines.tokens.len() {
+            let token = self.inlines.tokens[n];
+            n += 1;
+            match token {
+                Plain(s) | Raw(s) => self.out.extend_from_slice(s.of(text)),
+                Code(_) => {
+                    self.put("<code>");
+                    self.words(text, token);
+                    self.put("</code>")
+                },
+                Address { text: s, email } => {
+                    self.put(if email { "<a href=\"mailto:" } else { "<a href=\"" });
+                    encode_url(s.of(text), &mut self.out);
+                    self.put("\">");
+                    self.words(text, token);
+                    self.put("</a>")
+                },
+                SoftBreak => self.put("\n"),
+                HardBreak => self.put("<br />\n"),
+                Open(Emphasis) => self.put("<em>"),
+                Close(Emphasis) => self.put("</em>"),
+                Open(Strong) => self.put("<strong>"),
+                Close(Strong) => self.put("</strong>"),
+                Open(Deleted) => self.put("<del>"),
+                Close(Deleted) => self.put("</del>"),
+                OpenLink(k) => {
+                    self.put("<a href=\"");
+                    self.url(doc, k);
+                    self.put("\"");
+                    self.title(doc, k);
+                    self.put(">")
+                },
+                CloseLink => self.put("</a>"),
+                OpenImage(k) => {
+                    self.put("<img src=\"");
+                    self.url(doc, k);
+                    self.put("\" alt=\"");
+                    n = self.description(text, n);
+                    self.put("\"");
+                    self.title(doc, k);
+                    self.put(" />")
+                },
+                _ => self.words(text, token),
+            }
+        }
+    }
+
+    // Writes the tokens from the `n`th to the end of the image they are in, as the value of an
+    // attribute, and answers the place after them. An image inside it is its own description.
+    fn description(&mut self, text: &[u8], n: usize) -> usize with Alloc, Panic {
+        let images = 1;
+        while 0 < images {
+            match self.inlines.tokens[n] {
+                OpenImage(_) => images += 1,
+                CloseImage => images -= 1,
+                token => self.words(text, token),
+            }
+            n += 1
+        }
+        n
+    }
+
+    // Writes what of `token` is text and not a mark.
+    fn words(&mut self, text: &[u8], token: Token) with Alloc, Panic {
+        match token {
+            Plain(s) => self.out.extend_from_slice(s.of(text)),
+            Byte(c) => escape(&[c], &mut self.out),
+            Made(s) => escape(s.of(&self.inlines.made), &mut self.out),
+            Raw(s) | Address { text: s, .. } => escape(s.of(text), &mut self.out),
+            Code(s) => for (k, part) in s.of(text).split(b'\n').enumerate() {
+                if 0 < k { self.out.push(b' ') };
+                escape(part, &mut self.out)
+            },
+            SoftBreak | HardBreak => self.out.push(b' '),
+            Open(_)
+            | Close(_)
+            | OpenLink(_)
+            | CloseLink
+            | OpenImage(_)
+            | CloseImage
+            | Nothing => (),
+        }
+    }
+
+    // Writes where the `k`th link of the text goes, as the value of an attribute.
+    fn url(&mut self, doc: &Document, k: usize) with Alloc, Panic {
+        let url = self.inlines.targets[k].url;
+        self.unescaped.clear();
+        unescape(url.of(&doc.text), &mut self.unescaped);
+        encode_url(&self.unescaped, &mut self.out)
+    }
+
+    fn title(&mut self, doc: &Document, k: usize) with Alloc, Panic {
+        let title = self.inlines.targets[k].title ?? return;
+        self.put(" title=\"");
+        self.unescape(title.of(&doc.text));
+        self.put("\"")
+    }
+
+    fn unescape(&mut self, text: &[u8]) with Alloc, Panic {
+        self.unescaped.clear();
+        unescape(text, &mut self.unescaped);
+        escape(&self.unescaped, &mut self.out)
+    }
+}
+
+fn encode_url(url: &[u8], out: &mut Buf<u8>) with Alloc {
+    for (k, part) in url.split(b'&').enumerate() {
+        if 0 < k { out.extend_from_str("&amp;") };
+        URL.encode(part, out)
+    }
+}
+
+/// Appends `text` with the four bytes that mean something in HTML written as references.
+fn escape(text: &[u8], out: &mut Buf<u8>) with Alloc, Panic {
+    let run = 0;
+    for blk in blocks(text, 0, 0) {
+        for k in bits(blk.eq(b'&') | blk.eq(b'<') | blk.eq(b'>') | blk.eq(b'"')) {
+            let i = blk.at + k;
+            out.extend_from_slice(&text[run..i]);
+            run = i + 1;
+            out.extend_from_str(match text[i] {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                _ => "&quot;",
+            })
+        }
+    }
+    out.extend_from_slice(&text[run..])
+}
+
+fn page(text: Str) -> Buf<u8> with Alloc, Panic {
+    to_html(text.as_bytes())
+}
+
+#[test]
+fn an_items_paragraphs_have_tags_in_a_loose_list() with Alloc, Panic {
+    assert_eq(
+        &page("- a\n- b\n  > c\n")[..],
+        b"<ul>\n<li>a</li>\n<li>b\n<blockquote>\n<p>c</p>\n</blockquote>\n</li>\n</ul>\n",
+    );
+    assert_eq(
+        &page("3. a\n\n4. b")[..],
+        b"<ol start=\"3\">\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ol>\n",
+    )
+}
+
+#[test]
+fn an_image_describes_itself_in_plain_text() with Alloc, Panic {
+    assert_eq(
+        &page("![a *b* `c` <i> [d](/v)\n![e](/w 'x')](/u 't \"')")[..],
+        b"<p><img src=\"/u\" alt=\"a b c &lt;i&gt; d e\" title=\"t &quot;\" /></p>\n",
+    )
+}
+
+#[test]
+fn what_html_reserves_is_escaped() with Alloc, Panic {
+    assert_eq(
+        &page("a < b & \"c\" > &lt;")[..],
+        b"<p>a &lt; b &amp; &quot;c&quot; &gt; &lt;</p>\n",
+    );
+    assert_eq(
+        &page("```a&amp;b c\n<&\n```")[..],
+        b"<pre><code class=\"language-a&amp;b\">&lt;&amp;\n</code></pre>\n",
+    );
+    assert_eq(
+        &page("[a](/é?b=\"&amp;c%20[)")[..],
+        b"<p><a href=\"/%C3%A9?b=%22&amp;c%20%5B\">a</a></p>\n",
+    );
+    assert_eq(&page("<a@b.c>")[..], b"<p><a href=\"mailto:a@b.c\">a@b.c</a></p>\n")
+}
+
+#[test]
+fn a_table_has_a_body_when_it_has_rows() with Alloc, Panic {
+    assert_eq(
+        &page("| a | b |\n|:-:|--:|\n| *c* |\n\n")[..],
+        b"<table>
+<thead>
+<tr>
+<th align=\"center\">a</th>
+<th align=\"right\">b</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align=\"center\"><em>c</em></td>
+<td align=\"right\"></td>
+</tr>
+</tbody>
+</table>
+",
+    );
+    assert_eq(
+        &page("a|\n-|")[..],
+        b"<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n",
+    )
+}

@@ -30,6 +30,27 @@ use tuple::{};
 /// own, use a [`std::id::Interner`]. Keys are hashed as the map's are: fixed secrets for
 /// [`HashSet::new`], a secret seed for [`HashSet::new_randomized`] and [`HashSet::with_seed`] (for
 /// keys an attacker chooses). At most 3 · 2^30 keys.
+///
+/// The distinct words of a text in the order they were met, and those of them another lacks:
+///
+/// ```weir
+/// use std::set::{HashSet};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let (a, b): (HashSet<Str>, HashSet<Str>) = (HashSet::new(), HashSet::new());
+///     for w in ["to", "be", "or", "not", "to", "be"] { a.insert(w); };
+///     for w in ["not", "to", "worry"] { b.insert(w); };
+///     println(f"{a.len()} {a.contains("or")}");
+///     for w in a.difference(&b) { println(w) }
+/// }
+///
+/// //> 4 true
+/// //> be
+/// //> or
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct HashSet<K> {
     map: HashMap<K, Unit>,
 }
@@ -289,14 +310,16 @@ impl<K: Hash + Eq + drops {Free}, r> HashSet<K> in r {
         self.map.remove(k).is_some()
     }
 
-    /// Removes the key equal to `k` and answers the stored key, or `None`; it destroys nothing.
+    /// Removes the key equal to `k` and answers the stored key, or `None`; the last key moves into
+    /// its place. It destroys nothing.
     pub fn take(&mut self, k: &K) -> Option<K> {
         let (key, _u) = self.map.remove_entry(k)?;
         Some(key)
     }
 
     /// Keeps the keys `keep` accepts, in their order, and destroys the others (`with Free`).
-    /// O(len), then one re-index of the table when a key went.
+    /// O(len), then one re-index of the table when a key went. If `keep` aborts, the keys it had
+    /// refused are destroyed and all others are still in the set, in their order.
     pub fn retain(&mut self, keep: fn(&K) -> Bool) with Free in r {
         self.map.retain(|k: &K, _v: &mut Unit| keep(k))
     }
@@ -436,7 +459,8 @@ impl<K: Hash + Eq + owned + drops {Alloc}, r> HashSet<K> in r {
     // Rust's `FromIterator` impl, as an inherent function of the same spelling, as
     // `HashMap::from_iter` is (decision 10593).
     /// The keys in a new set in region `r`, each once (Rust's `HashSet: FromIterator<K>`):
-    /// `HashSet::from_iter(keys.into_iter())`. Amortised O(1) a key.
+    /// `HashSet::from_iter(keys.into_iter())`. Amortised O(1) a key. Keys that are borrows, such as
+    /// `&[u8]`, go in by a loop of [`HashSet::insert`]: `K` must be `owned` here.
     pub fn from_iter<I: Iterator<Item = K> + drops {Alloc}>(it: I) -> HashSet<K> in r with
         I::E,
         Alloc in r,

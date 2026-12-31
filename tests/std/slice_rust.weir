@@ -1,0 +1,141 @@
+// Cases of Rust's own slice tests, their answers printed by rustc 1.101 for the same calls: moves
+// inside a view and their bounds, the searches among repeats, selection at each end, `chunks` and
+// `windows` of no width or more than there is, `concat` and `join` of few parts. A call out of
+// bounds panics and leaves the elements as they were.
+use std::buf::{Buf};
+use std::cmp::{Ord};
+use std::iter::{Iterator};
+use std::panic::{catch_panic};
+use std::slice::{concat, concat_views, join};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+fn moved(lo: usize, hi: usize, dst: usize) with Alloc, Stdout {
+    let v: Buf<u8> = Buf::from_slice(b"Hello, World!");
+    let r = catch_panic(|| v[..].copy_within(lo, hi, dst));
+    println(f"{lo} {hi} {dst} {r.is_ok()} {v}")
+}
+
+fn searched(v: &[Int], x: Int) with Stdout {
+    println(
+        f"{x}: {v.partition_point(|e| *e < x)} {v.partition_point(|e| *e <= x)} {v.binary_search(&x).is_ok()}",
+    )
+}
+
+fn main() with Alloc, Panic, Stdout {
+    for (lo, hi, dst) in [
+        (0usize, 3usize, 10usize),
+        (0, 3, 11),
+        (3, 13, 0),
+        (0, 0, 13),
+        (13, 13, 3),
+        (0, 14, 0),
+        (2, 1, 0),
+        (0, 0, 14),
+        (1, 12, 2),
+        (0, 1, usize::MAX),
+    ] { moved(lo, hi, dst) };
+    for x in [0, 1, 2, 3, 4, 7, 8] { searched(&[1, 3, 3, 3, 7], x) };
+    searched(&[], 5)
+}
+
+#[test]
+fn out_of_bounds() with Alloc, Panic {
+    let v: Buf<Int> = Buf::from_slice(&[4, 1, 3]);
+    let s = &mut v[..];
+    assert(catch_panic(|| s.swap(0, 3)).is_err(), "swap");
+    assert(catch_panic(|| s.swap(3, 0)).is_err(), "swap");
+    assert(catch_panic(|| s.rotate_left(4)).is_err(), "rotate_left");
+    assert(catch_panic(|| s.rotate_right(4)).is_err(), "rotate_right");
+    assert(catch_panic(|| s.split_at(4).0.len()).is_err(), "split_at");
+    assert(catch_panic(|| s.split_at_mut(4).0.len()).is_err(), "split_at_mut");
+    assert(catch_panic(|| s.copy_from_slice(&[1, 2])).is_err(), "fewer");
+    assert(catch_panic(|| s.copy_from_slice(&[1, 2, 3, 4])).is_err(), "more");
+    assert(catch_panic(|| *s.select_nth_unstable(3)).is_err(), "select");
+    assert(catch_panic(|| s.chunks(0).count()).is_err(), "chunks");
+    assert(catch_panic(|| s.chunks_exact(0).count()).is_err(), "chunks_exact");
+    assert(catch_panic(|| s.windows(0).count()).is_err(), "windows");
+    assert_eq(v, Buf::from_slice(&[4, 1, 3]))
+}
+
+#[test]
+fn halves_of_every_length() with Alloc, Panic {
+    let a = [1, 2, 3, 4, 5, 6];
+    for mid in 0..7usize {
+        let (l, r) = a.split_at(mid);
+        assert_eq(l.len(), mid);
+        assert(l == &a[..mid] && r == &a[mid..], "the parts");
+        let p = a.split_at_mut(mid);
+        p.0.reverse();
+        p.1.reverse();
+        a.reverse();
+        a.rotate_right(mid);
+        assert_eq(&a[..], &[1, 2, 3, 4, 5, 6])
+    }
+}
+
+#[test]
+fn chunks_of_any_width() with Alloc, Panic {
+    let v = [0, 1, 2, 3, 4];
+    let it = v.chunks(2);
+    assert_eq(it.next().unwrap(), &[0, 1]);
+    assert_eq(it.last().unwrap(), &[4]);
+    assert_eq(v.chunks(3).nth(1).unwrap(), &[3, 4]);
+    assert(v.chunks(3).nth(2).is_none(), "two chunks");
+    assert_eq(v.chunks(usize::MAX).last().unwrap(), &v[..]);
+    assert_eq(v.chunks_exact(usize::MAX).remainder(), &v[..]);
+    assert_eq(v.chunks_exact(5).remainder().len(), 0);
+    // The remainder does not wait for the last chunk to be pulled.
+    let it = v.chunks_exact(2);
+    assert_eq(it.remainder(), &[4]);
+    assert_eq(it.last().unwrap(), &[2, 3]);
+    assert_eq(it.remainder(), &[4]);
+    assert_eq(v.windows(4).nth(1).unwrap(), &[1, 2, 3, 4]);
+    assert(v.windows(usize::MAX).next().is_none(), "wider than there is");
+    let empty: [Int; 0] = [];
+    assert(empty.chunks(1).next().is_none() && empty.windows(1).next().is_none(), "nothing to view")
+}
+
+#[test]
+fn parts_put_together() with Alloc, Panic {
+    let none: Buf<Buf<Int>> = Buf::new();
+    let got: Buf<Int> = concat(&none);
+    assert_eq(got.len(), 0);
+    let got: Buf<Int> = join(&none, &[7]);
+    assert_eq((got.len(), got.capacity()), (0, 0));
+    let one: Buf<Buf<Int>> = Buf::new();
+    one.push(Buf::from_slice(&[1]));
+    let got: Buf<Int> = join(&one, &[7, 7]);
+    assert_eq((got.len(), got.capacity()), (1, 1));
+    one.push(Buf::new());
+    one.push(Buf::from_slice(&[2, 3]));
+    let got: Buf<Int> = join(&one, &[7, 7]);
+    assert_eq(got.capacity(), 7);
+    assert_eq(got, Buf::from_slice(&[1, 7, 7, 7, 7, 2, 3]));
+    let got: Buf<Int> = join(&one, &[]);
+    assert_eq(got, Buf::from_slice(&[1, 2, 3]));
+    let got: Buf<Int> = concat_views(&[&one[2][1..], &[], &[9], &one[0][..]]);
+    assert_eq(got.capacity(), 3);
+    assert_eq(got, Buf::from_slice(&[3, 9, 1]))
+}
+
+//> 0 3 10 true Hello, WorHel
+//> 0 3 11 false Hello, World!
+//> 3 13 0 true lo, World!ld!
+//> 0 0 13 true Hello, World!
+//> 13 13 3 true Hello, World!
+//> 0 14 0 false Hello, World!
+//> 2 1 0 false Hello, World!
+//> 0 0 14 false Hello, World!
+//> 1 12 2 true Heello, World
+//> 0 1 18446744073709551615 false Hello, World!
+//> 0: 0 0 false
+//> 1: 0 1 true
+//> 2: 1 1 false
+//> 3: 1 4 true
+//> 4: 4 4 false
+//> 7: 4 5 true
+//> 8: 5 5 false
+//> 5: 0 0 false
+//> outcome: value ()
+//> trace:

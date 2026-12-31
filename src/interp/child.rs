@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use super::desc::{Ask, Desc, EINVAL, ENOSYS, EPIPE, FileRef, OpenFile, poll_mask_ok};
+use super::desc::{Ask, Desc, EINVAL, ENOSYS, EPIPE, FileRef, OpenFile, Programs, poll_mask_ok};
 use super::files::DirRef;
 use super::sched::SimState;
 use super::*;
@@ -33,7 +33,10 @@ pub(super) enum Stream {
     Inherit,
     Null,
     Pipe,
+    /// The input's: the record's last bytes.
     Bytes,
+    /// The errors': what the output is.
+    Output,
 }
 
 /// `op_spawn`'s record.
@@ -52,14 +55,15 @@ impl Spec {
         let [flags @ (0 | 1), i, o, e, counts @ ..] = *head else {
             return Err(EINVAL);
         };
-        let stream = |b: u8, input: bool| match b {
-            0 => Ok(Stream::Inherit),
-            1 => Ok(Stream::Null),
-            2 => Ok(Stream::Pipe),
-            3 if input => Ok(Stream::Bytes),
+        let stream = |of: usize, b: u8| match (of, b) {
+            (_, 0) => Ok(Stream::Inherit),
+            (_, 1) => Ok(Stream::Null),
+            (_, 2) => Ok(Stream::Pipe),
+            (0, 3) => Ok(Stream::Bytes),
+            (2, 4) => Ok(Stream::Output),
             _ => Err(EINVAL),
         };
-        let streams = [stream(i, true)?, stream(o, false)?, stream(e, false)?];
+        let streams = [stream(0, i)?, stream(1, o)?, stream(2, e)?];
         let [a0, a1, a2, a3, v @ ..] = counts;
         let mut strings = |n: u32| {
             (0..n)
@@ -89,7 +93,7 @@ impl Spec {
 /// A step of a simulated program.
 #[derive(Clone)]
 enum Step {
-    /// Writes to its output (0) or its errors (1).
+    /// Writes to its output (0) or its errors (1), 0 too where those go there.
     Write(usize, Vec<u8>),
     /// Copies its input to its output, to the input's end.
     Cat,
@@ -117,6 +121,7 @@ fn script(file: &[u8], spec: &Spec) -> Result<Vec<Step>, i64> {
             .filter(|n| (0..=most).contains(n))
             .ok_or(ENOEXEC)
     };
+    let errors = usize::from(spec.streams[2] != Stream::Output);
     let mut steps = Vec::new();
     for line in text.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let (word, of) = match line.iter().position(|&b| b == b' ') {
@@ -126,12 +131,12 @@ fn script(file: &[u8], spec: &Spec) -> Result<Vec<Step>, i64> {
         let said = || [of, b"\n"].concat();
         steps.push(match (word, of) {
             (b"out", _) => Step::Write(0, said()),
-            (b"err", _) => Step::Write(1, said()),
+            (b"err", _) => Step::Write(errors, said()),
             (b"fill", [b'o', b'u', b't', b' ', n @ ..]) => {
                 Step::Write(0, vec![b'x'; number(n, MOST as i64)? as usize])
             }
             (b"fill", [b'e', b'r', b'r', b' ', n @ ..]) => {
-                Step::Write(1, vec![b'x'; number(n, MOST as i64)? as usize])
+                Step::Write(errors, vec![b'x'; number(n, MOST as i64)? as usize])
             }
             (b"args", b"") => Step::Write(0, listed(&spec.args)),
             (b"env", b"") => Step::Write(0, listed(&spec.vars)),
@@ -572,14 +577,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// `op_search_path()`: the host's directories in a run that has its files, else what finds the
-    /// programs of the simulated tree's `bin`.
+    /// programs of `bin` in the directory that `op_cwd` answers there.
     pub(super) fn search_path(&mut self, loopback: bool) -> Result<Value<'p>, i64> {
         let of = match self.left.world {
             Some(h) if self.is_hosted() && !loopback => {
                 let path = h.vars.iter().find(|(n, _)| n == b"PATH");
-                Some(host::search_path(path.map_or(&[][..], |(_, v)| v))?)
+                Programs::Host(host::search_path(path.map_or(&[][..], |(_, v)| v))?)
             }
-            _ => None,
+            _ => Programs::Sim(self.sim_cwd(loopback)),
         };
         Ok(Value::Fd(self.fds.push(Desc::Search(of))))
     }
@@ -618,8 +623,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(Err(EINVAL));
         }
         let found = match of {
-            Some(dirs) => host::find_program(dirs, &name).map(FileRef::Host),
-            None => self.sim_program(&name).map(FileRef::Sim),
+            Programs::Host(dirs) => host::find_program(dirs, &name).map(FileRef::Host),
+            &Programs::Sim(cwd) => self.sim_program(cwd, &name).map(FileRef::Sim),
         };
         Ok(found.map(|file| Value::Fd(self.fds.push(Desc::File(OpenFile::to_run(file))))))
     }
@@ -764,6 +769,9 @@ mod tests {
         for (head, rest) in [
             ([2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], &b"p\0"[..]),
             ([0, 4, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], b"p\0"),
+            ([0, 1, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0], b"p\0"),
+            ([0, 1, 1, 3, 1, 0, 0, 0, 0, 0, 0, 0], b"p\0"),
+            ([0, 1, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0], b"p\0"),
             ([0, 1, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0], b"p\0"),
             ([0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], b""),
             ([0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], b"p"),
@@ -792,6 +800,10 @@ mod tests {
             (p.ended(16), p.out[0].len(99, 9), p.out[1].len(99, 9)),
             (Some(271), 2, 2)
         );
+        let joined = [Stream::Null, Stream::Pipe, Stream::Output];
+        let mut p = play(b"out a\nerr b\nfill err 2\nout c", joined, b"");
+        assert_eq!(p.out[0].take(99), b"a\nb\nxxc\n");
+        assert_eq!((p.held, p.out[1].from()), ([false, true, false], None));
         let mut p = play(b"sleep 1\ntrap\nhang", PIPES, b"");
         assert_eq!(p.comes(0, None), None);
         p.signal(SIGTERM, 11);

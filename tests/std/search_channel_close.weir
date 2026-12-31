@@ -1,0 +1,35 @@
+// A `std::sync::Channel` closed beside its one value, in a searched world: two tasks receive once
+// each, one sends and one closes. Both receivers have found nothing and are not queued yet when the
+// value and the close come, whose notifications are then kept as one. Whoever it gives the value
+// tells the other that nothing more will come: no history leaves a receiver waiting, which the world
+// would report as a deadlock. (Closed while the value is being written, the same: a world does not
+// stop a task inside std, and threads on a `Pool` do.)
+use std::sim::{Draws, world};
+use std::sync::{Channel};
+use std::task::{Tasks};
+
+fn once(c: &Channel<Int>, ended: &Atomic<Int>) with Tasks, Lock, Alloc {
+    let _ = c.recv();
+    let _ = ended.fetch_add(1, SeqCst);
+}
+
+fn main() -> Int with Alloc, Lock, Panic {
+    let c: Channel<Int> = Channel::new(1);
+    let ended = atomic(0);
+    world(0, Draws::Search(3), || {
+        spawn(|| once(&c, &ended));
+        spawn(|| once(&c, &ended));
+        spawn(|| {
+            let _ = c.send(1);
+            let _ = ended.fetch_add(1, SeqCst);
+        });
+        spawn(|| {
+            c.close();
+            let _ = ended.fetch_add(1, SeqCst);
+        })
+    });
+    ended.load(SeqCst)
+}
+
+//> outcome: value 4
+//> trace:

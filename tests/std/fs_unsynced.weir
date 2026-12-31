@@ -1,0 +1,133 @@
+// Files closed beneath a `std::fs::Dir::unsynced` and the power cut after, all that no sync made durable
+// lost: what was closed is lost, and is durable once `sync_tree` answered; a file closed beneath any
+// other directory is durable at once. A `TempDir` that is given its name has its files' bytes there
+// first. Then what the choice reaches.
+use std::device::{disk_settle, disk_unsynced};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::tempdir::{TempDir};
+use std::test::{assert, assert_eq};
+
+fn size(d: &Dir, path: &[u8]) -> Result<usize, ErrorKind> with Fs {
+    d.open(path)?.size()
+}
+
+// The power cut now: what no sync made durable is lost, but the name changes where `names`.
+fn cut(names: Bool) with Loopback {
+    let how = if names { 1 } else { 0 };
+    while disk_unsynced(-1) > 0 {
+        let _ = disk_settle(-1, how);
+        how = 0
+    }
+}
+
+#[test]
+fn an_unsynced_close_may_lose_and_a_sync_of_the_tree_keeps() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    assert_eq(dir.mkdir(b"d"), Ok(()));
+    assert_eq(dir.sync(), Ok(()));
+    let d = dir.open_dir(b"d").expect("d");
+    // The close alone, of a file whose name is kept.
+    assert_eq(d.write_all(b"f", b"new"), Ok(()));
+    cut(true);
+    assert_eq(size(&d, b"f"), Ok(3));
+    let lax = d.unsynced();
+    assert_eq(lax.write_all(b"g", b"new"), Ok(()));
+    cut(true);
+    assert_eq(size(&lax, b"g"), Ok(0));
+    // The bytes and the names, at two depths.
+    assert_eq(lax.write_all(b"g", b"new"), Ok(()));
+    assert_eq(lax.mkdir(b"in"), Ok(()));
+    assert_eq(lax.write_all(b"in/h", b"new"), Ok(()));
+    assert_eq(lax.sync_tree(), Ok(()));
+    cut(false);
+    assert_eq(size(&lax, b"g"), Ok(3));
+    assert_eq(size(&lax, b"in/h"), Ok(3))
+}
+
+fn placed(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc {alloc: tail} portable {
+    let t = TempDir::new(dir)?;
+    t.dir().mkdir(b"in")?;
+    t.dir().write_all(b"in/f", b"abc")?;
+    t.persist(b"out")
+}
+
+#[test]
+fn a_kept_directory_is_whole() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    assert_eq(placed(&dir), Ok(()));
+    cut(true);
+    assert_eq(dir.open(b"out/in/f").and_then(|r| r.size()), Ok(3));
+    // Beneath one whose own files are not waited for, neither is what it is given.
+    dir.mkdir(b"lax").expect("lax");
+    let lax = dir.open_dir(b"lax").expect("lax").unsynced();
+    assert_eq(placed(&lax), Ok(()));
+    cut(true);
+    assert_eq(lax.open(b"out/in/f").and_then(|r| r.size()), Ok(0))
+}
+
+// Notes the flags of each file opened to write, and counts the syncs asked for.
+handler Asked(
+    lazy: &Atomic<Int>,
+    all: &Atomic<Int>,
+    syncs: &Atomic<Int>,
+): shared strict cross for Fs with Fs portable, Alloc portable {
+    fn open_errno(dir, path, flags, mode) {
+        if flags & 2 != 0 {
+            let _ = self.all.fetch_add(1, SeqCst);
+            if flags & 512 != 0 {
+                let _ = self.lazy.fetch_add(1, SeqCst);
+            }
+        };
+        open_errno(dir, path, flags, mode)
+    }
+    fn sync_errno(f) {
+        let _ = self.syncs.fetch_add(1, SeqCst);
+        sync_errno(f)
+    }
+    ..Fs
+}
+
+fn every_way(d: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    d.write_all(b"a", b"1")?;
+    let w = d.open_or_create(b"a")?.buffered();
+    w.write_all(b"2")?;
+    w.close()?;
+    let log = d.append(b"log")?;
+    log.write_all(b"3")?;
+    log.close()?;
+    d.copy(b"a", d, b"b")?;
+    d.create_dir_all(b"in/it")?;
+    d.open_dir(b"in")?.write_all(b"it/c", b"4")
+}
+
+#[test]
+fn it_reaches_all_that_is_opened_from_it() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let (lazy, all, syncs) = (atomic(0), atomic(0), atomic(0));
+    with Asked(&lazy, &all, &syncs);
+    assert_eq(every_way(&dir), Ok(()));
+    assert_eq((lazy.load(SeqCst), all.load(SeqCst)), (0, 5));
+    let d = dir.open_dir(b"in").expect("in").unsynced();
+    assert(d.is_unsynced() && !dir.is_unsynced(), "it alone");
+    assert_eq(every_way(&d), Ok(()));
+    assert_eq((lazy.load(SeqCst), all.load(SeqCst)), (5, 10));
+    // Three directories and five files beneath it, and itself.
+    assert_eq(d.sync_tree(), Ok(()));
+    assert_eq(syncs.load(SeqCst), 9);
+    // Syncs what it writes, wherever it is.
+    assert_eq(d.write_atomic(b"e", b"5"), Ok(()));
+    assert_eq(syncs.load(SeqCst), 11)
+}
+
+fn main() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    every_way(&root().expect("a root").unsynced()).expect("written")
+}
+
+//> outcome: value ()
+//> trace:
