@@ -357,7 +357,12 @@ impl BodyLowerer<'_> {
         let full_effect_args = self.env.decls.effect_iargs(&hsig.effect, inst_effect_args);
 
         let handler_answer = handler_answer.map(|at| self.infer.resolve(&at));
-        let body_exp = handler_answer.as_ref().or(expected);
+        // The value of an executor's body is not the executor's answer: what its tail is comes of
+        // the tail alone, and an answer of `()` is unified with it below.
+        let body_exp = match parks {
+            true => None,
+            false => handler_answer.as_ref().or(expected),
+        };
 
         self.push_scope();
         if let Some(b) = binder {
