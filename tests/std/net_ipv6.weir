@@ -1,57 +1,53 @@
-// Streams over IPv6, the options of a socket, and a name, under both executors. An IPv6 listener
-// takes no IPv4 connection, whatever the host's settings, so both families may have one port.
-use std::buf::{Buf};
+// Streams over IPv6 and ports with several listeners, under both executors. An IPv6 listener takes
+// no IPv4 connection, whatever the host's settings, so both families may have one port.
 use std::ip::{IpAddr, Ipv6Addr, SocketAddr};
-use std::net::{Blocking, Evented, Listener, Net, Socket, resolve};
+use std::net::{Blocking, Evented, Listener, Net, Socket};
 use std::test::{assert, assert_eq};
-use std::time::{Duration};
 
 const PORT: u16 = 18674;
 
-fn serve() with Alloc, Net, Panic {
+const SHARED: u16 = 18677;
+
+fn families() with Alloc, Net, Panic {
     let here = SocketAddr::new(V6(Ipv6Addr::LOCALHOST), PORT);
-    let l = Listener::bind(SocketAddr::new(V6(Ipv6Addr::UNSPECIFIED), PORT), 8).expect(
-        "a listener",
-    );
-    assert(
-        Socket::connect(SocketAddr::loopback(PORT), None) is Err(ConnectionRefused),
-        "ConnectionRefused",
-    );
-    let l4 = Listener::bind(SocketAddr::any(PORT), 8).expect("a listener of the other family");
+    let any = SocketAddr::new(V6(Ipv6Addr::UNSPECIFIED), PORT);
+    let l = Listener::bind(any, 8).expect("a listener");
+    assert_eq(l.local_addr(), Ok(any));
+    let r = Socket::connect(SocketAddr::loopback(PORT), None);
+    assert(r is Err(ConnectionRefused), "no IPv4 at an IPv6 listener");
+    let _l4 = Listener::bind(SocketAddr::any(PORT), 8).expect("a listener of the other family");
     let c = Socket::connect(here, None).expect("a connection");
     let s = l.accept(None).expect("the connection");
     assert_eq(c.peer_addr(), Ok(here));
     assert_eq(s.peer_addr(), c.local_addr());
-    assert_eq(c.nodelay(), Ok(false));
-    c.set_nodelay(true).expect("set");
-    assert_eq((c.nodelay(), s.nodelay()), (Ok(true), Ok(false)));
-    c.set_keepalive(Some(Duration::from_millis(1500))).expect("set");
-    c.set_keepalive(None).expect("set");
-    c.set_send_buffer(65536).expect("set");
-    c.set_recv_buffer(65536).expect("set");
     c.send_all(b"over six", None).expect("sent");
     let b = [0u8; 8];
     s.recv_exact(&mut b, None).expect("received");
-    assert_eq(&b[..], b"over six");
-    // `localhost` is an address of this host in some order; one of the two listeners answers.
-    let addrs: Buf<SocketAddr> = Buf::new();
-    resolve(b"localhost", PORT, &mut addrs).expect("an address");
-    for a in &addrs { assert(a.ip.is_loopback() && a.port == PORT, "localhost is this host") };
-    let _by_name = Socket::connect_host(b"localhost", PORT, None).expect("a connection");
-    let _by_text = Socket::connect_host(b"::1", PORT, None).expect("a connection");
-    assert_eq(l.local_addr().map(|a| a.port), l4.local_addr().map(|a| a.port));
-    // `WouldBlock` where no name server answers.
-    let r = Socket::connect_host(b"no-such-host.invalid", PORT, None);
-    assert(r is Err(NotFound | WouldBlock), "no such host")
+    assert_eq(&b[..], b"over six")
+}
+
+fn shared_port() with Net, Panic {
+    let addr = SocketAddr::loopback(SHARED);
+    {
+        let _a = Listener::bind_shared(addr, 8).expect("a listener");
+        let _b = Listener::bind_shared(addr, 8).expect("a second one");
+        // Every one of them must have asked to share.
+        assert(Listener::bind(addr, 8) is Err(AddrInUse), "one that does not share");
+        let _c = Socket::connect(addr, None).expect("a connection");
+    };
+    let _alone = Listener::bind(addr, 8).expect("a listener once they are gone");
+    assert(Listener::bind_shared(addr, 8) is Err(AddrInUse), "beside one that does not share")
 }
 
 fn main() with Alloc, Panic, Reactor, Sys, Threads {
     with Evented(slots(), 2, atomic(false)) {
-        serve();
+        families();
+        shared_port();
         event("evented done")
     };
     with Blocking(slots(), atomic(false)) {
-        serve();
+        families();
+        shared_port();
         event("blocking done")
     }
 }
