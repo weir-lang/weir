@@ -4371,6 +4371,7 @@ The library, `http.weir`, serves a connection with `serve(s)` and accepts connec
 | `s.send(b: &[u8], until) -> Result<usize, ErrorKind>` (`send_errno`) | `once` | writes from `b` |
 | `s.send_all(b: &[u8], until) -> Result<Unit, ErrorKind>` | (over `send`) | sends until all of `b` is gone: `WriteZero` when a send moves nothing |
 | `s.recv_exact(b: &mut [u8], until) -> Result<Unit, ErrorKind>` | (over `recv`) | reads until `b` is full: `UnexpectedEof` when the peer closes first |
+| `s.shutdown(how: Shutdown) -> Result<Unit, ErrorKind>` (`shutdown_errno`) | `once` | ends one direction of the connection or both: the server ends its own after its last reply, and reads on to the client's end, so that the reply is not lost to a reset |
 | a `Listener`'s or `Socket`'s drop, or `s.close()` (`close_errno`) | `linear` | closes the descriptor, its answer dropped by the drop and answered by `close` (`Net` includes `std::fs::Fs`, whose `close_errno` closes every descriptor, so each asks only `Fs`) |
 | `Socket::connect(addr: SocketAddr, until) -> Result<Socket, ErrorKind>` (`connect_errno`) | `once` | opens a connection (the demo's clients) |
 | `spawn(f: held fn())` | `tail` | starts a task (`Net` includes `std::task::Tasks`) |
@@ -4378,7 +4379,7 @@ The library, `http.weir`, serves a connection with `serve(s)` and accepts connec
 | `now() -> Int` | `tail` | the monotonic clock in nanoseconds (`Clock`; both executors read it with `sys_run(op_now())`) |
 | `Dir`, `Reader` and `Writer`'s methods (`open_errno`, `read_at_errno`, `write_at_errno`, `sync_errno`, `size_errno`, `mkdir_errno`, `remove_errno`, `rename_errno`, `list_errno`) | `once` | lesson 24's file handles (`Net` includes `std::fs::Fs`): a server reads and writes files on the executor that serves its sockets |
 
-A socket is one of two types, each owning its descriptor: a `Listener`, which accepts, and a `Socket`, a connection, which sends and receives. Each of the first eight rows is a method of std, six over the op named beside it and `send_all` and `recv_exact` over `send` and `recv`, looping while a count comes back short (lesson 25's server writes the loop out). The op answers the kernel's errno, an `Int`, as the device does; the method turns it into a `std::error::ErrorKind`, so a failed `send` is `Err(ConnectionReset)`, not `Err(104)`, and `e.errno()` gives the number back, `Some(104)` (`None` for the two kinds no system call answers, `WriteZero` and `UnexpectedEof`). A handler implements the `_errno` ops; a program calls the methods, naming the types in a `use` line (`use std::net::{Listener, Socket};`), and the error type, where it writes it, with `use std::error::{ErrorKind};`. A variant is written bare: in `Err(ConnectionReset)` the `Result`'s type says which enum it is.
+A socket is one of two types, each owning its descriptor: a `Listener`, which accepts, and a `Socket`, a connection, which sends and receives. Each of the first nine rows is a method of std, seven over the op named beside it and `send_all` and `recv_exact` over `send` and `recv`, looping while a count comes back short (lesson 25's server writes the loop out). The op answers the kernel's errno, an `Int`, as the device does; the method turns it into a `std::error::ErrorKind`, so a failed `send` is `Err(ConnectionReset)`, not `Err(104)`, and `e.errno()` gives the number back, `Some(104)` (`None` for the two kinds no system call answers, `WriteZero` and `UnexpectedEof`). A handler implements the `_errno` ops; a program calls the methods, naming the types in a `use` line (`use std::net::{Listener, Socket};`), and the error type, where it writes it, with `use std::error::{ErrorKind};`. A variant is written bare: in `Err(ConnectionReset)` the `Result`'s type says which enum it is.
 
 `recv` and `send` are `once`, so a connection's reads and writes can be cancelled; `close` is `linear`, so cleanup can run it. `serve` takes its connection as a `Socket`, whose drop glue closes it through `Fs`: when a connection ends, panics or is cancelled in `recv` or `send`, the glue closes the descriptor as the connection unwinds, suspending on the same executor whose cancellation started the unwind (lesson 7's destructor, run while unwinding). The glue asks only `close` of `Fs`, and only at `linear`, so the ops it does not perform stay cancellable.
 
@@ -4398,11 +4399,11 @@ The listener is a value the program holds, not part of the executor, so one exec
 // Limits: a request head must end within HEAD_MAX bytes (a longer one gets
 // 400); GET /len/<n> answers n bytes of `x` for n <= BODY_MAX and 404 above
 // that; any method is routed by path. A request that announces a body is
-// answered and its connection closed, the body unread: what follows a head is
-// so never taken for a request it is not. No Host is asked for, which a server
-// of more than one site must. There is no limit on the time a head takes, so a
-// client that sends half of one holds its connection: `examples/deadlines.weir`
-// is a server that sets one, at the price of a clock read and a timer a request.
+// answered and its connection closed, the body not run as a request. A request
+// with no Host is answered, which HTTP/1.1 has a server refuse: no route here
+// depends on one. There is no limit on the time a head takes, so a client that
+// sends half of one holds its connection: `examples/deadlines.weir` is a server
+// that sets one, at the price of a clock read and a timer a request.
 
 use std::net::{Listener, Net, Shutdown, Socket};
 use std::scan;
@@ -4413,6 +4414,11 @@ pub const BODY_MAX: usize = 4096;
 
 // A reply: its status line and headers, then a body of at most BODY_MAX bytes.
 pub const REPLY_MAX: usize = BODY_MAX + 256;
+
+// How long, and for how many bytes, a client that is still sending is heard
+// out once its last reply is sent.
+const PATIENCE: Duration = Duration::SECOND;
+pub const UNHEARD_MAX: usize = 262144;
 
 // What a well-formed request asks for.
 enum Route: copy {
@@ -4454,13 +4460,16 @@ fn eq_nocase(b: &[u8], lo: usize, hi: usize, s: Str) -> Bool {
     lo <= hi <= b.len() && b[lo..hi].eq_ignore_ascii_case(s.as_bytes())
 }
 
-// The end (after CRLF CRLF) of the header block in b[0..n), or 0 while the
-// block is incomplete.
-fn header_end(b: &[u8], n: usize) -> usize {
+// Where the first head in b[0..n) begins, and where it ends (after CRLF CRLF), 0
+// while it is incomplete. One empty line before it is passed over: some clients
+// send one after a body (RFC 9112 §2.2).
+fn head(b: &[u8], n: usize) -> (usize, usize) {
     let v = if n <= b.len() { &b[..n] } else { b };
-    match v.find(b"\r\n\r\n") {
-        Some(i) => i +% 4,
-        None => 0,
+    let rest = v.strip_prefix(b"\r\n") ?? v;
+    let at = v.len() -% rest.len();
+    match rest.find(b"\r\n\r\n") {
+        Some(i) => (at, at +% i +% 4),
+        None => (at, 0),
     }
 }
 
@@ -4499,27 +4508,39 @@ fn trim_ows(b: &[u8], lo: usize, hi: usize) -> usize {
 // HTTP/1.0 closes unless it lists keep-alive, HTTP/1.1 stays open unless it
 // lists close or the request has a body.
 //
-// A name that begins or ends with a space or a control byte is refused, not
-// passed over: `Content-Length : 5` is a length to some servers and none to
-// others, and what one of them takes for a body the next would run (RFC 9112
-// §5.1, §11.2). A line folded into the next (§5.2) is such a name too.
-fn fields(b: &[u8], lo: usize, hi: usize, http10: Bool) -> Option<(Conn, Bool)> with Panic {
+// What two servers would read differently is refused, not passed over, since
+// what one of them takes for a body the next would run (RFC 9112 §11.2): a name
+// with a byte that is no token's, as the space of `Content-Length : 5` (§5.1) or
+// the one that folds a line into the one before (§5.2), and two Hosts (§3.2).
+//
+// So are a 0, and a `\r` that ends no line, which some take for a line's end (RFC
+// 9112 §2.2, RFC 9110 §5.5): `crs`, how many stand in b[lo..hi), is how many lines
+// end in one.
+fn fields(b: &[u8], lo: usize, hi: usize, http10: Bool, crs: usize) -> Option<(Conn, Bool)> with
+    Panic,
+{
     let close = false;
     let keep_alive = false;
     let body = false;
+    let host = false;
     let at = lo;
     loop {
         let nl = find(b, at, hi, b'\n');
         let e = line_end(b, at, nl);
+        crs -%= nl - e;
         if at == e {
             // An empty line before the last ends the head for some.
-            if nl + 1 < hi { return None };
+            if nl + 1 < hi || crs != 0 { return None };
             break
         };
         let colon = find(b, at, e, b':');
-        if colon == at || colon == e || !visible(b[at]) || !visible(b[colon - 1]) { return None };
+        if colon == e || !is_token(&b[at..colon]) { return None };
         // The length tells the names apart but for one comparison.
         match colon - at {
+            4 => if eq_nocase(b, at, colon, "host") {
+                if host { return None };
+                host = true
+            },
             10 => if eq_nocase(b, at, colon, "connection") {
                 let i = colon + 1;
                 while i <= e {
@@ -4555,9 +4576,25 @@ fn fields(b: &[u8], lo: usize, hi: usize, http10: Bool) -> Option<(Conn, Bool)> 
     Some((conn, body))
 }
 
-// Whether c is a character of ASCII that prints and is no space.
-fn visible(c: u8) -> Bool {
-    b'!' <= c <= b'~'
+// The characters of a token (RFC 9110 §5.6.2), as a method and a field's name are.
+const TOKEN: [Bool; 256] = token_table();
+
+const fn token_table() -> [Bool; 256] {
+    let t = [false; 256];
+    for i in 0usize..256 {
+        t[i] = match i.wrap::<u8>() {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => true,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' => true,
+            b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' => true,
+            _ => false,
+        }
+    };
+    t
+}
+
+fn is_token(b: &[u8]) -> Bool {
+    for &c in b { if !TOKEN[usize::from(c)] { return false } };
+    b.len() > 0
 }
 
 // The value of the decimal text b[lo..hi): one to five digits, at most BODY_MAX.
@@ -4577,9 +4614,21 @@ fn decimal(b: &[u8], lo: usize, hi: usize) -> Option<usize> with Panic {
     }
 }
 
-// The route for the target b[lo..hi), which starts with '/'.
+// Where the path of the target b[lo..hi) begins, None when the target is neither a
+// path nor `http://HOST` and one, the form a proxy is sent and every server
+// takes (RFC 9112 §3.2.2).
+fn path(b: &[u8], lo: usize, hi: usize) -> Option<usize> with Panic {
+    for &c in &b[lo..hi] { if !(b'!' <= c <= b'~') { return None } };
+    if lo < hi && b[lo] == b'/' { return Some(lo) };
+    let host = lo + 7;
+    if host >= hi || !eq_nocase(b, lo, host, "http://") { return None };
+    let at = find(b, host, find(b, host, hi, b'?'), b'/');
+    if at == host { None } else { Some(at) }
+}
+
+// The route for the path b[lo..hi); one that is empty is `/`.
 fn route(b: &[u8], lo: usize, hi: usize) -> Route with Panic {
-    if hi - lo == 1 {
+    if lo == hi || hi - lo == 1 && b[lo] == b'/' {
         Hello
     } else if starts_at(b, lo, hi, "/len/") {
         decimal(b, lo + 5, hi).map(|n| Len(n)) ?? NotFound
@@ -4589,22 +4638,23 @@ fn route(b: &[u8], lo: usize, hi: usize) -> Route with Panic {
 }
 
 // The request whose head is b[0..end) (through its blank line), or None when
-// its request line is not `METHOD SP TARGET SP VERSION` with TARGET starting
-// with '/' and VERSION `HTTP/1.` and a digit, or a header line is malformed.
+// its request line is not `METHOD SP TARGET SP VERSION` with VERSION `HTTP/1.`
+// and a digit, or a header line is malformed.
 fn parse(b: &[u8], end: usize) -> Option<Request> with Panic {
     let nl = find(b, 0, end, b'\n');
     let e = line_end(b, 0, nl);
     let s1 = find(b, 0, e, b' ');
     let s2 = if s1 < e { find(b, s1 + 1, e, b' ') } else { e };
-    if s1 == 0 || e - s2 != 9 || s2 == s1 + 1 || b[s1 + 1] != b'/' {
-        None
-    } else if !starts_at(b, s2 + 1, e, "HTTP/1.") || !(b[e - 1] in b'0'..=b'9') {
-        None
-    } else {
-        let (conn, body) = fields(b, nl + 1, end, b[e - 1] == b'0')?;
-        let head_only = s1 == 4 && starts_at(b, 0, s1, "HEAD");
-        Some(Request { route: route(b, s1 + 1, s2), conn, head_only, body })
-    }
+    if e - s2 != 9 || !starts_at(b, s2 + 1, e, "HTTP/1.") || !(b[e - 1] in b'0'..=b'9') {
+        return None
+    };
+    if !is_token(&b[..s1]) || find(b, 0, end, 0) < end { return None };
+    let lo = path(b, s1 + 1, s2)?;
+    // `path` has refused a `\r` before `e`.
+    let crs = scan::count(&b[..end], nl, b'\r');
+    let (conn, body) = fields(b, nl + 1, end, b[e - 1] == b'0', crs)?;
+    let head_only = s1 == 4 && starts_at(b, 0, s1, "HEAD");
+    Some(Request { route: route(b, lo, s2), conn, head_only, body })
 }
 
 // Whether the connection ends after the reply to req.
@@ -4613,10 +4663,9 @@ fn closes(req: Option<Request>) -> Bool {
     q.conn is Close
 }
 
-// Whether the client may still be sending when the connection ends: a body, or
-// what follows a head that was refused.
-fn cuts_off(req: Option<Request>) -> Bool {
-    let Some(q) = req else { return true };
+// Whether a body follows the head of req.
+fn has_body(req: Option<Request>) -> Bool {
+    let Some(q) = req else { return false };
     q.body
 }
 
@@ -4667,14 +4716,21 @@ fn respond(req: Option<Request>, out: &mut [u8]) -> usize with Panic {
     }
 }
 
-// Ends a connection whose client may still be sending, once its reply is sent:
-// closed with bytes unread, or still coming, it would be reset, and the client
-// lose the reply before it read it (RFC 9112 §9.6). Reads to the client's end of
-// the stream, or for a second.
-fn see_out(s: &Socket, scratch: &mut [u8]) with Net {
-    let until = Some(Instant::after(Duration::SECOND));
+// Ends a connection whose client is still sending, once its reply is sent: closed
+// with bytes unread, or still coming, it would be reset, and the client lose the
+// reply before it read it (RFC 9112 §9.6). Reads to the client's end of the
+// stream, for PATIENCE or for UNHEARD_MAX bytes. The clock is asked, since a
+// `recv` past its instant still takes what is there, and a flood always is.
+fn hear_out(s: &Socket, scratch: &mut [u8]) with Net {
     if s.shutdown(Shutdown::Write).is_err() { return };
-    while let Ok(n) = s.recv(scratch, until) { if n == 0 { break } }
+    let until = Instant::after(PATIENCE);
+    let heard = 0usize;
+    while heard < UNHEARD_MAX && until.left().is_some() {
+        match s.recv(scratch, Some(until)) {
+            Ok(n) if n > 0 => heard +|= n,
+            _ => return,
+        }
+    }
 }
 
 // Serves requests on s until the client closes, a read or write fails, or a
@@ -4688,19 +4744,19 @@ pub fn serve(s: Socket) with Net, Panic {panic: raise} portable {
     let have = 0;
     let open = true;
     while open {
-        let end = header_end(&buf, have);
+        let (at, end) = head(&buf, have);
         let eof = false;
         while end == 0 && have < HEAD_MAX && !eof {
             match s.recv(&mut buf[have..], None) {
                 Ok(n) => if n == 0 { eof = true } else { have += n },
                 Err(_) => eof = true,
             };
-            end = header_end(&buf, have)
+            (at, end) = head(&buf, have)
         };
         if eof {
             open = false
         } else {
-            let req = if end == 0 { None } else { parse(&buf, end) };
+            let req = if end == 0 { None } else { parse(&buf[at..], end - at) };
             let total = respond(req, &mut out);
             let ok = s.send_all(&out[..total], None).is_ok();
             let j = 0;
@@ -4709,8 +4765,12 @@ pub fn serve(s: Socket) with Net, Panic {panic: raise} portable {
                 j += 1
             };
             have -= end;
-            if !ok || closes(req) { open = false };
-            if ok && cuts_off(req) { see_out(&s, &mut out) }
+            if !ok || closes(req) {
+                open = false;
+                // More came than the head, or was announced. A client that sent no more is not
+                // waited for: under `Blocking` each wait holds a thread.
+                if ok && (have > 0 || has_body(req)) { hear_out(&s, &mut out) }
+            }
         }
     }
 }

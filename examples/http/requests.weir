@@ -11,8 +11,9 @@ use std::ip::{SocketAddr};
 use std::net::{Listener, Net, Shutdown, Socket};
 use std::sim::{Draws, Network, net_world};
 use std::string::{println};
-use std::test::{assert_eq};
-use http::{HEAD_MAX, serve};
+use std::test::{assert, assert_eq};
+use std::time::{Duration, Instant, sleep};
+use http::{HEAD_MAX, UNHEARD_MAX, serve};
 
 const CALM: Network = Network { fail: 0, short: 0, latency: 0, cut: 0 };
 
@@ -62,7 +63,7 @@ fn statuses(got: &[u8]) -> Buf<u8> with Alloc, Panic {
 }
 
 fn main() with Alloc, Loopback, Panic, Stdout {
-    let rows: [Str; 40] = [
+    let rows: [Str; 57] = [
         // One request, and several sent at once.
         "GET / HTTP/1.1\r\n\r\n",
         "GET / HTTP/1.1\r\n\r\nGET /len/3 HTTP/1.1\r\n\r\nGET /no HTTP/1.1\r\n\r\n",
@@ -93,6 +94,17 @@ fn main() with Alloc, Loopback, Panic, Stdout {
         "GET / HTTP/1.1\r\nX: 1\r\n Content-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
         "GET / HTTP/1.1\r\nContent-Length 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
         "GET / HTTP/1.1\r\n: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        // The same within a name or a value.
+        "GET / HTTP/1.1\r\nTransfer Encoding: chunked\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length(: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent\0Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nX: a\rContent-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nX: a\rTransfer-Encoding: chunked\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nX: a\r\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nX: a\0\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        // One host, or none.
+        "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n\r\n",
         // A line may end in `\n` alone, and an empty one ends the head for some.
         "GET / HTTP/1.1\nConnection: close\r\n\r\n",
         "GET / HTTP/1.1\r\nX: 1\n\nGET / HTTP/1.1\r\n\r\n",
@@ -108,7 +120,17 @@ fn main() with Alloc, Loopback, Panic, Stdout {
         "GET / HTTP/1.10\r\n\r\n",
         " / HTTP/1.1\r\n\r\n",
         "GET x HTTP/1.1\r\n\r\n",
+        "\tGET / HTTP/1.1\r\n\r\n",
+        "GE(T / HTTP/1.1\r\n\r\n",
+        "GET /\t HTTP/1.1\r\n\r\n",
+        // One empty line before it is passed over, and no more.
+        "\r\nGET / HTTP/1.1\r\n\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+        "\r\n\r\nGET / HTTP/1.1\r\n\r\n",
         "\r\n\r\n",
+        // The target as a proxy is sent it.
+        "GET http://a/len/3 HTTP/1.1\r\n\r\nGET HTTP://a:80 HTTP/1.1\r\n\r\n",
+        "GET http://a?/len/3 HTTP/1.1\r\n\r\n",
+        "GET http:///len/3 HTTP/1.1\r\n\r\n",
         // A length out of range, and one that would wrap.
         "GET /len/9 HTTP/1.1\r\n\r\nGET /len/4097 HTTP/1.1\r\n\r\nGET /len/99999999999999999999 HTTP/1.1\r\n\r\n",
         // Half a head.
@@ -159,6 +181,34 @@ fn the_longest_head() with Alloc, Loopback, Panic {
     }
 }
 
+// What a client that is refused, and sends on for ever, is heard: `size` bytes each time and
+// `pause` between. How many bytes the server took, and how long it did.
+fn flood(size: usize, pause: Duration) -> (usize, Duration) with Net, Panic {
+    let l = Listener::bind(ADDR, 1).expect("a listener");
+    let c = Socket::connect(ADDR, None).expect("a connection");
+    let s = l.accept(None).expect("the connection");
+    spawn(move(s) || serve(s));
+    let start = Instant::now();
+    c.send_all(b"BAD\r\n\r\nmore", None).expect("sent");
+    let b = [b'x'; 8192];
+    let sent = 0usize;
+    for _ in 0..100 {
+        sleep(pause);
+        if c.send_all(&b[..size], None).is_err() { break };
+        sent += size
+    };
+    (sent, start.elapsed())
+}
+
+// However much a client sends and however often, it holds the connection for a second at most.
+#[test]
+fn a_flood_ends() with Alloc, Loopback, Panic {
+    let much = net_world(0, Draws::Seed(1), CALM, || flood(8192, Duration::MILLISECOND));
+    assert(UNHEARD_MAX <= much.0 < UNHEARD_MAX + 2 * 8192, "ended by its bytes");
+    let long = net_world(0, Draws::Seed(1), CALM, || flood(1, Duration::from_millis(100)));
+    assert(Duration::SECOND <= long.1 <= Duration::from_millis(1200), "ended by the clock")
+}
+
 //> 200 "GET / HTTP/1.1\r\n\r\n"
 //> 200 200 404 "GET / HTTP/1.1\r\n\r\nGET /len/3 HTTP/1.1\r\n\r\nGET /no HTTP/1.1\r\n\r\n"
 //> 200- "GET / HTTP/1.0\r\n\r\nGET / HTTP/1.0\r\n\r\n"
@@ -183,6 +233,15 @@ fn the_longest_head() with Alloc, Loopback, Panic {
 //> 400- "GET / HTTP/1.1\r\nX: 1\r\n Content-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
 //> 400- "GET / HTTP/1.1\r\nContent-Length 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
 //> 400- "GET / HTTP/1.1\r\n: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nTransfer Encoding: chunked\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nContent-Length(: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nContent\0Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nX: a\rContent-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nX: a\rTransfer-Encoding: chunked\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nX: a\r\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nX: a\0\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 200 "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+//> 400- "GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n\r\n"
 //> 200- "GET / HTTP/1.1\nConnection: close\r\n\r\n"
 //> 400- "GET / HTTP/1.1\r\nX: 1\n\nGET / HTTP/1.1\r\n\r\n"
 //> 400- "GET /\r\n\r\n"
@@ -196,7 +255,15 @@ fn the_longest_head() with Alloc, Loopback, Panic {
 //> 400- "GET / HTTP/1.10\r\n\r\n"
 //> 400- " / HTTP/1.1\r\n\r\n"
 //> 400- "GET x HTTP/1.1\r\n\r\n"
-//> 400- "\r\n\r\n"
+//> 400- "\tGET / HTTP/1.1\r\n\r\n"
+//> 400- "GE(T / HTTP/1.1\r\n\r\n"
+//> 400- "GET /\t HTTP/1.1\r\n\r\n"
+//> 200 200 "\r\nGET / HTTP/1.1\r\n\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> 400- "\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+//> "\r\n\r\n"
+//> 200 200 "GET http://a/len/3 HTTP/1.1\r\n\r\nGET HTTP://a:80 HTTP/1.1\r\n\r\n"
+//> 404 "GET http://a?/len/3 HTTP/1.1\r\n\r\n"
+//> 400- "GET http:///len/3 HTTP/1.1\r\n\r\n"
 //> 200 404 404 "GET /len/9 HTTP/1.1\r\n\r\nGET /len/4097 HTTP/1.1\r\n\r\nGET /len/99999999999999999999 HTTP/1.1\r\n\r\n"
 //> 200 "GET / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n"
 //> outcome: value ()
