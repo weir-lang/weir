@@ -333,7 +333,7 @@ theorem frK_match (hCE : CtlE p n) (hE : FrE p n) (hCB : CtlB p n) (hB : FrB p n
   unfold Check.chkMatch
   have hgx : GSyn s x := hgs.sub rfl (by gpart) (by gpart)
   refine qs_bind' (fr_matchScrut _ (fr_chkExpr' n) _ _) (fun _ => by fr_tac)
-    (qs_matchScrut (fr_chkExpr' n x) (qs_mono (qs_and (hCE x s (w2T hwx) hwi hgx)
+    (qs_matchScrut (hwi.prog ▸ hwi.mutFree.prog) (fr_chkExpr' n x) (qs_mono (qs_and (hCE x s (w2T hwx) hwi hgx)
       (hE x s hwx hwi hgx)) fun ix s1 ⟨⟨hc1, hw1, _⟩, hf1⟩ => ?_))
   intro _ _
   dsimp only

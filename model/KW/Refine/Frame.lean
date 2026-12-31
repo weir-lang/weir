@@ -403,6 +403,8 @@ theorem fr_placeWriter (r) : Fr (placeWriter r) := by unfold placeWriter; fr_tac
 fr_register fr_placeWriter
 theorem fr_renewLoan (l n) : Fr (renewLoan l n) := by unfold renewLoan; fr_tac
 fr_register fr_renewLoan
+theorem fr_loseRoutes (w) : Fr (loseRoutes w) := by unfold loseRoutes; fr_tac
+fr_register fr_loseRoutes
 theorem fr_endLoans (lp k n) : Fr (endLoans lp k n) := by unfold endLoans; fr_tac
 fr_register fr_endLoans
 theorem fr_gainOrigins (p h w k l) : Fr (gainOrigins p h w k l) := by
@@ -426,15 +428,24 @@ fr_register fr_heldMutEndsLoans
 theorem fr_heldMutStep (lp k l e n) : Fr (heldMutStep lp k l e n) := by
   unfold heldMutStep; fr_tac
 fr_register fr_heldMutStep
-theorem fr_movedEndsReborrows (os n) : Fr (movedEndsReborrows os n) := by
+theorem fr_movedEndsReborrows (os r n) : Fr (movedEndsReborrows os r n) := by
   unfold movedEndsReborrows; fr_tac
 fr_register fr_movedEndsReborrows
 theorem fr_receivedEndsReborrows (p t os n) : Fr (receivedEndsReborrows p t os n) := by
   unfold receivedEndsReborrows; fr_tac
 fr_register fr_receivedEndsReborrows
-theorem fr_useEndsReborrows (p t os n) : Fr (useEndsReborrows p t os n) := by
+theorem fr_useEndsReborrows (p t q os n) : Fr (useEndsReborrows p t q os n) := by
   unfold useEndsReborrows; fr_tac
 fr_register fr_useEndsReborrows
+theorem fr_noteRoute (p l lp) : Fr (noteRoute p l lp) := by unfold noteRoute; fr_tac
+fr_register fr_noteRoute
+theorem fr_noteResultRoute (p l ss st) : Fr (noteResultRoute p l ss st) := by
+  unfold noteResultRoute; fr_tac
+fr_register fr_noteResultRoute
+theorem fr_noteScrut (p x) : Fr (noteScrut p x) := by unfold noteScrut; fr_tac
+fr_register fr_noteScrut
+theorem fr_noteParts (p v ids) : Fr (noteParts p v ids) := by unfold noteParts; fr_tac
+fr_register fr_noteParts
 theorem fr_takeLoan (q e l r b ps) : Fr (takeLoan q e l r b ps) := by unfold takeLoan; fr_tac
 fr_register fr_takeLoan
 
