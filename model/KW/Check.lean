@@ -1012,6 +1012,34 @@ where
     ((namedParts p n).getD []).any (go k ∘ CTy.of)
   | _, _ => false
 
+/-- Whether code handed a borrow `&` of `t` may write past it (`writes_untold`, behind a shared
+borrow): through a handle or code there, or, with `params`, a type parameter's value; an `&mut` there
+is frozen (W-Type clause 15). -/
+def writesFrozen (params : Bool) (t : CTy) : Bool :=
+  go (walkFuel p t) t
+where
+  go : Nat → CTy → Bool
+  | 0, _ => true
+  | _, .cont .. | _, .queue .. | _, .answer _ | _, .fresh | _, .rref .. | _, .gen .. => true
+  | _, .param _ => params
+  | k + 1, .ref u | k + 1, .refMut u | k + 1, .box u | k + 1, .rbox _ u => go k u
+  | k + 1, .struct n | k + 1, .enum n | k + 1, .hstruct n _ =>
+    ((namedParts p n).getD []).any (go k ∘ CTy.of)
+  | _, _ => false
+
+/-- Whether code handed a value of type `t` may write through it (`writes_through`, R-Footprint
+clause 2): `mayWriteThrough`, but an `&mut` behind a shared borrow is frozen (`writesFrozen`). -/
+def writesHeld (t : CTy) : Bool :=
+  go (walkFuel p t) t
+where
+  go : Nat → CTy → Bool
+  | 0, _ => true
+  | _, .ref u => writesFrozen p true u
+  | k + 1, .box u | k + 1, .rbox _ u => go k u
+  | k + 1, .struct n | k + 1, .enum n | k + 1, .hstruct n _ =>
+    ((namedParts p n).getD []).any (go k ∘ CTy.of)
+  | _, t => mayWriteThrough p t
+
 /-- Whether a value of type `t` holds code (`holds_code`): a continuation or a queue, or such a
 type behind a borrow, a box or a handle, in a region owner's release list, or held by value. -/
 def holdsCode (t : CTy) : Bool :=
@@ -4219,6 +4247,18 @@ def withMute {α} (m : M α) : M α := do
   modify fun s => { s with mute := s.mute - 1 }
   return r
 
+/-- The name among what the code after a `let`'s initialiser uses (`Ctx.later`) that says a `let` names
+the place or the borrow of one it is (`Ctx::named`, R-Footprint clause 12); no local has its
+spelling. -/
+def LET_NAMED : String := "let"
+
+/-- What code uses after the initialiser `init` of a `let` with the rest `body`, and whether the `let`
+names a place (`LET_NAMED`). A place holds no expression, so only `init` itself is checked with it. -/
+def letLater (init body : Expr) : List String :=
+  (match init with
+    | .read .. | .borrow .. | .borrowMut .. => [LET_NAMED]
+    | _ => []) ++ exprNames body
+
 def withLater {α} (names : List String) (m : M α) : M α := do
   let old := (← getCtx).later
   modifyCtx fun c => { c with later := names ++ old }
@@ -6333,13 +6373,33 @@ def lentPlace : Expr → CTy → Option Place
   | .read _ (.var x), .refMut _ => some (.deref (.var x))
   | _, _ => none
 
+/-- `noteWrite` of a place lent to code that may write `foot` of it (`note_lent`): it writes past the
+`&mut`s the place holds too, which a parameter's own path covers and no name of the way there has said
+(`let q = p.r; let m = &mut q; w(&mut m)`, R-Footprint clause 12). A borrow a `let` names writes where
+the name is used. -/
+def noteLent (q : Place) (foot : Footprint) : M Unit := do
+  let c ← getCtx
+  if c.foots.isEmpty || c.later.contains LET_NAMED then return
+  noteWrite q foot
+  if foot == .none then return
+  let past := mutReach (← prog) c (← getFlow) (← placeStorage q)
+  let root := (← paramPath q).map (·.1)
+  let upd (pf : ParamFoot) : ParamFoot :=
+    if root != some pf.local_ && pf.referents.any past.contains then { pf with foot := .all } else pf
+  modifyCtx fun c => { c with foots := c.foots.map upd }
+
 /-- Records what a value handed on may write (`note_handed`): through an `&mut` place or variable
 whose callee footprint is `foot`, below the place handed; through anything else it reaches,
-everything. -/
+everything. A borrow the callee writes nothing through, or an `&mut` a `let` names, is only read here
+(R-Footprint clause 12). -/
 def noteHanded (a : Expr) (t : CTy) (os : List Nat) (foot : Footprint) : M Unit := do
-  if (← getCtx).foots.isEmpty || !mayWriteThrough (← prog) t then return
+  let c ← getCtx
+  let read := foot == .none && match t with
+    | .ref _ | .refMut _ => true
+    | _ => false
+  if c.foots.isEmpty || c.later.contains LET_NAMED || read || !writesHeld (← prog) t then return
   match lentPlace a t with
-  | some q => noteWrite q foot
+  | some q => noteLent q foot
   | none => noteReachesAll (← reach os)
 
 /-- Whether the next `chkArgs` checks a call's, perform's or `with`'s operands that mark their
@@ -6710,7 +6770,10 @@ def destroyEnds (p : Program) (t : CTy) (os : M (List Nat)) (line : Nat) : M Uni
   if !usesMut p || !glueSeesBorrows p t then return
   let o ← os
   let c ← getCtx
-  writerEndsLoans o (valueWrites p c (← getFlow) t o) [] line
+  let written := valueWrites p c (← getFlow) t o
+  writerEndsLoans o written [] line
+  -- The glue's body is not followed here: it may write whatever a parameter lent the value.
+  if !written.isEmpty then noteReachesAll (← reach o)
 
 theorem destroyEnds_free {p : Program} (h : usesMut p = false) (t os line) :
     destroyEnds p t os line = pure () := by
@@ -7464,7 +7527,13 @@ def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps
   storeIntoLent got tys handed l
   if !(← getCtx).foots.isEmpty then
     for ((a, t), (o, i)) in (args.zip tys).zip oss.zipIdx do
-      noteHanded a t o (foots.getD i .all)
+      -- A parameter declared as a shared borrow is only read, but where its type lets the callee
+      -- write unsaid (`writesFrozen`).
+      let foot := match ((fnDecl p fname).bind (·.params[i]?)).map (CTy.of ·.ty) with
+        | some (.ref u) =>
+          (known.writes.lookup i).getD (if writesFrozen p false u then .all else .none)
+        | _ => foots.getD i .all
+      noteHanded a t o foot
   let own := oss.flatten
   modifyCtx fun c => { c with twoPhase := c.twoPhase.filter (!own.contains ·) }
 
@@ -9534,7 +9603,7 @@ def borrowR (l : Nat) (q : Place) (excl : Bool) : M Info := do
     mutLend t q l
     footed ← takeFooted
     twoPhase := footed || (← takeReservedArg)
-    if !footed then noteWrite q .all
+    if !footed then noteLent q .all
   let mut os ← placeOrigins q
   if holdsVariant p t then
     if viaRef || (← nonUnique q fromSelf) then os := uniq (os ++ [← sharedNode])
@@ -10591,7 +10660,7 @@ def chkKind : Nat → Expr → M Info
       if let some ln ← takeLoan q true l footed then os := uniq (os ++ [ln])
       return { ty := .refMut t, origins := os }
     | .let_ l x ann init body =>
-      let i ← withLater (exprNames body) (chkExpr n init)
+      let i ← withLater (letLater init body) (chkExpr n init)
       let t ← match ann with
         | some want =>
           if !tyWf p want then do
@@ -11790,13 +11859,13 @@ def paramMuts (p : Program) (fl : Flow) (params : List (Nat × Param)) : List (N
     else none
 
 /-- The `Ty::Borrow(Mut)` parameters among `params` (local, declaration), by index, with what
-each points to at entry (`param_foots`). -/
+each may be written behind it at entry (`param_foot`). -/
 def paramFoots (p : Program) (c : Ctx) (fl : Flow) (params : List (Nat × Param)) : List ParamFoot :=
   params.zipIdx.filterMap fun ((id, prm), i) =>
     match CTy.of prm.ty with
     | .refMut _ =>
-      some { index := i, local_ := id, referents := fl.orig id
-             written := mutReach p c fl (fl.orig id) }
+      let written := mutReach p c fl (fl.orig id)
+      some { index := i, local_ := id, referents := written, written }
     | _ => none
 
 /-- Of a function whose result a type parameter types, the parameters that `lend` (its locals
