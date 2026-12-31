@@ -1265,7 +1265,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// them. A per-drive field is written as the `with` drives its body, on the thread that has
     /// the `with`, which waits below the `par`; or as a suspension or an abort of the body passes
     /// to the `with`, and none leaves a branch through a capability bound outside it, that of a
-    /// continuation resumed there included (R-Par clauses 8 and 9).
+    /// continuation resumed there included (R-Par clauses 8 and 9). Where the checkers miss one (a
+    /// callback called in the `par` whose type admits it), the runtime halts as it would leave.
     pub(super) fn note_par_handler(&mut self, hdecl: &HandlerDecl, frame: LayoutId) {
         let is_par = |e: &Expr| matches!(e.kind, ExprKind::Par { .. });
         let has_par = hdecl
