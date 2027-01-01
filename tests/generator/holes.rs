@@ -18359,7 +18359,7 @@ impl<S: Source> Gen<S> {
             1 => {
                 // Of a type it does not know, it may not say that what it hands may move.
                 let bound = if twin < 2 {
-                    "forget + portable"
+                    "forget portable"
                 } else {
                     "forget"
                 };
