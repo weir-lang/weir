@@ -435,67 +435,55 @@ error[R-Forget]: `discard` consumes only a linear value
 
 ## R-FrameAlloc
 
-From tests/surface/reject/R-answer-frame-alloc.weir.
+From tests/surface/reject/R-framealloc-closure-run-as-cleanup.weir.
 
 ```weir
-use std::result::{catch};
-
-effect File {
-    once fn read(n: Int) -> Int;
-    linear fn close(n: Int) -> Int;
+effect Y {
+    once fn y();
+    linear fn z();
 }
 
-struct Open {
-    n: Int,
-} drop with File {
-    let _ = close(self.n);
-}
-
-handler Disk: shared for File with Throw<Int> {
-    fn read(n) {
-        if n > 1 { throw(n) };
-        n
+handler Stop: shared for Y -> Int {
+    once fn y() cont k {
+        cancel k;
+        3
     }
-    fn close(n) { n }
+    linear fn z() cont k {
+        resume k(())
+    }
 }
 
-fn use_(n: Int) -> Int with File {
-    let f = Open { n };
-    read(f.n)
+fn helper(f: fn() within edges {S}) with Y {
+    y() on_abort { f() }
 }
 
 fn main() -> Int {
-    let r = catch::<Int, Int>(|| {
-        with Disk;
-        use_(2)
-    });
-    r.unwrap_or(3)
+    with Stop;
+    helper(|| z());
+    1
 }
 ```
 
 ```text
-error[R-FrameAlloc]: this body's cleanup may suspend on `Disk` while a clause's `cancel` unwinds it,
+error[R-FrameAlloc]: this body's cleanup may suspend on `Stop` while a clause's `cancel` unwinds it,
                      nesting a second clause frame
-  --> example.weir:29:9
+  --> example.weir:21:5
    |
-29 |         with Disk;
-   |         ^^^^^^^^^^
-30 |         use_(2)
-31 |     });
-   |     ^
-   = `Disk` takes an `Alloc` capability for it
-note: the code waiting on this operation is unwound here, while the clause's frame stays live
-  --> example.weir:15:16
-   |
-15 |     fn read(n) {
-   |                ^
+21 |     with Stop;
+   |     ^^^^^^^^^^
 ...
-18 |     }
-   |     ^
-help: add `Alloc` to the row of `Disk`
+24 | }
+   | ^
+   = `Stop` takes an `Alloc` capability for it
+note: the code waiting on this operation is unwound here, while the clause's frame stays live
+  --> example.weir:8:9
    |
-14 | handler Disk: shared for File with Throw<Int>, Alloc {
-   |                                              +++++++
+ 8 |         cancel k;
+   |         ^^^^^^^^
+help: add `Alloc` to the row of `Stop`
+   |
+ 6 | handler Stop: shared for Y -> Int with Alloc {
+   |                                  +++++++++++
 ```
 
 ## R-GroundCharge

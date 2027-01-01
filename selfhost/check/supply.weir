@@ -113,7 +113,7 @@ pub fn supplies(
             if !rerun.takes(u) { continue };
             let had = needs[u].len();
             for (_, &a) in f.everywhere(u) {
-                for &(b, is, _) in &typed(cx, f, u, a) {
+                for &(b, is, by) in &typed(cx, f, u, a) {
                     let By::Param(of) = b else { continue };
                     // What no bound of the unit's would mend is this call's fault alone.
                     if is is What::Never { continue };
@@ -121,7 +121,10 @@ pub fn supplies(
                     if needs[u].contains(&n) || declares(cx, f, u, n) || is_moot(cx, f, u, n) {
                         continue
                     };
-                    needs[u].push(n)
+                    needs[u].push(n);
+                    let Did::Canon(e, _) = a.did else { continue };
+                    let t = say_bound::canonical(cx, f, (u, e), b, by);
+                    say_bound::because(cx, u, n, Rule::Bound, a.line, &t)
                 }
             };
             for w in &wants(cx, f, u, &needs) {
@@ -189,6 +192,10 @@ pub fn supplies(
                 };
                 if ok || told.contains(&by.of) { continue };
                 told.push(by.of);
+                if let Did::Canon(e, _) = a.did {
+                    tells(Rule::Bound, a.line, || say_bound::canonical(cx, f, (u, e), b, by));
+                    continue
+                };
                 let (Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _)) = a.did else {
                     continue
                 };
@@ -261,6 +268,15 @@ fn lends_none(cx: &mut Cx, c: CapTy) -> Bool with Alloc, Panic {
 // writes ask something of it, and which of that it is (R-Bound clauses 14 and 21).
 fn typed(cx: &mut Cx, f: &Follow, u: usize, a: Act) -> Buf<(By, What, Need)> with Alloc, Panic {
     let out: Buf<(By, What, Need)> = Buf::new();
+    // The clauses of a canonical handler hold what they borrow across the ops of its trait's row, which are
+    // therefore to move the task nowhere (R-Canon clause 3).
+    if let Did::Canon(_, caps) = a.did {
+        for &b in supplies_of(cx, caps), i in 0u32.. {
+            if b is Canonical(_) { continue };
+            out.push((b, What::Is(Stays), Need { of: i, is: What::Is(Stays) }))
+        };
+        return out
+    };
     let (caps, t, held) = match a.did {
         Did::Supplies(_, caps, Some(t)) => (caps, t, Tie::None),
         Did::Fits(caps, t, held, _, _) => (caps, t, held),

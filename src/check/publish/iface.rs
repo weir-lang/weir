@@ -515,9 +515,13 @@ impl<'p> Checker<'p> {
             push(Part::Fact, l);
         }
         for (i, why) in &s.holds_params {
+            let what = match unit {
+                Unit::Drop(_) => "what its fields borrow".to_string(),
+                _ => param(i),
+            };
             push(
                 Part::Fact,
-                format!("holds {} across a migration: {}", param(i), fact(why, caps)),
+                format!("holds {what} across a migration: {}", fact(why, caps)),
             );
         }
         if !s.enters_backings.is_empty() {

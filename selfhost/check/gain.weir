@@ -10,7 +10,7 @@ use check::carry::{carries};
 use check::cx::{Cx, Source};
 use check::decl;
 use check::decl::{ALL, EffectAt, Held, Item};
-use check::entering::{all_reached, lent_by, reached};
+use check::entering::{all_reached, left_by, lent_by, reached};
 use check::deferred;
 use check::feet;
 use check::feet::{Parts};
@@ -908,7 +908,7 @@ fn may_lock(cx: &Cx, i: InstId) -> Bool with Alloc, Panic {
 }
 
 // What function `f`, which call `c` runs, has clauses of what it is given put behind its operands: what
-// their handlers' fields borrow, or their states, which it does not see to be none.
+// their handlers' fields borrow, and the states that those clauses lend (R-HandOut clause 3).
 fn put_by(
     cx: &mut Cx,
     s: &Nodes,
@@ -938,12 +938,11 @@ fn put_by(
         let i = rows(&cx.here.trace.deps, c.caps).get(usize::from(k)).copied() ?? continue;
         if v == NONE { continue };
         // What the fields of one that was handed over borrow no code here sees.
-        let from = if cx.here.trace.insts[usize::from(i.0)].from is Source::Installed(_) {
-            s.of(Node::Inst(i))
-        } else {
-            Buf::new()
+        let from = if is_installed(cx, i) { s.of(Node::Inst(i)) } else { Buf::new() };
+        from.retain(|o| !(o.node is Node::Inst(_)));
+        for &k in &left_by(cx, i) {
+            from.push(Origin { own: true, exclusive: true, ..whole(Node::State(k), ERROR, line) })
         };
-        from.push(Origin { own: true, exclusive: true, ..whole(Node::State(i), ERROR, line) });
         spread(cx, s, v, &from, may_lock(cx, i), line, out)
     }
 }

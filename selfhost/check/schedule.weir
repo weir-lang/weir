@@ -5,6 +5,7 @@
 // one thread went over them all in order, and any two that read nothing of each other may be judged at
 // once.
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::id::{BitSet};
 use check::cx::{Cx};
 use check::cycles::{Edge, components};
@@ -88,10 +89,29 @@ impl Order {
     }
 }
 
+// The units that run each other, and who runs each.
+pub struct Circles {
+    pub units: BitSet<usize>,
+    by: Buf<Buf<usize>>,
+}
+
+impl Clone for Circles = DeriveClone;
+
+impl Circles {
+    fn none() -> Circles with Alloc {
+        Circles { units: BitSet::new(), by: Buf::new() }
+    }
+
+    // Those that run unit `u`.
+    pub fn who_run(&self, u: usize) -> &[usize] with Panic {
+        &self.by[u]
+    }
+}
+
 // The units that run each other, or themselves, where they or what they run may have an executor, and all
 // that these run: none reads what the others do beside a task from the judgement alone, which goes over
 // each once.
-pub fn circling(cx: &Cx, f: &Follow) -> BitSet<usize> with Alloc, Panic {
+pub fn circling(cx: &Cx, f: &Follow) -> Circles with Alloc, Panic {
     let n = f.units.len();
     let edges: Buf<Edge> = Buf::new();
     for u in 0..n {
@@ -115,7 +135,7 @@ pub fn circling(cx: &Cx, f: &Follow) -> BitSet<usize> with Alloc, Panic {
         by[to].push(from);
         if of[from] == of[to] { circles.push(from) }
     };
-    if circles.is_empty() { return BitSet::new() };
+    if circles.is_empty() { return Circles::none() };
     let tasks: Buf<usize> = (0..n).iter().filter(|u| may_task(cx, f, *u)).collect();
     // One that a closure of the unit is given.
     for o in &cx.row.owned {
@@ -123,7 +143,7 @@ pub fn circling(cx: &Cx, f: &Follow) -> BitSet<usize> with Alloc, Panic {
     };
     let tasked = reached(&by, tasks);
     circles.retain(|&u| tasked.contains(u));
-    reached(&next, circles)
+    Circles { units: reached(&next, circles), by }
 }
 
 // The units `left` and all that `next` leads to from them.

@@ -720,6 +720,24 @@ impl<'p> Checker<'p> {
             self.clauses_store(ctx, flow, (std::slice::from_ref(ty), given), got, span);
         }
         self.glue_beside(ctx, flow, &glue.runs, (ty, given), span);
+        // What the value borrows, held by its glue across a migration, must be portable, as a
+        // callee's argument is (R-Migrate clause 6).
+        for (sum, got) in &glue.runs {
+            let Some(moves) = sum.holds_params.get(&0).map(|why| supplied(why, got)) else {
+                continue;
+            };
+            if moves.is_empty() {
+                continue;
+            }
+            if let Some(d) = self.value_moves(ctx, flow, &given[0], &moves) {
+                let msg = format!(
+                    "{what} may move the task to another thread while its glue holds what `{ty}` borrows, {}",
+                    ctx.non_portable_storage(d)
+                );
+                let why = self.portable_cause(ctx, d);
+                self.err_blamed(Rule::Migrate, span, msg, Vec::new(), vec![moves, why]);
+            }
+        }
         let loans = self.entry_check(ctx, flow, &entry, given, false, (span, what));
         here.loans.join(loans);
         // What only the supplied capabilities tell: loans the glue holds on its capability
@@ -1126,7 +1144,11 @@ impl<'p> Checker<'p> {
             }
             owned.insert(p.name.clone(), id);
         }
-        ctx.self_fields = Some(SelfFields::new(owned));
+        let copied = (fields.iter().enumerate())
+            .filter(|(_, p)| self.is_copy(&p.ty))
+            .map(|(i, p)| (i, p.clone()))
+            .collect();
+        ctx.self_fields = Some(SelfFields::new(owned, copied));
     }
 
     /// Fields of `self` still owed where `finally` or drop glue ends normally: in drop glue

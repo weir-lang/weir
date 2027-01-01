@@ -875,18 +875,20 @@ impl<'a> BodyLowerer<'a> {
             env,
             item_id,
             nodes,
-            errors,
             warnings,
             cap_names,
             made,
             instances,
             binders_from,
+            env_mark,
+            mut errors,
             ..
         } = self;
         // A body that failed may not have lowered the code reading its binders.
         if failed {
             env.uses.exempt_since(binders_from);
         }
+        env.report.with_below(env_mark, failed, &mut errors);
         env.report.body(errors, warnings);
         env.records.body(item_id, cap_names, made);
         if let Some(fix) = panic_row {

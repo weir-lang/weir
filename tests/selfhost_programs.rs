@@ -106,26 +106,38 @@ fn every_program_checks_clean() {
 /// every program and the Rust one does not.
 const TESTS: &str = "selfhost/tests.weir";
 
+/// Where the tests are that the self-hosted `weir` builds: one that runs the checker and the monitor
+/// under handlers of its own has the Rust one's native lowering make an instance of every function
+/// for each set of them, past any memory (`a_rule_left_out_is_missed`).
+const WIDE: &str = "selfhost/fuzz/";
+
 /// The tests of `TESTS` a run judges (`selfhost::sample`), as `--filter`s, a run of `weir test` for
-/// each group: a test is a build of its own, one after another in a run (four CPU hours for all), and
-/// a load of the program is half a build, so three in a run. One run of a landing's thirteen was 46
-/// minutes, the shortest a landing could be.
-fn samples(all: &[(String, String)], named: &BTreeSet<&str>) -> Vec<Vec<String>> {
+/// each group, and whether the self-hosted `weir` is to build it (`WIDE`): a test is a build of its
+/// own, one after another in a run (four CPU hours for all), and a load of the program is half a
+/// build, so three in a run. One run of a landing's thirteen was 46 minutes, the shortest a landing
+/// could be.
+fn samples(all: &[(String, String)], named: &BTreeSet<&str>) -> Vec<(bool, Vec<String>)> {
     let (first, step) = selfhost::sample();
-    let names: Vec<&str> = (all
+    let names: Vec<(bool, &str)> = (all
         .iter()
         .filter(|(f, _)| named.contains(module(f).as_str())))
-    .flat_map(|(_, src)| src.split("\n#[test]\n").skip(1))
-    .filter_map(|after| after.split_once("fn ")?.1.split(['(', '[']).next())
+    .flat_map(|(f, src)| {
+        let tests = src.split("\n#[test]\n").skip(1);
+        tests.map(|after| (f.starts_with(WIDE), after))
+    })
+    .filter_map(|(wide, after)| Some((wide, after.split_once("fn ")?.1.split(['(', '[']).next()?)))
     .skip(if step == 1 { 0 } else { first })
     .step_by(step)
     .collect();
     assert!(!names.is_empty(), "no test of {TESTS} to judge");
-    (names.chunks(names.len().div_ceil(16).max(3)))
+    let (wide, others): (Vec<_>, Vec<_>) = names.iter().partition(|(wide, _)| *wide);
+    let size = names.len().div_ceil(16).max(3);
+    (wide.chunks(size).chain(others.chunks(size)))
         .map(|group| {
-            (group.iter())
-                .flat_map(|name| ["--filter".to_string(), format!("::{name}")])
-                .collect()
+            let filters = (group.iter())
+                .flat_map(|(_, name)| ["--filter".to_string(), format!("::{name}")])
+                .collect();
+            (group[0].0, filters)
         })
         .collect()
 }
@@ -138,7 +150,7 @@ fn every_test_passes() {
     let ours = selfhost::ASM.program("weir");
     let rust = Path::new(env!("CARGO_BIN_EXE_weir"));
     let mut runs: Vec<(&str, &Path, Vec<String>)> = (samples(&all, &named).into_iter())
-        .map(|filters| (TESTS, rust, filters))
+        .map(|(wide, filters)| (TESTS, if wide { &*ours } else { rust }, filters))
         .collect();
     for (file, src) in &all {
         let path = module(file);
