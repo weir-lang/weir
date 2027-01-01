@@ -694,6 +694,44 @@ fn laid_by(cx: &mut Cx, t: TyId, closed: &[ParamId], past: Past) -> Option<Buf<(
     Some(out)
 }
 
+// Whether a shared borrow of a `t` freezes every shape there (R-ShapeStable clause 6): it holds no cell and
+// no handle on the way to them. A type parameter is a part of its own, since nothing borrows past a lock
+// that one of its values holds.
+pub fn freezes(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.frozen.get(t) { return b };
+    let b = freezes_in(cx, t);
+    cx.holds.frozen.insert(t, b);
+    b
+}
+
+fn freezes_in(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let met: HashSet<TyId> = HashSet::new();
+    let left: Buf<TyId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if !met.insert(t) { continue };
+        if met.len() > MOST { return false };
+        match cx.ty(t) {
+            Borrow(_, u) | Boxed(_, u) | Array(_, u) | Ptr(_, u) | Slice(u) => left.push(u),
+            Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
+            Param(_)
+            | Unit
+            | Int
+            | Bool
+            | Char
+            | Str
+            | Never
+            | Fixed(_)
+            | Float(_)
+            | Simd(_, _)
+            | Mask(_, _) => (),
+            Fd | Group | Mem(_) | Waker => (),
+            _ => return false,
+        }
+    };
+    true
+}
+
 // Whether code that releasing a value of type `t` runs sees a borrow it holds (R-Loan clause 1).
 pub fn glue_sees(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let met: HashSet<TyId> = HashSet::new();

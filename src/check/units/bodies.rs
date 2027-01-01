@@ -824,6 +824,8 @@ impl<'p> Checker<'p> {
         Some(CapBound::exact(CapSig {
             row,
             attrs: link.attrs.clone(),
+            // The `_` of its op signatures is the root's, which is `heap` (R-Home clause 2).
+            region: (self.idx.carries_region(effect)).then(|| prelude::HEAP.to_string()),
             ..base
         }))
     }

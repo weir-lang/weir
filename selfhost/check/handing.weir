@@ -1433,6 +1433,14 @@ fn stores_in_one(cx: &mut Cx, r: &mut Run, a: &Arg) with Alloc, Panic {
         own.difference_with(&s.behind);
     } else {
         there.union_with(&all_written(cx, r, a));
+        // No more than a borrow is a raw pointer stored where it leads.
+        if cx.ty(a.ty) is Ty::Ptr(_, _) {
+            for d in &a.of {
+                if let Some(l) = r.u.loan(d) {
+                    own.union_with(&l.at.base);
+                }
+            }
+        }
     };
     if direct {
         there.union_with(&r.u.behind_all(cx, &own));
@@ -1465,7 +1473,7 @@ fn all_written(cx: &mut Cx, r: &mut Run, a: &Arg) -> BitSet<Dep> with Alloc, Pan
 }
 
 // Each storage of `there` may come to hold what of `reach` it did not come with, `own` being what an `&mut`
-// handed on is of, where it is `direct`, and `given` what is given, or lent there.
+// handed on is of, where it is `direct`, or a raw pointer, and `given` what is given, or lent there.
 fn stores_between(
     cx: &mut Cx,
     r: &mut Run,
@@ -1487,13 +1495,17 @@ fn stores_between(
         let held = r.u.live(d);
         let had = r.u.above(&held);
         let hs: Buf<Held> = Buf::new();
+        // What a raw pointer leads to is stored in the rest that its values reach.
+        let here = direct || own.contains(d);
         for o in reach {
-            if o == d || own.contains(o) || held.contains(o) || had.contains(o) { continue };
-            if let What::Shape(k) = r.u.web.what(o) && own.contains(Dep(k)) { continue };
+            if o == d || here && own.contains(o) || held.contains(o) || had.contains(o) {
+                continue
+            };
+            if let What::Shape(k) = r.u.web.what(o) && here && own.contains(Dep(k)) { continue };
             // Nor does storage that it was reached by.
             if r.u.is_storage(o) && r.u.reach(&only(o)).contains(d) { continue };
             if let Some(l) = r.u.loan(o) {
-                if direct && excl::meets(&l.at.base, own) { continue };
+                if here && excl::meets(&l.at.base, own) { continue };
                 // None moves into storage the `&mut` that reaches it.
                 let is_of = l.at.base.contains(d) || r.u.reach(&l.at.base).contains(d);
                 if l.excl && is_of { continue }
