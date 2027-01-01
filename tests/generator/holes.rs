@@ -18334,7 +18334,7 @@ impl<S: Source> Gen<S> {
             (format!("{s}<&mut &mut Int> {{ t: E }}"), "**W.t"),
             ("new[k] (E)".to_string(), "***W"),
         ];
-        let at = self.rng.below(3) as usize;
+        let at = self.rng.below(3);
         let (made, past) = &holders[at];
         let hold = |w: &str, a: &str| {
             let el = format!("slice_ref_mut_checked<&mut Int>[p](&mut *{a}y, 0usize)");
