@@ -1973,10 +1973,16 @@ impl<'p> Checker<'p> {
                 if to.is_empty() {
                     return false;
                 }
-                let lent = match pj {
-                    Some(p) => p.base.clone(),
-                    None => ctx.contents(flow, &to),
+                // What it reaches there is the place it lends, and, past a borrow in that, what
+                // the elements hold: a payload may keep what an earlier call stored (17377).
+                let holds = |t: &Ty| match t {
+                    Ty::Borrow(_, u, ..) => self.carries_borrow(u),
+                    _ => true,
                 };
+                let mut lent = pj.map_or_else(BTreeSet::new, |p| p.base.clone());
+                if pj.is_none() || a.tys.get(j).is_none_or(holds) {
+                    lent.extend(ctx.contents(flow, &to));
+                }
                 let shared: Vec<usize> = (lent.iter().copied())
                     .filter(|x| {
                         w.writes.contains(x)

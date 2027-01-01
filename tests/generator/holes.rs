@@ -467,6 +467,7 @@ holes! { |o, d|
     lock_payload_mut 30 [Loan] (o);
     handed_past_range 30 [Loan] (o);
     closure_beside_view 30 [Loan] (o);
+    payload_past_view 30 [Loan] (o);
     told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
@@ -18323,6 +18324,50 @@ impl<S: Source> Gen<S> {
             "fn {name}[k: {kind}]() -> Int {{ let c = 1; let n = 2; let t = 3; {body} }}"
         ));
         let call = Val::int(format!("{name}[{cap}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17377 (R-Loan *Handing*): one call stores a borrow of `x` in an element, a plain
+    /// payload or a mutex, reached through a view, and the next is handed that element beside
+    /// `x` to write: R-Loan; unchecked, frozen-referent. The twin, one draw in three, writes
+    /// another local: accepted, quiet.
+    fn payload_past_view(&mut self, out: &mut Vec<String>) {
+        let (Some(lk), Some(pn)) = (self.root_cap(CapK::Lock), self.root_cap(CapK::Panic)) else {
+            return;
+        };
+        let [s, f, name] = ["PvS", "pv_f", "payload_past_view"].map(|n| self.fresh(n));
+        let to = if self.rng.below(3) == 0 { "y" } else { "x" };
+        let locks = self.rng.below(2) == 0;
+        self.items.push(format!("struct {s}: forget {{ p: &Int }}"));
+        let (made, el, call) = if locks {
+            self.items.push(format!(
+                "fn {f}[lk: Lock](m: &Mutex[{s}], w: &mut Int) -> Int {{ let a = lk.with_lock(&*m, |t: &mut {s}| -> Int {{ *(*t).p }}); *w = 9; let b = lk.with_lock(&*m, |t: &mut {s}| -> Int {{ let c = *(*t).p; (*t).p = &*w; c }}); a +% b }}"
+            ));
+            (
+                format!("mutex<{s}>({s} {{ p: &z }})"),
+                format!("Mutex[{s}]"),
+                format!("{f}[lk]"),
+            )
+        } else {
+            self.items.push(format!(
+                "fn {f}(t: &mut {s}, w: &mut Int) -> Int {{ let a = *(*t).p; *w = 9; let b = *(*t).p; (*t).p = &*w; a +% b }}"
+            ));
+            (format!("{s} {{ p: &z }}"), s.clone(), f.clone())
+        };
+        let (row, caps, lend) = if locks {
+            ("lk: Lock, ", format!("{lk}, "), "&")
+        } else {
+            ("", String::new(), "&mut ")
+        };
+        let hand = |w: &str| {
+            format!("{call}({lend}*slice_ref_mut_checked<{el}>[p](&mut *v, 0usize), &mut {w})")
+        };
+        self.items.push(format!(
+            "fn {name}[{row}p: Panic]() -> Int {{ let z = 1; let x = 2; let y = 3; let s = [{made}]; let v = slice_sub_mut_checked<{el}>[p](array_view_mut(&mut s), 0usize, 1usize); let a = {}; a +% {} }}",
+            hand("x"),
+            hand(to),
+        ));
+        let call = Val::int(format!("{name}[{caps}{pn}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
