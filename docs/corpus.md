@@ -3574,6 +3574,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-loan-guard-writes-what-a-with-answers** ❌ R-Loan: the `raise` clause of a `with` answers what a field borrows, and the guard that its abort runs writes that place (R-Loan clause 3, decision 17061)
 
+**A-loan-keep-op-links-two-locals-that-end-together** ✅ a `keep` op stores a borrow of one local in the mutex of another, and both end with the block: nothing is used after (R-Escape clause 2, decision 17336)
+
 **R-loan-store-of-a-sibling-field-under-its-writer** ❌ R-Loan: a struct's `&mut` is pointed at its own field, and the struct is lent `&mut` (decision 16993)
 
 **A-loan-with-answers-nothing-of-a-given-capability** ✅ the same, but the clause answers a borrow of a constant: it holds nothing of what the capability lends (decision 17061)
