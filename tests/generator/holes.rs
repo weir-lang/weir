@@ -18336,9 +18336,13 @@ impl<S: Source> Gen<S> {
             return;
         };
         let [e, h, f, name] = ["CmE", "CmH", "cm_f", "closure_moves_handed"].map(|n| self.fresh(n));
-        let twin = self.rng.below(6);
-        let from = if twin == 0 { "&n" } else { "&*q" };
         let at = self.rng.below(3);
+        // What a clause hands on pins its callback whatever it borrows.
+        let twin = match self.rng.below(6) {
+            0 if at == 2 => 1,
+            t => t,
+        };
+        let from = if twin == 0 { "&n" } else { "&*q" };
         let x = if at == 1 { "*x" } else { "x" };
         let body = match twin {
             1 => format!("let c = *{x}; with h = {h} {{ h.ask(&c) }}"),
@@ -18364,7 +18368,7 @@ impl<S: Source> Gen<S> {
                     "forget"
                 };
                 self.items.push(format!(
-                    "fn {f}<T: {bound}>(x: T, f: fn(&T) -> Int) -> Int {{ f(&x) }}"
+                    "fn {f}<T: {bound}>(x: T, f: fn(&T) -> Int) -> Int {{ let r = f(&x); destroy x; r }}"
                 ));
                 format!("{f}<&Int>({from}, |x: &&Int| -> Int {{ {body} }})")
             }
