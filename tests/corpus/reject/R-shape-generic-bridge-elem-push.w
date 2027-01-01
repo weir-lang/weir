@@ -2,7 +2,7 @@
 // `kid`'s capability `KRef<T>` lends an `&Int` out of a `T`, so `T` is not closed and the call ties `r` to `outer`'s elements (clauses 7, 10); read after three pushes it reads a slot `realloc_raw` moved, which the unchecked run reports (decision 10061).
 //~ ERROR R-Escape @21
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tn: forget { k: Int }
 effect KRef<Self_> { tail op k_ref(__self: &Self_) -> &{__self} Int; }
 handler KRefTn for KRef<Tn> shared { tail k_ref(__self: &Tn) { &__self.k } }

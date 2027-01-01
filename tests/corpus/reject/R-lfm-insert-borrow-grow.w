@@ -3,7 +3,7 @@
 //~ ERROR R-TypeBound @13
 //~ UNCHECKED violation raw
 use std::cmp::{Eq}; use std::lockfree::{MapGuard, lfm_new, lfm_pin, lfm_get, lfm_insert};
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref_checked as buf_at};
 handler IntKeys for Eq<Int> { tail eq(a: &Int, b: &Int) { *a == *b } }
 fn main[al: Alloc, fr: Free, pa: Panic]() -> Int {
     let xs: Buf<Int>[_] = buf_new<Int>[al]();

@@ -41,9 +41,8 @@
 //! that move a terminal's cursor, hide what follows or reorder it. [`printable`] shows it with none of
 //! them; [`StatusLine`] and [`cut_middle`] do so to all they are given.
 //!
-//! The widths are [`std::width`]'s. The size of the window is the prelude's `Terminal.columns()`
-//! and `Terminal.rows()`, 0 where none is known; [`columns`] asks only the variable `COLUMNS`. A
-//! key at a time, or unseen, std does not read.
+//! The widths are [`std::width`]'s. The width of the window is [`columns`]'s, and its height the
+//! prelude's `Terminal.rows()`, 0 where none is known. A key at a time, or unseen, std does not read.
 use buf::{Buf};
 use bytes::{};
 use error::{ErrorKind};
@@ -328,18 +327,22 @@ pub fn colors(terminal: Bool) -> Bool with Env {
 /// The width of the window that output goes to, in columns. `None` where `terminal` says that it goes
 /// to no terminal, or `TERM` that the cursor does not move: then nothing is cut or written over.
 ///
-/// It is `COLUMNS` where that is a number above 0, else 80. The window's own size is the
-/// prelude's `Terminal.columns()`, which this does not ask, and a shell keeps `COLUMNS` to itself
-/// unless it is told to `export` it, so this is mostly 80.
-pub fn columns(terminal: Bool) -> Option<usize> with Env {
+/// It is `COLUMNS` where that is a number above 0, since a user who sets it means it, else what the
+/// terminal says, `Terminal.columns()`, and 80 where that says nothing. A window is made wider and
+/// narrower as the program runs, which [`std::signal`]'s `WindowChange` tells of: ask again then.
+pub fn columns(terminal: Bool) -> Option<usize> with Env, Terminal {
     if !terminal || is_dumb() { return None };
     let b = [0u8; 20];
-    Some(match Env.var(b"COLUMNS", &mut b) {
-        Ok(n) if n <= b.len() => match b[..n].parse_usize() {
-            Ok(0) | Err(_) => 80,
-            Ok(columns) => columns,
-        },
-        _ => 80,
+    if let Ok(n) = Env.var(b"COLUMNS", &mut b)
+        && n <= b.len()
+        && let Ok(columns) = b[..n].parse_usize()
+        && 0 < columns
+    {
+        return Some(columns)
+    };
+    Some(match Terminal.columns() {
+        0 => 80,
+        columns => columns,
     })
 }
 

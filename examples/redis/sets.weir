@@ -28,10 +28,7 @@ pub fn srem(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<R
 }
 
 fn holds(db: &Db, key: &[u8], member: &[u8]) -> Bool with Throw<Refusal> {
-    match db.members(key) {
-        Some(s) => s.contains_view(member),
-        None => false,
-    }
+    db.members(key).is_some_and(|s| s.contains_view(member))
 }
 
 pub fn sismember(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
@@ -45,10 +42,7 @@ pub fn smismember(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw
 }
 
 pub fn scard(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
-    out.count(match db.members(r.arg(1)) {
-        Some(s) => s.len(),
-        None => 0,
-    })
+    out.count(db.members(r.arg(1)).map_or(0, |s| s.len()))
 }
 
 pub fn smove(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
@@ -69,10 +63,7 @@ const MOST_REPEATED: Int = 1 << 20;
 
 /// `SRANDMEMBER key [count]`: below 0, that many with repeats.
 pub fn srandmember(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
-    let len = match db.members(r.arg(1)) {
-        Some(s) => s.len(),
-        None => 0,
-    };
+    let len = db.members(r.arg(1)).map_or(0, |s| s.len());
     let some = 2 < r.len();
     let n = if some { int(r, 2) } else { -1 };
     if n < -MOST_REPEATED { throw(Say("ERR value is out of range")) };
@@ -178,7 +169,7 @@ fn mixed(db: &Db, r: Request, from: usize, to: usize, mix: Mix) -> Buf<&{db} [u8
         },
         Inter => {
             // The smallest has the fewest to be asked for in the others.
-            sets.sort_by(|a, b| a.len() < b.len());
+            sets.sort_by(|a, b| a.len().cmp(&b.len()));
             let [first, others @ ..] = &sets[..] else { return found };
             for k in first.iter() {
                 if others.iter().all(|s| s.contains(k)) { found.push(k.bytes()) }
@@ -210,11 +201,7 @@ pub fn mix_store(db: &mut Db, r: Request, out: &mut Reply, mix: Mix) with Alloc,
 
 pub fn sscan(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
     let set = db.members(r.arg(1));
-    let len = match set {
-        Some(s) => s.len(),
-        None => 0,
-    };
-    Scan::new(r, 2, len).reply(out, |s, i, out| {
+    Scan::new(r, 2, set.map_or(0, |s| s.len())).reply(out, |s, i, out| {
         let Some(set) = set else { return 0 };
         let Some(k) = set.key_at(i) else { return 0 };
         if !s.wants(k.bytes()) { return 0 };

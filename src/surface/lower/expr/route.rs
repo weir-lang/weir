@@ -60,7 +60,7 @@ pub(crate) const ROUTES: [Route; 3] = [
             (
                 "range",
                 Some(
-                    "`range` is no method of a byte view: `&b[lo..hi]` is the view, and the function `std::bytes::range(b, lo, hi)` answers `None` where it does not fit (Rust's `b.get(lo..hi)`)",
+                    "`range` is no method of a byte view: `&b[lo..hi]` is the view, and `b.get_range(lo, hi)` answers `None` where it does not fit (Rust's `b.get(lo..hi)`)",
                 ),
             ),
         ],

@@ -570,7 +570,6 @@ fn the_differentials_hints_reach_the_ir() {
     assert_eq!(
         always,
         [
-            "fn_Buf__std__buf__get_ref_Int_",
             "cl_Ord__std__cmp__Int_cmp",
             "fn_Option__copied_Int_",
             "fn_fill",

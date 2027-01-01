@@ -2,7 +2,7 @@
 
 // A `resize` clause no longer answers whether it grew the block: the caller reads `*m` back (decision 668). Before, a clause answering `true` without growing anything made the prelude's `buf_push` write past the block (advrev4 AttackAlloc r1).
 //~ OUTCOME value 39
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_checked as buf_get_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_checked as buf_get_checked};
 handler Still[up: Alloc] for Alloc region up {
     fallible alloc(l: Layout) { up.alloc(l) }
     tail free(m: Mem[_]) { up.free(m) }

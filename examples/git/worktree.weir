@@ -6,7 +6,7 @@ use ignore::{Ignore};
 use index::{Index, IndexEntry, Stat, mode_of};
 use object::{Blob, Id, MODE_COMMIT, MODE_FILE, MODE_LINK, MODE_RUNS, MODE_TREE, Tree, TreeEntry, canonical, entries, hash, put_entry};
 use std::buf::{Buf};
-use std::cmp::{Order};
+use std::cmp::{DeriveEq, Eq, Order};
 use std::fs::{Dir};
 use std::path::{Path};
 use std::string::{String};
@@ -102,6 +102,8 @@ pub struct Side: copy {
     pub id: Id,
 }
 
+impl Eq for Side = DeriveEq;
+
 /// A file that differs between two sides, `None` on the one that has it not.
 pub struct Change {
     pub path: Buf<u8>,
@@ -124,14 +126,6 @@ impl Change {
     }
 }
 
-pub fn is_same(a: Option<Side>, b: Option<Side>) -> Bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.mode == b.mode && a.id == b.id,
-        _ => false,
-    }
-}
-
 /// The files that differ between two trees, `None` for an empty one, by their paths' order. A
 /// directory that is the same in both is not read.
 pub fn between_trees(
@@ -141,7 +135,7 @@ pub fn between_trees(
 ) -> Result<Buf<Change>, Error> with Objects {
     let changes: Buf<Change> = Buf::new();
     add_tree_changes(store, before, after, &Buf::new(), &mut changes)?;
-    changes.sort_by(|a, b| a.path < b.path);
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(changes)
 }
 
@@ -200,7 +194,7 @@ fn add_tree_changes(
             beneath.push(b'/');
             add_tree_changes(store, dir_was, dir_is, &beneath, changes)?
         };
-        if !is_same(before, after) { changes.push(Change { path, before, after }) }
+        if before != after { changes.push(Change { path, before, after }) }
     }
 }
 
@@ -217,11 +211,10 @@ fn order_names(a: &[u8], a_mode: u32, b: &[u8], b_mode: u32) -> Order {
     let next = |name: &[u8], mode: u32| -> Int {
         match name.get(n) {
             Some(&c) => Int::from(c),
-            None => if mode == MODE_TREE { 47 } else { -1 },
+            None => if mode == MODE_TREE { Int::from(b'/') } else { -1 },
         }
     };
-    let (x, y) = (next(a, a_mode), next(b, b_mode));
-    if x < y { Less } else if y < x { Greater } else { a.len().cmp(&b.len()) }
+    next(a, a_mode).cmp(&next(b, b_mode)).then_with(|| a.len().cmp(&b.len()))
 }
 
 /// The files that differ between the tree of a commit, `None` for none, and the index.
@@ -235,21 +228,21 @@ pub fn tree_to_index(
     let i: usize = 0;
     for e in index.entries() {
         if e.stage != 0 || e.is_intent() { continue };
-        while let Some(f) = all.as_slice().get(i) && f.path < e.path {
+        while let Some(f) = all.get(i) && f.path < e.path {
             changes.push(Change { path: f.path.clone(), before: f.after, after: None });
             i +%= 1
         };
         let after = Some(Side { mode: e.mode, id: e.id });
-        let before = match all.as_slice().get(i) {
+        let before = match all.get(i) {
             Some(f) if f.path == e.path => {
                 i +%= 1;
                 f.after
             },
             _ => None,
         };
-        if !is_same(before, after) { changes.push(Change { path: e.path.clone(), before, after }) }
+        if before != after { changes.push(Change { path: e.path.clone(), before, after }) }
     };
-    while let Some(f) = all.as_slice().get(i) {
+    while let Some(f) = all.get(i) {
         changes.push(Change { path: f.path.clone(), before: f.after, after: None });
         i +%= 1
     };

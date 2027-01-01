@@ -9,7 +9,6 @@
 // connection has a mailbox the stepping task routes its answers to by tag; each peer a queue of
 // frames and a sender task that owns the one connection to it.
 use std::buf::{Buf};
-use std::bytes::{range};
 use std::deque::{Deque};
 use std::map::{HashMap};
 use std::sync::{Notify};
@@ -269,7 +268,7 @@ fn post_frames(buf: &mut Buf<u8>, inbox: &Arc<Inbox>) -> Bool with
     let ok = true;
     let more = true;
     while ok && more {
-        let Some(rest) = range(buf.as_bytes(), at, buf.len) else { break };
+        let Some(rest) = buf.as_bytes().get_range(at, buf.len) else { break };
         let Some(n) = frame_len(rest) else { break };
         if n == 0 {
             ok = false
@@ -381,7 +380,7 @@ fn batch(
     let ok = true;
     let more = true;
     while more {
-        let Some(rest) = range(input, at, input.len()) else { break };
+        let Some(rest) = input.get_range(at, input.len()) else { break };
         match dec.decode(rest) {
             Partial => more = false,
             Bad => {
@@ -425,11 +424,11 @@ fn batch(
     let out: Buf<u8> = Buf::new();
     let k = 0usize;
     for i in 0..slots.len {
-        match slots.get_ref(i) {
+        match &slots[i] {
             Said(b) => out.extend_from_slice(b.as_bytes()),
             Asked => {
                 if k < replies.len {
-                    if let Some(r) = replies.get_ref(k) { put_reply(r, base, &mut out) }
+                    if let Some(r) = &replies[k] { put_reply(r, base, &mut out) }
                 };
                 k +%= 1
             },
@@ -458,9 +457,9 @@ fn handle(st: &mut Stepper, ev: Event) -> Bool with Net, Alloc portable, Observe
             let msgs = replace(&mut st.out.msgs, Buf::new());
             let frames = &mut st.frames;
             for i in 0..msgs.len {
-                let m = msgs.get_ref(i);
+                let m = &msgs[i];
                 let to = m.to.slot();
-                if to < frames.len { put_msg(m, frames.get_mut(to)) }
+                if to < frames.len { put_msg(m, &mut frames[to]) }
             };
             while true {
                 let Some(a) = st.out.replies.pop() else { break };
@@ -547,10 +546,10 @@ fn send_frames(frames: &mut Buf<Buf<u8>>, peers: &Buf<Arc<Outq>>) with
 {
     for p in 0..frames.len {
         if p < peers.len {
-            let f = frames.get_mut(p);
+            let f = &mut frames[p];
             if f.len > 0 {
                 let b = replace(f, Buf::new());
-                let q = peers.get_ref(p);
+                let q = &peers[p];
                 q.bytes.with_lock(|x| x.extend_from_slice(b.as_bytes()));
                 q.bell.notify_one()
             }
@@ -609,7 +608,7 @@ fn answer_in_pieces(req: &[u8]) -> Buf<u8> with Alloc, Loopback, Panic, Lock {
         let got: Buf<u8> = Buf::new();
         if let Ok(s) = Socket::connect(SocketAddr::loopback(7800), None) {
             for i in 0..req.len() {
-                let Some(one) = range(req, i, i +% 1) else { break };
+                let Some(one) = req.get_range(i, i +% 1) else { break };
                 if s.send_all(one, None).is_err() { break };
             }
             let _shut = s.shutdown(Shutdown::Write);

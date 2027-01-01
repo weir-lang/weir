@@ -2,7 +2,7 @@
 // The element range `buf_mut` lends of `*v` takes a loan of its own though `v` holds none (R-Loan clause 14), which `buf_replace`'s `{[i]}` ends. Before decision 5345 the range took no loan, so no write could end one; run unchecked, the read finds the slot `Empty`.
 //~ ERROR R-Loan @12
 //~ UNCHECKED violation shape
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_mut as buf_mut, Buf::replace_at as buf_replace};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_mut as buf_mut, Buf::replace_at as buf_replace};
 enum Slot: forget { Full(Int), Empty }
 fn first(v: &mut Buf<Slot>) -> Int {
     if 0usize < v.len {

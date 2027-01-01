@@ -2,7 +2,7 @@
 // `kid` declares `-> &{kk, xs[i]} Int`; restricting only declared origins would not close the bridge (decision 12929's b03; decision 13050).
 //~ ERROR R-Escape @24
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tn: forget { k: Int, r: &Int }
 struct Kz: forget { z: Int }
 effect KRef2<Self_, A> { tail op k_ref(__self: &Self_, a: &A) -> &Int; }

@@ -1,7 +1,7 @@
 // corpus.md §5.W.1 A-fact-generic-callback-shape ✅ R-OverflowFact, R-EntryFact: a field of unique shape-holding storage keeps its facts across code writing only through values of type parameters or behind handles
 // `visit` hands its callback `&T` elements of `v`, `last` passes its callback on to `visit`, whose summary writes regions `_` and `type T`, and `put` hands `buf_replace` an `Option<T>` beside `&mut d.ring`: none of that code can reach `v.len` or `d.ring.len`, fields of storage that holds a shape and is reached by no handle (R-ShapeStable clauses 1 and 8) and that an `&mut` could reach only as a loan beside the borrow (decision 830). So `buf_ref(v, i)`, `sub_proved(v.len, i)` and `buf_replace` are proved under the tests before (research/stdlib.md G7, G5). Value 6.
 //~ OUTCOME value 6
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::replace_at as buf_replace};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref, Buf::replace_at as buf_replace};
 struct D<T>: destruct {
     ring: Buf<Option<T>>[home],
     n: usize,

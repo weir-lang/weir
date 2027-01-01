@@ -33,15 +33,16 @@ const TICK: Duration = Duration::from_millis(50);
 // What a command has to end in once it was sent a signal, before it is killed.
 const GRACE: Duration = Duration::from_secs(5);
 
-// The shell, for every command of a build: it wants the command alone.
+// The shell, for every command of a build: it wants the command alone. Where there is none, a command
+// that is run says so.
 pub struct Shell {
-    prog: Program,
+    prog: Result<Program, ErrorKind>,
     given: Command,
 }
 
 impl Shell {
     // With this program's variables as they are now.
-    pub fn new(sh: Program) -> Shell with Alloc portable, Env portable, Fs {
+    pub fn new(sh: Result<Program, ErrorKind>) -> Shell with Alloc portable, Env portable, Fs {
         Shell { prog: sh, given: Command::new(b"sh").arg(b"-c").inherit_vars(&[]) }
     }
 }
@@ -66,14 +67,18 @@ fn follow(
     stop: &Atomic<u8>,
     text: &mut Buf<u8>,
 ) -> Result<ExitStatus, ErrorKind> with Alloc portable, Clock portable migrates, Fs, Processes {
+    let prog = match &sh.prog {
+        Ok(prog) => prog,
+        Err(e) => return Err(*e),
+    };
     let command = sh.given.clone().arg(&job.text);
     if !job.console { command = command.stdin(Null).stdout(Piped).errors_to_output().own_group() };
-    let child = command.spawn(&sh.prog, dir)?;
+    let child = command.spawn(prog, dir)?;
     let room: Buf<u8> = Buf::new();
-    room.resize(65537, 0);
+    let room = room.extend_zeroed(65537);
     let last: Option<Instant> = None;
     loop {
-        match child.next(&mut room, Some(Instant::after(TICK))) {
+        match child.next(room, Some(Instant::after(TICK))) {
             Ok(Stdout(b) | Stderr(b)) => text.extend_from_slice(b),
             Ok(Ended(status)) => return Ok(status),
             Err(TimedOut) => (),
@@ -95,13 +100,7 @@ fn follow(
 }
 
 // A program of the simulated system that does `steps` (`std::device::op_spawn`), as the shell.
-fn sim(dir: &Dir, steps: &[u8]) -> Shell with
-    Alloc portable,
-    Env portable,
-    Fs,
-    Panic portable,
-    Sys,
-{
+fn sim(dir: &Dir, steps: &[u8]) -> Shell with Alloc portable, Env portable, Fs, Sys {
     let text = Buf::from_slice(b"#!sim\n");
     text.extend_from_slice(steps);
     let how = OPEN_WRITE | OPEN_CREATE | OPEN_TRUNC;
@@ -109,7 +108,7 @@ fn sim(dir: &Dir, steps: &[u8]) -> Shell with
         let _ = sys_run(op_write_at(&file, &text, 0));
         let _ = sys_run(op_close(file));
     };
-    Shell::new(Program::open(dir, b"sh").expect("a program"))
+    Shell::new(Program::open(dir, b"sh"))
 }
 
 // What came of a command that the simulated shell plays by `steps`, `signal` sent to it.

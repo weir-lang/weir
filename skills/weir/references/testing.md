@@ -146,7 +146,7 @@ fn asks_again_after_each_wait() with Alloc, Panic {
 
 A write is on the disk once `sync` of its file has answered, or `close`, which syncs; a new name, or a `rename`, once `sync` of its directory has. `every_cut(make, run, check)` runs `run` once for each of its file operations, cuts the power there, and calls `check` once for each state the disk may then be in: every unsynced name and write lost, kept or torn. Nothing is drawn, so what passes is proved for that run. What `run` was told is durable goes in an `Atomic` outside the disk.
 
-`disk_world` adds operations that fail, drawn from a seed, and starts the program again after each crash. It finds what `every_cut` cannot: a sync that failed, a program that starts again, reads the bytes, which are still readable, and builds on them. Without the call of `settle` below seed 32 loses a number that was acknowledged; without `dir.sync()` in `append`, or without the check of `sum`, the first test fails.
+`disk_world` adds operations that fail, drawn from a seed, and starts the program again after each crash. It finds what `every_cut` cannot: a sync that failed, a program that starts again, reads the bytes, which are still readable, and builds on them. Without the call of `settle` below seed 43 loses a number that was acknowledged; without `dir.sync()` in `append`, or without the check of `sum`, the first test fails.
 
 ```weir
 use std::buf::{Buf};
@@ -249,7 +249,7 @@ fn start(dir: &Dir, told: &Atomic<usize>) -> Result<Unit, ErrorKind> with
 // that ends in an error is started again, on the same disk.
 #[test]
 fn it_goes_on_after_a_failed_operation() with Alloc, Loopback, Panic {
-    for seed in 30..35 {
+    for seed in 41..46 {
         let told = atomic(0usize);
         let disk = Disk { fail: 10, crash: 10 };
         disk_world(Draws::Seed(seed), disk, || {

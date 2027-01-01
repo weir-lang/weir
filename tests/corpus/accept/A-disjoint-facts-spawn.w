@@ -1,6 +1,6 @@
 // corpus.md §5.W.6 A-disjoint-facts-spawn ✅ R-Disjoint: `i < j` keeps elements `i` and `j` apart
 // The ranges' bounds are fixed at each call as ghost terms, and the dominating `if i < j` separates them where the second task is handed on, each owning its element borrow (a move list) on a `Scope` over the caller's executor.
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut as buf_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut as buf_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;

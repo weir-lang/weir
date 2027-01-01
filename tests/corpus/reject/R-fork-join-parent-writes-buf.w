@@ -1,5 +1,5 @@
 // corpus.md §5.W.10 R-fork-join-parent-writes-buf ❌ R-Loan, R-Spawn: the parent writes the `Buf` whose elements a forked task writes
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut as buf_mut, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut as buf_mut, Buf::slice_mut as buf_slice_mut};
 use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {

@@ -1,6 +1,6 @@
 // corpus.md §5.L.4 A-loan-field-elements-written ✅ R-loan-field-elements-written's neighbour: a borrow of one field, plain or a buffer, stands while an element of another is written
 //~ OUTCOME value 16
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut as buf_mut};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut as buf_mut};
 struct C: destruct { b: Buf<Int>, d: Buf<Int>, k: Int }
 fn one[a: Alloc](n: Int) -> Buf<Int> { let b: Buf<Int> = buf_new<Int>[a](); buf_push<Int>[a](&mut b, n); b }
 

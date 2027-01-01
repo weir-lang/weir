@@ -9,8 +9,10 @@
 //
 // The files, from the bottom up: `tree` finds files, `manifest` reads the build file, `depfile` what a
 // compiler says it read, `record` keeps what was made by which command, `plan` decides what is to run,
-// `shell` runs one command, `screen` says what goes on, `run` runs them all, `make` is a whole run,
-// `interrupts` hears a Ctrl-C. Only this file touches the process, so the rest runs in a test's memory.
+// `shell` runs one command, `screen` says what goes on, `run` runs them all, `make` is a whole run.
+// Only this file touches the process, so the rest runs in a test's memory.
+//
+// A Ctrl-C ends the commands that run, and what they had half written is removed.
 //
 // A program reaches only what is beneath the directories it is handed. A build whose commands read
 // files outside of its own (`../src`, `/usr/include`) names one that holds them, `--outside /` for
@@ -23,14 +25,16 @@ use std::cli::{Args, DeriveArgs, Opt, Options, arg, flag, from_env, opt};
 use std::cmp::{min};
 use std::command;
 use std::command::{search_path};
-use std::env::{var, var_or};
+use std::env::{var_or};
 use std::fs::{Blocking, cwd, named};
 use std::io::{StdoutWrite};
 use std::path::{Path};
+use std::signal;
+use std::signal::{signals};
 use std::string::{String, eprintln, println};
 use std::task::{Pool};
+use std::term::{columns};
 use std::thread::{cpu_count};
-use interrupts::{Interrupts};
 use make::{make};
 use run::{End, How};
 use screen::{Screen};
@@ -93,7 +97,6 @@ fn main() -> ExitCode with
     Alloc,
     Env,
     Exit,
-    Interrupts,
     Lock,
     Panic,
     Reactor,
@@ -114,9 +117,9 @@ fn main() -> ExitCode with
             eprintln(f"{NAME}: stopped: {n} {if n == 1 { "command" } else { "commands" }} failed");
             ExitCode::FAILURE
         },
-        Ok(Interrupted(signal)) => {
+        Ok(Interrupted(kind)) => {
             eprintln(f"{NAME}: interrupted");
-            ExitCode::from(128 +| signal)
+            ExitCode::from(kind.exit_status())
         },
         Err(why) => {
             eprintln(f"{NAME}: {why}");
@@ -128,7 +131,6 @@ fn main() -> ExitCode with
 fn work(line: &Line) -> Result<End, String> with
     Alloc {alloc: tail},
     Env,
-    Interrupts,
     Lock,
     Panic {panic: terminal},
     Reactor,
@@ -139,6 +141,7 @@ fn work(line: &Line) -> Result<End, String> with
 {
     with Blocking;
     with command::Blocking;
+    with signal::Blocking;
     with StdoutWrite;
     // The shell's word for where this is: std has no other.
     let here = var_or(b"PWD", b"");
@@ -167,21 +170,16 @@ fn work(line: &Line) -> Result<End, String> with
         verbose: line.verbose,
         explain: line.explain,
     };
-    let columns = if Terminal.stdout() {
-        Some(var(b"COLUMNS").and_then(|v| v.parse_usize().ok()) ?? 80)
-    } else {
-        None
-    };
-    let screen = Screen::new(columns);
-    let sh = match search_path().and_then(|all| all.find(b"sh")) {
-        Ok(sh) => Shell::new(sh),
-        Err(e) => return Err(String::from_fmt(f"sh: {e}")),
+    let screen = Screen::new(columns(Terminal.stdout()));
+    let sh = Shell::new(search_path().and_then(|all| all.find(b"sh")));
+    let asked = match signals(&[Hangup, Interrupt, Terminate]) {
+        Ok(asked) => asked,
+        Err(e) => return Err(String::from_fmt(f"signals: {e}")),
     };
     let stop = atomic(0u8);
-    hold();
     // A thread waits for each command, and one does the rest.
     with Pool(slots(), jobs + 1, atomic(false));
-    make(&line.file, &line.targets, &tree, how, &mut screen, &stop, |job| {
+    make(&line.file, &line.targets, &tree, how, &mut screen, &asked, &stop, |job| {
         shell::run(&sh, tree.dir(), job, &stop)
     })
 }

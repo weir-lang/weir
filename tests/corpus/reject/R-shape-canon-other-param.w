@@ -2,7 +2,7 @@
 // `K: canon(KRef2<T>)` has `k_ref` lend its argument `a: &A`, at `A = T`: `kid` lends an `&Int` out of a `T` with `T: owned`, no bound of its own and no capability parameter naming it. The call ties `r` to `outer`'s elements, and the unchecked run reads a slot `realloc_raw` moved (decision 13050; round r12676's p24).
 //~ ERROR R-Escape @23
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tn: forget { k: Int }
 struct Kz: forget { z: Int }
 effect KRef2<Self_, A> { tail op k_ref(__self: &Self_, a: &A) -> &{a} Int; }

@@ -1,7 +1,7 @@
 // corpus.md §5.L.4 A-store-keep-drop-glue-generic-owned ✅ R-store-keep-drop-glue-generic-mutex with `D<T: owned>` and the clause storing the element's value into a `Mutex[Int]`: nothing behind `&T` can be handed a borrow, so the glue leaves none in `*self.xs` (decision 13030)
 // Value 4.
 //~ OUTCOME value 4
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Int] }
 fn link_w[lk: Lock](a: &W, b: &W) -> Unit { lk.with_lock(&b.m, |p: &mut Int| -> Unit { *p = a.i }) }
 effect Link<T> { tail op link(a: keep &T, b: keep &T) -> Unit; }

@@ -1,7 +1,7 @@
 // corpus.md §5.L.4 A-store-handler-field-finally-value ✅ R-store-handler-field-finally-mutex's `finally` storing the element's value, not a borrow of it, into the other element's `Mutex[Int]`: what `*self` reaches at its exit holds no borrow into a shape, so the `with`'s caller may grow the buffer
 // The exit check of what handler code leaves behind its fields (R-Store clause 14; decision 13031) finds nothing. Value 4.
 //~ OUTCOME value 4
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Int] }
 fn put_w[lk: Lock](a: &W, b: &W) -> Unit { lk.with_lock(&b.m, |p: &mut Int| -> Unit { *p = a.i }) }
 effect Nop { tail op nop() -> Unit; }
