@@ -9919,10 +9919,17 @@ static void thread_give_back(WeirThread *t) { free((char *)t - ALT_STACK_BYTES);
 #else
 // Each stack is mapped here, a page below it that no access is allowed to, and above it the alternate
 // one and a page for its `WeirThread`: glibc (2.44) keeps the stack of a thread the kernel refused for
-// good, and a program goes on after one. Mappings of threads that are over are kept, those of at most
-// the size nobody asked: to start one takes the kernel less, and larger ones would hold too much.
-static WeirThread *thread_spares[8]; // atomic
-static int thread_is_kept(size_t size) { return size <= STACK_BYTES + (1 << 20); }
+// good, and a program goes on after one. Mappings of threads that are over are kept for the threads to
+// come, the last given back the first taken: to make one anew costs the kernel more than to start the
+// thread. The first `SPARES_DEEP` keep what their threads wrote, or the last `STACK_WARM` bytes of it where
+// more than the size nobody asked was asked for; of the others stay the last `STACK_SHALLOW` bytes, which a
+// thread that did little has touched.
+enum { SPARES = 64, SPARES_DEEP = 8, STACK_WARM = 1 << 20, STACK_SHALLOW = 32 << 10, STACK_KEPT = 255 << 20 };
+static WeirThread *thread_spares[SPARES];
+static int thread_nspares = 0; // atomic
+// 1 while a thread changes those (atomic). None waits for it: another maps, or gives back.
+static int thread_spares_held = 0;
+static int thread_is_kept(size_t size) { return size <= STACK_KEPT; }
 
 static size_t thread_whole(size_t size) { return size + ALT_STACK_BYTES + 2 * (size_t)getpagesize(); }
 
@@ -9930,11 +9937,19 @@ static void thread_unmap(WeirThread *t) {
     munmap((char *)t->lo - getpagesize(), thread_whole(t->size));
 }
 
+// The last spare, taken, or null.
+static WeirThread *thread_spare(void) {
+    if (!__atomic_load_n(&thread_nspares, __ATOMIC_RELAXED)) return NULL;
+    if (__atomic_exchange_n(&thread_spares_held, 1, __ATOMIC_ACQUIRE)) return NULL;
+    int n = thread_nspares;
+    WeirThread *t = n ? thread_spares[n - 1] : NULL;
+    if (t) __atomic_store_n(&thread_nspares, n - 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&thread_spares_held, 0, __ATOMIC_RELEASE);
+    return t;
+}
+
 static WeirThread *thread_room(size_t size) {
-    for (int i = 0; i < 8 && thread_is_kept(size); i++) {
-        if (!__atomic_load_n(&thread_spares[i], __ATOMIC_RELAXED)) continue;
-        WeirThread *t = __atomic_exchange_n(&thread_spares[i], NULL, __ATOMIC_ACQUIRE);
-        if (!t) continue;
+    for (WeirThread *t; thread_is_kept(size) && (t = thread_spare());) {
         if (t->size == size) return t;
         thread_unmap(t); // of a size asked for before
     }
@@ -9953,9 +9968,19 @@ static WeirThread *thread_room(size_t size) {
 }
 
 static void thread_give_back(WeirThread *t) {
-    for (int i = 0; i < 8 && thread_is_kept(t->size); i++) {
-        WeirThread *none = NULL;
-        if (__atomic_compare_exchange_n(&thread_spares[i], &none, t, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    int n = __atomic_load_n(&thread_nspares, __ATOMIC_RELAXED);
+    if (thread_is_kept(t->size) && n < SPARES) {
+        size_t stays = n >= SPARES_DEEP ? STACK_SHALLOW : t->size > STACK_BYTES + (1 << 20) ? STACK_WARM : t->size;
+        if (stays < t->size) madvise(t->lo, t->size - stays, MADV_DONTNEED);
+        if (!__atomic_exchange_n(&thread_spares_held, 1, __ATOMIC_ACQUIRE)) {
+            n = thread_nspares;
+            if (n < SPARES) {
+                thread_spares[n] = t;
+                __atomic_store_n(&thread_nspares, n + 1, __ATOMIC_RELAXED);
+            }
+            __atomic_store_n(&thread_spares_held, 0, __ATOMIC_RELEASE);
+            if (n < SPARES) return;
+        }
     }
     thread_unmap(t);
 }
@@ -11209,7 +11234,7 @@ void weir_rt_init(int argc, char **argv) {
     env_nargs = argc > 0 ? argc - 1 : 0;
     if (dev_real && argc > 0) {
         env_prog = argv[0];
-        weir_dev_args(env_args);
+        weir_dev_args(env_args, getenv("PATH"));
     }
 }
 

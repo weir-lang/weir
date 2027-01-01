@@ -3135,7 +3135,14 @@ int weir_dev_preopen(const char *name, size_t n, const char *path) {
  * path it names. */
 static char **g_args;
 
-void weir_dev_args(char **args) { g_args = args; }
+void weir_dev_args(char **args, const char *path) {
+  g_args = args;
+#if defined(__linux__)
+  g_path = path;
+#else
+  (void)path;
+#endif
+}
 
 /* The length of path `p`'s directory part, a prefix of it, 0 for a bare name: what precedes its
  * last component, or the whole path where that is `.` or `..` or the path is slashes alone.
@@ -5204,7 +5211,6 @@ int weir_dev_init(int nworkers, const char *force) {
   if (g_workers) return -EALREADY;
   if (nworkers <= 0 || nworkers > WEIR_DEV_MAX_WORKERS) return -EINVAL;
 #if defined(__linux__)
-  g_path = getenv("PATH");
   int want = BACKEND_NONE;
   if (force && *force) {
     if (strcmp(force, "uring") == 0) want = BACKEND_URING;
