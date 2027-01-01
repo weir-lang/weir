@@ -465,6 +465,7 @@ holes! { |o, d|
     getter_past_row 30 [Loan] (o);
     element_leads_on 30 [Loan] (o);
     lock_payload_mut 30 [Loan] (o);
+    handed_past_range 30 [Loan] (o);
     told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
@@ -18311,6 +18312,61 @@ impl<S: Source> Gen<S> {
             "fn {name}[k: {kind}]() -> Int {{ let c = 1; let n = 2; let t = 3; {body} }}"
         ));
         let call = Val::int(format!("{name}[{cap}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17374 (R-Loan *Handing*): what an element's `&mut` points to is handed to one call
+    /// twice, or written beside a read of it, the borrow of that element held in a struct, in two
+    /// or in a box: R-Loan; unchecked, noalias.
+    /// The twin, one draw in three, hands what the `&mut` of another array's element points to:
+    /// accepted, quiet.
+    fn handed_past_range(&mut self, out: &mut Vec<String>) {
+        let (Some(al), Some(pn)) = (self.root_cap(CapK::Alloc), self.root_cap(CapK::Panic)) else {
+            return;
+        };
+        let [s, f, name] = ["HrS", "hr_f", "handed_past_range"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let holders = [
+            (
+                format!("{s}<{s}<&mut &mut Int>> {{ t: {s}<&mut &mut Int> {{ t: E }} }}"),
+                "**W.t.t",
+            ),
+            (format!("{s}<&mut &mut Int> {{ t: E }}"), "**W.t"),
+            ("new[k] (E)".to_string(), "***W"),
+        ];
+        let at = self.rng.below(3) as usize;
+        let (made, past) = &holders[at];
+        let hold = |w: &str, a: &str| {
+            let el = format!("slice_ref_mut_checked<&mut Int>[p](&mut *{a}y, 0usize)");
+            format!(
+                "let {a}y = slice_sub_mut_checked<&mut Int>[p](array_view_mut(&mut {a}), 0usize, 1usize); let {w} = {}; ",
+                made.replace('E', &el)
+            )
+        };
+        let (first, second) = (
+            past.replace('W', "w"),
+            past.replace('W', if twin { "u" } else { "w" }),
+        );
+        let end = if at == 2 {
+            "destroy w; destroy u; "
+        } else {
+            ""
+        };
+        let (row, caps) = match at {
+            2 => ("k: Alloc, ", format!("{al}, ")),
+            _ => ("", String::new()),
+        };
+        self.items
+            .push(format!("struct {s}<T: forget>: forget {{ t: T }}"));
+        self.items.push(format!(
+            "fn {f}(x: &mut Int, y: &mut Int) -> Int {{ *x = 3; *y = 5; *x }}"
+        ));
+        self.items.push(format!(
+            "fn {name}[{row}p: Panic]() -> Int {{ let n = 1; let m = 2; let a = [&mut n]; let b = [&mut m]; {}{}let r = {f}(&mut {first}, &mut {second}); {end}r }}",
+            hold("w", "a"),
+            hold("u", "b"),
+        ));
+        let call = Val::int(format!("{name}[{caps}{pn}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

@@ -1942,6 +1942,33 @@ impl<'p> Checker<'p> {
                 let writes = w.writes.difference(apart).copied().collect();
                 self.atoms_meet(ctx, flow, &reach, &writes)
             };
+            // What an operand lends past a range of elements it reaches as that range alone
+            // (`reach_atoms`), which keeps two ranges apart (R-Disjoint). Through one range, or two
+            // that may share an element, both get to what the one writes there.
+            let past_ranges = || {
+                let ranges = |f: &Foot| -> BTreeSet<usize> {
+                    (f.reach.iter().copied())
+                        .filter(|&x| ctx.is_element(x))
+                        .collect()
+                };
+                let (from, to) = (ranges(w), ranges(g));
+                if from.is_empty() || to.is_empty() {
+                    return false;
+                }
+                let lent = match pj {
+                    Some(p) => p.base.clone(),
+                    None => ctx.contents(flow, &to),
+                };
+                (lent.iter()).any(|x| {
+                    w.writes.contains(x)
+                        && !apart.contains(x)
+                        && !ctx.loan_marker(*x)
+                        && !ctx.is_element(*x)
+                }) && self.atoms_meet(ctx, flow, &to, &from)
+            };
+            if past_ranges() {
+                return true;
+            }
             // What holds no `&mut` reaches storage written here by the loans it holds alone.
             let frozen = |j: usize| match (a.tys.get(j), a.closures.get(j)) {
                 (Some(t), Some(None)) => !matches!(t, Ty::Fn(..)) && !self.has_mut_borrow(t),
