@@ -10853,7 +10853,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-io-op-type-args** ❌ W-Arity: a device op takes no type arguments, so `op_timeout<Int>` as `slot_submit`'s operand is rejected even with no capabilities
 
-**A-io-park-timeout** ✅ R-Device clauses 6 and 7, §4 device clock: `op_park_timeout(d)` under `slot_submit` answers `false` when its timer completes, the device clock moving by `d`, and `true` when a wake reaches its key first, the clock unmoved; a wake of the key after the timer answers `false`. A stop before its deadline cancels it
+**A-io-park-timeout** ✅ R-Device clauses 6 and 7, §4 device clock: `op_park_timeout(d)` under `slot_submit` answers `false` when its timer completes, the device clock moving by `d`, and `true` when a wake reaches its key first, the clock unmoved; a wake of the key after the timer answers `false`. A stop requests the cancel, which wins over a park no wake reached
 
 **A-io-park-timeout-deadline-order** ✅ R-Device clauses 6 and 10, §4 device clock: a timed park nothing wakes is a timer like `op_timeout`, ordered by its deadline: a one-second park submitted before a one-microsecond timeout completes after it, `false`, the clock ending at one second
 
