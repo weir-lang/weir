@@ -608,8 +608,9 @@ pub struct Row: forget copy {
 pub struct Node: forget copy {
     pub lo: usize,
     pub hi: usize,
-    // How many values were made before it.
-    pub vals: usize,
+    // How many values were made before it, and by its end.
+    vals: usize,
+    made: usize,
 }
 
 struct Val: forget copy {
@@ -788,9 +789,17 @@ impl Trace {
         for (c, at) in &self.made_at { if *c == i { return at.clone() } };
         Inst::new()
     }
+
+    // The values that a pass of the loop from node `to` up to node `from` makes, from the `.0`th up to the `.1`th.
+    // A closure's body that runs where it is called has its own numbers, below those of the code around that.
+    pub fn made_by(&self, to: usize, from: usize) -> (usize, usize) with Panic {
+        let all = self.nodes[to..from + 1].iter().map(|n| n.made).max() ?? 0;
+        (self.nodes[to].vals, all)
+    }
+
     pub fn new() -> Trace with Alloc {
         let nodes: Buf<Node> = Buf::new();
-        nodes.push(Node { lo: 0, hi: 0, vals: 0 });
+        nodes.push(Node { lo: 0, hi: 0, vals: 0, made: 0 });
         let vals: Buf<Val> = Buf::new();
         vals.push(Val {
             ty: ERROR,
@@ -1385,9 +1394,10 @@ pub fn apart(cx: &mut Cx) with Alloc, Panic {
     cx.here.trace.trail = false;
     let n = cx.here.trace.rows.len();
     let last = cx.here.trace.nodes.len() - 1;
-    cx.here.trace.nodes[last].hi = n;
     let vals = cx.here.trace.vals.len();
-    cx.here.trace.nodes.push(Node { lo: n, hi: n, vals })
+    cx.here.trace.nodes[last].hi = n;
+    cx.here.trace.nodes[last].made = vals;
+    cx.here.trace.nodes.push(Node { lo: n, hi: n, vals, made: vals })
 }
 
 // Begins a node that follows `from`.
@@ -1404,7 +1414,8 @@ pub fn links(cx: &mut Cx, from: NodeId, to: NodeId) with Alloc {
 // Ends the unit's last node.
 pub fn closes(cx: &mut Cx) with Panic {
     let last = cx.here.trace.nodes.len() - 1;
-    cx.here.trace.nodes[last].hi = cx.here.trace.rows.len()
+    cx.here.trace.nodes[last].hi = cx.here.trace.rows.len();
+    cx.here.trace.nodes[last].made = cx.here.trace.vals.len()
 }
 
 // Begins a node that follows the one the code is in, which this returns.
@@ -2761,6 +2772,7 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
     let t = &mut cx.here.trace;
     let last = t.nodes.len() - 1;
     t.nodes[last].hi = t.rows.len();
+    t.nodes[last].made = t.vals.len();
     // Its nodes again, as they are apart from these.
     let to = t.nodes.len();
     let first = t.rows.len();
@@ -2771,7 +2783,7 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
             let row = t.rows[r];
             t.rows.push(row)
         };
-        t.nodes.push(Node { lo: at, hi: t.rows.len(), vals: n.vals })
+        t.nodes.push(Node { lo: at, hi: t.rows.len(), ..n })
     };
     t.copies.push((first, t.rows.len(), args.is_some(), b.depth));
     for i in 0..t.edges.len() {

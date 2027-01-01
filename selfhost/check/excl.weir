@@ -99,13 +99,15 @@ pub struct Way {
     at: Buf<At>,
     // The storage that the borrows on the way lie in.
     by: BitSet<Dep>,
+    // Whether one of them lies at a part of the value.
+    is_deep: Bool,
 }
 
 impl Clone for Way = DeriveClone;
 
 impl Way {
     pub fn to(of: Dep) -> Way with Alloc {
-        Way { of, at: Buf::new(), by: BitSet::new() }
+        Way { of, at: Buf::new(), by: BitSet::new(), is_deep: false }
     }
 
     pub fn goes(&mut self, a: At) with Alloc {
@@ -169,6 +171,11 @@ impl Spot {
             by: BitSet::new(),
             way: None,
         }
+    }
+
+    // Whether its path does not say where in one storage it is.
+    fn is_vague(&self) -> Bool {
+        self.base.len() != 1 || known(&self.path) != self.path.len()
     }
 
     // The place at `a` below it.
@@ -1243,9 +1250,22 @@ impl Lending {
         Alloc,
         Panic,
     {
+        // What a path of one storage says, a way past the local's own borrow alone adds nothing to.
+        let named = l != SELF && own_field(cx, l).is_none();
+        let deep = steps.iter().skip(1).any(|s| *s is Star | Frozen);
+        let some = named && (deep || self.now.has_ways());
+        let out = self.walks_by(cx, l, steps, some)?;
+        if some || !named || steps.is_empty() || !out.0.is_vague() { return Some(out) };
+        self.walks_by(cx, l, steps, true)
+    }
+
+    fn walks_by(&mut self, cx: &mut Cx, l: LocalId, steps: &[Step], by_way: Bool) -> Option<(
+        Spot,
+        TyId,
+    )> with Alloc, Panic {
         let (s, t) = self.root(cx, l);
         let heap = false;
-        if l != SELF && own_field(cx, l).is_none() {
+        if by_way {
             let d = self.dep(slot(l));
             s.way = self.starts(d)
         };
@@ -1303,7 +1323,7 @@ impl Lending {
                         to.of = if s.of.is_some() { s.of } else { field }
                     };
                     heap = false;
-                    to.way = self.passes(&s, &held);
+                    if by_way { to.way = self.passes(&s, &held) };
                     s = to;
                     inside = false;
                     t = cx.types.pointee(t) ?? ERROR
@@ -2173,7 +2193,8 @@ impl Lending {
             }
         };
         // What no borrow leads to its path says.
-        self.comes_by(d, s.way.as_ref().filter(|w| !w.by.is_empty()));
+        let said = s.is_vague() || s.way.as_ref().is_some_and(|w| w.is_deep);
+        self.comes_by(d, s.way.as_ref().filter(|w| said && !w.by.is_empty()));
         d
     }
 
@@ -2237,6 +2258,7 @@ impl Lending {
         // Where the borrow may lie elsewhere, a write there is not seen.
         if !s.also.is_empty() || s.base.is_empty() { return None };
         w.by.union_with(&s.base);
+        w.is_deep |= !w.at.is_empty();
         Some(w)
     }
 
