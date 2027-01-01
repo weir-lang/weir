@@ -111,6 +111,8 @@ struct Bases {
 }
 
 struct Copier {
+    // The type parameters of each function generic in a row, as they were lowered.
+    lowered: HashMap<FnId, Span<TParam>>,
     wants: Buf<Want>,
     // The last want of each item.
     asked: HashMap<Of, usize>,
@@ -138,6 +140,7 @@ pub fn instantiate(cx: &mut Cx, r: &mut Reached) with Alloc, Panic {
     for e in &cx.prog.effects { if let Some(t) = e.of_trait && t.row.is_some() { any = true } };
     if !any { return };
     let c = Copier {
+        lowered: HashMap::new(),
         wants: Buf::new(),
         asked: HashMap::new(),
         instances: Buf::new(),
@@ -155,6 +158,7 @@ pub fn instantiate(cx: &mut Cx, r: &mut Reached) with Alloc, Panic {
     for &i in &live {
         if let Item::Fn(f) = i && cx.rowful.of_fn(f).is_some() {
             bases.fns.insert(f, cx.prog.fn_of(f));
+            c.lowered.insert(f, cx.prog.fn_of(f).tparams);
         }
     };
     let order: Buf<usize> = Buf::new();
@@ -478,11 +482,12 @@ fn called(cx: &mut Cx, c: &mut Copier, n: NodeId, k: Call, f: FnId, w: &Rewrite,
     k.callee = Callee::Fn(to);
     cx.core.set(n, Node::Call(k));
     let given: Buf<(Name, TyId)> = Buf::new();
+    let ps = c.lowered.get(&f).copied() ?? sig.tparams;
     for i in 0..ss.count() {
         let s = rows(&cx.rowful.slots, ss)[i];
         given.push((s.param, args[i]));
         impl_at(cx, c, w.site, s.of, args[i], now[i], file);
-        bounds_at(cx, c, w.site, (sig.tparams, s), args[i], now[i], file)
+        bounds_at(cx, c, w.site, (ps, s), args[i], now[i], file)
     };
     used(cx, c, Site::Fn(to), w.site, &given, file)
 }
