@@ -76,6 +76,8 @@ struct Leaving: forget copy {
     // Whether the act itself is to blame, not the code it is in (clause 4).
     event: Bool,
     what: What,
+    // Whether the code is charged for it where it is written (R-GroundCharge clause 2).
+    charged: Bool = false,
 }
 
 enum What: forget copy {
@@ -166,8 +168,9 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
     let out: Buf<Leaving> = Buf::new();
     let met: Buf<Atom> = Buf::new();
     for &a in &x.acts {
-        // Where the limit is written around it, one is R-GroundCharge's (check::limits `charges`).
-        if a.did is Did::Grounds(_) && !x.alone { continue };
+        // One in a block is judged where that is written (check::limits `charges`).
+        let charged_here = a.did is Did::Grounds(_);
+        if charged_here && x.open && !x.alone { continue };
         let atoms = f.atoms_of(cx, a, Some(&x.inside));
         let runs_on = f.may_run_on(cx, a, Some(&x.inside))
             || f.entered(cx, x.unit, a).iter().any(|e| {
@@ -199,7 +202,12 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
             if fits || met.contains(&m) { continue };
             met.push(m);
             let itself = m is Atom::Ground(GroundAtom::Diverge);
-            out.push(Leaving { line: a.line, event: itself, what: What::Does(m) })
+            out.push(Leaving {
+                line: a.line,
+                event: itself,
+                what: What::Does(m),
+                charged: charged_here,
+            })
         }
     };
     if !l.suspends { if let Some(w) = first(cx, f, x, l, Breaks::Pauses) { out.push(w) } };
@@ -302,7 +310,8 @@ pub fn limited(cx: &mut Cx, f: &Follow, u: usize) with Checking {
             let x = Extent::new(f, u, f.acts(u).copied().collect(), caps, false, false);
             for &w in &leaves(cx, f, &x, l) {
                 let line = f.from_call(u, w.line);
-                left(cx, f, &x, l, w, Site::Body(g), Rule::Residual, line)
+                let r = if w.charged { Rule::GroundCharge } else { Rule::Residual };
+                left(cx, f, &x, l, w, Site::Body(g), r, line)
             }
         }
     };
