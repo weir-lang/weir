@@ -188,6 +188,11 @@ struct Renamer {
     taken: HashSet<String>,
     next: u32,
     keep: HashSet<String>,
+    /// The functions that run for others, each with the one it runs for, the first of them where
+    /// several do; the one whose signature is being bound; and each such signature's names.
+    runs_for: HashMap<String, String>,
+    group: Option<String>,
+    alike: HashMap<(String, String), String>,
     /// The code unit being renamed, and every (unit, name, kind) bound so far.
     unit: usize,
     bound: Vec<(usize, String, Bind)>,
@@ -228,6 +233,9 @@ impl Renamer {
             taken: words(src),
             next: 0,
             keep: HashSet::new(),
+            runs_for: HashMap::new(),
+            group: None,
+            alike: HashMap::new(),
             unit: 0,
             bound: Vec::new(),
             at: Cell::new(0),
@@ -351,6 +359,10 @@ impl Renamer {
                 }
                 None => name.clone(),
             }
+        } else if let Some(new) =
+            (self.group.as_ref()).and_then(|g| self.alike.get(&(g.clone(), name.clone())))
+        {
+            new.clone()
         } else {
             loop {
                 self.next += 1;
@@ -360,6 +372,9 @@ impl Renamer {
                 }
             }
         };
+        if let Some(g) = &self.group {
+            (self.alike).insert((g.clone(), name.clone()), new.clone());
+        }
         self.scopes.push((name.clone(), new.clone(), kind));
         *name = new;
     }
@@ -783,6 +798,14 @@ impl Renamer {
     }
 
     fn program(&mut self, prog: &mut Program) {
+        // What runs for a function names its parameters as that one does (R-Override clause 3),
+        // so the two are renamed alike.
+        for o in prog.canons.iter().flat_map(|c| &c.overrides) {
+            let of = self.runs_for.get(&o.provided).unwrap_or(&o.provided);
+            let of = of.clone();
+            self.runs_for.insert(o.by.clone(), of.clone());
+            self.runs_for.insert(o.provided.clone(), of);
+        }
         for s in prog.structs.iter_mut().filter(|s| user(s.span)) {
             self.unit += 1;
             if let Some(d) = &mut s.drop {
@@ -799,7 +822,9 @@ impl Renamer {
             self.bind_all(rps);
             let caps = f.caps.iter_mut().map(|c| (&mut c.name, Bind::Cap));
             let params = f.params.iter_mut().map(|p| (&mut p.name, Bind::Local));
+            self.group = self.runs_for.get(&f.name).cloned();
             self.bind_all(caps.chain(params));
+            self.group = None;
             for tp in &mut f.tparams {
                 if let Some(ds) = &mut tp.bound.drops {
                     for (d, _) in ds {
@@ -3279,7 +3304,13 @@ fn hand_instantiate_regions(orig: &Program) -> Option<Program> {
         }
     };
     let mut out = orig.clone();
-    for f in out.fns.iter_mut().filter(|f| user(f.span)) {
+    // What runs for a function serves a caller's argument in any region, so it keeps the region
+    // parameter it has for it (R-Override clause 3).
+    let runs: HashSet<&str> = (orig.canons.iter().flat_map(|c| &c.overrides))
+        .map(|o| o.by.as_str())
+        .collect();
+    let free = |f: &&mut FnDecl| user(f.span) && !runs.contains(f.name.as_str());
+    for f in out.fns.iter_mut().filter(free) {
         if !can_replace(&f.tparams, &f.caps, &f.params, Some(&f.ret)) {
             continue;
         }

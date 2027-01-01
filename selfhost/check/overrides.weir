@@ -1,0 +1,454 @@
+// The functions a `canon` declaration's braces name, each held to what it runs for (docs/core.md
+// R-Override), which is all that a caller of that was judged by.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Item, Program};
+use check::cx::{Cx};
+use check::decl;
+use check::decl::{Admits, Canon, CapParam, Overrides};
+use check::entries::{Entries, Sort};
+use check::feet::{borrows_bare};
+use check::hands::{met, names};
+use check::header::{admitted, facts};
+use check::over::{Runs, words};
+use check::report::{Report, Rule, told};
+use check::show;
+use check::types::{CapTy, Inst, ParamId, Region, Ty, TyId};
+use elab::name;
+use elab::name::{Name};
+use table::{Span, rows};
+
+// Judges the declarations of the functions that `prog`'s `canon`s name.
+pub fn declared(cx: &mut Cx, prog: &Program) with Alloc {alloc: tail}, Panic, Report {
+    for i in 0..cx.prog.canons.len() {
+        let c = cx.prog.canons[i];
+        if c.overrides.len == 0 || !is_own(c, Some(prog)) { continue };
+        for k in 0..c.overrides.count() {
+            let o = rows(&cx.prog.overrides, c.overrides)[k];
+            let twice = rows(&cx.prog.overrides, c.overrides)[..k].iter().any(|x| x.of == o.of);
+            if twice {
+                let name = show::text(cx, cx.prog.fun(o.of).name);
+                tells(Rule::Override, o.line, || told(f"`{name}` is given two functions here"));
+                continue
+            };
+            let g = cx.prog.fun(o.by).name;
+            let by: Option<&ast::FnDecl> = None;
+            for i in &prog.items {
+                if let Item::Fn(d) = i && cx.names.text(g) == d.name.as_bytes() {
+                    by = Some(d);
+                    break
+                }
+            };
+            if let Some(d) = by && let Some((line, why)) = apart(cx, c, o, d) {
+                tells(Rule::Override, line, || told(f"{why}"))
+            }
+        }
+    }
+}
+
+// Whether `c` is of the program, and of `prog`, where it is given, but no std's.
+fn is_own(c: Canon, prog: Option<&Program>) -> Bool with Panic {
+    !c.site.given && !prog.is_some_and(|p| p.places.is_library(c.site.line))
+}
+
+// Where and how function `o.by`, which `d` declares, departs from `o.of` where `c` serves.
+fn apart(cx: &mut Cx, c: Canon, o: Overrides, d: &ast::FnDecl) -> Option<(u32, String)> with
+    Alloc {alloc: tail},
+    Panic,
+{
+    let (f, g) = (cx.prog.fun(o.of), cx.prog.fun(o.by));
+    let (of, by) = (show::text(cx, f.name), show::text(cx, g.name));
+    let n = types(cx, cx.prog.effect(c.of.effect).tparams).len();
+    let (theirs, mine) = (types(cx, f.tparams), types(cx, g.tparams));
+    let own = types(cx, c.tparams).len();
+    if theirs.len() < n || !takes(cx, c, f, &theirs[..n]) {
+        let text = f"`{of}` is no function that takes a canonical `{show::effect(cx, c.of.effect)}` at its first type parameters";
+        return Some((d.line, String::from_fmt(text)))
+    };
+    if mine.len() != own + theirs.len() - n {
+        let text = f"`{by}` takes {mine.len()} type parameters, and running for `{of}` it takes {own + theirs.len() - n}";
+        return Some((d.line, String::from_fmt(text)))
+    };
+    // It runs wherever the declaration serves, so it asks no more of them than that does.
+    let (ps, named) = (types(cx, c.tparams), Inst::new());
+    for &p in &ps, i in 0.. { named.types.push((p, cx.types.of(Ty::Param(mine[i])))) };
+    for &p in &ps, i in 0.. {
+        let q = mine[i];
+        if bounded_alike(cx, p, q, &named) { continue };
+        let (p, q) = (show::text(cx, cx.prog.tparam(p).name), show::text(
+            cx,
+            cx.prog.tparam(q).name,
+        ));
+        let text = f"`{by}` bounds its type parameter `{q}` otherwise than the declaration bounds `{p}`: it runs wherever the declaration serves";
+        return Some((d.line, String::from_fmt(text)))
+    };
+    let at = placed(cx, c, (&theirs, &mine), n);
+    let caps: Buf<CapParam> = Buf::from_slice(rows(&cx.prog.caps, f.caps));
+    let taken: Buf<CapParam> = Buf::from_slice(rows(&cx.prog.caps, g.caps));
+    for x in &taken, i in 0.. {
+        let e = x.ty.map(|t| t.effect);
+        let has = |cs: &Buf<CapParam>| cs.iter().filter(|y| y.ty.map(|t| t.effect) == e).count();
+        if has(&taken) <= has(&caps) { continue };
+        let text = f"`{by}` performs `{d.caps[i].effect}`, and `{of}`, which it runs for, does not: a caller of `{of}` supplies what `{of}` declares";
+        return Some((x.line, String::from_fmt(text)))
+    };
+    // The regions of the trait's arguments are `g`'s own that its parameters have in their place.
+    let regions: Buf<Region> = Buf::new();
+    for i in 0..f.params.count().min(g.params.count()) {
+        let want = cx.types.at(rows(&cx.prog.params, f.params)[i].ty, &at);
+        is_at(cx, want, rows(&cx.prog.params, g.params)[i].ty, &mut regions);
+    };
+    is_at(cx, cx.types.at(f.ret, &at), g.ret, &mut regions);
+    for i in 0..caps.len().max(taken.len()) {
+        let line = taken.as_slice().get(i).map(|x| x.line) ?? d.line;
+        if let (Some(&x), Some(&y)) = (caps.as_slice().get(i), taken.as_slice().get(i)) {
+            let want = x.ty.map(|t| cx.types.cap_at(t, &at));
+            let same = x.name == y.name && x.reserve == y.reserve;
+            if same && is_cap_at(cx, want, y.ty, &mut regions) { continue }
+        };
+        let text = f"`{by}` runs for `{of}`, whose capabilities here are others";
+        return Some((line, String::from_fmt(text)))
+    };
+    if f.params.len != g.params.len {
+        let text = f"`{by}` takes {g.params.len} parameters, and `{of}`, which it runs for, takes {f.params.len}";
+        return Some((d.line, String::from_fmt(text)))
+    };
+    for i in 0..f.params.count() {
+        let (x, y) = (rows(&cx.prog.params, f.params)[i], rows(&cx.prog.params, g.params)[i]);
+        let want = cx.types.at(x.ty, &at);
+        let same = x.name == y.name
+            && x.out == y.out
+            && x.calm == y.calm
+            && admits(cx, x.within) == admits(cx, y.within);
+        if let (true, true) = (same, is_at(cx, want, y.ty, &mut regions)) { continue };
+        let want = f"{show::text(cx, x.name)}: {show::ty(cx, want)}";
+        let got = f"{show::text(cx, y.name)}: {show::ty(cx, y.ty)}";
+        let text = f"`{by}` runs for `{of}`, whose parameter here is `{want}`, not `{got}`";
+        return Some((y.line, String::from_fmt(text)))
+    };
+    let ret = cx.types.at(f.ret, &at);
+    let same = is_at(cx, ret, g.ret, &mut regions)
+        && admits(cx, f.limit) == admits(cx, g.limit)
+        && (f.lends.whole, f.lends.inner) == (g.lends.whole, g.lends.inner)
+        && f.lends.ranged == g.lends.ranged;
+    if !same {
+        let (want, got) = (show::ty(cx, ret), show::ty(cx, g.ret));
+        let text = if want == got {
+            String::from_fmt(
+                f"`{by}` runs for `{of}`, whose result borrows other arguments than `{got}` here",
+            )
+        } else {
+            String::from_fmt(f"`{by}` runs for `{of}`, whose result here is `{want}`, not `{got}`")
+        };
+        return Some((d.ret_line, text))
+    };
+    for r in &regions, i in 0.. {
+        let own = rows(&cx.prog.tparams, g.tparams).iter().any(
+            |p| match p.sort {
+                Region(n) => *r == Region::Of(n),
+                _ => false,
+            },
+        );
+        if own && !regions[..i].contains(r) { continue };
+        let text = f"`{by}` fixes a region of `{show::effect(cx, c.of.effect)}`'s arguments to `{show::region(cx, *r)}`, where a caller of `{of}` has one of any: give each a region parameter of its own";
+        return Some((d.line, String::from_fmt(text)))
+    };
+    for i in n..theirs.len() {
+        if !bounded_alike(cx, theirs[i], mine[own + i - n], &at) {
+            let text = f"`{by}` runs for `{of}`, whose type parameter `{show::text(cx, cx.prog.tparam(theirs[i]).name)}` has other bounds";
+            return Some((d.line, String::from_fmt(text)))
+        }
+    };
+    let (asked, asks) = (texts(cx, f.requires), texts(cx, g.requires));
+    for r in &asks, i in 0.. {
+        if asked.contains(r) { continue };
+        let text = f"`{by}` requires `{*r}`, which `{of}` does not ask of a caller";
+        return Some((d.requires[i].line, String::from_fmt(text)))
+    };
+    let (told, tells) = (texts(cx, f.ensures), texts(cx, g.ensures));
+    if let Some(e) = told.iter().find(|e| !tells.contains(*e)) {
+        let text = f"`{by}` does not ensure `{*e}`, which `{of}` tells its callers";
+        return Some((d.line, String::from_fmt(text)))
+    };
+    if f.public != g.public || g.promised || g.test || g.exported {
+        let text = f"`{by}` is declared `pub` where `{of}` is, and is no root";
+        return Some((o.line, String::from_fmt(text)))
+    };
+    let (t, holds) = knows(cx, f, (&theirs[..n], &at))?;
+    let t = show::ty(cx, t);
+    let text = String::from_fmt(f"`{by}` may not run for `{of}`: ");
+    if holds {
+        text.push_fmt(
+            f"`{t}` holds a borrow, and a caller of `{of}` was told of none that it keeps there or answers",
+        )
+    } else {
+        text.push_fmt(
+            f"no op of the trait takes `{t}`, so a caller of `{of}` took it to do nothing by one",
+        )
+    };
+    Some((d.line, text))
+}
+
+// The type parameters among `ps`.
+fn types(cx: &Cx, ps: Span<decl::TParam>) -> Buf<ParamId> with Alloc, Panic {
+    let out: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(ps, &mut out);
+    out
+}
+
+// Whether the canonical handler that `f` takes is that of `c`'s trait at `ps`, its first type parameters.
+fn takes(cx: &mut Cx, c: Canon, f: decl::Fn, ps: &[ParamId]) -> Bool with Alloc, Panic {
+    let at: Buf<TyId> = Buf::new();
+    for &p in ps { at.push(cx.types.of(Ty::Param(p))) };
+    for x in rows(&cx.prog.caps, f.caps) {
+        let t = x.ty ?? continue;
+        if t.effect == c.of.effect { return is_all(cx.types.tys(t.args), &at) }
+    };
+    let Some(&p) = ps.first() else { return false };
+    rows(&cx.prog.canon_bounds, cx.prog.tparam(p).canon).iter().any(
+        |b| b.effect == c.of.effect && is_all(cx.types.tys(b.args), &at[1..]),
+    )
+}
+
+fn is_all(a: &[TyId], b: &[TyId]) -> Bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| *x == *y)
+}
+
+// What the type parameters `theirs` of a function are in one of parameters `mine` that runs for it where
+// `c` serves its first `n`: each `_` of the types served there is `HERE`.
+fn placed(
+    cx: &mut Cx,
+    c: Canon,
+    (theirs, mine): (&Buf<ParamId>, &Buf<ParamId>),
+    n: usize,
+) -> Inst with Alloc, Panic {
+    let own = Inst::new();
+    let ps = types(cx, c.tparams);
+    for &p in &ps, i in 0.. { own.types.push((p, cx.types.of(Ty::Param(mine[i])))) };
+    let out = Inst::new();
+    for i in 0..theirs.len() {
+        let t = if i < n {
+            let t = cx.types.tys(c.of.args)[i];
+            let t = cx.types.at(t, &own);
+            cx.types.moved(t, Region::Ambient, HERE)
+        } else {
+            cx.types.of(Ty::Param(mine[ps.len() + i - n]))
+        };
+        out.types.push((theirs[i], t))
+    };
+    out
+}
+
+// A region of a trait's argument that its `canon` writes `_`: no program spells it.
+const HERE: Region = Region::Lost(name::WILD);
+
+// Whether `t` is `want` with one region for each `HERE` of its first type that has them, as `regions` has
+// them once found.
+fn is_at(cx: &mut Cx, want: TyId, t: TyId, regions: &mut Buf<Region>) -> Bool with Alloc, Panic {
+    if cx.types.bare(want) != cx.types.bare(t) { return false };
+    let (a, b): (Buf<Region>, Buf<Region>) = (Buf::new(), Buf::new());
+    cx.types.regions(want, &mut a);
+    cx.types.regions(t, &mut b);
+    if a.len() != b.len() { return false };
+    let found: Buf<Region> = Buf::new();
+    for &x in &a, &y in &b { if x == HERE { found.push(y) } else if x != y { return false } };
+    if regions.is_empty() {
+        *regions = found;
+        return true
+    };
+    for &y in &found, i in 0.. { if regions[i % regions.len()] != y { return false } };
+    true
+}
+
+// The same of what a capability parameter takes.
+fn is_cap_at(
+    cx: &mut Cx,
+    want: Option<CapTy>,
+    t: Option<CapTy>,
+    regions: &mut Buf<Region>,
+) -> Bool with Alloc, Panic {
+    let (Some(a), Some(b)) = (want, t) else { return want == t };
+    if a.effect != b.effect || a.region != b.region || a.bound != b.bound { return false };
+    let xs = Buf::from_slice(cx.types.tys(a.args));
+    let ys = Buf::from_slice(cx.types.tys(b.args));
+    if xs.len() != ys.len() { return false };
+    for i in 0..xs.len() { if !is_at(cx, xs[i], ys[i], regions) { return false } };
+    true
+}
+
+// Whether type parameter `q` may be what `p` may, where the others are as `at` says.
+fn bounded_alike(cx: &mut Cx, p: ParamId, q: ParamId, at: &Inst) -> Bool with Alloc, Panic {
+    let (p, q) = (cx.prog.tparam(p), cx.prog.tparam(q));
+    let same = p.destr == q.destr
+        && p.copy == q.copy
+        && p.portable == q.portable
+        && p.fix == q.fix
+        && p.owned == q.owned
+        && p.canon.len == q.canon.len
+        && p.reflect.is_some() == q.reflect.is_some()
+        && p.drops.is_some() == q.drops.is_some();
+    if !same { return false };
+    if let (Some(a), Some(b)) = (p.drops, q.drops) {
+        if rows(&cx.prog.names, a) != rows(&cx.prog.names, b) { return false }
+    };
+    if let (Some(a), Some(b)) = (p.reflect, q.reflect) {
+        let (xs, ys) = (rows(&cx.prog.effect_ids, a.traits), rows(&cx.prog.effect_ids, b.traits));
+        if a.structs_only != b.structs_only || xs != ys { return false }
+    };
+    for i in 0..p.canon.count() {
+        let a = rows(&cx.prog.canon_bounds, p.canon)[i];
+        let b = rows(&cx.prog.canon_bounds, q.canon)[i];
+        if a.effect != b.effect || cx.types.all_at(a.args, at) != b.args { return false }
+    };
+    true
+}
+
+// What a limit says, where there is one.
+fn admits(cx: &Cx, l: Option<Admits>) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+    let out: Buf<u8> = Buf::new();
+    if let Some(l) = l { admitted(cx, l, &mut out) };
+    out
+}
+
+fn texts(cx: &Cx, fs: Span<decl::Fact>) -> Buf<String> with Alloc, Panic {
+    let out: Buf<String> = Buf::new();
+    for i in 0..fs.len {
+        let t: Buf<u8> = Buf::new();
+        facts(cx, "", Span { at: fs.at + i, len: 1 }, &mut t);
+        out.push(String::from_utf8_lossy(&t))
+    };
+    out
+}
+
+// The first of the arguments at which one runs for `f`, whose type parameters `ps` they are in `at`, that
+// it knows more of than a caller of `f` took it to, and whether that is that it holds a borrow.
+fn knows(cx: &mut Cx, f: decl::Fn, (ps, at): (&[ParamId], &Inst)) -> Option<(TyId, Bool)> with
+    Alloc,
+    Panic,
+{
+    let met = met(cx, f);
+    let tys: Buf<TyId> = Buf::new();
+    for x in rows(&cx.prog.params, f.params) { tys.push(x.ty) };
+    tys.push(f.ret);
+    for &p in ps, i in 0.. {
+        let t = at.types[i].1;
+        if borrows_bare(cx, t) { return Some((t, true)) };
+        if !met.seen.contains(&p) && tys.iter().any(|x| names(cx, *x, &[p])) {
+            return Some((t, false))
+        }
+    };
+    None
+}
+
+// The interfaces of functions, as the check of a program that names some in a `canon`'s braces has them.
+pub struct Heard {
+    all: Buf<Said>,
+}
+
+struct Said {
+    name: Buf<u8>,
+    header: Buf<u8>,
+    lines: Buf<u8>,
+}
+
+impl Heard {
+    pub fn new() -> Heard with Alloc {
+        Heard { all: Buf::new() }
+    }
+
+    fn of(&self, n: &[u8]) -> Option<&{self} Said> {
+        for e in &self.all { if &e.name[..] == n { return Some(e) } };
+        None
+    }
+}
+
+// Keeps those of the functions `names`.
+pub handler Hears(names: &Buf<Buf<u8>>, mut to: &mut Heard) for Entries with Alloc {
+    fn entry(sort, name, _public, header, lines, _beyond, _at) {
+        if sort is Sort::Fn && self.names.iter().any(|n| &n[..] == name) {
+            let (header, lines) = (Buf::from_slice(header), Buf::from_slice(lines));
+            self.to.all.push(Said { name: Buf::from_slice(name), header, lines })
+        }
+    }
+    fallible fn asks_types(_to) {}
+    fallible fn asks_residuals() {
+        false
+    }
+    fallible fn holds_known() {
+        false
+    }
+    fallible fn typed(_at, _ty, _calls) {}
+    fn canonical(_of, _by, _unending, _at) {}
+    fn runs_for(_r) {}
+    fallible fn lacking(_what, _name) {}
+}
+
+// Of the functions that `judged` is to hold to others, their names and those of the others.
+pub fn named(cx: &mut Cx, prog: &Program) -> Buf<Buf<u8>> with Alloc, Panic {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for (o, r) in &runs(cx, Some(prog)) {
+        if is_left(cx, *o) { continue };
+        out.push(r.of.clone());
+        out.push(r.by.clone())
+    };
+    out
+}
+
+// Whether what `o.by` does is for whoever keeps the entries to judge: in a program that is published, of one
+// that runs for a `pub` function of it, whose committed entry he has.
+fn is_left(cx: &Cx, o: Overrides) -> Bool with Panic {
+    cx.publishes && cx.prog.published(o.of).is_none() && cx.prog.fun(o.of).public
+}
+
+// Judges what those functions do by their interfaces, `heard`: within what is read of what they run for.
+pub fn judged(cx: &mut Cx, prog: &Program, heard: &Heard) with Alloc, Panic, Report {
+    for (o, r) in &runs(cx, Some(prog)) {
+        if is_left(cx, *o) { continue };
+        let is_told = cx.prog.published(o.of).is_some();
+        let mine = heard.of(&r.by) ?? continue;
+        let theirs = Buf::from_slice(cx.prog.lines(o.of));
+        if theirs.is_empty() { theirs = (heard.of(&r.of) ?? continue).lines.clone() };
+        let over = r.beyond(&mine.header, &mine.lines, &theirs, is_told) ?? continue;
+        let text = words(&r.by, &r.of, &over, is_told);
+        tells(Rule::Override, cx.prog.fun(o.by).site.line, || told(f"{text}"))
+    }
+}
+
+// Tells whoever keeps the entries of each function that `judged` leaves to him.
+pub fn tells_runs(cx: &mut Cx) with Alloc, Panic, Entries {
+    for (o, r) in &runs(cx, None) { if is_left(cx, *o) { runs_for(r) } }
+}
+
+// The functions of the program that run for others, but those with a capability of their own, which is told
+// where it is declared; of `prog`, where it is given, but std's, which its own check judges.
+fn runs(cx: &mut Cx, prog: Option<&Program>) -> Buf<(Overrides, Runs)> with Alloc, Panic {
+    let out: Buf<(Overrides, Runs)> = Buf::new();
+    for i in 0..cx.prog.canons.len() {
+        let c = cx.prog.canons[i];
+        if c.overrides.len == 0 || !is_own(c, prog) { continue };
+        for k in 0..c.overrides.count() {
+            let o = rows(&cx.prog.overrides, c.overrides)[k];
+            let (f, g) = (cx.prog.fun(o.of), cx.prog.fun(o.by));
+            if g.caps.len != f.caps.len { continue };
+            let (ps, qs) = (types(cx, f.tparams), types(cx, g.tparams));
+            let n = types(cx, cx.prog.effect(c.of.effect).tparams).len();
+            if ps.len() < n || qs.len() + n != types(cx, c.tparams).len() + ps.len() { continue };
+            let at = placed(cx, c, (&ps, &qs), n);
+            // One refused for what it knows is not told what else it does.
+            if knows(cx, f, (&ps[..n], &at)).is_some() { continue };
+            let args: Buf<(Buf<u8>, Buf<Buf<u8>>)> = Buf::new();
+            for i in 0..n {
+                let of: Buf<Buf<u8>> = Buf::new();
+                for &q in &qs {
+                    if names(cx, at.types[i].1, &[q]) {
+                        of.push(Buf::from_slice(cx.names.text(cx.prog.tparam(q).name)))
+                    }
+                };
+                args.push((Buf::from_slice(cx.names.text(cx.prog.tparam(ps[i]).name)), of))
+            };
+            let text = |n: Name| Buf::from_slice(cx.names.text(n));
+            out.push((o, Runs { by: text(g.name), of: text(f.name), args }))
+        }
+    };
+    out
+}

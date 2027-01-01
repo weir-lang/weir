@@ -23,7 +23,7 @@ selfhost_suites := "selfhost selfhost_fmt selfhost_elab selfhost_native selfhost
 # `TMPDIR` (scripts/weir_mutants_test.sh, a second), the hand-off gate's
 # (scripts/handoff_test.sh, a second), the records fold's (scripts/records_test.sh, seconds) and
 # rule 30's refusal of an incremental optimized build (build.rs; scripts/rule30_test.sh, seconds), the benches'
-# `perf stat` reading on a hybrid CPU's output (scripts/perf_counted_test.sh, a second), the bootstrap's choice of a first `weir` (scripts/bootstrap_test.sh, a second), in the `gate` profile
+# `perf stat` reading on a hybrid CPU's output (scripts/perf_counted_test.sh, a second), the bootstrap's choice of a first `weir` (scripts/bootstrap_test.sh, a second), what a landing clears away (scripts/landed_test.sh, seconds), in the `gate` profile
 # `check` uses (optimized,
 # assertions and overflow checks on, not incremental; decision 6901), whose build `check` then
 # reuses. Measured at ae8ecb27c on 4 cpus of a loaded host: a one-line edit's rebuild is ~860
@@ -94,6 +94,7 @@ quick *pats:
         scripts/perf_counted_test.sh
         scripts/bootstrap_test.sh
         scripts/selfhost_tool_test.sh
+        scripts/landed_test.sh
         # A format error refuses the branch's `just land`; the branch sees it here first.
         cargo fmt --check
         exit $status
@@ -164,7 +165,7 @@ handoff base="":
 
 # Tier 2, before every commit (docs/process.md): no merge markers, the harness lint and its line
 # budget's test, the guarantees check's test, the landing recipe's and the background job's tests, scripts/metrics.py's and `weir-mutants`' tmpfs
-# refusal's, rule 30's build refusal's (scripts/rule30_test.sh), the benches' `perf stat` reading's (scripts/perf_counted_test.sh), the bootstrap's choice of a first `weir` (scripts/bootstrap_test.sh), rules 19's and 33's checks at the call (`rule19-test`), the playground's page-state tests (node), format, lints, every
+# refusal's, rule 30's build refusal's (scripts/rule30_test.sh), the benches' `perf stat` reading's (scripts/perf_counted_test.sh), the bootstrap's choice of a first `weir` (scripts/bootstrap_test.sh), what a landing clears away (scripts/landed_test.sh), rules 19's and 33's checks at the call (`rule19-test`), the playground's page-state tests (node), format, lints, every
 # suite, the stable build, the release
 # generator sweep, the route matrices' samples (`matrices --gate`: 281 CPU-s at the base, decision
 # 7665) and their driver's selftest (an unparsed program fails it, decision 8220), the mutation
@@ -188,6 +189,7 @@ check:
     scripts/perf_counted_test.sh
     scripts/bootstrap_test.sh
     scripts/selfhost_tool_test.sh
+    scripts/landed_test.sh
     just rule19-test
     just playground-test
     cargo fmt --check
@@ -232,6 +234,7 @@ check:
 # keeps it, a line each (`land: <step> kept from <tree>`): a landing refused by one suite, mended
 # there, runs that suite again and not the rest (decision 16345). Generated text (counts, case
 # lists, checked facts) is computed on the merge and joins it (scripts/land_generated.py, 16346).
+# After it the branches and worktrees of what has landed go, once left alone for a day (`landed`).
 land branch: _host-room
     #!/usr/bin/env bash
     set -uo pipefail
@@ -386,7 +389,16 @@ land branch: _host-room
     # landing tree plans with the old one's; the binaries' share is planned before they are built.
     costs=$common/weir-land-costs
     costs_read "$costs"
-    suites_cost() { local k; tcost=0; for k in "${!cost[@]}"; do [ "${k#t:}" = "$k" ] || [ -n "${kept[$k]:-}" ] || tcost=$((tcost + cost[$k])); done; }
+    # What tests/native.rs runs whole for (`RUNS_ON`).
+    ! changed src/native src/layout.rs 'src/interp*' 'src/prelude*' std || whole t:native
+    suites_cost() {
+        local k; tcost=0
+        for k in "${!cost[@]}"; do
+            case $k in *+) continue ;; t:selfhost*) [ -n "$selfhost" ] || continue ;; t:*) ;; *) continue ;; esac
+            case $later in *" ${k#t:} "*) continue ;; esac
+            [ -n "${kept[$k]:-}" ] || tcost=$((tcost + ${cost[$k]:-0}))
+        done
+    }
     suites_cost
 
     # `start <id> <cpus>`: step <id>, or test binary `t:<name>`, in the landing tree on those cpus,
@@ -561,7 +573,16 @@ land branch: _host-room
     # in it (round r10072: a docs commit stayed out, found only when `git branch -d` refused).
     gated=$(git rev-parse "$m^2") now=$(git rev-parse "{{branch}}")
     [ "$gated" = "$now" ] || { echo "land: FAILED: {{branch}} is merged as it was when gating began (${gated:0:8}), but it moved to ${now:0:8} meanwhile; land it again for the commits after (a branch under \`just land\` takes no commits)" >&2; exit 1; }
+    # What goes is no part of whether it landed.
+    timeout 1800 python3 "{{justfile_directory()}}/scripts/landed.py" --clean || true
     echo "land: ok"
+
+# What has landed and still lies about: branches, their worktrees with their `target/`, the branches of
+# their runs on GitHub. Says what would go, and with `--clean` removes it, as `just land` does at its end;
+# `--idle <hours>` for what was touched in the last day too. scripts/landed.py says what is never removed;
+# its test scripts/landed_test.sh runs in `quick`.
+landed *args:
+    python3 scripts/landed.py {{args}}
 
 # The suites' reads as they run, against the table by which a landing keeps their verdicts: every test
 # binary once under strace (scripts/land_trace.py, decision 17066), or those named. A step of `background`.
@@ -861,7 +882,7 @@ mutate secs="30":
 # `carriers:` line, mutants, findings and their classes by seed and monitor, is the measure of how near
 # the checker is to no holes; `self-fuzz` prints the self-hosted one's.
 mutate-carriers secs="3600":
-    WEIR_MUT_OPS=carry-local,carry-param,carry-code just mutate {{secs}}
+    WEIR_MUT_OPS=carry-local,carry-param,carry-code,carry-over just mutate {{secs}}
 
 # The carriers of the checker written in Weir (selfhost/fuzz.weir), over the surface's cases; `flags`
 # are the fuzzer's (`target/self-fuzz/fuzz --help`): `--first` for other programs, `--show <n>` for one.

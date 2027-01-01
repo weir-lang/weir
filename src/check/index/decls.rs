@@ -190,6 +190,10 @@ pub struct Decls<'p> {
     canon_bounds: NameMap<'p, &'p HandlerDecl>,
     /// The `canon` declarations naming each handler, in program order.
     canon_handlers: NameMap<'p, Vec<&'p CanonDecl>>,
+    /// The `canon` declarations whose braces name each function (R-Override).
+    overridden: NameMap<'p, Vec<&'p CanonDecl>>,
+    /// Where such braces name each function to run for another.
+    overriding: NameMap<'p, Vec<(&'p CanonDecl, &'p Override)>>,
     /// Roles of the declared effects that have one.
     roles: NameMap<'p, Role>,
     /// Effects whose op signatures name the ambient region `_`: their capabilities carry the
@@ -262,6 +266,20 @@ impl<'p> Decls<'p> {
                 .collect(),
             canon_handlers: (prog.canons.iter()).fold(NameMap::default(), |mut m, c| {
                 m.entry(c.handler.as_str()).or_insert_with(Vec::new).push(c);
+                m
+            }),
+            overridden: (prog.canons.iter()).fold(NameMap::default(), |mut m, c| {
+                for o in &c.overrides {
+                    let of = m.entry(o.provided.as_str()).or_insert_with(Vec::new);
+                    of.push(c);
+                }
+                m
+            }),
+            overriding: (prog.canons.iter()).fold(NameMap::default(), |mut m, c| {
+                for o in &c.overrides {
+                    let by = m.entry(o.by.as_str()).or_insert_with(Vec::new);
+                    by.push((c, o));
+                }
                 m
             }),
             roles: [Role::Alloc, Role::Free, Role::Lock]
@@ -424,6 +442,21 @@ impl<'p> Decls<'p> {
                 .copied()
                 .filter(|n| !self.structs.contains_key(n)),
         )
+    }
+    /// The functions a call of function `f` may run instead of its body (R-Override).
+    pub(in crate::check) fn overrides_of(&self, f: &str) -> impl Iterator<Item = &'p str> {
+        (self.overridden.get(f).into_iter().flatten())
+            .flat_map(|c| &c.overrides)
+            .filter(move |o| o.provided == f)
+            .map(|o| o.by.as_str())
+    }
+    /// Where function `g` runs for another (R-Override).
+    pub(in crate::check) fn runs_for(&self, g: &str) -> &[(&'p CanonDecl, &'p Override)] {
+        self.overriding.get(g).map_or(&[], Vec::as_slice)
+    }
+    /// A declaration whose braces name function `f`, if any does (R-Override).
+    pub(in crate::check) fn overriding(&self, f: &str) -> Option<&'p CanonDecl> {
+        self.overridden.get(f)?.first().copied()
     }
     /// The `canon` declarations of trait effect `effect`.
     pub(in crate::check) fn canons_of(&self, effect: &str) -> &[&'p CanonDecl] {

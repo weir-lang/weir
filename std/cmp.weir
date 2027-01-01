@@ -123,6 +123,15 @@ impl Order {
 pub trait Eq {
     /// `true` when `self` and `o` are equal.
     fn eq(&self, o: &Self) -> Bool;
+
+    /// Whether `a` and `b` have the same elements, in order: what `a == b` is of two slices, and what
+    /// compares two `Buf`s. An impl writes its own where whole slices compare faster than one
+    /// element after another, as `u8`'s does; it must find equal what the elements' `eq` does. O(n).
+    fn eq_slice(a: &[Self], b: &[Self]) -> Bool {
+        if a.len() != b.len() { return false };
+        for x in a, y in b { if !x.eq(y) { return false } };
+        true
+    }
 }
 
 /// A total order, consistent with [`Eq`]: `cmp` returns `Equal` exactly when `eq` is `true`.
@@ -130,12 +139,33 @@ pub trait Ord {
     /// How `self` compares to `o`. What C's `strcmp` and `memcmp` say by a sign, for any type with
     /// an order.
     fn cmp(&self, o: &Self) -> Order;
+
+    /// How `a` compares to `b`, lexicographically: the first unequal elements decide, else the
+    /// shorter is less. It is what `a < b` tests of two slices, and what orders two `Buf`s. An impl
+    /// may write a faster one, as for [`Eq::eq_slice`]. O(n).
+    fn cmp_slice(a: &[Self], b: &[Self]) -> Order {
+        for x in a, i in 0.. {
+            if b.len() <= i { return Greater };
+            match x.cmp(&b[i]) {
+                Equal => (),
+                c => return c,
+            }
+        };
+        if a.len() < b.len() { Less } else { Equal }
+    }
 }
 
 /// Hashing into a [`Hasher`]. Values equal by [`Eq`] must feed the hasher the same words.
 pub trait Hash {
     /// Feeds `self` into `h`.
     fn hash(&self, h: &mut Hasher);
+
+    /// Feeds how many `xs` are and then each into `h`: what hashes a slice and a `Buf`. An impl may
+    /// write a faster one, as for [`Eq::eq_slice`]: `u8`'s is [`Hasher::write_bytes`]. O(n).
+    fn hash_slice(xs: &[Self], h: &mut Hasher) {
+        h.write_usize(xs.len());
+        for x in xs { x.hash(h) }
+    }
 }
 
 // Rust's `K: Borrow<Q>` names one key type's many borrowed forms (`String: Borrow<str>` and
@@ -151,9 +181,8 @@ pub trait Hash {
 ///
 /// The contract: for a key `k` with `k.eq_view(&v)`, `hash_view(&v, h)` feeds `h` the words
 /// [`Hash::hash`] feeds it for `k`, and `eq_view` holds of `v` exactly for the keys [`Eq`]
-/// finds equal to one another. Text hashes through [`Hasher::write_bytes`], whatever holds it;
-/// a `Buf<u8>` hashes as every `Buf` does, its length and then one word a byte. An impl that
-/// breaks the contract makes a lookup by view miss, or answer another key `eq_view` accepts;
+/// finds equal to one another. Text and bytes hash through [`Hasher::write_bytes`], whatever holds
+/// them. An impl that breaks the contract makes a lookup by view miss, or answer another key `eq_view` accepts;
 /// it is never unsafe, as the map checks every index it reads.
 ///
 /// An account keyed by its bank and owner, looked up by the number and the bytes a request
@@ -480,12 +509,17 @@ impl Hasher {
             }
         };
         if i < n {
-            let w = 0u64;
-            let s = 0u64;
-            while i < n {
-                w |= u64::from(b[i]).rotate_left(s);
-                s +%= 8u64;
-                i += 1;
+            // The bytes left as one word, by at most two loads and no loop.
+            let w = if 8usize <= n {
+                load_le::<u64>(b, n - 8) >> ((8 -% (n -% i)).wrap::<u64>() *% 8 & 63)
+            } else if 4usize <= n {
+                let hi = u64::from(load_le::<u32>(b, n - 4));
+                u64::from(load_le::<u32>(b, 0)) | hi << ((n - 4).wrap::<u64>() *% 8 & 63)
+            } else {
+                let w = u64::from(b[0]);
+                if 1 < n { w |= u64::from(b[1]) << 8 };
+                if 2 < n { w |= u64::from(b[2]) << 16 };
+                w
             };
             self.write_u64(w)
         }
@@ -524,17 +558,62 @@ impl Eq for u8 {
     fn eq(&self, o: &u8) -> Bool {
         *self == *o
     }
+
+    // Eight bytes a step, and a view of eight or more ends with the eight-byte word ending at its end,
+    // overlapping the last step's, so no byte goes alone.
+    fn eq_slice(a: &[u8], b: &[u8]) -> Bool {
+        let n = a.len();
+        if n != b.len() { return false };
+        let i = 0usize;
+        if 8usize <= n {
+            while i < n - 8 {
+                if load_le::<u64>(a, i) != load_le::<u64>(b, i) { return false };
+                i += 8;
+            }
+            return load_le::<u64>(a, n - 8) == load_le::<u64>(b, n - 8)
+        };
+        while i < n {
+            if a[i] != b[i] { return false };
+            i += 1;
+        };
+        true
+    }
 }
 
 impl Ord for u8 {
     fn cmp(&self, o: &u8) -> Order {
         if *self < *o { Less } else if *self == *o { Equal } else { Greater }
     }
+
+    fn cmp_slice(a: &[u8], b: &[u8]) -> Order {
+        let n = a.len();
+        let m = b.len();
+        let i = 0usize;
+        if 8usize <= n && 8usize <= m {
+            while i <= n - 8 && i <= m - 8 {
+                let x = load_be::<u64>(a, i);
+                let y = load_be::<u64>(b, i);
+                if x != y { return if x < y { Less } else { Greater } };
+                i += 8;
+            }
+        };
+        while i < n && i < m {
+            let x = a[i];
+            let y = b[i];
+            if x != y { return if x < y { Less } else { Greater } };
+            i += 1;
+        };
+        if n < m { Less } else if n == m { Equal } else { Greater }
+    }
 }
 
 impl Hash for u8 {
     fn hash(&self, h: &mut Hasher) {
         h.write_u8(*self)
+    }
+
+    fn hash_slice(xs: &[u8], h: &mut Hasher) {
+        h.write_bytes(xs)
     }
 }
 
@@ -925,121 +1004,50 @@ impl Hash for Str {
     }
 }
 
-// A borrowed byte view, as `Str`. The impl is for `&[u8]`: Core W writes the unsized `Slice u8`
-// only behind a borrow (W-Type), so `[u8]` is no type argument. Eight bytes a step, and a
-// view of eight or more ends with the eight-byte word ending at its end, overlapping the last
-// step's, so no byte goes alone.
-impl Eq for &[u8] {
-    fn eq(&self, o: & &[u8]) -> Bool {
-        let a = *self;
-        let b = *o;
-        let n = a.len();
-        if n != b.len() { return false };
-        let i = 0usize;
-        if 8usize <= n {
-            while i < n - 8 {
-                if load_le::<u64>(a, i) != load_le::<u64>(b, i) { return false };
-                i += 8;
-            }
-            return load_le::<u64>(a, n - 8) == load_le::<u64>(b, n - 8)
-        };
-        while i < n {
-            if a[i] != b[i] { return false };
-            i += 1;
-        };
-        true
+// Element by element, or as the element's impl has it for a whole slice. The impls are for `&[T]`:
+// Core W writes the unsized `Slice T` only behind a borrow (W-Type), so `[T]` is no type argument.
+impl<T: Eq> Eq for &[T] {
+    fn eq(&self, o: & &[T]) -> Bool {
+        T::eq_slice(*self, *o)
     }
 }
 
-impl Ord for &[u8] {
-    fn cmp(&self, o: & &[u8]) -> Order {
-        let a = *self;
-        let b = *o;
-        let n = a.len();
-        let m = b.len();
-        let i = 0usize;
-        if 8usize <= n && 8usize <= m {
-            while i <= n - 8 && i <= m - 8 {
-                let x = load_be::<u64>(a, i);
-                let y = load_be::<u64>(b, i);
-                if x != y { return if x < y { Less } else { Greater } };
-                i += 8;
-            }
-        };
-        while i < n && i < m {
-            let x = a[i];
-            let y = b[i];
-            if x != y { return if x < y { Less } else { Greater } };
-            i += 1;
-        };
-        if n < m { Less } else if n == m { Equal } else { Greater }
+impl<T: Ord> Ord for &[T] {
+    fn cmp(&self, o: & &[T]) -> Order {
+        T::cmp_slice(*self, *o)
     }
 }
 
-/// Whether `a` and `b` have the same elements, in order: what `a == b` is of two slices of any
-/// element type but `u8`, whose slices are [`Eq`] themselves. O(n).
-pub fn eq_slices<T: Eq>(a: &[T], b: &[T]) -> Bool {
-    if a.len() != b.len() { return false };
-    for x in a, y in b { if x != y { return false } };
-    true
-}
-
-/// How `a` compares to `b`, lexicographically: what `a < b` tests of two slices of any element
-/// type but `u8`, whose slices are [`Ord`] themselves. O(n).
-pub fn cmp_slices<T: Ord>(a: &[T], b: &[T]) -> Order {
-    for i in 0..a.len() {
-        if b.len() <= i { return Greater };
-        let c = (&a[i]).cmp(&b[i]);
-        if !(c is Equal) { return c }
-    };
-    if a.len() < b.len() { Less } else { Equal }
-}
-
-impl Hash for &[u8] {
+impl<T: Hash> Hash for &[T] {
     fn hash(&self, h: &mut Hasher) {
-        h.write_bytes(*self)
+        T::hash_slice(*self, h)
     }
 }
 
-// Element by element.
 impl<T: Eq> Eq for Buf<T> {
     fn eq(&self, o: &Buf<T>) -> Bool {
-        if self.len() != o.len() { return false };
-        for x in self, y in o { if x != y { return false } };
-        true
+        T::eq_slice(self.as_slice(), o.as_slice())
     }
 }
 
-// Lexicographic: the first unequal element decides, else the shorter is less.
 impl<T: Ord> Ord for Buf<T> {
     fn cmp(&self, o: &Buf<T>) -> Order {
-        for i in 0..self.len() {
-            if i < o.len() {
-                let c = (&self[i]).cmp(&o[i]);
-                if !(c is Equal) { return c }
-            }
-        };
-        if self.len() < o.len() { Less } else if self.len() == o.len() { Equal } else { Greater }
+        T::cmp_slice(self.as_slice(), o.as_slice())
     }
 }
 
-// The length, then each element.
 impl<T: Hash> Hash for Buf<T> {
     fn hash(&self, h: &mut Hasher) {
-        h.write_u64(self.len().wrap::<u64>());
-        for i in 0..self.len() { (&self[i]).hash(h) }
+        T::hash_slice(self.as_slice(), h)
     }
 }
 
-// A byte buffer viewed as its bytes, hashed as `Hash for Buf<T>` hashes it at `u8`: its length,
-// then one word a byte (not `write_bytes`'s word per eight).
+// A byte buffer viewed as its bytes, hashed as it is.
 impl KeyView for Buf<u8> {
     type View = &[u8];
 
     fn hash_view(v: & &[u8], h: &mut Hasher) {
-        let b = *v;
-        h.write_u64(b.len().wrap::<u64>());
-        for i in 0..b.len() { h.write_u8(b[i]) }
+        h.write_bytes(*v)
     }
 
     fn eq_view(&self, v: & &[u8]) -> Bool {

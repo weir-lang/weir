@@ -3479,7 +3479,18 @@ impl<'p> Checker<'p> {
                                 self.idx.may_point_at_code(l.ty())
                             }
                             LocalKind::Var(_) | LocalKind::SelfField { .. } => {
-                                self.idx.may_borrow_into(l.ty(), t.ty())
+                                // No `&mut` leads into one that this item borrows so nowhere
+                                // (clause 7): what can hold no other borrow is not given it.
+                                let never = || {
+                                    let of = Box::new(t.ty().clone());
+                                    matches!(t.kind, LocalKind::Var(_))
+                                        && self.live.lent_mut(item, &t.name).is_empty()
+                                        && self.idx.borrows_unlike(
+                                            &Ty::Borrow(Mutability::Shared, of, None),
+                                            l.ty(),
+                                        )
+                                };
+                                self.idx.may_borrow_into(l.ty(), t.ty()) && !never()
                             }
                             LocalKind::Referent => true,
                             LocalKind::SelfState => {

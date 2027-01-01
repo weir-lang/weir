@@ -747,7 +747,7 @@ impl Parser {
         })
     }
 
-    /// `<σ̄> E<τ̄> = H<ā>;` after `canon`.
+    /// `<σ̄> E<τ̄> = H<ā> { f = g, … };` after `canon`.
     fn canon_decl(&mut self, start: Span) -> PResult<CanonDecl> {
         let tparams = self.type_params(false)?;
         let effect_at = self.span();
@@ -759,6 +759,17 @@ impl Parser {
         let handler = self.named(NameRole::Ref)?;
         let handler_span = self.close(handler_at);
         let targs = self.type_args_spanned()?;
+        let overrides = match self.is_sym(Sym::LBrace) {
+            true => self.comma_list(Sym::LBrace, Sym::RBrace, |p| {
+                let at = p.span();
+                let provided = p.named(NameRole::Ref)?;
+                p.expect_sym(Sym::Assign)?;
+                let by = p.named(NameRole::Ref)?;
+                let span = p.close(at);
+                Ok(Override { provided, by, span })
+            })?,
+            false => Vec::new(),
+        };
         self.expect_sym(Sym::Semi)?;
         Ok(CanonDecl {
             tparams,
@@ -768,6 +779,7 @@ impl Parser {
             handler,
             handler_span,
             targs,
+            overrides,
             span: self.close(start),
         })
     }

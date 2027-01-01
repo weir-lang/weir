@@ -246,6 +246,16 @@ pub(in crate::check) fn handler_bound_text(
     )
 }
 
+/// The capability of trait `effect` at its first type parameters that function `f` takes, by its
+/// index: one of a trait with a row is taken by a `canon` bound instead.
+pub(in crate::check) fn trait_cap(f: &FnDecl, effect: &str) -> Option<usize> {
+    let this = TypeParam::types(&f.tparams).next()?;
+    (f.caps.iter()).position(|c| {
+        c.effect == effect
+            && matches!(c.effect_args.first(), Some((Ty::Param(p), _)) if *p == this.name)
+    })
+}
+
 /// Binds the type parameters of `tparams` in pattern `pat` so that it is `ty` up to regions; a
 /// bound parameter takes `ty`'s part with its regions.
 pub fn match_pattern(
@@ -473,6 +483,36 @@ impl<'p> Index<'p> {
             handler: self.handler(&decl.handler)?,
             targs: self.canon_targs(decl, &sub, args.first()?, &fuel.served),
         })
+    }
+
+    /// What a call of function `f` at concrete `targs` runs instead of its body (R-Override):
+    /// the function the `canon` declaration serving its trait's arguments names for it, at its
+    /// own, unless the capability of the trait the call supplies is another handler's
+    /// (`is_canon`, by the capability's index and the declaration's handler).
+    pub fn overridden_by(
+        &self,
+        f: &FnDecl,
+        targs: &[Ty],
+        is_canon: impl FnOnce(usize, &str) -> bool,
+    ) -> Option<(&'p FnDecl, Vec<Ty>)> {
+        let effect = &self.overriding(&f.name)?.effect;
+        let n = TypeParam::types(&self.effect_decl(effect)?.tparams).count();
+        let (of, own) = targs.split_at_checked(n)?;
+        let fuel = Fuel::serving(AMBIENT);
+        let (decl, sub) = self.canon_match(effect, of, &|_, _| None, &fuel)?;
+        let o = decl.overrides.iter().find(|o| o.provided == f.name)?;
+        if let Some(i) = trait_cap(f, effect)
+            && !is_canon(i, &decl.handler)
+        {
+            return None;
+        }
+        let bound = |tp: &TypeParam| {
+            let (_, t) = sub.iter().find(|(p, _)| *p == tp.name)?;
+            Some(t.clone())
+        };
+        let mut at = (TypeParam::types(&decl.tparams).map(bound)).collect::<Option<Vec<Ty>>>()?;
+        at.extend_from_slice(own);
+        Some((self.fn_decl(&o.by)?, at))
     }
 
     /// How each of `h`'s capability parameters is supplied when `h` is installed canonically at
