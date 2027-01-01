@@ -853,12 +853,16 @@ fn reap_gives_way(t: At<Table>, need: i64) with Working {
     }
 }
 
-// Whether, once the wait was over, an op was completed: by another, or now by this thread.
+// Whether, once the wait was over, an op was completed: by another, or now by this thread. On the
+// simulated device it waits on while one is in flight that it may not complete.
 fn reap_wait(t: At<Table>, need: i64) -> Bool with Working {
-    shared().reapers.fetch_add(1, SeqCst);
-    block_on(REAP, t.0, need);
-    shared().reapers.fetch_sub(1, SeqCst);
-    is_real() && t.get().reaped.load(SeqCst) != need || reap_listed(t)
+    loop {
+        shared().reapers.fetch_add(1, SeqCst);
+        block_on(REAP, t.0, need);
+        shared().reapers.fetch_sub(1, SeqCst);
+        if is_real() && t.get().reaped.load(SeqCst) != need || reap_listed(t) { return true };
+        if is_real() || t.get().inflight.load(SeqCst) == 0 { return false }
+    }
 }
 
 // The same for a thread that may be chosen for work. Counted as a sleeper it scans the shards, as

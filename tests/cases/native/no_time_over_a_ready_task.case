@@ -1,0 +1,127 @@
+# With threads at once no time passes on the simulated clock over a task that is ready while another
+# thread can go on (docs/core.md §4 *Device clock*), and where none can it does.
+-- file gap.weir
+// Two workers find nothing ready and both go to `slot_reap`. The first ends the sleep of 1 ms and is
+// held up before it runs the task that slept; until it has, the second ends no other timer, so the
+// task finds the clock at 1 ms.
+use std::device::{op_now, op_timeout, sys_run};
+use std::sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_push_ready, slot_reap, slot_submit, slot_take, task};
+
+effect Exec {
+    fn spawn(f: held fn());
+    once fn nap(d: Int);
+}
+
+// Waits a while for `n` of `at`.
+fn held_up(at: &Atomic<Int>, n: Int) {
+    for _ in 0..3_000_000 {
+        if at.load(SeqCst) >= n { return };
+        spin_loop()
+    }
+}
+
+handler Two(s: Slots<Unit, once>, at: &Atomic<Int>): shared strict cross for Exec with
+    Reactor,
+    th: Threads,
+{
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    once fn nap(d: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_timeout(d))
+    }
+    finally {
+        par[th] _i in 0..2 {
+            loop {
+                if slot_next(self.s) {
+                    let k = slot_take(self.s);
+                    resume k(());
+                    slot_done(self.s)
+                } else if slot_inflight(self.s) > 0 {
+                    let n = self.at.fetch_add(1, SeqCst);
+                    held_up(self.at, 2);
+                    let _n = slot_reap(self.s);
+                    let _ = self.at.fetch_add(1, SeqCst);
+                    if n < 2 { held_up(self.at, 4) }
+                } else {
+                    break
+                }
+            }
+        };
+        slot_drop(self.s)
+    }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let (at, seen) = (atomic(0), atomic(0));
+    with ex = Two(slots(), &at) {
+        ex.spawn(|| ex.nap(1_000_000_000));
+        ex.spawn(|| {
+            ex.nap(1_000_000);
+            seen.store(sys_run(op_now()), SeqCst)
+        })
+    };
+    seen.load(SeqCst)
+}
+-- file alone.weir
+// A scheduler of one thread that completes all before it runs any: where no other thread can go on, a
+// timer ends though a task is ready.
+use std::device::{op_now, op_timeout, sys_run};
+use std::sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_push_ready, slot_reap, slot_submit, slot_take, task};
+
+effect Exec {
+    fn spawn(f: held fn());
+    once fn nap(d: Int);
+}
+
+handler One(s: Slots<Unit, once>): shared strict cross for Exec with Reactor {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    once fn nap(d: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_timeout(d))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else if slot_inflight(self.s) > 0 {
+                while slot_inflight(self.s) > 0 {
+                    let _n = slot_reap(self.s);
+                }
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}
+
+fn main() -> Int with Alloc, Reactor, Sys {
+    let seen = atomic(0);
+    with ex = One(slots()) {
+        ex.spawn(|| ex.nap(1_000_000_000));
+        ex.spawn(|| {
+            ex.nap(1_000_000);
+            seen.store(sys_run(op_now()), SeqCst)
+        })
+    };
+    seen.load(SeqCst)
+}
+-- file go.sh
+for p in gap alone; do
+    "$WEIR" build $p.weir -o $p 2>&1
+    WEIR_DEVICE=sim WEIR_RT=--report ./$p 2>&1 | head -1
+done
+-- run bash go.sh
+-- out
+outcome: value 1000000
+outcome: value 1000000000
+-- run weir run alone.weir
+-- out
+outcome: value 1000000000
+trace:
