@@ -98,6 +98,24 @@ def run(line, binary, dir, timeout):
         return "timeout", b"", b""
 
 
+def scratch():
+    """A directory for the runs: each starts from a copy of a hundred files and removes it, which on a
+    busy disk takes twice as long as the runs themselves, so in memory where there is room."""
+    base = "/dev/shm"
+    try:
+        room = os.statvfs(base)
+        base = base if os.access(base, os.W_OK) and room.f_bavail * room.f_frsize > 4 << 30 else None
+    except OSError:
+        base = None
+    # What one that was killed left there.
+    for old in glob.glob(os.path.join(base, "weir-tool-*")) if base else []:
+        pid = os.path.basename(old).split("-")[2]
+        if not os.path.exists(f"/proc/{pid}"):
+            subprocess.run(["chmod", "-R", "u+w", old], stderr=subprocess.DEVNULL)
+            shutil.rmtree(old, ignore_errors=True)
+    return tempfile.mkdtemp(prefix=f"weir-tool-{os.getpid()}-", dir=base)
+
+
 @functools.lru_cache(maxsize=None)
 def digest(path):
     h = hashlib.sha256()
@@ -179,7 +197,7 @@ def main():
         every, always = lines(a.names), read_known(os.path.join(ROOT, "tests/selfhost_tool.d/always"))
         todo = [l for i, l in enumerate(every) if l in always or i >= a.first and (i - a.first) % a.step == 0]
     kept = Kept(a.weir)
-    top = tempfile.mkdtemp(prefix="tool-")
+    top = scratch()
 
     def one(job):
         i, line = job
@@ -194,7 +212,10 @@ def main():
     good, total, shown = collections.Counter(), collections.Counter(), 0
     missed = os.path.join(tempfile.gettempdir(), "tool-missed")
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool, open(missed, "w") as again:
-        for line, theirs, ours in pool.map(one, enumerate(todo)):
+        # What may take long starts first, or the others' end is spent waiting for one of them.
+        first = sorted(range(len(todo)), key=lambda i: command(todo[i]) in ("check", "interface"))
+        begun = {i: pool.submit(one, (i, todo[i])) for i in first}
+        for line, theirs, ours in (begun[i].result() for i in range(len(todo))):
             c = command(line)
             total[c] += 1
             judged.add(line)

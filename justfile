@@ -386,7 +386,16 @@ land branch: _host-room
     # landing tree plans with the old one's; the binaries' share is planned before they are built.
     costs=$common/weir-land-costs
     costs_read "$costs"
-    suites_cost() { local k; tcost=0; for k in "${!cost[@]}"; do [ "${k#t:}" = "$k" ] || [ -n "${kept[$k]:-}" ] || tcost=$((tcost + cost[$k])); done; }
+    # What tests/native.rs runs whole for (`RUNS_ON`).
+    ! changed src/native src/layout.rs 'src/interp*' 'src/prelude*' std || whole t:native
+    suites_cost() {
+        local k; tcost=0
+        for k in "${!cost[@]}"; do
+            case $k in *+) continue ;; t:selfhost*) [ -n "$selfhost" ] || continue ;; t:*) ;; *) continue ;; esac
+            case $later in *" ${k#t:} "*) continue ;; esac
+            [ -n "${kept[$k]:-}" ] || tcost=$((tcost + ${cost[$k]:-0}))
+        done
+    }
     suites_cost
 
     # `start <id> <cpus>`: step <id>, or test binary `t:<name>`, in the landing tree on those cpus,
