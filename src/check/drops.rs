@@ -322,13 +322,12 @@ impl<'p> Checker<'p> {
         let Some((id, ty)) = self.owned_local(ctx, flow, var, span) else {
             return ExprInfo::of(Ty::Unit);
         };
-        // An ended loan the value holds is no use of it unless the release's glue sees it.
+        // No borrow the value holds is used unless the release's glue sees it.
         let sees = {
             let dr = self.drop_row(&ty);
             self.release_sees_borrows(&dr)
         };
-        let loans = ctx.lost_loan(flow, flow.origins(id)).is_none() || sees;
-        self.release_deps(ctx, flow, id, loans, span);
+        self.release_deps(ctx, flow, id, sees, span);
         // R-Escape clause 4: a value holding a loan of its own storage (`s.b = &s.a`) is moved
         // into its glue, which would read the place it was moved out of (decision 12631). In a
         // surface program this `destroy` is the scope end, `break`, `return`, assignment or

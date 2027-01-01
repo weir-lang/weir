@@ -20,7 +20,7 @@ use elab::prog::{Canon, CanonBound, CanonId, Copied, Effect, Fn, Handler, Item, 
 use elab::prog::{TParam, Trait};
 use elab::reach;
 use elab::reach::{Reached};
-use elab::rowtab::{Has, NO_NAMES, Row, RowImpl, has_row, ops_at, row, row_of, serving, supplies};
+use elab::rowtab::{Has, NO_NAMES, Row, RowImpl, Slot, has_row, ops_at, row, row_of, serving, supplies};
 use elab::show;
 use elab::types::{Bound, CapParam, EffectId, NO_BOUND, NO_TYS, Ty, TyId};
 use elab::walk::{Part, copied, copy_block, under};
@@ -481,7 +481,8 @@ fn called(cx: &mut Cx, c: &mut Copier, n: NodeId, k: Call, f: FnId, w: &Rewrite,
     for i in 0..ss.count() {
         let s = rows(&cx.rowful.slots, ss)[i];
         given.push((s.param, args[i]));
-        impl_at(cx, c, w.site, s.of, args[i], now[i], file)
+        impl_at(cx, c, w.site, s.of, args[i], now[i], file);
+        bounds_at(cx, c, w.site, (sig.tparams, s), args[i], now[i], file)
     };
     used(cx, c, Site::Fn(to), w.site, &given, file)
 }
@@ -561,7 +562,7 @@ impl Copier {
 // In item `by`, of `file`: the `impl` of `e` that serves `t`, at row `r`, and those of its
 // parameters' types, at `r` too: a copy gives every parameter its own row. A type parameter's is
 // `by`'s to be given.
-fn impl_at(cx: &Cx, c: &mut Copier, by: Site, e: EffectId, t: TyId, r: Row, file: FileId) with
+fn impl_at(cx: &mut Cx, c: &mut Copier, by: Site, e: EffectId, t: TyId, r: Row, file: FileId) with
     Alloc,
     Panic,
 {
@@ -571,14 +572,44 @@ fn impl_at(cx: &Cx, c: &mut Copier, by: Site, e: EffectId, t: TyId, r: Row, file
     let Some((m, sub)) = serving(cx, e, t) else { return };
     let k = cx.rowful.impl_of(m.handler);
     if let Some(k) = k { want_impl(c, k, r, file) };
-    for s in rows(&cx.rowful.slots, m.params) {
-        for &(n, u) in &sub { if n == s.param { impl_at(cx, c, by, s.of, u, r, file) } }
+    for i in 0..m.params.count() {
+        let s = rows(&cx.rowful.slots, m.params)[i];
+        for &(n, u) in &sub {
+            if n != s.param { continue };
+            impl_at(cx, c, by, s.of, u, r, file);
+            bounds_at(cx, c, by, (m.tparams, s), u, r, file)
+        }
     };
     if let Some(k) = k { used(cx, c, Site::Impl(k, r), by, &sub, file) }
 }
 
+// `impl_at` of the traits that bound the parameter of `s`, one of `ps`, besides the one whose row it has: a
+// copy bounds it by each at `r` (`bounds`). One whose own row `r` does not hold has none there.
+fn bounds_at(
+    cx: &mut Cx,
+    c: &mut Copier,
+    by: Site,
+    (ps, s): (Span<TParam>, Slot),
+    t: TyId,
+    r: Row,
+    file: FileId,
+) with Alloc, Panic {
+    let Some(p) = rows(&cx.prog.tparams, ps).iter().find(|p| p.name == s.param).copied() else {
+        return
+    };
+    for i in 0..p.canon.count() {
+        let e = rows(&cx.prog.canon_bounds, p.canon)[i].effect;
+        if e == s.of || !has_row(cx, e) { continue };
+        if !(cx.types.get(t) is Ty::Param(_)) && let Some(own) = row_of(cx, e, t, &Buf::new()) {
+            let there = cx.types.effects.at(r.0);
+            if !cx.types.effects.at(own.0).iter().all(|x| there.contains(x)) { continue }
+        };
+        impl_at(cx, c, by, e, t, r, file)
+    }
+}
+
 // Records that `by`, an item of `file`, uses `of` at `args`, and supplies what `of` needs so far.
-fn used(cx: &Cx, c: &mut Copier, of: Site, by: Site, args: &[(Name, TyId)], file: FileId) with
+fn used(cx: &mut Cx, c: &mut Copier, of: Site, by: Site, args: &[(Name, TyId)], file: FileId) with
     Alloc,
     Panic,
 {
@@ -594,7 +625,7 @@ fn used(cx: &Cx, c: &mut Copier, of: Site, by: Site, args: &[(Name, TyId)], file
     }
 }
 
-fn supply(cx: &Cx, c: &mut Copier, n: Need, u: User) with Alloc, Panic {
+fn supply(cx: &mut Cx, c: &mut Copier, n: Need, u: User) with Alloc, Panic {
     for i in 0..u.args.count() {
         let (param, t) = rows(&c.args, u.args)[i];
         if param != n.param { continue };
@@ -606,7 +637,7 @@ fn supply(cx: &Cx, c: &mut Copier, n: Need, u: User) with Alloc, Panic {
 }
 
 // Item `of` needs `n`, unless its bound is that; so then does each of its uses.
-fn needed(cx: &Cx, c: &mut Copier, of: Site, n: Need) with Alloc, Panic {
+fn needed(cx: &mut Cx, c: &mut Copier, of: Site, n: Need) with Alloc, Panic {
     let known = c.known(of);
     let declared = has_of(&known.bounded, n.param) ?? return;
     if declared == n.row || known.needs.contains(&n) { return };

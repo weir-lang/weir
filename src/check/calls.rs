@@ -4277,17 +4277,27 @@ impl<'p> Checker<'p> {
         let mut borrows = Vec::new();
         self.borrow_positions(ret, &mut borrows);
         let plain = !open(ret) && borrows.iter().all(|b| matches!(b, Ty::Borrow(..)));
-        let held = (origins.iter().enumerate())
+        // Nor of what lies further in, past the borrows that storage holds.
+        let raw = |x: usize| (ctx.stood_ty(x)).is_none_or(|t| open(t) || self.idx.holds_raw(t));
+        let keeps = |x: &usize| {
+            self.may_hold(ctx, flow, Some(ret), *x)
+                || match ctx.nodes.loans.get(x) {
+                    Some(l) => l.base.union(&l.behind).any(|&b| raw(b)),
+                    None => raw(*x),
+                }
+        };
+        (origins.iter().enumerate())
             .flat_map(|(i, o)| match pts.get(i) {
                 Some(p @ Ty::Borrow(..))
                     if plain && !open(p) && self.lends_held_only(ret, Some(p), None) =>
                 {
-                    ctx.contents(flow, o)
+                    let mut held = ctx.reach_handed(flow, &ctx.contents(flow, o));
+                    held.retain(keeps);
+                    held
                 }
-                _ => o.clone(),
+                _ => ctx.reach_handed(flow, o),
             })
-            .collect();
-        ctx.reach_handed(flow, &held)
+            .collect()
     }
 
     /// R-Home for capability `c` supplied for `p` of `unit`: the slot of `p`'s region (`_`

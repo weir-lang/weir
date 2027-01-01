@@ -235,18 +235,20 @@ impl<'p> Checker<'p> {
         self.release_deps(ctx, flow, id, true, span);
     }
 
-    /// `check_deps` where local `id` is released (`destroy`): unless `loans` (its glue sees
-    /// a borrow it holds, `release_sees_borrows`), an ended loan it holds is no use of it, and only
-    /// the storage it depends on must still be owned (R-Loan clause 1).
+    /// `check_deps` where local `id` is released (`destroy`): unless `reads` (its glue sees
+    /// a borrow it holds, `release_sees_borrows`), an ended loan it holds, and a borrow into a shape
+    /// that has changed, are no use of it, and only the storage it depends on must still be owned
+    /// (R-Loan clause 1).
     pub(super) fn release_deps(
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
         id: usize,
-        loans: bool,
+        reads: bool,
         span: Span,
     ) {
-        self.local_deps(ctx, flow, (id, loans), span, Vec::new());
+        let by = if reads { By::Use } else { By::Release };
+        self.local_deps(ctx, flow, (id, by), span, Vec::new());
         self.child_written_use(ctx, flow, id, span);
     }
 
@@ -336,7 +338,7 @@ impl<'p> Checker<'p> {
         self.local_deps(
             ctx,
             flow,
-            (id, true),
+            (id, By::Use),
             end,
             LocalInfo::held_note(&ctx.locals[id]),
         );
@@ -362,22 +364,22 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// R-Escape (R-Loan for an ended loan, which counts only where `loans`) at a use of local
-    /// `id`: what it depends on must still be owned.
+    /// R-Escape (R-Loan for an ended loan, which counts only by a use) at what `by` does with
+    /// local `id`: what it depends on must still be owned.
     pub(super) fn local_deps(
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
-        (id, loans): (usize, bool),
+        (id, by): (usize, By),
         span: Span,
         notes: Vec<Note>,
     ) {
         let l = &ctx.locals[id];
-        if let Some(o) = self.lost_dep(ctx, flow, (l.ty(), loans), flow.origins(id), Some(id)) {
+        if let Some(o) = self.lost_dep(ctx, flow, (l.ty(), by), flow.origins(id), Some(id)) {
             let who = format!("`{}`", l.label());
-            let o = match loans {
-                true => ctx.lost_loan(flow, flow.origins(id)).unwrap_or(o),
-                false => o,
+            let o = match by {
+                By::Use => ctx.lost_loan(flow, flow.origins(id)).unwrap_or(o),
+                _ => o,
             };
             let site = flow.store_site(id, o);
             let path = self.node_owned_path(ctx, flow, id, |n| n == o);
@@ -414,7 +416,7 @@ impl<'p> Checker<'p> {
         who: &str,
         span: Span,
     ) {
-        if let Some(o) = self.lost_dep(ctx, flow, (ty, true), origins, None) {
+        if let Some(o) = self.lost_dep(ctx, flow, (ty, By::Use), origins, None) {
             let o = ctx.lost_loan(flow, origins).unwrap_or(o);
             let path = self.owned_path(ctx, flow, (ty, origins), |n| n == o);
             let owned = self.shape_agrees((ctx, flow), (o, origins, None), path);
@@ -475,15 +477,15 @@ impl<'p> Checker<'p> {
     }
 
     /// The first storage a value of type `ty` holding `origins` depends on (its origins, the
-    /// owners of the regions its type names, transitively) that is no longer owned in `flow`; an
-    /// ended loan only where `loans`. Where `finally` or drop glue decomposes `self`, a type
+    /// owners of the regions its type names, transitively) that is no longer owned in `flow`, as
+    /// far as what is done `by` it minds. Where `finally` or drop glue decomposes `self`, a type
     /// naming a non-`copy` type parameter also names the region the owner field binds, where an
     /// instance may have put that value.
     pub(super) fn lost_dep(
         &self,
         ctx: &Ctx,
         flow: &Flow,
-        (ty, loans): (&Ty, bool),
+        (ty, by): (&Ty, By),
         origins: &BTreeSet<usize>,
         own: Option<usize>,
     ) -> Option<usize> {
@@ -492,8 +494,15 @@ impl<'p> Checker<'p> {
         let mut work: Vec<usize> = (origins.iter().copied())
             .chain(self.dep_binders((ctx, flow), home, ty))
             .collect();
+        let spared = |o: usize| match by {
+            By::Use => false,
+            By::Exit => ctx.ended_loan(o).is_some(),
+            By::Release => {
+                ctx.ended_loan(o).is_some() || ctx.locals[o].kind == LocalKind::Replaced
+            }
+        };
         while let Some(o) = work.pop() {
-            if !seen.insert(o) || (!loans && ctx.ended_loan(o).is_some()) {
+            if !seen.insert(o) || spared(o) {
                 continue;
             }
             if self.dead(ctx, flow, o) {
@@ -658,9 +667,10 @@ impl<'p> Checker<'p> {
     /// call, `finally`): its instance and what it depends on must still be owned.
     pub(super) fn cap_use(&mut self, ctx: &Ctx, flow: &Flow, c: &CapInfo, name: &str, span: Span) {
         let Some(n) = c.node else { return };
-        if let Some(o) = self.lost_dep(ctx, flow, (&Ty::Unit, true), &BTreeSet::from([n]), None) {
+        let of = BTreeSet::from([n]);
+        if let Some(o) = self.lost_dep(ctx, flow, (&Ty::Unit, By::Use), &of, None) {
             let who = format!("capability `{name}`");
-            let o = ctx.lost_loan(flow, &BTreeSet::from([n])).unwrap_or(o);
+            let o = ctx.lost_loan(flow, &of).unwrap_or(o);
             if !self.report_ended_loan(ctx, (&who, None), o, span, None) {
                 let msg = format!("{who} depends on {}", ctx.locals[o].lost());
                 self.err(Rule::Escape, span, msg);
@@ -770,7 +780,7 @@ impl<'p> Checker<'p> {
         if !l.elsewhere {
             return None;
         }
-        self.lost_dep(ctx, state, (l.ty(), true), state.origins(c), Some(c))
+        self.lost_dep(ctx, state, (l.ty(), By::Use), state.origins(c), Some(c))
     }
 
     /// Reports `joined`'s loss `lost` for child `c`, where a path leaves at `span`.
@@ -1183,6 +1193,18 @@ pub(super) enum Released {
     Unwound(usize),
     /// A value no local holds, as the diagnostics name it.
     Value(String),
+}
+
+/// What is done with a value whose dependencies are judged (`lost_dep`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+    /// It is used: nothing it borrows may have ended.
+    Use,
+    /// The exit of a `with` reads its instance, whose ended loans are told elsewhere.
+    Exit,
+    /// It is released by glue that sees no borrow it holds (R-Loan clause 1): neither an ended
+    /// loan nor a shape that has changed is read.
+    Release,
 }
 
 impl Ctx {
