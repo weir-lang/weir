@@ -295,6 +295,15 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     own.intersect_with(&from);
     // What it borrows of what an operand's `&mut` leads to, it does as that may be written again.
     if own.is_empty() && borrows_within(cx, r, &c, &args) { own = r.u.exclusive(&r.u.top(&from)) };
+    if cx.borrows(t) && !(c.what is Callee::Built(_)) {
+        let named = names_origins(cx, &c);
+        for h in &out {
+            if r.u.may_hold(cx, Some(t), h.of) { continue };
+            if r.u.is_foreign(cx, h.of) || named && own.contains(h.of) {
+                r.u.hidden.insert(h.of);
+            }
+        }
+    };
     r.u.put(d, kept(cx, r, t, &out));
     // The answer of a closure that is called holds the loans that its body took through the operands' own.
     let taken = c.what is Callee::Closure(_)
@@ -2099,6 +2108,20 @@ fn lent_of(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Option<Lend
         },
         _ => None,
     }
+}
+
+// Whether what is called declares the origins of its result, each a parameter whole.
+fn names_origins(cx: &Cx, c: &Called) -> Bool with Panic {
+    let l = match c.what {
+        Fn(f) => cx.prog.fun(f).lends,
+        Op(i, op) => {
+            let Some(of) = cx.here.trace.insts[i.0].of else { return false };
+            let Some(o) = cx.prog.op(of.effect, op) else { return false };
+            o.lends
+        },
+        _ => return false,
+    };
+    l.whole != ALL.whole && !l.ranged
 }
 
 // All that the operands reach.

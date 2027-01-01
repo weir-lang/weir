@@ -146,6 +146,8 @@ pub struct Binders {
     pub taken: Buf<Name>,
     // The row's atoms and their capabilities, by which a `drops` names one.
     atoms: Buf<Bringing>,
+    // The capabilities whose atoms write no bound.
+    pub bare: Buf<Name>,
 }
 
 // An atom of a row, written at byte `at` or brought by the named row there, and its capability.
@@ -157,7 +159,14 @@ struct Bringing: forget copy {
 
 impl Binders {
     pub fn new(site: Site) -> Binders with Alloc {
-        Binders { site, slot: None, caps: Buf::new(), taken: Buf::new(), atoms: Buf::new() }
+        Binders {
+            site,
+            slot: None,
+            caps: Buf::new(),
+            taken: Buf::new(),
+            atoms: Buf::new(),
+            bare: Buf::new(),
+        }
     }
 
     // `base`, with `_` after it until nothing of the item has it.
@@ -927,6 +936,7 @@ fn capability(
     } else {
         b.choose(cx, cx.hir.last(a.effect).0)
     };
+    if !says_bound(a) { b.bare.push(name) };
     b.caps.push(CapParam { name, effect: e, args, region, bound, reserve: a.reserve });
     b.atoms.push(Bringing { path: a.effect, cap: name, at: at.lo })
 }
@@ -977,9 +987,14 @@ pub fn atom_place(cx: &Cx, a: Atom) -> Place {
 
 // Whether atom `a` is its effect's name alone.
 pub fn is_bare(a: Atom) -> Bool {
+    a.name.is_none() && a.args.len == 0 && a.region.is_none() && !says_bound(a)
+}
+
+// Whether atom `a` writes a bound.
+fn says_bound(a: Atom) -> Bool {
     let b = a.bound;
-    let bound = b.kinds.len != 0 || b.attrs.len != 0 || b.opt_in.len != 0 || b.inside.len != 0;
-    a.name.is_none() && a.args.len == 0 && a.region.is_none() && !bound && b.row.is_none()
+    let listed = b.kinds.len != 0 || b.attrs.len != 0 || b.opt_in.len != 0 || b.inside.len != 0;
+    listed || b.row.is_some()
 }
 
 // Whether `n` is an effect parameter of the handler whose row is read.
@@ -1057,6 +1072,7 @@ fn associated(cx: &mut Cx, a: Atom, e: EffectId, b: &mut Binders) with Refusing 
         )
     };
     let bound = bound(cx, e, a.bound, Site::Handler);
+    if !says_bound(a) { b.bare.push(name) };
     b.caps.push(CapParam { name, effect: e, args: List(0), region: None, bound, reserve: false });
     b.atoms.push(Bringing { path: a.effect, cap: name, at: a.at })
 }
