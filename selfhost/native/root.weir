@@ -109,7 +109,8 @@ pub fn root_perform(
             cx.unwind(Val::Global(g));
             DEAD
         },
-        Root::Sys | Root::Isa | Root::Threads | Root::Reactor => cx.refuse(idx, "the root's", op),
+        Root::Threads => threads(cx, idx, op, args, ret, to),
+        Root::Sys | Root::Isa | Root::Reactor => cx.refuse(idx, "the root's", op),
         Root::Cpu => {
             let f = asked(name).expect("an op of `Cpu`");
             let v = detected(cx, f);
@@ -136,6 +137,31 @@ fn try_write(cx: &mut Cx, idx: &Index, stream: u64, args: &[Val], ret: TyId, to:
 {
     let at = room_for(cx, idx, ret, to);
     runtime(Rt::StreamTry, &[first(args[0]), second(args[0]), Val::Bits(stream), at], None);
+    written_at(cx, idx, ret, at, to)
+}
+
+// The ops of `Threads` but `start`, which `par` alone performs.
+fn threads(cx: &mut Cx, idx: &Index, op: Name, args: &[Val], ret: TyId, to: To) -> Out with
+    Lowering,
+{
+    let which: u64 = match idx.text(op) {
+        b"name_errno" => 0,
+        b"pin_errno" => 1,
+        b"cpus_errno" => 2,
+        b"stack_size" => {
+            runtime(Rt::StackSize, &[args[0]], None);
+            return unit(cx, idx, to)
+        },
+        text @ (b"threads_refused" | b"cpu_quota") => {
+            let r = reg();
+            let f = if text == b"cpu_quota" { Rt::CpuQuota } else { Rt::ThreadsRefused };
+            runtime(f, &[], Some(r));
+            return deliver(cx, idx, ret, Val::Reg(r), to)
+        },
+        _ => cx.refuse(idx, "the root's", op),
+    };
+    let at = room_for(cx, idx, ret, to);
+    runtime(Rt::ThreadIs, &[Val::Bits(which), first(args[0]), second(args[0]), at], None);
     written_at(cx, idx, ret, at, to)
 }
 

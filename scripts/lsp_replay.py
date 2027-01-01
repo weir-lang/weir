@@ -5,7 +5,9 @@
                           <session.json>.. -- <server A> -- <server B>
 
 A session (tests/lsp-sessions/*.json, made by scripts/lsp_record.py) is what a client said, `{"steps":
-[..]}`. In it `$REPO` is this repository and `$DIR` a fresh directory. A step is one of
+[..]}`. In it `$REPO` is this repository and `$DIR` a fresh directory. A document opened with the text
+`$STD/task.weir` is opened with what that file of std says: a copy of it in the session would be
+judged against the interface that std commits today. A step is one of
 
     {"files": {path: text}}   the client wrote these files, or removed one (null)
     {"send": message}         a request or a notification, as the client wrote it
@@ -170,6 +172,17 @@ def in_dir(value, to):
     return value
 
 
+def with_std(session):
+    """`session`, each document opened as a file of std with that file's text."""
+    for step in session["steps"]:
+        m = step.get("send") or {}
+        if m.get("method") == "textDocument/didOpen":
+            d = m["params"]["textDocument"]
+            if d["text"].startswith(REPO + "/std/") and "\n" not in d["text"]:
+                d["text"] = pathlib.Path(d["text"]).read_text()
+    return session
+
+
 def offset(lines, at):
     """The character of `lines` (with their ends) that the position `at` names."""
     line, units = at["line"], at["character"]
@@ -203,8 +216,11 @@ def one_std(value):
     return json.loads(text.replace(f"file://{REPO}/std/", "file://$STD/"))
 
 
-# What only the self-hosted server offers.
+# What only the self-hosted server offers: an action; the words that its parser reads, which the Rust
+# one lists by hand; a type that has a name without a `use`.
 OWN_KINDS = {"source.organizeImports"}
+KEYWORD = 14
+OWN_NAMES = {"Atomic"}
 
 
 def meaning(method, answer, texts, params):
@@ -222,7 +238,8 @@ def meaning(method, answer, texts, params):
         return [a for a in r or [] if a.get("kind") not in OWN_KINDS]
     if method == "textDocument/completion":
         items = r["items"] if isinstance(r, dict) else r or []
-        return sorted((i["label"], i.get("kind")) for i in items)
+        return sorted((i["label"], i.get("kind")) for i in items
+                      if i.get("kind") != KEYWORD and i["label"] not in OWN_NAMES)
     if method == "initialize":
         return sorted(k for k in (r or {}).get("capabilities", {}) if k not in ("foldingRangeProvider",))
     return r
@@ -270,7 +287,7 @@ def main():
         raw = json.loads(pathlib.Path(path).read_text())
         # One place for both, so that their answers name the same files.
         d = tempfile.mkdtemp()
-        session = in_dir(raw, d)
+        session = with_std(in_dir(raw, d))
         kept = pathlib.Path(o.kept, pathlib.Path(path).name) if o.kept else None
         played = []
         for s in servers:

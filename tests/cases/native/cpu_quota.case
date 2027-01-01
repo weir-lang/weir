@@ -1,0 +1,37 @@
+# `Threads.cpu_quota` is the least `cpu.max` of the process's control group and those above it, in whole
+# CPUs and at least 1, or 0 for any; `std::thread::cpu_count` heeds it.
+-- file quota.weir
+use std::string::{println};
+use std::thread::{cpu_count, cpus};
+
+fn main() with Alloc, Stdout, Threads {
+    let (quota, n) = (cpu_quota(), cpus().len());
+    println(f"{quota} {cpu_count() == (if quota != 0 && quota < n { quota } else { n })}")
+}
+-- file told.sh
+# What the files say, as a shell reads them.
+group=$(sed -n 's/^0:://p' /proc/self/cgroup)
+least=0
+while :; do
+    if read -r max period 2>/dev/null <"/sys/fs/cgroup${group%/}/cpu.max" && [ "$max" != max ]; then
+        cpus=$((max / period))
+        [ $cpus -eq 0 ] && cpus=1
+        [ $least -eq 0 ] || [ $cpus -lt $least ] && least=$cpus
+    fi
+    [ -z "${group%/}" ] && break
+    group=${group%/*}
+done
+echo "$least true"
+-- file go.sh
+env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" build -o quota quota.weir || exit 1
+[ "$(./quota)" = "$(bash told.sh)" ] && echo "as the files say"
+WEIR_DEVICE=sim ./quota
+# Where this user may make a group with a limit.
+scope() { systemd-run --user --scope -q -p "CPUQuota=$1" "${@:2}" 2>/dev/null; }
+if scope 50% true; then
+    for q in 50% 250%; do [ "$(scope $q ./quota)" = "$(scope $q bash told.sh)" ] || echo "$q: $(scope $q ./quota)"; done
+fi
+-- run bash go.sh
+-- out
+as the files say
+0 true

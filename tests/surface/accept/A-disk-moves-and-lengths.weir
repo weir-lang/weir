@@ -1,0 +1,102 @@
+// surface-only A-disk-moves-and-lengths ✅ R-Device clause 13 (§4 *Device disk*): a swap of two directories that a crash takes back leaves both usable; a directory moved beneath one moved before it takes that move with it, durable or lost, so none is ever beneath itself; and a length may last where the bytes written beside it do not
+//~ OUTCOME value 0
+//~ TRACE overwrite and cut: 4 ways, aaaaaaaa, BBBB, BBBBaaaa, aaaa, grow and write: 5 ways, aaaaaaaa, aaaaaaaaBBBB, aaaaaaaaBB00, aaaaaaaa00BB, aaaaaaaa0000
+use std::device::{OPEN_CREATE, OPEN_DIR, OPEN_READ, OPEN_TRUNC, OPEN_WRITE, RENAME_EXCHANGE, RENAME_REPLACE, disk_settle, disk_unsynced, op_close, op_cwd, op_mkdirat, op_openat, op_read_at, op_renameat, op_set_size, op_statat, op_sync, op_write_at, sys_run};
+
+fn is(what: Str, got: Int, want: Int) {
+    if got != want { event(what) }
+}
+
+fn code(r: Result<Unit, Int>) -> Int {
+    match r {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn makes(d: &Fd, dirs: &[&[u8]]) with Loopback, Sys {
+    for p in dirs { is("make", code(sys_run(op_mkdirat(d, *p, 0o755))), 0) };
+    while disk_unsynced(-1) != 0 {
+        disk_settle(-1, 1);
+    }
+}
+
+fn is_there(d: &Fd, path: &[u8]) -> Bool with Sys {
+    sys_run(op_statat(d, path, 1, &mut [0u8; 128])).is_ok()
+}
+
+fn swap_lost(d: &Fd) with Loopback, Sys {
+    makes(d, &[b"a", b"b"]);
+    is("swap", code(sys_run(op_renameat(d, b"a", b"b", RENAME_EXCHANGE))), 0);
+    disk_settle(-1, 0);
+    makes(d, &[b"a/in", b"b/in"])
+}
+
+fn beneath(d: &Fd) with Loopback, Sys {
+    makes(d, &[b"A", b"B", b"B/q", b"B/q/y", b"B/q/y/z"]);
+    is("out", code(sys_run(op_renameat(d, b"B/q/y", b"A/y", RENAME_REPLACE))), 0);
+    is("under", code(sys_run(op_renameat(d, b"B", b"A/y/z/B", RENAME_REPLACE))), 0);
+    match sys_run(op_openat(d, b"A/y/z", OPEN_DIR, 0)) {
+        Ok(z) => {
+            is("sync", code(sys_run(op_sync(&z))), 0);
+            is("close", code(sys_run(op_close(z))), 0)
+        },
+        Err(e) => is("open", e, 0),
+    };
+    disk_settle(-1, 0);
+    if !is_there(d, b"A/y/z/B/q") { event("B is lost") };
+    if is_there(d, b"A/y/z/B/q/y") { event("y is beneath itself") }
+}
+
+fn shown(b: &[u8]) with Panic {
+    for s in [
+        "aaaaaaaa",
+        "BBBB",
+        "BBBBaaaa",
+        "aaaa",
+        "aaaaaaaaBBBB",
+        "aaaaaaaaBB00",
+        "aaaaaaaa00BB",
+        "aaaaaaaa0000",
+    ] { if b == s.as_bytes() { return event(s) } };
+    event("something else")
+}
+
+fn left(d: &Fd, grows: Bool, how: Int) with Loopback, Panic, Sys {
+    let b = [0u8; 16];
+    let n = 0;
+    match sys_run(op_openat(d, b"f", OPEN_CREATE | OPEN_READ | OPEN_TRUNC | OPEN_WRITE, 0o644)) {
+        Ok(f) => {
+            let _ = sys_run(op_write_at(&f, b"aaaaaaaa", 0));
+            is("sync", code(sys_run(op_sync(&f))), 0);
+            while disk_unsynced(-1) != 0 {
+                disk_settle(-1, 1);
+            };
+            if grows { is("grow", code(sys_run(op_set_size(&f, 12, 0))), 0) };
+            let _ = sys_run(op_write_at(&f, b"BBBB", if grows { 8 } else { 0 }));
+            if !grows { is("cut", code(sys_run(op_set_size(&f, 4, 0))), 0) };
+            is("ways", disk_unsynced(-1), if grows { 5 } else { 4 });
+            disk_settle(-1, how);
+            n = sys_run(op_read_at(&f, &mut b, 0)).ok() ?? 0;
+            is("close", code(sys_run(op_close(f))), 0)
+        },
+        Err(e) => is("open f", e, 0),
+    };
+    for i in 0..n { if b[i] == 0 { b[i] = b'0' } };
+    shown(&b[..n])
+}
+
+fn main() -> Int with Loopback, Panic, Sys {
+    match sys_run(op_cwd()) {
+        Ok(d) => {
+            swap_lost(&d);
+            beneath(&d);
+            event("overwrite and cut: 4 ways");
+            for how in 0..4 { left(&d, false, how) };
+            event("grow and write: 5 ways");
+            for how in 0..5 { left(&d, true, how) };
+            code(sys_run(op_close(d)))
+        },
+        Err(e) => e,
+    }
+}

@@ -200,6 +200,7 @@ pub(super) fn op_name(op: DeviceOp) -> &'static str {
         "statat" => "stat",
         "readlinkat" => "read_link",
         "symlinkat" => "symlink",
+        "linkat" => "link",
         n => n,
     }
 }

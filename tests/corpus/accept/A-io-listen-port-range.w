@@ -7,7 +7,7 @@ fn code[sy: Sys](r: Result<Fd, Int>) -> Int {
     }
 }
 fn main[sy: Sys]() -> Int {
-    let a = code[sy](sys_run[sy](op_listen(0x7f000001u32, 0u16, 4)));
-    let b = code[sy](sys_run[sy](op_listen(0u32, 0u16, 4)));
+    let a = code[sy](sys_run[sy](op_listen(b"\x04\x00\x00\x00\x7f\x00\x00\x01", 4, 0)));
+    let b = code[sy](sys_run[sy](op_listen(b"\x04\x00\x00\x00\x00\x00\x00\x00", 4, 0)));
     a *% 100 +% b
 }

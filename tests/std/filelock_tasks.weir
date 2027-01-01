@@ -1,0 +1,80 @@
+// `std::filelock::lock` between tasks under `std::sim::net_world`, whose clock runs on while they
+// wait: a waiter has the lock soon after its holder gives it back, one past its deadline has not, and
+// one that is cancelled, before or after it has the lock, leaves it free.
+use std::error::{ErrorKind};
+use std::filelock::{Exclusive, lock, try_lock};
+use std::fs::{Dir, Fs};
+use std::sim::{Draws, Network, disk_root, net_world};
+use std::task::{Scope};
+use std::test::{assert, assert_eq};
+use std::time::{Clock, Duration, Instant, sleep};
+
+const CALM: Network = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+
+fn ms(n: Int) -> Duration {
+    Duration::from_millis(n)
+}
+
+// A deadline alone, one task holding both.
+fn waits(dir: &Dir) -> Result<Unit, ErrorKind> with Clock portable migrates, Fs, Free, Panic {
+    let start = Instant::now();
+    let held = lock(dir, b"l", Exclusive, None)?;
+    // One that has passed still tries once.
+    assert(lock(dir, b"l", Exclusive, Some(start)) is Err(TimedOut), "at once");
+    assert_eq(start.elapsed(), Duration::ZERO);
+    let end = Instant::after(ms(120));
+    assert(lock(dir, b"l", Exclusive, Some(end)) is Err(TimedOut), "not to be had");
+    assert_eq(start.elapsed(), ms(120));
+    destroy held;
+    let _now = lock(dir, b"l", Exclusive, Some(start))?;
+    assert_eq(start.elapsed(), ms(120));
+    Ok(())
+}
+
+// Holds the lock for 200 ms.
+fn holder(dir: &Dir) with Clock portable migrates, Fs {
+    let Ok(_held) = lock(dir, b"l", Exclusive, None) else { return };
+    event("held");
+    sleep(ms(200));
+    event("given back")
+}
+
+// Waits `wait` for it, which comes at most 5 ms after it is given back.
+fn waiter(dir: &Dir, wait: Int) with Clock portable migrates, Fs {
+    let start = Instant::now();
+    match lock(dir, b"l", Exclusive, Some(Instant::after(ms(wait)))) {
+        Ok(_) => if start.elapsed() <= ms(205) { event("had it") } else { event("late") },
+        Err(_) => event("gave up"),
+    }
+}
+
+fn is_free(dir: &Dir) -> Bool with Fs {
+    let r = try_lock(dir, b"l", Exclusive);
+    r is Ok(Some(_))
+}
+
+fn main() with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(3), CALM, || {
+        let dir = disk_root().expect("the disk");
+        waits(&dir).expect("waited");
+        with Scope(open()) {
+            fork(|| holder(&dir));
+            sleep(ms(1));
+            fork(|| waiter(&dir, 100));
+            fork(|| waiter(&dir, 1000))
+        };
+        assert(is_free(&dir), "after its waiter");
+        // Cancelled as it holds, and as it waits.
+        with Scope(open()) {
+            fork(|| holder(&dir));
+            sleep(ms(1));
+            fork(|| waiter(&dir, 1000));
+            sleep(ms(50));
+            cancel_scope()
+        };
+        assert(is_free(&dir), "after the cancel")
+    })
+}
+
+//> outcome: value ()
+//> trace: held, gave up, given back, had it, held

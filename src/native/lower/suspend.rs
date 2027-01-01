@@ -331,70 +331,83 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 self.terminate(Terminator::Goto(loop_bb));
                 self.cur = Some(run);
             }
-            let sym = (self.cx).instantiate_clause(d.hdecl, &inst, cl, &d.ans_ty, cl.span)?;
-            // Under a non-tail `cancel`, a clause of a handler with no `Alloc` in Δ_inst never
-            // runs again: R-FrameAlloc clause 8 rejects a `with` whose cleanup could re-enter it.
-            if cancel_first && self.in_clause && !self.cx.frame_srcs.contains_key(&sym) {
-                self.terminate(Terminator::Halt(Operand::Str(
-                    "a clause re-entered under its own `cancel` with no `Alloc` (R-FrameAlloc clause 8)"
-                        .into(),
-                )));
-                continue;
-            }
-            let mut args = vec![Operand::local(h, MirTy::Ptr)];
-            for j in 0..cl.params.len() {
-                let p = self.frame_field_place(h, d.frame, HField::Raise(&cl.op, j))?;
-                args.push(Operand::Place(p));
-            }
-            args.push(frame.clone());
-            // A clause run above the one driving here takes its frame chunk at every run, as
-            // the interpreter does (`M::nested_clause_cap`): the clause's frame where the frame
-            // pass finds the call recursive, given back after the run either way.
-            let chunk = match self.cx.frame_srcs.get(&sym).cloned() {
-                Some(FrameSrc::Chunk { path, backing, .. }) if nests => {
-                    let env = self.chunk_env(&Operand::local(h, MirTy::Ptr), &path);
-                    let dst = self.new_local(MirTy::Ptr);
-                    self.push_stmt(MirStmt::FrameChunk {
-                        dst,
-                        backing: backing.clone(),
-                        env: env.clone(),
-                    });
-                    Some((backing, env, Operand::local(dst, MirTy::Ptr)))
-                }
-                _ => None,
+            // A perform inside a `shield` is answered by the clause as covered by it.
+            let covered = self.cx.covered(&inst);
+            let runs = if covered == inst {
+                vec![(inst.clone(), self.cur)]
+            } else {
+                let sh = self.frame_field_place(h, d.frame, HField::Shield)?;
+                let (under, open) = (self.new_block(), self.new_block());
+                self.branch(Operand::Place(sh), under, open);
+                vec![(covered, Some(under)), (inst.clone(), Some(open))]
             };
-            let ty = d.ans_mty;
-            let (cl_val, cl_unw) = self.call_fallible(ty, Callee::Fn(sym), args);
-            if let Some((backing, env, fp)) = chunk {
-                let layout = crate::native::passes::frame::chunk_layout();
-                let args = [backing, env, fp].into_iter().chain(layout);
-                self.rt(None, RtFn::FrameChunkFree, args.collect());
+            for (inst, bb) in runs {
+                self.cur = bb;
+                let sym = (self.cx).instantiate_clause(d.hdecl, &inst, cl, &d.ans_ty, cl.span)?;
+                // Under a non-tail `cancel`, a clause of a handler with no `Alloc` in Δ_inst never
+                // runs again: R-FrameAlloc clause 8 rejects a `with` whose cleanup could re-enter it.
+                if cancel_first && self.in_clause && !self.cx.frame_srcs.contains_key(&sym) {
+                    self.terminate(Terminator::Halt(Operand::Str(
+                        "a clause re-entered under its own `cancel` with no `Alloc` (R-FrameAlloc clause 8)"
+                            .into(),
+                    )));
+                    continue;
+                }
+                let mut args = vec![Operand::local(h, MirTy::Ptr)];
+                for j in 0..cl.params.len() {
+                    let p = self.frame_field_place(h, d.frame, HField::Raise(&cl.op, j))?;
+                    args.push(Operand::Place(p));
+                }
+                args.push(frame.clone());
+                // A clause run above the one driving here takes its frame chunk at every run, as
+                // the interpreter does (`M::nested_clause_cap`): the clause's frame where the frame
+                // pass finds the call recursive, given back after the run either way.
+                let chunk = match self.cx.frame_srcs.get(&sym).cloned() {
+                    Some(FrameSrc::Chunk { path, backing, .. }) if nests => {
+                        let env = self.chunk_env(&Operand::local(h, MirTy::Ptr), &path);
+                        let dst = self.new_local(MirTy::Ptr);
+                        self.push_stmt(MirStmt::FrameChunk {
+                            dst,
+                            backing: backing.clone(),
+                            env: env.clone(),
+                        });
+                        Some((backing, env, Operand::local(dst, MirTy::Ptr)))
+                    }
+                    _ => None,
+                };
+                let ty = d.ans_mty;
+                let (cl_val, cl_unw) = self.call_fallible(ty, Callee::Fn(sym), args);
+                if let Some((backing, env, fp)) = chunk {
+                    let layout = crate::native::passes::frame::chunk_layout();
+                    let args = [backing, env, fp].into_iter().chain(layout);
+                    self.rt(None, RtFn::FrameChunkFree, args.collect());
+                }
+                let tail_p = self.frame_field_place(h, d.frame, HField::Tail)?;
+                let tail_bb = self.new_block();
+                let ret_bb = self.new_block();
+                self.branch(Operand::Place(tail_p.clone()), tail_bb, ret_bb);
+                self.cur = Some(tail_bb);
+                self.assign(tail_p, Rvalue::Use(Operand::Bool(false)));
+                // A tail `cancel` steps the body once more, unwinding it (R-FrameAlloc clause 7).
+                let tc_p = self.frame_field_place(h, d.frame, HField::TCancel)?;
+                self.assign(
+                    Place::local(flag, MirTy::Bool),
+                    Rvalue::Use(Operand::Place(tc_p.clone())),
+                );
+                self.assign(tc_p, Rvalue::Use(Operand::Bool(false)));
+                self.terminate(Terminator::Goto(loop_bb));
+                self.cur = Some(ret_bb);
+                self.assign(
+                    Place::local(dst, d.ans_mty),
+                    Rvalue::Use(Operand::local(cl_val, d.ans_mty)),
+                );
+                self.assign(Place::local(code, MirTy::Int), Rvalue::Use(Operand::Int(0)));
+                self.assign(
+                    Place::local(unw, MirTy::Ptr),
+                    Rvalue::Use(Operand::local(cl_unw, MirTy::Ptr)),
+                );
+                self.terminate(Terminator::Goto(out_bb));
             }
-            let tail_p = self.frame_field_place(h, d.frame, HField::Tail)?;
-            let tail_bb = self.new_block();
-            let ret_bb = self.new_block();
-            self.branch(Operand::Place(tail_p.clone()), tail_bb, ret_bb);
-            self.cur = Some(tail_bb);
-            self.assign(tail_p, Rvalue::Use(Operand::Bool(false)));
-            // A tail `cancel` steps the body once more, unwinding it (R-FrameAlloc clause 7).
-            let tc_p = self.frame_field_place(h, d.frame, HField::TCancel)?;
-            self.assign(
-                Place::local(flag, MirTy::Bool),
-                Rvalue::Use(Operand::Place(tc_p.clone())),
-            );
-            self.assign(tc_p, Rvalue::Use(Operand::Bool(false)));
-            self.terminate(Terminator::Goto(loop_bb));
-            self.cur = Some(ret_bb);
-            self.assign(
-                Place::local(dst, d.ans_mty),
-                Rvalue::Use(Operand::local(cl_val, d.ans_mty)),
-            );
-            self.assign(Place::local(code, MirTy::Int), Rvalue::Use(Operand::Int(0)));
-            self.assign(
-                Place::local(unw, MirTy::Ptr),
-                Rvalue::Use(Operand::local(cl_unw, MirTy::Ptr)),
-            );
-            self.terminate(Terminator::Goto(out_bb));
         }
         self.cur = Some(out_bb);
         if let Some(was) = was {
@@ -742,6 +755,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let z = self.temp_local(d.ans_mty, Rvalue::ZeroInit(d.ans_mty));
             return Ok((Some(Operand::local(z, d.ans_mty)), d.ans_ty.clone()));
         }
+        self.uncover(k);
         let out = self.emit_drive(&d, h, kop, (false, self.in_clause), Some(id))?;
         if d.exits {
             self.exit_as_unwind(&d, h, &out)?;
@@ -799,6 +813,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             }
             return Ok((Some(Operand::Unit), Ty::Unit));
         }
+        self.uncover(k);
         let out = self.emit_drive(&d, h, kop, (true, self.in_clause), Some(e.id))?;
         self.emit_drive_catch(&d, h, &out, false)?;
         self.check_unw(out.unw)?;

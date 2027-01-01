@@ -402,7 +402,7 @@ impl<'p> Checker<'p> {
         let UnitName::Fn(_) = &*entry.unit else {
             return None;
         };
-        if !entry.diags.is_empty() {
+        if !entry.diags.is_empty() || !entry.floor.is_empty() {
             return None;
         }
         let unit = entry.unit.resolve(&self.idx)?;

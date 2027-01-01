@@ -56,7 +56,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
             let n = put_str[p](array_view_mut(&mut pb), 0usize, "f");
-            let ino = match sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 6)) {
+            let ino = match sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 6, 0o644)) {
                 Ok(f) => {
                     let w = sys_run[sy](op_write_at(&f, array_view(&data), 0usize));
                     check(count(sys_run[sy](op_fstat(&f, array_view_mut(&mut st)))) == 128, "fstat f: 128");
@@ -73,7 +73,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
             check(count(sys_run[sy](op_fstat(&d, array_view_mut(&mut st)))) == 128, "fstat the directory");
             check(bit_and(u32_at[p](array_view(&st), 4usize), 61440) == 16384, "directory: type 4");
             let m = put_str[p](array_view_mut(&mut pb), 0usize, "sub");
-            check(unit(sys_run[sy](op_mkdirat(&d, slice[p](array_view(&pb), 0usize, m)))) == 0, "mkdir sub");
+            check(unit(sys_run[sy](op_mkdirat(&d, slice[p](array_view(&pb), 0usize, m), 0o755))) == 0, "mkdir sub");
             check(stat[sy, p](&d, &mut pb, "sub", 1, array_view_mut(&mut st)) == 128, "stat sub");
             check(kind_owner[p](array_view(&st)) == 16832, "sub: type 4, owner rwx");
             check(link[sy, p](&d, &mut pb, &mut qb, "f", "l") == 0, "link l to f");

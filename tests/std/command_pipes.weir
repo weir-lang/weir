@@ -1,0 +1,102 @@
+// The pipes of a child taken from it, on the simulated device: input written a piece at a time, output
+// read apart from the errors, the end of each, and what a pipe answers that is not there, was taken, or
+// has nobody at its other side.
+use std::command::{Blocking, Child, Command, Event, Processes, Program, Stdio};
+use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+use std::error::{ErrorKind};
+use std::fs;
+use std::fs::{Dir, Fs, cwd};
+use std::string::{println};
+use std::time::{Clock, Duration, Instant, BlockingClock};
+
+fn put(dir: &Dir, name: &[u8], text: &[u8]) with Sys {
+    if let Ok(f) = sys_run(op_openat(dir.fd(), name, OPEN_WRITE | OPEN_CREATE, 0o755)) {
+        let _ = sys_run(op_write_at(&f, text, 0));
+        let _ = sys_run(op_close(f));
+    }
+}
+
+fn piped(dir: &Dir, name: &[u8]) -> Result<Child, ErrorKind> with Alloc portable, Fs, Processes {
+    let c = Command::new(name).stdin(Stdio::Piped).stdout(Stdio::Piped).stderr(Stdio::Piped);
+    c.spawn(&Program::open(dir, name)?, dir)
+}
+
+fn soon() -> Option<Instant> with Clock {
+    Some(Instant::after(Duration::from_millis(1)))
+}
+
+fn show(what: Str, e: Option<ErrorKind>) with Stdout {
+    match e {
+        Some(e) => println(f"{what}: {e:?}"),
+        None => println(f"{what}: ok"),
+    }
+}
+
+fn apart(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Clock, Fs, Processes, Stdout {
+    let b = [0u8; 16];
+    let c = piped(dir, b"cat")?;
+    let out = c.take_stdout()?;
+    show("nothing yet", out.read(&mut b, soon()).err());
+    {
+        let to = c.take_stdin()?;
+        for line in [b"one", b"three"] {
+            to.write_all(line, soon())?;
+            // As much as there is, and no more than there is room for.
+            let n = out.read(&mut b[..4], soon())?;
+            println(f"{n}: {b[0]} {b[3]}")
+        };
+        match c.take_stdin() {
+            Ok(_) => println("taken twice"),
+            Err(e) => println(f"taken: {e:?}"),
+        }
+    };
+    let n = out.read(&mut b, None)?;
+    println(f"{n}: {b[0]}");
+    // Its errors still come by itself.
+    if let Stderr(e) = c.next(&mut b, None)? { println(f"errors {e:?}") };
+    println(f"end: {out.read(&mut b, None)?}, {c.wait(None)?}");
+    Ok(())
+}
+
+fn refused(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Fs, Processes, Stdout {
+    let c = piped(dir, b"quits")?;
+    let to = c.take_stdin()?;
+    println(f"{c.wait(None)?}");
+    show("write", to.write(b"x", None).err());
+    show("write nothing", to.write(b"", None).err());
+    show("read", to.read(&mut [0u8; 4], None).err());
+    show("small", c.next(&mut [0u8; 2], None).err());
+    let c = Command::new(b"quits").spawn(&Program::open(dir, b"quits")?, dir)?;
+    match c.take_stdout() {
+        Ok(_) => println("no pipe was asked for"),
+        Err(e) => println(f"no pipe: {e:?}"),
+    };
+    Ok(())
+}
+
+fn main() with Alloc portable, Panic, Stdout, Sys {
+    with fs::Blocking;
+    with Blocking;
+    with BlockingClock;
+    let dir = cwd().expect("a directory");
+    put(&dir, b"cat", b"#!sim\ncat\nerr done\nexit 4\n");
+    put(&dir, b"quits", b"#!sim\n");
+    apart(&dir).expect("cat");
+    refused(&dir).expect("quits")
+}
+
+//> nothing yet: TimedOut
+//> 3: 111 0
+//> 4: 116 101
+//> taken: InvalidInput
+//> 1: 101
+//> errors b"done\n"
+//> end: 0, exit status 4
+//> exit status 0
+//> write: BrokenPipe
+//> write nothing: ok
+//> read: BadDescriptor
+//> small: InvalidInput
+//> no pipe: InvalidInput
+//> outcome: value ()
+//> trace:

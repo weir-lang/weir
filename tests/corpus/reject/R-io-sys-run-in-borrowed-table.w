@@ -5,7 +5,7 @@ effect Net { tail op accept(l: &Fd) -> Int; }
 handler Blocking[sy: Sys](s: Slots[Unit, once]) for Net shared cross {
     tail accept(l: &Fd) {
         let t = &self.s;
-        match sys_run_in[sy](t, op_accept(l)) {
+        match sys_run_in[sy](t, op_accept(l, 9223372036854775807)) {
             Some(r) => match r { Ok(c) => { sys_run[sy](op_close(c)); 1 }, Err(e) => 0 },
             None => 0
         }

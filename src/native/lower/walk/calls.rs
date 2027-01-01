@@ -618,11 +618,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     let has = self.temp(MirTy::Bool, Rvalue::CpuHas(f));
                     Ok((Some(has), Ty::Bool))
                 }
-                RootEffect::Threads
-                | RootEffect::Lock
-                | RootEffect::Reactor
-                | RootEffect::Sys
-                | RootEffect::Loopback => Err(outside(format_args!("root `{eff}`"), span)),
+                RootEffect::Threads => self.lower_threads_op(op_name, arg_ops, op_ret, span),
+                RootEffect::Lock | RootEffect::Reactor | RootEffect::Sys | RootEffect::Loopback => {
+                    Err(outside(format_args!("root `{eff}`"), span))
+                }
             },
             CapId::ArenaAlloc(_) | CapId::PoolAlloc(_) | CapId::ArenaFree(_) => {
                 self.lower_storage_op(&cb.id, cb.ptr, op_name, arg_ops, op_ret, span)
@@ -662,6 +661,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         span,
                     )?
                 } else {
+                    // Run here, inside the `shield` this is in: what it suspends on is too.
+                    let inst = match cb.shielded {
+                        true => &self.cx.covered(inst),
+                        false => inst,
+                    };
                     self.invoke_user_clause(
                         hdecl, inst, cl, op_decl, &op_ret, cb.ptr, arg_ops, span, &closures,
                     )?
@@ -703,6 +707,43 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             _ => return Err(outside(format_args!("`Env.{op_name}`"), span)),
         };
         self.rt(None, f, args);
+        Ok((Some(Operand::local(dst, rm)), op_ret))
+    }
+
+    /// The root `Threads`' ops (W-Root clause 10) but `start`, which `par` alone performs.
+    fn lower_threads_op(
+        &mut self,
+        op_name: &str,
+        arg_ops: Vec<Operand>,
+        op_ret: Ty,
+        span: Span,
+    ) -> Res<(Option<Operand>, Ty)> {
+        let which = match op_name {
+            "name_errno" => 0,
+            "pin_errno" => 1,
+            "cpus_errno" => 2,
+            "stack_size" => {
+                self.rt(None, RtFn::StackSize, arg_ops);
+                return Ok((Some(Operand::Unit), Ty::Unit));
+            }
+            "threads_refused" | "cpu_quota" => {
+                let f = match op_name {
+                    "cpu_quota" => RtFn::CpuQuota,
+                    _ => RtFn::ThreadsRefused,
+                };
+                let n = self.rt_value(MirTy::Fixed(IntTy::Usize), f, vec![]);
+                return Ok((Some(n), op_ret));
+            }
+            _ => return Err(outside(format_args!("`Threads.{op_name}`"), span)),
+        };
+        let [b] = <[Operand; 1]>::try_from(arg_ops)
+            .map_err(|_| Outside::at("an op of `Threads` takes one operand", span))?;
+        let rm = self.cx.mir_ty(&op_ret, span)?;
+        let dst = self.new_local(rm);
+        let out = self.addr_of_place(Place::local(dst, rm));
+        let (ptr, len) = self.view_parts(b);
+        let which = Operand::Fixed(IntTy::I8, which);
+        self.rt(None, RtFn::Thread, vec![which, ptr, len, out]);
         Ok((Some(Operand::local(dst, rm)), op_ret))
     }
 

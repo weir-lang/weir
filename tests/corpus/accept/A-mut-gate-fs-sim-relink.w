@@ -16,7 +16,7 @@ fn check(got: Int, want: Int, ok: Str) -> Unit {
 }
 // Opens `z` beneath `c` (`flags` 6 creates, 14 truncates too) and writes `one` at `at`, so it grows to `at` + 1 bytes, zeros before; 1 if the byte was written.
 fn grow[sy: Sys](c: &Fd, z: &Slice u8, one: &Slice u8, flags: Int, at: usize) -> Int {
-    match sys_run[sy](op_openat(c, z, flags)) {
+    match sys_run[sy](op_openat(c, z, flags, 0o644)) {
         Ok(fd) => {
             let n = match sys_run[sy](op_write_at(&fd, one, at)) { Ok(k) => k == 1usize, Err(e) => false };
             sys_run[sy](op_close(fd));
@@ -46,18 +46,18 @@ fn main[sy: Sys, lb: Loopback, p: Panic]() -> Int {
     put_str[p](array_view_mut(&mut z), 0, "z");
     match sys_run[sy](op_cwd()) {
         Ok(c) => {
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&f), 6))), 0, "create f");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&f), 6, 0o644))), 0, "create f");
             check(unit(sys_run[sy](op_removeat(&c, array_view(&fs)))), 20, "remove file slash: ENOTDIR");
-            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&s)))), 0, "mkdir s");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&s), array_view(&s)))), 0, "dir onto itself");
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&sx), 6))), 0, "create s/x");
+            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&s), 0o755))), 0, "mkdir s");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&s), array_view(&s), 0))), 0, "dir onto itself");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&sx), 6, 0o644))), 0, "create s/x");
             sys_run[sy](op_sync(&c));
-            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&r)))), 0, "mkdir r");
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&ra), 6))), 0, "create r/a");
-            match sys_run[sy](op_openat(&c, array_view(&r), 33)) {
+            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&r), 0o755))), 0, "mkdir r");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&ra), 6, 0o644))), 0, "create r/a");
+            match sys_run[sy](op_openat(&c, array_view(&r), 33, 0o644)) {
                 Ok(rd) => {
                     check(disk_lose[lb](&c, 1), 1, "mkdir r lost");
-                    check(unit(sys_run[sy](op_renameat(&rd, array_view(&a), array_view(&b)))), 2, "rename in lost dir: ENOENT");
+                    check(unit(sys_run[sy](op_renameat(&rd, array_view(&a), array_view(&b), 0))), 2, "rename in lost dir: ENOENT");
                     sys_run[sy](op_close(rd));
                     ()
                 },

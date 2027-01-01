@@ -1,0 +1,59 @@
+// A search path in a process short of descriptors (docs/systems.md §28.1), whose `PATH` names more
+// entries than it may have, one directory again and again, and which a C library changes: `EMFILE` (24)
+// while there is none, from the search path and from a look-up, and the program of the `PATH` it started
+// with once there is one.
+use std::device::{OPEN_READ, op_close, op_cwd, op_find_program, op_openat, op_search_path, sys_run};
+use std::string::{println};
+
+extern "C" fn setenv(name: Str, value: Str, over: i32) -> i32 link "setenv" {
+    0
+}
+
+fn made(r: Result<Fd, Int>) -> Int with Sys {
+    match r {
+        Ok(fd) => {
+            let _ = sys_run(op_close(fd));
+            0
+        },
+        Err(e) => e,
+    }
+}
+
+// The search path, or `p` in one, asked for with every other descriptor taken.
+fn crowded(dir: &Fd, path: Option<&Fd>) -> Int with Sys {
+    match sys_run(op_openat(dir, b"many/p", OPEN_READ, 0)) {
+        Ok(f) => {
+            let r = crowded(dir, path);
+            let _ = sys_run(op_close(f));
+            r
+        },
+        Err(_) => match path {
+            Some(path) => made(sys_run(op_find_program(path, b"p"))),
+            None => made(sys_run(op_search_path())),
+        },
+    }
+}
+
+fn main() with Stdout, Sys {
+    match sys_run(op_cwd()) {
+        Ok(dir) => {
+            runs(&dir);
+            let _ = sys_run(op_close(dir));
+        },
+        Err(e) => println(f"the working directory: {e}"),
+    }
+}
+
+fn runs(dir: &Fd) with Stdout, Sys {
+    println(f"set: {setenv("PATH", "/nowhere", 1)}");
+    println(f"no search path: {crowded(dir, None)}");
+    match sys_run(op_search_path()) {
+        Ok(path) => {
+            println(f"found: {made(sys_run(op_find_program(&path, b"p")))}");
+            println(f"no look-up: {crowded(dir, Some(&path))}");
+            println(f"found: {made(sys_run(op_find_program(&path, b"p")))}");
+            let _ = sys_run(op_close(path));
+        },
+        Err(e) => println(f"the search path: {e}"),
+    }
+}

@@ -108,9 +108,7 @@ fn attrs(p: &mut Parser, on: Bearer) -> BitSet<Word> with Parsing {
     while p.at_attr() {
         let start = p.span();
         let w = p.word_at(2);
-        let taken = (w, on) is (Word::Inline | Word::Cold | Word::Builtin, _)
-            | (Word::Test | Word::OnAbort | Word::ThreadLocal, Bearer::Item);
-        if !taken { attr_refused(p, w, on) };
+        if !w.is_attribute(on is Bearer::Member) { attr_refused(p, w, on) };
         if !seen.insert(w) && !(w is Word::Inline | Word::Cold) {
             p.bump();
             p.bump();
@@ -158,7 +156,7 @@ fn item(p: &mut Parser) -> Kind with Parsing {
     let found = attrs(p, Bearer::Item);
     let public = p.eat_kw(Word::Pub);
     fn_marks(p);
-    if found.contains(Word::OnAbort) && !p.is_kw(Word::Struct) {
+    if found.contains(Word::OnAbort) && !Word::OnAbort.goes_before(p.word()) {
         p.fail_str("`#[on_abort = …]` applies only to struct declarations")
     };
     let storage = p.is_kw(Word::Static) || p.is_kw(Word::Extern) && p.word_at(1) == Word::Static;
@@ -522,7 +520,8 @@ fn type_attrs(p: &mut Parser, what: Word) with Parsing {
                 has_destr = true;
                 twice
             },
-            Word::Fix | Word::Affine | Word::Copy => !seen.insert(w),
+            // Those with more after them are read above.
+            _ if w.is_kind_of(what) && !(w is Word::Align | Word::Unsafe) => !seen.insert(w),
             _ => {
                 let m = String::from_fmt(f"unknown {what.text()} attribute `{p.text(at)}`");
                 p.fail_at(at, m)
@@ -839,13 +838,8 @@ fn handler_attr(p: &mut Parser, seen: &BitSet<Word>) -> Word with Parsing {
     let n = p.open(Kind::HandlerAttr);
     let w = p.word();
     let at = p.ident();
-    match w {
-        Word::Shared | Word::Strict | Word::Cross | Word::Fix | Word::Destruct => (),
-        Word::Link | Word::Model => (),
-        _ => {
-            let m = String::from_fmt(f"unknown handler attribute `{p.text(at)}`");
-            p.fail_at(at, m)
-        },
+    if !w.is_kind_of(Word::Handler) {
+        p.fail_at(at, String::from_fmt(f"unknown handler attribute `{p.text(at)}`"))
     };
     if seen.contains(w) {
         p.fail_at(at, String::from_fmt(f"duplicate handler attribute `{w.text()}`"))

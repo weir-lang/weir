@@ -1,6 +1,7 @@
 // The attributes that may be written after a `#[` (docs/surface.md §3), by what stands around it
 // and after it: the text there is most often not finished.
 use std::buf::{Buf};
+use std::id::{Id};
 use std::string::{String, joined};
 use std::test::{assert_eq};
 use lsp::answer::{Completion, CompletionKind};
@@ -8,6 +9,7 @@ use lsp::source::{Source};
 use surface::token::{Ident, Kw, Sym};
 use surface::tree;
 use surface::tree::{Tree};
+use surface::word::{Word, word_of};
 
 // What an attribute goes before, as far as the text says.
 enum Site: copy {
@@ -19,11 +21,71 @@ enum Site: copy {
     Nothing,
 }
 
-const HINTS: [(Str, Str); 3] = [
-    ("inline", "hint: inline its calls where the optimiser finds it worth it"),
-    ("inline(always)", "hint: inline every call"),
-    ("inline(never)", "hint: inline no call"),
+// What an attribute is: how it is written, what it says in a word, and all of it.
+struct Attribute: copy {
+    word: Word,
+    form: Str,
+    brief: Str,
+    says: Str,
+}
+
+const ATTRIBUTES: [Attribute; 8] = [
+    Attribute {
+        word: Test,
+        form: "test",
+        brief: "a test, which `weir test` runs",
+        says: "A test: `weir test` runs it, and it fails where it panics. It takes nothing, gives nothing and is not `pub`.",
+    },
+    Attribute {
+        word: Inline,
+        form: "inline",
+        brief: "hint: inline its calls where the optimiser finds it worth it",
+        says: "A hint: `weir build` inlines its calls where the optimiser finds it worth it, a little more readily than without.",
+    },
+    Attribute {
+        word: Inline,
+        form: "inline(always)",
+        brief: "hint: inline every call",
+        says: "A hint: `weir build` inlines every call of it.",
+    },
+    Attribute {
+        word: Inline,
+        form: "inline(never)",
+        brief: "hint: inline no call",
+        says: "A hint: `weir build` inlines no call of it.",
+    },
+    Attribute {
+        word: Cold,
+        form: "cold",
+        brief: "hint: it is seldom called",
+        says: "A hint: it is seldom called, as what reports a failed check is. `weir build` inlines no call of it, and lays the code around one out for the branch that does not call it.",
+    },
+    Attribute {
+        word: OnAbort,
+        form: "on_abort = ",
+        brief: "a linear struct's abort consumer",
+        says: "The function that consumes a value of this `linear` struct where an abort, a panic or a cancellation leaves the code that holds it.",
+    },
+    Attribute {
+        word: ThreadLocal,
+        form: "thread_local",
+        brief: "storage each thread has its own of",
+        says: "Each thread has a `static` of its own, which starts as zeros, where one without it is the whole process's.",
+    },
+    Attribute {
+        word: Builtin,
+        form: "builtin",
+        brief: "a compiler built-in's declaration (std)",
+        says: "The compiler implements what this declares. Only std's modules write it.",
+    },
 ];
+
+// What hover shows of the attribute `text`, `#[…]`.
+pub fn about(text: &[u8]) -> Option<String> with Alloc {
+    let inside = text.strip_prefix(b"#[")?.strip_suffix(b"]")?.trim();
+    let a = ATTRIBUTES.iter().rfind(|a| inside.starts_with(a.form.as_bytes().trim()))?;
+    Some(String::from_fmt(f"```weir\n{text}\n```\n\n{a.says}"))
+}
 
 // Those that may be written at byte `at`, in a file of std where `std`: of the kinds the item or the
 // member that follows takes, and none that it has already.
@@ -81,40 +143,38 @@ pub fn attributes(tree: &Tree, src: &[u8], at: u32, std: Bool) -> Buf<Completion
             while k < code.len() && !(word(k) is b"{" | b";") { k += 1 };
             word(k) == b";"
         };
+    // Of a word that starts no item, what follows is not written yet.
     let any = !is_keyword(&next);
-    let is = |w: &[u8]| any || next.as_bytes() == w;
+    let item = word_of(&next);
     let out: Buf<Completion> = Buf::new();
-    let add = |name: Str, detail: Str| {
-        let (kind, _) = name.as_bytes().split_once(b'(') ?? (name.as_bytes(), b"");
-        let (kind, _) = kind.split_once(b' ') ?? (kind, b"");
-        if !written.iter().any(|w| w.as_bytes() == kind) {
+    for a in &ATTRIBUTES {
+        // One hint is all it takes.
+        let is_hint = a.word is Inline | Cold;
+        let has = written.iter().any(
+            |w| w.as_bytes() == a.word.text().as_bytes()
+                || is_hint && w.as_bytes() is b"inline" | b"cold",
+        );
+        if has { continue };
+        let member = site is ImplMember | TraitMember | Clause;
+        let is = match site {
+            Nothing => false,
+            // Std alone declares what the compiler implements, and no trait's member or clause.
+            _ if a.word is Builtin && (!std || site is TraitMember | Clause) => false,
+            _ => a.word.is_attribute(member)
+                && !asked
+                && (any
+                    || a.word.goes_before(if member { Word::Fn } else { item })
+                        && (!member || item is Word::Fn)),
+        };
+        if is {
             out.push(Completion {
-                label: String::from_str(name),
+                label: String::from_str(a.form),
                 kind: CompletionKind::Keyword,
-                detail: String::from_str(detail),
+                detail: String::from_str(a.brief),
                 sort_text: String::new(),
                 additional_text_edits: None,
             })
         }
-    };
-    let built_in = "a compiler built-in's declaration (std)";
-    match site {
-        Item => {
-            if is(b"fn") {
-                add("test", "a test, which `weir test` runs");
-                for (name, detail) in &HINTS { add(*name, *detail) }
-            };
-            if is(b"struct") { add("on_abort = ", "a linear struct's abort consumer") };
-            if is(b"static") { add("thread_local", "storage each thread has its own of") };
-            if std && (is(b"fn") || is(b"type") || is(b"effect") || is(b"handler")) {
-                add("builtin", built_in)
-            }
-        },
-        ImplMember | TraitMember | Clause if is(b"fn") => {
-            if !asked { for (name, detail) in &HINTS { add(*name, *detail) } };
-            if std && site is ImplMember { add("builtin", built_in) }
-        },
-        _ => (),
     };
     out
 }
@@ -174,16 +234,15 @@ fn offered(src: &[u8], std: Bool) -> String with Alloc, Panic {
     let text: Buf<u8> = Buf::from_slice(&src[..at]);
     text.extend_from_slice(&src[at + 1..]);
     let s = Source::read(&text);
-    let names: Buf<String> = Buf::new();
-    for c in &attributes(&s.tree, &text, u32::try_from(at) ?? 0, std) {
-        names.push(c.label.clone())
-    };
+    let names: Buf<String> = attributes(&s.tree, &text, u32::try_from(at) ?? 0, std).iter().map(
+        |c| c.label.clone(),
+    ).collect_exact();
     String::from_fmt(f"{joined(&names, ", ")}")
 }
 
 #[test]
 fn an_attribute_is_one_its_item_takes() with Alloc, Panic {
-    let hints = b"inline, inline(always), inline(never)";
+    let hints = b"inline, inline(always), inline(never), cold";
     assert_eq(offered(b"#[|]\nstruct S {}\n", false).as_bytes(), b"on_abort = ");
     assert_eq(offered(b"#[inline]\n#[|]\nfn f() {}\n", false).as_bytes(), b"test");
     assert_eq(offered(b"#[t|]\n#[test]\npub fn f() {}\n", false).as_bytes(), hints);
@@ -191,4 +250,53 @@ fn an_attribute_is_one_its_item_takes() with Alloc, Panic {
     assert_eq(offered(b"trait S {\n    #[|]\n    fn f();\n}\n", false).as_bytes(), b"");
     assert_eq(offered(b"fn f() {\n    #[|\n}\n", false).as_bytes(), b"");
     assert_eq(offered(b"#[|]\npub type T;\n", true).as_bytes(), b"builtin")
+}
+
+// Every word the parser takes in a `#[…]` has its line here, and what is offered before an item is
+// what the parser takes there: a new attribute without one fails this.
+#[test]
+fn every_attribute_the_parser_takes_is_offered() with Alloc, Panic {
+    let n = 0usize;
+    while let Some(w) = Word::of(n) {
+        n += 1;
+        let is = w.is_attribute(false) || w.is_attribute(true);
+        assert_eq((w.text(), ATTRIBUTES.iter().any(|a| a.word == w)), (w.text(), is))
+    };
+    let items = [
+        "fn f() {}",
+        "struct S: linear { x: Int }",
+        "static N: Int;",
+        "export \"C\" fn f() {}",
+        "effect E {}",
+        "const N: Int = 1;",
+    ];
+    for item in &items {
+        let text = String::from_fmt(f"#[|]\n{*item}\n");
+        let names = offered(text.as_bytes(), false);
+        for a in &ATTRIBUTES {
+            // What `on_abort` names is not written yet.
+            let form = a.form.as_bytes();
+            let end = if form.ends_with(b" ") { "f" } else { "" };
+            let whole = String::from_fmt(f"#[{form}{end}]\n{*item}\n");
+            let takes = Source::read(whole.as_bytes()).faults.is_empty();
+            let is = names.as_bytes().split_str(b", ").any(|x| x == form);
+            // The parser leaves it to the elaborator what a hint or a test goes before.
+            if is { assert_eq((whole.clone(), takes), (whole, true)) }
+        }
+    };
+    assert_eq(offered(b"#[|]\nstatic N: Int;\n", false).as_bytes(), b"thread_local");
+    assert_eq(
+        offered(b"#[|]\nexport \"C\" fn f() {}\n", false).as_bytes(),
+        b"inline, inline(always), inline(never), cold",
+    )
+}
+
+#[test]
+fn an_attribute_says_what_it_does() with Alloc, Panic {
+    for a in &ATTRIBUTES {
+        let end = if a.form.as_bytes().ends_with(b" ") { "f" } else { "" };
+        let said = about(String::from_fmt(f"#[{a.form}{end}]").as_bytes()).expect("an attribute");
+        assert_eq((a.form, said.as_bytes().ends_with(a.says.as_bytes())), (a.form, true))
+    };
+    assert_eq(about(b"#[what]"), None)
 }
