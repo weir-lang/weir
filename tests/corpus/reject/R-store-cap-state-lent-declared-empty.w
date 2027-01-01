@@ -1,8 +1,6 @@
-// corpus.md §5.K R-store-cap-state-lent-declared-empty ❌ R-Escape, R-Loan: `peek` declares `-> &{} Int` and returns `S`'s field, a borrow of main's `w`; `f` stores it where `E` lends (`r`), and `w` ends before `*r`.
-// An op whose declared result borrows only what its handler's fields borrow still lends: its referents count (`lent_referents`, R-Store clause 15; decisions 15464, 15466).
-//~ ERROR R-Escape @18
-//~ ERROR R-Escape @19
-//~ ERROR R-Loan @18
+// corpus.md §5.K R-store-cap-state-lent-declared-empty ❌ R-Escape: `peek` declares `-> &{} Int` and returns `S`'s field, a borrow of main's `w`; `f` stores it where `E` lends (`r`), and `w` ends before `*r`.
+// An op whose declared result borrows only what its handler's fields borrow still lends: its referents count (`lent_referents`, R-Store clause 15; decisions 15464, 15466), and none of its state (decision 17370).
+//~ ERROR R-Escape @16
 //~ UNCHECKED violation borrow-liveness
 // --- shared setup ---
 effect Rd { tail op peek() -> &{} Int; }

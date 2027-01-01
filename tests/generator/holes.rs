@@ -465,6 +465,7 @@ holes! { |o, d|
     getter_past_row 30 [Loan] (o);
     element_leads_on 30 [Loan] (o);
     lock_payload_mut 30 [Loan] (o);
+    handed_past_range 30 [Loan] (o);
     told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
@@ -18262,17 +18263,19 @@ impl<S: Source> Gen<S> {
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
-    /// Decisions 17137 to 17139 (R-Store clause 9, W-ClosureBorrow clause 9, R-Loan clause 15): a
+    /// Decisions 17137 to 17139 and 17370 (R-Store clauses 9 and 15, W-ClosureBorrow clause 9,
+    /// R-Loan clause 15): a
     /// callee stores in one `&mut` of an element what lies past an `Rc` of an `&mut` beside it,
     /// or answers a type parameter's value out of a mutex, or a `destroy` enters an allocator
-    /// that writes through an `&mut` a shared borrow beside it ended; the storage is written and
+    /// that writes through an `&mut` a shared borrow beside it ended, or a callee stores what one
+    /// capability lends in the mutex another lends, borrowed out of an array; the storage is written and
     /// the borrow of it read: R-Loan; unchecked, frozen-referent. The twin, one draw in three,
     /// lends `t`, which nothing writes: accepted, quiet.
     fn told_past(&mut self, out: &mut Vec<String>) {
         let [p, f, name] = ["TpP", "tp_f", "told_past"].map(|n| self.fresh(n));
         let from = if self.rng.below(3) == 0 { "t" } else { "n" };
-        let shape = self.rng.below(3);
-        let lock = shape == 2;
+        let shape = self.rng.below(4);
+        let lock = shape >= 2;
         let Some(cap) = self.root_cap(if lock { CapK::Lock } else { CapK::Alloc }) else {
             return;
         };
@@ -18296,6 +18299,14 @@ impl<S: Source> Gen<S> {
                     )
                 },
             ),
+            3 => (
+                format!(
+                    "effect {p}G {{ tail op cell() -> &Mutex[Option<&Int>]; }}\nhandler {p}Gh(m: &Mutex[Option<&Int>]) for {p}G {{ tail cell() {{ self.m }} }}\neffect {p}L {{ tail op lend() -> &Int; }}\nhandler {p}Lh(v: &Int) for {p}L {{ tail lend() {{ self.v }} }}\nfn {f}p[k: Lock](m: &Mutex[Option<&Int>], v: &Int) -> Unit {{ k.with_lock(m, |o: &mut Option<&Int>| -> Unit {{ *o = Some<&Int>(v); }}) }}\nfn {f}[g: {p}G, l: {p}L, k: Lock]() -> Unit {{ {f}p[k](g.cell(), l.lend()) }}"
+                ),
+                format!(
+                    "let m = mutex<Option<&Int>>(None<&Int>()); let a = [&m]; let q = array_ref(&a, 0usize); with g = {p}Gh(&**q) {{ with l = {p}Lh(&{from}) {{ {f}[g, l, k]() }} }}; n = 22; k.with_lock(&m, |o: &mut Option<&Int>| -> Int {{ match *o {{ Some(x) => *x, None => 0 }} }})"
+                ),
+            ),
             _ => (
                 format!(
                     "fn {f}t<T>(q: &mut Option<T>) -> Option<T> {{ replace(&mut *q, None<T>()) }}\nfn {f}<T: drops {{}}>[k: Lock](x: T) -> Option<T> {{ let m = mutex<Option<T>>(Some<T>(x)); let y = k.with_lock(&m, |q: &mut Option<T>| -> Option<T> {{ {f}t<T>(&mut *q) }}); destroy m; y }}"
@@ -18311,6 +18322,61 @@ impl<S: Source> Gen<S> {
             "fn {name}[k: {kind}]() -> Int {{ let c = 1; let n = 2; let t = 3; {body} }}"
         ));
         let call = Val::int(format!("{name}[{cap}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17374 (R-Loan *Handing*): what an element's `&mut` points to is handed to one call
+    /// twice, or written beside a read of it, the borrow of that element held in a struct, in two
+    /// or in a box: R-Loan; unchecked, noalias.
+    /// The twin, one draw in three, hands what the `&mut` of another array's element points to:
+    /// accepted, quiet.
+    fn handed_past_range(&mut self, out: &mut Vec<String>) {
+        let (Some(al), Some(pn)) = (self.root_cap(CapK::Alloc), self.root_cap(CapK::Panic)) else {
+            return;
+        };
+        let [s, f, name] = ["HrS", "hr_f", "handed_past_range"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let holders = [
+            (
+                format!("{s}<{s}<&mut &mut Int>> {{ t: {s}<&mut &mut Int> {{ t: E }} }}"),
+                "**W.t.t",
+            ),
+            (format!("{s}<&mut &mut Int> {{ t: E }}"), "**W.t"),
+            ("new[k] (E)".to_string(), "***W"),
+        ];
+        let at = self.rng.below(3);
+        let (made, past) = &holders[at];
+        let hold = |w: &str, a: &str| {
+            let el = format!("slice_ref_mut_checked<&mut Int>[p](&mut *{a}y, 0usize)");
+            format!(
+                "let {a}y = slice_sub_mut_checked<&mut Int>[p](array_view_mut(&mut {a}), 0usize, 1usize); let {w} = {}; ",
+                made.replace('E', &el)
+            )
+        };
+        let (first, second) = (
+            past.replace('W', "w"),
+            past.replace('W', if twin { "u" } else { "w" }),
+        );
+        let end = if at == 2 {
+            "destroy w; destroy u; "
+        } else {
+            ""
+        };
+        let (row, caps) = match at {
+            2 => ("k: Alloc, ", format!("{al}, ")),
+            _ => ("", String::new()),
+        };
+        self.items
+            .push(format!("struct {s}<T: forget>: forget {{ t: T }}"));
+        self.items.push(format!(
+            "fn {f}(x: &mut Int, y: &mut Int) -> Int {{ *x = 3; *y = 5; *x }}"
+        ));
+        self.items.push(format!(
+            "fn {name}[{row}p: Panic]() -> Int {{ let n = 1; let m = 2; let a = [&mut n]; let b = [&mut m]; {}{}let r = {f}(&mut {first}, &mut {second}); {end}r }}",
+            hold("w", "a"),
+            hold("u", "b"),
+        ));
+        let call = Val::int(format!("{name}[{caps}{pn}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

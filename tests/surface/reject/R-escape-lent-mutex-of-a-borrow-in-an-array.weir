@@ -1,0 +1,46 @@
+// surface-only R-escape-lent-mutex-of-a-borrow-in-an-array ❌ R-Store clause 15: a callee stores what one capability lends in the mutex another lends, whose handler was handed a borrow read out of an array: a shared borrow of a mutex freezes nothing of it (decision 17370)
+//~ ERROR R-Escape @39
+//~ ERROR R-Loan @39
+//~ ERROR R-Escape @42
+//~ UNCHECKED violation object-liveness
+effect Lend {
+    fn peek() -> &Int;
+}
+
+handler Own(k: Int) for Lend {
+    fn peek() {
+        &self.k
+    }
+}
+
+effect Cell {
+    fn cell() -> &Mutex<Option<&Int>>;
+}
+
+handler Of(m: &Mutex<Option<&Int>>) for Cell {
+    fn cell() {
+        self.m
+    }
+}
+
+fn put(m: &Mutex<Option<&Int>>, v: &Int) with Lock {
+    m.with_lock(|o| { *o = Some(v) })
+}
+
+fn both() with Lend, Cell, Lock {
+    put(cell(), peek())
+}
+
+fn main() -> Int with Lock {
+    let m: Mutex<Option<&Int>> = mutex(None);
+    let a = [&m];
+    with Of(a[0]) {
+        with Own(4) {
+            both()
+        }
+    };
+    m.with_lock(|o| match *o {
+        Some(p) => *p,
+        None => 0,
+    })
+}
