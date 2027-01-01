@@ -1,0 +1,55 @@
+# explore: a worker whose tasks all wait completes what can while another task runs, but no timer
+-- file signal.weir
+// The second worker finds none ready beside the task that counts: the signal is there, so the task that
+// waits for it may run between any two of the counter's steps (docs/core.md §4 *device*).
+use std::net::{Evented};
+use std::signal::{InTasks, signals};
+use std::task::{Scope};
+
+fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
+    let (step, seen) = (atomic(0), atomic(-1));
+    with Evented(slots(), 2, atomic(false)) {
+        let s = signals(&[Interrupt]).expect("signals");
+        with Scope(open());
+        fork(|| for i in 1..3 { step.store(i, SeqCst) });
+        fork(|| {
+            with InTasks;
+            if s.next(None).is_ok() { seen.store(step.load(SeqCst), SeqCst) }
+        });
+        fork(|| {
+            with InTasks;
+            let _ = s.raise(Interrupt);
+        });
+    };
+    seen.load(SeqCst)
+}
+-- run weir explore --preemptions 1 signal.weir
+-- out
+paths: 47 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 44 paths
+  value 1: 1 paths
+  value 0: 2 paths
+-- file timer.weir
+// A timer's deadline passes only when no task can run, so this one always ends last, where on a machine
+// whose counter takes longer it may end first.
+use std::net::{Evented};
+use std::task::{Scope};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let (step, seen) = (atomic(0), atomic(-1));
+    with net = Evented(slots(), 2, atomic(false)) {
+        with Scope(open());
+        fork(|| for i in 1..3 { step.store(i, SeqCst) });
+        fork(|| {
+            net.sleep(5);
+            seen.store(step.load(SeqCst), SeqCst)
+        });
+    };
+    seen.load(SeqCst)
+}
+-- run weir explore --preemptions 1 timer.weir
+-- out
+paths: 31 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 31 paths

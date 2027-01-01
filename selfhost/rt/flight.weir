@@ -17,7 +17,7 @@ use rt::op::{is_file};
 use rt::label::{label_of};
 use rt::shard::{QUIET, my_shard, notify, notify_quiet, ready};
 use rt::slots::{BATCH, Completion, DONE, Finished, Frame, INFLIGHT, JOIN, LOCK, NEXT, Pending};
-use rt::slots::{REAP, RUN_IN, RunIn, SLEEP, Sleep, Slot, Table, Tag, Waiter, done_at};
+use rt::slots::{REAP, RUN_IN, RunIn, SLEEP, Shard, Sleep, Slot, TURN, Table, Tag, Waiter, done_at};
 use rt::slots::{mine, my_waiter, own_cqes, own_finished, own_val, pend_at, shared, slot};
 use rt::sys::{At};
 use rt::wait::{all_waiters, enter, leave, may_look, tell_change, unlocked, wake_waiter};
@@ -136,7 +136,13 @@ fn is_word_let_go(word: usize) -> Bool {
 // Whether what `w` waits for holds. Under the runtime's lock.
 pub fn is_over(w: &Waiter) -> Bool with Host {
     match w.kind {
-        NEXT => may_look(w),
+        // On the simulated device any that waits goes on to complete what it can (`land_listed`).
+        NEXT => may_look(w)
+            || !is_real()
+                && {
+                    let s: At<Shard> = At(w.of);
+                    listed(s.get().table).any(|(_, s)| lands(s))
+                },
         LOCK => is_word_let_go(w.of),
         JOIN => {
             let done: At<i64> = At(w.of);
@@ -238,9 +244,9 @@ pub fn list(t: At<Table>, i: usize) {
     if table.last == 0 {
         table.first.store(i +% 1, Relaxed)
     } else {
-        slot(t, table.last -% 1).get().next = i +% 1
+        slot(t, usize::from(table.last -% 1)).get().next = i +% 1
     };
-    table.last = i +% 1;
+    table.last = (i +% 1).wrap();
     timed().of = 0
 }
 
@@ -254,7 +260,7 @@ fn unlist(t: At<Table>, before: Option<usize>, i: usize) {
         },
         None => table.first.store(next, Relaxed),
     };
-    if table.last == i +% 1 { table.last = before.map(|b| b +% 1) ?? 0 };
+    if usize::from(table.last) == i +% 1 { table.last = (before.map(|b| b +% 1) ?? 0).wrap() };
     timed().of = 0
 }
 
@@ -312,6 +318,13 @@ fn completes(s: At<Slot>, wake: i64) -> Bool with Host {
         Some(d) => wake < 0 || d <= wake,
         None => sim_enabled(pend_at(s)),
     }
+}
+
+// Whether op `s` of the simulated device completes with no time passing, as the device and not the
+// program has it: no timer, unless its cancel was asked for.
+fn lands(s: At<Slot>) -> Bool with Host {
+    s.get().loopback.load(Relaxed) == 0
+        && (is_asked(s.get()) || due(s).is_none() && sim_enabled(pend_at(s)))
 }
 
 fn is_any_ready(t: At<Table>) -> Bool with Host {
@@ -410,18 +423,31 @@ pub fn take_loopback(t: At<Table>, n: i64, timed: Bool) -> Option<usize> with Ho
     None
 }
 
+// Who has the device complete an op: a `slot_reap`, the simulated device's own turn, or a `slot_next`
+// that found none ready.
+enum By: forget copy {
+    Reap,
+    Turn,
+    Next,
+}
+
 // Takes off the list the op that completes now and is first in the device's order: what is due now,
-// then the simulated timers by deadline, and among equals as they were submitted. At the simulated
-// device's own turn (`turn`) one of the loopback network waits for the program, and a timer for the
-// clock to be at its deadline, whichever sleep comes first.
-fn take_first(t: At<Table>, turn: Bool) -> Option<usize> with Host {
+// then the simulated timers by deadline, and among equals as they were submitted. At a turn one of the
+// loopback network waits for the program, and a timer for the clock to be at its deadline, whichever
+// sleep comes first; in a `slot_next` every timer waits.
+fn take_first(t: At<Table>, by: By) -> Option<usize> with Host {
     if t.get().first.load(Relaxed) == 0 { return None };
     let best: Option<(Option<usize>, usize)> = None;
     let best_due = 0i64;
     let before: Option<usize> = None;
-    let wake = if turn { -1 } else { next_sleep() };
+    let wake = if by is By::Reap { next_sleep() } else { -1 };
     for (i, s) in listed(t) {
-        if !(turn && is_early(s)) && completes(s, wake) {
+        let early = match by {
+            Reap => false,
+            Turn => is_early(s),
+            Next => !lands(s),
+        };
+        if !early && completes(s, wake) {
             let at = if is_simulated(s.get()) { due(s) ?? -1 } else { -1 };
             if best.is_none() || at < best_due {
                 best = Some((before, i));
@@ -451,13 +477,25 @@ const TURN_NS: i64 = 61_000;
 pub fn complete_due() with Working {
     sim_clock_to(sim_deadline(TURN_NS));
     for t in &shared().tables {
-        while let Some(i) = take_first(*t, true) { complete(*t, i, How::Device) }
+        while let Some(i) = take_first(*t, By::Turn) { complete(*t, i, How::Device) }
     }
+}
+
+// A thread found none ready beside a task that runs: the simulated device completes every op of `t`
+// that lands, one after another (docs/core.md §4 *device*), as a real one's worker is pumped before
+// its thread lies down. Whether there was one. Under the runtime's lock.
+pub fn land_listed(t: At<Table>) -> Bool with Working {
+    let any = false;
+    while let Some(i) = take_first(t, By::Next) {
+        complete(t, i, How::Device);
+        any = true
+    };
+    any
 }
 
 // Completes the first op listed that completes now. Whether there was one.
 pub fn reap_listed(t: At<Table>) -> Bool with Working {
-    let Some(i) = take_first(t, false) else { return false };
+    let Some(i) = take_first(t, By::Reap) else { return false };
     if is_simulated(slot(t, i).get()) {
         complete(t, i, How::Device)
     } else {
@@ -467,9 +505,10 @@ pub fn reap_listed(t: At<Table>) -> Bool with Working {
     true
 }
 
-// A reaper waits for `reaped` to move, whoever completed the op.
+// A reaper waits for `reaped` to move, whoever completed the op; on the simulated device one in
+// `slot_next` completes it too.
 pub fn wake_reapers() with Futex, Host {
-    if 0 < shared().reapers.load(SeqCst) { wake_all() }
+    if !is_real() || 0 < shared().reapers.load(SeqCst) { wake_all() }
 }
 
 // ── The simulated device's ──
@@ -494,6 +533,11 @@ pub fn complete(t: At<Table>, i: usize, how: How) with Working {
     let s = at.get();
     let op = s.pend.op;
     let loopback = s.loopback.load(Relaxed) != 0;
+    if !loopback {
+        let table = t.get();
+        let ends = due(at).is_some() && !is_asked(s);
+        table.timers = if ends { TURN.min(table.timers +% 1) } else { 0 }
+    };
     t.get().inflight.fetch_sub(1, SeqCst);
     // The child it waits for does something before its deadline: that is now.
     let comes = sim_comes(pend_at(at));
