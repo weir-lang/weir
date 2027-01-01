@@ -227,6 +227,12 @@ impl Env {
         }
     }
 
+    /// Registers `c`, lifted out of a body of std's file `file` that its declarations lacked.
+    pub fn register_lifted(&mut self, file: FileId, c: &ast::Const) {
+        let core = self.declare_item_name(file, false, &c.name, DeclKind::Const);
+        self.decls.declare_const(core, Ty::Error);
+    }
+
     /// S-Builtin (surface.md §3 "Built-in declarations"): a `#[builtin]` item is std's, and
     /// declares a built-in function of its own arity, or a built-in or prelude type, effect or
     /// handler. A function is an item of its module, which a call resolving to it calls.
