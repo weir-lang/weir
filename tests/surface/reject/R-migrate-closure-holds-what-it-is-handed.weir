@@ -1,0 +1,64 @@
+// surface-only R-migrate-closure-holds-what-it-is-handed ❌ R-Migrate clause 6: a closure handed on moves the task, by a handler it installs, while it holds a borrow it is handed of what an `Rc` holds: by a function, by a generic one and by a clause (decision 17375)
+//~ ERROR R-Migrate @52
+//~ ERROR R-Migrate @56
+//~ ERROR R-Migrate @61
+//~ UNCHECKED violation migration
+use std::sched::{migrate};
+
+handler Hop: shared strict for Io {
+    once fn readable() cont k {
+        migrate();
+        resume k(())
+    }
+}
+
+effect Ask default migrates {
+    fn ask(x: &Int) -> Int;
+}
+
+handler Inside: shared for Ask {
+    fn ask(x) {
+        with Hop;
+        readable();
+        *x
+    }
+}
+
+fn lend(x: &Int, f: fn(&Int) -> Int) -> Int {
+    f(x)
+}
+
+fn give<T>(x: T, f: fn(&T) -> Int) -> Int {
+    f(&x)
+}
+
+effect Run {
+    fn run(x: &Int, f: fn(&Int) -> Int) -> Int;
+}
+
+handler Runs for Run {
+    fn run(x, f) {
+        f(x)
+    }
+}
+
+fn moved(x: &Int) -> Int {
+    with Inside;
+    ask(x)
+}
+
+fn main() -> Int with Alloc {
+    let r = rc(1);
+    let a = lend(&*r, |x| {
+        with Inside;
+        ask(x)
+    });
+    let b = give(&*r, |x| {
+        with Inside;
+        ask(*x)
+    });
+    let c = with Runs {
+        run(&*r, |x| moved(x))
+    };
+    a +% b +% c
+}

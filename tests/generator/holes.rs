@@ -468,6 +468,7 @@ holes! { |o, d|
     handed_past_range 30 [Loan] (o);
     closure_beside_view 30 [Loan] (o);
     payload_past_view 30 [Loan] (o);
+    closure_moves_handed 40 [Migrate] (o);
     told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
@@ -18324,6 +18325,64 @@ impl<S: Source> Gen<S> {
             "fn {name}[k: {kind}]() -> Int {{ let c = 1; let n = 2; let t = 3; {body} }}"
         ));
         let call = Val::int(format!("{name}[{cap}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17375 (R-Migrate clause 6): a closure handed to a function, a generic one or an
+    /// op moves the task by a handler it installs while it holds what it is handed, a borrow of
+    /// what an `Rc` holds: R-Migrate; unchecked, migration. The twins, one draw in three, hand
+    /// it a borrow of a local `Int`, or have it read that first and move with a copy: accepted,
+    /// quiet.
+    fn closure_moves_handed(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.root_cap(CapK::Alloc) else {
+            return;
+        };
+        let [e, h, f, name] = ["CmE", "CmH", "cm_f", "closure_moves_handed"].map(|n| self.fresh(n));
+        let at = self.rng.below(3);
+        // What a clause hands on pins its callback whatever it borrows.
+        let twin = match self.rng.below(6) {
+            0 if at == 2 => 1,
+            t => t,
+        };
+        let from = if twin == 0 { "&n" } else { "&*q" };
+        let x = if at == 1 { "*x" } else { "x" };
+        let body = match twin {
+            1 => format!("let c = *{x}; with h = {h} {{ h.ask(&c) }}"),
+            _ => format!("with h = {h} {{ h.ask({x}) }}"),
+        };
+        self.items
+            .push(format!("effect {e} {{ tail op ask(x: &Int) -> Int; }}"));
+        self.items.push(format!(
+            "handler {h} for {e} shared {{ tail ask(x: &Int) {{ with io = WorkStealing {{ io.readable(); *x }} }} }}"
+        ));
+        let call = match at {
+            0 => {
+                self.items.push(format!(
+                    "fn {f}(x: &Int, f: fn(&Int) -> Int) -> Int {{ f(x) }}"
+                ));
+                format!("{f}({from}, |x: &Int| -> Int {{ {body} }})")
+            }
+            1 => {
+                self.items.push(format!(
+                    "fn {f}<T: forget>(x: T, f: fn(&T) -> Int) -> Int {{ let r = f(&x); destroy x; r }}"
+                ));
+                format!("{f}<&Int>({from}, |x: &&Int| -> Int {{ {body} }})")
+            }
+            _ => {
+                let (g, r) = (self.fresh("CmG"), self.fresh("CmR"));
+                self.items.push(format!(
+                    "effect {g} {{ tail op go(x: &Int, f: fn(&Int) -> Int) -> Int; }}"
+                ));
+                self.items.push(format!(
+                    "handler {r} for {g} shared {{ tail go(x: &Int, f: fn(&Int) -> Int) {{ f(x) }} }}"
+                ));
+                format!("with g = {r} {{ g.go({from}, |x: &Int| -> Int {{ {body} }}) }}")
+            }
+        };
+        self.items.push(format!(
+            "fn {name}[k: Alloc]() -> Int {{ let n = 2; let q = rc[k](1); let v = {call}; destroy q; v +% n }}"
+        ));
+        let call = Val::int(format!("{name}[{al}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

@@ -3935,6 +3935,7 @@ impl<'p> Checker<'p> {
         // the referents of the closure's own parameters: those count as held across a migration
         // point, for the closure's call sites to check (R-Migrate).
         let n_cap = cap.len();
+        let moves_params = inner.held_params(&referents);
         let mut pins = BTreeMap::new();
         for (g, pin) in &inner.pins {
             inner.mark_migrated(pin.nodes.iter().copied().filter(|&n| n >= n_cap), &fixed());
@@ -4014,6 +4015,7 @@ impl<'p> Checker<'p> {
             puts,
             captured_puts,
             holds_params,
+            moves_params,
             cap_param_uids,
             param_backs,
             own_backs,
@@ -4781,7 +4783,7 @@ impl<'p> Checker<'p> {
                 ctx.pin_callbacks([&g], &Pin::giving(got.iter()));
                 Unseen::Callback(&g).run(&mut here);
                 self.unseen_body_writes(ctx, flow, &declared, span);
-                self.pin_handed(ctx, flow, &here.calls, &a.origins, span);
+                self.pin_handed(ctx, flow, &here.calls, (&a.origins, &declared), span);
             }
             (None, None) if boxed => {
                 let call = (callee, &declared[..], span);
@@ -7126,6 +7128,62 @@ impl<'p> Checker<'p> {
                 }
             }
             let mut opaque = None;
+            // Of what it pinned, that which it may hand the closure, whose own frames alone move
+            // by a handler it installs: its own where it says so, an argument but for a `fn`.
+            let (mut handed, mut reached) = (Vec::new(), BTreeSet::new());
+            let mut given = Pin {
+                handed: sum.handed,
+                ..Pin::default()
+            };
+            if sum.handed {
+                handed.clone_from(&pin.why);
+            }
+            for t in &sum.handed_of {
+                let Some((_, ty)) = sub.iter().find(|(n, _)| n == t) else {
+                    continue;
+                };
+                let hands = |what: &str| {
+                    let m = format!(
+                        "`{callee}` hands the callback passed for `{}` values of `{t}`, {what}",
+                        p.name
+                    );
+                    (span, m, fixed())
+                };
+                if !self.portable(ty) {
+                    handed.push(hands(&format!("here `{ty}`, which is not portable")));
+                    match self.portable_but_for(ty) {
+                        Some(of) => given.handed_of.extend(of),
+                        None => given.handed = true,
+                    }
+                }
+                if !self.carries_borrow(ty) {
+                    continue;
+                }
+                // What such a value borrows it has from an argument, or from a capability whose
+                // ops answer one; not from code, which answers no borrow of what it captured
+                // (W-ClosureBorrow).
+                for (i, o) in per_arg.iter().enumerate() {
+                    let code = closures.get(i).is_some_and(Option::is_some)
+                        || matches!(f.params.get(i).map(|p| &p.ty), Some(Ty::Fn(_)));
+                    if code {
+                        continue;
+                    }
+                    self.hand_over(ctx, flow, o, &mut given);
+                    reached.extend(flow.reach(o).iter().copied());
+                    if let Some(d) = self.non_portable_dep(ctx, flow, o) {
+                        handed.push(hands(&format!(
+                            "which may borrow what argument {} does, {}",
+                            i + 1,
+                            ctx.non_portable_storage(d)
+                        )));
+                    }
+                }
+                let asks = |c: &CapParam| c.effect_args.iter().any(|(a, _)| mentions(a, t));
+                if f.caps.iter().any(asks) {
+                    handed.push(hands("which may borrow what a capability supplied holds"));
+                    given.handed = true;
+                }
+            }
             for &i in &sum.holds {
                 let (Some(arg), Some(o)) = (args.get(i), per_arg.get(i)) else {
                     continue;
@@ -7154,7 +7212,7 @@ impl<'p> Checker<'p> {
                         (w, self.portable_cause(ctx, d))
                     }),
                 };
-                pin.why.extend(why.map(|(w, f)| {
+                let why = why.map(|(w, f)| {
                     (
                         span,
                         format!(
@@ -7163,8 +7221,15 @@ impl<'p> Checker<'p> {
                         ),
                         f,
                     )
-                }));
-                pin.nodes.extend(flow.reach(o));
+                });
+                let nodes = flow.reach(o);
+                if !matches!(f.params.get(i).map(|p| &p.ty), Some(Ty::Fn(_))) {
+                    handed.extend(why.clone());
+                    self.hand_over(ctx, flow, o, &mut given);
+                    reached.extend(nodes.iter().copied());
+                }
+                pin.why.extend(why);
+                pin.nodes.extend(nodes);
             }
             if let Some(c) = c {
                 let who = || format!("the callback passed for `{}` of `{callee}`", p.name);
@@ -7181,18 +7246,25 @@ impl<'p> Checker<'p> {
                         vec![why],
                     );
                 }
-                // The closure may move the task while the callee holds what it pinned.
-                if c.eff.migrates() {
-                    ctx.mark_migrated(pin.nodes.iter().copied(), &c.eff.strict_why());
-                    let why = (pin.why.first().map(|(s, m, _)| (*s, m.clone()))).or_else(|| {
-                        opaque.as_ref().map(|x| {
+                // The closure may move the task while the callee holds what it pinned, or while
+                // its own frames hold what the callee hands it, which is among that.
+                if c.moves_handed() {
+                    let moves = c.moves_handed_why();
+                    let whole = c.eff.migrates();
+                    let (held, nodes) = match whole {
+                        true => (&pin.why, &pin.nodes),
+                        false => (&handed, &reached),
+                    };
+                    let opaque = opaque.as_ref().filter(|_| whole);
+                    ctx.mark_migrated(nodes.iter().copied(), &moves);
+                    let why = (held.first().map(|(s, m, _)| (*s, m.clone()))).or_else(|| {
+                        opaque.map(|x| {
                             (span, format!("`{callee}` holds callback `{x}`, whose captures are unknown here, across its calls of the callback passed for `{}`", p.name))
                         })
                     });
                     // Blame (clause 10): the closure's migration, and the state pinned there.
-                    let mut state: Fact = (pin.why.iter())
-                        .flat_map(|(_, _, f)| cause::held(f))
-                        .collect();
+                    let mut state: Fact =
+                        (held.iter()).flat_map(|(_, _, f)| cause::held(f)).collect();
                     if opaque.is_some() {
                         state.insert(Cause::Fixed);
                     }
@@ -7202,7 +7274,7 @@ impl<'p> Checker<'p> {
                             span,
                             format!("the callback passed for `{}` may move the task to another thread, and `{callee}` holds state there that may not move", p.name),
                             vec![Note { span: at, msg: m, surface: None }],
-                            vec![c.eff.strict_why(), state],
+                            vec![moves, state],
                         );
                     }
                 }
@@ -7210,6 +7282,8 @@ impl<'p> Checker<'p> {
                 here.join_here(c.eff.clone());
                 calls.extend(c.eff.calls.iter().cloned());
             }
+            pin.handed = given.handed;
+            pin.handed_of = given.handed_of;
             self.callback_cleanup(ctx, (&what, p, sum), (c.as_deref(), a), &got, &mut here);
             // Code on the path of an abort out of the closure may move the task: what each of
             // its aborts carries must move with it, and a callback of this code it passes on or
@@ -9031,14 +9105,20 @@ impl<'p> Checker<'p> {
             let why = format!(
                 "the clause of `{cap}.{op}` holds state that may not move to another thread while it runs its callback argument"
             );
-            if inline.migrates() {
+            let moves: Fact = (closures.iter().zip(&decl.params))
+                .filter(|(_, p)| !p.held)
+                .filter_map(|(c, _)| c.as_deref())
+                .filter(|c| c.moves_handed())
+                .flat_map(ClosureSig::moves_handed_why)
+                .collect();
+            if inline.migrates() || !moves.is_empty() {
                 let pins = info.moves(Via::PinsArgs(op.to_string()));
                 self.err_blamed(
                     Rule::Migrate,
                     span,
                     format!("{why}, and the callback argument may move the task"),
                     Vec::new(),
-                    vec![inline.strict_why(), pins],
+                    vec![inline.strict_why().into_iter().chain(moves).collect(), pins],
                 );
             }
             let pin = Pin {
@@ -9892,11 +9972,16 @@ impl<'p> Checker<'p> {
         ctx: &mut Ctx,
         flow: &Flow,
         calls: &VecSet<String>,
-        origins: &[BTreeSet<usize>],
+        (origins, tys): (&[BTreeSet<usize>], &[Ty]),
         span: Span,
     ) {
         let mut pin = Pin::default();
+        // A value of a type parameter's may borrow what this code does not see.
+        for t in tys {
+            pin.handed_of.extend(self.unportable_params(t));
+        }
         for (i, o) in origins.iter().enumerate() {
+            self.hand_over(ctx, flow, o, &mut pin);
             pin.nodes.extend(flow.reach(o));
             if let Some(d) = self.non_portable_dep(ctx, flow, o) {
                 let msg = format!(
