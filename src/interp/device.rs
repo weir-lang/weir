@@ -434,6 +434,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         {
             ready = self.enabled_inflight(t, self.next_wake());
         }
+        let timed = |m: &Self, j: usize| m.takes_time(t, &m.tables[t].view().inflight.get()[j]);
+        if ready.iter().any(|&(_, j)| timed(self, j)) && !self.time_may_pass(t) {
+            ready.retain(|&(_, j)| !timed(self, j));
+        }
         if ready.is_empty() {
             return Ok(None);
         }
@@ -475,6 +479,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// not the program has it: no timer, unless its cancel was requested.
     fn lands(&self, t: Id, e: &InFlight<'p>) -> bool {
         !e.loopback && (self.asked(t, e) || self.ready_at(t, e, None) == Some(None))
+    }
+
+    /// Whether the clock moves as in-flight entry `e` of table `t` completes: a timer's, or a
+    /// wait's at its deadline, whose cancel was not requested. A `Loopback` one's is the program's.
+    pub(super) fn takes_time(&self, t: Id, e: &InFlight<'p>) -> bool {
+        !e.loopback && !self.asked(t, e) && self.deadline_of(t, e).is_some()
     }
 
     /// Whether an entry of table `t` `lands`, so that a thread waiting in its `slot_next` can go
@@ -545,8 +555,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         };
         self.tables.parts_mut(t).timed = None;
         let ends = {
-            let e = &self.tables[t].view().inflight.get()[j];
-            self.deadline_of(t, e).is_some() && !self.asked(t, e)
+            self.takes_time(t, &self.tables[t].view().inflight.get()[j])
         };
         let e = (self.tables.parts_mut(t).inflight.get_mut()).remove(j);
         if !e.loopback {

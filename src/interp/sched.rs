@@ -151,12 +151,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
             SimState::MutexWait(m) => self.mutexes[m].holder.is_none(),
             SimState::Join(g) => self.groups[g].left == 0,
-            // An entry completes now, or a sibling completed the last one: `slot_reap` then
-            // answers 0 rather than waiting on a table nothing can complete (decision 3792).
             SimState::ReapWait(t) => {
-                let inflight = self.tables[t].view().inflight.get();
-                let wake = self.next_wake();
-                inflight.is_empty() || inflight.iter().any(|e| self.ready_at(t, e, wake).is_some())
+                self.reaps_now(t) || self.reaps_timer(t) && !self.others_run(j)
             }
             SimState::DeviceWait(t, ask) => {
                 self.cancelled(t)
@@ -182,7 +178,37 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             && self.next_timer().is_none_or(|d| until <= d)
     }
 
-    /// Whether a thread other than `j` can run that is not sleeping out a deadline: a sleeper
+    /// Whether a thread waiting in `slot_reap` of table `t` can go on whatever the others do: an
+    /// entry completes now, or a sibling completed the last one (`slot_reap` then answers 0 rather
+    /// than waiting on a table nothing can complete, decision 3792). A timer only where the table
+    /// is idle: its tasks go before time passes.
+    fn reaps_now(&self, t: Id) -> bool {
+        let p = self.tables[t].view();
+        let inflight = p.inflight.get();
+        if inflight.is_empty() {
+            return true;
+        }
+        let wake = self.next_wake();
+        let idle = p.ready.is_empty() && p.running_count(self.sims.len()) == 0;
+        (inflight.iter())
+            .any(|e| self.ready_at(t, e, wake).is_some() && (idle || !self.takes_time(t, e)))
+    }
+
+    /// Whether an entry of table `t` completes that `reaps_now` holds back.
+    fn reaps_timer(&self, t: Id) -> bool {
+        let wake = self.next_wake();
+        let inflight = self.tables[t].view().inflight.get();
+        inflight.iter().any(|e| self.ready_at(t, e, wake).is_some())
+    }
+
+    /// Whether the running thread's `slot_reap` of table `t` may complete a timer (§4 *device*):
+    /// the table is idle, or no other thread can go on.
+    pub(super) fn time_may_pass(&self, t: Id) -> bool {
+        let p = self.tables[t].view();
+        p.ready.is_empty() && p.running_count(self.sims.len()) == 0 || !self.others_run(self.cur_sim)
+    }
+
+    /// Whether a thread other than `j` can run that is not waiting for time to pass: a sleeper
     /// whose cancel was requested, or whose op was enabled, can.
     pub(super) fn others_run(&self, j: usize) -> bool {
         let mut idle = None;
@@ -191,6 +217,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 && match self.sims[i].state {
                     SimState::Running => true,
                     SimState::DeviceWait(t, ask) => self.cancelled(t) || self.enabled_on(ask),
+                    SimState::ReapWait(t) => self.reaps_now(t),
                     _ => self.runnable_probe(i, &mut idle),
                 }
         })
