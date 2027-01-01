@@ -146,6 +146,14 @@ pub(super) fn spots_apart(a: &[Spot], b: &[Spot], at: Option<usize>) -> bool {
 }
 
 impl LoanPlace {
+    /// A place at steps no path says, of storage to be named: what is written below it is there
+    /// too.
+    pub(super) fn somewhere() -> LoanPlace {
+        LoanPlace {
+            path: vec![Step::Any],
+            ..LoanPlace::default()
+        }
+    }
     /// Whether no storage holds this place: it is reached through a borrow that has no origins,
     /// a static's (W-Const clause 7).
     pub(super) fn of_static(&self) -> bool {

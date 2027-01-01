@@ -1,7 +1,7 @@
 // corpus.md §5.T A-shape-canon-other-param-receiver ✅ R-ShapeStable clause 12: `K: canon(KRef2<T>)` whose op lends only its receiver leaves `T` closed, so `kid`'s result, borrowing `kk`'s referent, outlives the pushes into `outer` (value 7)
 // `k_ref` declares `-> &{__self} Int` and returns `&__self.z`; no argument naming `T` is lent, as for std's `Iterator<T>` and `Fn(&T)` bounds (decision 13050).
 //~ OUTCOME value 7
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tn: forget { k: Int }
 struct Kz: forget { z: Int }
 effect KRef2<Self_, A> { tail op k_ref(__self: &Self_, a: &A) -> &{__self} Int; }

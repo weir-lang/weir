@@ -834,7 +834,7 @@ trace: evict_1
 A `Buf<T>` is a growable buffer in a region. `buf_push` grows it (it needs an `Alloc`, which frees too), and `buf_get` reads an element. `buf_get` needs `i < v.len`: a dominating `if` supplies that fact, and `first` below declares `requires 0usize < v.len`, which its caller must establish. A `requires` clause is part of the function's signature, and the checker discharges it at every call.
 
 ```w
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get};
 fn fill[a: Alloc](v: &mut Buf<Int>, n: usize) -> Unit {
     let i = 0usize;
     loop {

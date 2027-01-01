@@ -20,7 +20,7 @@ use elab::parts;
 use elab::prog::{Item, Order};
 use elab::reach::{Reached, is_implied};
 use elab::spot::{spot};
-use elab::types::{EffectId, Ty, TyId};
+use elab::types::{EffectId, Ty, TyId, WRONG};
 use place::{NOWHERE, Place, Places};
 use refuse::{Refuse, Refusing};
 use table::{List, Span, rows};
@@ -169,7 +169,7 @@ pub fn ordered(cx: &Cx, r: &Reached) -> Buf<Item> with Alloc, Panic {
         let (p, q) = (a.order, b.order);
         let x = (a.rank, p.item, p.part, p.closure, kind(a.item), made(a.item));
         let y = (b.rank, q.item, q.part, q.closure, kind(b.item), made(b.item));
-        x < y
+        x.cmp(&y)
     });
     declared(cx, &placed)
 }
@@ -399,9 +399,7 @@ fn cap_args(cx: &Cx, n: NodeId, cs: Span<core::Cap>) -> Buf<CapArg> with Alloc, 
 }
 
 fn exprs(cx: &Cx, ns: Span<NodeId>) -> Buf<Expr> with Alloc, Panic, Placing, Refuse {
-    let out: Buf<Expr> = Buf::new();
-    for &n in rows(&cx.core.lists, ns) { out.push(expr(cx, n)) };
-    out
+    rows(&cx.core.lists, ns).iter().map(|&n| expr(cx, n)).collect_exact()
 }
 
 // Arm `a` of the `match` at `n`.
@@ -463,7 +461,13 @@ fn expr(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Placing, Refuse {
 
 fn form(cx: &Cx, n: NodeId) -> Expr with Alloc, Panic, Placing, Refuse {
     match cx.core.get(n) {
-        Node::Unit => Expr::Unit,
+        Node::Unit => {
+            // `Cx::nothing` stands for what a fault told of.
+            if cx.core.ty(n) == WRONG && !cx.broken() {
+                cx.later("an expression whose fault is not told")
+            };
+            Expr::Unit
+        },
         Node::Bool(b) => Expr::Bool(b),
         Node::Int(v, None) => match Int::try_from(v) {
             Some(i) => Expr::Int(i),

@@ -1,0 +1,64 @@
+// Sets built by hand: WHATWG's percent-encode sets (URL Standard §1.3) as the bytes each keeps,
+// every ASCII byte of each against the standard's list of what it escapes, there and back; and a
+// set that keeps a space, which writes it as a space, `+` standing for one only in a form.
+use std::buf::{Buf};
+use std::percent::{AsciiSet, FORM, NOTHING, UNRESERVED};
+use std::test::{assert, assert_eq};
+
+fn encoded(s: AsciiSet, b: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    s.encode(b, &mut out);
+    out
+}
+
+// Whether `s` escapes the controls, the bytes past `~` and those of `escaped`, and no other.
+fn escapes(s: AsciiSet, escaped: &[u8]) with Alloc, Panic {
+    for c in 0..=255u8 {
+        let e = encoded(s, &[c]);
+        let kept = 0x20 <= c <= 0x7e && !escaped.contains(&c);
+        assert_eq(e.len(), if kept { 1 } else { 3 });
+        if kept { assert_eq(e[0], c) };
+        let back: Buf<u8> = Buf::new();
+        assert(s.decode(&e[..], &mut back).is_ok(), "an encoding decodes");
+        // A set that keeps `%` has no way back from it alone.
+        if c != b'%' { assert_eq(&back[..], &[c][..]) }
+    }
+}
+
+const PRINTABLE: AsciiSet = NOTHING.add_range(b' ', b'~');
+
+#[test]
+fn whatwg_sets() with Alloc, Panic {
+    let control = PRINTABLE;
+    let fragment = control.remove_all(b" \"<>`");
+    let query = control.remove_all(b" \"#<>");
+    let path = query.remove_all(b"?^`{}");
+    let userinfo = path.remove_all(b"/:;=@[\\]|");
+    let component = userinfo.remove_all(b"$&+,").remove(b'%');
+    // `%` alone is no escape, so only a set that escapes it decodes all it writes.
+    escapes(component, b" \"#<>?^`{}/:;=@[\\]|$&+,%");
+    assert_eq(&encoded(control, b"a b%\x7f")[..], b"a b%%7F");
+    assert_eq(&encoded(fragment, b"a b<>`\"#")[..], b"a%20b%3C%3E%60%22#");
+    assert_eq(&encoded(query, b"a b'#?")[..], b"a%20b'%23?");
+    assert_eq(&encoded(path, b"/a b?{^}")[..], b"/a%20b%3F%7B%5E%7D");
+    assert_eq(&encoded(userinfo, b"u:p@h|")[..], b"u%3Ap%40h%7C");
+    // JavaScript's `encodeURIComponent`: the component set, less what it keeps of its own.
+    assert_eq(&encoded(component, "≡ =!'()*~".as_bytes())[..], b"%E2%89%A1%20%3D!'()*~")
+}
+
+#[test]
+fn a_space_kept_is_a_space() with Alloc, Panic {
+    let s = UNRESERVED.add(b' ');
+    assert_eq(&encoded(s, b"a b+c")[..], b"a b%2Bc");
+    assert_eq(s.encoded_len(b"a b+c"), Some(7));
+    let small = [0u8; 3];
+    assert_eq(s.encode_slice(b"a b", &mut small), Some(3));
+    assert_eq(&small[..], b"a b");
+    // A form writes `+` whether or not its set keeps the space, as its decoder reads it.
+    assert_eq(&encoded(FORM.add(b' '), b"a b+c")[..], b"a+b%2Bc")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

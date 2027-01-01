@@ -1,0 +1,232 @@
+// `std::compress`'s decoder over deflate streams written to break one: those of Go's
+// `compress/flate` (`TestStreams`) and of zlib's `test/infcover.c`, each with what zlib 1.3.1 answers,
+// the count and the CRC-32 of the bytes or a refusal.
+use std::buf::{Buf};
+use std::compress::{Decompressor, Deflate};
+use std::hash::{crc32};
+use std::hex::{decode};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+fn bytes(hex: Str) -> Buf<u8> with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    decode(hex.as_bytes(), &mut b).expect("digits");
+    b
+}
+
+// The stream may be followed by a byte that is not its own.
+fn decodes(hex: Str, taken: usize, len: usize, crc: u32) with Alloc, Panic {
+    let (z, out, d) = (bytes(hex), Buf::new(), Decompressor::new(Deflate));
+    assert_eq(d.decompress(&z, &mut out, 1 << 20), Ok(taken));
+    assert_eq((out.len(), crc32(0, &out)), (len, crc))
+}
+
+fn refused(hex: Str) with Alloc, Panic {
+    let (z, out, d) = (bytes(hex), Buf::from_slice(b"kept"), Decompressor::new(Deflate));
+    assert(d.decompress(&z, &mut out, 1 << 20) is Err(Corrupt(_) | CutShort), hex);
+    assert_eq(&out[..], b"kept")
+}
+
+#[test]
+fn codes_with_nothing_in_them() with Alloc, Panic {
+    // Degenerate HCLenTree.
+    refused("05e001000000000010000000000000000000000000000000000000000000000000000000000000000004");
+    // Complete HCLenTree, empty HLitTree, empty HDistTree.
+    refused("05e001040000000000000000000000000000000000000000000000000000000000000000000000000010");
+    // Empty HCLenTree.
+    refused("05e001000000000000000000000000000000000000000000000000000000000000000000000000000010");
+    // Complete HCLenTree, complete HLitTree, empty HDistTree, use missing HDist symbol.
+    refused(
+        "000100feff000de00104000000001000000000000000000000000000000000000000000000000000000000000000002c",
+    );
+    // Complete HCLenTree, complete HLitTree, degenerate HDistTree, use missing HDist symbol.
+    refused(
+        "000100feff000de001000000000000000000000000000000000000000000000000000000000000000610000000004070",
+    );
+}
+
+#[test]
+fn codes_for_nothing_that_occurs() with Alloc, Panic {
+    // Complete HCLenTree, empty HLitTree, empty HDistTree.
+    refused(
+        "05e00104000000001004000000000000000000000000000000000000000000000000000000000000000000000008",
+    );
+    // Complete HCLenTree, empty HLitTree, degenerate HDistTree.
+    refused(
+        "05e00104000000001004000000000000000000000000000000000000000000000000000000000000000800000008",
+    );
+    // Complete HCLenTree, degenerate HLitTree, degenerate HDistTree, use missing HLit symbol.
+    refused("05e00104000000001000000000000000000000000000000000000000000000000000000000000000001c");
+    // Complete HCLenTree, complete HLitTree, too large HDistTree.
+    refused(
+        "edff870500000000200400000000000000000000000000000000000000000000000000000000000000080000000000000004",
+    );
+    // Complete HCLenTree, complete HLitTree, empty HDistTree, excessive repeater code.
+    refused(
+        "edfd870500000000200400000000000000000000000000000000000000000000000000000000000000e8b100",
+    );
+}
+
+#[test]
+fn codes_that_are_too_large() with Alloc, Panic {
+    // Complete HCLenTree, complete HLitTree, empty HDistTree of normal length 30.
+    decodes(
+        "05fd01240000000000f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff07000000fe01",
+        47,
+        0,
+        0x00000000,
+    );
+    // Complete HCLenTree, complete HLitTree, empty HDistTree of excessive length 31.
+    refused(
+        "05fe01240000000000f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff07000000fc03",
+    );
+    // Complete HCLenTree, over-subscribed HLitTree, empty HDistTree.
+    refused(
+        "05e001240000000000fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff07f00f",
+    );
+    // Complete HCLenTree, under-subscribed HLitTree, empty HDistTree.
+    refused(
+        "05e001240000000000fcfffffffffffffffffffffffffffffffffffffffffffffffffffffcffffffff07f00f",
+    );
+    // Complete HCLenTree, complete HLitTree with single code, empty HDistTree.
+    decodes(
+        "05e001240000000000f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff07f00f",
+        44,
+        1,
+        0xa505df1b,
+    );
+}
+
+#[test]
+fn codes_that_are_too_many() with Alloc, Panic {
+    // Complete HCLenTree, complete HLitTree with multiple codes, empty HDistTree.
+    decodes(
+        "05e301240000000000f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff07807f",
+        44,
+        1,
+        0xa505df1b,
+    );
+    // Complete HCLenTree, complete HLitTree, degenerate HDistTree, use valid HDist symbol.
+    decodes(
+        "000100feff000de00104000000001000000000000000000000000000000000000000000000000000000000000000003c",
+        48,
+        4,
+        0x2144df1c,
+    );
+    // Complete HCLenTree, degenerate HLitTree, degenerate HDistTree.
+    decodes(
+        "05e00104000000001000000000000000000000000000000000000000000000000000000000000000000c",
+        42,
+        0,
+        0x00000000,
+    );
+    // Complete HCLenTree, degenerate HLitTree, empty HDistTree.
+    decodes(
+        "05e001040000000010000000000000000000000000000000000000000000000000000000000000000004",
+        42,
+        0,
+        0x00000000,
+    );
+    // Complete HCLenTree, complete HLitTree, empty HDistTree, spanning repeater code.
+    decodes(
+        "edfd870500000000200400000000000000000000000000000000000000000000000000000000000000e8b000",
+        43,
+        0,
+        0x00000000,
+    );
+}
+
+#[test]
+fn the_least_codes_there_may_be() with Alloc, Panic {
+    // Complete HCLenTree with length codes, complete HLitTree, empty HDistTree.
+    decodes(
+        "ede00104000000001000000000000000000000000000000000000000000000000000000000000000000400004000",
+        46,
+        0,
+        0x00000000,
+    );
+    // Complete HCLenTree, complete HLitTree, degenerate HDistTree, use valid HLit symbol 284 with count 31.
+    decodes(
+        "000100feff00ede0010400000000100000000000000000000000000000000000000000000000000000000000000000040000407f00",
+        53,
+        259,
+        0xc276fc68,
+    );
+    // Complete HCLenTree, complete HLitTree, degenerate HDistTree, use valid HLit and HDist symbols.
+    decodes("0cc2010d00000082b0ac4aff0eb07d27060000ffff", 21, 6, 0x726e994c);
+    // Fixed block, use reserved symbol 287.
+    refused("33180700");
+    // Raw block.
+    decodes("010100feff11", 6, 1, 0xb8b2cf7f);
+}
+
+#[test]
+fn blocks_that_once_broke_a_decoder() with Alloc, Panic {
+    // Issue 10426 - over-subscribed HCLenTree causes a hang.
+    refused("344c4a4e494d4b070000ff2e2eff2e2e2e2e2eff");
+    // Issue 11030 - empty HDistTree unexpectedly leads to error.
+    decodes("05c0070600000080400fff37a0ca", 14, 0, 0x00000000);
+    // Issue 11033 - empty HDistTree unexpectedly leads to error.
+    decodes(
+        "050fb109c020cca5d017dcbca044881ee1034ec149c8980bbc413c2ab35be9dcb1473449922449922411202306ee97b0383a521b4ffdcf3217f9f7d3adb701",
+        63,
+        34,
+        0x2a86d1a0,
+    );
+}
+
+#[test]
+fn what_infcover_refuses_of_a_header() with Alloc, Panic {
+    // Invalid stored block lengths.
+    refused("0000000000");
+    // Invalid block type.
+    refused("06");
+    // Too many length or distance symbols.
+    refused("fc0000");
+    // Invalid code lengths set.
+    refused("0400feff");
+    // Invalid bit length repeat.
+    refused("0400244900");
+    // Invalid bit length repeat.
+    refused("040024e9ffff");
+}
+
+#[test]
+fn what_infcover_refuses_of_the_codes() with Alloc, Panic {
+    // Invalid code -- missing end-of-block.
+    refused("040024e9ff6d");
+    // Invalid literal/lengths set.
+    refused("048049922449922471ffff931100");
+    // Invalid distances set.
+    refused("04804992244992240fb4ffffc384");
+    // Invalid literal/length code.
+    refused("04c0810800000000207feb0b0000");
+    // Invalid distance code.
+    refused("027effff");
+    // Invalid distance too far back.
+    refused("0cc081000000000090ff6b0400");
+}
+
+#[test]
+fn what_infcover_decodes() with Alloc, Panic {
+    // Fixed.
+    decodes("0300", 2, 0, 0x00000000);
+    // Stored.
+    decodes("010100feff00", 6, 1, 0xd202ef8d);
+    // Long code.
+    decodes("05c0210d00000080b0fe6d2f916c", 14, 0, 0x00000000);
+    // Length extra.
+    decodes("05e0819124cbb22c49e20f2e8b9a47569ffbfeecd2ff1f", 23, 0, 0x00000000);
+    // Long distance and extra.
+    decodes("edc001010000004020ff571b422c4f", 15, 516, 0xac727b17);
+    // Window end.
+    decodes("edcfc1b12c4710c430fa6f351d0182593dfbbe2e2afc0f0c", 24, 518, 0x838d92af);
+}
+
+fn main() with Stdout {
+    println("see the tests")
+}
+
+//> see the tests
+//> outcome: value ()
+//> trace:

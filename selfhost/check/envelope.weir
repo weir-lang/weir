@@ -18,10 +18,10 @@ use check::cx::{CapId, Cx, LocalId, Source};
 use check::decl::{Admits, FnId, Held, Op};
 use check::edge::{broken};
 use check::limit::{breaking, narrowed};
-use check::nature::{Nature, says, schedules_in};
+use check::nature::{Nature, is_so, says, schedules_in};
 use check::origin;
 use check::origin::{InstId, number};
-use check::report::{Checking, Rule, told};
+use check::report::{Checking, Rule, Told, told};
 use check::rerun::{Rerun};
 use check::say_bound::{because};
 use check::show;
@@ -666,6 +666,32 @@ fn schedules(cx: &mut Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Alloc, P
     false
 }
 
+// Asks the bounds of the capability parameters that closure `c` of unit `u`, which runs under a lock,
+// enters to be `quiet`, for `t`. Of a handler in view `schedules` tells, op by op.
+fn rests(
+    cx: &mut Cx,
+    f: &Follow,
+    (u, c, line): (usize, CodeId, u32),
+    t: &Told,
+    asked: &mut Buf<(usize, Need)>,
+) with Alloc, Panic {
+    let asks: Buf<(u32, Nature)> = Buf::new();
+    for &a in f.acts_of(u, c) {
+        for &(b, _) in &f.ops_of(cx, a, false) {
+            let more: Buf<(u32, Nature)> = Buf::new();
+            if is_so(cx, f, u, b, Nature::Quiet, &mut more) { asks.append(&mut more) }
+        };
+        for &i in &f.ended_by(cx, u, a) {
+            is_so(cx, f, u, By::Param(i), Nature::Quiet, &mut asks);
+        }
+    };
+    for &(of, is) in &asks {
+        let n = Need { of, is: What::Is(is) };
+        asked.push((u, n));
+        because(cx, u, n, Rule::Envelope, line, t)
+    }
+}
+
 // Judges the closure that the act at a place of unit `u` gives, if it does, against what it is given
 // for.
 fn given(
@@ -701,6 +727,10 @@ fn given(
             if by.locked && schedules(cx, f, u, c) {
                 tells(Rule::Envelope, line, || say_envelope::schedules_in(cx, g, i))
             } else {
+                if by.locked {
+                    let t = say_envelope::schedules_in(cx, g, i);
+                    rests(cx, f, (u, c, line), &t, asked)
+                };
                 holds(cx, f, (u, c, line), by.takes, For::Param(g, i), asked);
                 if cx.prog.fun(g).foreign.is_some_and(|x| !x.unwinds) {
                     let needs: Buf<Need> = Buf::new();
@@ -736,6 +766,8 @@ fn given(
             if !waits && schedules(cx, f, u, c) {
                 tells(Rule::Envelope, line, || say_envelope::schedules(cx, f, u, b))
             } else {
+                let t = say_envelope::schedules(cx, f, u, b);
+                rests(cx, f, (u, c, line), &t, asked);
                 holds(cx, f, (u, c, line), Edges { a: true, s: false }, For::Lock(b), asked)
             }
         },
@@ -807,8 +839,8 @@ fn lent(cx: &Cx, f: &Follow) with Checking {
     let (by, lending) = lending(cx, f);
     for u in 0..f.units.len() {
         if lending.contains(u) { borrowed(cx, f, u, &by) };
-        for &a in f.written(u) {
-            let (of, own) = is_blind(cx, f, u, a) ?? continue;
+        for (i, &a) in f.everywhere(u) {
+            let (of, own) = is_blind(cx, f, u, (i, a), &by) ?? continue;
             if own {
                 tells(Rule::Envelope, a.line, || say_envelope::blind());
                 continue
@@ -878,23 +910,27 @@ fn borrowed(cx: &Cx, f: &Follow, u: usize, by: &Buf<Buf<Lent>>) with Checking {
     }
 }
 
-// The closure handed on or boxed by whose own capability `a` lends an op code that takes an edge to
-// another, or lends it code that takes one through that: its holder supplies the one and does not see
-// the other (clause 14). With it, whether the edge is to a `with` of the closure's.
-fn is_blind(cx: &Cx, f: &Follow, u: usize, a: Act) -> Option<(CodeId, Bool)> with Alloc, Panic {
-    let Did::Lends(on, op, g) = a.did else { return None };
+// The closure handed on or boxed by whose own capability the act at a place, or a function that it calls,
+// lends an op code that takes an edge to another, or lends it code that takes one through that: its holder
+// supplies the one and does not see the other (clause 14). With it, whether the edge is to a `with` of the
+// closure's.
+fn is_blind(cx: &Cx, f: &Follow, u: usize, a: (usize, Act), lent: &Buf<Buf<Lent>>) -> Option<(
+    CodeId,
+    Bool,
+)> with Alloc, Panic {
     let caps = f.caps_of(cx, u);
-    if !(f.kind_of(cx, caps, on, op) is Some(Kind::Once | Kind::Linear)) { return None };
-    let by = given_by(cx, f, u, on);
-    for to in &edges_to(cx, f, u, g) {
-        match to {
+    for &(l, _) in &lends_by(cx, f, u, a, lent) {
+        let on = l.on;
+        if !(f.kind_of(cx, caps, on, l.op) is Some(Kind::Once | Kind::Linear)) { continue };
+        let by = given_by(cx, f, u, on);
+        match l.to {
             Cap(b, op) => {
-                let k = f.kind_of(cx, caps, *b, *op) ?? continue;
-                if !(aborts(k) || k is Kind::Linear) || on == *b { continue };
-                if let Some(c) = by { return Some((c, inside_own(cx, f, u, on, *b))) };
+                let k = f.kind_of(cx, caps, b, op) ?? continue;
+                if !(aborts(k) || k is Kind::Linear) || on == b { continue };
+                if let Some(c) = by { return Some((c, inside_own(cx, f, u, on, b))) };
                 // An op of what the closure installs is served inside whatever its holder supplies.
-                if inside_own(cx, f, u, *b, on) { continue };
-                if let Some(c) = given_by(cx, f, u, *b) { return Some((c, false)) }
+                if inside_own(cx, f, u, b, on) { continue };
+                if let Some(c) = given_by(cx, f, u, b) { return Some((c, false)) }
             },
             Callback(_) => if let Some(c) = by { return Some((c, false)) },
         }

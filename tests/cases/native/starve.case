@@ -23,14 +23,13 @@ fn main() with Alloc, Reactor, Sys, Threads {
         with Evented(slots(), workers, atomic(false)) { yielders(workers +| 1) }
     };
     with Evented(slots(), 0, atomic(false)) { yielders(1) };
-    with Blocking(slots(), atomic(false)) { yielders(1) };
-    with Blocking(slots(), atomic(false)) { yielders(256) }
+    with Blocking(slots(), 256, atomic(false)) { yielders(1) };
+    with Blocking(slots(), 256, atomic(false)) { yielders(256) }
 }
 -- file held.weir
-use std::net::{Addr, Blocking, Listener, Net, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Blocking, Listener, Net, Socket};
 use std::task::{Scope};
-
-const PORT: u16 = 18613;
 
 // A server waits for its client on the thread the client is queued on, and every other thread has
 // tasks that yield, so none finds its own queue empty and looks at that one for want of work.
@@ -40,11 +39,11 @@ fn round_trip() with Net {
         for _i in 0..2000usize { fork(|| { while !done.load(SeqCst) { yield_now() } }) };
         fork(|| {
             for _k in 0..50usize { yield_now() };
-            if let Ok(l) = Listener::bind(Addr::loopback(PORT), 4) {
+            if let Ok(l) = Listener::bind(SocketAddr::loopback(0), 4) && let Ok(at) = l.local_addr() {
                 fork(|| {
-                    let _ = Socket::connect(Addr::loopback(PORT));
+                    let _ = Socket::connect(at, None);
                 });
-                event(if l.accept().is_ok() { "accepted" } else { "not accepted" })
+                event(if l.accept(None).is_ok() { "accepted" } else { "not accepted" })
             };
             done.store(true, SeqCst)
         })
@@ -52,7 +51,7 @@ fn round_trip() with Net {
 }
 
 fn main() with Alloc, Reactor, Sys, Threads {
-    with Blocking(slots(), atomic(false)) { round_trip() }
+    with Blocking(slots(), 256, atomic(false)) { round_trip() }
 }
 -- file keeps.weir
 use std::task::{Pool};
@@ -231,14 +230,7 @@ fn main[th: Threads, al: Alloc]() -> Int {
 -- file go.sh
 # Ours is a program of Weir too: what is said to those it builds is not for it.
 weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
-# Below the ports the system gives out, one of which another connection may hold.
-port=$((20000 + $$ % 12000))
-mv held.weir held.at
-for f in «root»/tests/std/net_yield_beside.weir «root»/tests/std/net_yield_files.weir held.at
-do
-    awk -v p=$port '/^const [A-Z]*: u16 = [0-9]*;/ { sub(/= [0-9]*;/, "= " p++ ";") } { print }' $f > $(basename ${f%.*}).weir
-    port=$((port + 2))
-done
+cp «root»/tests/std/net_yield_beside.weir «root»/tests/std/net_yield_files.weir .
 for f in starve net_yield_beside net_yield_files held
 do
     weir build -O -o $f $f.weir || continue

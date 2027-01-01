@@ -8,7 +8,7 @@ effect Net3 {
 }
 handler H[rx: Reactor](s: Slots[Unit, once]) for Net3 shared strict cross {
     tail waker() { slot_new(self.s) }
-    once recv(w: Waker, c: &Fd, b: &mut Int) cont k { slot_submit[rx](self.s, w, k, op_recv(c, b)) }
+    once recv(w: Waker, c: &Fd, b: &mut Int) cont k { slot_submit[rx](self.s, w, k, op_recv(c, b, 9223372036854775807)) }
     finally { slot_drop(self.s) }
 }
 // --- case ---

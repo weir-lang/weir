@@ -1,0 +1,109 @@
+// `assert_text`: a value by its `Display` text, which may come in any pieces, against the text itself,
+// a newline that it begins with among it. `assert_lines`: against one laid out as the code is. Each rule of the layout has a text that only it takes: the first newline, the
+// margin, what stands before the closing quote, lines of spaces. `main` fails for a word in a quote.
+use std::string::{Display, Fmt, put_char, put_str};
+use std::test::{assert_eq, assert_lines, assert_text, expect_panic};
+
+// Written a character at a time.
+struct Slow(Str): copy;
+
+impl Display for Slow {
+    fn fmt(&self) with Fmt {
+        for c in self.0.chars() { put_char(c) }
+    }
+}
+
+// Written at once and then nothing, `n` times.
+struct Again(Str, Int): copy;
+
+impl Display for Again {
+    fn fmt(&self) with Fmt {
+        for _ in 0..self.1 {
+            put_str(self.0);
+            put_str("")
+        }
+    }
+}
+
+#[test]
+fn a_literal_on_one_line_is_itself() with Panic {
+    assert_text("", "");
+    assert_text("  a \n\n", "  a \n\n");
+    assert_text("\n", "\n");
+    assert_text("\n  a", "\n  a");
+    assert_text(f"{1} of {2}", "1 of 2");
+    assert_text(f"{b"bytes"}", "bytes");
+    assert_text(&Slow("a\nb"), "a\nb")
+}
+
+#[test]
+fn the_margin_is_not_of_the_text() with Panic {
+    let want = "
+        one
+          two é
+
+        three
+        ";
+    assert_lines("one\n  two é\n\nthree\n", want);
+    assert_lines(&Slow("one\n  two é\n\nthree\n"), want);
+    assert_lines("one\ntwo", "
+        one
+        two");
+    // The closing quote's place is one of a line's.
+    assert_lines("  one\n", "
+          one
+        ");
+    assert_lines("\none", "\n\n    one");
+    assert_lines("", "\n    ");
+    assert_lines(&Again("ab\n", 3), "\n  ab\n  ab\n  ab\n  ")
+}
+
+// A line of spaces has as many as are past the margin.
+#[test]
+fn spaces_past_the_margin_are_of_the_text() with Panic {
+    assert_lines("a\n  \nb\n", "\n  a\n    \n  b\n  ")
+}
+
+#[test]
+fn a_text_that_differs_fails() with Free, Panic {
+    // One that is laid out, by the name for one that is not.
+    for (got, want) in [("a", "\n  a"), ("", "\n")] {
+        assert_eq(
+            expect_panic(|| assert_text(got, want)),
+            "assert_text failed where assert_lines would not",
+        )
+    }
+    for (got, want) in [("a", ""), ("", "a"), ("ab", "a"), ("a", "ab")] {
+        assert_eq(expect_panic(|| assert_text(got, want)), "assert_text failed");
+        assert_eq(expect_panic(|| assert_text(&Slow(got), want)), "assert_text failed")
+    }
+    for (got, want) in [
+        ("a\n", "\n  a"),
+        ("a", "\n  a\n  "),
+        ("a\nb", "\n  a\n   b"),
+        ("a\n  b", "\n  a\n   b"),
+    ] {
+        assert_eq(expect_panic(|| assert_lines(got, want)), "assert_lines failed");
+        assert_eq(expect_panic(|| assert_lines(&Slow(got), want)), "assert_lines failed")
+    }
+}
+
+fn main() with Panic {
+    let said = Slow("Usage: sum [FILE]...\n\nPrints the total of the \"numbers\" in each FILE.\n");
+    assert_lines(
+        &said,
+        "
+        Usage: sum [FILE]...
+
+        Prints the total of the \"number\" in each FILE.
+        ",
+    )
+}
+
+//> outcome: halt "assert_lines failed: line 3, `-` left, `+` right:\n  Usage: sum [FILE]...\n  \n- Prints the total of the \"numbers\" in each FILE.\n+ Prints the total of the \"number\" in each FILE.\n                                 ^" at 93:5
+//> trace: fatal:assert_lines failed: line 3, `-` left, `+` right:
+//>   Usage: sum [FILE]...
+//>
+//> - Prints the total of the "numbers" in each FILE.
+//> + Prints the total of the "number" in each FILE.
+//>                                  ^

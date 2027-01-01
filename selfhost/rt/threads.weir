@@ -2,18 +2,19 @@
 // others; or, where the program does not let them run at once, on the caller in turns, each run
 // until it waits. And what a branch's thread has of its own: its number, its copies of the comm area
 // of frames that several threads drive.
-use std::raw::{ptr_addr};
+use std::raw::{fn_addr, ptr_addr};
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
 use rt::block::{block_on, deadlock, end_starved, give_turn, join_turns, leave_turns, pass_turn};
 use rt::block::{pump_locked, settle, take_turn};
-use rt::flags::{at_once, in_par, is_real, most_threads, number, refused};
+use rt::cpus::{look, resemble};
+use rt::flags::{ALONE, at_once, in_par, is_real, most_threads, number, refused, stack_asked};
 use rt::flight::{wake_all};
 use rt::futex::{Futex};
 use rt::host::{EAGAIN, Host, WORKERS, Working};
 use rt::shard::{QUIET, notify, release_shards};
-use rt::slots::{Comm, JOIN, Serial, fresh_number, mine, own_progress, shared};
+use rt::slots::{Comm, Crew, JOIN, Serial, fresh_number, mine, own_progress, shared};
 use rt::sys::{ALIGNED, At, Heap, halt, out_of_memory, too_large, zero};
 use rt::wait::{enter, leave, wait_change};
 use rt::worker::{on_worker, stand};
@@ -30,6 +31,10 @@ struct Branch: forget {
     ended: At<i64>,
     // Where the branches take turns, its place.
     turn: At<Serial>,
+    // `Mine::kept_off` of the thread that starts it.
+    kept_off: u8,
+    // What it is one of the workers of, or none.
+    crew: At<Crew>,
 }
 
 // `n` blocks of `size` bytes, not counted as the program's.
@@ -56,6 +61,9 @@ export "C" fn weir_rt_branch(b: usize) with Working {
     let b = b.get();
     let me = mine();
     me.spawned = true;
+    me.kept_off = b.kept_off;
+    me.crew = b.crew;
+    if !b.crew.is_none() { resemble(&mut b.crew.get().looks) };
     enter();
     count_progress();
     if !b.turn.is_none() {
@@ -190,11 +198,23 @@ fn go_without(e: i64, turns: At<Serial>, from: usize, width: usize) with Working
     if first { tell_refused(e.wrap(), from.wrap::<i64>() -% 1, width.wrap::<i64>() -% 1) }
 }
 
-fn run_missing(b: &mut Branch) with Host {
+// A branch without a thread of its own, on this one: with its number, and copies of its own of what the
+// frames several threads drive keep for each, as a thread's own begin. Else it would be taken for a part
+// of the task this thread runs (`slot_group_cancelled`).
+fn run_missing(b: &mut Branch) with Alloc, Heap, Host {
     shared().missing.fetch_sub(1, SeqCst);
+    let me = mine();
     let own = *number();
     *number() = b.number;
+    let spawned = replace(&mut me.spawned, true);
+    let kept = replace(&mut me.comms, Buf::new());
+    *At::of(COMM_KEY).get() = 0;
+    *At::of(COMM_VAL).get() = 0;
     run_whole(b);
+    drop_comms();
+    let me = mine();
+    me.comms = kept;
+    me.spawned = spawned;
     *number() = own
 }
 
@@ -209,6 +229,9 @@ const THREADS: u8 = 1;
 
 const ASKS: u8 = 2;
 
+// And each is a worker of one table, the same one.
+const WORKS: u8 = 4;
+
 // The branches of a `par` of width `n`, each with a frame of `size` bytes aligned to `align`, or none.
 // By what the first of them unwound, or 0.
 export "C" fn weir_rt_par(
@@ -221,6 +244,37 @@ export "C" fn weir_rt_par(
 ) -> usize with Working {
     if i64::from(WORKERS) < n { too_many() };
     if n <= 0 { return 0 };
+    let all = All { n, f, env, size, align, how, unwound: 0 };
+    if stack_asked().load(Relaxed) != 0 {
+        // Those that this thread runs have the stack the program asked for, as the others do.
+        let at: At<All> = At(block(1, size_of::<All>()));
+        *at.get() = all;
+        let done = on_asked_stack(ptr_addr(fn_addr(weir_rt_par_grown)), at.0);
+        let u = at.get().unwound;
+        Heap.free(at.0);
+        if done { return u }
+    };
+    branches(&all)
+}
+
+// What a `par` is of, as `weir_rt_par` has it.
+struct All: forget copy {
+    n: i64,
+    f: usize,
+    env: usize,
+    size: i64,
+    align: i64,
+    how: u8,
+    unwound: usize,
+}
+
+export "C" fn weir_rt_par_grown(all: usize) with Working {
+    let all: At<All> = At(all);
+    all.get().unwound = branches(all.get())
+}
+
+fn branches(all: &All) -> usize with Working {
+    let All { n, f, env, size, align, how, .. } = *all;
     let align: usize = if align < 1 { 1 } else { align.wrap() };
     let stride = (size.wrap::<usize>() +% align -% 1) & (0 -% align);
     let frames = 0usize;
@@ -234,7 +288,11 @@ export "C" fn weir_rt_par(
         }
     };
     let u = if how & THREADS != 0 {
-        on_threads(n, f, env, frames, stride, how & ASKS != 0)
+        if 1 < n && how & WORKS != 0 && is_real() && at_once() {
+            as_crew(n, f, env, frames, stride)
+        } else {
+            on_threads(n, f, env, frames, stride, how & ASKS != 0)
+        }
     } else if frames == 0 {
         one_by_one(n, f, env)
     } else {
@@ -278,6 +336,8 @@ fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize, asks: 
             unwound: 0,
             ended,
             turn,
+            kept_off: me.kept_off,
+            crew: At(0),
         }
     };
     leave();
@@ -293,7 +353,8 @@ fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize, asks: 
         *threads.nth(own).get() = t.wrap();
         own +%= 1
     };
-    *in_par() = 1;
+    let alone = width == 1 && outer != 1 && turns.is_none() && is_real();
+    *in_par() = if alone { ALONE } else { 1 };
     run_whole(bs.get());
     for i in own..width { run_missing(bs.nth(i).get()) };
     enter();
@@ -316,6 +377,87 @@ fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize, asks: 
     Heap.free(ended.0);
     if !turns.is_none() { Heap.free(turns.0) };
     u
+}
+
+// The first branch here, and others as there is work for them (`rt::crew`).
+fn as_crew(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usize with Working {
+    let width: usize = n.wrap();
+    let bs: At<Branch> = At(block(width, size_of::<Branch>()));
+    let threads: At<usize> = At(block(width, 8));
+    let c: At<Crew> = At(block(1, size_of::<Crew>()));
+    zero(c.0, size_of::<Crew>());
+    let outer = *in_par();
+    {
+        let c = c.get();
+        c.next = 1;
+        c.width = width;
+        c.inner = outer != 0;
+        c.branches = bs.0;
+        c.threads = threads.0;
+        c.f = f;
+        c.env = env;
+        c.frames = frames;
+        c.stride = stride;
+        look(&mut c.looks)
+    };
+    enter();
+    count_progress();
+    if outer == 0 { shared().live +%= 1 };
+    leave();
+    *bs.get() = branch_of(c, 0, *number());
+    let me = mine();
+    me.crew = c;
+    *in_par() = 1;
+    run_whole(bs.get());
+    mine().crew = At(0);
+    enter();
+    let t = c.get().table;
+    if !t.is_none() { t.get().crew.store(0, SeqCst) };
+    c.get().over = true;
+    let begun = c.get().next;
+    block_on(JOIN, c.0, 2 *% (begun.wrap::<i64>() -% 1));
+    *in_par() = outer;
+    if outer == 0 { shared().live -%= 1 };
+    leave();
+    let u = bs.get().unwound;
+    for i in 1..begun {
+        let t = *threads.nth(i).get();
+        if t == 0 { continue };
+        join(t);
+        if u == 0 { u = bs.nth(i).get().unwound }
+    };
+    Heap.free(c.0);
+    Heap.free(threads.0);
+    Heap.free(bs.0);
+    u
+}
+
+fn branch_of(at: At<Crew>, i: usize, number: i64) -> Branch {
+    let c = at.get();
+    Branch {
+        f: c.f,
+        env: c.env,
+        frame: if c.frames == 0 { 0 } else { c.frames +% i *% c.stride },
+        index: i.wrap(),
+        number,
+        unwound: 0,
+        ended: At(at.0),
+        turn: At(0),
+        kept_off: 0,
+        crew: at,
+    }
+}
+
+// Starts a thread for branch `i` of the crew at `c`, or below 0 the error for which there is none.
+pub fn begin(at: At<Crew>, i: usize) -> i64 with Host {
+    let c = at.get();
+    if i == 1 && !c.inner { reserve_descriptors(c.width.wrap()) };
+    let bs: At<Branch> = At(c.branches);
+    *bs.nth(i).get() = branch_of(at, i, fresh_number());
+    let t = thread_for(bs.nth(i));
+    let threads: At<usize> = At(c.threads);
+    *threads.nth(i).get() = if t < 0 { 0 } else { t.wrap() };
+    t
 }
 
 // Branches that never wait.

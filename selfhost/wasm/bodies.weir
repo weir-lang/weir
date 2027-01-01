@@ -7,8 +7,7 @@
 use std::buf::{Buf};
 use std::id::{DeriveId, Id, Interner};
 use std::test::{assert_eq};
-use std::wire::{put_u32_le, put_varint};
-use wasm::ins::{put_len};
+use std::wire::{Prefix, put_prefixed, put_u32_le, put_varint};
 
 struct Class(u32): forget copy;
 
@@ -110,16 +109,15 @@ impl Bodies {
     // Appends function `k`, its length before it, each call of one of `numbers`.
     pub fn put(&self, k: usize, numbers: &[u32], out: &mut Buf<u8>) with Alloc, Panic {
         let r = self.rows[k];
-        let b: Buf<u8> = Buf::with_capacity(r.to - r.from + 2 * (r.last - r.first));
-        let at = r.from;
-        for &(to, n) in &self.calls[r.first..r.last] {
-            b.extend_from_slice(&self.bytes[at..to]);
-            put_varint(&mut b, u64::from(renumbered(n, self.imports, numbers)));
-            at = to
-        }
-        b.extend_from_slice(&self.bytes[at..r.to]);
-        put_len(out, b.len());
-        out.extend_from_slice(&b)
+        put_prefixed(out, Prefix::Varint, |out| {
+            let at = r.from;
+            for &(to, n) in &self.calls[r.first..r.last] {
+                out.extend_from_slice(&self.bytes[at..to]);
+                put_varint(out, u64::from(renumbered(n, self.imports, numbers)));
+                at = to
+            }
+            out.extend_from_slice(&self.bytes[at..r.to])
+        }).expect("a varint says any length")
     }
 }
 

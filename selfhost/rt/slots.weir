@@ -6,6 +6,7 @@
 // compare fails, where with two it could act on the slot's next use. Every other field is written
 // before the tag is stored with release and read after it is loaded with acquire.
 use std::raw::{fn_addr, ptr_addr};
+use rt::cpus::{Likeness};
 use rt::flags::{is_real, waiter_at};
 use std::buf::{Buf};
 use std::num::{};
@@ -265,6 +266,36 @@ pub struct Table {
     // The continuations in the table whose label is not 0, and the labels that were killed.
     pub labels: Buf<Labelled>,
     pub killed: Buf<i64>,
+    // The workers of its executor that have no thread yet (`Crew`), or 0.
+    pub crew: Atomic<usize>,
+}
+
+// The branches of a `par` that are workers of one table (`rt::crew`). Under the runtime's lock but for
+// what it is made with.
+pub struct Crew: forget {
+    // How many threads were started or refused, and how many ended or never were: a `JOIN` is over at
+    // twice the branches begun. First, for its address is the crew's.
+    pub ended: i64,
+    // The table, once the first branch asked it for work.
+    pub table: At<Table>,
+    // The next branch to begin, and how many there are.
+    pub next: usize,
+    pub width: usize,
+    // How many threads started and have not asked for work yet.
+    pub coming: i64,
+    // Whether its first branch ended, whose thread waits for the others.
+    pub over: Bool,
+    // Whether another `par` is around it.
+    pub inner: Bool,
+    // The `Branch` of each and its thread, 0 where the system refused it one, both written as it begins.
+    pub branches: usize,
+    pub threads: usize,
+    // Of the first branch's: what runs it, on what, and where its frame is, or 0, and how far the next.
+    pub f: usize,
+    pub env: usize,
+    pub frames: usize,
+    pub stride: usize,
+    pub looks: Likeness,
 }
 
 pub struct Labelled: copy {
@@ -274,7 +305,7 @@ pub struct Labelled: copy {
 
 // What a table's state takes of its backing: src/layout.rs `SLOTS_STATE`, which the interpreter
 // counts too.
-pub const TABLE: usize = 9016;
+pub const TABLE: usize = 9024;
 
 // A `Slots` value, as the lowering lays it out.
 pub struct Store: forget {
@@ -465,14 +496,11 @@ pub const JOIN: i32 = 2;
 // A completion; the table.
 pub const REAP: i32 = 3;
 
-// That an op of the simulated device can go on; its `Pending`.
-pub const DEVICE: i32 = 4;
+// The end of a `sys_run_in` on its worker; its `RunIn`.
+pub const RUN_IN: i32 = 4;
 
-// The end of a `sys_run_in`; its `RunIn`.
-pub const RUN_IN: i32 = 5;
-
-// Its turn; its `Sleep`.
-pub const SLEEP: i32 = 6;
+// Its op's turn on the simulated device; its `Sleep`.
+pub const SLEEP: i32 = 5;
 
 // A place in a list: the next one's, and the address of what holds this one's.
 pub struct Link: copy {
@@ -510,15 +538,16 @@ pub struct Ran: copy {
     pub done: Bool,
 }
 
-// The op at `p` on the simulated device, or with the result `ran` to come from a worker, until the
-// table cancels.
+// An op whose result `ran` is to come from a worker, until the table cancels.
 pub struct RunIn: copy {
-    pub p: usize,
     pub ran: At<Ran>,
     pub table: At<Table>,
 }
 
 pub struct Sleep: copy {
+    // The op that may go on before its deadline is there, 0 for a sleep, which only that ends.
+    pub p: usize,
+    // `i64::MAX` with an op that has none.
     pub until: i64,
     // Whose cancel ends it, or none.
     pub table: At<Table>,
@@ -594,8 +623,12 @@ pub struct Mine {
     // The completion for the perform site that this thread drove last.
     pub taken: Completion,
     pub shields: i64,
+    // The crew it works in, until its first `slot_next`, or none.
+    pub crew: At<Crew>,
     // How many of its waits are one inside the other.
     pub waits: usize,
+    // On the simulated machine, the CPUs it is not to run on, a bit for each.
+    pub kept_off: u8,
 }
 
 #[thread_local]

@@ -210,7 +210,7 @@ Each connection is a task of the `Pool`, forked in a `Scope` (§6.6), and instal
 
 ```weir tests/taste/simulation.weir
 use std::time::{Clock};
-use std::rand::{Random};
+use std::rand::{Random, range};
 use std::sim::{world, Draws};
 
 // Library code: retries with jittered backoff; it reaches time and randomness only through its row.
@@ -218,16 +218,16 @@ fn backoff(tries: Int) -> Int with Clock, Random, Panic {
     let waited = 0;
     let i = 0;
     while i < tries {
-        waited += Random.next() % 4;
+        waited += range(0, 4) ?? 0;
         event("retry");
         i += 1;
     };
     Clock.now() + waited
 }
 
-// The test: a simulated world, its clock at 1000 and its generator seeded with 42.
+// The test: a simulated world, its clock at 1000 and its generator seeded with 7.
 fn main() -> Int with Alloc, Panic {
-    world(1000, Draws::Seed(42), || backoff(3))
+    world(1000, Draws::Seed(7), || backoff(3))
 }
 ```
 
@@ -263,7 +263,7 @@ fn main() -> Bool with Alloc, Free, Process {
 
 ## 2. Principles
 
-1. **One mechanism.** If something can be an effect, it is one. Keywords exist only for what handlers cannot express. The one mechanism types authority and control, *what* code may do; memory and concurrency safety are separate rule families that carry most of the soundness argument, and most of the rule text. Today core.md has <!-- n:rules -->102<!-- /n --> rules (<!-- n:rules-r -->79<!-- /n --> `R-`, <!-- n:rules-w -->23<!-- /n --> `W-`), about <!-- n:rule-words -->57,000<!-- /n --> words of rule text, <!-- n:rules-large -->30<!-- /n --> of them past 20 clause-equivalents (35 words each). The proportion behind the claim was measured once, when there were 76 rules: 18 were named after one built-in or primitive (R-Bytes, R-AllocNoSuspend, R-RegionRef, R-GenCheck, the retirement rule since deleted, R-Par, R-Held, R-Device, R-Sys, R-AtomicOrd, R-IntLit, R-Convert, R-PanicSite, R-OverflowFact, R-UnsafeScope, R-UnsafeOpaque, R-FrameAlloc, R-Forget), and seven bespoke concurrency rules (65 clauses) had collected 40 of the 103 hole fixes to that date (39%), against 11 for the handler-typing core (R-With, R-Clause, R-Conform, R-Perform, R-Bound, R-Envelope). The split has not been recomputed since, so the 39% is a dated figure.
+1. **One mechanism.** If something can be an effect, it is one. Keywords exist only for what handlers cannot express. The one mechanism types authority and control, *what* code may do; memory and concurrency safety are separate rule families that carry most of the soundness argument, and most of the rule text. Today core.md has <!-- n:rules -->102<!-- /n --> rules (<!-- n:rules-r -->79<!-- /n --> `R-`, <!-- n:rules-w -->23<!-- /n --> `W-`), about <!-- n:rule-words -->58,000<!-- /n --> words of rule text, <!-- n:rules-large -->31<!-- /n --> of them past 20 clause-equivalents (35 words each). The proportion behind the claim was measured once, when there were 76 rules: 18 were named after one built-in or primitive (R-Bytes, R-AllocNoSuspend, R-RegionRef, R-GenCheck, the retirement rule since deleted, R-Par, R-Held, R-Device, R-Sys, R-AtomicOrd, R-IntLit, R-Convert, R-PanicSite, R-OverflowFact, R-UnsafeScope, R-UnsafeOpaque, R-FrameAlloc, R-Forget), and seven bespoke concurrency rules (65 clauses) had collected 40 of the 103 hole fixes to that date (39%), against 11 for the handler-typing core (R-With, R-Clause, R-Conform, R-Perform, R-Bound, R-Envelope). The split has not been recomputed since, so the 39% is a dated figure.
 2. **Second-class by default, first-class on request.** References, closures and capabilities pass downward freely. Storing a reference makes its type carry an origin. This reduces annotations; the underlying polymorphism still exists in interfaces (§3.3). A closure is first-class only as a `dyn` box (`Box<dyn Fn(A) -> B with Row>`), which owns its captures by value and takes its capabilities as parameters supplied at every call (§3.3, core.md R-Dyn).
 3. **The caller decides policy, the type records the contract.** Allocator, executor, OOM behavior, reclamation, panic strategy and migration policy belong to whoever installs the handler.
 4. **No ambient authority.** Allocation, clock, RNG, filesystem, network and thread creation exist only as capabilities, so "no `alloc` in the row" is a proof, not a lint (R-NoAmbient).

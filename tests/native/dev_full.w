@@ -1,10 +1,10 @@
 // Decisions 4137, 4155: `op_close` answers the error a file's data met on its way to the device. The
 // test runs the binary with `/dev` as its working directory: a write to `full` fails `ENOSPC`
-// (28), and its close fails `EINVAL` (22), as `fdatasync` of a character device does, first as
-// blocking calls (`sys_run`, no worker), then through a completion executor (the file pool). The
+// (28), and its close is `Ok`, though `fdatasync` of a character device says `EINVAL` (decision 17421), first
+// as blocking calls (`sys_run`, no worker), then through a completion executor (the file pool). The
 // failed write leaves nothing to sync, so `full` is opened `WRITE | TRUNC` (10), which a close
 // owes a sync for (decision 4508).
-// `main` returns 28222822.
+// `main` returns 28002800.
 effect Fs {
     once op cwd() -> Result<Fd, Int>;
     once op open(d: &Fd, path: &Slice u8, flags: Int) -> Result<Fd, Int>;
@@ -13,7 +13,7 @@ effect Fs {
 }
 handler Files[rx: Reactor](s: Slots[Unit, once]) for Fs shared cross {
     once cwd() cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_cwd()); () }
-    once open(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags)); () }
+    once open(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags, 0o644)); () }
     once write_at(f: &Fd, b: &Slice u8, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_write_at(f, b, off)); () }
     linear close(f: Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_close(f)); () }
     finally {
@@ -39,7 +39,7 @@ fn blocking[sy: Sys](name: &Slice u8, data: &Slice u8) -> Int {
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
             // WRITE
-            let r = match sys_run[sy](op_openat(&d, name, 10)) {
+            let r = match sys_run[sy](op_openat(&d, name, 10, 0o644)) {
                 Ok(f) => {
                     let w = count_code(sys_run[sy](op_write_at(&f, data, 0usize)));
                     w *% 100 +% unit_code(sys_run[sy](op_close(f)))

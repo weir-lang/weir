@@ -8,7 +8,7 @@ use std::error::{ErrorKind};
 use std::fs::{Dir, Fs, LineBlocks};
 use std::io::{ReadBuffer, read_record};
 use std::memfs::{MemFs, root};
-use std::sim::{failing};
+use std::sim::{Disk, disk_faults, each_fault};
 use std::string::{String};
 use std::test::{assert, assert_eq};
 
@@ -191,19 +191,12 @@ fn all_ways(dir: &Dir) -> Result<usize, ErrorKind> with Fs, Alloc {
 fn every_failed_operation_is_an_error() with Alloc, Loopback, Panic {
     with MemFs(slots());
     let dir = root().expect("a root");
-    dir.write_all(b"f", b"012345").expect("f");
-    let n = 0;
-    loop {
-        let (got, failed) = failing(n, 5, || all_ways(&dir));
-        if !failed {
-            assert_eq(got, Ok(12));
-            break
-        };
-        // A `close` that fails has nothing to say of a file only read.
-        assert(got is Ok(12) | Err(InputOutputError), "the error or the answer");
-        n += 1
-    };
-    assert(8 < n, "it was tried")
+    let n = each_fault(|fault| {
+        dir.write_all(b"f", b"012345").expect("f");
+        let got = disk_faults(Disk { fail: 1, names: 1 }, || all_ways(&dir));
+        assert_eq(got, if fault.struck() { Err(InputOutputError) } else { Ok(12) })
+    });
+    assert_eq(n, 10)
 }
 
 // `abcdef` written two bytes a write, the write at `full` failing: the cursor's place, then what

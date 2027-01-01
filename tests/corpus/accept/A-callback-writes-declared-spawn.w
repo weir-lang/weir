@@ -1,6 +1,6 @@
 // corpus.md §5.V A-callback-writes-declared-spawn ✅ R-Spawn clause 22: a generic `position` over `Buf<Entry>` (each entry owning a `Buf<u8>`) beside a task reading the table (decision 870; formerly R-Spawn, research/stdlib.md G12)
 // kvd's `Table::find` through `std::buf`'s `position`, in Core W. A callback's closure is typed by its parameter types, so `p(&v[i])` writes what `&T` names through handles, `type T`, not the storage the argument reaches (the raw storage of `v` in `_`); `find` instantiates `T` with `Entry`, whose handles reach nothing (its `Buf<u8>` is raw storage it owns). So neither publishes "writes regions _", and the task reading `b` beside the search is no race: `go` forks it on a `Scope` it installs, and runs as a task itself. Value 1.
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;

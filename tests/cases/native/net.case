@@ -3,7 +3,9 @@
 -- file one.sh
 n=$(basename $2 .weir)
 mkdir $n && cd $n || exit
-awk -v p=$(($1 + $3 * 8)) '/^const [A-Z_0-9]*: u16 = [0-9]*;/ { sub(/= [0-9]*;/, "= " p++ ";") } { print }' $2 > p.weir
+# The simulated network's are its own, and a program may print them.
+[ "${n#sim_}" = "$n" ] && ports=8 || ports=0
+awk -v p=$(($1 + $3 * 8)) -v left=$ports '/^const [A-Z_0-9]*: u16 = [0-9]*;/ && left { sub(/= [0-9]*;/, "= " p++ ";") } { print }' $2 > p.weir
 "$WEIR" build -o p p.weir || exit
 sed -n 's/^\/\/> \?//p' $2 | sed 's/ *$//' > want
 for d in uring epoll
@@ -12,6 +14,9 @@ do
     cmp want got || { echo "$n on $d"; diff want got; }
 done
 -- file go.sh
+# In a network of its own where the system allows one: there no other program's client finds its ports.
+[ -n "$ALONE" ] || { unshare -rn ip link set lo up 2> /dev/null &&
+    ALONE=1 exec unshare -rn bash -c 'ip link set lo up && exec bash "$0"' "$0"; }
 # Below the ports the system gives out, one of which another connection may hold.
 port=$((20000 + $$ % 12000))
 k=0

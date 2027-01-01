@@ -1,7 +1,7 @@
 // corpus.md §5.W.3 A-fact-borrow-kept-callback-alloc ✅ R-EntryFact: `len` read through a borrowed `Buf` keeps its fact across a callback call and an allocating `buf_push` on another buffer
 // The loops are what `for x in v` elaborates to: `e = v.len` is read once. The callback parameter and the `Alloc`/`Free` capabilities write nothing `v` reaches (the caller handed them as distinct storage), and `buf_push`'s footprint is `out`'s, so `i < v.len` holds at each `buf_get` (decision 629).
 //~ OUTCOME value 14
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get};
 fn total(v: &Buf<Int>, f: fn(Int) -> Int) -> Int {
     let s = 0;
     let i = 0usize;

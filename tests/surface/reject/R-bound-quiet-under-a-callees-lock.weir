@@ -1,0 +1,41 @@
+// surface-only R-bound-quiet-under-a-callees-lock ❌ R-Bound: a closure that a callee runs under its lock performs on a capability whose clause moves the task (decision 17398)
+//~ ERROR R-Bound @40
+use std::sched::{migrate};
+
+effect Ys {
+    linear fn ys();
+}
+
+handler Hop: shared strict for Ys {
+    linear fn ys() cont k {
+        migrate();
+        resume k(())
+    }
+}
+
+pub effect Y default migrates {
+    fn y() -> Int;
+}
+
+handler Moves: shared for Y {
+    fn y() {
+        with Hop;
+        ys();
+        1
+    }
+}
+
+fn locked(m: &Mutex<Int>, g: fn(Int) -> Int) -> Int with Lock {
+    m.with_lock(|n| g(*n))
+}
+
+fn f(m: &Mutex<Int>) -> Int with Lock, Y {
+    locked(m, |n| n +% y())
+}
+
+fn main() -> Int with Lock {
+    let m = mutex(1);
+    with Moves;
+    // The lock would be given back on another thread.
+    f(&m)
+}

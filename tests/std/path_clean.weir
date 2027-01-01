@@ -1,0 +1,115 @@
+// `Path::clean`: Go's table for `path.Clean` and names that only look like its marks, and every short path over three bytes against a plain
+// list of names, cleaned twice.
+use std::buf::{Buf};
+use std::path::{Path, PathBuf};
+use std::test::{assert_eq};
+
+// Go's `cleantests`, path/path_test.go, but for the last three.
+fn go_cleans_these() with Alloc, Panic {
+    let cases: [(&[u8], &[u8]); 37] = [
+        (b"", b"."),
+        (b"abc", b"abc"),
+        (b"abc/def", b"abc/def"),
+        (b"a/b/c", b"a/b/c"),
+        (b".", b"."),
+        (b"..", b".."),
+        (b"../..", b"../.."),
+        (b"../../abc", b"../../abc"),
+        (b"/abc", b"/abc"),
+        (b"/", b"/"),
+        (b"abc/", b"abc"),
+        (b"abc/def/", b"abc/def"),
+        (b"../", b".."),
+        (b"../../", b"../.."),
+        (b"/abc/", b"/abc"),
+        (b"abc//def//ghi", b"abc/def/ghi"),
+        (b"//abc", b"/abc"),
+        (b"///abc", b"/abc"),
+        (b"abc//", b"abc"),
+        (b"abc/./def", b"abc/def"),
+        (b"/./abc/def", b"/abc/def"),
+        (b"abc/.", b"abc"),
+        (b"abc/def/ghi/../jkl", b"abc/def/jkl"),
+        (b"abc/def/../ghi/../jkl", b"abc/jkl"),
+        (b"abc/def/..", b"abc"),
+        (b"abc/def/../..", b"."),
+        (b"/abc/def/../..", b"/"),
+        (b"abc/def/../../..", b".."),
+        (b"/abc/def/../../..", b"/"),
+        (b"abc/def/../../../ghi/jkl/../../../mno", b"../../mno"),
+        (b"/../abc", b"/abc"),
+        (b"abc/./../def", b"def"),
+        (b"abc//./../def", b"def"),
+        (b"abc/../../././../def", b"../../def"),
+        (b".hidden/...", b".hidden/..."),
+        (b"\xff/../\x00", b"\x00"),
+        (b"a/..b/..", b"a"),
+    ];
+    for (p, want) in &cases {
+        let got: PathBuf = Path::new(*p).clean();
+        assert_eq(got.as_bytes(), *want)
+    }
+}
+
+// What `p` is by a list of its names.
+fn plain(p: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let rooted = p is [b'/', ..];
+    let names: Buf<&[u8]> = Buf::new();
+    for name in p.split(b'/') {
+        match name {
+            b"" | b"." => (),
+            b".." => match names.last() {
+                Some(&last) if last != b".." => {
+                    names.pop();
+                },
+                _ => if !rooted { names.push(name) },
+            },
+            _ => names.push(name),
+        }
+    };
+    let out: Buf<u8> = Buf::new();
+    if rooted { out.push(b'/') };
+    for name in &names, i in 0.. {
+        if 0 < i { out.push(b'/') };
+        out.extend_from_slice(*name)
+    };
+    if out.is_empty() { out.push(b'.') };
+    out
+}
+
+// How many paths of up to five bytes are cleaned as their names say.
+fn every_short_path_is_as_its_names_say() -> usize with Alloc, Panic {
+    let cleaned = 0usize;
+    // One buffer for all, each after what stands there.
+    let out: Buf<u8> = Buf::from_slice(b"..");
+    for len in 0..6usize {
+        let many = 1usize;
+        for _ in 0..len { many *= 3 };
+        for n in 0..many {
+            let p = [0u8; 6];
+            let left = n;
+            for i in 0..len {
+                p[i] = b"a./"[left % 3];
+                left /= 3
+            };
+            Path::new(&p[..len]).clean_into(&mut out);
+            assert_eq(&out[2..], &plain(&p[..len])[..]);
+            if n % 5 == 0 {
+                let again: PathBuf = Path::new(&out[2..]).clean();
+                assert_eq(again.as_bytes(), &out[2..])
+            };
+            out.truncate(2);
+            cleaned += 1
+        }
+    };
+    assert_eq(&out[..], b"..");
+    cleaned
+}
+
+fn main() -> usize with Alloc, Panic {
+    go_cleans_these();
+    every_short_path_is_as_its_names_say()
+}
+
+//> outcome: value 364
+//> trace:

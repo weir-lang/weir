@@ -37,7 +37,7 @@ fn code(r: Result<usize, Int>) -> Int {
 }
 // `f` beneath `d`, opened READ | WRITE | CREATE.
 fn open_f[sy: Sys](d: &Fd, name: &Slice u8) -> Result<Fd, Int> {
-    sys_run[sy](op_openat(d, name, 7))
+    sys_run[sy](op_openat(d, name, 7, 0o644))
 }
 // With no descriptor free, through a fresh executor: a read's errno times 10, plus 1 when the
 // descriptor the executor then closed can be opened again.

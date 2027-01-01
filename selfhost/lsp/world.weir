@@ -2,7 +2,6 @@
 // one depends on, and std's. A module is read when something of it is first asked, and what is asked
 // of all of them is first looked for in their texts, which costs a hundredth of reading their trees.
 use std::buf::{Buf};
-use std::bytes::{is_ascii_alphanumeric};
 use std::cell::{OnceCell};
 use std::cmp::{DeriveEq, Eq};
 use std::id::{DeriveId, Id, Table};
@@ -10,7 +9,7 @@ use std::iter::{Iterator};
 use std::map::{HashMap};
 use std::string::{String};
 use std::test::{assert_eq};
-use lsp::document::{Document, Documents};
+use lsp::document::{Document, Documents, Heads};
 use lsp::library::{Files, InMemory, package};
 use lsp::scope::{declared_kind};
 use lsp::source::{Source, name_of};
@@ -46,6 +45,8 @@ struct Entry {
     // Its bytes, without the table of lines that few of the units are asked for.
     text: OnceCell<Buf<u8>>,
     source: OnceCell<Source>,
+    // In the place of `source`, once `World::read_all`.
+    heads: Option<Heads> = None,
     uses: OnceCell<Buf<Use>>,
 }
 
@@ -103,6 +104,34 @@ impl World {
         };
         w.add_modules(b"std", &std);
         w
+    }
+
+    // Reads every module there is, but those that an earlier completion read (`keep`) and that
+    // have the same text still: a completion looks into nearly all of std's, and to read them
+    // each time is most of what it would take.
+    pub fn read_all(&mut self) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let kept = self.docs.with_lock(|d| replace(&mut d.heads, HashMap::new()));
+        for u in self.units() {
+            if u == OWN { continue };
+            let src = self.src(u);
+            let heads = match kept.remove(&self.units.at(u).file) {
+                Some(h) if h.text.as_bytes() == src => h,
+                _ => Heads { text: Buf::from_slice(src), source: Source::heads(src) },
+            };
+            self.units.at_mut(u).heads = Some(heads)
+        }
+    }
+
+    // Leaves what `read_all` read to the next completion.
+    pub fn keep(self) with Alloc {alloc: tail}, Lock {
+        let World { units, docs, .. } = self;
+        let kept: HashMap<Buf<u8>, Heads> = HashMap::new();
+        while let Some(Entry { file, heads, .. }) = units.pop() {
+            if let Some(h) = heads {
+                kept.insert(file, h);
+            }
+        };
+        if !kept.is_empty() { docs.with_lock(|d| swap(&mut d.heads, &mut kept)) }
     }
 
     // The modules of the package at `dir` and of those its manifest names.
@@ -221,6 +250,7 @@ impl World {
 
     pub fn tree(&self, u: UnitId) -> &Tree with Alloc {alloc: tail}, Files, Lock, Panic {
         let unit = self.units.at(u);
+        if let Some(h) = &unit.heads { return &h.source.tree };
         if let Some(s) = unit.source.get() { return &s.tree };
         // Of another module what it declares is asked, and never what its functions do.
         let src = self.src(u);
@@ -231,7 +261,11 @@ impl World {
     // Whether the text of unit `u` has no error.
     pub fn is_parsed(&self, u: UnitId) -> Bool with Alloc {alloc: tail}, Files, Lock, Panic {
         let _ = self.tree(u);
-        self.units.at(u).source.get().is_some_and(|s| s.faults.is_empty())
+        let unit = self.units.at(u);
+        match &unit.heads {
+            Some(h) => h.source.faults.is_empty(),
+            None => unit.source.get().is_some_and(|s| s.faults.is_empty()),
+        }
     }
 
     // The files of the program but the one asked from and std's: those that its `use` lines reach,
@@ -474,7 +508,7 @@ impl World {
             let rest = self.src(u);
             while let Some(at) = rest.find(&head) {
                 rest = &rest[at + head.len()..];
-                if !rest.first().is_some_and(|c| is_ascii_alphanumeric(*c) || *c == b'_') {
+                if !rest.first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
                     return true
                 }
             }
@@ -482,8 +516,8 @@ impl World {
         false
     }
 
-    // Whether some `pub` item of unit `u` may be called something that starts with `begun`, in any
-    // case: by its text alone.
+    // Whether some `pub` item or named `impl` of unit `u` may be called something that starts with
+    // `begun`, in any case: by its text alone.
     pub fn may_declare(&self, u: UnitId, begun: &[u8]) -> Bool with
         Alloc {alloc: tail},
         Files,
@@ -501,6 +535,13 @@ impl World {
                 };
                 words += 1;
                 if words == 6 { break }
+            }
+        };
+        let rest = self.src(u);
+        while let Some(at) = rest.find(b"\nimpl ") {
+            rest = &rest[at + 6..];
+            if rest.len() >= begun.len() && rest[..begun.len()].eq_ignore_ascii_case(begun) {
+                return true
             }
         };
         false

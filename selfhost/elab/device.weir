@@ -12,7 +12,6 @@ use elab::owned::{owns_home};
 use elab::types::{BOOL, BYTES, INT, NO_TYS, Region, Ty, TyId, U8, UNIT, USIZE, WRONG};
 use refuse::{Refusing};
 use table::{Span};
-use token::{IntTy};
 
 // The prelude's memory orders.
 pub fn ordering(cx: &mut Cx) -> TyId with Alloc, Panic {
@@ -211,7 +210,7 @@ fn table(cx: &mut Cx, m: &mut Made, e: ExprId) -> Option<TyId> with Refusing {
 
 pub fn slot(cx: &mut Cx, m: &mut Made, o: Slot, es: &[ExprId]) -> TyId with Refusing {
     match o {
-        Enabled | ReapAt | FailAt | ShortAt | BytesAt | LabelAt => {
+        Enabled | ReapAt | FailAt | ShortAt | BytesAt | LabelAt | Timed | UntilAt | EndAt => {
             m.rooted(cx, Root::Loopback, Op::Slot(o))
         },
         // A cancel request reaches the table's blocking calls too, through the handler's `Sys`.
@@ -263,6 +262,7 @@ pub fn slot(cx: &mut Cx, m: &mut Made, o: Slot, es: &[ExprId]) -> TyId with Refu
         },
         Wake | Next | Parked | Killed | GroupCancelled | JoinedParked => BOOL,
         Label | LabelAt | Reap | ReapAt | FailAt | ShortAt | BytesAt | Inflight | Enabled => INT,
+        Timed | UntilAt | EndAt => INT,
         Park | PushReady | Drop | Done | Submit | Cancel | CancelAll | Kill => UNIT,
         GroupJoin | GroupClose | GroupCancel => UNIT,
     }
@@ -275,29 +275,29 @@ enum Takes: forget copy {
     Bytes,
     Room,
     Offset,
-    Address,
-    Port,
     Int,
 }
 
 pub fn op(cx: &mut Cx, m: &mut Made, o: Device, es: &[ExprId]) -> TyId with Refusing {
     for i in 0..es.len() {
         let takes = match (o, i) {
-            (Listen | Connect, 0) => Takes::Address,
-            (Listen | Connect, 1) => Takes::Port,
-            (Timeout, 0) => Takes::Int,
-            (Preopen, 0) => Takes::Bytes,
+            (Timeout | Signals, 0) => Takes::Int,
+            (Preopen | Listen | Connect | Bind | Resolve, 0) => Takes::Bytes,
             (Getrandom, 0) => Takes::Room,
             (Close, 0) => Takes::Owned,
             (_, 0) => Takes::Descriptor,
-            (Recv | ReadAt | List | Fstat, 1) => Takes::Room,
-            (Poll | Shutdown | Sockname, 1) => Takes::Int,
+            (Recv | ReadAt | List | Fstat | RecvFrom | Resolve, 1) => Takes::Room,
+            (Poll | Shutdown | Sockname | Lock | SetOption | GetOption, 1) => Takes::Int,
+            (Listen | Connect | Bind | Accept | ChildPipe | Kill, 1) => Takes::Int,
+            (Spawn, 1) => Takes::Descriptor,
+            (SetSize, 1) => Takes::Offset,
             (_, 1) => Takes::Bytes,
             (ReadAt | WriteAt | List, 2) => Takes::Offset,
-            (Renameat | Symlinkat, 2) => Takes::Bytes,
-            (Readlinkat | Sockname, 2) => Takes::Room,
+            (Renameat | Symlinkat | Linkat | SendTo | Spawn, 2) => Takes::Bytes,
+            (Readlinkat | Sockname | RecvFrom, 2) => Takes::Room,
             (_, 2) => Takes::Int,
-            _ => Takes::Room,
+            (Statat, _) => Takes::Room,
+            _ => Takes::Int,
         };
         let want = match takes {
             Takes::Descriptor => descriptor(cx),
@@ -305,8 +305,6 @@ pub fn op(cx: &mut Cx, m: &mut Made, o: Device, es: &[ExprId]) -> TyId with Refu
             Takes::Bytes => BYTES,
             Takes::Room => cx.types.view(Mutability::Mut, U8),
             Takes::Offset => USIZE,
-            Takes::Address => elab::types::U32,
-            Takes::Port => cx.types.of(Ty::Fixed(IntTy::U16)),
             Takes::Int => INT,
         };
         let n = expr(cx, es[i], Some(want));
@@ -317,11 +315,13 @@ pub fn op(cx: &mut Cx, m: &mut Made, o: Device, es: &[ExprId]) -> TyId with Refu
     let ok = match o {
         Now | Realtime => return INT,
         Timeout | Getrandom => return UNIT,
-        Poll => INT,
-        Accept | Listen | Connect | Openat | Cwd | Preopen => cx.types.of(Ty::Fd),
+        Poll | GetOption => INT,
+        Accept | Listen | Connect | Bind | Openat | Cwd | Preopen => cx.types.of(Ty::Fd),
+        Spawn | ChildPipe | SearchPath | FindProgram | Signals => cx.types.of(Ty::Fd),
         Close | Mkdirat | Removeat | Renameat | Sync | Symlinkat | Shutdown => UNIT,
+        Linkat | SetSize | Lock | SetOption | Kill => UNIT,
         Recv | Send | ReadAt | WriteAt | Size | List | Statat | Fstat | Readlinkat => USIZE,
-        Sockname => USIZE,
+        Sockname | SendTo | RecvFrom | Resolve => USIZE,
     };
     result(cx, ok, INT)
 }

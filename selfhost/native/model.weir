@@ -105,10 +105,6 @@ pub struct World {
     strict: Bool,
 }
 
-pub fn aligned(n: u64, to: u64) -> u64 with Panic {
-    (n + to - 1) / to * to
-}
-
 impl World {
     // The memory `m`'s program starts with.
     pub fn new(m: &Mir, strict: Bool) -> World with Alloc, Panic, Throw<Str> {
@@ -157,7 +153,7 @@ impl World {
     }
 
     fn take(&mut self, size: u64, align: u64) -> u64 with Panic {
-        let at = aligned(self.free, align);
+        let at = self.free.align_up(align);
         self.free = at + size;
         at
     }
@@ -216,7 +212,7 @@ impl World {
     pub fn agrees(&self, o: &World) -> Bool with Panic {
         for n in 0..self.globals.len().min(o.globals.len()) {
             let (at, to) = (self.globals[n], o.globals[n]);
-            let end = self.globals[..].get(n + 1).copied() ?? self.past;
+            let end = self.globals.get(n + 1).copied() ?? self.past;
             for k in 0..end - at {
                 if let Some(b) = self.byte(at + k) && o.byte(to + k) != Some(b) { return false }
             }
@@ -288,7 +284,7 @@ impl World {
     }
 
     fn gives(&mut self, size: u64, align: u64) -> u64 with Alloc, Panic, Throw<Str> {
-        let at = aligned(self.heap.0, align.max(16));
+        let at = self.heap.0.align_up(align.max(16));
         if self.heap.1 < at + size { throw("more storage than there is") };
         self.heap.0 = at + size;
         self.given.insert(at, size);
@@ -765,7 +761,7 @@ pub fn run(m: &Mir, w: &mut World, f: FunId, args: &[Word], floor: u64) -> Answe
     let e = Frame { args, regs: IdMap::new(), slots: Buf::new() };
     let top = floor;
     for s in g.slots.of(&m.slots) {
-        let at = aligned(top, s.align);
+        let at = top.align_up(s.align);
         w.blank(at, s.size);
         e.slots.push(at);
         top = at + s.size

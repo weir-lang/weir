@@ -1,7 +1,7 @@
 // corpus.md §5.T A-shape-generic-iter-position-write ✅ R-ShapeStable clause 12: an iterator generic over a closed `T: owned` writes its own `Option` position while its item borrows an element behind its `&List<T>` field
 // The handler names no capability on `T`, so the item `v: &T` points at a place of type `T` and at no part inside one; no `T` lies in an `Option<usize>`, so writing `__self.at` keeps `v` (clause 11), as for an `Int` element (decision 10061; agent benchmark probe `payload-borrow-generic.weir`).
 //~ OUTCOME value 12
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 use std::iter::{Iterator};
 struct Link: forget { next: Option<usize> }
 struct List<T>: destruct { vals: Buf<T>, links: Buf<Link> }

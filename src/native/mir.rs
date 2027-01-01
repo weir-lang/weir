@@ -1495,6 +1495,17 @@ rt_fns! {
     StdinRead = "weir_rt_stdin_read" (Ptr, I64, S8, Ptr) -> Void;
     /// The root `Terminal`'s ops: whether the standard stream of this descriptor is a terminal.
     IsTerminal = "weir_rt_is_terminal" (S8) -> I8;
+    /// How many columns (0) or rows (1) the terminal has.
+    TerminalSize = "weir_rt_terminal_size" (S8) -> I64;
+    /// The root `Threads`' `name_errno(b)` (0), `pin_errno(b)` (1) and `cpus_errno(b)` (2): which,
+    /// the view, its length, the result's (tag, value).
+    Thread = "weir_rt_thread_op" (S8, Ptr, I64, Ptr) -> Void;
+    /// The root `Threads.stack_size(bytes)`.
+    StackSize = "weir_rt_stack_size" (I64) -> Void;
+    /// The root `Threads.threads_refused()`.
+    ThreadsRefused = "weir_rt_threads_refused" () -> I64;
+    /// The root `Threads.cpu_quota()`.
+    CpuQuota = "weir_rt_cpu_quota" () -> I64;
     OutUnit = "weir_rt_out_unit" () -> Void;
     OutInt = "weir_rt_out_int" (I64) -> Void;
     OutUint = "weir_rt_out_uint" (I64) -> Void;
@@ -1673,6 +1684,9 @@ rt_fns! {
     SlotBytesAt = "weir_rt_slot_bytes_at" (Ptr, I64) -> I64;
     SlotLabelAt = "weir_rt_slot_label_at" (Ptr, I64, I8) -> I64;
     SlotShortAt = "weir_rt_slot_short_at" (Ptr, I64, I64) -> I64;
+    SlotTimed = "weir_rt_slot_timed" (Ptr) -> I64;
+    SlotUntilAt = "weir_rt_slot_until_at" (Ptr, I64) -> I64;
+    SlotEndAt = "weir_rt_slot_end_at" (Ptr, I64, I64) -> I64;
     SlotCompletion = "weir_rt_slot_completion" (Ptr) -> Void;
     /// Hands a clause's `resume` value to its device perform site, as `slot_take` hands a
     /// completion.
@@ -1681,6 +1695,9 @@ rt_fns! {
     /// perform site: one truth, where `SlotCompletion` and `SlotHand` move a `WeirResult`.
     SlotCompletionBool = "weir_rt_slot_completion_bool" () -> I8;
     SlotHandBool = "weir_rt_slot_hand_bool" (I8) -> Void;
+    /// Before an `op_resolve`: the program's one mention of the resolver of the runtime in Weir,
+    /// which a program without it is linked without.
+    Resolves = "weir_rt_resolves" () -> Void;
     SysRun = "weir_rt_sys_run" (I64, Ptr, Ptr, I64, Ptr, I64, I64, I64, Ptr) -> Void;
     SysTry = "weir_rt_sys_try" (I64, Ptr, Ptr, I64, Ptr, I64, I64, I64, Ptr) -> I8;
     SysRunIn = "weir_rt_sys_run_in" (Ptr, I64, Ptr, Ptr, I64, Ptr, I64, I64, I64, Ptr) -> I8;
@@ -1973,8 +1990,8 @@ pub enum CPass {
     Nullable(LayoutId),
 }
 
-/// A `par` site and, when its branches stay on one thread, the drive-capable handler outside
-/// it they could drive from several threads at once.
+/// A `par` site and, when its branches stay on one thread, what they could drive from several at
+/// once.
 #[derive(Clone, Debug)]
 pub struct ParVerdict {
     pub span: Span,
@@ -2044,7 +2061,8 @@ mod tests {
             match f {
                 AddrField::Family => ("FAMILY", Some(AddrField::Port)),
                 AddrField::Port => ("PORT", Some(AddrField::Ip)),
-                AddrField::Ip => ("IP", None),
+                AddrField::Ip => ("IP", Some(AddrField::Scope)),
+                AddrField::Scope => ("SCOPE", None),
             }
         }
         // The `F(NAME, offset, width)` rows of rt_dev.h's `#define <table>(F)`.
@@ -2076,7 +2094,12 @@ mod tests {
             "#define WEIR_DEV_STAT_MASK_ALL {STAT_MASK_ALL:#x}\n"
         ));
         has(format!("#define WEIR_DEV_ADDR_LEN {}\n", AddrField::LEN));
+        has(format!(
+            "#define WEIR_DEV_ADDR_LEN_V6 {}\n",
+            AddrField::LEN_V6
+        ));
         has(format!("#define WEIR_DEV_ADDR_IPV4 {}\n", AddrField::IPV4));
+        has(format!("#define WEIR_DEV_ADDR_IPV6 {}\n", AddrField::IPV6));
         has(format!(
             "#define WEIR_DEV_SIM_WALL_EPOCH_NS INT64_C({SIM_WALL_EPOCH_NS})\n"
         ));

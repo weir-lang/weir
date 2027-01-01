@@ -16,6 +16,12 @@ enum Settle {
     /// Every unsynced change but the last kept, and of a file's last write the part `Tear`
     /// says; of the names, the last change taken back.
     Torn(Tear),
+    /// Of a file, every change of its length kept and every write lost: the length went to the
+    /// journal and the data nowhere.
+    Lengths,
+    /// Of a file, its oldest write lost and every later change kept: the disk wrote them in another
+    /// order than the program, which no sync between them forbids.
+    Hole,
 }
 
 /// What of a file's last unsynced write a torn outcome puts on the disk, its first half being
@@ -34,6 +40,18 @@ enum Tear {
 }
 
 impl Settle {
+    /// `how` read totally for a file's unsynced writes `ws`: the outcomes past the others, where
+    /// they have them (`lengths_part`, then `has_hole`), and else as `of` says.
+    fn of_file(how: i64, ws: &[Unsynced]) -> Settle {
+        if lengths_part(ws) && how == tears(ws) {
+            Settle::Lengths
+        } else if has_hole(ws) && how == file_outcomes(ws) - 1 {
+            Settle::Hole
+        } else {
+            Settle::of(how)
+        }
+    }
+
     /// `how` read totally: 0 or less is lost, 1 kept, 2 torn as a prefix, 3 torn with its
     /// first half unwritten, 4 or more torn with its second half unwritten (a name change's
     /// torn outcomes are one).
@@ -84,10 +102,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 ..
             }) => h.sync_data().map_err(|e| errno(&e)),
             Desc::Dir { .. } => unreachable!("a directory is synced above"),
-            Desc::HostDir(p) => std::fs::File::open(p)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| errno(&e)),
-            Desc::Listener(_) | Desc::Conn(_) => Err(EINVAL),
+            Desc::HostDir(d) => d.sync(),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => Err(EINVAL),
+            Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => Err(EINVAL),
+            Desc::Search(_) | Desc::Signals(_) => Err(EINVAL),
             Desc::Closed => return ill("a sync of a closed descriptor"),
         };
         if res.is_ok()
@@ -100,16 +118,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// A sync of directory `d`: the name changes of its entries become durable, and so does
     /// each earlier one that changed an entry of a directory a durable one changed, newest
-    /// first, so what stays unsynced is never something a durable change depends on. A doomed
+    /// first, or moved a directory that one moved another beneath (`NameChange::stands_on`), so
+    /// what stays unsynced is never something a durable change depends on. A doomed
     /// change stays: a failed sync left it, and no sync makes it durable.
     fn names_synced(&mut self, d: usize) {
-        let mut dirs = vec![d];
-        let mut durable = vec![false; self.names_unsynced.len()];
-        for (i, c) in self.names_unsynced.iter().enumerate().rev() {
-            if !c.doomed && c.shares(&dirs) {
-                durable[i] = true;
-                dirs.extend(c.edits.iter().map(|e| e.0));
-            }
+        let cs = &self.names_unsynced;
+        let mut durable = vec![false; cs.len()];
+        for (i, c) in cs.iter().enumerate().rev() {
+            let under = |j: usize| durable[j] && cs[j].stands_on(c);
+            durable[i] = !c.doomed && (c.changed(d) || (i + 1..cs.len()).any(under));
         }
         let (done, left) = split_by(std::mem::take(&mut self.names_unsynced), &durable);
         self.names_unsynced = left;
@@ -117,25 +134,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Which unsynced name changes are process `who`'s item (-1: every process's): those its
-    /// ops made (`by`), with each change sharing a directory with one in it, earlier or later,
+    /// ops made (`by`), with each change standing on one in it or under one (`spread`),
     /// whoever made it, so taking the item back or making it durable leaves no change outside
     /// it on a state the item changed (R-Device clause 13).
     fn item_names(&self, who: i64) -> Vec<bool> {
         let cs = &self.names_unsynced;
         let mut mine: Vec<bool> = cs.iter().map(|c| who == -1 || c.by == who).collect();
-        let mut grew = true;
-        while grew {
-            grew = false;
-            let dirs: Vec<usize> = (cs.iter().zip(&mine))
-                .filter(|(_, m)| **m)
-                .flat_map(|(c, _)| c.edits.iter().map(|e| e.0))
-                .collect();
-            for (c, m) in cs.iter().zip(mine.iter_mut()) {
-                if !*m && c.shares(&dirs) {
-                    *m = true;
-                    grew = true;
-                }
-            }
+        if who != -1 {
+            spread(cs, &mut mine, |_| true);
         }
         mine
     }
@@ -145,7 +151,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn file_of(&self, who: i64) -> Option<usize> {
         (self.files.iter()).position(|x| match x {
             FsNode::File {
-                linked: true,
+                links: 1..,
                 unsynced,
                 ..
             } => unsynced.iter().any(|w| who == -1 || w.by == who),
@@ -176,9 +182,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// describes, the name changes before any file, is left as a crash with outcome `how` leaves
     /// it, and durable; `disk_unsynced(who)` of what is left.
     pub(in crate::interp) fn disk_settle(&mut self, who: i64, how: i64) -> i64 {
-        let how = Settle::of(how);
         let mine = self.item_names(who);
         if mine.contains(&true) {
+            let how = Settle::of(how);
             let (cs, rest) = split_by(std::mem::take(&mut self.names_unsynced), &mine);
             self.names_unsynced = rest;
             // The crash takes the error a failed sync of a directory they changed left from the
@@ -191,7 +197,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 .map(|i| match how {
                     Settle::Lost => true,
                     Settle::Kept => cs[i].doomed,
-                    Settle::Torn(_) => cs[i].doomed || Some(i) == last,
+                    Settle::Torn(_) | Settle::Lengths | Settle::Hole => {
+                        cs[i].doomed || Some(i) == last
+                    }
                 })
                 .collect();
             if self.notes.is_some() {
@@ -209,6 +217,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             self.undo_names(gone);
             self.names_durable(kept);
         } else if let Some(n) = self.file_of(who) {
+            let how = match &self.files[n] {
+                FsNode::File { unsynced, .. } => Settle::of_file(how, unsynced),
+                FsNode::Dir { .. } | FsNode::Link { .. } => Settle::of(how),
+            };
             if self.notes.is_some() {
                 let lines = self.settle_text(n, how);
                 self.note_disk(lines);
@@ -221,7 +233,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `disk_lose[lb](f, how)` (R-Device clause 13): what a failed sync of `f` was to make
     /// durable, a simulated file's unsynced writes or a simulated directory's unsynced name
-    /// changes with every later one that changed an entry of a directory one of them changed,
+    /// changes with every later one that stands on one of them (`NameChange::stands_on`),
     /// is doomed (`how` 0 or less: still read, but no sync makes it durable until a later name
     /// change revives a directory's (`note_names`), and every crash takes it back) or taken back now
     /// (`how` 1 or more: as if evicted, as a crash's lost outcome takes it), and `f`'s node and
@@ -255,13 +267,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 i64::from(any)
             }
             Err(d) => {
-                let mut dirs = vec![d];
-                let mut lost = vec![false; self.names_unsynced.len()];
-                for (i, c) in self.names_unsynced.iter().enumerate() {
-                    if c.shares(&dirs) {
-                        lost[i] = true;
-                        dirs.extend(c.edits.iter().map(|e| e.0));
-                    }
+                let cs = &self.names_unsynced;
+                let mut lost = vec![false; cs.len()];
+                for (i, c) in cs.iter().enumerate() {
+                    lost[i] = c.changed(d) || (0..i).any(|j| lost[j] && c.stands_on(&cs[j]));
                 }
                 let any = lost.contains(&true);
                 if any && self.notes.is_some() {
@@ -365,11 +374,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// read before anything takes it back.
     fn change_text(&self, c: &NameChange) -> String {
         match c.edits.as_slice() {
-            [(fd, from, _), (td, to, _)] => format!(
-                "the rename of {} to {}",
-                self.entry_path(*fd, from),
-                self.entry_path(*td, to)
-            ),
+            [(fd, from, _), (td, to, _)] => {
+                let (from, to) = (self.entry_path(*fd, from), self.entry_path(*td, to));
+                if c.swaps {
+                    format!("the exchange of {from} and {to}")
+                } else {
+                    format!("the rename of {from} to {to}")
+                }
+            }
             [(d, name, old)] => {
                 let p = self.entry_path(*d, name);
                 let now = match &self.files[*d] {
@@ -389,8 +401,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// `12 bytes written at 0 to disk0/log`: write `w` to file `n`.
+    /// `12 bytes written at 0 to disk0/log`: write `w` to file `n`; `the change of size of
+    /// disk0/log to 12` where it was that.
     fn write_text(&self, n: usize, w: &Unsynced) -> String {
+        if let Some(to) = w.to {
+            return format!("the change of size of {} to {to}", self.file_path(n));
+        }
         let s = if w.len == 1 { "" } else { "s" };
         format!(
             "{} byte{s} written at {} to {}",
@@ -416,6 +432,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Vec::new();
         };
         let last = unsynced.iter().rposition(|w| !w.doomed);
+        let first = oldest(unsynced);
         (unsynced.iter().enumerate())
             .map(|(i, w)| {
                 let t = self.write_text(n, w);
@@ -423,6 +440,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 match how {
                     _ if w.doomed => format!("lost: {t} (its sync failed)"),
                     Settle::Lost => format!("lost: {t}"),
+                    Settle::Lengths if w.to.is_none() => format!("lost: {t}"),
+                    Settle::Hole if Some(i) == first => format!("lost: {t}"),
+                    Settle::Torn(_) if Some(i) == last && w.to.is_some() => format!("lost: {t}"),
                     Settle::Torn(tear) if Some(i) == last => match tear {
                         Tear::Prefix if h == 0 => format!("lost: {t}"),
                         Tear::Prefix => format!("torn: {t}: the first {h} on the disk"),
@@ -433,7 +453,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                             "torn: {t}: the first {h} on the disk, the last {rest} not, the file as long as if they were"
                         ),
                     },
-                    Settle::Kept | Settle::Torn(_) => format!("kept: {t}"),
+                    Settle::Kept | Settle::Torn(_) | Settle::Lengths | Settle::Hole => {
+                        format!("kept: {t}")
+                    }
                 }
             })
             .collect()
@@ -453,15 +475,49 @@ fn names_outcomes<'c>(cs: impl Iterator<Item = &'c NameChange>) -> i64 {
 /// In how many ways a crash can leave a file's unsynced writes `ws`, a doomed one always taken
 /// back, as `Settle::of` numbers them: lost (only that when every write is doomed), kept, and
 /// the last write not doomed torn to its first half, to its second half, and, when it grew the
-/// file, to its first half at full length. A write of one byte does not tear: its only torn
-/// outcome takes it back whole, none when it is the only write not doomed.
+/// file, to its first half at full length. A write of one byte does not tear, nor a change of
+/// size: its only torn outcome takes it back whole, none when it is the only write not doomed. After
+/// them come `Settle::Lengths`, where that is none of the others, and `Settle::Hole`.
 fn file_outcomes(ws: &[Unsynced]) -> i64 {
+    tears(ws) + i64::from(lengths_part(ws)) + i64::from(has_hole(ws))
+}
+
+/// Whether `ws` hold two writes not doomed, of which the disk may write the later alone, which is
+/// not all kept: not where a later one covers the oldest.
+fn has_hole(ws: &[Unsynced]) -> bool {
+    let mut live = ws.iter().filter(|w| !w.doomed && w.to.is_none());
+    let Some(first) = live.next() else {
+        return false;
+    };
+    let covers = |w: &Unsynced| w.off <= first.off && first.off + first.len <= w.off + w.len;
+    live.clone().next().is_some() && !live.any(covers)
+}
+
+/// The oldest write of `ws` not doomed, which `Settle::Hole` loses.
+fn oldest(ws: &[Unsynced]) -> Option<usize> {
+    ws.iter().position(|w| !w.doomed && w.to.is_none())
+}
+
+/// Whether `ws` hold a change of length and a write, neither doomed, which the disk may part and no
+/// other outcome does: not where the one write is the last and of one byte, which a tear loses.
+fn lengths_part(ws: &[Unsynced]) -> bool {
+    let live = || ws.iter().filter(|w| !w.doomed);
+    let torn_alone = |w: &Unsynced| w.len <= 1 && live().filter(|w| w.to.is_none()).count() == 1;
+    live().any(|w| w.to.is_some())
+        && live().any(|w| w.to.is_none())
+        && !live()
+            .next_back()
+            .is_some_and(|w| w.to.is_none() && torn_alone(w))
+}
+
+/// The outcomes `Settle::of` numbers.
+fn tears(ws: &[Unsynced]) -> i64 {
     let mut live = ws.iter().filter(|w| !w.doomed);
     let Some(last) = live.next_back() else {
         return 1;
     };
     if last.len <= 1 {
-        // One byte does not tear: torn takes it back whole, which is lost when it is alone.
+        // One byte or a length does not tear: torn takes it back whole, which is lost when it is alone.
         if live.next().is_none() { 2 } else { 3 }
     } else if last.off + last.len > last.before {
         5
@@ -477,19 +533,24 @@ fn file_outcomes(ws: &[Unsynced]) -> i64 {
 /// and than a torn one, stays as it is.
 fn settle_writes(bytes: &mut Vec<u8>, writes: &[Unsynced], how: Settle) {
     let last = writes.iter().rposition(|w| !w.doomed);
-    let whole = |i: usize| !writes[i].doomed && (Some(i) != last || how == Settle::Kept);
-    // The oldest write not kept whole: every older one stays as it is.
-    let from = if how == Settle::Lost {
-        Some(0)
-    } else {
-        (0..writes.len()).find(|&i| !whole(i))
+    let first = oldest(writes);
+    let whole = |i: usize| {
+        !writes[i].doomed
+            && match how {
+                Settle::Lost => false,
+                Settle::Kept => true,
+                Settle::Torn(_) => Some(i) != last,
+                Settle::Lengths => writes[i].to.is_some(),
+                Settle::Hole => Some(i) != first,
+            }
     };
-    let Some(from) = from else {
+    // The oldest write not kept whole: every older one stays as it is.
+    let Some(from) = (0..writes.len()).find(|&i| !whole(i)) else {
         return;
     };
     let mut data = Vec::with_capacity(writes.len() - from);
-    for w in writes[from..].iter().rev() {
-        let keep = how != Settle::Lost && !w.doomed;
+    for (i, w) in writes.iter().enumerate().skip(from).rev() {
+        let keep = whole(i) || matches!(how, Settle::Torn(_)) && Some(i) == last;
         data.push(keep.then(|| bytes[w.off..w.off + w.len].to_vec()));
         w.undo(bytes);
     }
@@ -497,6 +558,12 @@ fn settle_writes(bytes: &mut Vec<u8>, writes: &[Unsynced], how: Settle) {
         let (Some(d), w) = (d, &writes[i]) else {
             continue;
         };
+        if let Some(to) = w.to {
+            if whole(i) {
+                bytes.resize(to, 0);
+            }
+            continue;
+        }
         let h = w.len / 2;
         match how {
             Settle::Torn(tear) if Some(i) == last => match tear {
@@ -545,10 +612,11 @@ pub(super) fn synced(bytes: &[u8], unsynced: &mut Vec<Unsynced>) {
     let off = (disk.iter().zip(bytes))
         .position(|(a, b)| a != b)
         .unwrap_or(disk.len());
-    if off < bytes.len() {
+    if off < bytes.len() || off < disk.len() {
         unsynced.push(Unsynced {
             off,
             len: bytes.len() - off,
+            to: None,
             before: disk.len(),
             old: disk[off..].to_vec(),
             doomed: true,
@@ -568,9 +636,9 @@ fn split_by(cs: Vec<NameChange>, marked: &[bool]) -> (Vec<NameChange>, Vec<NameC
 
 impl Unsynced {
     /// Takes the write back from `bytes`, which no later write still changes: the bytes it
-    /// overwrote return and the file is cut to its length before it.
+    /// overwrote or cut return and the file has its length before it.
     fn undo(&self, bytes: &mut Vec<u8>) {
-        bytes[self.off..self.off + self.old.len()].copy_from_slice(&self.old);
+        put(bytes, self.off, &self.old);
         bytes.truncate(self.before);
     }
 }

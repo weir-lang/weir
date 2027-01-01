@@ -2,10 +2,11 @@
 // (joins.weir), and C's library (libc.weir, process.weir).
 use std::raw::{fn_addr, ptr_addr};
 use std::num::{};
+use rt::flags::{stack_asked};
 use rt::joins::{};
 use rt::libc::{};
-use rt::process::{own_stack, pthread_create, pthread_join};
-use rt::stacks::{STACK};
+use rt::process::{above, own_stack, pthread_create, pthread_join};
+use rt::stacks::{on_asked, starts_on};
 use rt::sys::{At};
 use rt::tools::{};
 
@@ -19,22 +20,44 @@ extern "C" fn branch(b: usize) link "weir_rt_branch" {
 
 // A branch on a thread of its own, whose fault handlers run on a stack of their own.
 export "C" fn weir_rt_guarded_branch(b: usize) -> usize {
-    let lo = own_stack();
-    guard(lo +% STACK, lo);
+    let (lo, size) = own_stack();
+    starts_on(size);
+    guard(lo +% size, lo);
     branch(b);
     0
 }
 
+// Of a thread to be started, what `pthread_create` reads of its attributes; and what it is known by.
+struct Made: forget {
+    how: [usize; 4],
+    thread: usize,
+}
+
 #[thread_local]
-static MADE: usize;
+static MADE: Made;
 
 // A thread that runs `weir_rt_branch(b)`, or below 0 the error for which there is none to have.
 export "C" fn rt_thread_start(b: usize) -> i64 {
-    let t: At<usize> = At::of(MADE);
-    let e = pthread_create(t.0, 0, ptr_addr(fn_addr(weir_rt_guarded_branch)), b);
-    if e == 0 { (*t.get()).wrap() } else { 0 -% i64::from(e) }
+    let t: At<Made> = At::of(MADE);
+    t.get().how[1] = stack_asked().load(Relaxed);
+    let e = pthread_create(t.0 +% 32, t.0, ptr_addr(fn_addr(weir_rt_guarded_branch)), b);
+    if e == 0 { t.get().thread.wrap() } else { 0 -% i64::from(e) }
 }
 
 export "C" fn rt_thread_join(thread: usize) {
     let _ = pthread_join(thread, 0);
+}
+
+// A thread that runs the C function at `body` on `with_` for ever, which nobody waits for: 0, or an errno.
+export "C" fn rt_thread_apart(body: usize, with_: usize) -> i32 {
+    let t: At<Made> = At(ptr_addr(MADE));
+    t.get().how = [0, 0, 0, 1];
+    let e = pthread_create(t.0 +% 32, t.0, body, with_);
+    t.get().how[3] = 0;
+    e
+}
+
+// Runs the C function `run(with_)` on a stack of the size the program asked for (stacks.weir `on_asked`).
+export "C" fn rt_on_asked_stack(run: usize, with_: usize) -> Bool {
+    on_asked(run, with_, 0, above())
 }

@@ -7,7 +7,7 @@ use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use ast::{Mutability};
-use check::canon::{bound_at, mentions};
+use check::canon::{bound_at, mentions, required};
 use check::cx::{Cx};
 use check::conform;
 use check::footprint::{Write};
@@ -356,13 +356,16 @@ fn moves_only(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
         let t = rows(&cx.prog.params, f.params)[i].ty;
         let u = t;
         // What an `&mut` points to is a place, which holds the borrow that its type writes.
+        let place = false;
         while let Ty::Borrow(m, v) = cx.ty(u) {
             u = v;
-            if m == Mutability::Mut { break }
+            place = m == Mutability::Mut;
+            if place { break }
         };
         if borrows_bare(cx, u) { return false };
         if into::is_plain(cx, t) { continue };
-        if unowned::params(cx, t).iter().any(|p| lent.contains(p)) { return false }
+        let held = unowned::params(cx, if place { u } else { t });
+        if held.iter().any(|p| lent.contains(p)) { return false }
     };
     true
 }
@@ -384,7 +387,8 @@ fn lent_params(cx: &mut Cx, f: Fn) -> Buf<ParamId> with Alloc, Panic {
         let q = cx.prog.tparam(p);
         if q.reflect.is_some() { out.push(p) };
         for k in 0..q.canon.count() {
-            let c = bound_at(cx, q.canon, k);
+            let t = cx.types.of(Ty::Param(p));
+            let c = required(cx, bound_at(cx, q.canon, k), t, &Inst::new());
             ops(cx, c.effect, c.args, &mut out)
         }
     };
@@ -774,7 +778,7 @@ const WITHIN: &[u8] = b"clause within ";
 pub fn says_within(cx: &Cx, h: HandlerId, out: &mut Buf<u8>) with Alloc, Panic {
     let all: Buf<(u32, &Within)> = Buf::new();
     for (k, w) in &cx.feet.within { if k.0 == h.0 { all.push((k.1, w)) } };
-    all.sort_by(|a, b| a.0 < b.0);
+    all.sort_by(|a, b| a.0.cmp(&b.0));
     for (k, Within { params, closure }) in &all {
         if params.is_empty() && closure.is_none() { continue };
         out.extend_from_slice(WITHIN);

@@ -45,7 +45,21 @@ effect Sys {}
 // The simulated network's authority (systems.md §16.4): `slot_submit[lb]` puts an op on the
 // in-memory loopback network on every backend, and the program chooses which enabled op completes.
 effect Loopback {}
-effect Threads { tail op start() -> Unit; }
+// Starting threads and what they are like (decision 17271): `name_errno` and `pin_errno` act on the
+// calling thread, whose name and CPUs a thread it starts begins with; `cpus_errno` writes the calling
+// thread's as a mask, bit `i % 8` of byte `i / 8` for CPU `i`, and answers how many bytes that
+// takes; `stack_size` says the least stack of the threads started from here on, and `threads_refused`
+// how many branches of a `par` the system had no thread for; `cpu_quota`, how many CPUs' time the
+// process may use, 0 for any.
+effect Threads {
+    tail op start() -> Unit;
+    tail op name_errno(name: &Slice u8) -> Result<Unit, Int>;
+    tail op pin_errno(cpus: &Slice u8) -> Result<Unit, Int>;
+    tail op cpus_errno(b: &mut Slice u8) -> Result<usize, Int>;
+    tail op stack_size(bytes: usize) -> Unit;
+    tail op threads_refused() -> usize;
+    tail op cpu_quota() -> usize;
+}
 effect Lock    { tail op with_lock(m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int; }
 // The process's arguments, environment and exit status (systems.md §11.13, decisions 4135, 4136).
 struct ExitCode: forget copy { code: u8 }
@@ -81,11 +95,14 @@ effect Stdin {
 
 // Whether each standard stream is a terminal (systems.md §28.2): a program that colours or lays
 // out what it prints for a reader asks `stdout`. False for a pipe, a file or a closed stream, and
-// in every run whose streams the interpreter or `--report` captures.
+// in every run whose streams the interpreter or `--report` captures. `columns` and `rows` are the
+// size of the first of stdout, stderr and stdin that is a terminal, 0 where none is or it says none.
 effect Terminal {
     tail op stdin() -> Bool;
     tail op stdout() -> Bool;
     tail op stderr() -> Bool;
+    tail op columns() -> usize;
+    tail op rows() -> usize;
 }
 
 // CPU features as capabilities (systems.md §18.4, decision 9460). The root's `Cpu` answers
@@ -429,6 +446,17 @@ const ALLOC_KINDS: &[(&str, Kind)] = &[
     ("resize", Kind::Tail),
 ];
 
+/// The root `Threads`' clauses.
+const THREADS_KINDS: &[(&str, Kind)] = &[
+    ("start", Kind::Tail),
+    ("name_errno", Kind::Tail),
+    ("pin_errno", Kind::Tail),
+    ("cpus_errno", Kind::Tail),
+    ("stack_size", Kind::Tail),
+    ("threads_refused", Kind::Tail),
+    ("cpu_quota", Kind::Tail),
+];
+
 const fn handler(
     effect: RootEffect,
     kinds: &'static [(&'static str, Kind)],
@@ -495,7 +523,7 @@ const ROOT: &[RootHandler] = &[
     // network with it, and `slot_reap_at` completes the one the program picks (systems.md §16.4).
     handler(RootEffect::Loopback, &[], (IO, &[])),
     // Starts an OS thread, whose stack and record come from the heap under its lock.
-    handler(RootEffect::Threads, &[("start", Kind::Tail)], (Ground::of(&[GroundAtom::Thread]).union(HEAP_BLOCK), &[])),
+    handler(RootEffect::Threads, THREADS_KINDS, (Ground::of(&[GroundAtom::Thread]).union(HEAP_BLOCK), &[])),
     handler(RootEffect::Lock, &[("with_lock", Kind::Tail)], (BLOCK, &[])),
     // Reading the process's arguments and variables blocks on nothing.
     handler(RootEffect::Env, &[("arg", Kind::Tail), ("var", Kind::Tail), ("var_at", Kind::Tail), ("program", Kind::Tail)], (NONE, &[])),

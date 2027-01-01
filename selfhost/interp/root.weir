@@ -11,6 +11,7 @@ use interp::own;
 use interp::plain;
 use interp::region;
 use interp::stop::{Stepping, Stopped, halt, ill};
+use interp::state::task::{CPUS};
 use interp::sync;
 use interp::value::{HEAP, InstId, Value};
 use interp::watch::{Noted, Watch, Watching};
@@ -107,8 +108,9 @@ pub fn perform(m: &mut Machine, i: InstId, op: Name, args: &[Value]) -> Next wit
         },
         (b"Env", _) => Next::Value(environment(m, op, args)),
         (b"Cpu", _) => Next::Value(Value::Bool(cpu(op_name))),
+        (b"Terminal", b"columns" | b"rows") => Next::Value(Value::count(0)),
         (b"Terminal", _) => Next::Value(Value::Bool(false)),
-        (b"Threads", b"start") => Next::Value(Value::Unit),
+        (b"Threads", _) => Next::Value(threads(m, op, args)),
         (b"Alloc" | b"Free", _) => region::root(m, m.inst(i).area ?? HEAP, op, args),
         (b"Lock", _) => sync::lock(m, op, args),
         _ => ill(f"the root's `{effect}` has no op `{op_name}`"),
@@ -117,6 +119,45 @@ pub fn perform(m: &mut Machine, i: InstId, op: Name, args: &[Value]) -> Next wit
 
 const ENOENT: i64 = 2;
 const EINVAL: i64 = 22;
+
+// Op `op` of the root's `Threads`. The machine has two CPUs, refuses no thread and measures no stack;
+// a name is checked and goes nowhere.
+fn threads(m: &mut Machine, op: Name, args: &[Value]) -> Value with Watching {
+    let c = m.code;
+    let now = m.tasks.now;
+    match c.names.text(op) {
+        b"start" | b"stack_size" => Value::Unit,
+        b"threads_refused" | b"cpu_quota" => Value::count(0),
+        b"cpus_errno" => {
+            let to = span_mut(m, args[0]);
+            let room = usize::from(to.len);
+            if room < 8 || room % 8 != 0 {
+                return plain::made(m, c.answers.counted, name::ERR, &[Value::Int(EINVAL)])
+            };
+            write(m, to, &[m.tasks.threads.at(now).cpus, 0, 0, 0, 0, 0, 0, 0]);
+            counted(m, 8)
+        },
+        text => {
+            let s = span(m, args[0]);
+            let b: Buf<u8> = Buf::new();
+            read(m, s, &mut b);
+            let done = match text {
+                b"name_errno" => b.len() <= 15 && !b.contains(b'\0'),
+                b"pin_errno" => {
+                    let asked = (b.as_slice().first().copied() ?? 0) & CPUS;
+                    if asked != 0 { m.tasks.threads.at_mut(now).cpus = asked };
+                    asked != 0
+                },
+                _ => ill(f"the root's `Threads` has no op `{text}`"),
+            };
+            if done {
+                plain::made(m, c.answers.done, name::OK, &[Value::Unit])
+            } else {
+                plain::made(m, c.answers.done, name::ERR, &[Value::Int(EINVAL)])
+            }
+        },
+    }
+}
 
 // Op `op` of the root's `Env`: as much of the text it finds as fits the view it is given, and its
 // whole length.

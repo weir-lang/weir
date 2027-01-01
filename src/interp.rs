@@ -67,6 +67,7 @@ mod arith;
 mod array;
 mod builtin;
 mod bytes;
+mod child;
 mod constant;
 mod desc;
 mod device;
@@ -90,6 +91,7 @@ mod row;
 mod run;
 mod sched;
 mod shared;
+mod signals;
 mod simd;
 mod slots;
 mod statics;
@@ -104,7 +106,7 @@ mod weak;
 use crate::coins::Space;
 pub(crate) use constant::eval_const;
 use desc::{Desc, Finish, InFlight, OpenFile};
-use device::{SysCall, device_operand};
+use device::{Blocked, SysCall, device_operand};
 use drop::{DropCaps, RcDrop, SelfField, destroy_caps};
 use env::*;
 pub use explain::{Deviation, Explained};
@@ -1316,6 +1318,8 @@ enum Mode<'p> {
     Ret(Value<'p>),
     Unwind(Box<Unwind<'p>>),
     Exit(Box<Exit<'p>>),
+    /// A device call that blocked, its operands evaluated: it is tried again as it stands.
+    Again(Box<Blocked<'p>>),
 }
 
 // Every turn moves a step's result and pushes or pops a frame: past 96 bytes a frame's moves
@@ -1458,8 +1462,8 @@ struct M<'a, 'p, 't> {
     /// Simulated threads; `sims[cur_sim]` is the running one, whose stack is `k`.
     sims: Tracked<Sim<'p>>,
     cur_sim: usize,
-    /// The sleeping thread `load` resumed at its deadline, and that deadline: its re-evaluated
-    /// `op_timeout` completes (`timer_pending`).
+    /// The sleeping thread `load` resumed at its deadline, and that deadline: its device call,
+    /// tried again, completes (`waits`).
     woke: Option<(usize, i64)>,
     groups: Tracked<ParGroup>,
     /// The simulated device's descriptors; a `Value::Fd` indexes them.
@@ -1471,14 +1475,16 @@ struct M<'a, 'p, 't> {
     /// (systems.md §21.14): what a crash may take back. Changed only with `files`, so the
     /// accesses `files` records cover it.
     names_unsynced: Vec<files::NameChange>,
+    /// The host's directories the run was given, held from its start (`HostDirs`).
+    host_dirs: files::HostDirs,
     /// The label (R-Device clause 14) of the process whose device op runs now: its continuation's
     /// for an op a slot table completes, else 0. Each unsynced change records it (`by`).
     op_by: i64,
     /// The simulated device's clock (`op_now`), one element: the latest deadline of the timers
     /// completed so far on this path, so a path's clock is its own timer history; sleepers'
-    /// deadlines count from it too (`SimState::Sleep`).
+    /// deadlines count from it too (`SimState::sleeps`).
     device_clock: Tracked<i64>,
-    /// How many simulated threads sleep out a deadline (`SimState::Sleep`), one element: a reap
+    /// How many simulated threads sleep out a deadline (`SimState::sleeps`), one element: a reap
     /// reads it before it orders its timers against their deadlines (`M::next_wake`).
     sleepers: Tracked<usize>,
     /// Which order this path's device completes enabled entries in, one element: `None` until
@@ -2024,6 +2030,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     state: SimState::Running,
                     asks: true,
                     point: None,
+                    cpus: sched::CPUS,
                 }],
             ),
             cur_sim: 0,
@@ -2032,6 +2039,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             fds: Tracked::new(Field::Fds, &log, Vec::new()),
             files: Tracked::new(Field::Files, &log, FsNode::tree(limits.world)),
             names_unsynced: Vec::new(),
+            host_dirs: files::HostDirs::hold(limits.world),
             op_by: 0,
             device_clock: Tracked::new(Field::DeviceClock, &log, vec![0]),
             sleepers: Tracked::new(Field::Sleepers, &log, vec![0]),
@@ -2161,6 +2169,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     None => return ill(format!("`{}` outside any enclosing target", x.name())),
                     Some(f) => self.exit(f, x)?,
                 },
+                Mode::Again(b) => {
+                    self.tick()?;
+                    self.span = b.call.span;
+                    self.cur_expr = Some(b.call);
+                    self.sys_wait(*b)?
+                }
             };
             // Most turns owe nothing: the owed frees are read, not taken (a copy and a store).
             if self.owing.is_some()
@@ -3226,9 +3240,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// that suspension no A edge. A device op's cancel, which the completion's wrapper takes, is
     /// no such `cancel` (`K::Complete`).
     fn drive_now(&mut self, c: Id, v: Option<Value<'p>>) -> R<Mode<'p>> {
-        let shielded = matches!(&self.conts[c].state,
-            ContState::Fresh(fs) if fs.iter().any(|f| matches!(f, K::Shield)));
-        if v.is_none() && shielded {
+        if v.is_none() && self.shielded(c) {
             return Err(Stop::Halt("cancel of a suspension inside `shield`".into()));
         }
         self.resume_cont(c, v)
@@ -3785,13 +3797,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
             Then::Sys(op, e, SysCall::Run) => {
                 self.cur_expr = Some(e);
-                self.sys_run(op, vals.into_vec(), &env)
+                self.sys_wait(Blocked::new(e, op, vals.into_vec(), None))
             }
             Then::Sys(op, _, SysCall::Try) => self.sys_try(op, vals.into_vec()),
             Then::Sys(op, e, SysCall::In(table)) => {
                 self.cur_expr = Some(e);
                 let t = self.table_at(table, &env)?;
-                self.sys_run_in(t, op, vals.into_vec(), &env)
+                self.sys_wait(Blocked::new(e, op, vals.into_vec(), Some(t)))
             }
         }
     }
@@ -3902,7 +3914,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     let region = self.inst_region(i)?;
                     Ok(Mode::Ret(self.root_storage_op(region, op, &args)?))
                 }
-                RootEffect::Threads => Ok(Mode::Ret(Value::Unit)),
+                RootEffect::Threads => Ok(Mode::Ret(self.threads_op(op, &args)?)),
                 RootEffect::Reactor | RootEffect::Sys | RootEffect::Loopback => {
                     ill(format!("`{}` has no op `{op}`", r.effect.name()))
                 }
@@ -3912,6 +3924,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 // The run's streams are captured, so none is a terminal (W-Root clause 5).
                 RootEffect::Terminal => match op {
                     "stdin" | "stdout" | "stderr" => Ok(Mode::Ret(Value::Bool(false))),
+                    "columns" | "rows" => Ok(Mode::Ret(bytes::usize_val(0))),
                     _ => ill(format!("`Terminal` has no op `{op}`")),
                 },
                 RootEffect::Cpu => match Feature::of_op(op) {
@@ -4150,7 +4163,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 cl.op
             ));
         }
-        let shielded = frames.iter().any(|f| matches!(f, K::Shield));
+        let shielded = self.in_shield(&frames);
         let n = frames.len();
         let (clock, strand) = self.hb.capture();
         let c = self.conts.push(Cont {

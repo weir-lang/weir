@@ -402,9 +402,7 @@ fn doc_examples_print_their_footers(doc: &str, least: usize) {
 /// `docs/core-examples.md:<line>`), and its text.
 type Source = (String, String);
 
-/// Each program in `examples/` (its `bugs/`, `http/`, `bank/`, `kvstore/`, `durable/` and `raft/` too),
-/// `examples/core/`, `examples/ffi/`, `playground/landing/` (the landing page's samples) and
-/// `tests/examples-extra/`, with its text.
+/// Each program of `common::example_files`, with its text.
 fn example_programs() -> Vec<Source> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let files: Vec<Source> = (common::example_files("w").into_iter())
@@ -448,16 +446,23 @@ fn prints_its_footer((path, src): &Source) -> Result<(), String> {
     }
 }
 
-/// Each example holding `#[test]`s passes them under `weir test`. Its footer is what `weir run`
-/// prints, and a file without one is checked only for its missing `main`, which hides any later
-/// rejection: examples/raft/core_test.weir sat rejected by R-UnusedCap, its tests never run.
+/// Each program holding `#[test]`s passes them under `weir test`: those of `common::example_files`,
+/// and every other under `examples/` and `bench/`, found and not listed, so that none is forgotten.
+/// Its footer is what `weir run` prints, and a file without one is checked only for its missing
+/// `main`, which hides any later rejection: examples/raft/core_test.weir sat rejected by
+/// R-UnusedCap, its tests never run.
 fn example_tests_pass() {
-    let files = common::surface_example_files();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = common::surface_example_files();
+    for dir in ["examples", "bench"] {
+        common::programs_under(&root.join(dir), &mut files);
+    }
+    files.sort();
+    files.dedup();
     let tested: Vec<PathBuf> = (files.into_iter())
         .filter(|f| std::fs::read_to_string(f).is_ok_and(|s| s.contains("#[test]")))
         .collect();
     assert!(!tested.is_empty(), "no example holds a `#[test]`");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fails: Vec<String> = common::par_map(&tested, |f| {
         let path = f.strip_prefix(root).unwrap_or(f).display().to_string();
         let src = std::fs::read_to_string(f).expect("read example");

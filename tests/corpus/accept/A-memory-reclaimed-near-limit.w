@@ -4,12 +4,12 @@
 struct Big: forget { b: Array[1048576] u8 }
 struct Half: forget { b: Array[524288] u8 }
 fn conn[sy: Sys](buf: &mut Array[1048576] u8, take: Bool) -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
-        Ok(l) => match sys_run[sy](op_connect(0x7f000001u32, 8080u16)) {
-            Ok(cl) => match sys_run[sy](op_accept(&l)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)) {
+        Ok(l) => match sys_run[sy](op_connect(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 9223372036854775807)) {
+            Ok(cl) => match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                 Ok(sv) => {
-                    let s = sys_run[sy](op_send(&cl, array_view(&*buf)));
-                    if take { let r = sys_run[sy](op_recv(&sv, array_view_mut(buf))); () } else { () };
+                    let s = sys_run[sy](op_send(&cl, array_view(&*buf), 9223372036854775807));
+                    if take { let r = sys_run[sy](op_recv(&sv, array_view_mut(buf), 9223372036854775807)); () } else { () };
                     sys_run[sy](op_close(sv));
                     sys_run[sy](op_close(cl));
                     sys_run[sy](op_close(l));
@@ -41,7 +41,7 @@ fn main[al: Alloc, fr: Free, sy: Sys]() -> Int {
     let named = byte_put(array_view_mut(&mut name), 0, 102u8);
     let w = match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let w = match sys_run[sy](op_openat(&d, array_view(&name), 15)) {
+            let w = match sys_run[sy](op_openat(&d, array_view(&name), 15, 0o644)) {
                 Ok(fd) => {
                     let r = sys_run[sy](op_write_at(&fd, array_view(&one), 1048575usize));
                     let x = sys_run[sy](op_removeat(&d, array_view(&name)));

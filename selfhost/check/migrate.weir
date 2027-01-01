@@ -93,8 +93,10 @@ impl Hears for Cuts = DeriveHears;
 impl Tells for Cut = DeriveTells;
 impl Hears for Cut = DeriveHears;
 
-// In place of a parameter's, in `Sum::whys`: what the fields of the unit's handler borrow.
+// In place of a parameter's, in `Sum::whys`: what the fields of the unit's handler borrow, and, from
+// `BACKINGS` on, the backing of the owner that each of them holds.
 pub const FIELDS: u32 = 0xffff_ffff;
+pub const BACKINGS: u32 = 0x8000_0000;
 
 impl Sum {
     pub fn new() -> Sum with Alloc {
@@ -237,6 +239,11 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
             };
             for i in 0..j.m.points[u].len() {
                 let p = j.m.points[u][i];
+                if p.runs is Runs::Resume {
+                    for x in rows(&j.m.holds, p.held) {
+                        j.f.kept.insert((h, ends, kept(x.0) ?? continue));
+                    }
+                };
                 let holds = rows(&j.m.holds, p.held).iter().any(|x| x.0 is Hold::Answer);
                 if holds && !j.movers(cx, u, p).is_empty() {
                     cx.goes.insert(h);
@@ -281,10 +288,11 @@ pub struct Moved {
 }
 
 // Which of its callers' `h` is what is borrowed of, as `Sum::whys` numbers them.
-fn kept(h: Hold) -> Option<u32> {
+fn kept(h: Hold) -> Option<u32> with Panic {
     match h {
         Behind(q) | Hold::Callback(q) => Some(q),
         Fields => Some(FIELDS),
+        Backing(k) => Some(BACKINGS + k),
         _ => None,
     }
 }
@@ -357,7 +365,7 @@ impl Judge {
                 if self.is_pinned(cx, p) { holds.push(Kept::plain(m, Hold::Stays)) }
             }
         };
-        for &Kept { by: m, is: h, .. } in &holds {
+        for &Kept { by: m, is: h, of, .. } in &holds {
             // A callback's closure is judged where it is supplied, with all that is held around it.
             let known = match h {
                 Behind(_) | Hold::Callback(_) | Fields | Aborts(_) | Throws(_) => true,
@@ -367,8 +375,9 @@ impl Judge {
                         !(self.stays(cx, u, b) is Stays::Never) || self.captures(cx, u, b).is_some()
                     },
                     // Its own, held across what it does itself, is its caller's to tell. Of another, which
-                    // is to be `portable`, what its handler's fields borrow is.
-                    Mover::Param(i) => b == By::Param(i)
+                    // is to be `portable`, what its handler's fields borrow is. Where glue out of view
+                    // holds it, the bound rules the move out.
+                    Mover::Param(i) => b == By::Param(i) && !(of.by is Keeper::Ended(_))
                         || b is By::Param(_) && self.is_fixed(cx, u, m),
                     Itself => false,
                 },
@@ -376,7 +385,7 @@ impl Judge {
                     b is By::Param(_)
                         || m is Mover::Callback(_) && !(self.stays(cx, u, b) is Stays::Never)
                 },
-                State(_) | Answer => false,
+                State(_) | Backing(_) | Answer => false,
             };
             if !known || self.sums[u].holds.contains(&(m, h)) { continue };
             self.sums[u].holds.push((m, h));
@@ -392,7 +401,7 @@ impl Judge {
         for &m in &self.movers(cx, u, p) {
             for &(h, w) in rows(&self.m.holds, p.held) {
                 match h {
-                    Behind(_) | Fields | Hold::Callback(_) => {
+                    Behind(_) | Fields | Backing(_) | Hold::Callback(_) => {
                         found.push((m, kept(h) ?? continue, Cause::Elsewhere))
                     },
                     // What a body answered may borrow all that its handler's fields do.
@@ -778,14 +787,16 @@ impl Judge {
         let named: Buf<By> = Buf::new();
         let holds = self.holds(cx, u, p, &movers);
         // Values first; an owner's token is told of where nothing behind it is.
-        holds.sort_by(|a, b| rank(*a) < rank(*b));
+        holds.sort_by(|a, b| rank(*a).cmp(&rank(*b)));
         let held: Buf<(Option<LocalId>, By)> = Buf::new();
         for &k in &holds {
             let Kept { by: m, is: h, .. } = k;
             if !self.is_fixed(cx, u, m) {
                 let Mover::Param(of) = m else { continue };
                 if fixed { continue };
-                if self.is_held(cx, u, of, h, p.runs is Runs::Resume) {
+                // Glue out of view may use the one that moves it again.
+                let again = p.runs is Runs::Resume || k.of.by is Keeper::Ended(_);
+                if self.is_held(cx, u, of, h, again) {
                     let n = Need { of, is: What::Is(Nature::Stays) };
                     self.needs.push((u, n));
                     let t = self.says(cx, u, p, k);
@@ -832,7 +843,13 @@ impl Judge {
                 // Code is as portable as its type says: what it captured the unit does not see (clause 1).
                 Hold::Callback(g) => !is_portable(cx, &self.f, u, g),
                 // Whoever calls the unit supplies these.
-                State(_) | Behind(_) | Fields | Aborts(_) | Throws(_) | Answer => false,
+                State(_)
+                | Behind(_)
+                | Fields
+                | Backing(_)
+                | Aborts(_)
+                | Throws(_)
+                | Answer => false,
             };
             // What an argument borrows that is held there itself is told of as that.
             let known = k.how is Route::Arg(_)
@@ -1230,7 +1247,7 @@ impl Judge {
             let holds = self.holds(cx, v, p, &movers);
             // What later code uses is a better reason than what it only may.
             let after = |k: Kept| -> (Bool, u8) { (k.of.by is Keeper::Cap(_), rank(k)) };
-            holds.sort_by(|a, b| after(*a) < after(*b));
+            holds.sort_by(|a, b| after(*a).cmp(&after(*b)));
             for &k in &holds {
                 let stays = match k.is {
                     Hold::Stays => true,
@@ -1834,7 +1851,7 @@ impl Judge {
                         Token(_) | State(_) | Hold::Stays | Hold::Frame(_) => {
                             out.push(Kept { how: beside, ..Kept::plain(by, Hold::Stays) })
                         },
-                        Answer => (),
+                        Backing(_) | Answer => (),
                         Aborts(i) => {
                             let b = caps[..].get(usize::from(i)).copied() ?? continue;
                             for &b in &self.thrown(cx, u, b) {
@@ -1984,10 +2001,7 @@ impl Judge {
             },
             Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { self.by_cap(cx, u, b, &mut out) },
             // Glue out of view may do what the capabilities that end the value there may.
-            Glue(_) => for &b in rows(&self.m.by, p.views) {
-                let By::Param(i) = b else { continue };
-                if self.is_fixed(cx, u, Mover::Param(i)) { add(&mut out, Mover::Param(i)) }
-            },
+            Glue(_) => for &b in rows(&self.m.by, p.views) { self.by_cap(cx, u, b, &mut out) },
             // The body of a `strict` handler moves the task where it performs on it rerun.
             Resume => if let Unit_::Clause(h, _) = self.f.units[u].is {
                 if cx.prog.handler(h).policy is Policy::Strict {

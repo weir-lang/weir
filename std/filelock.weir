@@ -1,0 +1,203 @@
+//! Locks on files, so that one program, or one task, works on them at a time: `flock`. [`lock`]
+//! opens a file and waits for its lock, to a deadline if it is given one, [`try_lock`] does not
+//! wait, and each answers a [`FileLock`], which holds the file, open, and gives the lock back when
+//! it is dropped. **Bind what they answer to a name**: in `try_lock(dir, b"lock", Exclusive)?;`, or
+//! tested by `is Some(_)` and no more, the lock is gone at the end of that statement. A value that
+//! tasks of one program share needs no file: it is the prelude's `mutex(x)`.
+//!
+//! One program at a time, its process id in the file that says so. A plain program has a [`Clock`]
+//! from [`std::time::BlockingClock`]; an executor is one:
+//!
+//! ```weir no_run
+//! use std::error::{ErrorKind};
+//! use std::filelock::{Exclusive, lock};
+//! use std::fs::{Blocking, Dir, Fs, cwd};
+//! use std::time::{BlockingClock, Clock, Duration, Instant};
+//!
+//! fn alone(dir: &Dir, id: &[u8]) -> Result<Unit, ErrorKind> with Clock portable migrates, Fs {
+//!     let until = Instant::after(Duration::from_secs(5));
+//!     let held = lock(dir, b"program.pid", Exclusive, Some(until))?;
+//!     held.file().set_len(0)?;
+//!     held.file().write_all_at(id, 0)?;
+//!     // The program's work, while `held` is there.
+//!     Ok(())
+//! }
+//!
+//! fn main() with Panic, Sys {
+//!     with Blocking;
+//!     with BlockingClock;
+//!     alone(&cwd().expect("a working directory"), b"4711\n").expect("the lock had")
+//! }
+//! ```
+//!
+//! A lock is advisory: it keeps out those who ask for it, and stops no read, write or removal by a
+//! program that does not. Every call opens the file anew, so any two locks exclude each other as their
+//! kinds say, in one task, in two or in two programs, and it ends when the process does: a killed
+//! holder leaves nothing to clean up. Over NFS it may hold for one machine alone.
+//!
+//! What is locked is a file of its own beside the data, or the data's file itself where it is written
+//! in place ([`FileLock::file`]): never one that is removed or renamed, or that
+//! [`std::fs::Dir::write_atomic`] replaces, whose lock is on the file that is gone.
+//!
+//! A second lock that gives up at its deadline and then, the first given back, is had:
+//!
+//! ```weir
+//! use std::error::{ErrorKind};
+//! use std::filelock::{Exclusive, lock};
+//! use std::fs::{Dir, Fs};
+//! use std::sim::{Draws, Network, disk_root, net_world};
+//! use std::time::{Clock, Duration, Instant};
+//!
+//! fn enter(dir: &Dir) -> Result<Unit, ErrorKind> with Clock portable migrates, Fs {
+//!     let _held = lock(dir, b"lock", Exclusive, Some(Instant::after(Duration::from_secs(1))))?;
+//!     event("alone");
+//!     Ok(())
+//! }
+//!
+//! fn both(dir: &Dir) -> Result<Unit, ErrorKind> with Clock portable migrates, Fs {
+//!     let held = lock(dir, b"lock", Exclusive, None)?;
+//!     if enter(dir) is Err(TimedOut) { event("not now") };
+//!     destroy held;
+//!     enter(dir)
+//! }
+//!
+//! fn main() -> Bool with Alloc, Loopback, Panic {
+//!     let calm = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+//!     net_world(0, Draws::Seed(1), calm, || both(&disk_root().expect("a disk")).is_ok())
+//! }
+//!
+//! //> outcome: value true
+//! //> trace: not now, alone
+//! ```
+//!
+//! The module is apart from `std::fs` so that a program which opens files does not load the clock a
+//! wait needs.
+use error::{ErrorKind, LeavesDirectory, TimedOut, WouldBlock, kinded};
+use fs::{Dir, Fs, Writer};
+use time::{Clock, Duration, Instant, sleep};
+use device::{LOCK_EXCLUSIVE, LOCK_SHARED, OPEN_CREATE, OPEN_READ, OPEN_WRITE};
+
+/// Whom a lock keeps out.
+pub enum LockKind: copy {
+    /// Every other lock: one writer.
+    Exclusive,
+    /// An `Exclusive` one alone: any number of readers.
+    Shared,
+}
+
+/// A file, open to read and write, and its lock, had from [`lock`] or [`try_lock`]. Dropped, at the
+/// end of its scope, by a `?` past it or when its task is cancelled, it closes the file, which gives
+/// the lock back; [`FileLock::close`] answers what the close said. Its kind stays what it was: drop it
+/// and lock again for another, since no change of kind keeps the lock while it waits.
+pub struct FileLock {
+    file: Writer,
+} drop with Fs portable {
+    let _ = self.file.close();
+}
+
+impl FileLock {
+    /// The file, for the methods of a [`Writer`] that name an offset ([`Writer::write_all_at`],
+    /// [`Writer::read_at`], [`Writer::set_len`], [`Writer::sync`]).
+    pub fn file(&self) -> &Writer {
+        &self.file
+    }
+
+    /// The file, for the methods that move its cursor too ([`Writer::write_all`]).
+    pub fn file_mut(&mut self) -> &mut Writer {
+        &mut self.file
+    }
+
+    /// Gives the lock back and closes the file, as [`Writer::close`] does: whether what was written
+    /// reached the device, which the drop does not say.
+    pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
+        let FileLock { file } = self;
+        file.close()
+    }
+}
+
+// The permissions of a lock file that is made, less the umask.
+const LOCK_MODE: Int = 0o644;
+
+// The file, open, while its lock is not had: closed by an error and by a cancel.
+struct Opened {
+    fd: Fd,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
+fn opened(dir: &Dir, path: &[u8]) -> Result<Opened, ErrorKind> with Fs {
+    match open_errno(dir.fd(), path, OPEN_READ | OPEN_WRITE | OPEN_CREATE, LOCK_MODE) {
+        Ok(fd) => Ok(Opened { fd }),
+        // `EXDEV`, which an open answers for this alone.
+        Err(18) => Err(LeavesDirectory),
+        Err(e) => Err(ErrorKind::from_errno(e)),
+    }
+}
+
+// Whether the lock is had, tried once.
+fn attempt(f: &Opened, kind: LockKind) -> Result<Bool, ErrorKind> with Fs {
+    let how = match kind {
+        Exclusive => LOCK_EXCLUSIVE,
+        Shared => LOCK_SHARED,
+    };
+    match kinded(lock_errno(&f.fd, how)) {
+        Ok(()) => Ok(true),
+        Err(WouldBlock) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn locked(f: Opened) -> FileLock {
+    let Opened { fd } = f;
+    FileLock { file: Writer::from_fd(fd) }
+}
+
+/// The lock `kind` on the file `path` beneath `dir` if no other stands against it, at once: `None`
+/// where one does (Rust's `File::try_lock`, whose `WouldBlock` that is). The file is made if it is not
+/// there, `0o644` less the umask, and what it holds stays; for other permissions make it before
+/// ([`Dir::create_with`]). It is opened to write whatever the `kind`, so one this program may only read
+/// is `PermissionDenied`; a directory is `IsADirectory`.
+pub fn try_lock(dir: &Dir, path: &[u8], kind: LockKind) -> Result<Option<FileLock>, ErrorKind> with
+    Fs,
+{
+    let f = opened(dir, path)?;
+    if attempt(&f, kind)? { Ok(Some(locked(f))) } else { Ok(None) }
+}
+
+// Half of the longest first wait between two tries, and half of the longest of all, in nanoseconds.
+const FIRST: Int = 500000;
+const LONGEST: Int = 2500000;
+
+/// [`try_lock`] until it is had, or `Err(TimedOut)` once the clock is at `until`; `None` waits as long
+/// as it takes. It tries once whatever `until` says, and once more when that comes.
+///
+/// No device tells when a file's lock is free, so this sleeps between tries, up to 1 ms at first and
+/// up to 5 ms from the fourth on, each a little different so that those that wait do not try in step:
+/// some 300 tries a second. A lock given back is taken up to 5 ms later, there is no order among those
+/// that wait, and one that is given back for less than that and taken again, or that readers hand on
+/// from one to the next, may be missed many times: give a holder that takes it again and again a
+/// pause. The waiting is a [`Clock::sleep`], so under an executor it holds up no other task, a cancel
+/// or a scope's deadline ends it, and in [`std::sim`]'s worlds it takes no time.
+pub fn lock(
+    dir: &Dir,
+    path: &[u8],
+    kind: LockKind,
+    until: Option<Instant>,
+) -> Result<FileLock, ErrorKind> with Clock portable migrates, Fs {
+    let f = opened(dir, path)?;
+    let half = FIRST;
+    // Two programs that began together part by the nanoseconds their clocks read.
+    let mix = now().wrap::<u64>();
+    loop {
+        if attempt(&f, kind)? { return Ok(locked(f)) };
+        mix = (mix ^ mix >> 29) *% 0x9e3779b97f4a7c15 +% now().wrap::<u64>();
+        // Between `half` and twice that.
+        let wait = Duration::from_nanos(half +% half / 1024 *% (mix % 1024).wrap::<Int>());
+        if let Some(t) = until {
+            let left = t.left() ?? return Err(TimedOut);
+            if left < wait { wait = left }
+        };
+        sleep(wait);
+        half = if half < LONGEST / 2 { half *% 2 } else { LONGEST }
+    }
+}

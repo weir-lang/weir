@@ -73,10 +73,7 @@ fn persist(n: &Node, d: &mut Disk, out: &Outbox) with Alloc, Panic {
     if let Some(h) = out.hard { d.hard = h }
     if let Some(s) = &out.snapshot {
         let covered = (s.last_index.v -| d.base.v).wrap::<usize>();
-        let keep = d.log.len -| covered;
-        d.log.reverse();
-        d.log.truncate(keep);
-        d.log.reverse();
+        if covered <= d.log.len { d.log.remove_range(0, covered) } else { d.log.clear() }
         d.base = s.last_index;
         d.snap = Some(clone_snapshot(s));
     }
@@ -102,41 +99,28 @@ fn clone_snapshot(s: &Snapshot) -> Snapshot with Alloc {
 // What node `i` finds on its disk at a restart.
 fn recover(d: &Disk) -> Boot with Alloc {
     let snap = d.snap.as_ref().map(|s| clone_snapshot(s));
-    let entries: Buf<Entry> = Buf::with_capacity(d.log.len);
-    for e in &d.log {
-        entries.push(clone_entry(e));
-    }
+    let entries: Buf<Entry> = d.log.iter().map(|e| clone_entry(e)).collect_exact();
     Boot { hard: d.hard, snapshot: snap, entries: entries }
 }
 
 // One step of node `i`: its outbox persisted, its messages put on the wire, its answers kept.
 fn step(c: &mut Cluster, i: usize, input: Input) with Alloc, Panic {
     let out = Outbox::new();
-    let m = c.members.get_mut_checked(i);
+    let m = &mut c.members[i];
     m.node.step(input, &mut out);
     persist(&m.node, &mut m.disk, &out);
     for a in &out.applied {
         m.applied.push(*a);
     }
-    let msgs = replace(&mut out.msgs, Buf::new());
-    msgs.reverse();
-    while let Some(msg) = msgs.pop() {
-        c.wire.push(msg);
-    }
-    let replies = replace(&mut out.replies, Buf::new());
-    replies.reverse();
-    while let Some(a) = replies.pop() {
-        c.answers.push(a);
-    }
+    c.wire.append(&mut out.msgs);
+    c.answers.append(&mut out.replies);
 }
 
 // Delivers what is on the wire, and what that provokes, until it is quiet.
 fn deliver(c: &mut Cluster) with Alloc, Panic {
     let rounds = 0;
     while c.wire.len > 0 && rounds < 100 {
-        let batch = replace(&mut c.wire, Buf::new());
-        batch.reverse();
-        while let Some(m) = batch.pop() {
+        for m in replace(&mut c.wire, Buf::new()).into_iter() {
             let from = m.from.slot();
             let to = m.to.slot();
             if c.up[to] && !c.cut[to] && !c.cut[from] {
@@ -160,7 +144,7 @@ fn ticks(c: &mut Cluster, n: Int) with Alloc, Panic {
 }
 
 fn node(c: &Cluster, i: usize) -> &Node with Panic {
-    &c.members.get_ref_checked(i).node
+    &c.members[i].node
 }
 
 // The one leader among the nodes up and not cut off, after checking there is one.
@@ -228,8 +212,8 @@ fn holds(c: &Cluster, i: usize, k: &[u8], want: &[u8]) -> Bool with Alloc, Panic
 fn agree(c: &Cluster) with Panic {
     for i in 0..N {
         for j in 0..N {
-            for a in &c.members.get_ref_checked(i).applied {
-                for b in &c.members.get_ref_checked(j).applied {
+            for a in &c.members[i].applied {
+                for b in &c.members[j].applied {
                     if a.index == b.index {
                         assert(a.digest == b.digest && a.term == b.term, "the same entry applied");
                     }
@@ -273,7 +257,7 @@ fn elects_and_replicates() with Panic, Alloc {
     for i in 0..N {
         assert(node(&c, i).applied_index() == last, "applied everywhere");
         assert(holds(&c, i, b"k", b"v") && holds(&c, i, b"n", b"2"), "the same state");
-        assert_eq(c.members.get_ref_checked(i).applied.len, 5);
+        assert_eq(c.members[i].applied.len, 5);
         for x in 1u64..=5u64 {
             let at = Index { v: x };
             assert(node(&c, i).digest_at(at) == node(&c, l).digest_at(at), "the same log");
@@ -369,12 +353,12 @@ fn restarted_follower_catches_up() with Panic, Alloc {
     assert(node(&c, l).snapshot_index().v >= 8, "the leader compacted its log");
     assert(node(&c, f).last_index() < node(&c, l).snapshot_index(), "the follower is behind it");
     // It boots from its disk alone.
-    let boot = recover(&c.members.get_ref_checked(f).disk);
+    let boot = recover(&c.members[f].disk);
     let reborn = Node::boot(config(f, 4, Bug::Clean), boot);
     assert(reborn.term() == node(&c, f).term(), "its term");
     assert(reborn.last_index() == node(&c, f).last_index(), "its log");
     assert(reborn.commit_index() == reborn.snapshot_index(), "commit from its snapshot");
-    c.members.get_mut_checked(f).node = reborn;
+    c.members[f].node = reborn;
     c.up[f] = true;
     ticks(&mut c, 10);
     assert(c.snapshots_sent > 0, "caught up through InstallSnapshot");
@@ -384,7 +368,7 @@ fn restarted_follower_catches_up() with Panic, Alloc {
     }
     agree(&c);
     // And once more from what the install left on its disk.
-    let m = c.members.get_ref_checked(f);
+    let m = &c.members[f];
     let again = Node::boot(config(f, 4, Bug::Clean), recover(&m.disk));
     assert(
         again.snapshot_index() >= node(&c, l).snapshot_index(),
@@ -454,7 +438,7 @@ fn durable_vote(bug: Bug) -> Option<NodeId> with Alloc, Panic {
     let out = Outbox::new();
     let req = VoteReq { last_index: Index::zero(), last_term: Term::zero() };
     n.step(from(1, 1, Body::RequestVote(req)), &mut out);
-    let Voted(v) = &out.msgs.get_ref_checked(0).body else { Panic.panic("a vote answered") };
+    let Voted(v) = &out.msgs[0].body else { Panic.panic("a vote answered") };
     assert(v.granted, "granted");
     out.hard?.vote
 }

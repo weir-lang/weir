@@ -52,12 +52,14 @@ pub(super) fn read_again(e: &ast::Expr) -> bool {
 /// `Panic`: a method of `std::buf`'s `Buf`, or a function of `std::slice`.
 fn view_fn(op: ViewOp, slice: bool, mutable: bool, checked: bool) -> &'static str {
     let [plain, checked_form] = match (op, slice, mutable) {
-        (ViewOp::Borrow, false, false) => {
-            ["Buf__std__buf__get_ref", "Buf__std__buf__get_ref_checked"]
-        }
-        (ViewOp::Borrow, false, true) => {
-            ["Buf__std__buf__get_mut", "Buf__std__buf__get_mut_checked"]
-        }
+        (ViewOp::Borrow, false, false) => [
+            "Buf__std__buf__index_ref",
+            "Buf__std__buf__index_ref_checked",
+        ],
+        (ViewOp::Borrow, false, true) => [
+            "Buf__std__buf__index_mut",
+            "Buf__std__buf__index_mut_checked",
+        ],
         (ViewOp::Borrow, true, false) => ["index_ref__std__slice", "index_ref_checked__std__slice"],
         (ViewOp::Borrow, true, true) => ["index_mut__std__slice", "index_mut_checked__std__slice"],
         (ViewOp::Range, false, false) => ["Buf__std__buf__slice", "Buf__std__buf__slice_checked"],
@@ -67,7 +69,7 @@ fn view_fn(op: ViewOp, slice: bool, mutable: bool, checked: bool) -> &'static st
         ],
         (ViewOp::Range, true, false) => ["range__std__slice", "range_checked__std__slice"],
         (ViewOp::Range, true, true) => ["range_mut__std__slice", "range_mut_checked__std__slice"],
-        (ViewOp::Get, false, _) => ["Buf__std__buf__get", "Buf__std__buf__get_checked"],
+        (ViewOp::Get, false, _) => ["Buf__std__buf__index", "Buf__std__buf__index_checked"],
         (ViewOp::Get, true, _) => ["index__std__slice", "index_checked__std__slice"],
         (ViewOp::Replace, false, _) => [
             "Buf__std__buf__replace_at",
@@ -179,6 +181,17 @@ impl BodyLowerer<'_> {
                 if self.peek(base, |bl, ty| bl.infer.has_unsolved(ty)) {
                     let msg = "the type of the indexed value must be known here: annotate it";
                     self.err(SRule::Type, span, msg);
+                } else {
+                    // What is wrong with the base was undone with the look at it. As the bytes a
+                    // range takes it for it is reported here, or by the check: `!` and a
+                    // capability are no view.
+                    let mark = self.env.report.mark();
+                    let view = Self::byte_view(base, view, false);
+                    let len = Self::bytes_ast(BytesOp::Len, vec![view], span);
+                    let out = self.lower_expr(&len, None);
+                    if self.env.report.clean_since(mark) {
+                        return out;
+                    }
                 }
                 self.error_node(span)
             }

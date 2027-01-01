@@ -1,5 +1,5 @@
 // corpus.md §5.W.4 R-buf-elem-task-pop ❌ R-Escape, R-Spawn: a forked task holds an element borrow across the parent's `buf_pop`
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::get_ref_checked as buf_ref_checked};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::index_ref_checked as buf_ref_checked};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;

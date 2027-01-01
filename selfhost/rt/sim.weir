@@ -3,8 +3,8 @@
 use std::id::{Id};
 use std::raw::{ptr_addr, ptr_align_offset, slice_ptr};
 use std::result::{catch};
-use rt::simdev::{Addr, Handle, Sim};
-use rt::simfs::{EINVAL, ENOENT, Refused};
+use rt::simdev::{Addr, Fate, Handle, Sim, resolved};
+use rt::simfs::{EACCES, EBADF, Refused};
 use rt::sys::{At, Runtime, bytes, bytes_mut, halt};
 
 // rt.c's `WeirPending`. `fd` is where the descriptor is that the operation's first operand names.
@@ -54,6 +54,26 @@ const SYMLINKAT: i64 = 25;
 const SHUTDOWN: i64 = 26;
 const SOCKNAME: i64 = 27;
 
+const BIND: i64 = 32;
+
+const SEND_TO: i64 = 33;
+
+const RECV_FROM: i64 = 34;
+
+const SET_OPTION: i64 = 35;
+
+const GET_OPTION: i64 = 36;
+const LINKAT: i64 = 29;
+const SET_SIZE: i64 = 30;
+const LOCK: i64 = 31;
+const RESOLVE: i64 = 37;
+const SPAWN: i64 = 38;
+const CHILD_PIPE: i64 = 39;
+const KILL: i64 = 40;
+const SEARCH_PATH: i64 = 41;
+const FIND_PROGRAM: i64 = 42;
+const SIGNALS: i64 = 43;
+
 // The flag of an open that maps.
 const MAP: i64 = 64;
 
@@ -95,12 +115,6 @@ fn handle(n: i64) -> Handle with Panic {
 
 // ── Operands ──
 
-// `weir_dev_addr` packs one: the port in the low 16 bits, the IP above them.
-fn address(x: i64) -> Option<Addr> {
-    if x >> 48 != 0 { return None };
-    Some(Addr { ip: (x >> 16).wrap::<u32>(), port: x.wrap::<u16>() })
-}
-
 impl Pending {
     fn handle(&self) -> Handle with Panic {
         handle(*self.fd.get())
@@ -131,28 +145,52 @@ impl Pending {
 // ── Operations ──
 
 fn run(s: &mut Sim, p: &Pending) -> i64 with Alloc, Panic, Throw<Refused> {
+    let itself = p.op is RECV
+        | SEND
+        | READ_AT
+        | WRITE_AT
+        | ACCEPT
+        | POLL
+        | SHUTDOWN
+        | SOCKNAME
+        | SIZE
+        | SET_SIZE
+        | LOCK
+        | SYNC
+        | LIST
+        | FSTAT;
+    if itself && s.is_opaque(p.handle()) { throw(EBADF) };
     match p.op {
         RECV => count(s.recv(p.handle(), p.room())),
         SEND => count(s.send(p.handle(), p.view())),
         READ_AT => count(s.read_at(p.handle(), p.offset(), p.room())),
         WRITE_AT => count(s.write_at(p.handle(), p.offset(), p.view())),
         ACCEPT => number(s.accept(p.handle())),
-        LISTEN => number(s.listen(address(p.x) ?? throw(EINVAL), p.y)),
-        CONNECT => number(s.connect(address(p.x) ?? throw(EINVAL))),
+        LISTEN => number(s.listen(Addr::of_record(p.view()), p.x, p.y)),
+        CONNECT => number(s.connect(Addr::of_record(p.view()))),
         POLL => s.poll(p.handle(), p.x),
         SHUTDOWN => done(s.shutdown(p.handle(), p.x)),
+        BIND => number(s.bind(Addr::of_record(p.view()), p.x)),
+        SEND_TO => {
+            // `slot_short_at` leaves its draw here, from 1 on.
+            let fate = if p.y == 0 { Last } else { Fate::drawn(p.y -% 1) };
+            count(s.send_to(p.handle(), p.view(), Addr::of_record(p.view2()), fate))
+        },
+        RECV_FROM => count(s.recv_from(p.handle(), p.room(), p.room2())),
+        SET_OPTION => done(s.set_option(p.handle(), p.x, p.y)),
+        GET_OPTION => s.option_of(p.handle(), p.x),
         SOCKNAME => count(s.sockname(p.handle(), p.x, p.room())),
         CLOSE => done(s.close(handle(p.x))),
         CWD => number(s.cwd()),
         // A simulated run is handed no directory but the root.
-        PREOPEN => throw(ENOENT),
+        PREOPEN => throw(EACCES),
         OPENAT => {
-            let fd = number(s.open(p.handle(), p.view(), p.x));
+            let fd = number(s.open(p.handle(), p.view(), p.x, p.y));
             if p.x & MAP != 0 { fd | MAPPED } else { fd }
         },
-        MKDIRAT => done(s.mkdir(p.handle(), p.view())),
+        MKDIRAT => done(s.mkdir(p.handle(), p.view(), p.x)),
         REMOVEAT => done(s.remove(p.handle(), p.view())),
-        RENAMEAT => done(s.rename(p.handle(), p.view(), p.view2())),
+        RENAMEAT => done(s.rename(p.handle(), p.view(), p.view2(), p.x)),
         SYMLINKAT => done(s.symlink(p.handle(), p.view(), p.view2())),
         READLINKAT => count(s.readlink(p.handle(), p.view(), p.room2())),
         SIZE => count(s.size(p.handle())),
@@ -162,6 +200,20 @@ fn run(s: &mut Sim, p: &Pending) -> i64 with Alloc, Panic, Throw<Refused> {
         FSTAT => count(s.fstat(p.handle(), p.room())),
         // Who completes it moves the clock.
         TIMEOUT => 0,
+        LINKAT => done(s.link(p.handle(), p.view(), p.view2())),
+        SET_SIZE => done(s.set_size(p.handle(), p.offset(), p.y)),
+        LOCK => done(s.lock(p.handle(), p.x)),
+        // The directory it starts in comes where a first buffer does.
+        SPAWN => {
+            let cwd: At<i64> = At(p.at);
+            number(s.spawn(p.handle(), handle(*cwd.get()), p.view2()))
+        },
+        CHILD_PIPE => number(s.child_pipe(p.handle(), p.x)),
+        KILL => done(s.kill(p.handle(), p.x)),
+        SEARCH_PATH => number(s.search_path()),
+        FIND_PROGRAM => number(s.find_program(p.handle(), p.view())),
+        SIGNALS => number(s.signals(p.x)),
+        RESOLVE => count(resolved(p.view(), p.room2())),
         _ => throw(Refused::Ill("unknown device op")),
     }
 }
@@ -188,13 +240,25 @@ fn errno(r: Refused) -> i64 {
     }
 }
 
-// Whether `p` can complete now: an accept and a receive may have to wait.
+// Whether `p` can complete now, its deadline aside: an accept, a receive and a poll may have to wait.
 export "C" fn weir_rt_sim_enabled(p: &Pending) -> Bool with Alloc, Panic {
     match p.op {
         ACCEPT => sim().accepts(p.handle()),
-        RECV => sim().receives(p.handle()),
+        RECV => sim().receives(p.handle(), p.x),
+        POLL => sim().polls(p.handle(), p.x),
+        RECV_FROM => sim().receives_from(p.handle(), p.len2),
         _ => true,
     }
+}
+
+// When a simulated child completes `p`, one that waits for it, by itself; `i64::MAX` for never.
+export "C" fn weir_rt_sim_comes(p: &Pending) -> i64 with Alloc, Panic {
+    let at = match p.op {
+        RECV => sim().comes(p.handle(), p.x),
+        POLL => sim().poll_comes(p.handle(), p.x),
+        _ => None,
+    };
+    at ?? i64::MAX
 }
 
 // Completes `p`, which can, as an operation of the process labelled `by`.
@@ -221,6 +285,15 @@ export "C" fn weir_rt_sim_full(p: &Pending) -> i64 with Alloc, Panic {
     n.map(|n| count(n)) ?? -1
 }
 
+// Whether `p` is a receive of a datagram or a poll for one that only those held back answer.
+export "C" fn weir_rt_sim_only_held(p: &Pending) -> Bool with Alloc, Panic {
+    match p.op {
+        RECV_FROM => 24 <= p.len2 && sim().is_held(p.handle()),
+        POLL => p.x == 1 && sim().is_held(p.handle()),
+        _ => false,
+    }
+}
+
 export "C" fn weir_rt_sim_close(fd: i64) with Alloc, Panic {
     let s = sim();
     if let Err(e) = catch(|| s.close(handle(fd))) {
@@ -232,9 +305,13 @@ export "C" fn weir_rt_sim_close(fd: i64) with Alloc, Panic {
 export "C" fn weir_rt_sim_peer_label(p: &Pending) -> i64 with Alloc, Panic {
     match p.op {
         RECV | SEND | POLL => sim().peer_label(p.handle()),
-        CONNECT => match address(p.x) {
-            Some(to) if to.port != 0 => sim().serving_label(to),
+        CONNECT => match catch(|| Addr::of_record(p.view())) {
+            Ok(to) if to.port != 0 => sim().serving_label(to),
             _ => -1,
+        },
+        SEND_TO => match catch(|| Addr::of_record(p.view2())) {
+            Ok(to) => sim().bound_label(to),
+            Err(_) => -1,
         },
         _ => -1,
     }

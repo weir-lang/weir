@@ -20,7 +20,7 @@ Program `<where>-<holder>-<ender>-<after>`:
           `Buf` (an element range's loan, which no site names: the VIEWS shape); `rc` an `Rc`
           payload `rc(SM { m: &mut n })`; `capture` a closure `|| (*a).x` capturing `a = &mut n`.
   ender   what runs inside: `shb` T1, a shared borrow `&n`; `shbcall` T1, `&n` a call operand
-          (`for v in &ys` elaborates to `get_ref_checked(&ys, i)`); `part` T1, a shared borrow of
+          (`for v in &ys` elaborates to `index_ref_checked(&ys, i)`); `part` T1, a shared borrow of
           a part (`&n.x`, a view's `&n.len`); `read` a direct read `n.x` (ends nothing); `use`
           T3, a value use `let c = a0; a0 = c;` of `a0`, the `&mut` the holder's borrow is
           taken through (`&mut *a0`); `write` a write `n.x = 5` (a view's `buf_push(&mut n, 2)`,
@@ -42,7 +42,7 @@ capture of the holder's among them (Rust's E0499 likewise).
 """
 import itertools, os, sys
 
-HEAD = """use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice_mut_checked as buf_slice_mut_checked, Buf::get_ref_checked as buf_get_ref_checked};
+HEAD = """use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice_mut_checked as buf_slice_mut_checked, Buf::index_ref_checked as buf_get_ref_checked};
 struct P: forget { x: Int, y: Int }
 struct SM: forget { m: &mut P }
 effect E0 { tail op e0() -> Unit; }

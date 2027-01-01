@@ -4,7 +4,7 @@
 //~ ERROR R-Escape @16
 //~ ERROR R-Escape @17
 //~ UNCHECKED violation object-liveness
-use std::buf::{Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct I: forget { b: &Int }
 struct S: forget { a: Int, i: I }
 fn main[al: Alloc, f: Free]() -> Int {

@@ -12,7 +12,7 @@ effect Dev {
 }
 handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Slice u8) for Dev shared strict cross {
     tail waker() { slot_new(self.s) }
-    once openat(w: Waker, flags: Int) cont k { slot_submit[rx](self.s, w, k, op_openat(self.d, self.p, flags)) }
+    once openat(w: Waker, flags: Int) cont k { slot_submit[rx](self.s, w, k, op_openat(self.d, self.p, flags, 0o644)) }
     once write_at(w: Waker, c: &Fd, b: &Slice u8, off: usize) cont k {
         let b2 = b;
         slot_submit[rx](self.s, w, k, op_write_at(c, b2, off))

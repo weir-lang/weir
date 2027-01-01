@@ -4,7 +4,6 @@ use std::buf::{Buf};
 use std::error::{ErrorKind};
 use std::fs::{Blocking, cwd, named};
 use std::string::{String, eprintln};
-use std::utf8::{valid_up_to};
 use ast::{Program};
 use elab::cx;
 use elab::emit::{emit};
@@ -71,26 +70,20 @@ pub handler Faults(who: Str, mut count: &mut usize) for Fault with Stderr {
     }
 }
 
-fn bytes(path: &[u8]) -> Result<Buf<u8>, ErrorKind> with Sys, Alloc {
+fn read(path: &[u8]) -> Result<String, ErrorKind> with Sys, Alloc {
     with Blocking;
     let (d, rest) = named(path)?;
-    d.read_all(rest)
+    d.read_to_string(rest)
 }
 
 // The text of the file at `path`; none where stderr is told why.
 pub fn text(who: Str, path: &[u8]) -> Option<Buf<u8>> with Sys portable, Alloc portable, Stderr {
-    let t = match bytes(path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln(f"{who}: cannot read `{path}`: {e}");
-            return None
-        },
+    match read(path) {
+        Ok(t) => return Some(t.into_bytes()),
+        Err(InvalidData) => eprintln(f"{who}: `{path}` is not UTF-8"),
+        Err(e) => eprintln(f"{who}: cannot read `{path}`: {e}"),
     };
-    if valid_up_to(&t) < t.len() {
-        eprintln(f"{who}: `{path}` is not UTF-8");
-        return None
-    };
-    Some(t)
+    None
 }
 
 // The Core W program at `path` and the texts its places are of; none where stderr is told why.

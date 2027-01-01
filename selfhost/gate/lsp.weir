@@ -11,14 +11,17 @@
 //   {"exit": code}                     the server ends so
 //   {"told": messages}                 what else it says, in order
 //
-// `$DIR` is a directory of the session's own, `$REPO` this repository, `$STD` std's modules. An answer
+// `$DIR` is a directory of the session's own, `$REPO` this repository, `$STD` std's modules. A document
+// opened with the text `$STD/task.weir` is opened with what that file says today, whose interface std
+// commits beside it. An answer
 // is as the client had it, but for two: a refusal is `{"error": code, "why": text}`, and a completion a
 // line an item, in their order, the names that every file has counted and not listed.
 use std::buf::{Buf};
 use std::codec::{from_json};
 use std::json::{Json, Map};
 use std::map::{HashMap};
-use std::sim::{Draws, SimStdin, world};
+use std::program::{SimStdin};
+use std::sim::{Draws, world};
 use std::string::{String};
 use std::task::{Tasks};
 use std::time::{Duration, sleep};
@@ -198,8 +201,22 @@ fn shown(j: &Json) -> Buf<u8> with Alloc {
     String::from_fmt(j).into_bytes()
 }
 
+// The message `m`, a document that it opens as a file of std given that file's text.
+fn with_std(m: Buf<u8>) -> Buf<u8> with Alloc, Os {
+    let mark = b"\"text\":\"/STD/";
+    let Some((before, rest)) = m.split_once_str(mark) else { return m };
+    let (path, after) = rest.split_once(b'"') ?? return m.clone();
+    with files::OnDisk;
+    let Ok(text) = read_text(&join(b"std", path)) else { return m.clone() };
+    let out: Buf<u8> = Buf::from_slice(before);
+    out.extend_from_slice(b"\"text\":");
+    out.extend_from_slice(String::from_fmt(&Json::from_utf8_lossy(&text)).as_bytes());
+    out.extend_from_slice(after);
+    out
+}
+
 // The steps of the session `text`; else what is no step in it.
-fn steps(text: &[u8]) -> Result<Buf<Line>, String> with Alloc, Panic {
+fn steps(text: &[u8]) -> Result<Buf<Line>, String> with Alloc, Os, Panic {
     let out: Buf<Line> = Buf::new();
     let all = placed(text, false);
     for line in all.lines(), at in 0usize.. {
@@ -214,7 +231,11 @@ fn steps(text: &[u8]) -> Result<Buf<Line>, String> with Alloc, Panic {
             if !completes(&t, at, is, &mut out) { return bad() };
             continue
         };
-        let Some(step) = step(&j) else { return bad() };
+        let step = match step(&j) {
+            Some(Send(m)) => Send(with_std(m)),
+            Some(s) => s,
+            None => return bad(),
+        };
         out.push(Line { at, step, is })
     };
     Ok(out)
@@ -334,7 +355,7 @@ fn frame(
             return Some(Body(m.clone()))
         },
         Raw(b) => {
-            with SimStdin(b, 0);
+            with SimStdin(b, atomic(0));
             return Some(next_frame())
         },
         Write(all) => own.with_lock(

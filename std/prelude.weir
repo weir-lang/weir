@@ -1,19 +1,42 @@
-//! What every program names without a `use`: the compiler's built-in types (owning pointers,
-//! region owners and their handles, shared cells, byte and slice views, the scalars) and the
-//! built-in functions everyday code calls (`rc`, `arena`, `replace`, `swap`, `unwrap`, `atomic`,
-//! `mutex`, `coin`, the byte windows, `size_of`, …). The prelude's effects (`Panic`, `Alloc`,
-//! `Free`, `Lock`, …) and handlers (`PanicIsFatal`, `RtFailsafe`, …) are documented here too
-//! (reference.md §9).
+//! What every program has with no `use`: the built-in types, effects, handlers and functions. Among
+//! them are the owning pointers (`Box`, `Rc`, `Arc`), what threads share (`atomic(x)`, `mutex(x)`),
+//! memory freed at once (`arena`), `replace` and `swap`, `size_of`, the slices and the scalars; the
+//! effects (`Panic`, `Alloc`, `Free`, `Lock`, …) and their handlers (`PanicIsFatal`, `RtFailsafe`,
+//! …). The methods of the numbers, of `char`, `Str`, `Option` and `Result` need no `use` either and
+//! are in [`std::num`], [`std::math`], [`std::char`], [`std::str`], [`std::option`] and
+//! [`std::result`].
 //!
-//! The other built-ins live behind module paths and need a `use`: an executor's continuation
-//! slots and device submission are `std::sched`'s, the device operations `std::device`'s, and
-//! the raw-memory built-ins of `unsafe` code `std::raw`'s.
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::string::{println};
 //!
-//! Each declaration here is documentation: a call is typed by the built-in's own rule
-//! (docs/syntax.md "Built-ins"), not by the signature written, which is its closest surface form.
-//! A capability in a built-in's row is the one its call resolves from the caller's row
-//! (surface.md §7), never an argument written at the call. Each name may be redeclared by a
-//! program, which then calls its own function where it declares or imports it (reference.md §10).
+//! fn main() with Alloc, Lock, Stdout {
+//!     let count = atomic(0);
+//!     let _ = count.fetch_add(2, Relaxed);
+//!     let names: Mutex<Buf<Str>> = mutex(Buf::new());
+//!     names.with_lock(|v| v.push("ada"));
+//!     println(f"{count.load(Relaxed)} tasks, {names.with_lock(|v| v.len())} name");
+//!     let (now, next) = (1, 2);
+//!     swap(&mut now, &mut next);
+//!     let old = replace(&mut now, 5);
+//!     println(f"{old} {now} {next} {size_of::<(u8, u32)>()}")
+//! }
+//!
+//! //> 2 tasks, 1 name
+//! //> 2 5 1 8
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! The other built-ins live behind module paths and need a `use`: an executor's continuation slots
+//! and device submission are `std::sched`'s, the device operations `std::device`'s, and the
+//! raw-memory built-ins of `unsafe` code `std::raw`'s.
+//!
+//! Each declaration here is documentation: a call is typed by the built-in's own rule, not by the
+//! signature written, which is its closest surface form. A capability in a built-in's row is the
+//! one its call resolves from the caller's row, never an argument written at the call. Each name
+//! may be redeclared by a program, which then calls its own function where it declares or imports
+//! it. docs/reference.md §9 and §10 list them.
 
 /// An owned value of `T` in a region, Rust's `Box<T>`: `Box::new(v)` or `new T { … }` allocates
 /// it through the `Alloc` serving its region, and `Box::into_inner(b)` moves the value out and
@@ -45,7 +68,7 @@ pub type Rc<T>;
 /// and frees the cell.
 ///
 /// A clone increments the count relaxed, a drop decrements it with release order, and the drop
-/// that reaches zero acquires before the glue (decision 775). The payload is read-only: a write
+/// that reaches zero acquires before the glue. The payload is read-only: a write
 /// through `*a` or `a.f`, or an `&mut` of it, is W-Type, so a shared value changes through an
 /// [`Atomic`] or a [`Mutex`] inside it. Portable iff `T` is; an `Arc` never mixes with an `Rc`
 /// (W-Type).
@@ -551,7 +574,7 @@ pub fn swap<T>(a: &mut T, b: &mut T);
 pub fn coin() -> Bool;
 
 /// An `n`-way choice point answering one of `0..n`: `weir run` answers 0, `weir explore` meets
-/// each answer in order, and `n <= 1` answers 0 with no choice (decision 4000).
+/// each answer in order, and `n <= 1` answers 0 with no choice.
 ///
 /// It is a chain of [`coin`]-like answers, the `i`th `true` moving past answer `i`, so
 /// `--coins` replays it (core.md §4).
@@ -579,14 +602,14 @@ pub fn unwrap<T>(o: Option<T>) -> T with Panic;
 pub fn expect<T>(o: Option<T>, m: Str) -> T with Panic;
 
 /// Performs `Panic` with `"index out of bounds"`, what a failed bounds check of index `i`
-/// against length `len` performs; a halt at the root names both (decision 4442, R-PanicSite).
+/// against length `len` performs; a halt at the root names both (R-PanicSite).
 /// `std::slice`'s and `Buf`'s checked accessors call it.
 #[builtin]
 pub fn panic_bounds(i: usize, len: usize) -> ! with Panic;
 
 /// Performs `Panic` with the message `m`, so a handler's clause receives `m`; when the panic
 /// reaches the root the halt reads `m: <detail>`, `detail`'s bytes as text, copied at the
-/// perform, its first 4096 then `…` (decisions 4185, 4885; R-PanicSite).
+/// perform, its first 4096 then `…` (R-PanicSite).
 ///
 /// `detail` is a `&[u8]` (an `&[u8; N]` unsizes). `std::test`'s `assert_eq` and `assert_ne` call
 /// it with the two values shown.
@@ -594,7 +617,7 @@ pub fn panic_bounds(i: usize, len: usize) -> ! with Panic;
 pub fn panic_detail(m: Str, detail: &[u8]) -> ! with Panic;
 
 /// A fresh [`Atomic`] holding `v`, Rust's `AtomicU64::new` and kin: `T` an integer type, `Bool`
-/// or a raw pointer, inferred from `v` or written `atomic::<T>(v)` (decision 2000).
+/// or a raw pointer, inferred from `v` or written `atomic::<T>(v)`.
 ///
 /// ```weir
 /// fn raise_to(c: &Atomic<Int>, v: Int) {
@@ -660,20 +683,20 @@ pub fn slots<T>() -> Slots<T, once> with Alloc;
 pub fn fence(ord: Ordering);
 
 /// A compiler-only fence, Rust's `atomic::compiler_fence`: it keeps the compiler from moving
-/// memory accesses across it within the thread and makes no happens-before edge between threads
-/// (decision 3898). `ord` as [`fence`]'s.
+/// memory accesses across it within the thread and makes no happens-before edge between
+/// threads. `ord` as [`fence`]'s.
 #[builtin]
 pub fn compiler_fence(ord: Ordering);
 
 /// A busy-wait hint, Rust's `hint::spin_loop` (x86 `pause`, AArch64 `isb`), for the body of a
-/// loop spinning on an [`Atomic`]. Performs nothing (decision 3884).
+/// loop spinning on an [`Atomic`]. Performs nothing.
 #[builtin]
 pub fn spin_loop();
 
 /// A hint that the cache line at `p` will be read soon: one `llvm.prefetch` at locality 3, into
 /// every cache level. It accesses nothing, so a raw pointer operand (`Ptr<T>`, also taken) need
 /// not be valid; the interpreter evaluates `p` and does nothing. `T` is sized (no `[T]` or
-/// `[u8]` view). Performs nothing (decision 9423).
+/// `[u8]` view). Performs nothing.
 #[builtin]
 pub fn prefetch<T>(p: &T);
 
@@ -683,7 +706,7 @@ pub fn prefetch_write<T>(p: &mut T);
 
 /// `a` when `c` holds, else `b`, both evaluated, lowered as one `select` the optimiser keeps
 /// branch-free: Rust's `hint::select_unpredictable`. `T` is `Int`, a fixed-width integer, a
-/// float, `Bool` or `char` (not a `Simd`; W-Type). Performs nothing (decision 3884).
+/// float, `Bool` or `char` (not a `Simd`; W-Type). Performs nothing.
 #[builtin]
 pub fn select_unpredictable<T>(c: Bool, a: T, b: T) -> T;
 
@@ -713,7 +736,7 @@ pub fn select_unpredictable<T>(c: Bool, a: T, b: T) -> T;
 pub fn size_of<T>() -> usize;
 
 /// `T`'s alignment in bytes, Rust's `mem::align_of`: written `align_of::<T>()`, a number at
-/// check time in a `const`, as [`size_of`].
+/// check time in a `const`, as [`size_of`]. C's `alignof`.
 #[builtin]
 pub fn align_of<T>() -> usize;
 
@@ -723,7 +746,7 @@ pub fn align_of<T>() -> usize;
 /// inferred from the expected type.
 ///
 /// With `Panic` in scope it performs `Panic` unless `at + size_of::<T>() <= b.len()`; with none,
-/// it is the proved form, whose call must entail that fact (R-EntryFact; decision 3899).
+/// it is the proved form, whose call must entail that fact (R-EntryFact).
 ///
 /// ```weir
 /// fn main() -> Bool {
@@ -867,11 +890,11 @@ pub effect Stdin {
     fn read_line(b: &mut [u8]) -> Result<usize, Int>;
 }
 
-/// Whether each standard stream is a terminal, Rust's `IsTerminal`: a program that colours or
+/// Whether each standard stream is a terminal, Rust's `IsTerminal`, and the terminal's size: a program that colours or
 /// lays out its output for a reader asks `Terminal.stdout()`. The root supplies it to `main` and
 /// answers `false` for a pipe, a file or a closed stream. No stream is a terminal under `weir run`,
 /// `weir test`, `weir explore`, the playground or `WEIR_RT=--report`, which capture them; a test
-/// of the other answer installs a handler of its own.
+/// of the other answer installs a handler of its own. C's `isatty`.
 #[builtin]
 pub effect Terminal {
     /// Whether standard input is a terminal.
@@ -880,6 +903,12 @@ pub effect Terminal {
     fn stdout() -> Bool;
     /// Whether standard error is a terminal.
     fn stderr() -> Bool;
+    /// How many columns wide the terminal is, 0 where none is known: of standard output, or else of
+    /// standard error, or else of standard input, whichever first is a terminal. Asked anew at each
+    /// call, so it follows a window that is resized; `std::signal::WindowChange` tells of that.
+    fn columns() -> usize;
+    /// How many rows the terminal has, as [`Terminal::columns`].
+    fn rows() -> usize;
 }
 
 /// The process's arguments and environment variables. The root supplies it to `main`; reading
@@ -940,15 +969,44 @@ pub effect Signal {
 /// executor goes on with those it got. But two branches are not promised to run at once: one that
 /// waits for another by a loop on an `Atomic`, or in a system call that only the other ends (an
 /// `accept` for its `connect`), may wait for ever. A wait for a task, by `slot_next`, ends the run
-/// as a deadlock that says a thread was refused. A branch the calling thread runs has that thread's
-/// stack and thread statics.
+/// as a deadlock that says a thread was refused. A branch the calling thread runs has what is
+/// left of that thread's stack, and its thread statics.
 ///
 /// The first time in a run that a thread is refused, a line on standard error says so: `weir: the
 /// system refused a thread: Resource temporarily unavailable (2 of 7 started)`.
+///
+/// What a thread is like is asked for here too; `std::thread` has the names, sets and errors in the
+/// types a program uses.
 #[builtin]
 pub effect Threads {
     /// Starts a thread.
     fn start();
+    /// Names the calling thread, for the tools that list threads: `Err(22)` for more than 15 bytes or
+    /// a NUL. [`std::thread::set_name`] is this with an `ErrorKind`.
+    fn name_errno(name: &[u8]) -> Result<Unit, Int>;
+    /// Has the calling thread run only on the CPUs of a mask, bit `i % 8` of byte `i / 8` for CPU
+    /// `i`, or answers the errno. [`std::thread::pin`] takes their numbers.
+    fn pin_errno(cpus: &[u8]) -> Result<Unit, Int>;
+    /// Writes the CPUs the calling thread may run on into `b`, a mask as `pin_errno`'s, and answers
+    /// how many bytes that takes: `Err(22)` where `b` is shorter, or no multiple of 8 bytes.
+    /// [`std::thread::cpus`] answers their numbers.
+    fn cpus_errno(b: &mut [u8]) -> Result<usize, Int>;
+    /// Every branch of a `par` that starts from here on has a stack of at least `bytes`, and never
+    /// less than 256 KiB; 0 asks for the 8 MiB it has otherwise. Only what is used takes memory. A
+    /// task runs on its worker's stack, so where tasks recurse deeply a program asks before it
+    /// installs the executor. The branches that the calling thread runs have it too, on a stack of
+    /// their own where that thread has less; `main` itself stays on the one the system gave it
+    /// (`ulimit -s`). A stack the system has no room for is a thread it refuses. C that asks for the
+    /// bounds of its thread's stack (`pthread_getattr_np`), as some collectors do, is told those of
+    /// the system's one there.
+    fn stack_size(bytes: usize);
+    /// How many branches of a `par` the system had no thread for, so far. An executor asks for a worker
+    /// as a task needs one, and for no more after the first that is refused: that one counts.
+    fn threads_refused() -> usize;
+    /// How many CPUs' time the process may use, in whole CPUs and at least 1, or 0 for any: the least
+    /// `cpu.max` of its control group (Linux, version 2) and those above it.
+    /// [`std::thread::cpu_count`] is the least of this and the CPUs there are.
+    fn cpu_quota() -> usize;
 }
 
 /// The authority to take a `Mutex`: what `m.with_lock(|x| …)` performs. The root supplies it to
@@ -999,9 +1057,11 @@ pub effect Cpu {
 /// The instruction set a function is compiled for. A function with `Isa` in its row has one
 /// instance for each level it is called at, each compiled with that level's instructions, its
 /// vector code included: `with Widest { kernel(b) }` calls it at the widest level the CPU
-/// running the program has (systems.md §18.4). No op, so the code cannot ask which level it
-/// got: a level changes its speed and never its result. Each vector feature includes it, so
-/// under `with HasAvx2 { … }` the same `kernel` is compiled with AVX2.
+/// running the program has (systems.md §18.4). `Isa.level()` answers which, a constant of each
+/// instance, so a kernel picks its algorithm by level at no cost, `match Isa.level() {
+/// IsaLevel::Baseline => …, _ => … }` (`X86V2`, `X86V3` and `X86V4` are the others), and owes the same
+/// result at each. Each vector feature includes it, so under `with HasAvx2 { … }` the same `kernel` is
+/// compiled with AVX2.
 #[builtin]
 pub effect Isa {}
 

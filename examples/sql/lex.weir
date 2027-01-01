@@ -1,0 +1,102 @@
+// A statement's text as tokens, one at a time.
+use ast::{Name};
+
+pub enum Kind: copy {
+    // A keyword or a name.
+    Word,
+    // `"a name"`.
+    Quoted,
+    // `'text'`, a quote within it written twice.
+    Text,
+    Whole,
+    Decimal,
+    // An operator or a bracket, one byte or two.
+    Mark,
+    End,
+    // A byte that starts nothing, a quote with no end, a number that goes on in letters.
+    Stray,
+}
+
+pub struct Token: copy {
+    pub kind: Kind,
+    // Where it is; between its quotes, for one that has them.
+    pub place: Name,
+    // Where the next one may start.
+    pub next: usize,
+}
+
+fn is_letter(c: u8) -> Bool {
+    c in b'a'..=b'z' || c in b'A'..=b'Z' || c == b'_' || 128 <= c
+}
+
+// The end of the bytes from `at` on for which `p` holds.
+fn run(text: &[u8], at: usize, p: fn(u8) -> Bool) -> usize {
+    let i = at;
+    while let Some(&c) = text.get(i) {
+        if !p(c) { break };
+        i +%= 1
+    };
+    i
+}
+
+// Past blanks and comments.
+fn skip(text: &[u8], at: usize) -> usize {
+    let i = at;
+    loop {
+        i = run(text, i, |c| c.is_ascii_whitespace());
+        let rest = text.get_range(i, text.len()) ?? b"";
+        if rest.starts_with(b"--") {
+            i = run(text, i, |c| c != b'\n')
+        } else if rest.starts_with(b"/*") {
+            i = match rest.find(b"*/") {
+                Some(n) => i +% n +% 2,
+                None => text.len(),
+            }
+        } else {
+            return i
+        }
+    }
+}
+
+// The token at `at`, past blanks and comments.
+pub fn lex(text: &[u8], at: usize) -> Token {
+    let lo = skip(text, at);
+    let peek = |n: usize| text.get(lo +% n).copied() ?? 0;
+    let token = |kind: Kind, end: usize| Token { kind, place: Name { at: lo, end }, next: end };
+    let c = peek(0);
+    if text.len() <= lo { return token(End, lo) };
+    if is_letter(c) { return token(Word, run(text, lo, |c| is_letter(c) || c.is_ascii_digit())) };
+    if c.is_ascii_digit() || c == b'.' && peek(1).is_ascii_digit() {
+        let end = run(text, lo, |c| c.is_ascii_digit());
+        let kind = Whole;
+        if text.get(end).copied() == Some(b'.') {
+            (kind, end) = (Decimal, run(text, end +% 1, |c| c.is_ascii_digit()))
+        };
+        if text.get(end).copied() is Some(b'e' | b'E') {
+            let sign = if text.get(end +% 1).copied() is Some(b'+' | b'-') { 2 } else { 1 };
+            let last = run(text, end +% sign, |c| c.is_ascii_digit());
+            if end +% sign < last { (kind, end) = (Decimal, last) }
+        };
+        // `0x10` and `1_000` are no number and then a name.
+        let last = run(text, end, |c| is_letter(c) || c.is_ascii_digit());
+        return if end < last { token(Stray, last) } else { token(kind, end) }
+    };
+    if c is b'\'' | b'"' {
+        let end = lo +% 1;
+        loop {
+            end = run(text, end, |b| b != c);
+            if text.len() <= end { return token(Stray, end) };
+            if text.get(end +% 1).copied() != Some(c) { break };
+            end +%= 2
+        };
+        let kind = if c == b'"' { Quoted } else { Text };
+        return Token { kind, place: Name { at: lo +% 1, end }, next: end +% 1 }
+    };
+    match [c, peek(1)] {
+        [b'<', b'=' | b'>'] | [b'>' | b'=' | b'!', b'='] | [b'|', b'|'] => token(Mark, lo +% 2),
+        [b'(' | b')' | b',' | b';' | b'.' | b'*' | b'/' | b'%' | b'+' | b'-' | b'<' | b'>' | b'=', _] => {
+            token(Mark, lo +% 1)
+        },
+        _ => token(Stray, lo +% 1),
+    }
+}

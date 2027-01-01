@@ -1,0 +1,184 @@
+// The functions of `table`.
+use std::buf::{Buf};
+use std::string::{append_fmt};
+use args::{Args};
+use code::{Proto};
+use native::{Native};
+use number::{put_number};
+use strings::{MAX_LENGTH};
+use table::{Table};
+use value::{TableId, Value};
+use vm::{Runs, Vm};
+
+pub fn call(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Runs {
+    match a.native {
+        Insert => insert(vm, protos, a),
+        Remove => remove(vm, protos, a),
+        Join => join(vm, protos, a),
+        Unpack => unpack(vm, protos, a),
+        Pack => {
+            let t = vm.heap.add_table(Table::with_room(a.count, 1));
+            vm.heap.set_items(t, 0, &vm.stack[a.at + 1..a.at + 1 + a.count]);
+            vm.heap.set_name(t, b"n", Integer(a.count.wrap()));
+            a.give(vm, Value::Table(t))
+        },
+        Sort => sort(vm, protos, a),
+        _ => {
+            let from = a.table(vm, protos, 1);
+            let (first, last) = (a.integer(vm, protos, 2), a.integer(vm, protos, 3));
+            let to = a.integer(vm, protos, 4);
+            let into = if a.get(vm, 5) is Nil { from } else { a.table(vm, protos, 5) };
+            if first <= 0 && i64::MAX +% first <= last {
+                a.fail(vm, protos, 3, b"too many elements to move")
+            };
+            if first <= last && i64::MAX -% (last -% first) < to {
+                a.fail(vm, protos, 4, b"destination wrap around")
+            };
+            let up = to <= first || last < to || into.0 != from.0;
+            for k in first..=last {
+                // From the end when the places overlap and the copy goes up.
+                let i = if up { k } else { last -% (k -% first) };
+                let v = vm.index(protos, Value::Table(from), Integer(i));
+                vm.set_index(protos, Value::Table(into), Integer(to +% (i -% first)), v)
+            };
+            a.give(vm, Value::Table(into))
+        },
+    }
+}
+
+fn length(vm: &mut Vm, protos: &[Proto], t: TableId) -> i64 with Runs {
+    match vm.length(protos, Value::Table(t)) {
+        Integer(n) => n,
+        _ => vm.fail(protos, b"object length is not an integer"),
+    }
+}
+
+fn insert(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Runs {
+    let t = a.table(vm, protos, 1);
+    let end = length(vm, protos, t) +% 1;
+    match a.count {
+        2 => {
+            let v = a.get(vm, 2);
+            vm.set_index(protos, Value::Table(t), Integer(end), v)
+        },
+        3 => {
+            let at = a.integer(vm, protos, 2);
+            let v = a.get(vm, 3);
+            if !(at in 1..=end) { a.fail(vm, protos, 2, b"position out of bounds") };
+            if at < end && !(v is Nil) && vm.heap.table(t).meta is None {
+                vm.heap.insert(t, (at -% 1).wrap(), v);
+                return 0
+            };
+            for i in (at +% 1..=end).iter().rev() {
+                let moved = vm.index(protos, Value::Table(t), Integer(i -% 1));
+                vm.set_index(protos, Value::Table(t), Integer(i), moved)
+            };
+            vm.set_index(protos, Value::Table(t), Integer(at), v)
+        },
+        _ => vm.fail(protos, b"wrong number of arguments to 'insert'"),
+    };
+    0
+}
+
+fn remove(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Runs {
+    let t = a.table(vm, protos, 1);
+    let size = length(vm, protos, t);
+    let at = a.integer_or(vm, protos, 2, size);
+    if 1 < a.count && size +% 1 != at && !(at in 1..=size +% 1) && !(size == 0 && at == 0) {
+        a.fail(vm, protos, 2, b"position out of bounds")
+    };
+    if at in 1..=size && vm.heap.table(t).meta is None {
+        let v = vm.heap.table_mut(t).remove((at -% 1).wrap());
+        return a.give(vm, v)
+    };
+    let v = vm.index(protos, Value::Table(t), Integer(at));
+    // On the stack, where a metamethod's collection finds it.
+    vm.stack[a.at] = v;
+    for i in at..size {
+        let next = vm.index(protos, Value::Table(t), Integer(i +% 1));
+        vm.set_index(protos, Value::Table(t), Integer(i), next)
+    };
+    if at <= size { vm.set_index(protos, Value::Table(t), Integer(size), Nil) };
+    1
+}
+
+fn join(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Runs {
+    let t = a.table(vm, protos, 1);
+    let separator = if a.get(vm, 2) is Nil { None } else { Some(a.string(vm, protos, 2)) };
+    let first = a.integer_or(vm, protos, 3, 1);
+    let last = if a.get(vm, 4) is Nil { length(vm, protos, t) } else { a.integer(vm, protos, 4) };
+    let out: Buf<u8> = Buf::new();
+    let i = first;
+    while i <= last {
+        let v = vm.index(protos, Value::Table(t), Integer(i));
+        match v {
+            String(s) => out.extend_from_slice(vm.heap.bytes(s)),
+            Integer(_) | Float(_) => put_number(&mut out, v),
+            _ => {
+                let why: Buf<u8> = Buf::new();
+                append_fmt(
+                    &mut why,
+                    f"invalid value ({vm.type_name(v)}) at index {i} in table for 'concat'",
+                );
+                vm.fail(protos, &why)
+            },
+        };
+        if MAX_LENGTH < out.len() { vm.fail(protos, b"resulting string too large") };
+        if i == last { break };
+        if let Some(s) = separator { out.extend_from_slice(vm.heap.bytes(s)) };
+        i += 1
+    };
+    let s = vm.heap.string_from(out);
+    a.give(vm, String(s))
+}
+
+fn unpack(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Runs {
+    let t = a.get(vm, 1);
+    let first = a.integer_or(vm, protos, 2, 1);
+    let last = match a.get(vm, 3) {
+        Nil => match vm.length(protos, t) {
+            Integer(n) => n,
+            _ => vm.fail(protos, b"object length is not an integer"),
+        },
+        _ => a.integer(vm, protos, 3),
+    };
+    if last < first { return 0 };
+    let count = (last -% first).wrap::<u64>();
+    if 1_000_000 <= count { vm.fail(protos, b"too many results to unpack") };
+    let count = count.wrap::<usize>() + 1;
+    vm.make_room(protos, a.at + count + 2);
+    // `__index` may call back: the results are in use from here on.
+    if vm.top < a.at + count { vm.top = a.at + count };
+    for k in 0..count {
+        let v = vm.index(protos, t, Integer(first +% k.wrap::<i64>()));
+        vm.stack[a.at + k] = v
+    };
+    count
+}
+
+// The items are sorted in a buffer of their own, so a comparison that changes the table spoils
+// nothing, and are pinned while it does.
+fn sort(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Runs {
+    let t = a.table(vm, protos, 1);
+    let order = a.get(vm, 2);
+    if !(order is Nil | Closure(_) | Library(_)) { a.expected(vm, protos, 2, "function") };
+    let n = length(vm, protos, t);
+    if i64::from(i32::MAX) <= n { a.fail(vm, protos, 1, b"array too big") };
+    // Pinned from the first to the last: reading and writing may call back too.
+    let pinned = vm.pins.len();
+    for i in 1..=n {
+        let v = vm.index(protos, Value::Table(t), Integer(i));
+        vm.pins.push(v)
+    };
+    let items = Buf::from_slice(&vm.pins[pinned..]);
+    if order is Nil {
+        items.sort_unstable_by(|x, y| if vm.less(protos, *x, *y) { Less } else { Equal })
+    } else {
+        items.sort_unstable_by(|x, y| {
+            if vm.call_with(protos, order, &[*x, *y]).truthy() { Less } else { Equal }
+        })
+    };
+    for &v in &items, i in 1i64.. { vm.set_index(protos, Value::Table(t), Integer(i), v) };
+    vm.pins.truncate(pinned);
+    0
+}

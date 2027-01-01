@@ -1,6 +1,6 @@
 // corpus.md §5.W.6 A-disjoint-elements-spawn ✅ R-Disjoint: two tasks each write a different element
 // `buf_mut` lends elements `0..1` and `1..2` (declared `-> &mut {v[i]} T`): R-Spawn compares the element nodes, which the literals keep apart. Each task, forked on a `Scope` over `main`'s two-worker executor, owns its element borrow (a move list), so the two writes may run at once.
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut as buf_mut};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut as buf_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;

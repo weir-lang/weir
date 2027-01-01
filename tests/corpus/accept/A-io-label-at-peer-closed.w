@@ -8,7 +8,7 @@ effect Net {
 }
 handler Peer[lb: Loopback](s: Slots[Unit, once], log: &Atomic[Int]) for Net shared strict cross {
     tail waker() { slot_new(self.s) }
-    once send(w: Waker, c: &Fd, b: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_send(c, b)) }
+    once send(w: Waker, c: &Fd, b: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_send(c, b, 9223372036854775807)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     finally {
         loop {
@@ -30,11 +30,11 @@ handler Peer[lb: Loopback](s: Slots[Unit, once], log: &Atomic[Int]) for Net shar
     }
 }
 fn main[sy: Sys, lb: Loopback, al: Alloc]() -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 18469u16, 4)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x25\x48\x7f\x00\x00\x01", 4, 0)) {
         Ok(l) => {
-            let v = match sys_run[sy](op_connect(0x7f000001u32, 18469u16)) {
+            let v = match sys_run[sy](op_connect(b"\x04\x00\x25\x48\x7f\x00\x00\x01", 9223372036854775807)) {
                 Ok(c) => {
-                    match sys_run[sy](op_accept(&l)) {
+                    match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                         Ok(sv) => { sys_run[sy](op_close(sv)); () },
                         Err(e) => ()
                     };

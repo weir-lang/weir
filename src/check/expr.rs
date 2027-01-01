@@ -832,9 +832,18 @@ impl<'p> Checker<'p> {
                 ExprInfo::of(Ty::Unit)
             }
             ExprKind::Destroy { caps, var } => {
+                let held = match ctx.lookup(var) {
+                    Some(&Binding::Local(id)) => {
+                        Some((ctx.locals[id].ty().clone(), flow.origins(id).clone()))
+                    }
+                    _ => None,
+                };
                 let info = self.check_destroy(ctx, flow, caps.as_deref(), var, span);
                 // Drop glue may write through what the value holds.
-                self.forget_unknown_writes(ctx, flow);
+                match &held {
+                    Some((ty, origins)) => self.forget_ended(ctx, flow, ty, origins),
+                    None => self.forget_unknown_writes(ctx, flow),
+                }
                 info
             }
             ExprKind::Closure {
@@ -954,8 +963,10 @@ impl<'p> Checker<'p> {
                         .call_args
                         .get(&loans::reserved_operand(e).id)
                         .is_some_and(|u| u.reserved);
-                if !variant && !reserved_view && self.carries_borrow(&info.ty) {
-                    self.result_loan(ctx, flow, (e, &info.ty, lent), &mut info.origins);
+                if !variant && !reserved_view {
+                    if self.carries_borrow(&info.ty) {
+                        self.result_loan(ctx, flow, (e, &info.ty, lent), &mut info.origins);
+                    }
                     // A built-in's operand took its loan where it was written.
                     if Builtin::from_name(callee).is_none() {
                         self.kept_operands(ctx, flow, (e, args), &info);
@@ -967,8 +978,8 @@ impl<'p> Checker<'p> {
                 let mut info = self.check_perform(ctx, flow, (cap, op, e.id), args, span);
                 if self.carries_borrow(&info.ty) {
                     self.result_loan(ctx, flow, (e, &info.ty, None), &mut info.origins);
-                    self.kept_operands(ctx, flow, (e, args), &info);
                 }
+                self.kept_operands(ctx, flow, (e, args), &info);
                 info
             }
             ExprKind::With {
@@ -2937,6 +2948,7 @@ impl<'p> Checker<'p> {
                     })
                     .collect();
                 for (h, kept) in self.gains(ctx, flow, &nodes, &origins, None) {
+                    self.glue_store(ctx, flow, h, &kept, span);
                     self.gain_origins(ctx, flow, (h, &written), &kept, span);
                 }
             }
@@ -3368,6 +3380,10 @@ impl<'p> Checker<'p> {
     }
 }
 
+/// What R-Store says of a borrow stored where nothing here sees it end.
+pub(super) const UNCONFINED: &str =
+    "a borrow is stored outside local storage, where its origin cannot be confined";
+
 /// Origins a store hands storage that already holds them, and only through that storage: a
 /// callee given `&mut r` that stores into `r` what `r` points at stores nothing new there
 /// (`write_back`), so `holders` gain none of `origins` from it.
@@ -3410,7 +3426,7 @@ impl<'p> Checker<'p> {
     /// it holds already. Handler storage has no type of its own: with no place's, it may carry
     /// any borrow. A place that carries no borrow gains the region binders among them only where
     /// it may hold their storage unnamed (`keep_origins`).
-    fn gains(
+    pub(super) fn gains(
         &self,
         ctx: &Ctx,
         flow: &Flow,
@@ -3510,6 +3526,35 @@ impl<'p> Checker<'p> {
         into(x)
             || stands(&x)
                 && (flow.reach(&BTreeSet::from([x])).into_iter()).any(|y| stands(&y) && into(y))
+    }
+
+    /// A store at `span` of a borrow of `origins` in `h`, made by drop glue: none is made in what
+    /// outlives the glue, whatever it borrows (what ends with the glue is `gain_origins`'s to
+    /// report): that is the caller's storage, who sees no call that says so (R-Store clause 19).
+    /// It may be into a payload that a write ends, which the exit tells of (`leave_self`), so it
+    /// is told after that (`check_drop_body`).
+    pub(super) fn glue_store(
+        &mut self,
+        ctx: &Ctx,
+        flow: &Flow,
+        h: usize,
+        origins: &BTreeSet<usize>,
+        span: Span,
+    ) {
+        if ctx.self_ty.is_none()
+            || !ctx.only_gains(h)
+            || ctx.locals[h].captured
+            || origins.iter().all(|&o| ctx.shape_node(o))
+        {
+            return;
+        }
+        let reached = flow.reach(origins);
+        if ctx
+            .left_behind(flow, reached.iter().copied(), OpResult::default())
+            .is_none()
+        {
+            self.glue_stores.insert(span);
+        }
     }
 
     /// Node `h` comes to depend on `origins` by a store at `span`: a borrow stored into it, or

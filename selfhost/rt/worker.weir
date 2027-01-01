@@ -11,8 +11,9 @@ use std::buf::{Buf};
 use std::num::{};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{ACCEPT, CLOSE, EAGAIN, EMFILE, ENFILE, ENOMEM, FSTAT, Host, LIST, MKDIRAT, OPENAT};
+use rt::host::{CHILD_PIPE, FIND_PROGRAM, GET_OPTION, KILL, LINKAT, LOCK, RECV_FROM, SEND_TO, SET_OPTION, SET_SIZE, SPAWN};
 use rt::host::{POLL, READLINKAT, READ_AT, RECV, REMOVEAT, RENAMEAT, SEND, SHUTDOWN, SIZE, SOCKNAME};
-use rt::host::{STATAT, SYMLINKAT, SYNC, TRUNCATED, WORKERS, WRITE_AT, WRITING};
+use rt::host::{STATAT, SYMLINKAT, SYNC, TRUNCATED, UNSYNCED, WORKERS, WRITE_AT, WRITING};
 use rt::slots::{DevOp, Pending, Ran, Table, mine, own_op, shared};
 use rt::sys::{At, Heap, copy, halt, out_of_memory};
 
@@ -269,6 +270,8 @@ pub fn pass_cancels() with Free, Futex, Host {
 struct Synced: copy {
     wrote: u64,
     synced: u64,
+    // Opened so that its close brings nothing there.
+    never: Bool,
 }
 
 struct Descriptors {
@@ -286,7 +289,7 @@ fn with_synced(fd: i64, f: fn(&mut Synced)) with Alloc, Futex {
     lock(Word::new(at));
     let d: At<Descriptors> = At(at);
     let of = &mut d.get().of;
-    while of.len() <= i { of.push(Synced { wrote: 0, synced: 0 }) };
+    while of.len() <= i { of.push(Synced { wrote: 0, synced: 0, never: false }) };
     if i < of.len() { f(&mut of[i]) };
     unlock(Word::new(at))
 }
@@ -305,7 +308,7 @@ fn note_sync(p: &mut Pending) with Alloc, Futex {
 // `p` did what it was asked, with result `val`.
 #[inline(always)]
 pub fn did_run(p: &Pending, val: i64) with Alloc, Futex {
-    if p.op is OPENAT | WRITE_AT | SYNC { note_written(p, val) }
+    if p.op is OPENAT | WRITE_AT | SET_SIZE | SYNC { note_written(p, val) }
 }
 
 #[inline(never)]
@@ -313,9 +316,10 @@ fn note_written(p: &Pending, val: i64) with Alloc, Futex {
     match p.op {
         OPENAT if p.x & WRITING != 0 => {
             let wrote = if p.x & TRUNCATED != 0 { 1u64 } else { 0 };
-            with_synced(val, |s| { *s = Synced { wrote, synced: 0 } })
+            let never = p.x & UNSYNCED != 0;
+            with_synced(val, |s| { *s = Synced { wrote, synced: 0, never } })
         },
-        WRITE_AT => with_synced(p.fd(), |s| { s.wrote +%= 1 }),
+        WRITE_AT | SET_SIZE => with_synced(p.fd(), |s| { s.wrote +%= 1 }),
         SYNC => with_synced(p.fd(), |s| if s.synced < p.seen { s.synced = p.seen }),
         _ => (),
     }
@@ -326,8 +330,8 @@ fn note_written(p: &Pending, val: i64) with Alloc, Futex {
 fn owes(fd: i64) -> Bool with Alloc, Futex {
     let owes = false;
     with_synced(fd, |s| {
-        owes = s.wrote != s.synced;
-        *s = Synced { wrote: 0, synced: 0 }
+        owes = !s.never && s.wrote != s.synced;
+        *s = Synced { wrote: 0, synced: 0, never: false }
     });
     owes
 }
@@ -335,9 +339,11 @@ fn owes(fd: i64) -> Bool with Alloc, Futex {
 // ── What crosses ──
 
 // `p` for the real device, at an address of this thread's.
+#[inline(always)]
 pub fn crossing(p: &Pending) -> usize with Alloc, Futex {
     let to = own_op();
-    let fd = match p.op {
+    let (fd, y) = match p.op {
+        // The ops whose descriptor is their first operand.
         RECV
         | SEND
         | READ_AT
@@ -355,14 +361,32 @@ pub fn crossing(p: &Pending) -> usize with Alloc, Futex {
         | FSTAT
         | READLINKAT
         | SYMLINKAT
+        | LINKAT
+        | SET_SIZE
+        | LOCK
+        | SEND_TO
+        | RECV_FROM
+        | SET_OPTION
+        | GET_OPTION
+        | SPAWN
+        | CHILD_PIPE
+        | KILL
+        | FIND_PROGRAM
         | SHUTDOWN
-        | SOCKNAME => p.fd(),
-        CLOSE => p.x,
-        _ => -1i64,
+        | SOCKNAME => (p.fd(), p.y),
+        CLOSE => (p.x, if owes(p.x) { 1 } else { 0 }),
+        _ => (-1, p.y),
     };
-    let y = if p.op != CLOSE { p.y } else if owes(p.x) { 1i64 } else { 0 };
     *to.get() = DevOp { op: p.op, fd, buf: p.b, len: p.len, x: p.x, y, buf2: p.b2, len2: p.len2 };
+    if p.op == SPAWN { from_directory(p, to.get()) };
     to.0
+}
+
+// The directory of a SPAWN, its second descriptor, came where a first buffer does.
+#[inline(never)]
+fn from_directory(p: &Pending, to: &mut DevOp) {
+    let dir = *At::<i64>(p.b).get();
+    *to = DevOp { op: SPAWN, fd: p.fd(), buf: p.b2, len: p.len2, x: dir, y: 0, buf2: 0, len2: 0 }
 }
 
 // Submits `p` on this thread's worker.

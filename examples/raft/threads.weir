@@ -10,11 +10,12 @@
 //   weir run examples/raft/threads.weir
 use std::buf::{Buf};
 use std::args::{parse_arg_or};
-use std::bytes::{parse_int, range};
+use std::bytes::{parse_int};
 use std::env::{arg, args_len, var};
 use std::fs::{Fs, Dir, cwd};
 use std::error::{ErrorKind};
-use std::net::{Addr, Net, Blocking, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Net, Blocking, Socket};
 use std::rand::{Calm};
 use types::{NodeId};
 use raft::{Config};
@@ -80,15 +81,15 @@ pub fn run_node(id: u8, size: u8, ports: Ports, dir: Dir, failed: &Atomic<Bool>)
 // One request to the node on `port` on a new connection: its reply, `None` when the connection
 // failed or the reply was malformed.
 fn request(port: u16, cmd: &Buf<u8>) -> Option<Value> with Net, Alloc portable {
-    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return None };
-    if s.send_all(cmd.as_bytes()).is_err() { return None };
+    let Ok(s) = Socket::connect(SocketAddr::loopback(port), None) else { return None };
+    if s.send_all(cmd.as_bytes(), None).is_err() { return None };
     let buf: Buf<u8> = Buf::new();
     let chunk = [0u8; 4096];
     loop {
         match parse_reply(buf.as_bytes()) {
             Got(_, v) => break Some(v),
             Broken => break None,
-            More => match s.recv(&mut chunk) {
+            More => match s.recv(&mut chunk, None) {
                 Ok(n) => if n == 0 { break None } else { buf.extend_from_slice(&chunk[..n]) },
                 Err(_) => break None,
             },
@@ -100,7 +101,7 @@ fn request(port: u16, cmd: &Buf<u8>) -> Option<Value> with Net, Alloc portable {
 fn moved_port(e: &[u8]) -> Option<u16> {
     if !e.starts_with(b"MOVED") { return None };
     let i = e.find_byte(b':')?;
-    let p = range(e, i +% 1, e.len())?;
+    let p = e.get_range(i +% 1, e.len())?;
     u16::try_from(p.parse_int().ok()?)
 }
 
@@ -260,7 +261,7 @@ fn main() -> Int with Alloc, Reactor, Sys, Threads, Lock, Env, Exit, Stderr {
     };
     let failed = atomic(false);
     let result = atomic(-1);
-    with Blocking(slots(), atomic(false)) {
+    with Blocking(slots(), 256, atomic(false)) {
         match cwd() {
             Ok(d) => launch(&d, &p, &failed, &result),
             Err(_) => failed.store(true, SeqCst),

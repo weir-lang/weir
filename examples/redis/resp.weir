@@ -1,0 +1,515 @@
+//! RESP2, the Redis protocol: a client's commands taken from a connection's bytes as they
+//! arrive ([`Decoder`]), and the replies written back ([`Reply`]).
+use std::buf::{Buf};
+use std::debug::{Debug, DeriveDebug};
+use std::bytes::{put_int};
+use std::cmp::{DeriveEq, Eq, max, min};
+use std::error::{ErrorKind};
+use std::io::{read_slice};
+use std::scan::{find};
+use std::string::{Display, Fmt, append_fmt};
+use std::test::{assert, assert_eq, assert_ok};
+
+/// What a client may send before it is refused. A limit is on what is announced where one is, so
+/// a header costs no more memory than its own bytes.
+pub struct Limits: copy forget {
+    /// The arguments of one command.
+    pub args: usize = 1 << 20,
+    /// The bytes of one argument.
+    pub bulk: usize = 512 << 20,
+    /// The bytes of a command typed without RESP.
+    pub line: usize = 1 << 16,
+    /// The bytes of one whole command.
+    pub command: usize = 1 << 30,
+    /// The bytes a connection has room for at first, and mostly for good: it grows for a longer
+    /// command and goes back after it.
+    pub room: usize = 16 << 10,
+}
+
+impl Limits {
+    /// None that anything reaches: for bytes that are the server's own.
+    pub fn none() -> Limits {
+        // Far from where the sum of two would overflow.
+        let most = usize::MAX / 4;
+        Limits { args: most, bulk: most, line: most, command: most, room: 64 }
+    }
+}
+
+/// Why a client's bytes are no command. The connection ends after it, since nothing says where
+/// the next command would start.
+pub enum Malformed: copy {
+    ArgumentCount,
+    ArgumentLength,
+    NoArgument(u8),
+    LongLine,
+    LongCommand,
+    Quote,
+}
+
+impl Eq for Malformed = DeriveEq;
+
+impl Debug for Malformed = DeriveDebug;
+
+impl Display for Malformed {
+    fn fmt(&self) with Fmt {
+        match *self {
+            ArgumentCount => "invalid multibulk length".fmt(),
+            ArgumentLength => "invalid bulk length".fmt(),
+            NoArgument(c) => f"expected '$', got '{char::from(c)}'".fmt(),
+            LongLine => "too big inline request".fmt(),
+            LongCommand => "too big request".fmt(),
+            Quote => "quotes in a typed command are not understood".fmt(),
+        }
+    }
+}
+
+// Where an argument lies in its command's bytes.
+struct Span: copy forget {
+    lo: usize,
+    hi: usize,
+}
+
+/// A command, borrowed from where its bytes are: argument 0 is its name.
+pub struct Request: copy forget {
+    bytes: &[u8],
+    spans: &[Span],
+}
+
+impl Request {
+    /// How many arguments there are, the name included: at least 1.
+    pub fn len(self) -> usize {
+        self.spans.len()
+    }
+
+    /// Argument `i`; empty where there is none, which a command that has checked how many it was
+    /// given never asks for.
+    pub fn arg(self, i: usize) -> &[u8] {
+        let spans = self.spans;
+        let bytes = self.bytes;
+        let Some(&s) = spans.get(i) else { return b"" };
+        if s.lo <= s.hi <= bytes.len() { &bytes[s.lo..s.hi] } else { b"" }
+    }
+
+    /// A copy that outlives the connection's buffer.
+    pub fn keep(self) -> Kept with Alloc {
+        Kept { bytes: Buf::from_slice(self.bytes), spans: Buf::from_slice(self.spans) }
+    }
+}
+
+/// A command that owns its bytes: one that waits for `EXEC`.
+pub struct Kept {
+    bytes: Buf<u8>,
+    spans: Buf<Span>,
+}
+
+impl Kept {
+    /// The command, to be run.
+    pub fn request(&self) -> Request {
+        Request { bytes: &self.bytes, spans: &self.spans }
+    }
+
+    /// The bytes it takes, nearly.
+    pub fn size(&self) -> usize with Panic {
+        64 + self.bytes.len() + self.spans.len() * 16
+    }
+}
+
+/// A connection's bytes and the command they begin. What a command has shown so far is kept
+/// between reads, so no byte is looked at again however finely a client cuts what it sends, and
+/// its arguments are read where they were received, with no copy.
+pub struct Decoder {
+    limits: Limits,
+    // Storage, whose first `end` bytes were received: the command begun is at `start`, and `at` is
+    // the first byte not read.
+    room: Buf<u8>,
+    start: usize,
+    at: usize,
+    end: usize,
+    // The arguments so far, their places counted from `start`.
+    spans: Buf<Span>,
+    // The arguments still to come of an array begun.
+    left: usize,
+    // The length of the argument whose header has been read, and whether one has.
+    body: Option<usize>,
+    // Whether the last command answered is still in `room[start..at]`.
+    answered: Bool,
+}
+
+// The bytes of the longest number a header may hold, its sign and `\r` among them.
+const HEADER: usize = 24;
+// The arguments that room is kept for between commands.
+const KEPT_SPANS: usize = 1024;
+
+impl Decoder {
+    pub fn new(limits: Limits) -> Decoder with Alloc {
+        Decoder {
+            limits,
+            room: Buf::new(),
+            start: 0,
+            at: 0,
+            end: 0,
+            spans: Buf::new(),
+            left: 0,
+            body: None,
+            answered: false,
+        }
+    }
+
+    /// A decoder that has received `bytes`.
+    pub fn holding(limits: Limits, bytes: Buf<u8>) -> Decoder with Alloc {
+        let d = Decoder::new(limits);
+        d.end = bytes.len();
+        d.room = bytes;
+        d
+    }
+
+    /// The bytes received past the last whole command: above 0, a client owes the rest of one.
+    pub fn pending(&self) -> usize with Panic {
+        self.end - (if self.answered { self.at } else { self.start })
+    }
+
+    /// Reads once from the source `from`, and answers how many bytes came: 0 at its end. The room
+    /// is at most twice what was received, whatever length a client has announced.
+    pub fn fill(
+        &mut self,
+        from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<usize, ErrorKind> with Alloc, Panic {
+        self.settle();
+        let had = self.room.len();
+        if had - self.end <= self.limits.room / 16 {
+            self.room.extend_zeroed(max(self.limits.room, had));
+        };
+        let len = self.room.len();
+        let n = from(self.room.as_mut_slice().get_range_mut(self.end, len) ?? return Ok(0))?;
+        self.end += n;
+        Ok(n)
+    }
+
+    // Forgets the command last answered, and moves what follows it to the front.
+    fn settle(&mut self) with Alloc, Panic {
+        self.forget_last();
+        let (start, end) = (self.start, self.end);
+        if start == end {
+            if self.limits.room < self.room.len() { self.room = Buf::new() }
+        } else if 0 < start {
+            self.room.as_mut_slice().copy_within(start, end, 0)
+        };
+        self.end = end - start;
+        self.at -= start;
+        self.start = 0
+    }
+
+    fn forget_last(&mut self) with Alloc {
+        if self.answered {
+            self.answered = false;
+            self.start = self.at;
+            if KEPT_SPANS < self.spans.capacity() {
+                self.spans = Buf::new()
+            } else {
+                self.spans.clear()
+            }
+        }
+    }
+
+    /// The next whole command among the bytes received; `None` when they end before one does.
+    /// It is a borrow of the bytes: run it, or `keep` it, before the next call. Lines with no
+    /// word on them and arrays of no argument are passed over, as Redis does.
+    pub fn next(&mut self) -> Result<Option<Request>, Malformed> with Alloc, Panic {
+        self.forget_last();
+        loop {
+            if !self.read()? { return Ok(None) };
+            if !self.spans.is_empty() { break };
+            self.start = self.at
+        }
+        self.answered = true;
+        let (start, at) = (self.start, self.at);
+        let bytes = received(&self.room, self.end);
+        let whole = if start <= at <= bytes.len() { &bytes[start..at] } else { b"" };
+        Ok(Some(Request { bytes: whole, spans: &self.spans }))
+    }
+
+    // Reads on to the end of the command begun: whether it is there.
+    fn read(&mut self) -> Result<Bool, Malformed> with Alloc, Panic {
+        if self.left == 0 {
+            // Nothing of the command has been read but, it may be, part of its first line.
+            match received(&self.room, self.end).get(self.start) {
+                None => return Ok(false),
+                Some(&b'*') => (),
+                Some(_) => return self.typed(),
+            };
+            let n = match self.header(self.start + 1)? {
+                Some(n) => n ?? return Err(ArgumentCount),
+                None => return Ok(false),
+            };
+            if self.limits.args.wrap::<Int>() < n { return Err(ArgumentCount) };
+            // `*0` and `*-1` are commands of nothing.
+            let Some(n) = usize::try_from(n) else { return Ok(true) };
+            self.left = n
+        };
+        while 0 < self.left {
+            let n = match self.body {
+                Some(n) => n,
+                None => {
+                    let c = received(&self.room, self.end).get(self.at).copied() ?? {
+                        return Ok(false)
+                    };
+                    if c != b'$' { return Err(NoArgument(c)) };
+                    let n = match self.header(self.at + 1)? {
+                        Some(n) => n ?? return Err(ArgumentLength),
+                        None => return Ok(false),
+                    };
+                    let n = usize::try_from(n) ?? return Err(ArgumentLength);
+                    if self.limits.bulk < n { return Err(ArgumentLength) };
+                    if self.limits.command < (self.at - self.start) + n { return Err(LongCommand) };
+                    self.body = Some(n);
+                    n
+                },
+            };
+            // The two bytes after it are taken for its `\r\n` whatever they are, as Redis takes them.
+            let end = self.at + n;
+            if self.end < end + 2 { return Ok(false) };
+            self.spans.push(Span { lo: self.at - self.start, hi: end - self.start });
+            self.at = end + 2;
+            self.body = None;
+            self.left -= 1
+        }
+        Ok(true)
+    }
+
+    // The number of the header whose digits start at `from`, and `at` moved past its line: `None`
+    // when the line is not whole, `Some(None)` when it holds no number. A line this short takes less
+    // to go through than a search to begin.
+    fn header(&mut self, from: usize) -> Result<Option<Option<Int>>, Malformed> {
+        let bytes = received(&self.room, self.end);
+        let end = from;
+        while end < bytes.len() && bytes[end] != b'\n' {
+            end += 1;
+            if HEADER < end - from { return Err(LongLine) }
+        };
+        if bytes.len() <= end { return Ok(None) };
+        let line = if from <= end { &bytes[from..end] } else { b"" };
+        let n = line.strip_suffix(b"\r") ?? line;
+        self.at = end + 1;
+        Ok(Some(n.parse_int().ok()))
+    }
+
+    // A command typed by a person, `SET a 1`: the words of a line.
+    fn typed(&mut self) -> Result<Bool, Malformed> with Alloc, Panic {
+        let bytes = received(&self.room, self.end);
+        // Those before `at` were looked through when they came.
+        let end = find(bytes, self.at, b'\n');
+        if self.limits.line < end - self.start { return Err(LongLine) };
+        if bytes.len() <= end {
+            self.at = bytes.len();
+            return Ok(false)
+        };
+        let lo = self.start;
+        for i in self.start..=end {
+            if bytes[i] is b'"' | b'\'' { return Err(Quote) };
+            if !(bytes[i] is b' ' | b'\t' | b'\r' | b'\n') { continue };
+            if lo < i { self.spans.push(Span { lo: lo - self.start, hi: i - self.start }) };
+            lo = i + 1
+        }
+        self.at = end + 1;
+        Ok(true)
+    }
+}
+
+// A function of the two fields and not a method, so that the others may be written beside it.
+fn received(room: &Buf<u8>, end: usize) -> &[u8] {
+    if end <= room.len() { &room[..end] } else { room }
+}
+
+/// Replies, one after the other as the protocol writes them, to be sent together.
+pub struct Reply {
+    pub bytes: Buf<u8>,
+    // The most bytes it takes, and whether it was given more.
+    most: usize,
+    over: Bool,
+}
+
+impl Reply {
+    pub fn new() -> Reply with Alloc {
+        Reply::up_to(usize::MAX)
+    }
+
+    /// One that takes about `most` bytes and drops what comes after: a few bytes from a client can
+    /// ask for any number of copies of a long value.
+    pub fn up_to(most: usize) -> Reply with Alloc {
+        Reply { bytes: Buf::new(), most, over: false }
+    }
+
+    /// Whether some of it was dropped, so that it is none.
+    pub fn is_over(&self) -> Bool {
+        self.over
+    }
+
+    /// `+OK`.
+    pub fn ok(&mut self) with Alloc {
+        self.simple("OK")
+    }
+
+    /// A word of the server's own.
+    pub fn simple(&mut self, word: Str) with Alloc {
+        self.bytes.push(b'+');
+        self.bytes.extend_from_str(word);
+        self.bytes.extend_from_slice(b"\r\n")
+    }
+
+    /// An error, its first word the code a client looks at. A text with a line's end in it would
+    /// be read as two replies, so each such byte is a space.
+    pub fn error<T: Display>(&mut self, why: &T) with Alloc {
+        let from = self.bytes.len();
+        append_fmt(&mut self.bytes, f"-{*why}");
+        for b in self.bytes.as_mut_slice(), i in 0.. {
+            if from <= i && *b is b'\r' | b'\n' { *b = b' ' }
+        };
+        self.bytes.extend_from_slice(b"\r\n")
+    }
+
+    pub fn int(&mut self, n: Int) with Alloc {
+        self.header(b':', n)
+    }
+
+    pub fn count(&mut self, n: usize) with Alloc {
+        self.header(b':', n.wrap::<Int>())
+    }
+
+    pub fn flag(&mut self, yes: Bool) with Alloc {
+        self.bytes.extend_from_slice(if yes { b":1\r\n" } else { b":0\r\n" })
+    }
+
+    pub fn bulk(&mut self, b: &[u8]) with Alloc {
+        if self.most -| self.bytes.len() < b.len() {
+            self.over = true;
+            return
+        };
+        self.header(b'$', b.len().wrap::<Int>());
+        self.bytes.extend_from_slice(b);
+        self.bytes.extend_from_slice(b"\r\n")
+    }
+
+    /// A bulk string of `x`'s text.
+    pub fn text<T: Display>(&mut self, x: &T) with Alloc {
+        let scratch: Buf<u8> = Buf::new();
+        append_fmt(&mut scratch, x);
+        self.bulk(&scratch)
+    }
+
+    /// No value.
+    pub fn nil(&mut self) with Alloc {
+        self.bytes.extend_from_slice(b"$-1\r\n")
+    }
+
+    /// No array: what `EXEC` answers when it did nothing.
+    pub fn nil_array(&mut self) with Alloc {
+        self.bytes.extend_from_slice(b"*-1\r\n")
+    }
+
+    pub fn maybe(&mut self, b: Option<&[u8]>) with Alloc {
+        match b {
+            Some(b) => self.bulk(b),
+            None => self.nil(),
+        }
+    }
+
+    /// The header of an array: its `n` elements are the replies written next.
+    pub fn array(&mut self, n: usize) with Alloc {
+        self.header(b'*', n.wrap::<Int>())
+    }
+
+    /// An array of bulk strings.
+    pub fn bulks(&mut self, all: &[&[u8]]) with Alloc {
+        self.array(all.len());
+        for b in all { self.bulk(*b) }
+    }
+
+    fn header(&mut self, kind: u8, n: Int) with Alloc {
+        self.bytes.push(kind);
+        put_int(&mut self.bytes, n);
+        self.bytes.extend_from_slice(b"\r\n")
+    }
+}
+
+// What a decoder makes of `input` received `piece` bytes at a time: each command's arguments
+// with `,` between them and `;` after it, then why it stopped, if it did.
+fn decoded(input: &[u8], piece: usize, limits: Limits) -> Buf<u8> with Alloc, Panic {
+    let d = Decoder::new(limits);
+    let out: Buf<u8> = Buf::new();
+    let sent = 0;
+    loop {
+        loop {
+            match d.next() {
+                Ok(Some(r)) => {
+                    for i in 0..r.len() {
+                        if 0 < i { out.push(b',') };
+                        out.extend_from_slice(r.arg(i))
+                    };
+                    out.push(b';')
+                },
+                Ok(None) => break,
+                Err(e) => {
+                    append_fmt(&mut out, f"{e}");
+                    return out
+                },
+            }
+        };
+        let n = d.fill(|b| {
+            let n = min(min(piece, b.len()), input.len() - sent);
+            read_slice(&input[..sent + n], &mut sent, b)
+        });
+        if n.expect("bytes in memory") == 0 { return out }
+    }
+}
+
+#[test]
+fn commands_are_the_same_however_they_are_cut() with Alloc, Panic {
+    let input = b"*2\r\n$3\r\nGET\r\n$5\r\na\r\n b\r\nPING\r\n\r\n  set  k\tv \n*0\r\n*-1\r\n*1\r\n$0\r\n\r\n*1\r\n$4\r\nEXEC\r\n";
+    for piece in [1, 2, 3, 5, 11, input.len()] {
+        let got = decoded(input, piece, Limits { room: 48 });
+        assert_eq(&got[..], b"GET,a\r\n b;PING;set,k,v;;EXEC;")
+    }
+}
+
+#[test]
+fn what_is_no_command_ends_the_connection() with Alloc, Panic {
+    let small = Limits { args: 3, bulk: 8, line: 24, command: 20, room: 64 };
+    let cases: [(&[u8], &[u8]); 11] = [
+        (b"*1\r\n:3\r\n", b"expected '$', got ':'"),
+        (b"*x\r\n", b"invalid multibulk length"),
+        (b"*4\r\n", b"invalid multibulk length"),
+        (b"*99999999999999999999\r\n", b"invalid multibulk length"),
+        (b"*1\r\n$-1\r\n", b"invalid bulk length"),
+        (b"*1\r\n$9\r\n", b"invalid bulk length"),
+        (b"PING\r\n*1\r\n$\r\n", b"PING;invalid bulk length"),
+        (b"*3\r\n$8\r\n12345678\r\n$8\r\n", b"too big request"),
+        (b"a line that does not end, ever", b"too big inline request"),
+        (b"SET a \"b c\"\n", b"quotes in a typed command are not understood"),
+        (b"*0000000000000000000000000000001", b"too big inline request"),
+    ];
+    for (input, want) in &cases {
+        for piece in [1, 100] { assert_eq(&decoded(*input, piece, small)[..], *want) }
+    }
+}
+
+#[test]
+fn a_length_announced_takes_no_room() with Alloc, Panic {
+    let d = Decoder::new(Limits {});
+    let at = 0;
+    let _ = d.fill(|b| read_slice(b"*2\r\n$3\r\nSET\r\n$500000000\r\nabc", &mut at, b));
+    assert_ok(d.next().map(|r| r.is_none()));
+    assert(0 < d.pending(), "the rest of the command is owed");
+    let _ = d.fill(|b| read_slice(b"defg", &mut at, b));
+    assert(d.room.capacity() <= Limits {}.room, "room was made for bytes that did not come")
+}
+
+#[test]
+fn an_error_is_one_line() with Alloc, Panic {
+    let r = Reply::new();
+    r.error("ERR no\r\n+OK");
+    r.bulk(b"a\r\n");
+    r.array(2);
+    r.int(-5);
+    r.nil();
+    assert_eq(&r.bytes[..], b"-ERR no  +OK\r\n$3\r\na\r\n\r\n*2\r\n:-5\r\n$-1\r\n")
+}

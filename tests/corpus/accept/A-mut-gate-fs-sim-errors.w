@@ -62,33 +62,33 @@ fn main[sy: Sys, p: Panic]() -> Int {
     put_str[p](array_view_mut(&mut z), 0, "z");
     match sys_run[sy](op_cwd()) {
         Ok(c) => {
-            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&d)))), 0, "mkdir d");
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&f), 6))), 0, "create f");
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&g), 6))), 0, "create g");
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&dx), 6))), 0, "create d/x");
-            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&e)))), 0, "mkdir e");
-            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&u)))), 0, "mkdir u");
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&nf), 6))), 21, "absent slash: EISDIR");
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&d), 3))), 21, "dir write: EISDIR");
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&f), 33))), 20, "file as dir: ENOTDIR");
-            check(res[sy](sys_run[sy](op_openat(&c, array_view(&fs), 1))), 20, "file slash: ENOTDIR");
+            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&d), 0o755))), 0, "mkdir d");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&f), 6, 0o644))), 0, "create f");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&g), 6, 0o644))), 0, "create g");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&dx), 6, 0o644))), 0, "create d/x");
+            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&e), 0o755))), 0, "mkdir e");
+            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&u), 0o755))), 0, "mkdir u");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&nf), 6, 0o644))), 21, "absent slash: EISDIR");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&d), 3, 0o644))), 21, "dir write: EISDIR");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&f), 33, 0o644))), 20, "file as dir: ENOTDIR");
+            check(res[sy](sys_run[sy](op_openat(&c, array_view(&fs), 1, 0o644))), 20, "file slash: ENOTDIR");
             check(unit(sys_run[sy](op_removeat(&c, array_view(&nf)))), 2, "remove absent slash: ENOENT");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&dot), array_view(&h)))), 22, "rename dot: EINVAL");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&fs), array_view(&h)))), 20, "rename file slash: ENOTDIR");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&f), array_view(&gs)))), 20, "rename to slash: ENOTDIR");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&d), array_view(&dsub)))), 22, "dir into itself: EINVAL");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&f), array_view(&f)))), 0, "onto itself");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&f), array_view(&d)))), 21, "file onto dir: EISDIR");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&e), array_view(&g)))), 20, "dir onto file: ENOTDIR");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&e), array_view(&d)))), 39, "onto full dir: ENOTEMPTY");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&e), array_view(&u)))), 0, "onto empty dir");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&f), array_view(&uz)))), 0, "into the moved dir");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&dot), array_view(&h), 0))), 22, "rename dot: EINVAL");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&fs), array_view(&h), 0))), 20, "rename file slash: ENOTDIR");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&f), array_view(&gs), 0))), 20, "rename to slash: ENOTDIR");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&d), array_view(&dsub), 0))), 22, "dir into itself: EINVAL");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&f), array_view(&f), 0))), 0, "onto itself");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&f), array_view(&d), 0))), 21, "file onto dir: EISDIR");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&e), array_view(&g), 0))), 20, "dir onto file: ENOTDIR");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&e), array_view(&d), 0))), 39, "onto full dir: ENOTEMPTY");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&e), array_view(&u), 0))), 0, "onto empty dir");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&f), array_view(&uz), 0))), 0, "into the moved dir");
             let names: Array[1] u8 = array_repeat(0u8, 1);
             check(count(sys_run[sy](op_list(&c, array_view_mut(&mut names), 0usize))), 0 -% 34, "list small: ERANGE");
             let wide: Array[6] u8 = array_repeat(0u8, 6);
             check(count(sys_run[sy](op_list(&c, array_view_mut(&mut wide), 0usize))), 2, "list two exactly");
             check(count(sys_run[sy](op_list(&c, array_view_mut(&mut wide), 9usize))), 0, "list past the end");
-            match sys_run[sy](op_openat(&c, array_view(&d), 33)) {
+            match sys_run[sy](op_openat(&c, array_view(&d), 33, 0o644)) {
                 Ok(dd) => {
                     let buf: Array[1] u8 = array_repeat(0u8, 1);
                     check(count(sys_run[sy](op_read_at(&dd, array_view_mut(&mut buf), 0usize))), 0 -% 21, "read dir: EISDIR");
@@ -98,13 +98,13 @@ fn main[sy: Sys, p: Panic]() -> Int {
                 },
                 Err(x) => event("wrong")
             };
-            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&ds2)))), 0, "mkdir d/s");
-            check(unit(sys_run[sy](op_renameat(&c, array_view(&d), array_view(&dst)))), 22, "dir below itself: EINVAL");
-            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&r)))), 0, "mkdir r");
-            match sys_run[sy](op_openat(&c, array_view(&r), 33)) {
+            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&ds2), 0o755))), 0, "mkdir d/s");
+            check(unit(sys_run[sy](op_renameat(&c, array_view(&d), array_view(&dst), 0))), 22, "dir below itself: EINVAL");
+            check(unit(sys_run[sy](op_mkdirat(&c, array_view(&r), 0o755))), 0, "mkdir r");
+            match sys_run[sy](op_openat(&c, array_view(&r), 33, 0o644)) {
                 Ok(rd) => {
                     check(unit(sys_run[sy](op_removeat(&c, array_view(&r)))), 0, "remove r");
-                    check(res[sy](sys_run[sy](op_openat(&rd, array_view(&z), 6))), 2, "create in removed: ENOENT");
+                    check(res[sy](sys_run[sy](op_openat(&rd, array_view(&z), 6, 0o644))), 2, "create in removed: ENOENT");
                     sys_run[sy](op_close(rd));
                     ()
                 },
@@ -113,7 +113,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
             let one: Array[1] u8 = array_repeat(0u8, 1);
             let ok = 0;
             for i in 0..20 {
-                match sys_run[sy](op_openat(&c, array_view(&z), 6)) {
+                match sys_run[sy](op_openat(&c, array_view(&z), 6, 0o644)) {
                     Ok(fd) => {
                         let wrote = count(sys_run[sy](op_write_at(&fd, array_view(&one), 16777215usize)));
                         sys_run[sy](op_close(fd));

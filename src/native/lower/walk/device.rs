@@ -90,18 +90,20 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         Ok(Lowered::of(Some(Operand::Unit), Ty::Unit))
     }
 
-    /// A device op's operands in the runtime's shape: the `FdRef`'s address (`a`), each buffer
+    /// A device op's operands in the runtime's shape: the first `FdRef`'s address (`a`), each buffer
     /// operand's address and byte length in order (`b`, `len`, then `b2`, `len2`: a path, a second
-    /// path or a buffer), the integer operands (`x`, `y`), missing ones filled in; a socket
-    /// address is one of them, its `Ip` above its `Port`'s 16 bits (rt_dev.h `weir_dev_addr`).
+    /// path, a buffer, or a second `FdRef`'s address with no length), the integer operands (`x`,
+    /// `y`), missing ones filled in.
     /// `None`: an operand diverges. Every lowering of a device op comes here, so this is where
     /// the op's class joins the program's root authority (systems.md §26.2).
     fn device_operands(&mut self, op: DeviceOp, oargs: &'p [Expr]) -> Res<Option<[Operand; 7]>> {
         self.cx.authority.add(op);
-        let mut fd = Operand::NullPtr;
+        if op == DeviceOp::Resolve {
+            self.rt(None, RtFn::Resolves, vec![]);
+        }
+        let mut fd = None;
         let mut bufs = Vec::new();
         let mut ints = Vec::new();
-        let mut ip = Operand::Int(0);
         for (p, e) in op.params().iter().zip(oargs) {
             if matches!(p, DeviceParam::Buf | DeviceParam::BufMut) {
                 let Some(buf) = self.bytes_arg(e)? else {
@@ -114,18 +116,9 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 return Ok(None);
             };
             match p {
-                DeviceParam::FdRef => fd = v,
+                DeviceParam::FdRef if fd.is_none() => fd = Some(v),
+                DeviceParam::FdRef => bufs.push((v, Operand::Int(0))),
                 DeviceParam::Fd | DeviceParam::Int | DeviceParam::Off => ints.push(v),
-                DeviceParam::Ip => {
-                    let hi = self.widen(IntTy::U32, v);
-                    let shifted = Rvalue::Binary(BinOp::WrapMul, hi, Operand::Int(1 << 16));
-                    ip = self.temp(MirTy::Int, shifted);
-                }
-                DeviceParam::Port => {
-                    let port = self.widen(IntTy::U16, v);
-                    let addr = Rvalue::Binary(BinOp::WrapAdd, ip.clone(), port);
-                    ints.push(self.temp(MirTy::Int, addr));
-                }
                 DeviceParam::Buf | DeviceParam::BufMut => unreachable!("buffers lowered above"),
             }
         }
@@ -136,14 +129,8 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         let mut ints = ints.into_iter();
         let x = ints.next().unwrap_or(Operand::Int(0));
         let y = ints.next().unwrap_or(Operand::Int(0));
+        let fd = fd.unwrap_or(Operand::NullPtr);
         Ok(Some([fd, b, len, b2, len2, x, y]))
-    }
-
-    /// The unsigned `v` of width `it` as the `Int` the runtime's integer operands are.
-    fn widen(&mut self, it: IntTy, v: Operand) -> Operand {
-        let (src, dst) = (NumTy::Int(it), NumTy::Int(IntTy::I64));
-        let conv = Rvalue::Convert(ConvertKind::From, src, dst, coerce_int_op(it, v));
-        self.temp(MirTy::Int, conv)
     }
 
     /// `sys_run[s](op_*(…))` (R-Sys): the op runs to completion inside the call. Its result is a

@@ -1,7 +1,7 @@
 // corpus.md §5.W.17 A-generic-sort-max-by-ref ✅ a generic `max_by` returning `Option<&T>`, an element borrow kept across loop iterations and returned (decision 656; formerly R-Escape, R-ShapeStable, decision 652)
 // The element node `&v[i]` lends ends with its iteration only as a name: on the back edge `best` depends on the storage of `*v` and its shape node instead. A result declaring no origins may borrow from every parameter, so each caller ties it to the shape node of what each borrowed argument points to (R-ShapeStable clauses 6–7). Value 7.
 //~ OUTCOME value 7
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref_checked as buf_ref_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref_checked as buf_ref_checked};
 fn max_by<T>[Panic: Panic](v: &Buf<T>[_], less: fn(&T, &T) -> Bool) -> Option<&T> {
     if v.len == 0usize { return None<&T>() } else { () };
     let best = buf_ref_checked<T>[Panic](v, 0usize);

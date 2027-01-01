@@ -196,15 +196,11 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         self.assign(Place::local(size, MirTy::Int), size_rv);
         self.assign(Place::local(align, MirTy::Int), align_rv);
         let branch = self.temp_local(MirTy::Ptr, Rvalue::Use(Operand::FnAddr(wrapper)));
-        let blocker = match &self.clause_self {
-            Some((_, frame, _, _)) => {
-                let base = &self.cx.hframes[frame].base;
-                self.cx.shared_frames.get(base).cloned().flatten()
-            }
-            None => Some("its handler".to_string()),
-        };
+        let blocker = (self.clause_self.is_none()).then(|| "its handler".to_string());
         let threadable = blocker.is_none();
         let asks = body.begins_at_next();
+        let works = body.is_worker()
+            && !crate::check::any_expr(body, |e| matches!(&e.kind, ExprKind::Var(v) if v == var));
         self.cx.pars.push(ParVerdict { span, blocker });
         let unw = self.new_local(MirTy::Ptr);
         self.rt(
@@ -216,8 +212,12 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 env,
                 Operand::local(size, MirTy::Int),
                 Operand::local(align, MirTy::Int),
-                // Bit 0: on threads; bit 1: a branch begins at a `slot_next` (rt.c `PAR_ASKS`).
-                Operand::Fixed(IntTy::U8, i128::from(threadable) | i128::from(asks) << 1),
+                // Bit 0: on threads; bit 1: a branch begins at a `slot_next` (rt.c `PAR_ASKS`); bit 2:
+                // each is the same worker of one table (`PAR_WORKS`).
+                Operand::Fixed(
+                    IntTy::U8,
+                    i128::from(threadable) | i128::from(asks) << 1 | i128::from(works) << 2,
+                ),
             ],
         );
         // An abort no branch caught halts (R-Par clause 9), as in the interpreter.
@@ -410,21 +410,27 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 let n = self.rt_value(MirTy::Int, RtFn::SlotEnabled, vec![t]);
                 (n, Ty::Int)
             }
-            SlotOp::ReapAt | SlotOp::BytesAt => {
+            SlotOp::Timed => {
+                let n = self.rt_value(MirTy::Int, RtFn::SlotTimed, vec![t]);
+                (n, Ty::Int)
+            }
+            SlotOp::ReapAt | SlotOp::BytesAt | SlotOp::UntilAt => {
                 let i = ops.next().expect("index");
                 let f = match op {
                     SlotOp::ReapAt => RtFn::SlotReapAt,
+                    SlotOp::UntilAt => RtFn::SlotUntilAt,
                     _ => RtFn::SlotBytesAt,
                 };
                 let n = self.rt_value(MirTy::Int, f, vec![t, i]);
                 (n, Ty::Int)
             }
-            SlotOp::FailAt | SlotOp::ShortAt | SlotOp::LabelAt => {
+            SlotOp::FailAt | SlotOp::ShortAt | SlotOp::LabelAt | SlotOp::EndAt => {
                 let i = ops.next().expect("index");
                 let x = ops.next().expect("errno, draw or peer");
                 let f = match op {
                     SlotOp::FailAt => RtFn::SlotFailAt,
                     SlotOp::ShortAt => RtFn::SlotShortAt,
+                    SlotOp::EndAt => RtFn::SlotEndAt,
                     _ => RtFn::SlotLabelAt,
                 };
                 let n = self.rt_value(MirTy::Int, f, vec![t, i, x]);

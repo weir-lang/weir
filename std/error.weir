@@ -1,11 +1,47 @@
-//! The errors of I/O, Rust's `std::io::ErrorKind` and `std::io::Error` in a module of their own,
-//! which loads none of `std::io`'s readers and writers: every function of std that touches a
-//! device answers an [`ErrorKind`]: `copy`, one word, no allocation, an errno or one of the five
-//! kinds that no errno stands for, and [`kinded`] makes one of a device op's errno.
-//! [`Error`] is Rust's `io::Error` for a program's own errors, a kind and a value saying more (a
-//! `Str`, a `String` in any region, an error type of the program's own); `?` makes one from an
-//! `Err(kind)`, and its `Display` and `Debug` are Rust's (`No such file or directory (os error
-//! 2)`). [`context`] puts what was being done before any error, `a.toml: No such file or directory`.
+//! Why reading or writing failed, and what was being done when it did. Every function of std that
+//! touches a device answers an [`ErrorKind`], Rust's `io::ErrorKind`: one word, `copy`, that names
+//! the errno, and whose text is C's `strerror`. [`context`] puts what was being done before any
+//! error, as the `anyhow` crate's does. [`Error`] is Rust's `io::Error`, for a program that adds a
+//! value of its own; most programs write an enum with a `from` variant instead, as Rust's
+//! `thiserror` crate has them: [`std::result`] shows one.
+//!
+//! ```weir
+//! use std::error::{Context, ErrorKind, context};
+//! use std::fs::{Dir, Fs};
+//! use std::memfs::{MemFs, root};
+//! use std::string::{println};
+//!
+//! fn size(dir: &Dir, path: &[u8]) -> Result<usize, Context<&[u8], ErrorKind>> with Alloc, Fs {
+//!     let text = context(path, dir.read_all(path))?;
+//!     Ok(text.len())
+//! }
+//!
+//! fn main() with Alloc, Loopback, Panic, Stdout {
+//!     with MemFs(slots());
+//!     let dir = root().expect("a root");
+//!     dir.write_all(b"a.toml", b"x = 1").expect("a.toml written");
+//!     for path in [&b"a.toml"[..], b"b.toml"] {
+//!         match size(&dir, path) {
+//!             Ok(n) => println(&n),
+//!             Err(e) if e.cause is NotFound => println(f"{e}: using the defaults"),
+//!             Err(e) => println(&e),
+//!         }
+//!     }
+//! }
+//!
+//! //> 5
+//! //> b.toml: No such file or directory: using the defaults
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! An [`ErrorKind`] allocates nothing: it is an errno, or one of the five kinds that no errno
+//! stands for, and [`kinded`] makes one of a device op's errno. An [`Error`] is a kind and a value
+//! saying more (a `Str`, a `String` in any region, an error type of the program's own); `?` makes
+//! one from an `Err(kind)`, and its `Display` and `Debug` are Rust's (`No such file or directory
+//! (os error 2)`).
+//!
+//! They are in a module of their own, which loads none of `std::io`'s readers and writers.
 use cmp::{Eq, DeriveEq};
 use debug::{Debug, DeriveDebug};
 use string::{Display, Fmt, put_str};
@@ -35,6 +71,10 @@ pub enum ErrorKind: copy {
     Interrupted,
     /// `EIO` (5): the device failed, or answered a count past the buffer.
     InputOutputError,
+    /// `E2BIG` (7): the arguments and variables of a program are more than the kernel hands over.
+    ArgumentListTooLong,
+    /// `ENOEXEC` (8): the file is no program the kernel can run.
+    ExecFormatError,
     /// `EBADF` (9): the descriptor is not open for this operation.
     BadDescriptor,
     /// `EAGAIN` (11): the operation would block.
@@ -64,6 +104,8 @@ pub enum ErrorKind: copy {
     InvalidInput,
     /// `EMFILE` (24): the process has as many descriptors open as it may.
     TooManyOpenFiles,
+    /// `ETXTBSY` (26): the program's file is open for writing.
+    ExecutableFileBusy,
     /// `EFBIG` (27): the file would grow past the largest size allowed.
     FileTooLarge,
     /// `ENOSPC` (28): the device is full.
@@ -84,8 +126,13 @@ pub enum ErrorKind: copy {
     DirectoryNotEmpty,
     /// `ELOOP` (40): too many symbolic links.
     FilesystemLoop,
+    /// `EMSGSIZE` (90): the datagram is longer than one may be.
+    MessageTooLong,
     /// `EOPNOTSUPP` (95): the object does not support the operation.
     OperationNotSupported,
+    /// `EAFNOSUPPORT` (97): the address is of another family than the socket, or of one the host
+    /// has not.
+    AddrFamilyNotSupported,
     /// `EADDRINUSE` (98): a socket is bound to the address.
     AddrInUse,
     /// `EADDRNOTAVAIL` (99): the host has no such address.
@@ -140,6 +187,8 @@ impl ErrorKind {
             2 => NotFound,
             4 => Interrupted,
             5 => InputOutputError,
+            7 => ArgumentListTooLong,
+            8 => ExecFormatError,
             9 => BadDescriptor,
             11 => WouldBlock,
             12 => OutOfMemory,
@@ -151,6 +200,7 @@ impl ErrorKind {
             21 => IsADirectory,
             22 => InvalidInput,
             24 => TooManyOpenFiles,
+            26 => ExecutableFileBusy,
             27 => FileTooLarge,
             28 => StorageFull,
             29 => NotSeekable,
@@ -161,7 +211,9 @@ impl ErrorKind {
             38 => Unsupported,
             39 => DirectoryNotEmpty,
             40 => FilesystemLoop,
+            90 => MessageTooLong,
             95 => OperationNotSupported,
+            97 => AddrFamilyNotSupported,
             98 => AddrInUse,
             99 => AddrNotAvailable,
             101 => NetworkUnreachable,
@@ -186,6 +238,8 @@ impl ErrorKind {
             NotFound => 2,
             Interrupted => 4,
             InputOutputError => 5,
+            ArgumentListTooLong => 7,
+            ExecFormatError => 8,
             BadDescriptor => 9,
             WouldBlock => 11,
             OutOfMemory => 12,
@@ -198,6 +252,7 @@ impl ErrorKind {
             IsADirectory => 21,
             InvalidInput => 22,
             TooManyOpenFiles => 24,
+            ExecutableFileBusy => 26,
             FileTooLarge => 27,
             StorageFull => 28,
             NotSeekable => 29,
@@ -208,7 +263,9 @@ impl ErrorKind {
             Unsupported => 38,
             DirectoryNotEmpty => 39,
             FilesystemLoop => 40,
+            MessageTooLong => 90,
             OperationNotSupported => 95,
+            AddrFamilyNotSupported => 97,
             AddrInUse => 98,
             AddrNotAvailable => 99,
             NetworkUnreachable => 101,
@@ -244,6 +301,8 @@ impl ErrorKind {
             NotFound => Some("No such file or directory"),
             Interrupted => Some("Interrupted system call"),
             InputOutputError => Some("Input/output error"),
+            ArgumentListTooLong => Some("Argument list too long"),
+            ExecFormatError => Some("Exec format error"),
             BadDescriptor => Some("Bad file descriptor"),
             WouldBlock => Some("Resource temporarily unavailable"),
             OutOfMemory => Some("Cannot allocate memory"),
@@ -258,6 +317,7 @@ impl ErrorKind {
             IsADirectory => Some("Is a directory"),
             InvalidInput => Some("Invalid argument"),
             TooManyOpenFiles => Some("Too many open files"),
+            ExecutableFileBusy => Some("Text file busy"),
             FileTooLarge => Some("File too large"),
             StorageFull => Some("No space left on device"),
             NotSeekable => Some("Illegal seek"),
@@ -268,7 +328,9 @@ impl ErrorKind {
             Unsupported => Some("Function not implemented"),
             DirectoryNotEmpty => Some("Directory not empty"),
             FilesystemLoop => Some("Too many levels of symbolic links"),
+            MessageTooLong => Some("Message too long"),
             OperationNotSupported => Some("Operation not supported"),
+            AddrFamilyNotSupported => Some("Address family not supported by protocol"),
             AddrInUse => Some("Address already in use"),
             AddrNotAvailable => Some("Cannot assign requested address"),
             NetworkUnreachable => Some("Network is unreachable"),
@@ -298,15 +360,12 @@ fn strerror(n: Int) -> Option<Str> {
         0 => "Success",
         3 => "No such process",
         6 => "No such device or address",
-        7 => "Argument list too long",
-        8 => "Exec format error",
         10 => "No child processes",
         14 => "Bad address",
         15 => "Block device required",
         19 => "No such device",
         23 => "Too many open files in system",
         25 => "Inappropriate ioctl for device",
-        26 => "Text file busy",
         31 => "Too many links",
         33 => "Numerical argument out of domain",
         35 => "Resource deadlock avoided",
@@ -358,13 +417,11 @@ fn strerror(n: Int) -> Option<Str> {
         87 => "Too many users",
         88 => "Socket operation on non-socket",
         89 => "Destination address required",
-        90 => "Message too long",
         91 => "Protocol wrong type for socket",
         92 => "Protocol not available",
         93 => "Protocol not supported",
         94 => "Socket type not supported",
         96 => "Protocol family not supported",
-        97 => "Address family not supported by protocol",
         100 => "Network is down",
         102 => "Network dropped connection on reset",
         105 => "No buffer space available",
@@ -419,7 +476,7 @@ pub fn kinded<T: linear>(r: Result<T, Int>) -> Result<T, ErrorKind> {
 }
 
 /// [`kinded`] of a count a device op answers for a view of `cap` bytes: a count past `cap` is
-/// the device's fault, `InputOutputError` (decision 10505), so a caller may slice by the count.
+/// the device's fault, `InputOutputError`, so a caller may slice by the count.
 pub fn kinded_count(
     r: Result<usize, Int>,
     cap: usize,

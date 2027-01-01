@@ -1,7 +1,7 @@
 // corpus.md §5.T A-payload-mut-generic-callee ✅ R-ShapeStable clause 6: as A-payload-callback-mut, but the payload's `&mut V` goes through a generic function that hands it to the callback (decision 911; formerly R-ShapeStable)
 // A function's call writes back as a callback's does: `visit` is handed `v` and `f`, and `*v` gains what `f` reaches, but not the variant node `v` alone depends on. Value 10.
 //~ OUTCOME value 10
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut as buf_mut, Buf::replace_at as buf_replace};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_mut as buf_mut, Buf::replace_at as buf_replace};
 enum Slot<K, V>: destruct { Full(K, V), Empty }
 fn visit<V>(p: &mut V, f: fn(&mut V) -> Unit) -> Unit { f(p) }
 fn first<K, V>(m: &mut Buf<Slot<K, V>>[_], f: fn(&mut V) -> Unit) -> Unit {

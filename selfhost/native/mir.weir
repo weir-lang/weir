@@ -309,10 +309,16 @@ pub enum Rt: forget copy {
     Event,
     EventBytes,
     Signal,
+    Resolves,
     SysRun,
     SysTry,
     StdinRead,
     IsTerminal,
+    TerminalSize,
+    ThreadIs,
+    StackSize,
+    ThreadsRefused,
+    CpuQuota,
     Coin,
     Choice,
     FrameAlloc,
@@ -358,6 +364,9 @@ pub enum Rt: forget copy {
     SlotFailAt,
     SlotShortAt,
     SlotBytesAt,
+    SlotTimed,
+    SlotUntilAt,
+    SlotEndAt,
     SlotEnabled,
     SlotInflight,
     SlotCancel,
@@ -460,10 +469,16 @@ impl Rt {
             Event => Sig { name: "event", ret: None, params: b"p" },
             EventBytes => Sig { name: "event_bytes", ret: None, params: b"pl" },
             Rt::Signal => Sig { name: "signal", ret: None, params: b"p" },
+            Resolves => Sig { name: "resolves", ret: None, params: b"" },
             SysRun => Sig { name: "sys_run", ret: None, params: b"lpplplllp" },
             SysTry => Sig { name: "sys_try", ret: Some(I8), params: b"lpplplllp" },
             StdinRead => Sig { name: "stdin_read", ret: None, params: b"plsp" },
             IsTerminal => Sig { name: "is_terminal", ret: Some(I8), params: b"s" },
+            TerminalSize => Sig { name: "terminal_size", ret: Some(I64), params: b"s" },
+            ThreadIs => Sig { name: "thread_op", ret: None, params: b"splp" },
+            StackSize => Sig { name: "stack_size", ret: None, params: b"l" },
+            ThreadsRefused => Sig { name: "threads_refused", ret: Some(I64), params: b"" },
+            CpuQuota => Sig { name: "cpu_quota", ret: Some(I64), params: b"" },
             Coin => Sig { name: "coin", ret: Some(I8), params: b"" },
             Choice => Sig { name: "choice", ret: Some(I64), params: b"l" },
             FrameAlloc => Sig { name: "frame_alloc", ret: Some(Rep::Ptr), params: b"ll" },
@@ -517,6 +532,9 @@ impl Rt {
             SlotFailAt => Sig { name: "slot_fail_at", ret: Some(I64), params: b"pll" },
             SlotShortAt => Sig { name: "slot_short_at", ret: Some(I64), params: b"pll" },
             SlotBytesAt => Sig { name: "slot_bytes_at", ret: Some(I64), params: b"pl" },
+            SlotTimed => Sig { name: "slot_timed", ret: Some(I64), params: b"p" },
+            SlotUntilAt => Sig { name: "slot_until_at", ret: Some(I64), params: b"pl" },
+            SlotEndAt => Sig { name: "slot_end_at", ret: Some(I64), params: b"pll" },
             SlotEnabled => Sig { name: "slot_enabled", ret: Some(I64), params: b"p" },
             SlotInflight => Sig { name: "slot_inflight", ret: Some(I64), params: b"p" },
             SlotCancel => Sig { name: "slot_cancel", ret: None, params: b"pp" },
@@ -725,6 +743,9 @@ pub enum Inst: forget copy {
     Left(Slot),
     // What suspends from here to the matching end cannot be cancelled.
     Shield(Bool),
+    // From here to the next, what suspends cannot be cancelled while the byte `COVERED` past the slot
+    // at this address, if it is not null, is set.
+    Covers(Val),
     // Puts in the frame at an address a call of a function with these arguments, its first
     // `Open` a continuation whose header is the frame's start; a step of one that has none.
     Seat(Val, FunId, Run),
@@ -1011,6 +1032,10 @@ pub const ANSWER: u64 = 24;
 pub const CHUNK: u64 = 2048;
 pub const CHUNK_ALIGN: u64 = 16;
 
+// Where in what a `drive` hands a clause for the continuation it ends by driving (`suspend::Driver.next`)
+// is whether a `shield` covers what that clause has yet to drive on.
+pub const COVERED: u64 = 9;
+
 // How a continuation goes on.
 pub const RESUME: u64 = 0;
 pub const CANCEL: u64 = 1;
@@ -1121,6 +1146,7 @@ pub effect Code {
     fn open(k: Slot, to: Delim);
     fn close();
     fn shielding(on: Bool);
+    fn covers(at: Val);
     // Has the next call's frame be a chunk of this backing.
     fn chunk(backing: Val, given: Val);
     fn switch(r: Rep, on: Val, cases: &[Case], otherwise: Label);
@@ -1403,15 +1429,15 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
     }
     fn own(p) {
         let Val::Param(n) = p else { return };
-        if n < 64 { self.m.funs.at_mut(self.m.at).own |= 1 << n }
+        self.m.funs.at_mut(self.m.at).own |= 1u64.unbounded_shl(u64::from(n))
     }
     fn still(p) {
         let Val::Param(n) = p else { return };
-        if n < 64 { self.m.funs.at_mut(self.m.at).frozen |= 1 << n }
+        self.m.funs.at_mut(self.m.at).frozen |= 1u64.unbounded_shl(u64::from(n))
     }
     fn sole(p) {
         let Val::Param(n) = p else { return };
-        if n < 64 { self.m.funs.at_mut(self.m.at).sole |= 1 << n }
+        self.m.funs.at_mut(self.m.at).sole |= 1u64.unbounded_shl(u64::from(n))
     }
     fn named(name, ty, at, param) {
         if !self.m.tells || !self.m.live { return };
@@ -1523,6 +1549,10 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
     fn shielding(on) {
         self.m.suspends = true;
         self.m.write(Inst::Shield(on))
+    }
+    fn covers(at) {
+        self.m.suspends = true;
+        self.m.write(Inst::Covers(at))
     }
     fn seat(frame, f, args) {
         if self.m.live {
@@ -1831,6 +1861,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
         Suspend(p, _, _) | Past(p, _, _) => f(p, Rep::Ptr),
         Open(_, _) | Close | Cancelled(_) | Inst::Moved(_) => (),
         Left(_) | Shield(_) | Inst::Frame(_, _, _) => (),
+        Covers(p) => f(p, Rep::Ptr),
         Fresh(_) | Over(_, _, _) => (),
         Lent(p, _) => f(p, Rep::Ptr),
         Seat(p, g, args) => {
@@ -1888,7 +1919,7 @@ pub fn written(i: &Inst) -> (Option<Reg>, Option<Reg>) {
         },
         StoreAtomic(_, _, _, _) | Inst::Fence(_, _) | Prefetch(_, _) => (None, None),
         Open(_, _) | Close | Suspend(_, _, _) | Left(_) | Shield(_) => (None, None),
-        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) => (None, None),
+        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) | Covers(_) => (None, None),
         Fresh(_) | Lent(_, _) | Over(_, _, _) => (None, None),
         Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) => (None, None),
         Return(_, _) | Unreachable => (None, None),
@@ -1943,6 +1974,7 @@ pub fn mapped<F: Fn(Val) -> Val>(i: Inst, f: F) -> Inst with F::E, Panic {
         | Suspend(_, _, _)
         | Cancelled(_)
         | Left(_) => { Panic.panic("a form `native::step` writes away") },
+        Covers(_) => Panic.panic("a form `native::step` writes away"),
         Shield(_) | StepFun(_, _, _, _) | Inst::Frame(_, _, _) | Chunk(_, _) | Past(_, _, _) => {
             Panic.panic("a form `native::step` writes away")
         },
@@ -2002,7 +2034,7 @@ pub fn each_def<F: Fn(Reg, Rep)>(m: &Mir, i: Inst, f: F) with F::E, Panic {
             f(a, I64)
         },
         Open(_, _) | Close | Suspend(_, _, _) | Left(_) | Shield(_) => (),
-        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) => (),
+        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) | Covers(_) => (),
         Fresh(_) | Lent(_, _) | Over(_, _, _) => (),
         Inst::Label(_) | Store(_, _, _, _) | Copy(_, _, _) | Move(_, _, _) | Fill(_, _, _) => (),
         Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) | Return(_, _) => (),

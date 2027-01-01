@@ -1,0 +1,145 @@
+// surface-only A-disk-removed-directory ✅ R-Device clause 13 (§4 *Device disk*): the removal of a directory stands on each change of an entry of it, which had to leave it empty, so a sync of the directory it was in makes those durable too: nothing is left for a crash to choose, and a file moved out of it is where it went; and what is in a directory goes with it where its creation is taken back, each file there having one name fewer and no change there being unsynced; but a directory's new name brings no change in it to the disk
+//~ OUTCOME value 0
+//~ TRACE made and removed, 0 ways, moved out, there, a second name removed, 1 name, a second name lost, 2 ways, 1 name, 0 ways, changes in what goes, 1 name, 0 ways, moved into what goes, 1 name, 0 ways, a new name, 2 ways, gone
+use std::device::{OPEN_CREATE, OPEN_DIR, OPEN_WRITE, RENAME_REPLACE, disk_lose, disk_settle, disk_unsynced, op_close, op_cwd, op_linkat, op_mkdirat, op_openat, op_removeat, op_renameat, op_statat, op_sync, sys_run};
+
+fn done(what: Str, r: Result<Unit, Int>) {
+    if r.is_err() { event(what) }
+}
+
+fn mkdir(d: &Fd, path: &[u8]) with Sys {
+    done("mkdir fails", sys_run(op_mkdirat(d, path, 0o755)))
+}
+
+fn remove(d: &Fd, path: &[u8]) with Sys {
+    done("remove fails", sys_run(op_removeat(d, path)))
+}
+
+fn link(d: &Fd, from: &[u8], to: &[u8]) with Sys {
+    done("link fails", sys_run(op_linkat(d, from, to)))
+}
+
+fn touch(d: &Fd, path: &[u8]) with Sys {
+    match sys_run(op_openat(d, path, OPEN_CREATE | OPEN_WRITE, 0o644)) {
+        Ok(f) => done("close fails", sys_run(op_close(f))),
+        Err(_) => event("open fails"),
+    }
+}
+
+fn rename(d: &Fd, from: &[u8], to: &[u8]) with Sys {
+    done("rename fails", sys_run(op_renameat(d, from, to, RENAME_REPLACE)))
+}
+
+fn all_durable() with Loopback {
+    while disk_unsynced(-1) != 0 {
+        disk_settle(-1, 1);
+    }
+}
+
+fn ways(n: Int) {
+    event(match n {
+        0 => "0 ways",
+        2 => "2 ways",
+        _ => "other ways",
+    })
+}
+
+// How many names the file at `path` has, by the third word of its record.
+fn names(d: &Fd, path: &[u8]) with Sys {
+    let b = [0u8; 128];
+    event(match sys_run(op_statat(d, path, 1, &mut b)) {
+        Ok(_) if b[8] == 1 => "1 name",
+        Ok(_) => "other names",
+        Err(_) => "gone",
+    })
+}
+
+fn main() -> Int with Loopback, Sys {
+    let d = match sys_run(op_cwd()) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    event("made and removed");
+    mkdir(&d, b"a");
+    mkdir(&d, b"a/c");
+    remove(&d, b"a/c");
+    remove(&d, b"a");
+    done("sync fails", sys_run(op_sync(&d)));
+    ways(disk_unsynced(-1));
+    all_durable();
+    event("moved out");
+    mkdir(&d, b"a");
+    mkdir(&d, b"to");
+    touch(&d, b"a/x");
+    all_durable();
+    rename(&d, b"a/x", b"to/x");
+    remove(&d, b"a");
+    done("sync fails", sys_run(op_sync(&d)));
+    disk_settle(-1, 0);
+    event(
+        if sys_run(op_statat(&d, b"to/x", 1, &mut [0u8; 128])).is_ok() { "there" } else { "lost" },
+    );
+    event("a second name removed");
+    mkdir(&d, b"a");
+    link(&d, b"to/x", b"a/y");
+    all_durable();
+    remove(&d, b"a/y");
+    remove(&d, b"a");
+    done("sync fails", sys_run(op_sync(&d)));
+    disk_settle(-1, 0);
+    names(&d, b"to/x");
+    event("a second name lost");
+    mkdir(&d, b"a");
+    link(&d, b"to/x", b"a/y");
+    match sys_run(op_openat(&d, b"a", OPEN_DIR, 0)) {
+        Ok(a) => {
+            done("sync fails", sys_run(op_sync(&a)));
+            done("close fails", sys_run(op_close(a)))
+        },
+        Err(_) => event("open fails"),
+    };
+    ways(disk_unsynced(-1));
+    disk_settle(-1, 0);
+    names(&d, b"to/x");
+    ways(disk_unsynced(-1));
+    event("changes in what goes");
+    mkdir(&d, b"a");
+    mkdir(&d, b"a/b");
+    link(&d, b"to/x", b"a/b/y");
+    remove(&d, b"a/b/y");
+    remove(&d, b"a/b");
+    link(&d, b"to/x", b"a/y");
+    // A failed sync of the root takes `a` back alone.
+    disk_lose(&d, 1);
+    names(&d, b"to/x");
+    ways(disk_unsynced(-1));
+    done("a sync says it", if sys_run(op_sync(&d)).is_err() { Ok(()) } else { Err(0) });
+    event("moved into what goes");
+    mkdir(&d, b"a");
+    mkdir(&d, b"q");
+    link(&d, b"to/x", b"q/y");
+    all_durable();
+    mkdir(&d, b"a/b");
+    rename(&d, b"q", b"a/b/q");
+    match sys_run(op_openat(&d, b"a", OPEN_DIR, 0)) {
+        Ok(a) => {
+            disk_lose(&a, 1);
+            done("close fails", sys_run(op_close(a)))
+        },
+        Err(_) => event("open fails"),
+    };
+    done("sync fails", sys_run(op_sync(&d)));
+    names(&d, b"to/x");
+    ways(disk_unsynced(-1));
+    event("a new name");
+    mkdir(&d, b"a/c");
+    rename(&d, b"a", b"e");
+    done("sync fails", sys_run(op_sync(&d)));
+    ways(disk_unsynced(-1));
+    disk_settle(-1, 0);
+    names(&d, b"e/c");
+    match sys_run(op_close(d)) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}

@@ -1,0 +1,543 @@
+//! The network: a task for each client, one for the append-only file and one for the time.
+//!
+//! The engine is behind one lock, taken once for all the commands that came in one read and held
+//! while nothing waits. A client is answered once the log's task has written every change that it
+//! made or may have seen, whoever made it; many clients' changes make one write.
+use std::buf::{Buf};
+use std::cli::{DeriveChoice, FromArg};
+use std::cmp::{max};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Writer};
+use std::ip::{SocketAddr};
+use std::log::{Log, info, warn};
+use std::net::{Listener, Net, Socket};
+use std::signal::{InTasks, Signals};
+use std::string::{Display, Fmt, String};
+use std::sync::{Notify, Semaphore, Watch};
+use std::task::{Scope};
+use std::time::{Duration, Instant, WallClock, sleep};
+use aof::{Files, PART, Rewrite, Unreadable, put_piece};
+use engine::{All, Engine, Session, Trouble};
+use hub::{Messages};
+use resp::{Decoder, Limits, Reply};
+
+/// When the log is made to reach the disk itself, and not only the kernel, which loses it when
+/// the machine stops but not when the server does.
+pub enum Sync: copy {
+    /// Before a change is answered.
+    Always,
+    /// Once a second.
+    EverySecond,
+}
+
+impl FromArg for Sync = DeriveChoice;
+
+pub struct Settings: copy {
+    pub limits: Limits = Limits {},
+    pub clients: usize = 10000,
+    /// How long a client may say nothing.
+    pub idle: Option<Duration> = None,
+    /// How long it may take over the rest of a command it has begun, and over taking a reply.
+    pub patience: Duration = Duration::MINUTE,
+    /// The bytes a client that listens may be behind by.
+    pub unsent: usize = 32 << 20,
+    pub sync: Sync = EverySecond,
+    /// The bytes a log has at least before it is written anew by itself.
+    pub rewrite_from: usize = 64 << 20,
+    pub seed: u64 = 0,
+}
+
+// How far the log is written, for `Always` to the disk itself, and whether what follows cannot be.
+struct Progress: copy {
+    end: u64,
+    stuck: Bool,
+}
+
+struct Server {
+    engine: Mutex<Engine>,
+    settings: Settings,
+    // Told when there is something for the log's task to do.
+    logged: Notify,
+    progress: Watch<Progress>,
+    // Set, and `rest` told, once no client is left.
+    ended: Atomic<Bool>,
+    rest: Notify,
+    failed: Atomic<Bool>,
+}
+
+// How often the keys whose time has come are looked for, and how many are taken out under one
+// hold of the lock.
+const TICK: Duration = Duration::from_millis(100);
+const REAPED: usize = 200;
+// The most room a reply's or the log's buffer keeps for the next one, and the most bytes of replies
+// to what came in one read: a client that asks for more is let go.
+const KEPT_ROOM: usize = 1 << 20;
+const MOST_REPLIES: usize = 1 << 30;
+// How often what the disk refused is tried again.
+const AGAIN: Duration = Duration::SECOND;
+
+fn millis() -> Int with WallClock {
+    WallClock.now() / 1_000_000
+}
+
+/// Why the server did not start, or did not end well.
+pub enum Failure {
+    from NotRead(Unreadable),
+    NoLog(ErrorKind),
+    NoPort(ErrorKind),
+    Unwritten,
+}
+
+impl Display for Failure {
+    fn fmt(&self) with Fmt {
+        match self {
+            NotRead(e) => e.fmt(),
+            NoLog(e) => f"the append-only file: {*e}".fmt(),
+            NoPort(e) => f"the port: {*e}".fmt(),
+            Unwritten => "the last changes may not be on disk".fmt(),
+        }
+    }
+}
+
+/// Reads the keys that `dir` holds, where there is one, and serves clients at `addr` until one of
+/// them ends it or one of the signals `asked` for comes.
+pub fn run(
+    addr: SocketAddr,
+    dir: Option<Dir>,
+    settings: Settings,
+    asked: &Signals,
+) -> Result<Unit, Failure> with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Log portable,
+    Net portable migrates cross inside(Panic),
+    Panic portable quiet,
+    WallClock portable,
+{
+    let l = Listener::bind(addr, 511).map_err(|e| NoPort(e))?;
+    let engine = Engine::new(settings.seed, settings.unsent, millis());
+    engine.setting("maxclients", String::from_fmt(f"{settings.clients}").as_bytes());
+    engine.setting("proto-max-bulk-len", String::from_fmt(f"{settings.limits.bulk}").as_bytes());
+    engine.setting("save", b"");
+    engine.setting("appendonly", if dir is Some(_) { b"yes" } else { b"no" });
+    let log = match dir {
+        Some(dir) => {
+            let files = Files::open(dir, PART)?;
+            if let Some(d) = files.load(&mut engine)? {
+                warn(
+                    f"the end of the log is damaged: the last {d.lost} bytes, from byte {d.at} on, are set aside",
+                );
+                files.repair(d).map_err(|e| NoLog(e))?
+            };
+            files.settle().map_err(|e| NoLog(e))?;
+            info(f"{engine.db.len()} keys read");
+            engine.db.start_log();
+            Some(files)
+        },
+        None => None,
+    };
+    let server = Server::new(engine, settings);
+    match l.local_addr() {
+        Ok(at) => info(f"listening on {at}"),
+        Err(_) => (),
+    };
+    if !server.serve(&l, log, asked) { return Err(Unwritten) };
+    info("stopped");
+    Ok(())
+}
+
+// A log written anew, and how many bytes it takes.
+struct Made {
+    r: Rewrite,
+    size: Result<usize, Unreadable>,
+}
+
+// `b` with nothing in it, its room kept for the next use unless there is much of it.
+fn emptied(b: Buf<u8>) -> Buf<u8> with Alloc {
+    if KEPT_ROOM < b.capacity() { return Buf::new() };
+    b.clear();
+    b
+}
+
+impl Server {
+    fn new(engine: Engine, settings: Settings) -> Server with Alloc {
+        Server {
+            engine: mutex(engine),
+            settings,
+            logged: Notify::new(),
+            progress: Watch::new(Progress { end: 0, stuck: false }),
+            ended: atomic(false),
+            rest: Notify::new(),
+            failed: atomic(false),
+        }
+    }
+
+    // Serves clients until one sends `SHUTDOWN` or a signal `asked` for comes, the changes logged to
+    // `log` where there is one: whether all of them are on disk at the end.
+    fn serve(&self, l: &Listener, log: Option<Files>, asked: &Signals) -> Bool with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Log portable,
+        Net,
+        Panic portable,
+        WallClock portable,
+    {
+        with Scope(open()) {
+            if let Some(files) = log { fork(move(files) || self.keep_log(l, files)) };
+            fork(|| self.tick());
+            with Scope(open()) {
+                fork(|| {
+                    with InTasks;
+                    if let Ok(kind) = asked.next(None) {
+                        info(f"{kind}: stopping");
+                        let _ = l.shutdown();
+                    }
+                });
+                while let Ok(socket) = l.accept_retrying(None) {
+                    fork(move(socket) || self.attend(l, &socket))
+                };
+                cancel_scope()
+            };
+            self.ended.store(true, SeqCst);
+            self.rest.notify_one();
+            self.logged.notify_one()
+        };
+        !self.failed.load(SeqCst)
+    }
+
+    // Takes out the keys whose time has come, whether anybody asks for them or not.
+    fn tick(&self) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Net,
+        Panic portable,
+        WallClock portable,
+    {
+        while !self.ended.load(SeqCst) {
+            self.rest.notified_timeout(TICK);
+            loop {
+                let now = millis();
+                let (more, changed) = self.engine.with_lock(|e| {
+                    let before = e.db.log_end();
+                    e.db.now = now;
+                    (e.db.reap(REAPED), e.db.log_end() != before)
+                });
+                if changed { self.logged.notify_one() };
+                if !more { break };
+                yield_now()
+            }
+        }
+    }
+
+    fn attend(&self, l: &Listener, socket: &Socket) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Net,
+        Panic portable,
+        WallClock portable,
+    {
+        let session = self.engine.with_lock(|e| {
+            if e.clients() < self.settings.clients { Some(e.enter()) } else { None }
+        });
+        let Some(session) = session else {
+            let until = Some(Instant::after(Duration::SECOND));
+            let _ = socket.send_all(b"-ERR max number of clients reached\r\n", until);
+            return
+        };
+        // Replies are sent whole: there is nothing to wait for to send with them.
+        let _ = socket.set_nodelay(true);
+        self.converse(l, socket, &mut session);
+        self.engine.with_lock(|e| e.leave(&mut session))
+    }
+
+    // Reads commands and answers them until the client goes, is late, or is let go.
+    fn converse(&self, l: &Listener, socket: &Socket, session: &mut Session) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Net,
+        Panic portable,
+        WallClock portable,
+    {
+        let d = Decoder::new(self.settings.limits);
+        // Held by whoever sends, from before it takes what it sends: so that replies and messages go
+        // out in the order they were made, none in the middle of another.
+        let turn = Semaphore::new(1);
+        let id = session.id;
+        with Scope(open()) {
+            let delivers = false;
+            // By when the command begun is to be there whole, however slowly its bytes come.
+            let due: Option<Instant> = None;
+            loop {
+                let until = if d.pending() != 0 {
+                    due = Some(due ?? Instant::after(self.settings.patience));
+                    due
+                } else if session.listens() {
+                    None
+                } else {
+                    self.settings.idle.map(|d| Instant::after(d))
+                };
+                if !(d.fill(|b| socket.recv(b, until)) is Ok(1..)) { break };
+                let before = session.commands;
+                if delivers { turn.acquire() };
+                // A server that stops ends the wait for a command, not one that is run and not answered.
+                if !(shield { self.answer(l, socket, session, &mut d) }) { break };
+                if delivers { turn.release() };
+                // The command that is begun now is another.
+                if session.commands != before { due = None };
+                if session.listens() && !delivers {
+                    delivers = true;
+                    let filled = self.engine.with_lock(|e| e.hub.filled(id)) ?? break;
+                    fork(move(filled) || self.deliver(socket, id, &*filled, &turn))
+                }
+            };
+            cancel_scope()
+        }
+    }
+
+    // Runs the commands that have come and answers them: whether the connection goes on.
+    fn answer(
+        &self,
+        l: &Listener,
+        socket: &Socket,
+        session: &mut Session,
+        d: &mut Decoder,
+    ) -> Bool with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Net,
+        Panic portable,
+        WallClock portable,
+    {
+        let out = Reply::up_to(MOST_REPLIES);
+        loop {
+            let now = millis();
+            let (served, changed, woken, wishes) = self.engine.with_lock(|e| {
+                e.db.now = now;
+                let before = e.db.log_end();
+                let served = e.serve(session, d, &mut out);
+                (served, e.db.log_end() != before, e.hub.take_woken(), e.wishes)
+            });
+            if changed || wishes.rewrite { self.logged.notify_one() };
+            for w in &woken { w.notify_one() };
+            if wishes.stop {
+                let _ = l.shutdown();
+            };
+            if out.is_over() || !self.is_written(session.needs) { return false };
+            if !out.bytes.is_empty() {
+                let until = Some(Instant::after(self.settings.patience));
+                if socket.send_all(&out.bytes, until).is_err() { return false };
+                out.bytes.clear()
+            };
+            if session.closing { return false };
+            if served is All { return true }
+        }
+    }
+
+    // Waits until the log is written up to `end`: `false` where it cannot be. Nothing is sent to a
+    // client but after this.
+    fn is_written(&self, end: u64) -> Bool with Alloc {alloc: tail} portable, Lock portable, Net {
+        if end == 0 { return true };
+        let seen = 0usize;
+        loop {
+            let p = self.progress.read(&mut seen);
+            if end <= p.end { return true };
+            if p.stuck { return false };
+            self.progress.changed(&mut seen)
+        }
+    }
+
+    // Sends the client `id` the messages that come for it, until it is let go.
+    fn deliver(&self, socket: &Socket, id: u64, filled: &Notify, turn: &Semaphore) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Net,
+    {
+        loop {
+            turn.acquire();
+            let Messages { bytes, needs } = self.engine.with_lock(|e| e.hub.take(id)) else {
+                break
+            };
+            if !bytes.is_empty() {
+                let until = Some(Instant::after(self.settings.patience));
+                if !self.is_written(needs) || socket.send_all(&bytes, until).is_err() { break }
+            };
+            turn.release();
+            if bytes.is_empty() { filled.notified() }
+        };
+        // Ends the wait for its next command too.
+        let _ = socket.shutdown(Both);
+        turn.release()
+    }
+
+    // Writes what the engine logs, a piece for all that came since the last, until no client is
+    // left. It alone has the file, so nothing else waits while it is written.
+    fn keep_log(&self, l: &Listener, files: Files) with
+        Alloc {alloc: tail} portable,
+        Lock portable,
+        Log portable,
+        Net,
+        Panic portable,
+    {
+        let (file, safe) = match files.resume() {
+            Ok(r) => r,
+            Err(e) => {
+                warn(f"the append-only file: {e}");
+                self.failed.store(true, SeqCst);
+                let _ = l.shutdown();
+                return
+            },
+        };
+        let spare: Buf<u8> = Buf::new();
+        // The file is on disk up to `safe`. What was written after it is kept here until it is too,
+        // to be written again where a sync fails, and `since` is when the first of it was.
+        let (tail, since): (Buf<u8>, Option<Instant>) = (Buf::new(), None);
+        // What the files before this one take, and what a task makes of them, if one does.
+        let (settled, rewriting) = (files.settled(), false);
+        let made: Mutex<Option<Made>> = mutex(None);
+        with Scope(open()) {
+            loop {
+                let ending = self.ended.load(SeqCst);
+                let (bytes, end, asked) = self.engine.with_lock(|e| {
+                    let bytes = e.db.take_log(replace(&mut spare, Buf::new()));
+                    (bytes, e.db.log_end(), replace(&mut e.wishes.rewrite, false))
+                });
+                let long = max(self.settings.rewrite_from, settled) < safe + tail.len();
+                let turns = (asked || long) && !rewriting && !ending;
+                let old = tail.len();
+                if !bytes.is_empty() {
+                    put_piece(&mut tail, &bytes);
+                    since = Some(since ?? Instant::now());
+                    spare = emptied(bytes)
+                };
+                let late = match since {
+                    Some(t) => Duration::SECOND <= t.elapsed(),
+                    None => false,
+                };
+                // Before a file comes after this one it is on disk whole, since only the last may be
+                // damaged.
+                let sync = since is Some(_)
+                    && (self.settings.sync is Always || late || turns || ending);
+                if !self.carry(&file, safe, &tail, old, sync, end) { break };
+                if sync {
+                    safe += tail.len();
+                    tail = emptied(tail);
+                    since = None
+                };
+                if let Some(m) = made.with_lock(|m| m.take()) {
+                    rewriting = false;
+                    settled = self.put_in_place(&mut files, m) ?? settled
+                };
+                if turns {
+                    match files.extend() {
+                        Ok(fresh) => {
+                            let old = file;
+                            file = fresh;
+                            safe = 0;
+                            // It is on disk already.
+                            let _ = old.close();
+                            if let Ok(dir) = files.dir().open_dir(b".") {
+                                rewriting = true;
+                                let r = files.start_rewrite();
+                                let seed = self.settings.seed;
+                                fork(move(r, dir) || {
+                                    let size = r.run(&dir, seed);
+                                    let it = Some(Made { r, size });
+                                    made.with_lock(|m| { *m = it.take() });
+                                    self.logged.notify_one()
+                                })
+                            }
+                        },
+                        Err(e) => {
+                            warn(f"the log goes on as it is: {e}");
+                            // Tried again once it is longer.
+                            settled = safe + self.settings.rewrite_from
+                        },
+                    }
+                };
+                if ending { break };
+                match since {
+                    None => self.logged.notified(),
+                    Some(t) => {
+                        self.logged.notified_timeout(Duration::SECOND.saturating_sub(t.elapsed()));
+                    },
+                }
+            };
+            // What a rewrite cut short has made is removed when the server starts next.
+            cancel_scope()
+        };
+        // All that was carried is synced.
+        let _ = file.close();
+    }
+
+    // Puts a log written anew in the place of what it was made of: its size.
+    fn put_in_place(&self, files: &mut Files, m: Made) -> Option<usize> with
+        Alloc {alloc: tail} portable,
+        Log portable,
+        Net,
+    {
+        let Made { r, size } = m;
+        let size = match size {
+            Ok(size) => size,
+            Err(e) => {
+                warn(f"the log could not be written anew: {e}");
+                return None
+            },
+        };
+        if let Err(e) = files.finish_rewrite(&r) {
+            warn(f"the log written anew could not be put in place: {e}");
+            return None
+        };
+        info(f"the log was written anew: {size} bytes");
+        Some(size)
+    }
+
+    // Writes `tail`, all that the file may lack from byte `safe` on, but for its first `old` bytes,
+    // which were written before, and has it on disk where `sync` says so; then tells that the log is
+    // written up to `end`. While the disk refuses, nothing changes, who waits is not told that
+    // anything did, and it is tried again each second: `false` where it had to give up.
+    //
+    // A sync that fails leaves what it was to put on disk readable and not there, and the next one
+    // may succeed without it. So all of `tail` is written again, not only synced again.
+    fn carry(
+        &self,
+        file: &Writer,
+        safe: usize,
+        tail: &[u8],
+        old: usize,
+        sync: Bool,
+        end: u64,
+    ) -> Bool with Lock portable, Log portable, Net, Panic portable {
+        let failing = false;
+        let fresh = tail.get_range(old, tail.len()) ?? b"";
+        loop {
+            let written = if failing {
+                file.write_all_at(tail, safe)
+            } else if fresh.is_empty() {
+                Ok(())
+            } else {
+                file.write_all_at(fresh, safe + old)
+            };
+            let done = match written {
+                Ok(_) if sync || failing => file.sync(),
+                r => r,
+            };
+            let Err(why) = done else { break };
+            let p = self.progress.get();
+            self.engine.with_lock(|e| { e.trouble = Some(Trouble { why, written: p.end }) });
+            self.progress.send(Progress { stuck: true, ..p });
+            if !failing { warn(f"the log cannot be written: {why}") };
+            failing = true;
+            if self.ended.load(SeqCst) {
+                self.failed.store(true, SeqCst);
+                return false
+            };
+            sleep(AGAIN)
+        };
+        self.progress.send(Progress { end, stuck: false });
+        if failing {
+            self.engine.with_lock(|e| { e.trouble = None });
+            info("the log is written again")
+        };
+        true
+    }
+}

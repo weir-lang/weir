@@ -1,7 +1,7 @@
 // corpus.md §5.T A-shape-generic-two-closed-params ✅ R-ShapeStable clause 12: two closed type parameters are two types, so a function writing its `Option<U>` position keeps its item `&T`
 // `T` and `U` are both `owned` and named by no capability: `next`'s code borrows no `T` out of a `U`, so although `main` instantiates both with `Int`, the item `v: &T` can borrow into none of the shapes of the written `Option<U>` place and the write keeps it (clauses 10, 11; decision 10130).
 //~ OUTCOME value 12
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct List<T>: destruct { vals: Buf<T> }
 struct Iter<T, U: forget copy>: forget { list: &List<T>, at: Option<U>, i: usize }
 fn next<T: owned, U: forget copy owned>(it: &mut Iter<T, U>, u: U) -> Option<&T> {

@@ -29,12 +29,12 @@
 use std::buf::{Buf};
 use std::clone::{Clone};
 use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode};
+use std::graph::{Edges};
 use std::id::{BitSet};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
 use std::test::{assert_eq};
-use check::cycles::{Edge, components};
 use elab::heads;
 use elab::rows::{COPY};
 use elab::wide::{Wide};
@@ -249,9 +249,8 @@ impl Program {
             e.push(b'!');
             all.insert(e);
         };
-        let out: Buf<Buf<u8>> = Buf::with_capacity(all.len());
-        for x in &all { out.push(x.clone()) };
-        out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+        let out: Buf<Buf<u8>> = all.iter().cloned().collect_exact();
+        out.sort_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
         (self.library, out)
     }
 
@@ -348,16 +347,12 @@ impl Maker {
         for i in &m.items {
             let names: Buf<Word> = Buf::with_capacity(i.names.len());
             for &n in &i.names { names.push(self.again(from, n)) };
-            let impls: Buf<Word> = Buf::with_capacity(i.impls.len());
-            for &n in &i.impls { impls.push(self.again(from, n)) };
+            let impls: Buf<Word> = i.impls.iter().map(|&n| self.again(from, n)).collect_exact();
             items.push(Item { name: self.again(from, i.name), names, impls, ..*i })
         };
-        let uses: Buf<Word> = Buf::with_capacity(m.uses.len());
-        for &u in &m.uses { uses.push(self.again(from, u)) };
-        let outer: Buf<Word> = Buf::with_capacity(m.outer.len());
-        for &u in &m.outer { outer.push(self.again(from, u)) };
-        let brings: Buf<Word> = Buf::with_capacity(m.brings.len());
-        for &b in &m.brings { brings.push(self.again(from, b)) };
+        let uses: Buf<Word> = m.uses.iter().map(|&u| self.again(from, u)).collect_exact();
+        let outer: Buf<Word> = m.outer.iter().map(|&u| self.again(from, u)).collect_exact();
+        let brings: Buf<Word> = m.brings.iter().map(|&b| self.again(from, b)).collect_exact();
         let facts: Buf<Fact> = Buf::with_capacity(m.facts.len());
         for f in &m.facts {
             let lines = self.taken(from, &f.lines);
@@ -393,9 +388,7 @@ impl Maker {
     }
 
     fn taken(&mut self, from: &Program, ls: &Buf<Word>) -> Buf<Word> with Alloc, Panic {
-        let out: Buf<Word> = Buf::with_capacity(ls.len());
-        for &l in ls { out.push(self.again(from, l)) };
-        out
+        ls.iter().map(|&l| self.again(from, l)).collect_exact()
     }
 
     pub fn unending(&mut self, from: &Program, u: &Unending) -> Unending with Alloc, Panic {
@@ -583,15 +576,16 @@ impl Web {
     fn circles(&self, of: &BitSet<u32>) -> BitSet<u32> with Alloc, Panic {
         let out: BitSet<u32> = BitSet::new();
         if of.is_empty() { return out };
-        let edges: Buf<Edge> = Buf::new();
-        for all in &self.by, to in 0u32.. { for &from in all { edges.push(Edge { from, to }) } };
-        let at = components(self.items.len(), &edges);
-        let met: BitSet<u32> = BitSet::new();
+        let edges: Buf<(u32, u32)> = Buf::new();
+        for all in &self.by, to in 0u32.. { for &from in all { edges.push((from, to)) } };
+        let at = Edges::from_pairs(self.items.len(), &edges).components();
+        let met: BitSet<usize> = BitSet::new();
         for k in of {
-            met.insert(at[k]);
+            met.insert(at.of(k));
         };
-        for (m, _) in &self.items, &c in &at {
-            if met.contains(c) {
+        for g in &met {
+            for &i in at.members(g) {
+                let (m, _) = &self.items[i];
                 out.insert(*m);
             }
         };
@@ -665,7 +659,7 @@ impl Web {
                 for r in &reaching(
                     &self.by,
                     &one,
-                    |i| self.items.as_slice().get(usize::from(i)).is_some_and(|n| n.1.within),
+                    |i| self.items.get(usize::from(i)).is_some_and(|n| n.1.within),
                 ) {
                     let (m, i) = &self.items[r];
                     if i.read || i.run && !i.within {
@@ -840,9 +834,8 @@ fn published(of: &Program, m: &Module) -> HashMap<&{of} [u8], Sum> with Alloc, P
 
 // What `m` imports that its code may read unnamed, in one order.
 fn brings(of: &Program, m: &Module) -> Buf<Buf<u8>> with Alloc, Panic {
-    let out: Buf<Buf<u8>> = Buf::with_capacity(m.brings.len());
-    for &b in &m.brings { out.push(of.word(b).to_buf()) };
-    out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    let out: Buf<Buf<u8>> = m.brings.iter().map(|&b| of.word(b).to_buf()).collect_exact();
+    out.sort_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
     out
 }
 

@@ -1,0 +1,402 @@
+//! A git in Weir: it reads and writes the repositories git does, loose objects and packs, the index
+//! and the names, and says what git says.
+//!
+//!   weir build -O examples/git/main.weir -o wgit
+//!   ./wgit init && ./wgit add . && ./wgit commit -m "a start" && ./wgit log
+//!   ./wgit log -C ../another --oneline -n 5
+//!
+//! It works at the top of a work tree, the directory it runs in or the one `-C` names: a program is
+//! given no directory above its own. What it leaves to git: merges, remotes, rename detection, line
+//! endings (`core.autocrlf`) and the filters of `.gitattributes`, hooks, messages in another
+//! encoding than UTF-8, links to absolute paths, and, each refused where it is met: sparse work
+//! trees, split indexes, names kept by SHA-256, partial clones, objects kept in another repository.
+//!
+//! A commit is dated by the user's clock where the program is given the two directories that tell its
+//! zone, `WEIR_RT='--dir /etc --dir /usr/share/zoneinfo'`; else by `TZ` where that is a whole rule,
+//! `EST5EDT,M3.2.0,M11.1.0`; else by UTC.
+//!
+//! Another git may be at work in the same repository. What is written is written under git's own
+//! locks: `index.lock` from before the index is read until it is replaced, by `add`, `commit` and
+//! `checkout`; `<name>.lock` and `HEAD.lock` while a name is moved. `status` keeps what it learned of
+//! the files only where the index is still the one it read.
+//!
+//! A run that is stopped at any point leaves every object and name that was there. It may leave a
+//! lock, `.git/index.lock` or the like, which the next git names and a user removes, and an
+//! `objects/tmp_obj_weir0`, which `git gc` removes. It may also leave the following.
+//!
+//! - `add`: new objects that nothing names yet.
+//! - `commit`: the same, or the branch moved and no line of it in the log.
+//! - `checkout`: some files of the new commit, with the index and `HEAD` still the old ones: `status`
+//!   shows them as changes, and `checkout -f` of either commit ends it. Or the index too, before
+//!   `HEAD` moved.
+//! - `repack`: a file `objects/pack/tmp_pack_weir0`, which `git gc` removes. The old packs and files
+//!   go only after every object was read out of the new pack, so the worst is that both are there.
+//!
+//! Where the machine stops, what was written in the last half a minute may be lost as well: the files
+//! of a work tree and the objects that have a file of their own, which are not waited for, as they
+//! are not by git unless it is told so (`core.fsync`). The index, the names and the packs are.
+use commands::{Aspect, Between};
+use error::{Error, Files, Objects, at};
+use object::{Kind};
+use std::buf::{Buf};
+use std::calendar::{Offset};
+use std::cli::{Args, DeriveArgs, DeriveCommands, Opt, Options, arg, cmd, flag, from_env, misuse, opt};
+use std::error::{ErrorKind};
+use std::env::{var};
+use std::fs::{Blocking, Dir, cwd, named, preopen};
+use std::io::{StdoutWrite, Write, read_to_end, write_all};
+use std::string::{String, eprintln};
+use std::time::{SystemClock, WallClock};
+use std::zone::{TimeZone};
+use worktree::{Repo};
+
+enum Git {
+    Init(InitArgs),
+    HashObject(HashArgs),
+    CatFile(CatArgs),
+    Add(AddArgs),
+    Status(StatusArgs),
+    Commit(CommitArgs),
+    Log(LogArgs),
+    Diff(DiffArgs),
+    Checkout(CheckoutArgs),
+    Repack(RepackArgs),
+}
+
+impl Args for Git = DeriveCommands;
+
+impl Options for Git {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 10] = [
+            cmd("init", "make an empty repository"),
+            cmd("hash-object", "name a file's bytes as git does, and keep them with -w"),
+            cmd("cat-file", "show an object"),
+            cmd("add", "put files in the index, for the next commit"),
+            cmd("status", "show what differs from the last commit"),
+            cmd("commit", "keep the index as a commit"),
+            cmd("log", "show the history"),
+            cmd("diff", "show changes as a patch"),
+            cmd("checkout", "make the work tree what a commit holds"),
+            cmd("repack", "put every object in one pack"),
+        ];
+        &OPTS
+    }
+}
+
+const AT: Opt = opt("dir", "DIR", "work in DIR, the top of a work tree").short('C');
+
+struct InitArgs {
+    dir: Option<Buf<u8>>,
+}
+
+impl Args for InitArgs = DeriveArgs;
+
+impl Options for InitArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 1] = [arg("dir", "DIR", "where; it is made if it is not there")];
+        &OPTS
+    }
+}
+
+struct HashArgs {
+    dir: Option<Buf<u8>>,
+    kind: String,
+    write: Bool,
+    stdin: Bool,
+    files: Buf<Buf<u8>>,
+}
+
+impl Args for HashArgs = DeriveArgs;
+
+impl Options for HashArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 5] = [
+            AT,
+            opt("kind", "KIND", "what it is: blob, tree, commit or tag").short('t').or("blob"),
+            flag("write", "keep it in the repository").short('w'),
+            flag("stdin", "read standard input"),
+            arg("files", "FILE", "files to name"),
+        ];
+        &OPTS
+    }
+}
+
+struct CatArgs {
+    dir: Option<Buf<u8>>,
+    kind: Bool,
+    size: Bool,
+    pretty: Bool,
+    object: Buf<u8>,
+}
+
+impl Args for CatArgs = DeriveArgs;
+
+impl Options for CatArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 5] = [
+            AT,
+            flag("kind", "show its kind").short('t'),
+            flag("size", "show its size").short('s'),
+            flag("pretty", "show what it holds").short('p'),
+            arg("object", "OBJECT", "a name: HEAD, main~2, v1^{tree}, 1a2b3c4"),
+        ];
+        &OPTS
+    }
+}
+
+struct AddArgs {
+    dir: Option<Buf<u8>>,
+    paths: Buf<Buf<u8>>,
+}
+
+impl Args for AddArgs = DeriveArgs;
+
+impl Options for AddArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 2] = [AT, arg("paths", "PATH", "files, and directories for all in them")];
+        &OPTS
+    }
+}
+
+struct StatusArgs {
+    dir: Option<Buf<u8>>,
+    short: Bool,
+    porcelain: Bool,
+}
+
+impl Args for StatusArgs = DeriveArgs;
+
+impl Options for StatusArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            AT,
+            flag("short", "a line a file: two letters and its path").short('s'),
+            flag("porcelain", "the same, for a program to read"),
+        ];
+        &OPTS
+    }
+}
+
+struct CommitArgs {
+    dir: Option<Buf<u8>>,
+    message: Buf<Buf<u8>>,
+    allow_empty: Bool,
+}
+
+impl Args for CommitArgs = DeriveArgs;
+
+impl Options for CommitArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            AT,
+            opt("message", "TEXT", "what the commit does; each one more is a paragraph").short('m'),
+            flag("allow-empty", "commit though nothing changed"),
+        ];
+        &OPTS
+    }
+}
+
+struct LogArgs {
+    dir: Option<Buf<u8>>,
+    max_count: Option<usize>,
+    oneline: Bool,
+    from: Buf<u8>,
+}
+
+impl Args for LogArgs = DeriveArgs;
+
+impl Options for LogArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 4] = [
+            AT,
+            opt("max-count", "N", "show N commits at most").short('n'),
+            flag("oneline", "a line a commit"),
+            arg("from", "COMMIT", "the newest to show").or("HEAD"),
+        ];
+        &OPTS
+    }
+}
+
+struct DiffArgs {
+    dir: Option<Buf<u8>>,
+    cached: Bool,
+    commits: Buf<Buf<u8>>,
+}
+
+impl Args for DiffArgs = DeriveArgs;
+
+impl Options for DiffArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            AT,
+            flag("cached", "between the last commit and the index"),
+            arg("commits", "COMMIT", "one: since it, in the work tree; two: between them"),
+        ];
+        &OPTS
+    }
+}
+
+struct CheckoutArgs {
+    dir: Option<Buf<u8>>,
+    branch: Option<Buf<u8>>,
+    force: Bool,
+    commit: Buf<u8>,
+}
+
+impl Args for CheckoutArgs = DeriveArgs;
+
+impl Options for CheckoutArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 4] = [
+            AT,
+            opt("branch", "NAME", "make a branch NAME there").short('b'),
+            flag("force", "overwrite changes that are in no commit").short('f'),
+            arg("commit", "COMMIT", "a branch, or any name of a commit").or("HEAD"),
+        ];
+        &OPTS
+    }
+}
+
+struct RepackArgs {
+    dir: Option<Buf<u8>>,
+}
+
+impl Args for RepackArgs = DeriveArgs;
+
+impl Options for RepackArgs {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 1] = [AT];
+        &OPTS
+    }
+}
+
+const NAME: Str = "wgit";
+
+// The directory `-C` names, or the one the program runs in.
+fn top(dir: &Option<Buf<u8>>, make: Bool) -> Result<Dir, Error> with Files, Sys {
+    let Some(path) = dir else { return at(b".", cwd()) };
+    let (above, name) = at(path, named(path))?;
+    if make { at(path, above.create_dir_all(name))? };
+    at(path, above.open_dir(name))
+}
+
+fn open(dir: &Option<Buf<u8>>) -> Result<Repo, Error> with Files, Sys {
+    Repo::open(top(dir, false)?)
+}
+
+// The zone of the user's clock: what the machine is set to where the program was given the two
+// directories that say so, else what `TZ` says by itself, else UTC.
+fn zone() -> Result<TimeZone, Error> with Files, Env, Sys {
+    let found = match (preopen(b"/etc"), preopen(b"/usr/share/zoneinfo")) {
+        (Ok(etc), Ok(zones)) => TimeZone::system(&etc, &zones),
+        _ => match var(b"TZ") {
+            Some(rule) => TimeZone::from_posix(&rule),
+            None => Ok(TimeZone::fixed(Offset::UTC)),
+        },
+    };
+    match found {
+        Ok(zone) => Ok(zone),
+        // As C has it: a name is not a rule, and the files that would explain it are out of reach.
+        Err(BadRule(_)) => Ok(TimeZone::fixed(Offset::UTC)),
+        Err(why) => Err(Refused(String::from_fmt(f"the time zone: {why}"))),
+    }
+}
+
+fn run(git: &Git) -> Result<Unit, Error> with
+    Objects,
+    Env,
+    Exit,
+    Panic,
+    Stderr,
+    Stdin,
+    Sys,
+    WallClock,
+    Write,
+{
+    let out: Buf<u8> = Buf::new();
+    match git {
+        Init(a) => commands::init(&top(&a.dir, true)?, &mut out)?,
+        HashObject(a) => {
+            let kind = Kind::parse(a.kind.as_bytes()) ?? misuse(
+                git,
+                NAME,
+                "--kind is blob, tree, commit or tag",
+            );
+            let repo = if a.write { Some(open(&a.dir)?) } else { None };
+            let one = |data: &[u8]| commands::hash_object(repo.as_mut(), kind, data, &mut out);
+            if a.stdin {
+                let data: Buf<u8> = Buf::new();
+                at(b"standard input", read_to_end(&mut data))?;
+                one(&data)?
+            };
+            for path in &a.files {
+                let (dir, rest) = at(path, named(path))?;
+                one(&at(path, dir.read_all(rest))?)?
+            }
+        },
+        CatFile(a) => {
+            let aspect = match (a.kind, a.size, a.pretty) {
+                (true, false, false) => Type,
+                (false, true, false) => Size,
+                (false, false, true) => Pretty,
+                _ => misuse(git, NAME, "cat-file takes one of -t, -s and -p"),
+            };
+            commands::cat_file(&open(&a.dir)?, aspect, &a.object, &mut out)?
+        },
+        Add(a) => {
+            if a.paths.is_empty() { misuse(git, NAME, "add what? `.` is all there is") };
+            commands::add(&mut open(&a.dir)?, &a.paths)?
+        },
+        Status(a) => commands::status(&open(&a.dir)?, a.short || a.porcelain, &mut out)?,
+        Commit(a) => {
+            let text = a.message.join(b"\n\n");
+            commands::commit(&mut open(&a.dir)?, &text, a.allow_empty, &zone()?, &mut out)?
+        },
+        Log(a) => commands::log(&open(&a.dir)?, &a.from, a.max_count ?? usize::MAX, a.oneline)?,
+        Diff(a) => {
+            let between = match (&a.commits[..], a.cached) {
+                ([], false) => Between::Work,
+                ([], true) => Between::Staged,
+                ([one], false) => Between::Since(one.clone()),
+                ([one, two], false) => Between::Two(one.clone(), two.clone()),
+                _ => misuse(git, NAME, "diff takes two commits at most, and none with --cached"),
+            };
+            commands::diff(&open(&a.dir)?, &between)?
+        },
+        Checkout(a) => {
+            let zone = zone()?;
+            commands::checkout(
+                &open(&a.dir)?,
+                &a.commit,
+                a.branch.clone(),
+                a.force,
+                &zone,
+                &mut out,
+            )?
+        },
+        Repack(a) => commands::repack(&open(&a.dir)?, &mut out)?,
+    };
+    at(b"standard output", write_all(&out))
+}
+
+fn main() -> ExitCode with Alloc, Env, Exit, Lock, Panic, Stderr, Stdin, Stdout, Sys {
+    let git: Git = from_env(NAME, "a git in Weir");
+    with Blocking;
+    with SystemClock;
+    with StdoutWrite;
+    match run(&git) {
+        Ok(()) => ExitCode::SUCCESS,
+        // `wgit log | head`: whoever read has read enough.
+        Err(File(_, BrokenPipe)) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln(f"{NAME}: {e}");
+            ExitCode::FAILURE
+        },
+    }
+}
+
+// `weir run examples/git/main.weir`, with no command, prints:
+//> outcome: exit 2
+//> trace: stderr:wgit: missing COMMAND
+//> usage: wgit COMMAND ...
+//> `wgit --help` says more

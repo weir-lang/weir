@@ -20,7 +20,7 @@
 //   weir interface examples/core/kvd.w    what each function may do, inferred or declared
 
 // ── 1. Wire protocol: typed errors, fixed-width integers, panic sites ──────
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::get as buf_get, Buf::get_ref as buf_ref, Buf::get_mut as buf_mut, Buf::replace_at as buf_replace};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::index as buf_get, Buf::index_ref as buf_ref, Buf::index_mut as buf_mut, Buf::replace_at as buf_replace};
 enum Reject: forget copy { BadOp(u8), TooLarge, Busy }
 enum Outcome: forget copy { Found(u32), Missing, Done, Failed(Reject) }
 struct Frame: forget copy { op: u8, key: u8, val: u16 }
@@ -253,8 +253,8 @@ fn found(o: Outcome) -> Bool { match o { Found(_) => true, Missing => false, Don
 // the continuation in the table; a worker reaps the completion and resumes it.
 // Only `Waker` keys cross between device, tasks and workers (R-ContCapture).
 effect Exec {
-    once op listen(port: u16, backlog: Int) -> Result<Fd, Int>;
-    once op connect(port: u16) -> Result<Fd, Int>;
+    once op listen(at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
+    once op connect(at: &Slice u8) -> Result<Fd, Int>;
     once op accept(l: &Fd) -> Result<Fd, Int>;
     // recv/send are once: a connection's I/O is cancellable, and an abort out of one unwinds
     // through the guard that closes its `Fd` through this executor (close is linear)
@@ -264,25 +264,25 @@ effect Exec {
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
 handler Workers[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Exec shared strict cross {
-    once listen(port: u16, backlog: Int) cont k {
+    once listen(at: &Slice u8, backlog: Int) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_listen(0x7f000001u32, port, backlog));
+        slot_submit[rx](self.s, w, k, op_listen(at, backlog, 0));
     }
-    once connect(port: u16) cont k {
+    once connect(at: &Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_connect(0x7f000001u32, port));
+        slot_submit[rx](self.s, w, k, op_connect(at, 9223372036854775807));
     }
     once accept(l: &Fd) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_accept(l));
+        slot_submit[rx](self.s, w, k, op_accept(l, 9223372036854775807));
     }
     once recv(fd: &Fd, b: &mut Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_recv(fd, b));
+        slot_submit[rx](self.s, w, k, op_recv(fd, b, 9223372036854775807));
     }
     once send(fd: &Fd, b: &Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_send(fd, b));
+        slot_submit[rx](self.s, w, k, op_send(fd, b, 9223372036854775807));
     }
     linear close(fd: Fd) cont k {
         let w = slot_new(self.s);
@@ -392,6 +392,12 @@ pub fn serve[
 const PORT_1: u16 = 17381;
 const PORT_2: u16 = 17382;
 
+// The address record (systems.md §27.2) of `127.0.0.1:port`: the family, a zero, the port's two
+// bytes, the lower first, the four octets.
+fn address(port: u16) -> Array[8] u8 {
+    [4u8, 0u8, wrap<u16, u8>(port), wrap<u16, u8>(shr_proved(port, 8u16)), 127u8, 0u8, 0u8, 1u8]
+}
+
 // One worker, one connection: the SO_REUSEPORT per-worker-accept pattern. Each worker
 // owns its listener and accepts its own client, so no accept queue is shared.
 pub fn serve_one[
@@ -401,13 +407,14 @@ pub fn serve_one[
     enc: Encode<Outcome> portable,
     al: Alloc {alloc: tail} portable,
 ](port: u16, apply: fn(Cmd, u32) -> Outcome within edges {A} portable) -> Unit {
-    let l = match ex.listen(port, 1) {
+    let at = address(port);
+    let l = match ex.listen(array_view(&at), 1) {
         Ok(l) => l,
         Err(_) => { event("listen failed"); return },
     };
     // This worker's client connects to its own listener, sends its frames and hangs up, so its
     // server half waits in the accept queue with the bytes already received.
-    let rc = ex.connect(port) on_abort { ex.close(l); () };
+    let rc = ex.connect(array_view(&at)) on_abort { ex.close(l); () };
     match rc {
         Ok(cli) => {
             let req = array_repeat(0u8, 20);

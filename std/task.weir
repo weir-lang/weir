@@ -1,18 +1,10 @@
-//! Concurrent tasks as an effect: code starts tasks only through a `Tasks` capability in its
-//! row, so its caller's executor decides where and when they run. A `Tasks` capability is also a
-//! [`std::time::Clock`], so code written `with Clock` runs in a task unchanged. Use [`Pool`] in a
-//! program and [`std::sim::world`] (deterministic, one seed one schedule) in a test.
-//!
-//! A task waits for another through a key: [`Tasks::waker`] makes one, [`Tasks::park`] suspends
-//! the task under it and [`Tasks::wake`] readies it again. A key parks one task, once; a `wake`
-//! that comes before the `park` is kept, so that `park` returns at once and a race between the
-//! two loses nothing. [`Tasks::park_timeout`] parks with a deadline: it answers whether the key
-//! was woken or the time passed first. `std::sync`'s `Notify`, `Watch` and `Channel` are built on
-//! them, `Notify::notified_timeout` and `Channel::recv_timeout` on the timed park.
-//!
-//! A task hands its result back through a [`Join`]: the spawner declares one before the
-//! executor's `with`, the task's closure ends `a.set(v)`, and `a.join()` waits for the value.
-//! [`join_all`] collects a slice of them in order and [`join_any`] takes whichever is set first.
+//! Tasks: starting them, waiting for them, cancelling them, and the pool of threads they run on.
+//! They are Go's goroutines, or what `tokio` runs for Rust, with no `async` and no `await`: a
+//! function that waits is an ordinary function. [`Pool`] is a program's executor, and
+//! [`std::sim::world`] a test's (deterministic, one seed one schedule); [`Scope`] starts tasks that
+//! may borrow and waits for all of them, as Go's `WaitGroup` does. A server's executor, whose tasks
+//! wait for sockets too, is [`std::net::Evented`]; a computation shared out among threads is
+//! [`std::parallel`]'s; what tasks send each other goes by [`std::sync`].
 //!
 //! Two tasks of a [`Pool`], each computing a value its `Join` hands back to the body, which
 //! answers their sum:
@@ -37,6 +29,14 @@
 //! //> outcome: value 199
 //! //> trace:
 //! ```
+//!
+//! A task is started only through a `Tasks` capability in the row, so its caller's executor decides
+//! where and when it runs. A `Tasks` capability is also a [`std::time::Clock`], so code written
+//! `with Clock` runs in a task unchanged.
+//!
+//! A task hands its result back through a [`Join`]: the spawner declares one before the
+//! executor's `with`, the task's closure ends `a.set(v)`, and `a.join()` waits for the value.
+//! [`join_all`] collects a slice of them in order and [`join_any`] takes whichever is set first.
 //!
 //! A test runs code written `with Tasks` under [`std::sim::world`] instead, one schedule for a
 //! seed; here `pair`'s task hands back 20:
@@ -65,6 +65,13 @@
 //! `cancel_scope()` cancels the scope's tasks, each at its next suspension, and the scopes they
 //! wait at the exit of; [`race`] takes the first value of a scope's tasks and cancels the rest,
 //! [`race_within`] the first within a deadline.
+//!
+//! A task waits for another through a key: [`Tasks::waker`] makes one, [`Tasks::park`] suspends
+//! the task under it and [`Tasks::wake`] readies it again. A key parks one task, once; a `wake`
+//! that comes before the `park` is kept, so that `park` returns at once and a race between the
+//! two loses nothing. [`Tasks::park_timeout`] parks with a deadline: it answers whether the key
+//! was woken or the time passed first. `std::sync`'s `Notify`, `Watch` and `Channel` are built on
+//! them, `Notify::notified_timeout` and `Channel::recv_timeout` on the timed park.
 //!
 //! Every executor of std is `shared` over a portable state and may move a task to another
 //! thread, so a bare `with Tasks` means `Tasks portable migrates cross`, the bound under which a
@@ -159,9 +166,8 @@ pub effect Tasks : Clock default portable migrates cross {
     /// spent either way, as by a `park`. A wake the executor answered is never lost to the
     /// timer: once woken, the task resumes with `true`. A stopped executor cancels the task. On
     /// `weir run`'s and `weir test`'s default path the simulated device completes timers earliest
-    /// deadline first, as a real backend does, its clock moving to each one's deadline, and a
-    /// stop does not cancel a timer already in flight there; `weir explore` also runs the other
-    /// orders.
+    /// deadline first, as a real backend does, its clock moving to each one's deadline; `weir
+    /// explore` also runs the other orders.
     /// `std::sim`'s worlds let no world time pass in a timed park, which cannot wait in their one
     /// `Slots` table of `Unit` continuations (R-FrameAlloc clause 2, R-Device clause 1):
     /// `net_world` answers as the executors do with a deadline of zero, `true` for a key already
@@ -272,7 +278,7 @@ pub effect Tasks : Clock default portable migrates cross {
 /// //> outcome: value 10
 /// //> trace:
 /// ```
-pub effect Fork default cross {
+pub effect Fork default migrates cross {
     /// Starts `f` on the executor its [`Scope`] forwards to. `f` may borrow anything bound
     /// outside the scope's `with`, and has ended when that `with` ends.
     fn fork(f: held fn());
@@ -306,7 +312,8 @@ pub effect Fork default cross {
     fn cancel_scope();
 }
 
-/// A fork-join scope over the caller's executor: `with Scope(open()) { fork(|| …); … }`.
+/// A fork-join scope over the caller's executor: `with Scope(open()) { fork(|| …); … }`. Go's
+/// `sync.WaitGroup`, and Rust's `thread::scope`.
 ///
 /// Each `fork` starts a task of the group `open()` made on the `Tasks` executor in scope, and
 /// the `with` ends only once every one of them has ended, so a task may borrow, mutably too,
@@ -328,7 +335,10 @@ pub effect Fork default cross {
 /// (with two such scopes, possibly one the other's code would wake), and `std::sim::world`
 /// reports a deadlock. A task waits only through `Tasks` (and `std::sync`, built on it): one
 /// that waits or throws through another capability it captures is refused under std's
-/// executors, so it catches its own throws.
+/// executors (R-Held), so it catches its own throws. That holds for an `Fs`: a task that reads files
+/// installs [`std::fs::Blocking`] in its own first line, `fork(|| { with Blocking; read() })`, and
+/// takes `Sys` for it; or tasks and files both come from one executor, by `Net` in the row in place
+/// of `Tasks`.
 ///
 /// Two tasks square the two halves of one buffer in place, and the body answers its sum once
 /// both have ended:
@@ -404,7 +414,7 @@ struct JoinState<T> {
 /// A task's result: the spawner declares a `Join` before the executor's `with`, the task's
 /// closure ends by setting it, and [`Join::join`] waits for the value and takes it:
 /// `let a: Join<Int> = Join::new();` before the `with`, then `spawn(|| a.set(fib(30)));` and
-/// `let n = a.join();` in it.
+/// `let n = a.join();` in it. What `tokio` calls a `oneshot` channel.
 ///
 /// It lives where it is declared, in the spawner's frame: nothing is allocated, and the waiting
 /// joiner is parked in the executor's table under a key, as `std::sync`'s waits are. It works
@@ -576,7 +586,8 @@ pub fn join_any<T: owned + portable>(js: &[Join<T>]) -> Option<(usize, T)> with
 /// without running to completion, and the scope's `with` still ends once they have. Called from
 /// the scope's body, or from one of its tasks, which then runs on to its next suspension too.
 /// What a loser set before its cancel stays in its `Join`. A contender that would sleep for a
-/// minute loses to one that sets its `Join` at once, and the body answers the winner's value:
+/// minute loses to one that sets its `Join` at once, and the body answers the winner's value: Go's
+/// `select` over the results of tasks.
 ///
 /// ```weir
 /// use std::task::{Join, Pool, Scope, race};
@@ -602,7 +613,7 @@ pub fn join_any<T: owned + portable>(js: &[Join<T>]) -> Option<(usize, T)> with
 /// ```
 pub fn race<T: owned + portable>(js: &[Join<T>]) -> Option<(usize, T)> with
     Tasks,
-    Fork portable cross,
+    Fork portable migrates cross,
     Lock portable,
 {
     let got = join_any(js);
@@ -648,7 +659,7 @@ pub fn race<T: owned + portable>(js: &[Join<T>]) -> Option<(usize, T)> with
 /// ```
 pub fn race_within<T: owned + portable>(d: Duration, js: &[Join<T>]) -> Option<(usize, T)> with
     Tasks,
-    Fork portable cross,
+    Fork portable migrates cross,
     Lock portable,
 {
     let got = first_within(d, js);
@@ -700,27 +711,29 @@ fn first_within<T: owned + portable>(d: Duration, js: &[Join<T>]) -> Option<(usi
 // The most threads that hold a device worker at once (systems.md §11.12 "Limits").
 const MOST_THREADS: usize = 256;
 
-/// The threads an executor asked for `workers` runs: that many, at most 256, the most the runtime
-/// lets hold a device worker at once.
+/// The threads an executor asked for `workers` runs: that many, at least 1, that of its `with`, and
+/// at most 256, the most the runtime lets hold a device worker at once.
 pub fn threads_of(workers: usize) -> usize {
-    if workers < MOST_THREADS { workers } else { MOST_THREADS }
+    if workers == 0 { 1 } else if workers < MOST_THREADS { workers } else { MOST_THREADS }
 }
 
 // Built-in table (systems.md §16.5): per-thread queues natively, work stealing, timers reaped by
-// idle workers; with no workers the table's drop halts.
+// idle workers.
 /// The work-stealing executor, for a program's tasks.
 ///
 /// `workers` threads run ready tasks, each keeping its own queue and stealing the oldest task of
 /// another when idle; a task costs its frame, not a thread. One of them is the thread of the
-/// `with`, which starts the others when its body suspends or ends: a body that computes, or waits
-/// in a call of its own, is a task to spawn (`spawn(|| serve())`). Install it as
+/// `with`, which runs tasks once its body suspends or ends, and the others start as a task is ready
+/// and no worker is free: a body that computes, or waits in a call of its own, is a task to spawn
+/// (`spawn(|| serve())`). Install it as
 /// `with Pool(slots(), 4, atomic(false)) { … }` (needs the root's `Reactor`, `Sys` and
-/// `Threads`): `slots()` is its task table, `workers` must be at least 1 (with none a spawned
-/// task never runs) and counts threads, not tasks: more than 256 is 256, the most the runtime
-/// holds, and any number of tasks run on them, so a limit on what is open or in flight at once is
-/// a [`std::sync::Semaphore`]'s; `stopped` must start unset. `now` reads the monotonic clock and
-/// `sleep` parks the task on the reactor's timer, both in nanoseconds. The `with` ends once the body
-/// and every task have ended.
+/// `Threads`): `slots()` is its task table, `workers` counts threads, not tasks: 0 is 1,
+/// more than 256 is 256, the most the runtime holds, and any number of tasks run on them, so a limit on what is open or in flight at once is
+/// a [`std::sync::Semaphore`]'s; `stopped` must start unset. [`std::thread::cpu_count`] is how many
+/// workers can compute at once; the workers have the name and the CPUs of the thread of the `with`
+/// ([`std::thread`]), and where the system has fewer threads to give, the pool runs on those it got.
+/// `now` reads the monotonic clock and `sleep` parks the task on the reactor's timer, both in
+/// nanoseconds. The `with` ends once the body and every task have ended.
 ///
 /// The `with` waits for every task, those still asleep when the body ends too; the body answers
 /// how many finished:
@@ -817,9 +830,11 @@ pub handler Pool(
     fn waker() {
         slot_new(self.s)
     }
+    // In a cancelled scope a wait ends as a sleep does, which the cancel always wins, so that its key
+    // goes back: a long run would else keep a slot for each, and every cancel looks at all of them.
     once fn park(w: Waker) cont k {
         if slot_group_cancelled(self.s) {
-            cancel k
+            slot_submit(self.s, w, k, op_timeout(0))
         } else if self.stopped.load(SeqCst) {
             let x = slot_new(self.s);
             slot_park(self.s, x, k)
@@ -828,7 +843,9 @@ pub handler Pool(
         }
     }
     once fn park_timeout(w: Waker, d: Duration) cont k {
-        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+        if slot_group_cancelled(self.s) {
+            slot_submit(self.s, w, k, op_park_timeout(0))
+        } else if self.stopped.load(SeqCst) {
             cancel k
         } else {
             slot_submit(self.s, w, k, op_park_timeout(d.as_nanos()))
@@ -880,11 +897,15 @@ pub handler Pool(
             // whose join is parked first, so the scope's exit goes on (R-Device clause 15). A
             // join's own continuation is never parked here, and never cancelled.
             if slot_joined_parked(self.s) {
-                let k = slot_take_joined_parked(self.s);
-                cancel k
+                par[th] _i in 0..1 {
+                    let k = slot_take_joined_parked(self.s);
+                    cancel k
+                }
             } else if slot_parked(self.s) {
-                let k = slot_take_parked(self.s);
-                cancel k
+                par[th] _i in 0..1 {
+                    let k = slot_take_parked(self.s);
+                    cancel k
+                }
             } else {
                 break
             }

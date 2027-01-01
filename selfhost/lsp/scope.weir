@@ -20,6 +20,8 @@ pub enum From: copy {
     Count(Id),
     // What parameter `1` of the closure `0` is called with.
     Given(Id, usize),
+    // Parameter `1` of the op that the clause `0` answers.
+    Asked(Id, usize),
     // The handler installed as a capability.
     Nothing,
 }
@@ -41,7 +43,7 @@ pub struct Scope {
     pub locals: Buf<Local>,
     // The parameters of types and regions around the place, the innermost last.
     pub params: Buf<Id>,
-    // The `impl`, the trait or the handler around it.
+    // The `impl`, the trait or the handler around it, or the struct whose `drop` block it is in.
     pub around: Option<Id>,
 }
 
@@ -57,11 +59,13 @@ impl Scope {
                 s.locals.push(l)
             }
         };
+        let above = tree.root();
         for &n in &around(tree, at) {
             match tree.kind(n) {
                 Some(Impl | Trait | Handler) => s.around = Some(n),
+                Some(DropGlue) => s.around = Some(above),
                 Some(Error) => {
-                    if declared_kind(tree, n) is Some(Impl | Trait | Handler) {
+                    if declared_kind(tree, n) is Some(Impl | Trait | Handler | Struct) {
                         s.around = Some(n)
                     };
                     broken(tree, src, n, at, &mut s.locals)
@@ -71,9 +75,10 @@ impl Scope {
                     if tree.is(c, Kind::Error) { broken(tree, src, c, at, &mut s.locals) }
                 },
                 _ => (),
-            }
+            };
+            above = n
         };
-        s.locals.sort_by(|a, b| a.at.0 < b.at.0);
+        s.locals.sort_by(|a, b| a.at.0.cmp(&b.at.0));
         s.locals.dedup_by_key(|l| l.at.0);
         for i in 1..s.locals.len() {
             let (was, l) = (s.locals[i - 1], s.locals[i]);
@@ -135,18 +140,19 @@ fn local(tree: &Tree, path: &Buf<Id>, t: Id) -> Option<Local> with Panic {
             Param => {
                 let of = above?;
                 let binds = match tree.kind(of) {
-                    Some(Fn | ImplMethod | TraitMethod | Clause | ExprClosure) => true,
+                    Some(Fn | Extern | ImplMethod | TraitMethod | Clause | ExprClosure) => true,
                     // A function whose last `}` is not written yet.
-                    Some(Error) => declared_kind(tree, of) is Some(Fn),
+                    Some(Error) => declared_kind(tree, of) is Some(Fn | Extern),
                     _ => false,
                 };
                 if !binds { return None };
+                let place = tree.nodes(of).filter(|c| tree.is(*c, Kind::Param)).position(
+                    |c| c.0 == n.0,
+                ) ?? 0;
                 match tree.child(n, Kind::Ty) {
                     Some(ty) => Type(ty),
-                    None if tree.is(of, Kind::ExprClosure) => {
-                        Given(of, tree.nodes(of).position(|c| c.0 == n.0) ?? 0)
-                    },
-                    None => Nothing,
+                    None if tree.is(of, Kind::ExprClosure) => Given(of, place),
+                    None => Asked(of, place),
                 }
             },
             Recv => From::Recv(n),
@@ -155,6 +161,7 @@ fn local(tree: &Tree, path: &Buf<Id>, t: Id) -> Option<Local> with Panic {
                 None => value(tree, n),
             },
             LetCond => value(tree, n),
+            Const => Type(tree.child(n, Kind::Ty)?),
             Arm => match above {
                 Some(m) => value(tree, m),
                 None => Nothing,
@@ -173,21 +180,31 @@ fn local(tree: &Tree, path: &Buf<Id>, t: Id) -> Option<Local> with Panic {
 pub fn declared_kind(tree: &Tree, n: Id) -> Option<Kind> with Panic {
     let k = tree.kind(n)?;
     if !(k is Error) { return Some(k) };
+    // Of `const fn` and `extern static`, the second word says what it is.
+    let first: Option<Kind> = None;
     for t in tree.tokens(n) {
-        let (Kw(w) | Ident(w)) = tree.tok(t)? else { return None };
+        let tok = tree.tok(t)?;
+        // The `"C"` of `extern` and `export`.
+        if tok.is_trivia() || tok is Str { continue };
+        let (Kw(w) | Ident(w)) = tok else { return first };
         match w {
-            Pub => (),
-            Fn => return Some(Kind::Fn),
+            Pub | Unsafe | Export => (),
+            Fn => return Some(if first is Some(Kind::Extern) { Kind::Extern } else { Kind::Fn }),
+            Word::Extern => first = Some(Kind::Extern),
+            Word::Const => first = Some(Kind::Const),
+            Word::Static => return Some(Kind::Static),
+            Limit => return Some(LimitItem),
+            Word::Row => return Some(RowItem),
             Impl => return Some(Kind::Impl),
             Trait => return Some(Kind::Trait),
             Struct => return Some(Kind::Struct),
             Enum => return Some(Kind::Enum),
             Effect => return Some(Kind::Effect),
             Handler => return Some(Kind::Handler),
-            _ => return None,
+            _ => return first,
         }
     };
-    None
+    first
 }
 
 // The first expression of form `n`: what it binds the parts of.
@@ -278,6 +295,7 @@ fn a_local_is_taken_from_what_binds_it() with Alloc, Panic {
             Each(n) => (" in ", Some(n)),
             Count(n) => (" from ", Some(n)),
             Given(n, _) => (" given ", Some(n)),
+            Asked(n, _) => (" asked ", Some(n)),
             Nothing => ("?", None),
         };
         out.push_fmt(f"{t.text(SRC, l.at)}/{l.before}{from.0}");

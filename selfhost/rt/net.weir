@@ -3,24 +3,30 @@
 //
 // An op answers as the kernel does: its value, or an errno below 0.
 use std::raw::{ptr_addr};
-use rt::op::{Address, Answer, EAFNOSUPPORT, EAGAIN, EBADF, EINPROGRESS, EINTR, ENOTCONN};
-use rt::op::{ERANGE, Lent, Op, READ_AT, Request, WRITE_AT};
-use rt::sys::{At, halt};
+use rt::op::{Address, Answer, BROADCAST, EAFNOSUPPORT, EAGAIN, EBADF, EINPROGRESS, EINTR, EINVAL};
+use rt::op::{EMSGSIZE, ENETUNREACH, ENOTCONN, EOPNOTSUPP, ETIMEDOUT, INET6, KEEP_ALIVE, Lent, NO_DELAY, Op};
+use rt::op::{READ_AT, RECV, RECV_BUFFER, Request, SEND, SEND_BUFFER, WRITE_AT};
+use rt::sys::{At, bytes_mut, halt};
 
 pub effect Sockets {
     fn recv(fd: i32, into: Lent) -> i64;
     fn send(fd: i32, from: Lent) -> i64;
-    // A TCP socket, as `accept`'s connection is: non-blocking, closed by `exec`.
-    fn socket() -> i64;
+    fn send_to(fd: i32, from: Lent, to: &Address) -> i64;
+    // The datagram's own length; its sender into `from`, none of a socket that is no datagrams'.
+    fn recv_from(fd: i32, into: Lent, from: &mut Address) -> i64;
+    // A socket, as `accept`'s connection is: non-blocking, closed by `exec`.
+    fn socket(family: i32, kind: i32) -> i64;
     fn accept(fd: i32) -> i64;
-    fn connect(fd: i32, to: &[u64; 2]) -> i64;
-    // Binds it even beside connections of an earlier one of the address.
-    fn bind(fd: i32, to: &[u64; 2]) -> i64;
+    fn connect(fd: i32, to: &Address) -> i64;
+    fn bind(fd: i32, to: &Address) -> i64;
+    fn set(fd: i32, level: i32, option: i32, value: i32) -> i64;
+    // What it is set to, no option's being below 0.
+    fn get(fd: i32, level: i32, option: i32) -> i64;
     fn listen(fd: i32, backlog: i32) -> i64;
     fn shutdown(fd: i32, how: i32) -> i64;
     // Takes the error a connection met, 0 for none.
     fn error(fd: i32) -> i64;
-    fn name(fd: i32, peer: Bool, at: &mut [u64; 2]) -> i64;
+    fn name(fd: i32, peer: Bool, at: &mut Address) -> i64;
     // Waits for an event of the two, each a descriptor, below 0 for none, then the events asked for
     // and above them those met: at most `ns`, for ever without. How many met one.
     fn poll(fds: &mut [i32; 4], ns: Option<i64>) -> i64;
@@ -30,6 +36,8 @@ pub effect Sockets {
     // A count that every close of `fd` raises, whichever thread's: a close takes the descriptor out
     // of every kernel queue, so what a queue knows of the number holds while the count stands.
     fn closes(fd: i32) -> u32;
+    // Whether `fd` is a socket of datagrams that `socket` made.
+    fn datagrams(fd: i32) -> Bool;
 }
 
 extern "C" fn errno_at() -> usize link "__errno_location" {
@@ -52,6 +60,24 @@ extern "C" fn c_recv(fd: i32, at: usize, n: usize, flags: i32) -> i64 with {bloc
 
 extern "C" fn c_send(fd: i32, at: usize, n: usize, flags: i32) -> i64 with {block} link "send";
 
+extern "C" fn c_sendto(
+    fd: i32,
+    at: usize,
+    n: usize,
+    flags: i32,
+    to: &[u64; 4],
+    len: u32,
+) -> i64 with {block} link "sendto";
+
+extern "C" fn c_recvfrom(
+    fd: i32,
+    at: usize,
+    n: usize,
+    flags: i32,
+    from: &mut [u64; 4],
+    len: &mut u32,
+) -> i64 with {block} link "recvfrom";
+
 extern "C" fn c_socket(family: i32, kind: i32, protocol: i32) -> i32 with {block} link "socket";
 
 extern "C" fn c_accept(
@@ -61,9 +87,9 @@ extern "C" fn c_accept(
     flags: i32,
 ) -> i32 with {block} link "accept4";
 
-extern "C" fn c_connect(fd: i32, to: &[u64; 2], len: u32) -> i32 with {block} link "connect";
+extern "C" fn c_connect(fd: i32, to: &[u64; 4], len: u32) -> i32 with {block} link "connect";
 
-extern "C" fn c_bind(fd: i32, to: &[u64; 2], len: u32) -> i32 with {block} link "bind";
+extern "C" fn c_bind(fd: i32, to: &[u64; 4], len: u32) -> i32 with {block} link "bind";
 
 extern "C" fn c_listen(fd: i32, backlog: i32) -> i32 with {block} link "listen";
 
@@ -87,13 +113,13 @@ extern "C" fn c_getsockopt(
 
 extern "C" fn c_getsockname(
     fd: i32,
-    at: &mut [u64; 2],
+    at: &mut [u64; 4],
     len: &mut u32,
 ) -> i32 with {block} link "getsockname";
 
 extern "C" fn c_getpeername(
     fd: i32,
-    at: &mut [u64; 2],
+    at: &mut [u64; 4],
     len: &mut u32,
 ) -> i32 with {block} link "getpeername";
 
@@ -108,20 +134,30 @@ extern "C" fn c_lseek(fd: i32, at: i64, from: i32) -> i64 with {block} link "lse
 
 extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
 
-const INET: i32 = 2;
-
-// SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
-const STREAM: i32 = 1;
-
-pub const OURS: i32 = 0o2004000;
-
+// The levels of options, and those set here.
 const SOCKET: i32 = 1;
 
+const TCP: i32 = 6;
+
+const IPV6: i32 = 41;
+
 const REUSEADDR: i32 = 2;
+
+const REUSEPORT: i32 = 15;
+
+const V6ONLY: i32 = 26;
+
+pub const STREAM: i32 = 1;
+
+// SOCK_NONBLOCK and SOCK_CLOEXEC.
+pub const OURS: i32 = 0o2004000;
 
 const ERROR: i32 = 4;
 
 const DONTWAIT: i32 = 0x40;
+
+// MSG_TRUNC: the length of a datagram that does not fit is its own.
+const WHOLE: i32 = 0x20;
 
 pub const NOSIGNAL: i32 = 0x4000;
 
@@ -137,6 +173,10 @@ pub fn timespec(ns: i64) -> [i64; 2] {
 // By the low bits of its number: that two share a count makes a queue ask once more.
 const COUNTS: usize = 1 << 16;
 
+// The descriptors that share theirs with none below them, whose counts are odd while they are sockets of
+// datagrams.
+const COUNTED: i64 = 1 << 16;
+
 static CLOSES: [Atomic<u32>; 65536];
 
 fn count(fd: i32) -> &Atomic<u32> {
@@ -151,18 +191,36 @@ handler CSockets: link shared for Sockets {
     fn send(fd, from) {
         answered(c_send(fd, from.at, from.len, DONTWAIT | NOSIGNAL))
     }
-    fn socket() {
-        answered(i64::from(c_socket(INET, STREAM | OURS, 0)))
+    fn send_to(fd, from, to) {
+        answered(c_sendto(fd, from.at, from.len, DONTWAIT | NOSIGNAL, &to.0, to.len()))
+    }
+    fn recv_from(fd, into, from) {
+        let len = 28u32;
+        answered(c_recvfrom(fd, into.at, into.len, DONTWAIT | WHOLE, &mut from.0, &mut len))
+    }
+    fn socket(family, kind) {
+        let fd = answered(i64::from(c_socket(family, kind | OURS, 0)));
+        if 0 <= fd && i64::from(kind) == DATAGRAMS && fd < COUNTED {
+            count(fd.wrap()).fetch_or(1, AcqRel);
+        };
+        fd
     }
     fn accept(fd) {
         answered(i64::from(c_accept(fd, None, None, OURS)))
     }
     fn connect(fd, to) {
-        answered(i64::from(c_connect(fd, to, 16)))
+        answered(i64::from(c_connect(fd, &to.0, to.len())))
     }
     fn bind(fd, to) {
-        let r = c_setsockopt(fd, SOCKET, REUSEADDR, &1, 4);
-        answered(i64::from(if r < 0 { r } else { c_bind(fd, to, 16) }))
+        answered(i64::from(c_bind(fd, &to.0, to.len())))
+    }
+    fn set(fd, level, option, value) {
+        answered(i64::from(c_setsockopt(fd, level, option, &value, 4)))
+    }
+    fn get(fd, level, option) {
+        let (v, len) = (0i32, 4u32);
+        let r = answered(i64::from(c_getsockopt(fd, level, option, &mut v, &mut len)));
+        if r < 0 { r } else { i64::from(v) }
     }
     fn listen(fd, backlog) {
         answered(i64::from(c_listen(fd, backlog)))
@@ -176,11 +234,11 @@ handler CSockets: link shared for Sockets {
         if r < 0 { r } else { 0 -% i64::from(e) }
     }
     fn name(fd, peer, at) {
-        let len = 16u32;
+        let len = 28u32;
         let r = if peer {
-            c_getpeername(fd, at, &mut len)
+            c_getpeername(fd, &mut at.0, &mut len)
         } else {
-            c_getsockname(fd, at, &mut len)
+            c_getsockname(fd, &mut at.0, &mut len)
         };
         answered(i64::from(r))
     }
@@ -199,11 +257,20 @@ handler CSockets: link shared for Sockets {
     }
     // Counted before it is made: the number may be another's as soon as it is.
     fn close(fd) {
-        count(fd).fetch_add(1, AcqRel);
+        let n = count(fd);
+        // The count is even again.
+        if n.fetch_add(2, AcqRel) & 1 != 0 && i64::from(fd) < COUNTED {
+            n.fetch_sub(1, AcqRel);
+        };
         answered(i64::from(c_close(fd)))
     }
     fn closes(fd) {
         count(fd).load(Acquire)
+    }
+    fn datagrams(fd) {
+        if i64::from(fd) < COUNTED { return count(fd).load(Acquire) & 1 == 1 };
+        let (v, len) = (0i32, 4u32);
+        c_getsockopt(fd, SOCKET, TYPE, &mut v, &mut len) == 0 && i64::from(v) == DATAGRAMS
     }
 }
 
@@ -245,6 +312,13 @@ pub effect FileOps {
     fn end(fd: i32, sync: i32) -> i32;
     // Moves bytes of a READ_AT or WRITE_AT: how many, or an errno below 0.
     fn move_at(op: &Op) -> i64;
+    // 0 for a descriptor of no child's (docs/systems.md §28.1), 1 for a child, 2 for the end of a pipe
+    // of one.
+    fn child(fd: i32) -> i32;
+    // Whether a RECV of the child `fd`, found ready to read, would be answered.
+    fn child_ready(fd: i32) -> Bool;
+    // Moves bytes of a RECV or SEND on one, or answers that it is none, below 0.
+    fn move_child(op: &Op) -> i64;
 }
 
 extern "C" fn c_run(op: &Op, val: &mut i64) -> i32 with {block} link "weir_dev_fs_run";
@@ -252,6 +326,12 @@ extern "C" fn c_run(op: &Op, val: &mut i64) -> i32 with {block} link "weir_dev_f
 extern "C" fn c_end(fd: i32, sync: i32) -> i32 with {block} link "weir_dev_fs_close";
 
 extern "C" fn c_move(op: &Op) -> i64 with {block} link "weir_dev_fs_at";
+
+extern "C" fn c_child(fd: i32) -> i32 with {block} link "weir_dev_child";
+
+extern "C" fn c_child_ready(fd: i32) -> i32 with {block} link "weir_dev_child_ready";
+
+extern "C" fn c_move_child(op: &Op) -> i64 with {block} link "weir_dev_child_io";
 
 handler CFileOps: link shared for FileOps {
     fn run(op, val) {
@@ -263,15 +343,15 @@ handler CFileOps: link shared for FileOps {
     fn move_at(op) {
         c_move(op)
     }
-}
-
-// As C's: -1 for a failure, which errno says.
-export "C" fn weir_dev_close(fd: i32) -> i32 with Sockets {
-    if close(fd) < 0 { -1 } else { 0 }
-}
-
-export "C" fn weir_dev_closes(fd: i32) -> u32 with Sockets {
-    closes(fd)
+    fn child(fd) {
+        c_child(fd)
+    }
+    fn child_ready(fd) {
+        c_child_ready(fd) != 0
+    }
+    fn move_child(op) {
+        c_move_child(op)
+    }
 }
 
 // ── One try ──
@@ -303,14 +383,51 @@ fn interrupted(r: i64) -> Bool {
     r == 0 -% i64::from(EINTR)
 }
 
+fn sent(fd: i32, from: Lent, to: &Address) -> i64 with Sockets {
+    let n = send_to(fd, from, to);
+    // The kernel says of an address of the other family that there is no way there, or that so much has
+    // no room.
+    if n != 0 -% i64::from(ENETUNREACH) && n != 0 -% i64::from(EMSGSIZE) { return n };
+    let own = Address([0; 4]);
+    if name(fd, false, &mut own) == 0 && own.family() != to.family() {
+        0 -% i64::from(EAFNOSUPPORT)
+    } else {
+        n
+    }
+}
+
+fn received(fd: i32, into: Lent, from: usize) -> i64 with Sockets {
+    // A connection's bytes have no sender, and are not to be lost for it.
+    if !datagrams(fd) {
+        let e = get(fd, SOCKET, TYPE);
+        return if e < 0 { e } else { 0 -% i64::from(EINVAL) }
+    };
+    let by = Address([0; 4]);
+    let n = recv_from(fd, into, &mut by);
+    if n < 0 { return n };
+    if by.record(bytes_mut(from, 24)) < 0 { 0 -% i64::from(EINVAL) } else { n }
+}
+
+// A socket of `family`, of IPv6 for IPv6 alone.
+pub fn made(family: i32, kind: i32) -> i64 with Sockets {
+    let s = socket(family, kind);
+    if s < 0 || family != INET6 { return s };
+    let e = set(s.wrap(), IPV6, V6ONLY, 1);
+    if e == 0 { return s };
+    close(s.wrap());
+    e
+}
+
 // Tries `r` once, without waiting. A CONNECT it begins becomes the connection under way. Neither a
 // timer nor a file op is tried.
 pub fn attempt(r: &mut Request) -> Tried with FileOps, Sockets {
     loop {
         let (fd, n, events) = match *r {
-            Recv { fd, into } => (fd, recv(fd, into), IN),
-            Send { fd, from } => (fd, send(fd, from), OUT),
+            Recv { fd, into, until } => (fd, recv_any(fd, into, until), IN),
+            Send { fd, from } => (fd, send_any(fd, from), OUT),
             Accept(fd) => (fd, accept(fd), IN),
+            SendTo { fd, from, to } => (fd, sent(fd, from, &Address::at(to)), OUT),
+            RecvFrom { fd, into, from } => (fd, received(fd, into, from), IN),
             ReadAt { fd, into, at } => (fd, moved(READ_AT, fd, into, at), IN),
             WriteAt { fd, from, at } => (fd, moved(WRITE_AT, fd, from, at), OUT),
             Poll { fd, events } => {
@@ -319,10 +436,11 @@ pub fn attempt(r: &mut Request) -> Tried with FileOps, Sockets {
                 (fd, r, events)
             },
             Connect(to) => {
-                let fd = socket();
+                let to = Address::of(to);
+                let fd = made(to.family(), STREAM);
                 if fd < 0 { return Ended(Answer::of(fd)) };
                 let fd: i32 = fd.wrap();
-                let e = connect(fd, &to.sockaddr());
+                let e = connect(fd, &to);
                 if e == 0 { return Ended(Answer::of(i64::from(fd))) };
                 if interrupted(e) || e == 0 -% i64::from(EINPROGRESS) {
                     *r = Connecting(fd);
@@ -338,34 +456,56 @@ pub fn attempt(r: &mut Request) -> Tried with FileOps, Sockets {
     }
 }
 
-fn moved(code: i64, fd: i32, bytes: Lent, at: i64) -> i64 with FileOps {
-    let op = Op {
-        code,
-        fd: i64::from(fd),
-        buf: bytes.at,
-        len: bytes.len,
-        x: at,
-        y: 0,
-        buf2: 0,
-        len2: 0,
+// The one try more that `r` gets once its deadline is there. A connection begun only now is looked at
+// again: one to this host is made by the time the call returns, which says that it is under way.
+pub fn last(r: &mut Request) -> Answer with FileOps, Sockets {
+    let fresh = r is Connect(_);
+    let t = attempt(r);
+    if fresh && !(t is Ended(_)) { t = attempt(r) };
+    if let Ended(a) = t { return a };
+    if let Some(fd) = r.owned() {
+        close(fd);
     };
-    move_at(&op)
+    Answer::failed(ETIMEDOUT)
+}
+
+// A child's descriptor is no socket, which the kernel says.
+pub fn recv_any(fd: i32, into: Lent, until: i64) -> i64 with FileOps, Sockets {
+    let r = recv(fd, into);
+    if r == NOT_A_SOCKET { move_child(&op_of(RECV, fd, into, until)) } else { r }
+}
+
+pub fn send_any(fd: i32, from: Lent) -> i64 with FileOps, Sockets {
+    let r = send(fd, from);
+    if r == NOT_A_SOCKET { move_child(&op_of(SEND, fd, from, 0)) } else { r }
+}
+
+pub const NOT_A_SOCKET: i64 = -88;
+
+fn moved(code: i64, fd: i32, bytes: Lent, at: i64) -> i64 with FileOps {
+    move_at(&op_of(code, fd, bytes, at))
+}
+
+fn op_of(code: i64, fd: i32, bytes: Lent, at: i64) -> Op {
+    Op { code, fd: i64::from(fd), buf: bytes.at, len: bytes.len, x: at, y: 0, buf2: 0, len2: 0 }
 }
 
 // Which of `events` `fd` has now.
-fn polled(fd: i32, events: u32) -> i64 with Sockets {
+fn polled(fd: i32, events: u32) -> i64 with FileOps, Sockets {
     let fds = [fd, events.wrap(), -1, 0];
     let n = poll(&mut fds, Some(0));
     if n <= 0 { return n };
     let met = fds[1].wrap::<u32>() >> 16;
-    if met & NVAL != 0 { 0 -% i64::from(EBADF) } else { i64::from(met) }
+    if met & NVAL != 0 { return 0 -% i64::from(EBADF) };
+    if met & IN != 0 && child(fd) != 0 && !child_ready(fd) { return 0 };
+    i64::from(met)
 }
 
 // How the connection on `fd` stands, which a wait said to look at.
 fn connected(fd: i32) -> Tried with Sockets {
     let e = error(fd);
     if e == 0 {
-        e = name(fd, true, &mut [0; 2]);
+        e = name(fd, true, &mut Address([0; 4]));
         if e == 0 -% i64::from(ENOTCONN) { return Waits { fd, events: OUT } }
     };
     if e < 0 {
@@ -375,16 +515,84 @@ fn connected(fd: i32) -> Tried with Sockets {
     Ended(Answer::of(i64::from(fd)))
 }
 
+// The kernel's names of the options, by theirs here.
+const NAMES: [(i32, i32); 6] = [
+    (0, 0),
+    (TCP, 1),
+    (SOCKET, 9),
+    (SOCKET, 8),
+    (SOCKET, 7),
+    (SOCKET, 6),
+];
+
+// SO_TYPE, and what it says of a socket of datagrams.
+const TYPE: i32 = 3;
+
+const DATAGRAMS: i64 = 2;
+
+const KEEP_IDLE: i32 = 4;
+
+// 0, or an errno below it where `fd` has no such option: one of datagrams, or a stream's.
+fn has(fd: i32, option: i32) -> i64 with Sockets {
+    let kind = get(fd, SOCKET, TYPE);
+    if kind < 0 { return kind };
+    let option = i64::from(option);
+    let has = if kind == DATAGRAMS { RECV_BUFFER <= option } else { option <= SEND_BUFFER };
+    if has { 0 } else { 0 -% i64::from(EOPNOTSUPP) }
+}
+
+fn set_option(fd: i32, option: i32, value: i32) -> i64 with Sockets {
+    let e = has(fd, option);
+    if e < 0 { return e };
+    let (level, name) = NAMES[option.wrap::<usize>() % 6];
+    if i64::from(option) != KEEP_ALIVE { return set(fd, level, name, value) };
+    let e = set(fd, level, name, if value == 0 { 0 } else { 1 });
+    if e < 0 || value == 0 { e } else { set(fd, TCP, KEEP_IDLE, value) }
+}
+
+fn option_of(fd: i32, option: i32) -> i64 with Sockets {
+    let e = has(fd, option);
+    if e < 0 { return e };
+    let (level, name) = NAMES[option.wrap::<usize>() % 6];
+    let v = get(fd, level, name);
+    match i64::from(option) {
+        KEEP_ALIVE if 0 < v => get(fd, TCP, KEEP_IDLE),
+        // The kernel keeps twice what it was asked for, half of it for its own records.
+        RECV_BUFFER | SEND_BUFFER if 0 < v => v / 2,
+        NO_DELAY | BROADCAST if 0 < v => 1,
+        _ => v,
+    }
+}
+
 // An op that never waits.
 pub fn at_once(r: &Request) -> Answer with FileOps, Sockets {
     match *r {
         Close { fd, sync } => Answer::failed(end(fd, if sync { 1 } else { 0 })),
+        // The kernel would refuse a socket of datagrams and stop its reads all the same.
+        Shutdown { fd, .. } if get(fd, SOCKET, TYPE) == DATAGRAMS => Answer::failed(ENOTCONN),
         Shutdown { fd, how } => Answer::of(shutdown(fd, how)),
-        Listen { on, backlog } => {
-            let s = socket();
+        Bind { on, shared } => {
+            let on = Address::of(on);
+            let s = made(on.family(), DATAGRAMS.wrap());
             if s < 0 { return Answer::of(s) };
             let fd: i32 = s.wrap();
-            let e = bind(fd, &on.sockaddr());
+            let e = if shared { set(fd, SOCKET, REUSEPORT, 1) } else { 0 };
+            if e == 0 { e = bind(fd, &on) };
+            if e < 0 {
+                Sockets.close(fd);
+                return Answer::of(e)
+            };
+            Answer::of(s)
+        },
+        Listen { on, backlog, shared } => {
+            let on = Address::of(on);
+            let s = made(on.family(), STREAM);
+            if s < 0 { return Answer::of(s) };
+            let fd: i32 = s.wrap();
+            // Even beside connections of an earlier one of the address.
+            let e = set(fd, SOCKET, REUSEADDR, 1);
+            if e == 0 && shared { e = set(fd, SOCKET, REUSEPORT, 1) };
+            if e == 0 { e = bind(fd, &on) };
             if e == 0 { e = listen(fd, backlog) };
             if e < 0 {
                 Sockets.close(fd);
@@ -392,15 +600,12 @@ pub fn at_once(r: &Request) -> Answer with FileOps, Sockets {
             };
             Answer::of(s)
         },
+        SetOption { fd, option, value } => Answer::of(set_option(fd, option, value)),
+        GetOption { fd, option } => Answer::of(option_of(fd, option)),
         Name { fd, peer, into } => {
-            let a = [0u64; 2];
+            let a = Address([0; 4]);
             let e = name(fd, peer, &mut a);
-            if e < 0 { return Answer::of(e) };
-            let Some(a) = Address::of_sockaddr(a) else { return Answer::failed(EAFNOSUPPORT) };
-            if into.len < 8 { return Answer::failed(ERANGE) };
-            let out: At<[u8; 8]> = At(into.at);
-            *out.get() = a.record();
-            Answer::of(8)
+            Answer::of(if e < 0 { e } else { a.record(bytes_mut(into.at, into.len)) })
         },
         _ => halt("an op that waits was taken for one that does not"),
     }

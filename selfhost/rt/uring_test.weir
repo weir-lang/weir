@@ -1,11 +1,12 @@
 // The io_uring rings against a kernel that is the test's: one that takes ops when it likes, ends
-// them in any order, has little room for results and is interrupted.
+// them in any order, by their deadlines too, has little room for results and is interrupted.
 use std::buf::{Buf};
-use std::rand::{Random, Xoshiro, XoshiroRandom, below, coin, next_u64};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below, coin};
 use std::test::{assert, assert_eq, assert_ok};
+use rt::futex::{Futex};
 use rt::net::{FileOps, Sockets};
 use rt::op::{Address, Answer, Completion, EAGAIN, EBUSY, ECANCELED, ECONNREFUSED, EINTR, ETIME};
-use rt::op::{Flight, Landed, Lent, Request};
+use rt::op::{ENOTCONN, ETIMEDOUT, Flight, Landed, Lent, Request};
 use rt::pile::{Pile, address};
 use rt::sys::{At};
 use rt::uring::{Uring, open};
@@ -36,18 +37,31 @@ const TAKEN: usize = 1024;
 
 const BELL: i32 = 4;
 
-// An op the kernel took: its code, its descriptor and its key.
+// The key of a linked deadline.
+const LINK: u64 = 1 << 63 | 4;
+
+// An op the kernel took: its code, its descriptor, its key and whether a deadline is linked to it.
 struct Taken: forget copy {
     code: u8,
     fd: i32,
     key: u64,
+    timed: Bool = false,
+}
+
+// How the kernel ends an op.
+enum Ends: forget copy {
+    Done,
+    Cancelled,
+    Late,
 }
 
 // What an op of the test's asks for, as the kernel finds it, and what it is to be answered.
 struct Asked: forget copy {
     code: u8,
     // The address, or the time.
-    aside: [u64; 2],
+    aside: [u64; 4],
+    // Its deadline.
+    until: i64,
     answer: Option<Answer>,
 }
 
@@ -56,6 +70,8 @@ struct Kernel {
     taken: Buf<Taken>,
     // Results its ring has no room for.
     late: Buf<(u64, i32)>,
+    // Whether the next op belongs to the last one.
+    linked: Bool,
     asked: Buf<Asked>,
 }
 
@@ -66,6 +82,8 @@ const TIMEOUT: u8 = 11;
 const ACCEPT: u8 = 13;
 
 const CANCEL: u8 = 14;
+
+const LINK_TIMEOUT: u8 = 15;
 
 const CONNECT: u8 = 16;
 
@@ -94,9 +112,10 @@ impl Kernel {
     }
 
     // Ends one op it took, the `i`th.
-    fn end(&mut self, i: usize, cancelled: Bool) with Alloc, Panic, Random {
-        let Taken { code, fd, key } = self.taken.swap_remove(i);
-        let r = if cancelled {
+    fn end(&mut self, i: usize, how: Ends) with Alloc, Panic, Random {
+        let Taken { code, fd, key, timed } = self.taken.swap_remove(i);
+        if timed { self.post(LINK, 0 - if how is Late { ETIME } else { ECANCELED }) };
+        let r = if !(how is Done) {
             0 - ECANCELED
         } else {
             match code {
@@ -110,8 +129,11 @@ impl Kernel {
             assert(a.answer.is_none(), "an op ends once");
             a.answer = Some(
                 Answer::of(match code {
-                    TIMEOUT if !cancelled => 0,
+                    _ if how is Late => 0 - i64::from(ETIMEDOUT),
+                    TIMEOUT if how is Done => 0,
                     CONNECT if r == 0 => i64::from(fd),
+                    // The peer's end of its sending is no event a poll was asked for.
+                    POLL if 0 <= r => i64::from(r & 0b11001),
                     _ => i64::from(r),
                 }),
             )
@@ -126,17 +148,29 @@ impl Kernel {
         let (code, fd) = (first.wrap::<u8>(), (first >> 32).wrap::<i32>());
         if code == CANCEL {
             let i = self.taken.iter().position(|t| t.key == lent);
-            if let Some(i) = i { self.end(i, true) };
+            if let Some(i) = i { self.end(i, Cancelled) };
             return self.post(key, if i.is_some() { 0 } else { 0 - 2 })
         };
+        if code == LINK_TIMEOUT {
+            let op = self.taken.last_mut().expect("an op it is linked to");
+            assert(self.linked, "a deadline follows its op");
+            op.timed = true;
+            self.linked = false;
+            let until = self.asked[op.key.wrap::<usize>()].until;
+            let aside: At<[u64; 2]> = At(lent.wrap());
+            let [x, y] = *aside.get();
+            return assert_eq(x.wrap::<i64>() * 1_000_000_000 + y.wrap::<i64>(), until)
+        };
+        assert(!self.linked, "an op's deadline follows it");
+        self.linked = (first >> 8).wrap::<u8>() == 4;
         self.taken.push(Taken { code, fd, key });
         if key >> 63 != 0 { return };
         let a = self.asked[key.wrap::<usize>()];
         assert_eq(code, a.code);
         if code is TIMEOUT | CONNECT {
-            let aside: At<[u64; 2]> = At(lent.wrap());
-            let [x, y] = *aside.get();
-            assert_eq((x, y), (a.aside[0], a.aside[1]))
+            let aside: At<[u64; 4]> = At(lent.wrap());
+            let [x, y, z, w] = *aside.get();
+            assert_eq((x, y, z, w), (a.aside[0], a.aside[1], a.aside[2], a.aside[3]))
         }
     }
 }
@@ -176,7 +210,10 @@ handler Drives(mut k: &mut Kernel) for Uring with Alloc, Panic, Random {
         assert(ops <= there, "no more ops than were pushed");
         // Fewer than it was given, now and then.
         let n = if 1 < ops && below(4) == 0 { ops / 2 } else { ops };
-        for _ in 0..n {
+        let taken = 0u32;
+        while taken < n || self.k.linked {
+            assert(taken < ops, "an op and its deadline come in one call");
+            taken += 1;
             let number: At<u32> = At(self.k.at +% NUMBERS +% usize::from(head % OPS) *% 4);
             self.k.take(self.k.at +% TAKEN +% usize::from(*number.get()) *% 64);
             head +%= 1;
@@ -187,31 +224,47 @@ handler Drives(mut k: &mut Kernel) for Uring with Alloc, Panic, Random {
         if done < least && more == 0 { more = 1 };
         for _ in 0..more {
             let Some(i) = std::rand::index(self.k.taken.len()) else { break };
-            self.k.end(i, false)
+            let late = self.k.taken[i].timed && below(3) == 0;
+            self.k.end(i, if late { Late } else { Done })
         };
-        i64::from(n)
+        i64::from(taken)
     }
 }
 
-// Sockets by number: which are open.
+// Sockets by number: which are open. None has anything by a deadline.
 handler Wire(open: &Atomic<i64>, made: &Atomic<i64>) for Sockets {
     fn recv(_fd, _into) {
-        0
+        0 -% i64::from(EAGAIN)
     }
     fn send(_fd, _from) {
-        0
+        0 -% i64::from(EAGAIN)
     }
-    fn socket() {
+    fn send_to(_fd, _from, _to) {
+        0 -% i64::from(EAGAIN)
+    }
+    fn recv_from(_fd, _into, _from) {
+        0 -% i64::from(EAGAIN)
+    }
+    fn datagrams(_fd) {
+        false
+    }
+    fn socket(_family, _kind) {
         self.open.fetch_add(1, SeqCst);
         self.made.fetch_add(1, SeqCst) +% 100
     }
     fn accept(_fd) {
-        0
+        0 -% i64::from(EAGAIN)
     }
     fn connect(_fd, _to) {
         0
     }
     fn bind(_fd, _to) {
+        0
+    }
+    fn set(_fd, _level, _option, _value) {
+        0
+    }
+    fn get(_fd, _level, _option) {
         0
     }
     fn listen(_fd, _backlog) {
@@ -224,7 +277,7 @@ handler Wire(open: &Atomic<i64>, made: &Atomic<i64>) for Sockets {
         0
     }
     fn name(_fd, _peer, _at) {
-        0
+        0 -% i64::from(ENOTCONN)
     }
     fn poll(_fds, _ns) {
         0
@@ -241,6 +294,15 @@ handler Wire(open: &Atomic<i64>, made: &Atomic<i64>) for Sockets {
     }
 }
 
+// Only a child's op asks for the time.
+handler Still for Futex {
+    fn wait(_w, _was, _until) {}
+    fn wake(_w, _most) {}
+    fn now() {
+        0
+    }
+}
+
 handler NoFiles for FileOps {
     fn run(_op, _val) {
         0
@@ -251,26 +313,42 @@ handler NoFiles for FileOps {
     fn move_at(_op) {
         0
     }
+    fn child(_fd) {
+        0
+    }
+    fn child_ready(_fd) {
+        true
+    }
+    fn move_child(_op) {
+        0
+    }
 }
 
-// Any op, how the kernel is to find it and what it finds beside it.
-fn drawn(key: u64) -> (Request, u8, [u64; 2]) with Random, Panic {
+// Any op, how the kernel is to find it and what it finds beside it. `to` keeps the address of a
+// connect.
+fn drawn(key: u64, to: &mut Buf<u8>) -> (Request, u8, [u64; 4]) with Alloc, Random, Panic {
     let lent = Lent { at: 0, len: 8 };
     match below(6) {
-        0 => (Recv { fd: 7, into: lent }, RECV, [0; 2]),
-        1 => (Send { fd: 7, from: lent }, SEND, [0; 2]),
-        2 => (Accept(7), ACCEPT, [0; 2]),
-        3 => (Poll { fd: 7, events: 1 }, POLL, [0; 2]),
+        0 => (Recv { fd: 7, into: lent, until: i64::MAX }, RECV, [0; 4]),
+        1 => (Send { fd: 7, from: lent }, SEND, [0; 4]),
+        2 => (Accept(7), ACCEPT, [0; 4]),
+        3 => (Poll { fd: 7, events: 1 }, POLL, [0; 4]),
         4 => {
             let ns = (key.wrap::<i64>() + 1) * 700_000_000;
             (Timer(ns), TIMEOUT, [
                 u64::try_from(ns / 1_000_000_000) ?? 0,
                 u64::try_from(ns % 1_000_000_000) ?? 0,
+                0,
+                0,
             ])
         },
         _ => {
-            let a = [2 | (key % 60000 + 1) << 16 | key << 32, 0];
-            (Connect(Address::of_sockaddr(a).expect("an address")), CONNECT, a)
+            to.resize(24, 0);
+            store_le(to, 2, (key % 60000 + 1).wrap::<u16>());
+            store_le(to, 4, key);
+            to[0] = if coin() { 4 } else { 6 };
+            let a = Address::read(to).ok() ?? Panic.panic("an address");
+            (Connect(Lent { at: address(to), len: 24 }), CONNECT, a.0)
         },
     }
 }
@@ -282,31 +360,43 @@ fn every_op_is_answered_once_with_its_own_result() with Alloc {alloc: tail}, Pan
     let memory: Buf<u8> = Buf::new();
     memory.resize(ROOM + 16, 0);
     let at = address(&memory).next_multiple_of(16);
-    let k = Kernel { at, taken: Buf::new(), late: Buf::new(), asked: Buf::new() };
+    let k = Kernel { at, taken: Buf::new(), late: Buf::new(), linked: false, asked: Buf::new() };
     let (left, made) = (atomic(0i64), atomic(0i64));
     let landed = Landed::new();
     let got: Buf<Completion> = Buf::new();
-    let requests: Buf<Request> = Buf::new();
+    let requests: Buf<(Request, i64)> = Buf::new();
+    // Those whose cancel was asked for.
+    let stopped: Buf<Bool> = Buf::new();
+    let tos: Buf<Buf<u8>> = Buf::new();
     for key in 0..4000 {
-        let (r, code, aside) = drawn(key);
-        requests.push(r);
-        k.asked.push(Asked { code, aside, answer: None })
+        tos.push(Buf::new());
+        let (r, code, aside) = drawn(key, &mut tos[key.wrap::<usize>()]);
+        // A timer has none.
+        let until = if code == TIMEOUT || coin() { i64::MAX } else { (Random.next() >> 24).wrap() };
+        requests.push((r, until));
+        k.asked.push(Asked { code, aside, until, answer: None })
     };
     {
         with Pile(at + ROOM / 2, ROOM / 2, atomic(0));
         with Wire(&left, &made);
         with NoFiles;
+        with Still;
         with Drives(&mut k);
         let ring = assert_ok(open(BELL, at + ROOM / 4));
         let key = 0u64;
         while got.len() < requests.len() {
             for _ in 0..below(20) {
-                let Some(&r) = requests[..].get(key.wrap::<usize>()) else { break };
-                ring.submit(Flight::new(key, r), &mut landed);
+                let Some(&(r, until)) = requests.get(key.wrap::<usize>()) else { break };
+                ring.submit(Flight::new(key, r), until, &mut landed);
                 key += 1;
-                if below(6) == 0 { ring.cancel(next_u64() % key, &mut landed) }
+                stopped.push(false);
+                if below(6) == 0 {
+                    let of = Random.next() % key;
+                    stopped[of.wrap::<usize>()] = true;
+                    ring.cancel(of, &mut landed)
+                }
             };
-            ring.begin((if coin() { 0 } else { next_u64() >> 24 }).wrap::<i64>(), &mut landed);
+            ring.begin((if coin() { 0 } else { Random.next() >> 24 }).wrap::<i64>(), &mut landed);
             ring.turn(coin(), &mut landed);
             while let Some(c) = landed.next() { got.push(c) }
         };
@@ -324,8 +414,15 @@ fn every_op_is_answered_once_with_its_own_result() with Alloc {alloc: tail}, Pan
     for c in &got {
         let its = false;
         for a in &k.asked, key in 0u64.. {
-            if *c != Completion::new(key, a.answer.expect("an end")) { continue };
-            let i = key.wrap::<usize>();
+            let (i, its_own) = (key.wrap::<usize>(), Completion::new(
+                key,
+                a.answer.expect("an end"),
+            ));
+            // A cancel asked for before the deadline's end was told of is that end.
+            let cut = stopped[i]
+                && its_own == Completion::new(key, Answer::failed(ETIMEDOUT))
+                && *c == Completion::new(key, Answer::failed(ECANCELED));
+            if !cut && *c != its_own { continue };
             assert(!seen[i], "an op is answered once");
             seen[i] = true;
             its = true;

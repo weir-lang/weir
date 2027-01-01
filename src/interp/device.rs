@@ -2,16 +2,13 @@
 //! their completion order, cancel race, faults and short counts.
 
 use super::desc::{
-    Conn, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, EINVAL, ENOTCONN, ENOTSOCK, EPIPE, LOOPBACK,
-    Listener, Shut, Side, SockAddr,
+    Ask, Conn, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, EINVAL, ENOTCONN, ENOTSOCK, EPIPE,
+    ETIMEDOUT, Fate, Listener, Shut, Side, SockAddr, Udp, option_ok, poll_mask_ok, polled,
+    resolved,
 };
 use super::explain::How;
 use super::files::ERANGE;
 use super::*;
-
-/// The poll events `op_poll` may ask for: `POLLIN` and `POLLOUT`. A mask asking for none of
-/// them or for any other bit is `EINVAL` (decision 560).
-const POLL_EVENTS: i64 = 0x1 | 0x4;
 
 /// What a turn of the device (`M::device_turn`) moves its clock on by, in nanoseconds: a
 /// microsecond for each task that put itself back (`TURN_YIELDS`), more than one takes on a
@@ -26,6 +23,32 @@ pub(super) enum SysCall<'p> {
     Run,
     Try,
     In(&'p Expr),
+}
+
+/// A `sys_run` of `op` on `vals`, or a `sys_run_in` in `table`, written as `call`. One that blocks
+/// waits as this: its operands are evaluated once, as a real call's are.
+#[derive(Clone)]
+pub(super) struct Blocked<'p> {
+    pub(super) call: &'p Expr,
+    op: DeviceOp,
+    vals: Vec<Value<'p>>,
+    table: Option<Id>,
+}
+
+impl<'p> Blocked<'p> {
+    pub(super) fn new(
+        call: &'p Expr,
+        op: DeviceOp,
+        vals: Vec<Value<'p>>,
+        table: Option<Id>,
+    ) -> Self {
+        Blocked {
+            call,
+            op,
+            vals,
+            table,
+        }
+    }
 }
 
 /// How many of the bytes a byte op could move it moves.
@@ -51,7 +74,7 @@ fn short_of(full: usize, r: i64) -> usize {
 }
 
 /// The offset operand of a file op: a `usize`, never negative.
-fn file_off(v: &Value<'_>) -> R<usize> {
+pub(super) fn file_off(v: &Value<'_>) -> R<usize> {
     usize::try_from(bytes::int_arg(v)?).or_else(|_| ill("a device offset is negative"))
 }
 
@@ -118,16 +141,19 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         // No request reaches a wait a `shield` covers: it takes no A edge.
         let once = self.conts[k].once && !self.shielded(k);
         self.label_in(t, k);
+        let ask = self.ask(op, &vals)?;
         let due = match (op.kind(), vals.first()) {
             (DeviceKind::Timer | DeviceKind::Parked, Some(&Value::Int(d))) => {
                 Some(self.deadline(d))
             }
             _ => None,
         };
+        self.tables.parts_mut(t).timed = None;
         self.tables.parts_mut(t).inflight.get_mut().push(InFlight {
             slot: i,
             k,
             op,
+            ask,
             args: vals,
             strand,
             once,
@@ -139,6 +165,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         // of one in flight before it (R-Device clause 15).
         if self.cancelled_task(t, k) {
             self.tables.parts_mut(t).request_cancel(|e| e.k == k);
+            // Which wins over a sleep, and over a timed park no wake reached, whenever the device
+            // would complete them: they end here, and no `slot_reap` is needed for it.
+            let idle = op == DeviceOp::Timeout || matches!(now, SlotState::Timed(_));
+            if idle && once && !loopback {
+                let j = self.tables[t].view().inflight.get().len() - 1;
+                self.complete_inflight(t, j, Finish::Device)?;
+            }
         }
         self.yield_point(Mode::Ret(Value::Unit))
     }
@@ -172,8 +205,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// Whether in-flight entry `e` of table `t` completes now, with the deadline that orders it
     /// (`deadline_of`): an enabled op, or a `once` op whose cancel was requested, which completes
     /// at once with no value (its continuation is cancelled), so a reaper parked on it is woken
-    /// by the cancel. A timer completes only once no sleeper's deadline, the earliest `wake`,
-    /// comes before its own, so sleepers and timers fall due in one order (decision 11797).
+    /// by the cancel. A timer, and a wait at its deadline, completes only once no sleeper's
+    /// deadline, the earliest `wake`, comes before its own, so sleepers and timers fall due in one
+    /// order (decision 11797).
     pub(super) fn ready_at(
         &self,
         t: Id,
@@ -181,24 +215,102 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         wake: Option<i64>,
     ) -> Option<Option<i64>> {
         let due = self.deadline_of(t, e);
-        let enabled = self.enabled_on(e.op, self.fd_arg(&e.args))
-            && due.is_none_or(|d| wake.is_none_or(|w| d <= w));
-        ((e.once && e.cancel) || enabled).then_some(due)
+        let ends = match due {
+            Some(d) => wake.is_none_or(|w| d <= w),
+            None => self.enabled_on(e.ask),
+        };
+        (self.asked(t, e) || ends).then_some(due)
     }
 
-    /// The deadline that orders in-flight entry `e` of table `t` (§4 *Device clock*): its
-    /// timer's, or `None` for an entry due now (no timer, or a timed park a wake completed, which
-    /// leaves the clock unmoved, R-Device clause 6).
+    /// Whether a cancel of in-flight entry `e` of table `t` was requested, and no wake of a timed
+    /// park took it away (R-Device clause 6): a timed park's request is its key's state.
+    fn asked(&self, t: Id, e: &InFlight<'p>) -> bool {
+        e.once
+            && match e.op.kind() {
+                DeviceKind::Parked => {
+                    matches!(
+                        self.tables[t].view().slots[e.slot].state,
+                        SlotState::Stopping(_)
+                    )
+                }
+                DeviceKind::Socket
+                | DeviceKind::Wait
+                | DeviceKind::Timer
+                | DeviceKind::FileAccess
+                | DeviceKind::Prompt
+                | DeviceKind::AtCall => e.cancel,
+            }
+    }
+
+    /// The deadline that orders in-flight entry `e` of table `t` (§4 *Device clock*): its timer's,
+    /// or that of a wait for what is not there yet; `None` for an entry due now (no timer, or a
+    /// timed park a wake completed, which leaves the clock unmoved, R-Device clause 6; a wait whose
+    /// op is enabled or its cancel requested) and for one that no time completes (a wait with no
+    /// deadline, or on the simulated network, whose time is the program's, clause 11). A simulated
+    /// child does what it does next at an instant of its own, whichever device its wait is on.
+    /// A timer whose cancel was requested ends by it, now, so no later timer goes before it and
+    /// moves the clock.
     fn deadline_of(&self, t: Id, e: &InFlight<'p>) -> Option<i64> {
-        let woken = matches!(e.op.kind(), DeviceKind::Parked)
-            && matches!(self.tables[t].view().slots[e.slot].state, SlotState::Woken);
-        e.due.filter(|_| !woken)
+        let due = match e.due {
+            Some(d) if self.asked(t, e) => Some(d.min(self.device_clock[0])),
+            due => due,
+        };
+        match e.op.kind() {
+            DeviceKind::Parked => {
+                let slot = &self.tables[t].view().slots[e.slot];
+                due.filter(|_| !matches!(slot.state, SlotState::Woken))
+            }
+            DeviceKind::Socket | DeviceKind::Wait => {
+                if (e.once && e.cancel) || self.enabled_on(e.ask) {
+                    None
+                } else if e.loopback {
+                    self.comes(e.ask)
+                } else {
+                    self.ends_at(e.ask)
+                }
+            }
+            DeviceKind::Timer
+            | DeviceKind::FileAccess
+            | DeviceKind::Prompt
+            | DeviceKind::AtCall => due,
+        }
     }
 
-    /// The timer in flight in any table with the earliest deadline (`deadline_of`): the
-    /// deadline, the table and the entry's index, the oldest table and entry among equals. A
-    /// `Loopback` timer is not one: it completes only when the program reaps it (R-Device
-    /// clause 11).
+    /// The `Loopback` waits in flight of table `t` that have a deadline, enabled or not, in
+    /// submission order: what `slot_timed` counts and `slot_until_at` and `slot_end_at` index.
+    pub(super) fn timed_loopback(&self, t: Id) -> Vec<usize> {
+        let inflight = self.tables[t].view().inflight.get();
+        (inflight.iter().enumerate())
+            .filter(|(_, e)| e.loopback && e.ask.until.is_some())
+            .map(|(j, _)| j)
+            .collect()
+    }
+
+    /// `slot_until_at[lb](self.s, i)` of in-flight entry `j`: its deadline as its op was given it.
+    pub(super) fn loopback_until(&self, t: Id, j: usize) -> Value<'p> {
+        let e = &self.tables[t].view().inflight.get()[j];
+        e.args.last().expect("a wait has a deadline").clone()
+    }
+
+    /// The `n`th of `timed_loopback`. A world asks for each in turn, so the place of the last is
+    /// kept (`TableParts::timed`), and all of them cost one walk.
+    pub(super) fn nth_timed(&mut self, t: Id, n: usize) -> Option<usize> {
+        let view = self.tables[t].view();
+        let (mut i, from) = view.timed.filter(|&(i, _)| i <= n).unwrap_or((0, 0));
+        let j = (view.inflight.get().iter().enumerate().skip(from))
+            .filter(|(_, e)| e.loopback && e.ask.until.is_some())
+            .find_map(|(j, _)| {
+                i += 1;
+                (i > n).then_some(j)
+            })?;
+        self.tables.parts_mut(t).timed = Some((n, j));
+        Some(j)
+    }
+
+    /// The timer in flight, or wait with a deadline, in any table with the earliest deadline
+    /// (`deadline_of`): the deadline, the table and the entry's index, the oldest table and entry
+    /// among equals. A `Loopback` timer is not one: it completes only when the program reaps it
+    /// (R-Device clause 11).
     fn first_timer(&self) -> Option<(i64, Id, usize)> {
         let mut first: Option<(i64, Id, usize)> = None;
         for t in 0..self.tables.len() {
@@ -233,20 +345,26 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `slot_bytes_at[lb](self.s, i)` (R-Device clause 12) of in-flight entry `j`: -1 when its op
     /// is no socket op or wait (R-Device clause 9; a file op's faults are a disk's, clause 13);
-    /// else the bytes a `recv` or `send` would move whole now, 0 for any other op or one that
-    /// would fail first.
+    /// -2 for an `op_send_to`, whose datagram goes whole; -3 for an `op_recv_from` or a poll that only
+    /// a datagram held back (`Fate::Held`) answers; else the bytes a `recv` or `send` would
+    /// move whole now, 0 for any other op or one that would fail first.
     pub(super) fn loopback_bytes(&self, t: Id, j: usize) -> R<i64> {
         let e = &self.tables[t].view().inflight.get()[j];
-        if !matches!(e.op.kind(), DeviceKind::Socket | DeviceKind::Wait) {
-            return Ok(-1);
+        match e.op {
+            // A datagram goes whole, and a world misplaces it instead (`Fate`).
+            DeviceOp::SendTo => return Ok(-2),
+            DeviceOp::RecvFrom | DeviceOp::Poll if self.only_held(e.ask) => return Ok(-3),
+            DeviceOp::RecvFrom => return Ok(-1),
+            _ if !matches!(e.op.kind(), DeviceKind::Socket | DeviceKind::Wait) => return Ok(-1),
+            _ => {}
         }
         let conn = |v: &Value<'p>| self.fd_of(v).ok().and_then(|c| self.conn(c));
         let full = match (e.op, e.args.as_slice()) {
-            (DeviceOp::Recv, [fd, buf]) => match conn(fd) {
+            (DeviceOp::Recv, [fd, buf, _]) => match conn(fd) {
                 Some(cn) => cn.unread().min(self.span_arg(buf)?.3),
                 None => 0,
             },
-            (DeviceOp::Send, [fd, buf]) => match conn(fd) {
+            (DeviceOp::Send, [fd, buf, _]) => match conn(fd) {
                 Some(cn) if cn.sends() => self.span_arg(buf)?.3,
                 _ => 0,
             },
@@ -257,32 +375,46 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `slot_label_at[lb](self.s, i, peer)` (R-Device clause 14) of in-flight entry `j`: its own
     /// label, or with `peer` the label of the descriptor its op reaches: a connected socket's
-    /// peer for a `recv`, `send` or `poll`, the listener a `connect`'s address names; -1 for any
+    /// peer for a `recv`, `send` or `poll`, the socket a `connect`'s or `send_to`'s address names; -1 for any
     /// other op, a socket whose peer closed, or a `connect` no listener serves.
-    pub(super) fn loopback_label(&self, t: Id, j: usize, peer: bool) -> i64 {
+    pub(super) fn loopback_label(&mut self, t: Id, j: usize, peer: bool) -> R<i64> {
         let e = &self.tables[t].view().inflight.get()[j];
         if !peer {
-            return self.conts[e.k].label;
+            return Ok(self.conts[e.k].label);
         }
+        let to = match (
+            e.op,
+            e.args.get(if e.op == DeviceOp::SendTo { 2 } else { 0 }),
+        ) {
+            (DeviceOp::Connect | DeviceOp::SendTo, Some(addr)) => {
+                let addr = addr.clone();
+                SockAddr::of(&self.path_arg(&addr)?).ok()
+            }
+            _ => None,
+        };
+        let e = &self.tables[t].view().inflight.get()[j];
         // A peer that closed is a closed descriptor (`close_fd`, which set `peer_closed`): -1.
         let at = |f: usize| match &self.fds[f] {
             Desc::Listener(l) => l.label,
             Desc::Conn(cn) => cn.label,
+            Desc::Udp(u) => u.label,
             _ => -1,
         };
-        match (e.op, e.args.as_slice()) {
-            (DeviceOp::Recv | DeviceOp::Send | DeviceOp::Poll, [fd, _]) => {
+        Ok(match (e.op, e.args.as_slice()) {
+            (DeviceOp::Recv | DeviceOp::Send | DeviceOp::Poll, [fd, _, _]) => {
                 match self.fd_of(fd).ok().and_then(|c| self.conn(c)) {
                     Some(cn) => at(cn.peer),
                     None => -1,
                 }
             }
-            (DeviceOp::Connect, [ip, port]) => SockAddr::of(ip, port)
-                .ok()
-                .and_then(|to| self.listener_serving(to))
-                .map_or(-1, |(l, _)| at(l)),
+            (DeviceOp::SendTo, _) => {
+                (to.and_then(|to| self.udp_serving(to.reached()))).map_or(-1, at)
+            }
+            (DeviceOp::Connect, _) => {
+                (to.and_then(|to| self.listener_serving(to.reached()))).map_or(-1, |(l, _)| at(l))
+            }
             _ => -1,
-        }
+        })
     }
 
     /// `slot_reap` (R-Device): the device completes one in-flight op that `enabled_on` admits,
@@ -294,7 +426,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if self.tables[t].view().inflight.get().is_empty() {
             return Ok(Some(Value::Int(0)));
         }
-        let ready = self.enabled_inflight(t, self.next_wake());
+        let mut ready = self.enabled_inflight(t, self.next_wake());
+        // Only time would complete one: a child of the host's gets that time for itself first.
+        if self.is_hosted()
+            && let Some(&(due @ Some(_), _)) = ready.first()
+            && self.host_first(None, due)
+        {
+            ready = self.enabled_inflight(t, self.next_wake());
+        }
         if ready.is_empty() {
             return Ok(None);
         }
@@ -363,9 +502,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         by_age
     }
 
-    /// Completes the `j`th in-flight entry of table `t`, which `ready_at` admits: a cancel
-    /// request on a `once` op may win (`device-cancel`), and on the loopback network wins only
-    /// when the op is not enabled, the completion first with no choice (R-Device clause 12); then
+    /// Completes the `j`th in-flight entry of table `t`, which `ready_at` or `timed_loopback`
+    /// admits: a cancel request on a `once` op may win (`device-cancel`), and on the loopback
+    /// network wins only when the op is not enabled, the completion first with no choice (R-Device
+    /// clause 12); a wait whose op is not enabled ends `ETIMEDOUT`, its deadline reached; then
     /// `finish` fails a faultable op with its errno or takes a byte op short, neither with a
     /// `device-fault` choice (R-Device clause 12), or, as the device completes it, an injected
     /// fault may fail it (`device-fault`). The completion waits in a wrapper that the scheduler
@@ -376,6 +516,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Some(_) => Some(self.loopback_bytes(t, j)?),
             None => None,
         };
+        self.tables.parts_mut(t).timed = None;
         let e = (self.tables.parts_mut(t).inflight.get_mut()).remove(j);
         // A timed park's key is used up however its entry ends (R-Device clause 6).
         let timer = match e.op.kind() {
@@ -387,26 +528,37 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | DeviceKind::Prompt
             | DeviceKind::AtCall => None,
         };
-        let enabled = self.enabled_on(e.op, self.fd_arg(&e.args));
+        let mut enabled = self.enabled_on(e.ask);
+        // The child it waits for does something before its deadline: that is now.
+        if !enabled
+            && !(e.once && e.cancel)
+            && !matches!(finish, Finish::End(_))
+            && let Some(at) = self.comes(e.ask)
+            && (e.loopback || e.ask.until.is_none_or(|u| at <= u))
+        {
+            self.clock_to(at);
+            enabled = true;
+        }
         // A timed park's request is its key's: a wake took it away (`SlotState::Woken`).
         let requested = match &timer {
             Some(TimerEnd::DueOrCancelled) => true,
             Some(TimerEnd::Due | TimerEnd::Woken(_)) => false,
             None => e.once && e.cancel,
         };
-        // A sleep's completion carries nothing a cancel would lose, so the request wins; so it
-        // does over a timed park whose time has not passed.
-        let runs = timer.is_some() && e.due.is_some_and(|d| self.device_clock[0] < d);
-        let cancelled = requested
-            && (!enabled
-                || e.op == DeviceOp::Timeout
-                || runs
-                || (!e.loopback && self.choose(Choice::DeviceCancel)));
+        // The end of a sleep, or of a timed park nobody woke, carries nothing a cancel would lose,
+        // so the request wins.
+        let idle = e.op == DeviceOp::Timeout
+            || matches!(timer, Some(TimerEnd::Due | TimerEnd::DueOrCancelled));
+        let cancelled =
+            requested && (!enabled || idle || (!e.loopback && self.choose(Choice::DeviceCancel)));
         let fault = match finish {
             _ if cancelled => None,
+            Finish::End(errno) => Some(errno),
+            // Nothing came by its deadline.
+            Finish::Device if !enabled => Some(ETIMEDOUT),
             Finish::Fail(errno) => e.op.fault().and(Some(errno)),
             Finish::Short(_) => None,
-            Finish::Device => self.inject_fault(e.op),
+            Finish::Device => self.inject_fault(e.op, e.ask.fd),
         };
         let count = match finish {
             Finish::Short(r) => Count::Short(r),
@@ -430,8 +582,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 None => self.device_io(e.op, e.args, fault, count, label),
             };
             self.op_by = 0;
-            // A timer that ran out moves the clock to its deadline; a woken park does not.
-            if let Some(due) = e.due
+            // A timer that ran out moves the clock to its deadline, as a wait does; a woken park
+            // does not.
+            let due = if enabled {
+                e.due
+            } else {
+                e.ask.until.filter(|_| !e.loopback)
+            };
+            if let Some(due) = due
                 && !matches!(timer, Some(TimerEnd::Woken(_)))
             {
                 self.clock_to(due);
@@ -459,7 +617,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             state: ContState::Fresh(vec![K::Complete {
                 k: e.k,
                 v: done,
-                sleep: e.once && e.op == DeviceOp::Timeout,
+                sleep: e.once && idle,
             }]),
             inst,
             clock: Vec::new(),
@@ -479,100 +637,138 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(())
     }
 
+    /// A `sys_run` or `sys_run_in`, called or, once it blocked, tried again.
+    pub(super) fn sys_wait(&mut self, b: Blocked<'p>) -> R<Mode<'p>> {
+        match b.table {
+            None => self.sys_run(b),
+            Some(t) => self.sys_run_in(t, b),
+        }
+    }
+
     /// `sys_run` (R-Sys): the device runs the op to completion on the calling strand. Nothing is
-    /// in flight, so no strand forks. An op `enabled_on` refuses blocks the caller in
-    /// `DeviceWait`, and a sleep that waits (`timer_pending`) in `Sleep`, re-evaluating the call
-    /// when it is enabled. A fault may fail a faultable op as in `slot_reap` (`device-fault`).
-    pub(super) fn sys_run(
-        &mut self,
-        op: DeviceOp,
-        vals: Vec<Value<'p>>,
-        env: &Env<'p>,
-    ) -> R<Mode<'p>> {
-        if !op.runs() {
-            return ill(format!("`sys_run` does not take `{}`", op.name()));
+    /// in flight, so no strand forks. An op that waits (`waits`) blocks the caller in `DeviceWait`,
+    /// and is tried again when it goes on. A fault may fail a faultable op as in `slot_reap`
+    /// (`device-fault`).
+    fn sys_run(&mut self, b: Blocked<'p>) -> R<Mode<'p>> {
+        if !b.op.runs() {
+            return ill(format!("`sys_run` does not take `{}`", b.op.name()));
         }
-        let fd = self.fd_arg(&vals);
-        if !self.enabled_on(op, fd) {
-            return self.block_on(SimState::DeviceWait(op, fd), env.clone());
+        let wait = self.waits(b.op, &b.vals, false)?;
+        if let Some(ask) = self.blocks(wait) {
+            return self.block_with(SimState::DeviceWait(None, ask), Mode::Again(Box::new(b)));
         }
-        let sleep = self.timer_pending(op, &vals);
-        if let Some(Sleep::Waits(until)) = sleep
-            && !self.choose(Choice::Device)
-        {
-            return self.block_on(SimState::Sleep(None, until), env.clone());
+        let v = self.run_waited(b.op, b.vals, wait)?;
+        self.after_sleep(wait, Mode::Ret(v))
+    }
+
+    /// What a call that `wait`s blocks for: until another thread enables its op, or until its
+    /// deadline, which the `device` choice may bring forward, at most `Rare::Reorder` times per
+    /// path.
+    fn blocks(&mut self, wait: Wait) -> Option<Ask> {
+        match wait {
+            Wait::Until(ask) if self.ends_at(ask).is_none() || !self.choose(Choice::Device) => {
+                Some(ask)
+            }
+            Wait::Ready | Wait::Until(_) | Wait::Fires(_) | Wait::Slept(_) => None,
         }
-        if let Some(s) = sleep {
-            self.clock_to(s.due());
+    }
+
+    /// The completion of `op`, run on the calling thread, once `wait` lets it: a wait that ended
+    /// at its deadline moves the clock there and answers `ETIMEDOUT`, a sleep `()`.
+    fn run_waited(&mut self, op: DeviceOp, vals: Vec<Value<'p>>, wait: Wait) -> R<Value<'p>> {
+        let due = match wait {
+            Wait::Ready => None,
+            Wait::Until(ask) => self.ends_at(ask),
+            Wait::Fires(d) | Wait::Slept(d) => Some(d),
+        };
+        if let Some(d) = due {
+            self.clock_to(d);
         }
-        let fault = self.inject_fault(op);
-        let v = self.device_io(op, vals, fault, Count::Explore, None)?;
-        self.after_sleep(sleep, Mode::Ret(v))
+        let late = due.is_some() && op != DeviceOp::Timeout;
+        let fault = if late && !self.enabled_on(self.ask(op, &vals)?) {
+            Some(ETIMEDOUT)
+        } else {
+            self.inject_fault(op, self.fd_arg(&vals))
+        };
+        self.device_io(op, vals, fault, Count::Explore, None)
     }
 
     /// A sleep that waited ends at a scheduling point, as a real thread woken at its deadline
     /// may run after its siblings did (decision 11797): what a sibling completes after the
     /// sleeper's deadline it may complete before the sleeper's next step.
-    fn after_sleep(&mut self, sleep: Option<Sleep>, mode: Mode<'p>) -> R<Mode<'p>> {
-        match sleep {
-            Some(Sleep::Slept(_)) => self.yield_point(mode),
-            Some(Sleep::Waits(_) | Sleep::Fires(_)) | None => Ok(mode),
+    fn after_sleep(&mut self, wait: Wait, mode: Mode<'p>) -> R<Mode<'p>> {
+        match wait {
+            Wait::Slept(_) => self.yield_point(mode),
+            Wait::Ready | Wait::Until(_) | Wait::Fires(_) => Ok(mode),
         }
     }
 
-    /// A positive `op_timeout` run on the calling thread (`sys_run`, `sys_run_in`), and its
-    /// deadline on the device clock: it `Waits` while another thread can run or another
-    /// sleeper's or timer's deadline comes first (`due`), as a real sleep frees its CPU, and the
-    /// `device` choice may still fire it, at most `Rare::Reorder` times per path. Else it `Fires`
-    /// now, or ends a sleep `load` resumed at its deadline (`Slept`). `None` for any other op.
-    fn timer_pending(&mut self, op: DeviceOp, vals: &[Value<'p>]) -> Option<Sleep> {
-        let d = match (op, vals) {
-            (DeviceOp::Timeout, [Value::Int(d)]) if *d > 0 => *d,
-            _ => return None,
+    /// Whether `op` run on the calling thread (`sys_run`, `sys_run_in`) can complete, or how it
+    /// waits: a positive `op_timeout`, and an op that is not enabled (`enabled_on`), wait `Until`
+    /// their deadline on the device clock while another thread can run or another sleeper's or
+    /// timer's deadline comes first (`due`), as a real sleep frees its CPU. Else the deadline
+    /// `Fires` now, or ends a wait `load` resumed at it (`Slept`). A deadline that had passed when
+    /// the op was tried fires at once. Where a cancel was requested (`cancel`) no deadline comes any
+    /// more: the request is there first.
+    fn waits(&mut self, op: DeviceOp, vals: &[Value<'p>], cancel: bool) -> R<Wait> {
+        let ask = match (op, vals) {
+            (DeviceOp::Timeout, [Value::Int(d)]) if *d > 0 => Ask::sleep(self.deadline(*d)),
+            _ => self.ask(op, vals)?,
         };
+        if self.enabled_on(ask) {
+            return Ok(Wait::Ready);
+        }
         let me = self.cur_sim;
         if let Some((_, until)) = self.woke.take_if(|w| w.0 == me) {
-            return Some(Sleep::Slept(until));
+            return Ok(Wait::Slept(until));
         }
-        let until = self.deadline(d);
-        if (self.log).unrecorded(|| self.due(me, until)) {
-            Some(Sleep::Fires(until))
-        } else {
-            Some(Sleep::Waits(until))
+        // With nothing else to run, the call waits as a real one does.
+        if self.is_hosted()
+            && !cancel
+            && ask.fd.is_some_and(|f| self.is_child(f))
+            && !self.others_run(me)
+        {
+            let next = [ask.until, self.next_wake(), self.next_timer()];
+            if self.host_first(Some(ask), next.into_iter().flatten().min()) && self.enabled_on(ask)
+            {
+                return Ok(Wait::Ready);
+            }
         }
+        Ok(match self.ends_at(ask) {
+            _ if cancel => Wait::Until(ask),
+            Some(u) if op != DeviceOp::Timeout && u <= self.device_clock[0] => Wait::Fires(u),
+            Some(u) if (self.log).unrecorded(|| self.due(me, u)) => Wait::Fires(u),
+            _ => Wait::Until(ask),
+        })
     }
 
     /// `sys_try` (R-Sys clause 5): the device runs an enabled op on the calling strand and the
     /// call answers `Some` of its completion; an op `enabled_on` refuses answers `None` and
-    /// changes nothing. A `would-block` choice may answer `None` for an enabled op too, as a full
-    /// kernel send buffer does, at most `Rare::WouldBlock` times per path.
+    /// changes nothing, whatever its deadline, since nothing waits. A `would-block` choice may
+    /// answer `None` for an enabled op too, as a full kernel send buffer does, at most
+    /// `Rare::WouldBlock` times per path.
     pub(super) fn sys_try(&mut self, op: DeviceOp, vals: Vec<Value<'p>>) -> R<Mode<'p>> {
         if !op.tries() {
             return ill(format!("`sys_try` does not take `{}`", op.name()));
         }
-        let done = self.enabled_on(op, self.fd_arg(&vals)) && !self.choose(Choice::WouldBlock);
+        let ask = self.ask(op, &vals)?;
+        let done = self.enabled_on(Ask { until: None, ..ask }) && !self.choose(Choice::WouldBlock);
         if !done {
             return Ok(Mode::Ret(self.option_val(op.result(), None)));
         }
-        let fault = self.inject_fault(op);
+        let fault = self.inject_fault(op, self.fd_arg(&vals));
         let v = self.device_io(op, vals, fault, Count::Explore, None)?;
         Ok(Mode::Ret(self.option_val(op.result(), Some(v))))
     }
 
     /// `sys_run_in` (R-Sys clause 7): `sys_run` as an entry of table `t` for the call's duration.
     /// On a table `slot_cancel_all` has asked to cancel it answers `None` and runs nothing. An op
-    /// `enabled_on` refuses blocks the caller in `DeviceWaitIn`, and a sleep that waits
-    /// (`timer_pending`) in `Sleep`, registered in `t`, until the op is enabled or a cancel is
-    /// requested; woken by a request while the op is enabled, the `device-cancel` choice decides
-    /// between them, as for an entry in flight (R-Device clause 7). A `None` acquires what the
-    /// request released.
-    pub(super) fn sys_run_in(
-        &mut self,
-        t: Id,
-        op: DeviceOp,
-        vals: Vec<Value<'p>>,
-        env: &Env<'p>,
-    ) -> R<Mode<'p>> {
+    /// that waits (`waits`) blocks the caller in `DeviceWait`, registered in `t`, until it goes on
+    /// or a cancel is requested; woken by a request while the op is enabled, the `device-cancel`
+    /// choice decides between them, as for an entry in flight (R-Device clause 7). A `None` acquires
+    /// what the request released.
+    fn sys_run_in(&mut self, t: Id, b: Blocked<'p>) -> R<Mode<'p>> {
+        let op = b.op;
         if !op.waits() {
             return ill(format!("`sys_run_in` does not take `{}`", op.name()));
         }
@@ -583,41 +779,34 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             b.waiting.retain(|&s| s != me);
         }
         let cancel = self.tables[t].view().blocking.get().cancel;
-        let fd = self.fd_arg(&vals);
-        // A request before the call answers at once, so a sleep it ends never passes time.
-        let ready = self.enabled_on(op, fd) && !(cancel && !woken);
-        let sleep = ready.then(|| self.timer_pending(op, &vals)).flatten();
-        let pending = match sleep {
-            Some(Sleep::Waits(until)) => Some(until),
-            Some(Sleep::Fires(_) | Sleep::Slept(_)) | None => None,
+        // A request before the call answers at once, so a wait it ends never passes time.
+        let wait = if cancel && !woken {
+            None
+        } else {
+            Some(self.waits(op, &b.vals, cancel)?)
         };
-        let enabled = ready && pending.is_none();
-        if cancel && (!enabled || self.choose(Choice::DeviceCancel)) {
+        let Some(wait) = wait.filter(|w| {
+            !cancel || (!matches!(w, Wait::Until(_)) && !self.choose(Choice::DeviceCancel))
+        }) else {
             let l = self.tables[t].view().blocking.get().clock.clone();
             self.hb.acquire(&l);
             return Ok(Mode::Ret(self.option_val(op.result(), None)));
-        }
-        if !enabled && !(pending.is_some() && self.choose(Choice::Device)) {
+        };
+        if let Some(ask) = self.blocks(wait) {
             self.tables.parts_mut(t).blocking.get_mut().waiting.push(me);
-            let state = match pending {
-                Some(until) => SimState::Sleep(Some(t), until),
-                None => SimState::DeviceWaitIn(t, op, fd),
-            };
-            return self.block_on(state, env.clone());
+            return self.block_with(SimState::DeviceWait(Some(t), ask), Mode::Again(Box::new(b)));
         }
-        if let Some(s) = sleep {
-            self.clock_to(s.due());
-        }
-        let fault = self.inject_fault(op);
-        let v = self.device_io(op, vals, fault, Count::Explore, None)?;
+        let v = self.run_waited(op, b.vals, wait)?;
         let v = self.option_val(op.result(), Some(v));
-        self.after_sleep(sleep, Mode::Ret(v))
+        self.after_sleep(wait, Mode::Ret(v))
     }
 
-    /// The errno a `device-fault` choice fails `op` with, where its kind has one (R-Device
-    /// clause 9), at most `Rare::IoFaults` times per path (`--io-faults`).
-    fn inject_fault(&mut self, op: DeviceOp) -> Option<i64> {
-        op.fault().filter(|_| self.choose(Choice::DeviceFault))
+    /// The errno a `device-fault` choice fails `op` on descriptor `fd` with, where its kind has one
+    /// (R-Device clause 9) and it is no child's, at most `Rare::IoFaults` times per path
+    /// (`--io-faults`).
+    fn inject_fault(&mut self, op: DeviceOp, fd: Option<usize>) -> Option<i64> {
+        op.fault()
+            .filter(|_| !fd.is_some_and(|f| self.is_child(f)) && self.choose(Choice::DeviceFault))
     }
 
     /// The device's effect on one op (contract: Simulated device), on an op that `enabled_on`
@@ -637,15 +826,28 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(self.result_val(result_targs(op), Err(Value::Int(errno))));
         }
         let res: Result<Value<'p>, i64> = match op {
+            _ if self.refuses(op, &args) => Err(super::files::EBADF),
+            DeviceOp::Resolve => self.resolve_host(&args[0], &args[1])?,
+            DeviceOp::Bind => self.bind(&args, label)?,
+            DeviceOp::SendTo => self.send_to(&args, count)?,
+            DeviceOp::RecvFrom => self.recv_from(&args)?,
+            DeviceOp::Spawn => self.spawn(&args)?,
+            DeviceOp::ChildPipe => self.child_pipe(&args)?,
+            DeviceOp::SearchPath => self.search_path(loopback),
+            DeviceOp::Signals => self.signals(&args, loopback)?,
+            DeviceOp::FindProgram => self.find_program(&args)?,
+            DeviceOp::Kill => self.kill(&args)?,
             DeviceOp::Close => {
                 let f = self.fd_of(&args[0])?;
                 self.close_fd(f).map(|()| Value::Unit)
             }
-            DeviceOp::Cwd => Ok(self.fs_cwd(loopback)),
+            DeviceOp::Cwd => self.fs_cwd(loopback),
             DeviceOp::Preopen => self.fs_preopen(&args[0], loopback)?,
             DeviceOp::Openat => self.fs_open(&args)?,
             DeviceOp::Mkdirat | DeviceOp::Removeat => self.fs_entry_op(op, &args)?,
-            DeviceOp::Renameat => self.fs_rename(&args)?,
+            DeviceOp::Renameat | DeviceOp::Linkat => self.fs_rename(&args)?,
+            DeviceOp::SetSize => self.fs_set_size(&args)?,
+            DeviceOp::Lock => self.fs_lock(&args)?,
             DeviceOp::Size => self.fs_size(&args[0])?,
             DeviceOp::Sync => self.fs_sync(&args[0])?,
             DeviceOp::List => self.fs_list(&args)?,
@@ -663,38 +865,47 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 return Ok(Value::Unit);
             }
             DeviceOp::Listen => {
-                let mut addr = SockAddr::of(&args[0], &args[1])?;
-                let Value::Int(backlog) = args[2] else {
-                    return ill("a listen backlog is an integer");
+                let addr = match SockAddr::bound(&self.path_arg(&args[0])?) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(self.result_val(result_targs(op), Err(Value::Int(e)))),
                 };
+                let (Value::Int(backlog), Value::Int(flags)) = (&args[1], &args[2]) else {
+                    return ill("a listen backlog and flags are integers");
+                };
+                let (backlog, flags) = (*backlog, *flags);
                 // Port 0 binds the lowest free port, which `op_sockname` reads back (§27.7).
                 let picked = match addr.port {
-                    0 => self.free_port(),
+                    0 => self.free_port(false),
                     p => Some(p),
-                };
+                }
+                .map(|port| addr.at(port));
                 // A listening socket, or a connect's own end, which binds without
                 // `SO_REUSEADDR`, holds its address; an accepted end does not (Linux's bind).
+                let shares = flags == 1;
                 let taken = |addr: SockAddr| {
                     (self.fds.iter()).any(|d| match d {
-                        Desc::Listener(l) => l.overlaps(addr),
+                        Desc::Listener(l) => l.overlaps(addr, shares),
                         Desc::Conn(cn) => cn.holds(addr),
-                        Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => false,
+                        _ => false,
                     })
                 };
                 match picked {
-                    _ if backlog < 1 => Err(EINVAL),
+                    _ if backlog < 1 || !(0..=1).contains(&flags) => Err(EINVAL),
                     None => Err(EADDRINUSE),
-                    Some(port) if taken(SockAddr { port, ..addr }) => Err(EADDRINUSE),
-                    Some(port) => {
-                        addr.port = port;
-                        let l = Listener::new(addr, backlog, label.unwrap_or(-1));
+                    Some(addr) if taken(addr) => Err(EADDRINUSE),
+                    Some(addr) => {
+                        let l = Listener::new(addr, shares, backlog, label.unwrap_or(-1));
                         Ok(Value::Fd(self.fds.push(Desc::Listener(l))))
                     }
                 }
             }
             DeviceOp::Connect => {
-                let to = SockAddr::of(&args[0], &args[1])?;
-                match (self.listener_serving(to), self.free_port()) {
+                // The host's own address answers a destination of `0.0.0.0` or `::`.
+                let to = match SockAddr::of(&self.path_arg(&args[0])?) {
+                    Ok(a) => a.reached(),
+                    Err(e) => return Ok(self.result_val(result_targs(op), Err(Value::Int(e)))),
+                };
+                match (self.listener_serving(to), self.free_port(false)) {
                     _ if to.port == 0 => Err(EINVAL),
                     (None | Some((_, true)), _) => Err(ECONNREFUSED),
                     (Some(_), None) => Err(EADDRNOTAVAIL),
@@ -704,29 +915,35 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                             return ill("the descriptor serving a connect is no listener");
                         };
                         lst.queue(c + 1);
-                        let server = lst.label;
-                        // The host's own address answers a destination of `0.0.0.0`.
-                        let there = SockAddr {
-                            ip: if to.ip == 0 { LOOPBACK } else { to.ip },
-                            port: to.port,
-                        };
-                        let here = SockAddr { ip: LOOPBACK, port };
+                        let (server, options) = (lst.label, lst.options);
+                        let here = to.own(port);
                         self.fds.push(Desc::Conn(Conn::new(
                             c + 1,
                             label.unwrap_or(-1),
                             here,
-                            there,
+                            to,
                             Side::Connected,
                         )));
-                        self.fds.push(Desc::Conn(Conn::new(
-                            c,
-                            server,
-                            there,
-                            here,
-                            Side::Accepted,
-                        )));
+                        let mut accepted = Conn::new(c, server, to, here, Side::Accepted);
+                        accepted.options = options;
+                        self.fds.push(Desc::Conn(accepted));
                         Ok(Value::Fd(c))
                     }
+                }
+            }
+            DeviceOp::SetOption | DeviceOp::GetOption => {
+                let s = self.fd_of(&args[0])?;
+                match (&args[1], args.get(2)) {
+                    (&Value::Int(opt), Some(&Value::Int(v))) => match self.fds[s].option(opt) {
+                        _ if !option_ok(opt, v) => Err(EINVAL),
+                        Ok(at) => {
+                            *at = v;
+                            Ok(Value::Unit)
+                        }
+                        Err(e) => Err(e),
+                    },
+                    (&Value::Int(opt), None) => self.fds[s].option(opt).map(|v| Value::Int(*v)),
+                    _ => return ill("an option and its value are integers"),
                 }
             }
             DeviceOp::Shutdown => self.shutdown(&args[0], &args[1])?,
@@ -751,14 +968,17 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             DeviceOp::ReadAt => self.read_at(&args[0], &args[1], &args[2], count)?,
             DeviceOp::WriteAt => self.write_at(&args[0], &args[1], &args[2], count)?,
             DeviceOp::Poll => {
-                self.fd_of(&args[0])?;
+                let fd = self.fd_of(&args[0])?;
                 let Value::Int(mask) = args[1] else {
                     return ill("a poll mask is an integer");
                 };
-                if mask == 0 || mask & !POLL_EVENTS != 0 {
-                    Err(EINVAL)
+                if poll_mask_ok(mask) {
+                    let has = self.child_polled(fd, mask);
+                    Ok(Value::Int(
+                        has.unwrap_or_else(|| polled(&self.fds[fd], mask)),
+                    ))
                 } else {
-                    Ok(Value::Int(mask))
+                    Err(EINVAL)
                 }
             }
         };
@@ -773,7 +993,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// A timer that completes moves the device clock to its deadline `due` unless it is past
     /// it already, so the clock never goes back and two such moves commute.
-    fn clock_to(&mut self, due: i64) {
+    pub(super) fn clock_to(&mut self, due: i64) {
         let now = self.device_clock.commuting_mut(0);
         *now = (*now).max(due);
     }
@@ -811,8 +1031,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     let _ = self.close_fd(s);
                 }
             }
+            Desc::Udp(u) => self.mem -= u.unread(),
             Desc::File(of) => return self.close_file(of),
-            Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => {}
+            Desc::Child(p, of) => self.child_closed(p, of),
+            // One of the host's ends as it is dropped.
+            Desc::Dir { .. }
+            | Desc::HostDir(_)
+            | Desc::Proc(_)
+            | Desc::HostChild(_)
+            | Desc::HostPipe(_)
+            | Desc::Search(_)
+            | Desc::Signals(_)
+            | Desc::Closed => {}
         }
         Ok(())
     }
@@ -823,7 +1053,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn recv(&mut self, fd: &Value<'p>, buf: &Value<'p>, count: Count) -> R<Result<Value<'p>, i64>> {
         let c = self.fd_of(fd)?;
         let Some(avail) = self.conn(c).map(Conn::unread) else {
-            return Ok(Err(EINVAL));
+            return self.recv_child(c, buf, count);
         };
         if let Desc::Conn(cn) = &mut self.fds[c]
             && let Some(e) = cn.report()
@@ -841,6 +1071,25 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let got = cn.take(n);
         self.device_write(to, &got)?;
         Ok(Ok(bytes::usize_val(n)))
+    }
+
+    /// `recv` from a descriptor that is no connection, a child's: its next record, or a pipe's
+    /// bytes, which may come short.
+    fn recv_child(&mut self, f: usize, buf: &Value<'p>, count: Count) -> R<Result<Value<'p>, i64>> {
+        let (_, _, _, mut want) = self.span_arg(buf)?;
+        let held = self.pipe_unread(f).min(want);
+        if held > 1 {
+            want = self.byte_count(held, count);
+        }
+        let b = match self.child_recv(f, want) {
+            None => return Ok(Err(EINVAL)),
+            Some(Err(e)) => return Ok(Err(e)),
+            Some(Ok(b)) => b,
+        };
+        let to = self.span_mut_arg(buf)?;
+        self.pay_bytes(b.len())?;
+        self.device_write(to, &b)?;
+        Ok(Ok(bytes::usize_val(b.len())))
     }
 
     /// `op_getrandom`: every byte of the buffer from the device's entropy. Under the host's
@@ -882,7 +1131,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn send(&mut self, fd: &Value<'p>, buf: &Value<'p>, count: Count) -> R<Result<Value<'p>, i64>> {
         let c = self.fd_of(fd)?;
         let Some((peer, sends)) = self.conn(c).map(|cn| (cn.peer, cn.sends())) else {
-            return Ok(Err(EINVAL));
+            if !self.is_child(c) {
+                return Ok(Err(EINVAL));
+            }
+            let (_, src, off, len) = self.span_arg(buf)?;
+            let n = self.byte_count(len, count);
+            let b = self.read_span(src, off, n)?;
+            self.pay_bytes(n)?;
+            let r = self.child_send(c, &b).unwrap_or(Err(EINVAL));
+            return Ok(r.map(bytes::usize_val));
         };
         if !sends {
             return Ok(Err(EPIPE));
@@ -900,6 +1157,99 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             me.reset();
         }
         Ok(Ok(bytes::usize_val(n)))
+    }
+
+    /// `op_bind(addr, flags)`: a UDP socket; port 0 binds the lowest free one.
+    fn bind(&mut self, args: &[Value<'p>], label: Option<i64>) -> R<Result<Value<'p>, i64>> {
+        let addr = match SockAddr::bound(&self.path_arg(&args[0])?) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
+        };
+        let shares = match args[1] {
+            Value::Int(f @ (0 | 1)) => f == 1,
+            _ => return Ok(Err(EINVAL)),
+        };
+        let port = match addr.port {
+            0 => self.free_port(true),
+            p => Some(p),
+        };
+        let taken = |a: SockAddr| {
+            (self.fds.iter()).any(|d| matches!(d, Desc::Udp(u) if u.overlaps(a, shares)))
+        };
+        let Some(addr) = port.map(|p| addr.at(p)).filter(|a| !taken(*a)) else {
+            return Ok(Err(EADDRINUSE));
+        };
+        let u = Udp::new(addr, shares, label.unwrap_or(-1));
+        Ok(Ok(Value::Fd(self.fds.push(Desc::Udp(u)))))
+    }
+
+    /// The UDP socket `fd` names, or why it sends and receives no datagram.
+    fn udp(&mut self, fd: &Value<'p>) -> R<Result<usize, i64>> {
+        let s = self.fd_of(fd)?;
+        Ok(match &self.fds[s] {
+            Desc::Udp(_) => Ok(s),
+            Desc::Listener(_) | Desc::Conn(_) => Err(EINVAL),
+            other => Err(other.no_socket()),
+        })
+    }
+
+    /// `op_send_to(s, b, addr, until)`: the datagram joins the queue of the UDP socket its address
+    /// reaches, or nobody's: it is sent all the same. `Count::Short` misplaces it (`Fate`).
+    fn send_to(&mut self, args: &[Value<'p>], count: Count) -> R<Result<Value<'p>, i64>> {
+        let to = match SockAddr::of(&self.path_arg(&args[2])?) {
+            Ok(a) if a.port != 0 => a,
+            _ => return Ok(Err(EINVAL)),
+        };
+        let s = match self.udp(&args[0])? {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
+        let (_, src, off, len) = self.span_arg(&args[1])?;
+        let Desc::Udp(u) = &self.fds[s] else {
+            return ill("a datagram from no UDP socket");
+        };
+        let from = match u.sends(to, len) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
+        };
+        let bytes = self.read_span(src, off, len)?;
+        self.pay_bytes(len)?;
+        let fate = match count {
+            Count::Short(r) => Fate::drawn(r),
+            Count::Explore | Count::Whole => Fate::Last,
+        };
+        if let Some(at) = self.udp_serving(to.reached())
+            && let Desc::Udp(u) = &mut self.fds[at]
+        {
+            self.mem += u.push(from, bytes, fate);
+        }
+        Ok(Ok(bytes::usize_val(len)))
+    }
+
+    /// `op_recv_from(s, b, from, until)`: the oldest datagram, what `b` takes of it, and its
+    /// sender's record; its own length.
+    fn recv_from(&mut self, args: &[Value<'p>]) -> R<Result<Value<'p>, i64>> {
+        let (to, by) = (self.span_mut_arg(&args[1])?, self.span_mut_arg(&args[2])?);
+        if by.2 < AddrField::LEN_V6 {
+            return Ok(Err(ERANGE));
+        }
+        let s = match self.udp(&args[0])? {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Desc::Udp(u) = &mut self.fds[s] else {
+            return ill("a datagram to no UDP socket");
+        };
+        let Some((from, bytes)) = u.take() else {
+            return ill("`op_recv_from` completed with no datagram");
+        };
+        self.mem -= bytes.len();
+        let n = bytes.len().min(to.2);
+        self.pay_bytes(n)?;
+        self.device_write(to, &bytes[..n])?;
+        let (rec, len) = from.record();
+        self.device_write(by, &rec[..len])?;
+        Ok(Ok(bytes::usize_val(bytes.len())))
     }
 
     /// `op_shutdown(s, how)` (systems.md §27.7): shuts a connection's reading, writing or both
@@ -929,8 +1279,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }
                 Err(e) => return Ok(Err(e)),
             },
-            Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(ENOTSOCK)),
+            Desc::Udp(_) => return Ok(Err(ENOTCONN)),
             Desc::Closed => return ill("a shutdown of a closed descriptor"),
+            _ => return Ok(Err(ENOTSOCK)),
         };
         // A peer that closed is no connection any more.
         if let Some(p) = peer
@@ -942,7 +1293,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// `op_sockname(s, peer, b)` (systems.md §27.2): the socket's own address (`peer` 0) or its
-    /// peer's (1) as an 8-byte address record (`AddrField`); `EINVAL` for another `peer`,
+    /// peer's (1) as an address record (`AddrField`); `EINVAL` for another `peer`,
     /// `ENOTCONN` for a listener's peer or a connection's once it is over, `ENOTSOCK` on any
     /// other descriptor, `ERANGE` when `b` is shorter.
     fn sockname(
@@ -963,25 +1314,38 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 Err(e) => return Ok(Err(e)),
             },
             Desc::Conn(cn) => cn.local,
-            Desc::Listener(_) if peer => return Ok(Err(ENOTCONN)),
+            Desc::Listener(_) | Desc::Udp(_) if peer => return Ok(Err(ENOTCONN)),
             Desc::Listener(l) => l.addr,
-            Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(ENOTSOCK)),
+            Desc::Udp(u) => u.addr,
             Desc::Closed => return ill("an address of a closed descriptor"),
+            _ => return Ok(Err(ENOTSOCK)),
         };
         let to = self.span_mut_arg(b)?;
-        if to.2 < AddrField::LEN {
+        let (rec, len) = addr.record();
+        if to.2 < len {
             return Ok(Err(ERANGE));
         }
-        let mut rec = [0u8; AddrField::LEN];
-        let mut put = |f: AddrField, v: &[u8]| {
-            let (at, w) = f.span();
-            rec[at..at + w].copy_from_slice(v);
+        self.device_write(to, &rec[..len])?;
+        Ok(Ok(bytes::usize_val(len)))
+    }
+
+    /// `op_resolve` on the simulated network, whose one host is the program's: `localhost` and an
+    /// address as text have addresses, any other name `ENOENT`.
+    fn resolve_host(&mut self, name: &Value<'p>, b: &Value<'p>) -> R<Result<Value<'p>, i64>> {
+        let name = self.path_arg(name)?;
+        let ips = match resolved(&name) {
+            Ok(ips) => ips,
+            Err(e) => return Ok(Err(e)),
         };
-        put(AddrField::Family, &[AddrField::IPV4]);
-        put(AddrField::Port, &addr.port.to_le_bytes());
-        put(AddrField::Ip, &addr.ip.to_be_bytes());
-        self.device_write(to, &rec)?;
-        Ok(Ok(bytes::usize_val(AddrField::LEN)))
+        let to = self.span_mut_arg(b)?;
+        if to.2 / AddrField::LEN_V6 < ips.len() {
+            return Ok(Err(ERANGE));
+        }
+        let all: Vec<u8> = (ips.iter())
+            .flat_map(|&ip| SockAddr::host(ip).record().0)
+            .collect();
+        self.device_write(to, &all)?;
+        Ok(Ok(bytes::usize_val(ips.len())))
     }
 
     /// `op_read_at`: up to the buffer's length of the file's bytes from `off`; short at and past
@@ -1086,21 +1450,16 @@ fn result_targs(op: DeviceOp) -> [Ty; 2] {
     }
 }
 
-/// A positive `op_timeout` run on the calling thread, with its deadline (`M::timer_pending`).
+/// How a device op run on the calling thread stands (`M::waits`).
 #[derive(Clone, Copy)]
-enum Sleep {
-    /// It waits for its deadline (`SimState::Sleep`) unless the `device` choice fires it.
-    Waits(i64),
-    /// It completes now.
+enum Wait {
+    /// The device can complete it.
+    Ready,
+    /// It waits (`SimState::DeviceWait`), for good or until its deadline, unless the `device`
+    /// choice fires that.
+    Until(Ask),
+    /// Its deadline is there now.
     Fires(i64),
-    /// It waited and falls due now (`M::woke`).
+    /// It waited and its deadline fell due (`M::woke`).
     Slept(i64),
-}
-
-impl Sleep {
-    fn due(self) -> i64 {
-        match self {
-            Sleep::Waits(d) | Sleep::Fires(d) | Sleep::Slept(d) => d,
-        }
-    }
 }

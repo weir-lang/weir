@@ -1,5 +1,5 @@
 // corpus.md §5.W.10 R-fork-join-parent-reads ❌ R-Loan, R-Spawn: the parent task reads a `Buf` while tasks it forked write views of it
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::slice_mut as buf_slice_mut};
 use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {

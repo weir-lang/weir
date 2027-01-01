@@ -18,10 +18,11 @@ use super::read::lex::{Sym, Token, TokenKind};
 /// whose tables a program that calls none of them never parses; `std::string`'s and
 /// `std::str`'s Unicode case mappings over the same tables; `Str`'s methods that answer a
 /// `String`, so a program calling only `"…".chars()` never parses `std::string`; and the
-/// `Debug`, `Display`, `Encode` and `Decode` impls of std's types in their own modules, with
-/// what only they reach, so a program that shows, encodes and decodes none of them loads
-/// neither `std::debug`, `std::string` nor `std::codec` for them; and the text helpers of
-/// `std::time`, `std::fs` and `std::net` over `std::bytes` and `std::scan`, `write_fmt` in
+/// `Debug`, `Display`, `Encode`, `Decode` and `Arbitrary` impls of std's types in their own
+/// modules, with what only they reach, so a program that shows, encodes, decodes and draws
+/// none of them loads none of `std::debug`, `std::string`, `std::codec` and `std::prop` for
+/// them; and the text helpers of
+/// `std::time` and `std::fs` over `std::bytes` and `std::scan`, `write_fmt` in
 /// `std::fs`, `std::fs`'s `Metadata` times over `std::calendar`, `arg_string` in `std::env`,
 /// the assertions in `std::test`, and `Result`'s `unwrap`, `expect`, `unwrap_err` and
 /// `expect_err`, which show what they drop by its `Debug` text.
@@ -31,12 +32,14 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("base64", "debug"),
     ("base64", "string"),
     ("btree", "debug"),
+    ("btree", "prop"),
     ("btree", "string"),
     ("calendar", "debug"),
     ("calendar", "string"),
     ("char", "unicode"),
     ("codec", "debug"),
     ("deque", "debug"),
+    ("deque", "prop"),
     ("deque", "string"),
     ("effect", "debug"),
     ("env", "string"),
@@ -53,13 +56,14 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("heap", "string"),
     ("hex", "debug"),
     ("hex", "string"),
+    ("ip", "debug"),
+    ("ip", "string"),
     ("log", "debug"),
     ("map", "codec"),
     ("map", "debug"),
+    ("map", "prop"),
     ("map", "string"),
-    ("net", "bytes"),
     ("net", "debug"),
-    ("net", "string"),
     ("path", "debug"),
     ("path", "string"),
     ("percent", "debug"),
@@ -70,6 +74,7 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("result", "debug"),
     ("result", "string"),
     ("set", "debug"),
+    ("set", "prop"),
     ("set", "string"),
     ("sim", "debug"),
     ("str", "string"),
@@ -97,6 +102,7 @@ pub(crate) const GATED_TRAITS: &[GatedTrait] = &[
     GatedTrait::new("codec", "Decode", &["decode"]),
     GatedTrait::new("codec", "Encode", &["encode"]),
     GatedTrait::new("debug", "Debug", &["debug"]),
+    GatedTrait::new("prop", "Arbitrary", &["arbitrary"]),
     GatedTrait::new("string", "Display", &["fmt"]),
 ];
 
@@ -1018,7 +1024,7 @@ mod tests {
             // `is_ascii` is `std::bytes`' too: a method's name is all that is read.
             (
                 main("if 'a'.is_ascii() { 1 } else { 0 }"),
-                &["bytes", "char", "default", "option", "scan", "utf8"],
+                &["bytes", "char", "default", "num", "option", "scan", "utf8"],
             ),
             (
                 main("if 'a'.is_alphabetic() { 1 } else { 0 }"),
@@ -1173,9 +1179,7 @@ mod tests {
                     "use std::time::{{Duration}};\n{}",
                     main("let d = Duration::parse(b\"1s\"); 0")
                 ),
-                &[
-                    "bytes", "default", "device", "option", "result", "scan", "time", "utf8",
-                ],
+                &["default", "device", "option", "result", "time"],
             ),
             // An interpolation loads `std::string`, which follows `Display`'s line and so the
             // one to `std::bytes` its impls reach; `std::debug` stays out.
@@ -1222,8 +1226,8 @@ mod tests {
             (
                 format!("use std::net::{{Evented}};\n{}", main("0")),
                 &[
-                    "default", "device", "error", "fs", "net", "option", "result", "sched",
-                    "task", "time",
+                    "buf", "default", "device", "error", "fs", "ip", "net", "option", "result",
+                    "sched", "task", "time",
                 ],
             ),
         ];

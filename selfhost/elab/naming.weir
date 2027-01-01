@@ -5,8 +5,9 @@
 // Which one is read off std's text only once such a name is met, when the rest is lowered: it is told
 // at once, so its item is at fault, and kept here (`Missing`) until `settle` ends what it says.
 use std::buf::{Buf};
-use std::bytes::{eq_ignore_ascii_case, is_ascii_digit, is_ascii_uppercase, is_ascii_whitespace};
+use std::bytes::{eq_ignore_ascii_case};
 use std::cmp::{DeriveEq, Eq, Order};
+use std::default::{take};
 use std::string::{Display, String, joined};
 use ast::{Destr};
 use diag::{Diagnostic, FixClass, Severity};
@@ -93,7 +94,7 @@ pub fn segment_in(cx: &Cx, f: FileId, p: Path, i: usize) -> Place with Panic {
         let word = cx.names.text(s);
         if text.len() < usize::from(at.hi) { return at };
         let rest = &text[at.hi..];
-        let gap = rest.iter().position(|c| *c != b':' && !is_ascii_whitespace(*c)) ?? 0;
+        let gap = rest.iter().position(|c| *c != b':' && !c.is_ascii_whitespace()) ?? 0;
         at.lo = at.hi;
         if !rest[gap..].starts_with(word) { continue };
         at.lo = at.hi + u32::try_from(gap).expect("a file fits 32 bits");
@@ -145,7 +146,7 @@ pub fn written(cx: &Cx, p: Path) -> String with Alloc, Panic {
 pub fn field_text(cx: &Cx, n: Name) -> String with Alloc, Panic {
     let text = cx.names.text(n);
     if let Some(digits) = text.strip_prefix(b"_") {
-        if !digits.is_empty() && digits.iter().all(|&c| is_ascii_digit(c)) {
+        if !digits.is_empty() && digits.iter().all(|&c| c.is_ascii_digit()) {
             return String::from_utf8_lossy(digits)
         }
     };
@@ -706,15 +707,14 @@ fn loaded(cx: &Cx, n: Name) -> Option<String> with Alloc, Panic {
         let (path, Some(m)) = item_from(cx, f, n) else { continue };
         found.push((path, m))
     };
-    found.sort_by(|a, b| a.0.cmp(&b.0) is Order::Less);
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     match &found[..] {
         [] => None,
         [(path, m)] => Some(
             String::from_fmt(f"; it is `{path}`: add `use {m}::{{{show::name(cx, n)}}};`"),
         ),
         many => {
-            let paths: Buf<String> = Buf::new();
-            for p in many { paths.push(p.0.clone()) };
+            let paths: Buf<String> = many.iter().map(|p| p.0.clone()).collect_exact();
             Some(String::from_fmt(f"; import the one meant of {listed(&paths, ", ")}"))
         },
     }
@@ -803,8 +803,7 @@ fn several(cx: &mut Cx, n: Name, at: Place, ds: &Buf<DataId>, of: Option<FileId>
     };
     all.sort();
     let v = show::name(cx, n);
-    let full: Buf<String> = Buf::new();
-    for e in &all { full.push(String::from_fmt(f"{e}::{v}")) };
+    let full: Buf<String> = all.iter().map(|e| String::from_fmt(f"{e}::{v}")).collect_exact();
     let ofs = String::new();
     for e in &all, k in 0.. {
         if k != 0 { ofs.push_str(if k + 1 == all.len() { " and of " } else { ", " }) };
@@ -858,7 +857,7 @@ fn out_of_scope(cx: &Cx, segs: &[Name]) -> String with Alloc, Panic {
 }
 
 fn is_upper(cx: &Cx, n: Name) -> Bool with Panic {
-    cx.names.text(n).first().map(|&c| is_ascii_uppercase(c)) ?? false
+    cx.names.text(n).first().map(|&c| c.is_ascii_uppercase()) ?? false
 }
 
 // Tells that `p` names no `what`, with `hint` after it, and why.
@@ -1076,7 +1075,7 @@ pub fn lifted(cx: &mut Cx, n: Name) with Alloc, Panic {
 pub fn is_of_block(text: &[u8]) -> Bool with Panic {
     let Some(i) = text.rfind(b"__") else { return false };
     let [digits @ .., b'b'] = &text[i + 2..] else { return false };
-    !digits.is_empty() && digits.iter().all(|&c| is_ascii_digit(c))
+    !digits.is_empty() && digits.iter().all(|&c| c.is_ascii_digit())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1215,7 +1214,7 @@ fn of_other_case(cx: &Cx, n: Name) -> Option<String> with Alloc, Panic {
 // Ends what is said of the names that nothing has, once everything is lowered, `declared`: whether a
 // declaration is at fault.
 pub fn settle(cx: &mut Cx, declared: Bool) with Alloc, Panic, Source {
-    let all = replace(&mut cx.missing, Buf::new());
+    let all = take(&mut cx.missing);
     if all.is_empty() { return };
     let homes = homes(cx, &all);
     let gone: Buf<Bool> = Buf::new();
@@ -1290,7 +1289,7 @@ pub fn settle(cx: &mut Cx, declared: Bool) with Alloc, Panic, Source {
             |s| of_surface(s) && s.at.file == d.at.file && item_at(cx, s.at) == of,
         )
     };
-    let old = replace(&mut cx.faults, Buf::new());
+    let old = take(&mut cx.faults);
     for d in old.into_iter(), i in 0usize.. {
         let follows = !clashes.is_empty() && !clashes.contains(&i) && of_surface(&d);
         if !gone[i] && !follows { cx.faults.push(d) }

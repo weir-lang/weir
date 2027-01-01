@@ -7,6 +7,7 @@
 use std::buf::{Buf};
 use std::cmp::{max, min};
 use std::map::{HashMap};
+use std::wire::{Cursor};
 use native::mir::{Bin, Cast, Rep, Test, Un};
 use native::model::{binary, cast, fused, signed, test, unary};
 use machine::regs::{ones};
@@ -69,14 +70,10 @@ impl Reader {
     }
 
     fn leb(&mut self) -> u64 with Throw<Str> {
-        let (n, by) = (0u64, 0u64);
-        loop {
-            let c = u64::from(self.byte());
-            if by < 64 { n |= (c & 0x7F) << by };
-            by +%= 7;
-            if c & 0x80 == 0 { return n };
-            if 63 < by { throw("a number too long") }
-        }
+        let c = Cursor::new(self.b.get_range(self.at, self.b.len()) ?? b"");
+        let Ok(n) = c.get_varint() else { throw("no number where one is read") };
+        self.at +%= c.position();
+        n
     }
 
     fn len(&mut self) -> usize with Throw<Str> {
@@ -84,15 +81,10 @@ impl Reader {
     }
 
     fn whole(&mut self) -> i64 with Throw<Str> {
-        let (n, by) = (0u64, 0u64);
-        loop {
-            let c = u64::from(self.byte());
-            if by < 64 { n |= (c & 0x7F) << by };
-            by +%= 7;
-            if c & 0x80 != 0 { continue };
-            if by < 64 && c & 0x40 != 0 { n |= u64::MAX << by };
-            return n.wrap::<i64>()
-        }
+        let c = Cursor::new(self.b.get_range(self.at, self.b.len()) ?? b"");
+        let Ok(n) = c.get_sleb128() else { throw("no number where one is read") };
+        self.at +%= c.position();
+        n
     }
 
     fn fixed(&mut self, n: u32) -> u64 with Throw<Str> {

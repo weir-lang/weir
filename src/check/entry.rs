@@ -519,26 +519,26 @@ impl Checker<'_> {
     /// `Element` node among what `*self` reaches), else every field that could carry it; the
     /// `owned` hint is offered only when each named field holds a borrow only inside a type
     /// parameter, and the report is where the store lands, else at the first named field that
-    /// holds one elsewhere.
+    /// holds one elsewhere. Answers whether it reported.
     pub(super) fn leave_self(
         &mut self,
         ctx: &Ctx,
         exits: &[(&Flow, Fact)],
         who: &str,
         fields: &[Param],
-    ) {
+    ) -> bool {
         let Some(d) = ctx.self_deps else {
-            return;
+            return false;
         };
         let shared_writes = |f: &&Param| self.has_mut_borrow(&f.ty) && !self.exclusive_mut(&f.ty);
         let through: Vec<&Param> = fields.iter().filter(shared_writes).collect();
         if through.is_empty() {
-            return;
+            return false;
         }
         let own = BTreeSet::from([d]);
         let all: BTreeSet<usize> = (exits.iter()).flat_map(|(st, _)| st.reach(&own)).collect();
         let Some(&x) = all.iter().find(|&&x| ctx.shape_node(x)) else {
-            return;
+            return false;
         };
         let elems: Vec<&Ty> = (all.iter())
             .filter(|&&o| ctx.locals[o].kind == LocalKind::Element)
@@ -565,6 +565,7 @@ impl Checker<'_> {
         };
         let at = site.unwrap_or(f.span);
         self.shape_exit(ctx, (&f.ty, Leaving::Referent), &all, &what, at);
+        true
     }
 }
 
@@ -589,13 +590,16 @@ struct Found {
 impl Ctx {
     /// Whether this unit stores in `own`, the storage value `x` it received brings, a borrow of
     /// more of it (R-Store clause 18): one stand-in may be both (`receive_below`), and one the
-    /// body only reads gains nothing.
+    /// body only reads gains nothing. An `unsafe` block may store what no origin follows.
     pub(super) fn stores_within(
         &self,
         exits: &[(&Flow, Fact)],
         x: usize,
         own: &BTreeSet<usize>,
     ) -> bool {
+        if self.unsafe_code {
+            return true;
+        }
         let mine = |n: &usize| *n == x || own.contains(n);
         let of = |fl: &Flow, o: usize| {
             let lent = self.nodes.loans.get(&o).map(|l| &l.base);

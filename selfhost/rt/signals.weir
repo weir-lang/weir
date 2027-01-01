@@ -1,0 +1,221 @@
+// Signals (docs/systems.md §28.3), as src/native/rt_dev.c has them.
+//
+// SIGNALS answers a copy of an eventfd, which the handler makes readable once it has marked its signal as
+// come; RECV of it takes the marks. The handler finds the eventfd by its signal, and may still be at it on
+// another thread while the signal descriptor is closed, so an eventfd is never closed: it goes to the next
+// SIGNALS, for which a late write is a wake for nothing.
+use std::raw::{fn_addr, ptr_addr};
+use rt::asked::{ALL, take};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::kernel::{Kernel, at_of, call1, call3, errno, known, whole, wide, words};
+use rt::linux::{EVENTFD, FCNTL, GETPID, KILL, READ, SIGPROCMASK, WRITE};
+use rt::op::{EAGAIN, EINVAL};
+use rt::sys::{At};
+
+const PLACES: usize = 32;
+
+const IGNORED: u64 = 1;
+
+const EBUSY: i32 = 16;
+
+// Which one signal has; changed under `held`.
+struct Signal: forget {
+    // Its eventfd and its holder, the signal descriptor, each and one; 0 for none.
+    wake: Atomic<i32>,
+    fd: Atomic<i32>,
+    // What it did before, C's `struct sigaction`.
+    was: [u64; 19],
+}
+
+struct Signals: forget {
+    held: Atomic<u32>,
+    // Those that came and nobody read, a bit each, and those their holder told of.
+    came: Atomic<u32>,
+    told: Atomic<u32>,
+    each: [Signal; PLACES],
+    // The eventfds no signal has.
+    spare: [i32; PLACES],
+    spares: usize,
+}
+
+static SIGNALS: Signals;
+
+fn all() -> &mut Signals {
+    At::of(SIGNALS).get()
+}
+
+fn of(i: usize) -> &mut Signal {
+    let each: At<Signal> = At(at_of(&all().each));
+    each.nth(i).get()
+}
+
+// Whether `set` has the signal at place `i`.
+fn has(set: u32, i: usize) -> Bool {
+    set >> (i.wrap::<u32>() & 31) & 1 == 1
+}
+
+// Those that ask a process to end, INT and TERM: one its holder never told of is sent again as the holder
+// closes.
+const ENDS: u32 = 1 << 2 | 1 << 15;
+
+// Sends the signal at place `i`, which came and has no holder any more, to what it does without one, where
+// it asks for an end nobody was told of. Either the handler or the close comes here first, and takes the
+// mark.
+fn passed_on(i: usize) with Kernel {
+    let s = all();
+    let bit = 1u32 << (i.wrap::<u32>() & 31);
+    let came = s.came.fetch_and(!bit, SeqCst) & bit;
+    if came & ENDS & !s.told.load(Acquire) != 0 {
+        call3(KILL, call1(GETPID, 0).wrap(), i, 0);
+    }
+}
+
+// The handler: system calls and atomics alone.
+export "C" fn weir_dev_signal_came(signal: i32) with Kernel {
+    let e = *errno();
+    let i: usize = usize::from(signal.wrap::<u32>()) & 31;
+    all().came.fetch_or(1u32 << (signal.wrap::<u32>() & 31), SeqCst);
+    // The mark, then the holder; the close takes the holder away, then looks at the mark.
+    let wake = of(i).wake.load(SeqCst);
+    if wake != 0 { post(wake -% 1) } else { passed_on(i) };
+    *errno() = e
+}
+
+const ONE: [u64; 1] = [1];
+
+fn post(fd: i32) with Kernel {
+    whole(|| call3(WRITE, wide(fd), at_of(&ONE), 8));
+}
+
+fn drain(fd: i32) with Kernel {
+    second(READ, wide(fd), &mut words(0, 0), 8, 0);
+}
+
+// The signals that `fd` has.
+fn held_by(fd: i32) -> u32 {
+    let set = 0u32;
+    for i in 0..PLACES {
+        if of(i).fd.load(Acquire) == fd +% 1 { set |= 1u32 << (i.wrap::<u32>() & 31) }
+    };
+    set
+}
+
+const OWN: usize = 0x800 | 0x8_0000;
+
+const DUPFD_CLOEXEC: usize = 1030;
+
+const RESTART: u64 = 0x1000_0000;
+
+const ON_STACK: u64 = 0x800_0000;
+
+const UNBLOCK: usize = 1;
+
+// SIGNALS of the set `asked`.
+pub fn open(asked: i64) -> Result<i32, i32> with Futex, Kernel {
+    if asked == 0 || asked & !ALL != 0 { return Err(EINVAL) };
+    lock(Word::new(ptr_addr(SIGNALS)));
+    let r = taken(asked.wrap());
+    unlock(Word::new(ptr_addr(SIGNALS)));
+    r
+}
+
+fn taken(set: u32) -> Result<i32, i32> with Kernel {
+    let s = all();
+    for i in 0..PLACES { if has(set, i) && of(i).fd.load(Relaxed) != 0 { return Err(EBUSY) } };
+    let wake: i32 = if s.spares == 0 {
+        known(call3(EVENTFD, 0, OWN, 0))?.wrap()
+    } else {
+        s.spares -%= 1;
+        s.spare[s.spares & 31]
+    };
+    let fd: i32 = match known(call3(FCNTL, wide(wake), DUPFD_CLOEXEC, 0)) {
+        Ok(fd) => fd.wrap(),
+        Err(e) => {
+            keep(wake);
+            return Err(e)
+        },
+    };
+    // What came before the last holder's close is not this one's.
+    s.came.fetch_and(!set, AcqRel);
+    s.told.fetch_and(!set, AcqRel);
+    for i in 0..PLACES {
+        if !has(set, i) { continue };
+        let g = of(i);
+        g.wake.store(wake +% 1, Release);
+        g.fd.store(fd +% 1, Release);
+        action(i.wrap(), 0, &mut g.was);
+        if g.was[0] == IGNORED { continue };
+        let how = [0u64; 19];
+        how[0] = ptr_addr(fn_addr(weir_dev_signal_came)).wrap();
+        how[17] = RESTART | ON_STACK;
+        action(i.wrap(), at_of(&how), &mut [0u64; 19]);
+    };
+    // One the process was started with held back would come to no thread.
+    second(SIGPROCMASK, UNBLOCK, &mut words(u64::from(set) >> 1, 0), 0, 8);
+    Ok(fd)
+}
+
+fn keep(wake: i32) {
+    let s = all();
+    s.spare[s.spares & 31] = wake;
+    s.spares +%= 1
+}
+
+// RECV of signal descriptor `fd`: how many signals `to` got, a byte each, the lowest number first.
+pub fn next(fd: i32, to: &mut [u8]) -> i64 with Kernel {
+    if to.is_empty() { return 0 -% i64::from(EINVAL) };
+    let set = held_by(fd);
+    drain(fd);
+    let there = all().came.fetch_and(!set, AcqRel) & set;
+    let came = there;
+    let n = take(&mut came, to);
+    all().told.fetch_or(there & !came, AcqRel);
+    if came != 0 {
+        all().came.fetch_or(came, AcqRel);
+        post(fd)
+    };
+    if n == 0 { 0 -% i64::from(EAGAIN) } else { n.wrap() }
+}
+
+// Whether a RECV of signal descriptor `fd`, found ready to read, would be answered. A late write would keep
+// it ready for nothing.
+pub fn is_ready(fd: i32) -> Bool with Kernel {
+    let set = held_by(fd);
+    if all().came.load(Acquire) & set != 0 { return true };
+    drain(fd);
+    if all().came.load(Acquire) & set == 0 { return false };
+    post(fd);
+    true
+}
+
+// KILL of signal descriptor `fd`: to this process, which may be ignoring it.
+pub fn send(fd: i32, signal: i64) -> Result<i64, i32> with Kernel {
+    if !(0 < signal < 32) || !has(held_by(fd), signal.wrap()) { return Err(EINVAL) };
+    known(call3(KILL, call1(GETPID, 0).wrap(), signal.wrap(), 0))
+}
+
+// Before the close of signal descriptor `fd`: each signal does again what it did. One still on its way, by a
+// KILL of the program's own say, does nothing, unless it asks for an end that was never told of: that one
+// is not to be lost.
+pub fn closing(fd: i32) with Futex, Kernel {
+    let set = held_by(fd);
+    let wake = 0i32;
+    lock(Word::new(ptr_addr(SIGNALS)));
+    for i in 0..PLACES {
+        if !has(set, i) { continue };
+        let g = of(i);
+        if !has(ENDS & !all().told.load(Acquire), i) {
+            // What is pending goes as the signal is ignored.
+            let how = [0u64; 19];
+            how[0] = IGNORED;
+            action(i.wrap(), at_of(&how), &mut [0u64; 19]);
+        };
+        action(i.wrap(), at_of(&g.was), &mut [0u64; 19]);
+        wake = g.wake.load(Relaxed);
+        g.wake.store(0, SeqCst);
+        g.fd.store(0, Release);
+        passed_on(i)
+    };
+    if wake != 0 { keep(wake -% 1) };
+    unlock(Word::new(ptr_addr(SIGNALS)))
+}

@@ -1,0 +1,93 @@
+// `std::program::ran`: what a program run inside a test reads and writes, and the status it ends
+// with, returned or given to `exit`. Reads are a file's: as much as fits, a line at a time, nothing
+// at the end. A run knows nothing of the one before.
+use std::buf::{Buf};
+use std::program::{ran};
+use std::env::{GivenEnv, args, var_or};
+use std::io::{StdoutWrite, read_line, read_to_end, write_all};
+use std::string::{eprint, print};
+use std::test::{assert_eq, assert_ok, assert_text};
+
+// Adds its arguments, or the numbers of its input when it has none.
+fn sum() -> ExitCode with Alloc, Env, Exit, Panic, Stderr, Stdin, Stdout {
+    let words = args();
+    if words.is_empty() {
+        let line: Buf<u8> = Buf::new();
+        while assert_ok(read_line(&mut line)) {
+            words.push(line.as_slice().trim().to_buf());
+            line.clear()
+        }
+    };
+    let total = 0;
+    for w in &words {
+        match w.as_slice().parse_int() {
+            Ok(n) => total += n,
+            Err(e) => {
+                eprint(f"sum: {w}: {e}\n");
+                exit(2)
+            },
+        }
+    }
+    print(f"{total}\n");
+    if total == 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+#[test]
+fn a_program_reads_its_arguments_or_its_input() with Alloc, Lock, Panic {
+    let r = ran(&[b"1", b"20"], b"300\n", || sum());
+    assert_text(&r.out, "21\n");
+    assert_text(&r.err, "");
+    assert_eq(r.code, 0);
+    let r = ran(&[], b"300\n 4 \n5", || sum());
+    assert_text(&r.out, "309\n");
+    let r = ran(&[], b"", || sum());
+    assert_text(&r.out, "0\n");
+    assert_eq(r.code, 1)
+}
+
+#[test]
+fn an_exit_keeps_what_was_written() with Alloc, Lock, Panic {
+    let r = ran(&[b"1", b"x"], b"", || sum());
+    assert_text(&r.out, "");
+    assert_text(&r.err, "sum: x: invalid digit found in string\n");
+    assert_eq(r.code, 2)
+}
+
+#[test]
+fn input_is_read_as_a_files() with Alloc, Lock, Panic {
+    let r = ran(&[], b"abc\nde\nf", || {
+        let (b, rest) = ([0u8; 2], Buf::new());
+        assert_eq(Stdin.read_line(&mut b), Ok(2));
+        assert_eq(&b[..], b"ab");
+        // Its line goes on where the view ended.
+        assert_eq(Stdin.read_line(&mut b), Ok(2));
+        assert_eq(&b[..], b"c\n");
+        assert_eq(read_to_end(&mut rest), Ok(4));
+        assert_eq(&rest[..], b"de\nf");
+        assert_eq(Stdin.read(&mut b), Ok(0));
+        ExitCode::from(9)
+    });
+    assert_eq(r.code, 9)
+}
+
+// Bytes that are no text are what was written, by each way of writing; variables are a handler's.
+#[test]
+fn what_it_writes_is_bytes_in_order() with Alloc, Lock, Panic {
+    let r = ran(&[b"unseen"], b"", || {
+        with GivenEnv(b"", &[], &[b"NAME=w\xffrld"]);
+        print("hello ");
+        with StdoutWrite;
+        write_all(&var_or(b"NAME", b"")).expect("written");
+        assert_eq(args().len(), 0);
+        ExitCode::SUCCESS
+    });
+    assert_eq(&r.out[..], b"hello w\xffrld")
+}
+
+fn main() -> ExitCode with Alloc, Env, Exit, Panic, Stderr, Stdin, Stdout {
+    sum()
+}
+
+//> 0
+//> outcome: exit 1
+//> trace:

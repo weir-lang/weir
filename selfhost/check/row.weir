@@ -1688,6 +1688,8 @@ pub struct Follow {
     // Where the program is published, those of which a clause, or the `finally` where true, holds that as
     // it drives a body.
     pub sticks: HashSet<(HandlerId, Bool)>,
+    // Likewise, what of theirs they hold there, as `Sum::whys` numbers it (check::migrate).
+    pub kept: HashSet<(HandlerId, Bool, u32)>,
 }
 
 // The units that a fixed point still has to go over, all of them at first. They go in rounds, each in
@@ -1770,6 +1772,7 @@ impl Follow {
             keeps: Buf::new(),
             past: HashSet::new(),
             sticks: HashSet::new(),
+            kept: HashSet::new(),
         };
         for i in 0..f.units.len() {
             f.behind.push(
@@ -3383,6 +3386,28 @@ impl Follow {
                 let is = c.ty ?? continue;
                 if !rows(&cx.prog.names, ns).contains(&c.name) { continue };
                 for &op in &waits_on(cx, caps, i, is.effect) { out.push((By::Param(i), op)) }
+            }
+        };
+        out
+    }
+
+    // The capability parameters that unit `u` itself ends values of a type parameter with.
+    pub fn ending(&self, cx: &Cx, u: usize) -> Buf<u32> with Alloc, Panic {
+        let out: Buf<u32> = Buf::new();
+        for &a in self.acts(u) {
+            for &i in &self.ended_by(cx, u, a) { if !out.contains(&i) { out.push(i) } }
+        };
+        out
+    }
+
+    // Those that act `a` of unit `u` does.
+    pub fn ended_by(&self, cx: &Cx, u: usize, a: Act) -> Buf<u32> with Alloc, Panic {
+        let out: Buf<u32> = Buf::new();
+        let Did::Ends(t, _) = a.did else { return out };
+        for &p in self.unseen.get(&t) ?? return out {
+            let ns = cx.prog.tparam(p).drops ?? continue;
+            for c in rows(&cx.prog.caps, self.caps_of(cx, u)), i in 0u32.. {
+                if rows(&cx.prog.names, ns).contains(&c.name) { out.push(i) }
             }
         };
         out

@@ -2,6 +2,7 @@
 // and many one-byte changes of a text that has each kind of value: they take the same texts for
 // the same values, and ask their `Alloc` for no more than a constant times the text's length. A
 // number no float holds is refused by both, not read as an infinity.
+use std::alloc::{Allocated, Counting};
 use std::buf::{Buf};
 use std::codec::{JsonIndex, from_json, from_json_in};
 use std::json::{Json, from_slice};
@@ -11,24 +12,9 @@ const STRINGS: &[u8] = b"[\"x\\n\\u00e9\\ud83d\\ude00\",\"\xc3\xa9\"]";
 const NUMBERS: &[u8] = b"[1,-2.5,3e2,0]";
 const NESTED: &[u8] = b"{\"a\":[[],{}],\"b\":null,\"a\":true}";
 
-// Counts the bytes asked for.
-handler Counting(mut n: &mut usize) for Alloc in up with up: Alloc {
-    fn alloc(l) {
-        *self.n +%= l.size;
-        up.alloc(l)
-    }
-    fn free(m) {
-        up.free(m)
-    }
-    fn resize(m, l) {
-        *self.n +%= l.size;
-        up.resize(m, l)
-    }
-}
-
 // Whether both take `b`.
 fn agree(ix: &mut JsonIndex, b: &[u8]) -> Bool with Alloc, Panic {
-    let asked = 0usize;
+    let asked = Allocated {};
     let taken = with Counting(&mut asked) {
         let x = from_slice(b);
         let y = from_json_in::<Json>(ix, b);
@@ -44,14 +30,14 @@ fn agree(ix: &mut JsonIndex, b: &[u8]) -> Bool with Alloc, Panic {
             _ => Panic.panic("one reader takes what the other refuses"),
         }
     };
-    assert(asked <= 400 * b.len() + 6000, "more memory than a constant times the text");
+    assert(asked.bytes <= 400 * b.len() + 2000, "more memory than a constant times the text");
     taken
 }
 
 fn cut(text: &[u8]) with Alloc, Panic {
     let ix = JsonIndex::new();
     assert(agree(&mut ix, text), "the whole");
-    for n in 0..text.len() { assert(!agree(&mut ix, &text[..n]), "a cut is a value") }
+    for n in 0..text.len() { assert_eq((n, agree(&mut ix, &text[..n])), (n, false)) }
 }
 
 // Every byte of `text` in turn made each of `others`.

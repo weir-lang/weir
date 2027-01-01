@@ -1,0 +1,33 @@
+// surface-only R-bound-quiet-under-a-lock ❌ R-Bound: what runs under a lock performs on a capability whose clause waits for a task that takes the same lock (decision 17398)
+//~ ERROR R-Bound @32
+//~ ERROR R-NoReentry @32
+//~ UNCHECKED inconclusive deadlock
+use std::task::{Pool, Scope};
+
+effect Y {
+    fn y() -> Int;
+}
+
+// Its clause takes no edge, but another task runs while it does.
+handler Waits(m: &Mutex<Int>): shared for Y with Lock, Alloc, Reactor, Sys, Threads {
+    fn y() {
+        with Pool(slots(), 1, atomic(false)) {
+            with Scope(open()) { fork(|| self.m.with_lock(|n| { *n = 2 })) }
+        };
+        1
+    }
+}
+
+fn f(m: &Mutex<Int>) -> Int with Lock, Y {
+    m.with_lock(|n| {
+        let a = y();
+        *n +% a
+    })
+}
+
+fn main() -> Int with Lock, Alloc, Reactor, Sys, Threads {
+    let m = mutex(1);
+    with Waits(&m);
+    // Bound to `Y: quiet`.
+    f(&m)
+}

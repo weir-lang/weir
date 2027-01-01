@@ -8,7 +8,7 @@
 use std::buf::{Buf};
 use std::string::{String};
 use std::test::{assert_eq};
-use lsp::source::{Source};
+use lsp::source::{Source, name_of};
 use surface::token::{Ident, Kw, Label, Sym, Tok};
 use surface::tree::{Id, Kind, Tree};
 use surface::word::{Word};
@@ -44,7 +44,7 @@ impl Locals {
         let w = Walk { tree, src, scope: Buf::new(), names: Buf::new(), stop: None };
         w.inside(tree.root());
         let Walk { names, .. } = w;
-        names.sort_by(|a, b| a.at.0 < b.at.0);
+        names.sort_by(|a, b| a.at.0.cmp(&b.at.0));
         Locals { names }
     }
 
@@ -80,7 +80,17 @@ impl Walk {
             Some(StmtWith) => self.bind_after(n),
             Some(ExprFor | ExprWith | ExprPar | ExprFieldLoop) => self.bind_for_body(n),
             Some(ExprIf | ExprWhile) => self.bind_for_first(n, depth),
-            Some(_) => for c in self.tree.parts(n) { if self.part(n, c) { return } },
+            Some(k) => {
+                // A block's own `const` is in scope in all of it.
+                if k is Block {
+                    for c in self.tree.nodes(n) {
+                        if self.tree.is(c, Kind::Const) && let Some(t) = name_of(self.tree, c) {
+                            self.bind(t)
+                        }
+                    }
+                };
+                for c in self.tree.parts(n) { if self.part(n, c) { return } }
+            },
             None => (),
         };
         if self.stops_in(n) { return };
@@ -188,12 +198,21 @@ impl Walk {
     }
 
     // Binds the names a form writes itself: those of its patterns, and a name before `=`, `in`, `:`
-    // or `;`. A `par`'s first name is the capability it uses.
+    // or `;`. A `par`'s first name is the capability it uses, and the one name of `with a;` or
+    // `with a { … }` the region's owner that it opens, where a local has it.
     fn bind_heads(&mut self, n: Id) with Alloc, Panic {
+        let installs = self.tree.kind(n) is Some(StmtWith | ExprWith);
         for c in self.tree.parts(n) {
             match self.tree.form(c) {
                 Node(Pattern) => self.pattern(c),
                 Leaf(Label) => self.bind(c),
+                Leaf(Ident(_)) if installs => {
+                    if self.beside(c, true) is Some(Sym(Assign)) {
+                        self.bind(c)
+                    } else if self.beside(c, false) is Some(Kw(With)) {
+                        self.used(c)
+                    }
+                },
                 Leaf(Ident(_)) => {
                     let binds = match self.beside(c, true) {
                         Some(Sym(Assign | Colon | Semi)) | Some(Kw(In)) => true,
@@ -346,6 +365,32 @@ fn a_name_means_the_innermost_binder_before_it() with Alloc, Panic {
         shown(src).as_bytes(),
         b"T1:1 T1:1 x2:1 n2:1 x5:4 a5:1 x8:8 y8:3 x8:8 x9:2 n11:1 i12:11 'l12:11 n12:1 x14:14 x14:14 y14:3 x15:2 ",
     )
+}
+
+#[test]
+fn a_const_is_in_scope_in_all_of_its_block() with Alloc, Panic {
+    let src = b"fn f() {
+    g(N);
+    const N: Int = M;
+    { const N: Int = 2; N };
+    N
+}
+fn g() { N }
+";
+    assert_eq(shown(src).as_bytes(), b"N2:3 N4:4 N5:3 ")
+}
+
+#[test]
+fn an_install_names_its_handler_and_a_region_its_owner() with Alloc, Panic {
+    let src = b"fn f(H: Int) {
+    let a = arena();
+    with a;
+    with c = L;
+    with L;
+    with a { c.put(L) }
+}
+";
+    assert_eq(shown(src).as_bytes(), b"a3:2 a6:2 c6:4 ")
 }
 
 #[test]

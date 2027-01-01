@@ -1,0 +1,1418 @@
+//! Property tests: a check run on many drawn inputs, and the simplest one that fails shown. A
+//! random test, as others call it: Haskell's QuickCheck, Python's `hypothesis` and Rust's
+//! `proptest`. [`check`] runs a closure, a test like any other whose assertions fail by a panic,
+//! and the closure draws its inputs where it needs them: [`any`] is a value of any type, [`any_in`]
+//! one of a range, [`any_of`] one of a list, and `while more()` a loop that runs any number of
+//! times. [`check_n`] tries as many cases as it is told, and [`find`] answers the simplest case
+//! that fails in place of failing, for a test that plants a mistake. A few inputs written out are
+//! [`std::test::each_row`]'s, an operation that fails at each place in turn
+//! [`std::sim::each_fault`]'s, and random numbers for a program [`std::rand`]'s.
+//!
+//! A sort that must keep the length and change nothing when run again:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::prop::{any, check};
+//! use std::string::{println};
+//! use std::test::{assert_eq};
+//!
+//! fn sorted(xs: Buf<u8>) -> Buf<u8> {
+//!     xs.sort_by(|a, b| a.cmp(b));
+//!     xs
+//! }
+//!
+//! fn main() with Alloc, Panic, Stdout {
+//!     check(|| {
+//!         let xs: Buf<u8> = any();
+//!         let once = sorted(xs.clone());
+//!         assert_eq(once.len(), xs.len());
+//!         assert_eq(sorted(once.clone()), once)
+//!     });
+//!     println("holds")
+//! }
+//!
+//! //> holds
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! **A draw is an operation** of the effect [`Case`], so there are no generators to combine: a
+//! function that draws is a function with `Case` in its row, it may use what it drew to decide what to
+//! draw next, and it may draw between two calls of the code under test. (So `more` is not a function
+//! to import: it is there wherever a `Case` is.) A `Case` serves [`std::rand::Draw`] and
+//! [`std::rand::Random`] too. So a handler that stands for a network asks `fault(30)` whether this
+//! request fails, [`std::sim::disk_faults`] asks it at each file operation, and
+//! [`std::sim::drawn_world`] asks which task runs next, and each answer is an input of the case as the
+//! others are: found, made simpler and kept with them.
+//!
+//! **What is tried.** Of the 140 cases of a `check` the first 100 are the simplest there are, in
+//! order: a case costs the sum of its answers, each counted from the simplest, 0, the first variant,
+//! the start of a range, an empty list, no fault. If a property has fewer cases than that, all of them
+//! were tried and it holds. The other 40 draw at random, with a liking for ends of ranges, small numbers
+//! and those around a power of two or of ten; half of them repeat what they drew before, so that a key
+//! comes back and two lists share a part. The cases are the same in every run.
+//!
+//! **What is not looked at.** A `check` that passes has seen 140 cases and no more. Most draw fewer than
+//! 25 answers and none more than 128, two for each element of a list, so that no list of bytes in it is
+//! longer than 63 and most are shorter than 12. A mistake at the 256th element, at a constant that is no
+//! power, in a name of more than a few letters that must come twice, or on one day of a century is
+//! missed. So draw on purpose what the code treats apart: the size, `any_in(250..260)` elements; the
+//! constant, `any_of(&[3599, 3600, 3601])`; the name, `any_of` a few; for a parser a valid text, and then
+//! change some bytes of it. And look further by [`check_n`], natively: past the first hundred random
+//! cases some have up to 1,024 answers.
+//!
+//! **A failure** is made simpler by its answers, not by its values: the case is run again with some
+//! left out or lowered, and what fails alike is kept. So what a draw promises, a value within its
+//! range, an index below the length drawn before it, holds of the simplest case as well, and no type
+//! says how to shrink it. The report has each value drawn, a line for each round of `while more()`,
+//! and then the assertion as it fails with them:
+//!
+//! ```text
+//! case 46 fails with
+//!   1 "low"
+//!   Put { name: "", count: 1 } fault
+//! to keep it: kept("0.0.1.1.0.1.1", …)
+//! assert_eq failed: left 1, right 0
+//! ```
+//!
+//! **To keep a failure**, call [`kept`] with its text and the same closure, or, where the property is
+//! a function of what it is given (`check(|| parses(any()))`), call that function with the value: this
+//! stays right when the draws change.
+//!
+//! **Where a closure may assert**: anywhere in it, the body of a drawn world included. Two places let
+//! no panic out, a task and the scope of a `MemFs`: there an assertion stands in [`in_case`]. The files
+//! of a `MemFs` outlast it, so a case that has some begins by removing those of the last. A closure
+//! that returns early passes: to know that some case got further, count in a local declared outside,
+//! and assert on it after the `check`.
+//!
+//! **Cost.** `weir test` interprets, and gives a test 1,000,000 steps: `check` of a closure that draws
+//! a list of bytes and does nothing takes about a quarter of them. A test that runs out says so: give it
+//! fewer cases, `check_n(40, …)`, or run it by `weir test --native`, where a hundred thousand such cases
+//! take a tenth of a second. A closure that draws again until it likes the answer (`while n % 2 == 0`)
+//! costs hundreds of draws a case: draw what is wanted, `2 * any_in(0..50) + 1`.
+use buf::{Buf};
+use bytes::{parse_u64, split};
+use cell::{OnceCell};
+use cmp::{max, min};
+use debug::{Debug, DeriveDebug};
+use iter::{Range, RangeInclusive};
+use panic::{catch_detail, catch_panic, panic_with};
+use rand::{Draw, Random, Uniform};
+use string::{Fmt, String, Utf8View};
+
+// ---- drawing ----
+
+/// The inputs of one case, each asked for where it is needed; [`check`] answers. The operations of
+/// [`Draw`] are for code that stands for the world (`fault(30)`, `pick(3)`), those of [`Random`] for
+/// code under test that draws random numbers. At random every `u64` is alike likely; of the simplest
+/// cases the answers are 0 and a few numbers far apart; and as a lower one never makes
+/// [`std::rand::below`] answer more, what the code makes of them is made simpler too.
+pub effect Case : Draw + Random {
+    /// One of `0..n`, or any `u64` when `n` is 0. [`any`] and [`any_in`] are made of it.
+    fn whole(n: u64) -> u64;
+    /// Which of `n` variants [`DeriveArbitrary`] makes: [`Case::whole`], but not for ever the simplest,
+    /// so that a type that holds itself ends.
+    fn variant(n: u64) -> u64;
+    /// Whether to go round once more, nine times in ten at random and more often in a long case:
+    /// `while more() { … }`. The simplest answer is no.
+    fn more() -> Bool;
+    /// Whether the case is being run to be shown, by [`Case::tell`].
+    fn telling() -> Bool;
+    /// Adds `text` to what is shown of the case.
+    fn tell(text: Utf8View);
+    /// The case fails, once its closure returns, with `why` and what a panic would say beside it. The
+    /// first of a case counts. See [`in_case`].
+    fn fail(why: Str, detail: &[u8]);
+}
+
+/// A type [`any`] draws values of: the integers, `f32` and `f64`, `Bool`, `char`, `String`, `Unit`,
+/// `Option`, `Result`, `Box`, `Buf`, tuples of up to four, and, with `copy` keys, `HashMap`, `HashSet`,
+/// `BTreeMap`, `BTreeSet`, and `Deque`. A struct or an enum takes the derive, `impl Arbitrary for Op =
+/// DeriveArbitrary;`.
+///
+/// Write `arbitrary` by hand where a value must keep a promise its fields do not state. It draws as a
+/// test does, by [`any`] (whose row has `Alloc`, whatever the type), [`any_in`] and [`any_of`]:
+///
+/// ```weir
+/// use std::debug::{Debug, DeriveDebug};
+/// use std::prop::{Arbitrary, Case, any, any_in, check};
+/// use std::test::{assert};
+///
+/// struct Span: copy {
+///     lo: u32,
+///     hi: u32,
+/// }
+///
+/// impl Debug for Span = DeriveDebug;
+///
+/// // `lo` is never past `hi`.
+/// impl Arbitrary for Span {
+///     fn arbitrary() -> Span with Case {
+///         let lo = any_in(0..100);
+///         Span { lo, hi: any_in(lo..=100) }
+///     }
+/// }
+///
+/// fn main() with Alloc, Panic {
+///     check(|| {
+///         let s: Span = any();
+///         assert(s.lo <= s.hi && s.hi <= 100, "in order")
+///     })
+/// }
+///
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+///
+/// No other module can give an array the impl. Fill one, `let key = [0u8; 16]; for b in &mut key { *b =
+/// any() }`, or write out a short one, `[any(), any(), any()]`.
+pub trait Arbitrary {
+    /// Any value of the type; the one whose draws are all 0 is the simplest.
+    fn arbitrary() -> Self with Case, Alloc;
+}
+
+/// Derived [`Arbitrary`]: any variant, then any value for each field. The simplest variant, and the
+/// one drawn once a case has drawn enough, is the first that ends: no field of it is a `Box` or a
+/// tuple. So a tree ends whatever variant it declares first.
+impl DeriveArbitrary<T: reflect(Arbitrary)> Arbitrary for T {
+    fn arbitrary() -> T with Case, Alloc {
+        let n = 0u64;
+        comptime for v in variants::<T>() { n +%= 1 };
+        let k = if n > 1 { variant(n) } else { 0 };
+        // Answer 0 is the first variant that ends, and those before it are one answer later. So
+        // which one it is matters only to answer 0, and to the others where none before them ends.
+        let (at, ends) = (0u64, n);
+        comptime for v in variants::<T>() {
+            if ends == n && (k == 0 || at < k) {
+                let open = false;
+                comptime for f in v.fields() { open = open || may_not_end(type_name::<f>()) };
+                if !open { ends = at }
+            };
+            at +%= 1
+        };
+        let which = if ends == n { k -| 1 } else if k == 0 { ends } else { k };
+        at = 0;
+        comptime for v in variants::<T>() {
+            if at == which { return [v] { [f]: f::arbitrary() } };
+            at +%= 1
+        };
+        // `variant(n)` is below `n`.
+        loop {}
+    }
+}
+
+// Whether the simplest value of the type `field`, by its name as reflection has it, may hold one of
+// the enum that it is a field of: a box always holds something, and a tuple's name does not say what;
+// a list or an `Option` holds nothing.
+fn may_not_end(field: Str) -> Bool {
+    field.as_bytes() is [b'B', b'o', b'x', b'[', ..] | [b'T', b'u', b'p', b'l', b'e', ..]
+}
+
+/// Any value of `T`, a type that is [`Arbitrary`]: `let xs: Buf<u8> = any();`. A call says the type
+/// where it takes the value, `parses(any())`. A number is any of its type, 0 the simplest, then 1 or
+/// -1; a list or a string is empty at its simplest; a float is finite.
+pub fn any<T: Arbitrary + Debug + drops {Alloc}>() -> T with Case, Alloc {
+    if !telling() { return T::arbitrary() };
+    // The loops within the value are not the test's, and begin no line.
+    let x = with Within { T::arbitrary() };
+    say(&x);
+    x
+}
+
+/// A number of `r`, `0..n` or `lo..=hi`, for every integer type; its start is the simplest. Of an empty
+/// range, `5..5`, it is the start too, which is not in it. The compiler does not know that the number
+/// is in the range: a call that `requires` it wants an `if`.
+pub fn any_in<T: Uniform + Debug + copy, R: Span<T>>(r: R) -> T with Case {
+    let (lo, last) = r.ends();
+    let x = match last {
+        Some(d) if d > 0 => T::from_key(lo.key() +% whole(d +% 1)),
+        _ => lo,
+    };
+    if telling() { say(&x) };
+    x
+}
+
+/// One of `xs`, the first the simplest: `any_of(b"{}[]\",:0")`, `any_of(&["", "a", "ab"])`.
+pub fn any_of<T: Debug + copy + owned>(xs: &[T]) -> T with Case requires 0 < xs.len() {
+    let i = whole(xs.len().wrap::<u64>()).wrap::<usize>();
+    let x = if i < xs.len() { xs[i] } else { xs[0] };
+    if telling() { say(&x) };
+    x
+}
+
+/// Runs `f`, whose panic fails the case and goes no further: for what a panic may not leave, a task
+/// and a [`std::memfs::MemFs`], so that an assertion can stand in them. A world of
+/// [`std::sim::drawn_world`] needs none for its body, only for the tasks it starts.
+///
+/// ```weir
+/// use std::prop::{any_in, check, in_case};
+/// use std::sim::{drawn_world};
+/// use std::sync::{Channel};
+/// use std::task::{Tasks};
+/// use std::test::{assert_eq};
+///
+/// fn main() with Alloc, Lock, Panic {
+///     check(|| {
+///         let (n, c) = (any_in(0..5), Channel::new(2));
+///         drawn_world(0, || {
+///             spawn(|| in_case(|| { for i in 0..n { assert_eq(c.recv(), Some(i)) } }));
+///             for i in 0..n {
+///                 let _ = c.send(i);
+///             }
+///         })
+///     })
+/// }
+///
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn in_case(f: fn() with Panic) with Case {
+    let said = [0u8; 4096];
+    if let Err((m, n)) = catch_detail(&mut said, f) {
+        Case.fail(m, if n <= said.len() { &said[..n] } else { b"" })
+    }
+}
+
+/// A range [`any_in`] draws from: `a..b` and `a..=b`.
+pub trait Span<T> {
+    /// The first number, and how far the last is from it; `None` for an empty range.
+    fn ends(self) -> (T, Option<u64>);
+}
+
+impl<T: Uniform + copy> Span<T> for Range<T> {
+    fn ends(self) -> (T, Option<u64>) {
+        (self.start, self.end.key().checked_sub(self.start.key() +| 1))
+    }
+}
+
+impl<T: Uniform + copy> Span<T> for RangeInclusive<T> {
+    fn ends(self) -> (T, Option<u64>) {
+        (self.start, self.end.key().checked_sub(self.start.key()))
+    }
+}
+
+handler Within for Case with outer: Case {
+    fn more() {
+        outer.whole(2) == 1
+    }
+    // The value is told whole, not what it is made of too.
+    fn telling() {
+        false
+    }
+    ..outer
+}
+
+handler Told for Fmt with Case {
+    fn put(s) {
+        tell(s)
+    }
+}
+
+fn say<T: Debug>(x: &T) with Case {
+    tell(Utf8View::of_str(" "));
+    with Told;
+    x.debug()
+}
+
+// ---- the values of std's types ----
+
+// 0, -1, 1, -2, …: the least and the greatest number last.
+fn signed(z: u64) -> u64 {
+    (z >> 1) ^ (0 -% (z & 1))
+}
+
+impl Arbitrary for u8 {
+    fn arbitrary() -> u8 with Case {
+        whole(1 << 8).wrap::<u8>()
+    }
+}
+
+impl Arbitrary for u16 {
+    fn arbitrary() -> u16 with Case {
+        whole(1 << 16).wrap::<u16>()
+    }
+}
+
+impl Arbitrary for u32 {
+    fn arbitrary() -> u32 with Case {
+        whole(1 << 32).wrap::<u32>()
+    }
+}
+
+impl Arbitrary for u64 {
+    fn arbitrary() -> u64 with Case {
+        whole(0)
+    }
+}
+
+impl Arbitrary for usize {
+    fn arbitrary() -> usize with Case {
+        whole(0).wrap::<usize>()
+    }
+}
+
+impl Arbitrary for i8 {
+    fn arbitrary() -> i8 with Case {
+        signed(whole(1 << 8)).wrap::<i8>()
+    }
+}
+
+impl Arbitrary for i16 {
+    fn arbitrary() -> i16 with Case {
+        signed(whole(1 << 16)).wrap::<i16>()
+    }
+}
+
+impl Arbitrary for i32 {
+    fn arbitrary() -> i32 with Case {
+        signed(whole(1 << 32)).wrap::<i32>()
+    }
+}
+
+impl Arbitrary for i64 {
+    fn arbitrary() -> i64 with Case {
+        signed(whole(0)).wrap::<i64>()
+    }
+}
+
+impl Arbitrary for isize {
+    fn arbitrary() -> isize with Case {
+        signed(whole(0)).wrap::<isize>()
+    }
+}
+
+impl Arbitrary for Int {
+    fn arbitrary() -> Int with Case {
+        signed(whole(0)).wrap::<Int>()
+    }
+}
+
+// Small whole numbers, then any bits but those of the infinities and what is no number: an
+// exponent of all ones loses one.
+impl Arbitrary for f64 {
+    fn arbitrary() -> f64 with Case {
+        let v = whole(0);
+        if v < 256 { return signed(v).wrap::<Int>().nearest::<f64>() };
+        f64::from_bits(if v >> 52 & 0x7ff == 0x7ff { v ^ 1 << 52 } else { v })
+    }
+}
+
+// As an `f64`: small whole numbers, then any bits of a finite number.
+impl Arbitrary for f32 {
+    fn arbitrary() -> f32 with Case {
+        let v = whole(1 << 32).wrap::<u32>();
+        if v < 256 { return signed(u64::from(v)).wrap::<Int>().nearest::<f32>() };
+        f32::from_bits(if v >> 23 & 0xff == 0xff { v ^ 1 << 23 } else { v })
+    }
+}
+
+impl Arbitrary for Bool {
+    fn arbitrary() -> Bool with Case {
+        whole(2) == 1
+    }
+}
+
+impl Arbitrary for Unit {
+    fn arbitrary() -> Unit {
+        ()
+    }
+}
+
+// What text goes wrong at: line ends, NUL, one that joins the one before it, the mark some files
+// begin with, one that is longer in upper case and one in lower, and the first and last characters
+// of each length in UTF-8.
+const ODD: [char; 14] = [
+    '\n',
+    '\t',
+    '\0',
+    '\r',
+    '\u{301}',
+    '\u{feff}',
+    'ß',
+    'İ',
+    '\u{80}',
+    '\u{7ff}',
+    '\u{800}',
+    '\u{ffff}',
+    '\u{10000}',
+    '😀',
+];
+
+// `a` to `z`, the characters from the space to the backquote, those after `z`, `ODD`, then all from
+// U+0080 on, the surrogates left out.
+impl Arbitrary for char {
+    fn arbitrary() -> char with Case {
+        let n = whole(109 + 0x10f780);
+        let v = n.wrap::<u8>();
+        if n < 26 { return char::from(b'a' +% v) };
+        if n < 91 { return char::from(b' ' +% (v -% 26)) };
+        if n < 95 { return char::from(b'{' +% (v -% 91)) };
+        let i = n.wrap::<usize>() -% 95;
+        if i < ODD.len() { return ODD[i] };
+        let c = (n -% 109).wrap::<u32>() +% 0x80;
+        char::try_from(if c < 0xd800 { c } else { c +% 0x800 }) ?? 'a'
+    }
+}
+
+impl Arbitrary for String {
+    fn arbitrary() -> String with Case, Alloc {
+        let s = String::new();
+        while more() { s.push(char::arbitrary()) };
+        s
+    }
+}
+
+impl<T: Arbitrary> Arbitrary for Option<T> {
+    fn arbitrary() -> Option<T> with Case, Alloc {
+        if whole(2) == 0 { None } else { Some(T::arbitrary()) }
+    }
+}
+
+impl<T: Arbitrary, E: Arbitrary> Arbitrary for Result<T, E> {
+    fn arbitrary() -> Result<T, E> with Case, Alloc {
+        if whole(2) == 0 { Ok(T::arbitrary()) } else { Err(E::arbitrary()) }
+    }
+}
+
+impl<T: Arbitrary> Arbitrary for Box<T> {
+    fn arbitrary() -> Box<T> with Case, Alloc {
+        Box::new(T::arbitrary())
+    }
+}
+
+impl<T: Arbitrary> Arbitrary for Buf<T> {
+    fn arbitrary() -> Buf<T> with Case, Alloc {
+        let xs: Buf<T> = Buf::new();
+        while more() { xs.push(T::arbitrary()) };
+        xs
+    }
+}
+
+impl<A: Arbitrary, B: Arbitrary> Arbitrary for (A, B) {
+    fn arbitrary() -> (A, B) with Case, Alloc {
+        (A::arbitrary(), B::arbitrary())
+    }
+}
+
+impl<A: Arbitrary, B: Arbitrary, C: Arbitrary> Arbitrary for (A, B, C) {
+    fn arbitrary() -> (A, B, C) with Case, Alloc {
+        (A::arbitrary(), B::arbitrary(), C::arbitrary())
+    }
+}
+
+impl<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary> Arbitrary for (A, B, C, D) {
+    fn arbitrary() -> (A, B, C, D) with Case, Alloc {
+        (A::arbitrary(), B::arbitrary(), C::arbitrary(), D::arbitrary())
+    }
+}
+
+// ---- answering ----
+
+// The most answers of a case that are kept; those after them are 0.
+const ROOM: usize = 1024;
+
+// How many a case may ask for before one that will not end is taken for what it is.
+const ENOUGH: usize = 512;
+
+// One case: its answers, in the order they are asked for. Atomics, since the tasks of a world draw
+// too, and nothing here then needs a lock or an allocation.
+struct Tape {
+    said: Buf<Atomic<u64>>,
+    // How many were asked for.
+    at: Atomic<usize>,
+    // Whether the last answer laid out was the greatest its draw has.
+    top: Atomic<Bool>,
+    // What is told of the case, and how long that is; `text` may be shorter.
+    text: Buf<Atomic<u8>>,
+    told: Atomic<usize>,
+    // Where the rounds of its `while more()` loops begin, and how many; made for a failure only.
+    rounds: Buf<Atomic<usize>>,
+    marks: Atomic<usize>,
+    // A fuzzer's bytes, which the answers are read from where there are any, and how many were.
+    data: Buf<u8>,
+    eaten: Atomic<usize>,
+    // What `Case::fail` was told first in this run, and whether that is how the last one failed.
+    failed: OnceCell<Str>,
+    late: Bool,
+}
+
+impl Tape {
+    fn new() -> Tape with Alloc {
+        let said: Buf<Atomic<u64>> = Buf::with_capacity(ROOM);
+        for _ in 0..ROOM { said.push(atomic(0)) };
+        Tape {
+            said,
+            at: atomic(0),
+            top: atomic(false),
+            text: Buf::new(),
+            told: atomic(0),
+            rounds: Buf::new(),
+            marks: atomic(0),
+            data: Buf::new(),
+            eaten: atomic(0),
+            failed: OnceCell::new(),
+            late: false,
+        }
+    }
+    // Lays out `v` as the answer `i`; one past the room is lost.
+    fn lay(&self, i: usize, v: u64) {
+        let s = self.said.as_slice();
+        if i < s.len() { s[i].store(v, Relaxed) }
+    }
+    // Reads the first `most` answers given into `out`, without the zeros at their end.
+    fn read(&self, most: usize, out: &mut Buf<u64>) with Alloc {
+        out.clear();
+        let n = min(self.at.load(Relaxed), most);
+        for c in &self.said, i in 0.. {
+            if i >= n { break };
+            out.push(c.load(Relaxed))
+        };
+        while out.as_slice() is [.., 0] {
+            let _ = out.pop();
+        }
+    }
+    // Notes the first that `Case::fail` is told, and tells `detail`.
+    fn fail(&self, why: Str, detail: &[u8]) {
+        if self.failed.try_set(why).is_ok() { self.tell(detail) }
+    }
+    fn mark(&self) {
+        let i = self.marks.fetch_add(1, Relaxed);
+        let rounds = self.rounds.as_slice();
+        if i < rounds.len() { rounds[i].store(self.at.load(Relaxed) -| 1, Relaxed) }
+    }
+    // Where round `i` of the last run began, and the end of the answers for one it did not have.
+    fn round(&self, i: usize, end: usize) -> usize {
+        let rounds = self.rounds.as_slice();
+        if i < rounds.len() && i < self.marks.load(Relaxed) { rounds[i].load(Relaxed) } else { end }
+    }
+    fn tell(&self, b: &[u8]) {
+        let text = self.text.as_slice();
+        for &c in b {
+            let i = self.told.fetch_add(1, Relaxed);
+            if i < text.len() { text[i].store(c, Relaxed) }
+        }
+    }
+}
+
+// Where the answers of a run come from.
+struct How: copy {
+    // The first so many from the tape.
+    given: usize,
+    // Whether those are ranks: `ranked` says which value each stands for.
+    ranks: Bool = false,
+    // Those after them, up to `room`, at random from `seed`; the rest are 0.
+    room: usize = 0,
+    seed: u64 = 0,
+    // Whether the run is told of, and whether its rounds are marked.
+    tells: Bool = false,
+    marks: Bool = false,
+    // Whether what `Case::fail` is told beside the message is kept, in `text`.
+    keeps: Bool = false,
+}
+
+// The odds, no share of a hundred, that ask for any `u64` with no liking for some: `Random.next`'s. (An
+// `enum` of the three kinds of odds costs a draw that has none a twentieth more.)
+const EVEN: u64 = 101;
+
+// The answer to a draw of one of `0..n` (of a `u64`, when `n` is 0), or, when `p` is above 0, of
+// 0 or 1, the latter `p` times in a hundred, or of a `u64` when `p` is `EVEN`.
+fn draw(t: &Tape, how: &How, n: u64, p: u64) -> u64 {
+    // One of one is no question, and no two cases differ by it.
+    if n == 1 { return 0 };
+    let i = t.at.fetch_add(1, Relaxed);
+    let said = t.said.as_slice();
+    if i >= how.given && (i >= how.room || i >= said.len()) { return 0 };
+    if i >= said.len() { return 0 };
+    let cell = &said[i];
+    if t.data.len() > 0 {
+        let v = eaten(t, n);
+        cell.store(v, Relaxed);
+        return v
+    };
+    if i >= how.given {
+        let v = sampled(said, i, how.seed, n, p);
+        cell.store(v, Relaxed);
+        return v
+    };
+    let v = cell.load(Relaxed);
+    if how.ranks {
+        if i +% 1 == how.given { t.top.store(v +% 1 == n, Relaxed) };
+        v = if p == EVEN { spread(v) } else { ranked(v, n) };
+        cell.store(v, Relaxed)
+    };
+    if n == 0 || v < n { return v };
+    // A case that was cut reads an answer to another question.
+    cell.store(n -% 1, Relaxed);
+    n -% 1
+}
+
+// The answer that the next bytes of `t.data` hold: as many as it takes to say one of `n`; 0 past
+// their end.
+fn eaten(t: &Tape, n: u64) -> u64 {
+    let data = t.data.as_slice();
+    let (v, top) = (0u64, n -% 1);
+    while top > 0 {
+        let at = t.eaten.fetch_add(1, Relaxed);
+        if at >= data.len() { break };
+        v = v << 8 | u64::from(data[at]);
+        top >>= 8
+    };
+    if n == 0 { v } else { v % n }
+}
+
+// The values of a draw in the order they are tried, `v` below `n`: of a wide one its end and its
+// middle come early.
+fn ranked(v: u64, n: u64) -> u64 {
+    if v < 3 || 0 < n <= 16 { return v };
+    let half = if n == 0 { 1u64 << 63 } else { n / 2 };
+    match v {
+        3 => n -% 1,
+        4 => half,
+        5 => 3,
+        6 => n -% 2,
+        7 => half -% 1,
+        // The rest in their order, from 4 on, without those.
+        _ => if v -% 4 < half -% 1 { v -% 4 } else { v -% 2 },
+    }
+}
+
+// The values of an `EVEN` draw in the order they are tried: 0, then the multiples of the golden ratio,
+// each of which falls in the widest gap those before it left. So the first few give `below(n)`, which
+// reads the high bits, each answer of a small `n`; and as the factor is odd the low bits count.
+fn spread(v: u64) -> u64 {
+    v *% 0x9e3779b97f4a7c15
+}
+
+// `fmix64`'s mixing, of a sequence number: SplitMix64's output for it.
+fn mix(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    let z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z ^ (z >> 31)
+}
+
+// A random answer for the draw `i` of the case `seed`.
+fn sampled(said: &[Atomic<u64>], i: usize, seed: u64, n: u64, p: u64) -> u64 {
+    let r = (seed ^ i.wrap::<u64>()) *% 0x9e3779b97f4a7c15;
+    r = (r ^ (r >> 30)) *% 0xbf58476d1ce4e5b9;
+    r = r ^ (r >> 27);
+    // A case of odd seed says again, three times in four, what it said a period before.
+    if seed & 1 == 1 && r & 3 != 0 && p != EVEN {
+        let period = (seed >> 1 & 15).wrap::<usize>() +% 1;
+        if period <= i {
+            let at = i - period;
+            if at < said.len() {
+                let v = said[at].load(Relaxed);
+                if n == 0 || v < n { return v }
+            }
+        }
+    };
+    let low = r >> 8 & 0xffffffffffff;
+    if p > 0 {
+        if p == EVEN { return mix(r) };
+        return if low % 100 < p { 1 } else { 0 }
+    };
+    if 0 < n <= 16 { return low % n };
+    let v = match r >> 61 {
+        0 | 1 => low % 8,
+        2 => n -% 1 -% low % 4,
+        // Around a power of two or of ten.
+        3 => (if low >> 16 & 1 == 0 {
+            1 << (low & 63)
+        } else {
+            ten((low & 63) % 20)
+        }) +% (low >> 8) % 3 -% 1,
+        // As many bits as chance has it.
+        _ => mix(r) >> (low & 63),
+    };
+    if n == 0 || v < n { v } else { v % n }
+}
+
+fn ten(k: u64) -> u64 {
+    let x = 1u64;
+    for _ in 0..k { x *%= 10 };
+    x
+}
+
+// How many answers a case may ask for before one that does not end by the simplest is helped to.
+fn enough(how: &How) -> usize {
+    max(ENOUGH, max(how.room, how.given) *% 4)
+}
+
+// `draw` of a value. Past the end of the case that is the simplest; but a loop that draws until it
+// likes the answer ends.
+fn drawn(t: &Tape, how: &How, n: u64, p: u64) -> u64 {
+    let v = draw(t, how, n, p);
+    let i = t.at.load(Relaxed);
+    if v > 0 || i < enough(how) { return v };
+    let any = mix(i.wrap::<u64>());
+    if n == 0 { any } else { any % n }
+}
+
+handler Drawn(t: &Tape, how: How): shared for Case {
+    fn whole(n) {
+        drawn(self.t, &self.how, n, 0)
+    }
+    fn variant(n) {
+        let v = draw(self.t, &self.how, n, 0);
+        // The simplest, past the end of the case. Of a type that holds itself in a way its derive does
+        // not see that never ends: then the second variant for as many draws as there were, then the
+        // third, so that one that ends has time for all that are open.
+        let (i, enough) = (self.t.at.load(Relaxed), enough(&self.how));
+        if v > 0 || n == 0 || i < enough { return v };
+        u64::from(enough.leading_zeros() -% i.leading_zeros() +% 1) % n
+    }
+    fn more() {
+        let yes = draw(self.t, &self.how, 2, if self.how.room > 64 { 99 } else { 90 }) == 1;
+        if yes && self.how.tells { self.t.tell(b"\n ") };
+        if yes && self.how.marks { self.t.mark() };
+        yes
+    }
+    fn telling() {
+        self.how.tells
+    }
+    fn tell(s) {
+        self.t.tell(s.bytes())
+    }
+    fn fail(why, detail) {
+        self.t.fail(why, if self.how.keeps { detail } else { b"" })
+    }
+    fn next() {
+        drawn(self.t, &self.how, 0, EVEN)
+    }
+    fn pick(n) {
+        if n < 2 { return 0 };
+        asked(self.t, &self.how, n.wrap::<u64>(), 0, "pick").wrap::<Int>()
+    }
+    fn delay(max) {
+        if max < 1 { return 0 };
+        asked(self.t, &self.how, max.wrap::<u64>() +% 1, 0, "delay").wrap::<Int>()
+    }
+    fn fault(p) {
+        p > 0 && asked(self.t, &self.how, 2, p.wrap::<u64>(), "fault") == 1
+    }
+    fn part(n) {
+        if n < 3 { return 1 };
+        1 +% asked(self.t, &self.how, n.wrap::<u64>() -% 1, 0, "part").wrap::<Int>()
+    }
+    fn pause(p) {
+        p > 0 && asked(self.t, &self.how, 2, p.wrap::<u64>(), "pause") == 1
+    }
+}
+
+// The answer to a `Draw`, told as `what` up to the last that is not the common one.
+fn asked(t: &Tape, how: &How, n: u64, p: u64, what: Str) -> u64 {
+    let v = draw(t, how, n, p);
+    if how.tells && t.at.load(Relaxed) <= how.given {
+        t.tell(b" ");
+        if v == 0 { t.tell(b"no ") };
+        t.tell(what.as_bytes());
+        if v > 0 && p == 0 {
+            t.tell(b" ");
+            with Page(t);
+            (if what == "part" { v +% 1 } else { v }).debug()
+        }
+    };
+    v
+}
+
+/// A [`Case`] whose draws are choices of `weir explore`: each case with at most `left` answers other
+/// than the simplest, each among the first four [`check`] would try, is a path of its own.
+///
+/// It answers for the same function as a [`check`], in a `main` for `weir explore --stop-on-failure`,
+/// which runs the paths with the fewest such answers first. What a path adds to a case: the
+/// interpreter's monitors watch it, a failure is told as a story (which task ran ahead, after which
+/// line), and with `with Searched(atomic(2), EVERY);` before a [`std::sim::drawn_world`] a task is
+/// also stopped after any atomic operation, where a `check` stops it only where it waits or calls
+/// `preempt`. And it ends: every such case was run.
+///
+/// ```weir
+/// use std::prop::{Case, Explored, any_in};
+/// use std::test::{assert};
+///
+/// fn differ() with Case, Panic {
+///     let (a, b) = (any_in(0..3), any_in(0..3));
+///     assert(a + b < 4, "both at their most")
+/// }
+///
+/// fn main() with Panic {
+///     with Explored(atomic(2));
+///     differ()
+/// }
+///
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub handler Explored(left: Atomic<Int>): shared for Case with Panic {panic: terminal} portable {
+    fn whole(n) {
+        explored(&self.left, n)
+    }
+    fn variant(n) {
+        explored(&self.left, n)
+    }
+    fn more() {
+        explored(&self.left, 2) == 1
+    }
+    fn telling() {
+        false
+    }
+    fn tell(_s) {}
+    fn fail(why, detail) {
+        panic_with(why, detail)
+    }
+    fn next() {
+        spread(chosen(&self.left, 0))
+    }
+    fn pick(n) {
+        if n < 2 { 0 } else { explored(&self.left, n.wrap::<u64>()).wrap::<Int>() }
+    }
+    fn delay(max) {
+        if max < 1 { 0 } else { explored(&self.left, max.wrap::<u64>() +% 1).wrap::<Int>() }
+    }
+    fn fault(p) {
+        p > 0 && explored(&self.left, 2) == 1
+    }
+    fn part(n) {
+        if n < 3 { 1 } else { 1 +% explored(&self.left, n.wrap::<u64>() -% 1).wrap::<Int>() }
+    }
+    fn pause(p) {
+        p > 0 && explored(&self.left, 2) == 1
+    }
+}
+
+fn explored(left: &Atomic<Int>, n: u64) -> u64 {
+    ranked(chosen(left, n), n)
+}
+
+// The place of the answer to a draw of one of `n` among those it is chosen of.
+fn chosen(left: &Atomic<Int>, n: u64) -> u64 {
+    let had = left.load(SeqCst);
+    if had < 1 || n == 1 { return 0 };
+    let v = choice(if 0 < n < 5 { n.wrap::<Int>() } else { 5 });
+    if v > 0 { left.store(had -% 1, SeqCst) };
+    v.wrap::<u64>()
+}
+
+handler Page(t: &Tape) for Fmt {
+    fn put(s) {
+        self.t.tell(s.bytes())
+    }
+}
+
+// Runs one case; the message it failed with.
+fn run(t: &mut Tape, how: How, prop: fn() with Case any quiet portable, Panic) -> Option<Str> with
+    Alloc,
+{
+    t.at.store(0, Relaxed);
+    t.told.store(0, Relaxed);
+    t.marks.store(0, Relaxed);
+    t.eaten.store(0, Relaxed);
+    let why = catch_panic(|| {
+        with Drawn(t, how);
+        prop()
+    }).err();
+    let Some(&m) = t.failed.get() else {
+        t.late = false;
+        return why
+    };
+    t.failed = OnceCell::new();
+    t.late = why is None;
+    Some(why ?? m)
+}
+
+// ---- every small case ----
+
+// A case as a change to another, `up`: it answers `v` at the draw `at`, and 0 between `up`'s last
+// answer and that. The first has `v` 0, and no answers.
+struct Node: copy {
+    up: usize,
+    at: usize,
+    v: u64,
+}
+
+// Lays out the answers of `n`: how many.
+fn lay(t: &Tape, nodes: &[Node], n: Node) -> usize {
+    if n.v == 0 { return 0 };
+    let given = n.at +% 1;
+    for i in 0..given { t.lay(i, 0) };
+    loop {
+        t.lay(n.at, n.v);
+        if n.up >= nodes.len() { return given };
+        n = nodes[n.up];
+        if n.v == 0 { return given }
+    }
+}
+
+// Runs the first `cases` cases by cost, the sum of the ranks of their answers: breadth first over a
+// tree in which a case leads to those one dearer, its last answer raised by one, or a 1 at a draw
+// it made after that. So each case comes once, and only questions that were asked are answered. How
+// many ran, and the message and the length of one that failed.
+fn small(t: &mut Tape, cases: usize, prop: fn() with Case any quiet portable, Panic) -> (
+    usize,
+    Option<(Str, usize)>,
+) with Alloc {
+    let nodes: Buf<Node> = Buf::new();
+    nodes.push(Node { up: 0, at: 0, v: 0 });
+    for i in 0..cases {
+        if i >= nodes.len() { return (i, None) };
+        let n = nodes[i];
+        let given = lay(t, &nodes[..], n);
+        if let Some(why) = run(t, How { given, ranks: true }, prop) {
+            return (i, Some((why, given)))
+        };
+        if n.v > 0 && !t.top.load(Relaxed) && nodes.len() < cases {
+            nodes.push(Node { v: n.v +% 1, ..n })
+        };
+        for at in given..min(t.at.load(Relaxed), ROOM) {
+            if nodes.len() >= cases { break };
+            nodes.push(Node { up: i, at, v: 1 })
+        }
+    };
+    (cases, None)
+}
+
+// ---- making a case simpler ----
+
+struct Simpler {
+    // The simplest that failed, and the one to try.
+    best: Buf<u64>,
+    next: Buf<u64>,
+    // How it failed.
+    why: Str,
+    runs: usize,
+    // A sum of each case tried, at a place it says: a pass over a case that the one before it did not
+    // change tries the same again.
+    tried: Buf<u64>,
+    // Whether it is one of the simple cases: of those, all with an answer left out, or a small one
+    // lower, came before it and passed.
+    simple: Bool,
+}
+
+const TRIED: usize = 256;
+
+impl Simpler {
+    // Makes `next` of `best` without its `size` answers at `at`, the one before them less by `less`.
+    fn cut(&mut self, at: usize, size: usize, less: u64) with Alloc {
+        self.next.clear();
+        for &x in &self.best, i in 0usize.. {
+            if i < at || i -% at >= size {
+                self.next.push(if i +% 1 == at { x -| less } else { x })
+            }
+        }
+    }
+    // Runs `best` once more to learn where its rounds begin.
+    fn find_rounds(&self, t: &mut Tape, prop: fn() with Case any quiet portable, Panic) with Alloc {
+        for &x in &self.best, i in 0.. { t.lay(i, x) };
+        let _ = run(t, How { given: self.best.len(), marks: true }, prop);
+    }
+    // Runs `next`, and keeps it when it fails alike and what it read is simpler.
+    fn better(&mut self, t: &mut Tape, prop: fn() with Case any quiet portable, Panic) -> Bool with
+        Alloc,
+    {
+        let sum = 0u64;
+        for &x in &self.next, i in 0.. {
+            t.lay(i, x);
+            sum = ((sum ^ x) +% 0x9e3779b97f4a7c15) *% 0xd6e8feb86659fd93;
+            sum = sum ^ sum >> 32
+        };
+        let at = sum.wrap::<usize>() % TRIED;
+        if at < self.tried.len() {
+            if self.tried[at] == sum { return false };
+            self.tried[at] = sum
+        };
+        self.runs +%= 1;
+        let given = self.next.len();
+        if run(t, How { given }, prop) != Some(self.why) { return false };
+        t.read(given, &mut self.next);
+        if !simpler(&self.next, &self.best) { return false };
+        swap(&mut self.next, &mut self.best);
+        true
+    }
+}
+
+// The shorter, else the first in the order of a dictionary.
+fn simpler(a: &Buf<u64>, b: &Buf<u64>) -> Bool {
+    if a.len() != b.len() { return a.len() < b.len() };
+    for &x in a, &y in b { if x != y { return x < y } };
+    false
+}
+
+// Leaves out and lowers answers of `s.best` until lowering helps no more.
+fn simplify(t: &mut Tape, s: &mut Simpler, prop: fn() with Case any quiet portable, Panic) with
+    Alloc,
+{
+    // Its beginning first: what follows a failure is often most of a case.
+    let lo = 0usize;
+    while lo < s.best.len() {
+        let mid = lo +% (s.best.len() - lo) / 2;
+        s.cut(mid, s.best.len(), 0);
+        if !s.better(t, prop) { lo = mid +% 1 }
+    };
+    loop {
+        without_rounds(t, s, prop);
+        sooner(t, s, prop);
+        // Other loops, and the parts of a tree. A number before them may say how many there are.
+        let size = 4usize;
+        while size > 0 {
+            let at = s.best.len();
+            while at > 0 {
+                at -= 1;
+                if s.best.len() -| at < size { continue };
+                s.cut(at, size, 0);
+                if !s.better(t, prop) && at > 0 && s.best.get(at - 1).copied() is Some(2..) {
+                    s.cut(at, size, 1);
+                    let _ = s.better(t, prop);
+                }
+            };
+            size -= 1
+        };
+        if !lower_each(t, s, prop) { return }
+    }
+}
+
+// Lowers every answer of `s.best`: alone, then with those after it that answer the same, so that two
+// equal keys stay equal. Whether that made it simpler.
+fn lower_each(
+    t: &mut Tape,
+    s: &mut Simpler,
+    prop: fn() with Case any quiet portable, Panic,
+) -> Bool with Alloc {
+    let lowered = false;
+    for i in 0..s.best.len() {
+        for all in [false, true] { lowered = lower(t, s, i, all, prop) || lowered }
+    };
+    lowered
+}
+
+// Lowers answer `i`, by halves of what is left, and with it, under `all`, each later one like it.
+fn lower(
+    t: &mut Tape,
+    s: &mut Simpler,
+    i: usize,
+    all: Bool,
+    prop: fn() with Case any quiet portable, Panic,
+) -> Bool with Alloc {
+    let (lo, lowered) = (0u64, false);
+    while i < s.best.len() {
+        let had = s.best[i];
+        if lo >= had || s.simple && had < 3 { break };
+        let mid = lo +% (had - lo) / 2;
+        // Odd stays odd: of a signed number that is its sign.
+        if had - lo > 2 && (mid ^ had) & 1 == 1 { mid +%= 1 };
+        s.next.clear();
+        let alike = 0usize;
+        for &x in &s.best, j in 0usize.. {
+            let like = j == i || all && j > i && near(x, had);
+            if like { alike = alike +| 1 };
+            s.next.push(if like { x -| (had -| mid) } else { x })
+        };
+        if all && alike < 2 { break };
+        if s.better(t, prop) { lowered = true } else { lo = mid +% 1 }
+    };
+    lowered
+}
+
+// Whether `x` goes lower with `had`: the same, or of two large ones a little apart, which stay so.
+fn near(x: u64, had: u64) -> Bool {
+    x == had || had >= 32 && (if x > had { x -% had } else { had -% x }) <= 8
+}
+
+// Leaves out rounds of `while more()` loops, the last first: from the beginning of one to that of
+// another, half of them at once, then half as many, and at last each count up to 4, since a loop
+// within a round has rounds of its own.
+fn without_rounds(
+    t: &mut Tape,
+    s: &mut Simpler,
+    prop: fn() with Case any quiet portable, Panic,
+) with Alloc {
+    s.find_rounds(t, prop);
+    let size = t.marks.load(Relaxed) / 2;
+    if size < 4 { size = 4 };
+    while size > 0 {
+        let i = t.marks.load(Relaxed);
+        while i > 0 {
+            i -= 1;
+            let end = s.best.len();
+            let at = t.round(i, end);
+            s.cut(at, t.round(i +% size, end) -| at, 0);
+            // The rounds after it moved.
+            if at < end && s.better(t, prop) { s.find_rounds(t, prop) }
+        };
+        size = if size > 4 { size / 2 } else { size - 1 }
+    }
+}
+
+// Moves what is not the simplest to an earlier draw, past simplest ones. With fewer rounds a world
+// takes fewer steps, and what goes wrong in it, or who is stopped, has to come sooner by as much.
+fn sooner(t: &mut Tape, s: &mut Simpler, prop: fn() with Case any quiet portable, Panic) with
+    Alloc,
+{
+    let i = 0usize;
+    while i < s.best.len() {
+        if s.best[i] != 0 {
+            let first = i;
+            while first > 0 && s.best.get(first - 1).copied() is Some(0) { first -= 1 };
+            // One to four are left out by the pass over all.
+            let n = i -| first;
+            while n > 4 {
+                s.cut(first, n, 0);
+                if s.better(t, prop) { i = i -| n };
+                n = min(n / 2, i -| first)
+            }
+        };
+        i = i +| 1
+    }
+}
+
+// ---- what a test calls ----
+
+/// Runs `prop` on 140 cases, and fails as the simplest case that fails does, its inputs and the line
+/// that keeps it ([`kept`]) in the test's trace; the module's page says which cases those are. A
+/// property that fails, then passes on the same draws, depends on something else (a value it changed
+/// outside itself, an address), and fails for that.
+///
+/// ```weir
+/// use std::prop::{any_in, check};
+/// use std::test::{assert};
+///
+/// // Wrong for a century that is no leap year.
+/// fn is_leap(year: Int) -> Bool {
+///     year % 4 == 0
+/// }
+///
+/// fn main() with Alloc, Panic {
+///     check(|| {
+///         let century = 100 * any_in(16..=24);
+///         assert(is_leap(century) == (century % 400 == 0), "a century")
+///     })
+/// }
+///
+/// //> outcome: halt "a century" at 12:9
+/// //> trace:
+/// //> case 1 fails with
+/// //>   17
+/// //> to keep it: kept("1", …)
+/// //> , fatal:a century
+/// ```
+pub fn check(prop: fn() within edges {S} with Case any quiet portable, Panic) with Alloc, Panic {
+    check_n(140, prop)
+}
+
+/// [`check`] of `cases` cases: more, where a mistake would hide well, in a test that `weir test
+/// --native` runs, a hundred thousand in a second or so; or fewer, where one costs many steps.
+pub fn check_n(cases: usize, prop: fn() within edges {S} with Case any quiet portable, Panic) with
+    Alloc,
+    Panic,
+{
+    let t = Tape::new();
+    let found = look(&mut t, cases, prop, |k| {
+        let s = String::from_fmt(
+            f"\nrandom case {k} fails, \"#{k}\" to `kept`; looking for a simpler one",
+        );
+        event(s.as_bytes())
+    });
+    if let Some(f) = found {
+        let what = if f.runs > 0 {
+            String::from_fmt(f"case {f.case} fails, after {f.runs} runs to make it simpler, with")
+        } else {
+            String::from_fmt(f"case {f.case} fails with")
+        };
+        show(&mut t, &what, &f.kept, prop)
+    }
+}
+
+/// Runs `prop` on the one case `case`, the text a failed [`check`] told: a failure once found stays a
+/// test. Write it before the `check` of the same closure or function. Fails as the case does; and
+/// also when the text answers draws `prop` does not make, since the property then changed and the
+/// text says nothing of it: remove it, or find the failure again.
+pub fn kept(case: Str, prop: fn() within edges {S} with Case any quiet portable, Panic) with
+    Alloc,
+    Panic,
+{
+    let t = Tape::new();
+    let how = lay_text(&t, case.as_bytes()) ?? Panic.panic("kept: the text is no case's");
+    let asked: Buf<u64> = Buf::new();
+    for c in &t.said, i in 0.. { if i < how.given { asked.push(c.load(Relaxed)) } };
+    if run(&mut t, how, prop) is Some(_) {
+        show(&mut t, &String::from_str("the kept case fails with"), &String::from_str(case), prop)
+    };
+    let fits = t.at.load(Relaxed) >= asked.len();
+    for x in &asked, c in &t.said.as_slice()[..asked.len()] {
+        fits = fits && c.load(Relaxed) == *x
+    };
+    if !fits { Panic.panic("kept: the property draws something else now") }
+}
+
+/// [`check`] of the one case that `data` says, a fuzzer's input: a draw takes as many bytes as its
+/// answers need, and is the simplest past the end, so all bytes are a case and those that go on from
+/// others are a case that does. A failure is made simpler and told as a `check`'s, with its text for
+/// [`kept`]. With it a property is the target of a fuzzer that is guided by what the code reaches.
+pub fn check_bytes(
+    data: &[u8],
+    prop: fn() within edges {S} with Case any quiet portable, Panic,
+) with Alloc, Panic {
+    let t = Tape::new();
+    t.data.extend_from_slice(data);
+    let failed = run(&mut t, How { given: 0, room: if data.is_empty() { 0 } else { ROOM } }, prop);
+    t.data.clear();
+    let Some(why) = failed else { return };
+    let f = simplified(&mut t, why, 0, ROOM, false, prop);
+    show(&mut t, &String::from_str("the bytes fail with"), &f.kept, prop)
+}
+
+/// The simplest of `cases` cases that fails, or `None`: for a test of a test, which plants a mistake
+/// and asserts that a case finds it. A test of the code itself is a [`check_n`], which shows the
+/// inputs and what the assertion said.
+pub fn find(
+    cases: usize,
+    prop: fn() within edges {S} with Case any quiet portable, Panic,
+) -> Option<Failure> with Alloc {
+    look(&mut Tape::new(), cases, prop, |_| ())
+}
+
+/// A case that fails ([`find`]).
+pub struct Failure {
+    /// The message of its panic.
+    pub why: Str,
+    /// Its text, for [`kept`].
+    pub kept: String,
+    /// How many cases passed before the first that failed.
+    pub case: usize,
+    /// How many runs it took to make that one simpler.
+    pub runs: usize,
+}
+
+/// `Failure { why: "assert_eq failed", kept: "1.0.2", case: 7, runs: 0 }`.
+impl Debug for Failure = DeriveDebug;
+
+fn look(
+    t: &mut Tape,
+    cases: usize,
+    prop: fn() with Case any quiet portable, Panic,
+    found: fn(usize),
+) -> Option<Failure> with Alloc {
+    // Five in seven, but no more than half past 200: a larger search has both parts of a smaller one.
+    let chance = cases / 7 *% 2 +% cases % 7 *% 2 / 7;
+    let simple = min(cases -% chance, max(100, cases / 2));
+    let (ran, r) = small(t, simple, prop);
+    if let Some((why, given)) = r { return Some(simplified(t, why, ran, given, true, prop)) };
+    // Fewer than asked for: there are no others.
+    if ran < simple { return None };
+    for k in 0..cases -% simple {
+        if let Some(why) = run(t, random(k), prop) {
+            found(k);
+            return Some(simplified(t, why, simple +% k, random(k).room, false, prop))
+        }
+    };
+    None
+}
+
+// The `k`th random case: one in seven long, for what goes wrong at a size, and longer still past those
+// of a `check`. The others are short, as a test has its steps to live on.
+fn random(k: usize) -> How {
+    let room = if k % 7 != 6 {
+        6usize << (k % 3)
+    } else if k < 40 {
+        128
+    } else {
+        128usize << (k / 7 % 4)
+    };
+    How { given: 0, room, seed: mix(k.wrap::<u64>() +% 1) }
+}
+
+// The case just run, the `case`th, which failed with `why` after `given` answers, made simpler.
+fn simplified(
+    t: &mut Tape,
+    why: Str,
+    case: usize,
+    given: usize,
+    simple: Bool,
+    prop: fn() with Case any quiet portable, Panic,
+) -> Failure with Alloc {
+    let s = Simpler { best: Buf::new(), next: Buf::new(), why, runs: 0, tried: Buf::new(), simple };
+    t.read(given, &mut s.best);
+    for _ in 0..TRIED { s.tried.push(0) };
+    if simple {
+        while lower_each(t, &mut s, prop) {}
+    } else {
+        for _ in 0..ROOM { t.rounds.push(atomic(0)) };
+        simplify(t, &mut s, prop)
+    };
+    Failure { why, kept: text(&s.best), case, runs: s.runs }
+}
+
+// A case as a text: its answers with a point between, `*5` for five of 0, where they are more than 3.
+fn text(b: &Buf<u64>) -> String with Alloc {
+    let s = String::new();
+    let zeros = 0usize;
+    for &x in b {
+        if x == 0 {
+            zeros = zeros +| 1;
+            continue
+        };
+        if zeros > 3 { s.push_fmt(f"*{zeros}.") } else { for _ in 0..zeros { s.push_str("0.") } };
+        zeros = 0;
+        s.push_fmt(f"{x}.")
+    };
+    let _ = s.pop();
+    s
+}
+
+// Lays out the case a text names, one of `text`'s or `#120`, the case of that number.
+fn lay_text(t: &Tape, b: &[u8]) -> Option<How> {
+    if let [b'#', n @ ..] = b { return Some(random(parse_u64(n).ok()?.wrap::<usize>())) };
+    let given = 0usize;
+    if !b.is_empty() {
+        for part in split(b, b'.') {
+            if let [b'*', n @ ..] = part {
+                let n = parse_u64(n).ok()?;
+                if n > ROOM.wrap::<u64>() { return None };
+                for i in 0..n.wrap::<usize>() { t.lay(given +% i, 0) };
+                given +%= n.wrap::<usize>()
+            } else {
+                t.lay(given, parse_u64(part).ok()?);
+                given +%= 1
+            }
+        }
+    };
+    Some(How { given })
+}
+
+// Tells of the case that the text `kept` names, which fails, and fails as it does: runs it to measure
+// what it tells, to have that, and then for its panic to go to the test.
+fn show(
+    t: &mut Tape,
+    what: &String,
+    kept: &String,
+    prop: fn() with Case any quiet portable, Panic,
+) with Alloc, Panic {
+    let how = lay_text(t, kept.as_bytes()) ?? return;
+    let told = How { tells: true, ..how };
+    let _ = run(t, told, prop);
+    let n = t.told.load(Relaxed);
+    for _ in 0..n { t.text.push(atomic(0)) };
+    lay_text(t, kept.as_bytes());
+    let _ = run(t, told, prop);
+    let said = String::from_fmt(f"\n{what}\n ");
+    let out: Buf<u8> = Buf::with_capacity(n);
+    for c in &t.text { out.push(c.load(Relaxed)) };
+    said.push_utf8_lossy(&out[..]);
+    said.push_fmt(f"\nto keep it: kept(\"{kept}\", …)\n");
+    event(said.as_bytes());
+    lay_text(t, kept.as_bytes());
+    if t.late {
+        // Told by `Case::fail`, so there is no panic to let through.
+        for _ in n..4096 { t.text.push(atomic(0)) };
+        let how = How { keeps: true, ..how };
+        if let Some(why) = run(t, how, prop) {
+            let n = t.told.load(Relaxed);
+            out.clear();
+            for c in &t.text, i in 0.. { if i < n { out.push(c.load(Relaxed)) } };
+            if out.is_empty() { Panic.panic(why) } else { panic_with(why, &out[..]) }
+        }
+    } else {
+        t.at.store(0, Relaxed);
+        with Drawn(t, how);
+        prop()
+    };
+    Panic.panic("the case passes when it is run again: the property depends on more than its draws")
+}

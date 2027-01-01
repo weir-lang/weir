@@ -1,7 +1,7 @@
 // corpus.md §5.W.17 A-generic-sort-safe ✅ the M6 stdlib's generic `swap`, insertion `sort`, `is_sorted`, `binary_search -> Option<usize>` and `max_by` over `Buf<T>` with `T: Less`, in safe code, sorting `Buf<Buf<u8>>` and `Buf<Box<K>>` in place (Expressiveness finding 1)
 // `swap` moves the last element out (`buf_pop`), rotates it through `buf_replace_checked` and pushes it back, so it needs `Alloc` and declares `T: drops {Alloc}`; the compares hand two element borrows to a `Less` op that keeps neither. Element reads are checked (`Panic`); `is_sorted`'s proved form is A-generic-sort-facts-trait-call (decision 830). Value 12932 (unsorted, then sorted; key at 2, missing, largest at 3, smallest box 2; decision 652).
 //~ OUTCOME value 12932
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::get as buf_get, Buf::get_ref_checked as buf_ref_checked, Buf::replace_at_checked as buf_replace_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::index as buf_get, Buf::index_ref_checked as buf_ref_checked, Buf::replace_at_checked as buf_replace_checked};
 effect Less<Self_> {
     tail op less(__self: &Self_, other: &Self_) -> Bool;
 }

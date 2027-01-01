@@ -1,7 +1,37 @@
-//! Time: the effects [`Clock`] and [`WallClock`], and typed spans and points over the first, as
-//! Rust's `std::time` is `Duration`, `Instant` and `SystemTime::now`. Dates, times of day,
-//! RFC 3339 and HTTP dates are [`std::calendar`]'s, which reads and writes moments without a
-//! clock; `std::calendar::Timestamp::now` reads the wall clock as one.
+//! Time: reading a clock, measuring how long work took, waiting, and spans such as
+//! `Duration::from_secs(5)`. [`Instant::now`] and [`Instant::elapsed`] are a stopwatch, [`sleep`]
+//! waits, and a deadline or a timeout is an [`Instant::after`] that a wait is given. A program with
+//! no executor of tasks installs [`BlockingClock`]. Dates and times of day are [`std::calendar`]'s,
+//! whose `Timestamp::now` is what the clock on the wall says.
+//!
+//! ```weir
+//! use std::sim::{SimClock};
+//! use std::string::{println};
+//! use std::time::{Clock, Duration, Instant, sleep};
+//!
+//! // Tries until `limit` has passed, and answers how many times.
+//! fn tries(limit: Duration) -> Int with Clock {
+//!     let (until, n) = (Instant::after(limit), 0);
+//!     while until.left().is_some() {
+//!         n +%= 1;
+//!         sleep(Duration::from_millis(400))
+//!     };
+//!     n
+//! }
+//!
+//! fn main() with Stdout {
+//!     // `with BlockingClock` in a program; a test's clock takes no time.
+//!     with SimClock(0);
+//!     let start = Instant::now();
+//!     println(f"{tries(Duration::from_secs(1))} tries in {start.elapsed()}");
+//!     println(f"{Duration::parse(b"1h30m").map(|d| d.as_secs()):?}")
+//! }
+//!
+//! //> 3 tries in 1.2s
+//! //> Ok(5400)
+//! //> outcome: value ()
+//! //> trace:
+//! ```
 //!
 //! Code reads the clock and waits on it only through a `Clock` capability in its row, so its
 //! caller decides which clock it reads. Every clock counts nanoseconds: the executors
@@ -16,8 +46,7 @@
 //! [`Duration`] is a signed span of nanoseconds, about ±292 years, and [`Instant`] a point of a
 //! `Clock`; [`sleep`] and [`sleep_until`] wait on them. One difference from Rust, on purpose:
 //! Rust's `Duration` is unsigned, so `a - b` of two `Instant`s or `Duration`s panics or needs a
-//! `checked_`/`saturating_` form at every use, and Rust 1.60 made `Instant` subtraction saturate
-//! at zero because programs crashed on clock anomalies. A signed span makes every difference a
+//! `checked_`/`saturating_` form at every use. A signed span makes every difference a
 //! value, as Go's `time.Duration` and chrono's `TimeDelta` do: `later.duration_since(earlier)` is
 //! negative when the clock went the other way, and nothing panics. Its range is symmetric
 //! (`MIN` is `-MAX`, as chrono's), so `neg` and `abs` are total. Weir has no operator
@@ -29,13 +58,13 @@
 //! `pub const fn`, so a limit is `const IDLE: Duration = Duration::from_secs(5);`.
 // Decisions 10550–10553.
 use buf::{Buf};
-use bytes::{decimal_tail, is_ascii_digit};
+use bytes::{decimal_tail};
 use cmp::{Eq, Ord, Hash, DeriveEq, DeriveOrd, DeriveHash};
 use debug::{Debug, DeriveDebug};
 use option::{};
 use result::{};
 use string::{Display, Fmt, Utf8View, put_str};
-use device::{op_realtime, sys_run};
+use device::{op_now, op_realtime, op_timeout, sys_run};
 
 /// Reading the time and waiting: handled by every executor, or by `std::sim::SimClock` alone.
 /// Its unit is the nanosecond, for every handler: a simulated clock counts the nanoseconds its
@@ -77,10 +106,24 @@ pub effect WallClock {
 /// seconds past the epoch (2001-09-09T01:46:40Z) plus the device clock, so it moves exactly as
 /// completed sleeps move it and a run is reproducible. Install it as `with SystemClock { … }`
 /// where the root's `Sys` is in scope (`main`). A read is never in flight, so it needs no
-/// executor: one installed around a `std::task::Pool` serves every task of it.
+/// executor: one installed around a `std::task::Pool` serves every task of it. C's `gettimeofday`
+/// and `time`, Python's `time.time()`.
 pub handler SystemClock: shared for WallClock with Sys {
     fn now() {
         sys_run(op_realtime())
+    }
+}
+
+/// A [`Clock`] for a program with no executor: `now` is the host's monotonic clock, and `sleep` holds
+/// up the thread that calls it (Rust's `thread::sleep`). Install it as `with BlockingClock { … }` where
+/// the root's `Sys` is in scope (`main`); under an executor, whose own `Clock` runs other tasks
+/// meanwhile, there is no need of it.
+pub handler BlockingClock: shared strict cross for Clock with Sys {
+    tail fn now() {
+        sys_run(op_now())
+    }
+    tail fn sleep(d: Int) {
+        sys_run(op_timeout(d))
     }
 }
 
@@ -106,6 +149,27 @@ const POW10: [Int; 14] = [
 /// A signed span of time in nanoseconds, from `Duration::MIN` to `Duration::MAX` (about
 /// ±292 years). `copy`; ordered from the most negative; `Display` writes the shortest exact text
 /// with units (`1.5s`, `250ms`, `3µs`, `-17ns`, `2h3m4.5s`), which [`Duration::parse`] reads back.
+/// Python's `timedelta`.
+///
+/// A limit read from a flag, against one the program fixes:
+///
+/// ```weir
+/// use std::string::{println};
+/// use std::time::{Duration};
+///
+/// const IDLE: Duration = Duration::from_mins(5);
+///
+/// fn main() with Panic, Stdout {
+///     let limit = Duration::parse(b"1h30m").expect("a span");
+///     println(f"{limit}, or {limit.div(4)} each of four, {limit.div_duration(IDLE)} times {IDLE}");
+///     println(f"{IDLE.saturating_sub(limit)}: {Duration::parse(b"90"):?}")
+/// }
+///
+/// //> 1h30m, or 22m30s each of four, 18.0 times 5m
+/// //> -1h25m: Err(Malformed(2))
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct Duration: copy forget {
     ns: Int,
 }
@@ -214,14 +278,28 @@ impl Duration {
         checked_span(n.checked_mul(3600000000000))
     }
 
-    /// `s` seconds to the nearest nanosecond (the fraction is scaled apart from the whole
-    /// seconds, so a large `s` loses no nanosecond it holds), or `None` when `s` is NaN or
-    /// outside the range. O(1).
+    /// `s` seconds to the nearest nanosecond, a half to the even one as Rust's `from_secs_f64`
+    /// rounds (the fraction is scaled apart from the whole seconds, so a large `s` loses no
+    /// nanosecond it holds), or `None` when `s` is NaN or outside the range. O(1).
     pub const fn checked_from_secs_f64(s: f64) -> Option<Duration> {
         if s.is_nan() { return None };
         let w = s.trunc();
         if 9223372036.0 < w || w < -9223372036.0 { return None };
-        let frac = ((s - w) * 1000000000.0).round().sat::<Int>();
+        let f = s - w;
+        let p = f * 1000000000.0;
+        let r = p.round();
+        let n = r.sat::<Int>();
+        // `round` takes a half away from zero. `p` may be a half only by its own rounding: `e` is
+        // what that left out.
+        let frac = if r - p == 0.5 {
+            let e = f.mul_add(1000000000.0, -p);
+            if e < 0.0 || e == 0.0 && n & 1 == 1 { n -% 1 } else { n }
+        } else if r - p == -0.5 {
+            let e = f.mul_add(1000000000.0, -p);
+            if e > 0.0 || e == 0.0 && n & 1 == 1 { n +% 1 } else { n }
+        } else {
+            n
+        };
         checked_span(w.sat::<Int>().checked_mul(NANOS)?.checked_add(frac))
     }
 
@@ -352,13 +430,14 @@ impl Duration {
         self.ns == 0
     }
 
-    /// Reads the text `Display` writes, and Go's `time.ParseDuration` text: an optional sign,
+    /// Reads the text `Display` writes, and more, as Go's `time.ParseDuration`: an optional sign,
     /// then one or more decimal numbers each with a unit, `ns`, `us` (or `µs`, `μs`), `ms`, `s`,
-    /// `m` or `h` (`1h30m`, `-1.5s`, `90s`); `0` alone is zero. A number has digits before any
-    /// `.` and at least one after it. `Err(Malformed(i))` names the first byte the grammar does
-    /// not allow (the length when the text ends early); `Err(OutOfRange(i))` the number starting
-    /// at `i` when the sum leaves the range or the number is no whole count of nanoseconds
-    /// (`1.5ns`). O(n), no allocation.
+    /// `m` or `h`, in any order (`1h30m`, `-1.5s`, `90s`); `0` alone is zero. It is stricter than
+    /// Go in two: a number has digits before any `.` and after it (`.5s` and `5.s` are refused),
+    /// and is a whole count of nanoseconds (`1.5ns` is refused, where Go drops the rest).
+    /// `Err(Malformed(i))` names the first byte the grammar does not allow (the length when the
+    /// text ends early); `Err(OutOfRange(i))` the number starting at `i` when the sum leaves the
+    /// range or the number is no whole count. O(n), no allocation.
     pub fn parse(b: &[u8]) -> Result<Duration, ParseError> {
         let n = b.len();
         let i: usize = 0;
@@ -373,7 +452,7 @@ impl Duration {
         while i < n {
             let start = i;
             let whole: Int = 0;
-            while i < n && is_ascii_digit(b[i]) {
+            while i < n && b[i] in b'0'..=b'9' {
                 let c = Int::from(b[i] -% b'0');
                 let w = whole.checked_mul(10).and_then(|w| w.checked_add(c));
                 let Some(w) = w else { return Err(OutOfRange(start)) };
@@ -387,12 +466,12 @@ impl Duration {
             if i < n && b[i] == b'.' {
                 i += 1;
                 fs = i;
-                while i < n && is_ascii_digit(b[i]) { i += 1 };
+                while i < n && b[i] in b'0'..=b'9' { i += 1 };
                 if i == fs { return Err(Malformed(i)) };
                 fe = i;
                 while fs < fe && b[fe - 1] == b'0' { fe -= 1 }
             };
-            let Some((a, e, w)) = unit(b, i) else { return Err(Malformed(i)) };
+            let Some((a, e, w)) = unit(b, i) else { return Err(Malformed(stray(b, i))) };
             i +%= w;
             let k = fe -% fs;
             // The fraction is `f / 10^k` units of `a * 10^e` ns: whole when `10^(k - e)`
@@ -541,6 +620,21 @@ fn unit(b: &[u8], i: usize) -> Option<(Int, usize, usize)> {
     None
 }
 
+// Where `b[i..]`, which begins with no unit, stops being the beginning of one: only units of
+// several bytes, `m` being one itself.
+fn stray(b: &[u8], i: usize) -> usize {
+    let far = i;
+    for u in ["ns", "us", "\u{B5}s", "\u{3BC}s"] {
+        let j = i;
+        for &c in u.as_bytes() {
+            if b.len() <= j || b[j] != c { break };
+            j +%= 1
+        };
+        if far < j { far = j }
+    };
+    far
+}
+
 impl Display for Duration {
     fn fmt(&self) with Fmt {
         let t = Text::new();
@@ -560,7 +654,8 @@ impl Debug for Duration {
 /// A point of a [`Clock`]: nanoseconds since the clock's origin, which each handler chooses, so
 /// an instant means something only against the clock that made it. The type cannot say which
 /// clock that is (a capability is no type); one executor's clock serves every task under it.
-/// Opaque, `copy`, ordered; made by [`Instant::now`].
+/// Opaque, `copy`, ordered; made by [`Instant::now`]. Two of them are a stopwatch:
+/// [`Instant::elapsed`].
 pub struct Instant: copy forget {
     ns: Int,
 }
@@ -575,6 +670,12 @@ impl Instant {
     /// The clock's current point.
     pub fn now() -> Instant with Clock {
         Instant { ns: Clock.now() }
+    }
+
+    /// The span from the clock's origin to `self`: the number `Clock.now()` answered. For a
+    /// handler that hands a deadline to its device; two instants of one clock compare as they are.
+    pub fn since_origin(self) -> Duration {
+        span(self.ns)
     }
 
     /// The point `d` from the clock's current one, saturating at the clock's range: a deadline.
@@ -639,7 +740,8 @@ impl Debug for Instant {
 }
 
 /// Waits `d` (not at all when `d` is not positive): `Clock.sleep` in nanoseconds. Under an
-/// executor, a task's `sleep` parks that task alone and its other tasks run meanwhile:
+/// executor, a task's `sleep` parks that task alone and its other tasks run meanwhile: C's `usleep`
+/// and `nanosleep`.
 ///
 /// ```weir
 /// use std::task::{Pool};
@@ -663,7 +765,8 @@ pub fn sleep(d: Duration) with Clock {
 
 /// Waits until the clock reaches `t` (not at all when it has). Of two waits with one deadline the
 /// second keeps it whatever ran between them, where a `sleep` of a time left measured earlier
-/// would run past it.
+/// would run past it. So a loop that sleeps until `t` and then adds the period to `t` does not
+/// drift, as Go's `time.Ticker` does not.
 pub fn sleep_until(t: Instant) with Clock {
     Clock.sleep(t.ns -| Clock.now())
 }

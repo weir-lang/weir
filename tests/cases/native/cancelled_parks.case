@@ -1,0 +1,69 @@
+# A wait that its scope's cancel ends gives its key back: the table does not grow with their number.
+-- file waits.weir
+use std::net::{Blocking, Evented};
+use std::string::{println};
+use std::task::{Pool, Scope, Tasks};
+use std::time::{Duration};
+
+// Adds up the blocks over 1 MB: a table's array of slots, 160 bytes each, once it has many. The free
+// ones a thread keeps for itself make some hundreds.
+handler Large(n: &Atomic<usize>): shared cross for Alloc in up with up: Alloc {
+    tail fn alloc(l: Layout) {
+        if l.size > 1_000_000 { let _ = self.n.fetch_add(l.size, SeqCst); };
+        up.alloc(l)
+    }
+    fn free(m: Mem) {
+        up.free(m)
+    }
+    fn resize(_m: &mut Mem, _l: Layout) {}
+}
+
+fn rounds(timed: Bool) with Tasks {
+    for _ in 0..20000 {
+        with Scope(open());
+        fork(|| {
+            loop {
+                if timed { let _ = park_timeout(waker(), Duration::from_secs(60)); } else { park(waker()) }
+            }
+        });
+        yield_now();
+        cancel_scope()
+    }
+}
+
+fn main() with Alloc, Reactor, Sys, Threads, Stdout {
+    let n = atomic(0usize);
+    for timed in [false, true] {
+        let how = if timed { "park_timeout" } else { "park" };
+        with Large(&n) {
+            with Pool(slots(), 1, atomic(false)) { rounds(timed) }
+        };
+        println(f"Pool, {how}: {n.swap(0, SeqCst)}");
+        with Large(&n) {
+            with Evented(slots(), 1, atomic(false)) { rounds(timed) }
+        };
+        println(f"Evented, {how}: {n.swap(0, SeqCst)}");
+        with Large(&n) {
+            with Blocking(slots(), 256, atomic(false)) { rounds(timed) }
+        };
+        println(f"Blocking, {how}: {n.swap(0, SeqCst)}")
+    }
+}
+-- file go.sh
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+weir build -O -o waits waits.weir
+for d in uring epoll; do WEIR_DEVICE=$d ./waits; done
+-- run bash go.sh
+-- out
+Pool, park: 0
+Evented, park: 0
+Blocking, park: 0
+Pool, park_timeout: 0
+Evented, park_timeout: 0
+Blocking, park_timeout: 0
+Pool, park: 0
+Evented, park: 0
+Blocking, park: 0
+Pool, park_timeout: 0
+Evented, park_timeout: 0
+Blocking, park_timeout: 0

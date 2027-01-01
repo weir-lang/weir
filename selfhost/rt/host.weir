@@ -39,10 +39,13 @@ pub effect Host {
 
     // The simulated device, with the runtime's lock held.
     fn sim_enabled(p: usize) -> Bool;
+    // When a simulated child completes op `p`, a wait for it, by itself; `i64::MAX` for never.
+    fn sim_comes(p: usize) -> i64;
     // Does op `p` for the process labelled `by`, and writes its `Completion`.
     fn sim_complete(p: usize, by: i64, to: usize);
     // The bytes the byte op `p` would move now, or -1.
     fn sim_full(p: usize) -> i64;
+    fn sim_only_held(p: usize) -> Bool;
     fn sim_close(fd: i64);
     // The label of the socket the op `p` of a peer reaches, or -1.
     fn sim_peer(p: usize) -> i64;
@@ -67,6 +70,9 @@ pub effect Host {
     // A thread that runs `weir_rt_branch(b)`, or below 0 the error for which there is none to have.
     fn start(b: usize) -> i64;
     fn join(thread: usize);
+    // Where the program asked for a larger stack than this thread has, calls the C function
+    // `run(with_)` on one: whether it did.
+    fn on_asked_stack(run: usize, with_: usize) -> Bool;
     // Says on standard error that the system refused a thread, for error `e`, once `started` of the
     // `asked` had one.
     fn tell_refused(e: i32, started: i64, asked: i64);
@@ -122,9 +128,13 @@ extern "C" fn c_table_shared() -> i32 with {block} link "weir_dev_table_shared";
 
 extern "C" fn c_sim_enabled(p: usize) -> Bool with {block} link "weir_rt_sim_enabled";
 
+extern "C" fn c_sim_comes(p: usize) -> i64 with {block} link "weir_rt_sim_comes";
+
 extern "C" fn c_sim_complete(p: usize, by: i64, to: usize) with {block} link "weir_rt_sim_complete";
 
 extern "C" fn c_sim_full(p: usize) -> i64 with {block} link "weir_rt_sim_full";
+
+extern "C" fn c_sim_only_held(p: usize) -> Bool with {block} link "weir_rt_sim_only_held";
 
 extern "C" fn c_sim_close(fd: i64) with {block} link "weir_rt_sim_close";
 
@@ -178,6 +188,11 @@ extern "C" fn c_tell_refused(
     started: i64,
     asked: i64,
 ) with {block} link "weir_rt_tell_refused";
+
+extern "C" fn c_on_asked_stack(
+    run: usize,
+    with_: usize,
+) -> Bool with {block} link "rt_on_asked_stack";
 
 extern "C" fn c_join(thread: usize) with {block} link "rt_thread_join";
 
@@ -236,11 +251,17 @@ handler Linked: link shared for Host {
     fn sim_enabled(p) {
         c_sim_enabled(p)
     }
+    fn sim_comes(p) {
+        c_sim_comes(p)
+    }
     fn sim_complete(p, by, to) {
         c_sim_complete(p, by, to)
     }
     fn sim_full(p) {
         c_sim_full(p)
+    }
+    fn sim_only_held(p) {
+        c_sim_only_held(p)
     }
     fn sim_close(fd) {
         c_sim_close(fd)
@@ -283,6 +304,9 @@ handler Linked: link shared for Host {
     }
     fn join(thread) {
         c_join(thread)
+    }
+    fn on_asked_stack(run, with_) {
+        c_on_asked_stack(run, with_)
     }
     fn tell_refused(e, started, asked) {
         c_tell_refused(e, started, asked)
@@ -358,6 +382,36 @@ pub const SOCKNAME: i64 = 27;
 
 pub const PARK_TIMEOUT: i64 = 28;
 
+pub const LINKAT: i64 = 29;
+
+pub const SET_SIZE: i64 = 30;
+
+pub const LOCK: i64 = 31;
+
+pub const BIND: i64 = 32;
+
+pub const SEND_TO: i64 = 33;
+
+pub const RECV_FROM: i64 = 34;
+
+pub const SET_OPTION: i64 = 35;
+
+pub const GET_OPTION: i64 = 36;
+
+pub const RESOLVE: i64 = 37;
+
+pub const SPAWN: i64 = 38;
+
+pub const CHILD_PIPE: i64 = 39;
+
+pub const KILL: i64 = 40;
+
+pub const SEARCH_PATH: i64 = 41;
+
+pub const FIND_PROGRAM: i64 = 42;
+
+pub const SIGNALS: i64 = 43;
+
 // Whether op `op` is a timer, a sleep's or a timed park's.
 pub fn is_timer(op: i64) -> Bool {
     op == TIMEOUT || op == PARK_TIMEOUT
@@ -367,6 +421,8 @@ pub fn is_timer(op: i64) -> Bool {
 pub const WRITING: i64 = 2;
 
 pub const TRUNCATED: i64 = 8;
+
+pub const UNSYNCED: i64 = 512;
 
 // Linux's errors.
 pub const EMFILE: i64 = 24;
@@ -378,5 +434,7 @@ pub const ENOMEM: i64 = 12;
 pub const EAGAIN: i64 = 11;
 
 pub const ETIME: i64 = 62;
+
+pub const ETIMEDOUT: i64 = 110;
 
 pub const ECANCELED: i64 = 125;

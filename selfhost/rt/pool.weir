@@ -3,12 +3,17 @@
 //
 // An op that got here is never cancelled. Its paths are copied, so that they end in a NUL; its
 // buffer is the program's, lent until the answer is reaped.
-use std::raw::{fn_addr, ptr_addr};
+//
+// A look-up of a name waits for a server rather than a disk, and has threads of its own, which no file op
+// waits for. It is over `LOOK_UP` after it was asked for or at its deadline: the resolver looks at the
+// clock, and for those whose turn has not come one thread more does.
+use std::raw::{fn_addr, ptr_addr, ptr_from_addr};
 use std::deque::{Deque};
+use rt::cpus::{take_first};
 use rt::door::{Door};
 use rt::futex::{Condition, Futex, Word, lock, unlock};
 use rt::net::{Bells, FileOps};
-use rt::op::{Answer, Completion, Flight, Landed, Op, paths};
+use rt::op::{Answer, Completion, EAGAIN, ETIMEDOUT, Flight, Landed, Op, RESOLVE, paths};
 use rt::sys::{At, Heap, copy, out_of_memory};
 
 const THREADS: u32 = 4;
@@ -23,39 +28,77 @@ struct Work {
     held: Atomic<u32>,
     // Signalled once a job.
     wanted: [Atomic<u32>; 2],
+    // Signalled for a look-up that waits for its turn.
+    waits: [Atomic<u32>; 2],
+    // Whether the thread that ends those runs.
+    clocked: Bool,
     threads: Atomic<u32>,
     jobs: Deque<Job>,
 }
 
 static WORK: Work;
 
-fn work() -> (Word, Condition, &mut Work) {
-    let at = ptr_addr(WORK);
+static LOOK_UPS: Work;
+
+fn work() -> usize {
+    ptr_addr(WORK)
+}
+
+fn look_ups() -> usize {
+    ptr_addr(LOOK_UPS)
+}
+
+fn parts(at: usize) -> (Word, Condition, &mut Work) {
     let q: At<Work> = At(at);
     // The lock is its first word, the condition the two after it.
     (Word::new(at), Condition::new(at +% 4), q.get())
 }
 
+// ── Look-ups ──
+
+// How long one takes at most, as rt_dev.h's WEIR_DEV_LOOK_NS.
+const LOOK_UP: i64 = 30_000_000_000;
+
+// The resolver, which is linked with the programs that say so (`weir_rt_resolves`): a look-up until its
+// `x`, `true` once it is done and `val` its value, else the errno is there.
+pub effect Lookup {
+    fn look_up(op: &Op, val: &mut i64) -> Bool;
+}
+
+static RESOLVER: Atomic<usize>;
+
+export "C" fn weir_dev_resolver(at: usize) {
+    At::<Atomic<usize>>(ptr_addr(RESOLVER)).get().store(at, Release)
+}
+
+extern "C" fn c_look_up(
+    run: Ptr<u8> in foreign,
+    op: &Op,
+    val: &mut i64,
+) -> i32 with {block} link *run;
+
+handler CLookup: link shared for Lookup {
+    fn look_up(op, val) {
+        let at = At::<Atomic<usize>>(ptr_addr(RESOLVER)).get().load(Acquire);
+        // SAFETY: only `weir_rt_resolves` puts one there, a function of this type.
+        c_look_up(unsafe { ptr_from_addr(at) }, op, val) == 1
+    }
+}
+
 // ── Threads ──
 
 pub effect Crew {
-    // Starts a thread that runs the C function at `body` for ever: 0 or an errno.
-    fn start(body: usize) -> i32;
+    // Starts a thread that runs the C function at `body` on `with_` for ever: 0 or an errno.
+    fn start(body: usize, with_: usize) -> i32;
+    // Gives the calling thread, one of these, `name` and CPUs that are not those of whose op started it.
+    fn settle(name: &[u8; 16]);
 }
 
-extern "C" fn c_create(
-    thread: &mut u64,
-    how: &[u64; 8],
-    body: usize,
-    with_: usize,
-) -> i32 with {block} link "pthread_create";
+extern "C" fn c_start(body: usize, with_: usize) -> i32 with {block} link "rt_thread_apart";
 
-extern "C" fn c_how(how: &mut [u64; 8]) -> i32 with {block} link "pthread_attr_init";
+extern "C" fn c_name(what: i32, name: &[u8; 16]) -> i32 with {block} link "prctl";
 
-extern "C" fn c_detached(
-    how: &mut [u64; 8],
-    is: i32,
-) -> i32 with {block} link "pthread_attr_setdetachstate";
+const SET_NAME: i32 = 15;
 
 extern "C" fn c_mask(
     how: i32,
@@ -67,20 +110,34 @@ const SETMASK: i32 = 2;
 
 handler CCrew: link shared for Crew {
     // Signals go to the program's threads: this one is born with each of them blocked.
-    fn start(body) {
+    fn start(body, with_) {
         let old = [0u64; 16];
         let _ = c_mask(SETMASK, &[u64::MAX; 16], Some(&mut old));
-        let (thread, how) = (0u64, [0u64; 8]);
-        let _ = c_how(&mut how);
-        let _ = c_detached(&mut how, 1);
-        let e = c_create(&mut thread, &how, body, 0);
+        let e = c_start(body, with_);
         let _ = c_mask(SETMASK, &old, None);
         e
     }
+    fn settle(name) {
+        let _ = c_name(SET_NAME, name);
+        take_first()
+    }
 }
 
-export "C" fn weir_dev_pool_main(_with: usize) -> usize with Alloc, Bells, FileOps, Futex, Heap {
-    let (held, wanted, q) = work();
+fn name_of(at: usize) -> &[u8; 16] {
+    if at == look_ups() { b"weir-names\0\0\0\0\0\0" } else { b"weir-files\0\0\0\0\0\0" }
+}
+
+export "C" fn weir_dev_pool_main(at: usize) -> usize with
+    Alloc,
+    Bells,
+    Crew,
+    FileOps,
+    Futex,
+    Heap,
+    Lookup,
+{
+    settle(name_of(at));
+    let (held, wanted, q) = parts(at);
     loop {
         lock(held);
         let job = loop {
@@ -93,43 +150,88 @@ export "C" fn weir_dev_pool_main(_with: usize) -> usize with Alloc, Bells, FileO
     }
 }
 
-// Under the pool's lock: sees that a thread runs, or answers why none does.
-fn staffed(q: &mut Work) -> i32 with Alloc, Crew {
+// The place of the look-up whose end is the first of those that wait for their turn, and that end.
+fn first(q: &Work) -> Option<(usize, i64)> {
+    let best: Option<(usize, i64)> = None;
+    for j in &q.jobs, i in 0usize.. {
+        if best.is_none_or(|b| j.op.op.x < b.1) { best = Some((i, j.op.op.x)) }
+    };
+    best
+}
+
+// Ends each look-up whose turn has not come by its end.
+export "C" fn weir_dev_look_up_clock(at: usize) -> usize with Alloc, Bells, Crew, Futex, Heap {
+    settle(name_of(at));
+    let (held, _, q) = parts(at);
+    let waits = Condition::new(at +% 12);
+    lock(held);
+    loop {
+        let Some((i, end)) = first(q) else {
+            waits.wait(held, None);
+            continue
+        };
+        if now() < end {
+            waits.wait(held, Some(end));
+            continue
+        };
+        let Some(job) = q.jobs.remove(i) else { continue };
+        job.op.dropped();
+        let e = if job.op.op.y != 0 { ETIMEDOUT } else { EAGAIN };
+        job.door.post(Completion::new(job.key, Answer::failed(e)))
+    }
+}
+
+// Under the pool's lock: sees that a thread runs, or answers why none does. The next op asks again.
+fn staffed(q: &mut Work, at: usize) -> i32 with Alloc, Crew {
     let n = q.threads.load(Relaxed);
     if n != 0 { return 0 };
     q.jobs = Deque::new();
+    if at == look_ups() && !q.clocked {
+        let e = start(ptr_addr(fn_addr(weir_dev_look_up_clock)), at);
+        if e != 0 { return e };
+        q.clocked = true
+    };
     while n < THREADS {
-        let e = start(ptr_addr(fn_addr(weir_dev_pool_main)));
+        let e = start(ptr_addr(fn_addr(weir_dev_pool_main)), at);
         if e != 0 { return if n == 0 { e } else { 0 } };
         n +%= 1;
         q.threads.store(n, Release)
-    }
+    };
     0
 }
 
-// Whether a thread of the pool's shares the descriptor table.
+// Whether a thread of either pool's shares the descriptor table.
 pub fn started() -> Bool {
-    let (_, _, q) = work();
-    q.threads.load(Acquire) != 0
+    let has = |at: usize| {
+        let (_, _, q) = parts(at);
+        q.threads.load(Acquire) != 0
+    };
+    has(work()) || has(look_ups())
 }
 
-// Leaves `f`, the op `op`, to the pool, which posts its answer to `door`.
+// Leaves `f`, the op `op`, to the pool, which posts its answer to `door`; or, where the system has no
+// thread for the pool, runs it here.
 pub fn post(f: Flight, op: &Op, door: Door, landed: &mut Landed) with
     Alloc {alloc: tail},
     Crew,
+    FileOps,
     Futex,
     Heap,
+    Lookup,
 {
-    let (held, wanted, q) = work();
+    let at = if op.code == RESOLVE { look_ups() } else { work() };
+    let (held, wanted, q) = parts(at);
     lock(held);
-    let e = staffed(q);
-    if e == 0 {
-        let (key, _) = f.lend();
-        q.jobs.push_back(Job { door, key, op: Named::new(op) });
-        wanted.signal(false)
-    } else {
-        landed.end(f, Answer::failed(e))
+    let e = staffed(q, at);
+    if e != 0 {
+        unlock(held);
+        // The resolver may take for ever, so no thread but one of these asks it.
+        return landed.end(f, if op.code == RESOLVE { Answer::failed(e) } else { here(op) })
     };
+    let (key, _) = f.lend();
+    q.jobs.push_back(Job { door, key, op: Named::new(op) });
+    wanted.signal(false);
+    if op.code == RESOLVE { Condition::new(at +% 12).signal(false) };
     unlock(held)
 }
 
@@ -142,8 +244,14 @@ struct Named: forget copy {
 }
 
 impl Named {
-    fn new(op: &Op) -> Named with Heap {
+    fn new(op: &Op) -> Named with Futex, Heap {
         let op = *op;
+        // The end of a look-up is in its `x`, and whether that is the one it was given in its `y`.
+        if op.code == RESOLVE {
+            let (until, end) = (op.until(), now() +| LOOK_UP);
+            op.x = until.min(end);
+            op.y = if until <= end { 1 } else { 0 }
+        };
         let (first, second) = paths(op.code);
         if !first { return Named { op, copies: 0 } };
         let room = op.len +% 1;
@@ -154,11 +262,19 @@ impl Named {
         Named { op, copies }
     }
 
+    fn dropped(self) with Heap {
+        if self.copies != 0 { free(self.copies) }
+    }
+
     // Runs it and lets its copies go.
-    fn run(self) -> Answer with FileOps, Heap {
+    fn run(self) -> Answer with FileOps, Heap, Lookup {
         let val = 0;
-        let ok = FileOps.run(&self.op, &mut val) == 1;
-        if self.copies != 0 { free(self.copies) };
+        let ok = if self.op.code == RESOLVE {
+            look_up(&self.op, &mut val)
+        } else {
+            FileOps.run(&self.op, &mut val) == 1
+        };
+        self.dropped();
         Answer::of(if ok { val } else { 0 -% val })
     }
 }
@@ -172,6 +288,6 @@ fn ended(from: usize, n: usize, to: usize) -> usize {
 }
 
 // Runs a file op on the calling thread.
-pub fn here(op: &Op) -> Answer with FileOps, Heap {
+pub fn here(op: &Op) -> Answer with FileOps, Futex, Heap, Lookup {
     Named::new(op).run()
 }

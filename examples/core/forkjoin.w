@@ -11,7 +11,7 @@
 //   weir explore examples/core/forkjoin.w  every schedule, no monitor fires
 
 // One task: square each element of its view.
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::slice_mut as buf_slice_mut};
 use std::slice::{index_mut as slice_ref_mut};
 use std::task::{Tasks, Pool, Scope};
 fn square(s: &mut Slice Int) -> Unit {

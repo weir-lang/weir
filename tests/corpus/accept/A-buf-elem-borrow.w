@@ -1,7 +1,7 @@
 // corpus.md §5.W.4 A-buf-elem-borrow ✅ R-ShapeStable: element borrows from `buf_mut` and `buf_ref`, the latter through a helper declared `-> &{v} Int`
 // An element borrow depends on the buffer's shape node, which a declared result origin carries across `first` and `buf_ref` to the caller; reads of the buffer keep it, and `buf_mut`'s `&mut v` cannot keep the borrow past the call, so `v.len` facts survive it.
 //~ OUTCOME value 20
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_ref as buf_ref, Buf::get_mut as buf_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_ref as buf_ref, Buf::index_mut as buf_mut};
 fn first(v: &Buf<Int>) -> &{v} Int requires 0 < v.len {
     buf_ref<Int>(v, 0usize)
 }

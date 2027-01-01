@@ -11,6 +11,7 @@
 // place, and has the handler take each region of that item it names as a parameter.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
+use std::default::{take};
 use std::string::{String};
 use ast::{Destr, MatchMode, Mutability};
 use elab::cap;
@@ -284,12 +285,12 @@ fn enclosed(
     };
     let hidden = replace(&mut cx.here.hidden, hidden);
     let at = cap::allocating(cx) ?? Region::Ambient;
-    let outer: Buf<Bound> = replace(&mut cx.here.caps, Buf::new());
-    let regions: Buf<Name> = replace(&mut cx.here.regions, Buf::new());
+    let outer: Buf<Bound> = take(&mut cx.here.caps);
+    let regions: Buf<Name> = take(&mut cx.here.regions);
     // The ambient region of the body is the one here.
     if let Some(&r) = regions.last() { cx.here.regions.push(r) };
-    let moved: Buf<Name> = replace(&mut cx.here.moved, Buf::new());
-    let loops: Buf<Loop> = replace(&mut cx.here.loops, Buf::new());
+    let moved: Buf<Name> = take(&mut cx.here.moved);
+    let loops: Buf<Loop> = take(&mut cx.here.loops);
     let ret = of[of.len() - 1];
     let was = cx.here.ret;
     cx.here.ret = ret;
@@ -872,10 +873,9 @@ fn declare(
         cloned: None,
     });
     fields(cx, data, cs, home);
-    let targs: Buf<TyId> = Buf::new();
-    for i in 0..ps.count() {
-        targs.push(cx.types.of(Ty::Param(rows(&cx.prog.tparams, ps)[i].name)))
-    };
+    let targs: Buf<TyId> = (0..ps.count()).iter().map(
+        |i| cx.types.of(Ty::Param(rows(&cx.prog.tparams, ps)[i].name)),
+    ).collect_exact();
     let its = cx.types.list(&targs);
     if let Some(r) = shows { targs.push(cx.types.of(Ty::RRef(r, UNIT))) };
     let targs = cx.types.list(&targs);
@@ -1171,7 +1171,9 @@ fn lifted(
         };
         by.push((n, r))
     };
-    by.sort_by(|a: &(Name, Region), b: &(Name, Region)| cx.names.text(a.0) < cx.names.text(b.0));
+    by.sort_by(
+        |a: &(Name, Region), b: &(Name, Region)| cx.names.text(a.0).cmp(&cx.names.text(b.0)),
+    );
     let out: Buf<(Region, Name)> = Buf::new();
     for (n, r) in &by {
         let (n, r) = (*n, *r);
@@ -1228,8 +1230,7 @@ fn lift(
 ) with Alloc, Panic {
     let h = cx.prog.handler(c.handler);
     let ps: Buf<TParam> = Buf::from_slice(rows(&cx.prog.tparams, h.tparams));
-    let targs: Buf<TyId> = Buf::new();
-    for p in &ps { targs.push(cx.types.of(Ty::Param(p.name))) };
+    let targs: Buf<TyId> = ps.iter().map(|p| cx.types.of(Ty::Param(p.name))).collect_exact();
     let of = |cx: &mut Cx, home: Option<Region>, shows: Option<Region>| {
         let targs: Buf<TyId> = Buf::from_slice(&targs[..]);
         if let Some(r) = shows { targs.push(cx.types.of(Ty::RRef(r, UNIT))) };
@@ -1249,8 +1250,7 @@ fn lift(
     let its = with_own(cx, own, its);
     let all = cx.types.aside(args);
     let all = with_own(cx, aside, all);
-    let tparams: Buf<TParam> = Buf::new();
-    for &(_, n) in &l.params { tparams.push(kind(n, Sort::Region)) };
+    let tparams: Buf<TParam> = l.params.iter().map(|&(_, n)| kind(n, Sort::Region)).collect_exact();
     let declared: Buf<TParam> = Buf::new();
     for &p in &ps {
         tparams.push(TParam { canon: bounds_at(cx, p.canon, Some(l)), ..p });

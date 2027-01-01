@@ -4,6 +4,7 @@
 //
 // Names are Core W's: tool/cost.weir puts them as the author wrote them, and the places into lines.
 use std::buf::{Buf};
+use std::default::{take};
 use std::id::{BitSet};
 use std::string::{String};
 use ast::{Count, Kind};
@@ -168,9 +169,7 @@ impl Costs {
     pub fn told(self, frames: &Frames) -> Buf<Cost> with Alloc, Panic {
         let Costs { own, all } = self;
         for f in 0..own.len() {
-            let Some((bytes, align)) = frames.of.as_slice().get(f).copied().flatten() else {
-                continue
-            };
+            let Some((bytes, align)) = frames.of.get(f).copied().flatten() else { continue };
             all[f].frame = Some(Frame {
                 bytes,
                 align,
@@ -214,7 +213,7 @@ impl Costs {
             };
         };
         // The bodies come after the functions.
-        for f in 0..own.len() { all[f].allocs = replace(&mut own[f].allocs, Buf::new()) };
+        for f in 0..own.len() { all[f].allocs = take(&mut own[f].allocs) };
         all
     }
 }
@@ -235,9 +234,7 @@ fn started(own: &[Own], frames: &Frames, f: usize, bytes: u64, align: u64) -> Bu
                 ),
                 _ if away => String::from_fmt(f"{block(bytes)}, per call"),
                 _ => {
-                    let whose = if frames.of.as_slice().get(
-                        usize::from(by),
-                    ).copied().flatten().is_some() {
+                    let whose = if frames.of.get(usize::from(by)).copied().flatten().is_some() {
                         "the caller's frame"
                     } else {
                         "the caller's stack"
@@ -274,7 +271,7 @@ fn block(bytes: u64) -> String with Alloc, Panic {
     if POOLED < bytes { return String::from_fmt(f"a {bytes}-byte block of the root heap") };
     let least = bytes.max(32);
     let step: u64 = if least <= 512 { 16 } else { 1 << (60 - (least - 1).leading_zeros()) };
-    let class = least.next_multiple_of(step);
+    let class = least.align_up(step);
     String::from_fmt(f"a {class}-byte block of the runtime's frame pool")
 }
 
@@ -287,9 +284,7 @@ fn way(own: &[Own], frames: &Frames, f: usize) -> Suspends with Alloc, Panic {
         };
         let next = own[at].starts.iter().find(|s| {
             let g = usize::from(s.0);
-            g != f
-                && !via.contains(&s.0)
-                && frames.of.as_slice().get(g).copied().flatten().is_some()
+            g != f && !via.contains(&s.0) && frames.of.get(g).copied().flatten().is_some()
         });
         let Some(g) = next.map(|s| s.0) else {
             let what = "it is a body a suspending handler drives or a task, run as a frame";
@@ -549,11 +544,13 @@ fn asked(f: Rt) -> Option<(Str, Str)> {
         Rt::SlotReapAt => ("weir_rt_slot_reap_at", "runtime"),
         Rt::SlotFailAt => ("weir_rt_slot_fail_at", "runtime"),
         Rt::SlotShortAt => ("weir_rt_slot_short_at", "runtime"),
+        Rt::SlotEndAt => ("weir_rt_slot_end_at", "runtime"),
         Rt::SlotCancel => ("weir_rt_slot_cancel", "runtime"),
         Rt::SlotCancelAll => ("weir_rt_slot_cancel_all", "runtime"),
         Rt::SlotKill => ("weir_rt_slot_kill", "runtime"),
         Rt::SlotGroupJoin => ("weir_rt_slot_group_join", "runtime"),
         Rt::SlotGroupCancel => ("weir_rt_slot_group_cancel", "runtime"),
+        Rt::Resolves => ("weir_rt_resolves", "runtime"),
         Rt::SysRun => ("weir_rt_sys_run", "runtime"),
         Rt::SysTry => ("weir_rt_sys_try", "runtime"),
         Rt::SysRunIn => ("weir_rt_sys_run_in", "runtime"),

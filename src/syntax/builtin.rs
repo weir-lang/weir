@@ -37,7 +37,8 @@ pub enum Builtin {
     DiskUnsynced,
     /// `disk_settle[lb](who, how)`: the first item `disk_unsynced(who)` describes is left as a
     /// crash with outcome `how` leaves it (0 lost, 1 kept, 2 torn as a prefix, 3 torn with its
-    /// first half unwritten, 4 torn with its second half unwritten) and durable;
+    /// first half unwritten, 4 torn with its second half unwritten, then, where the file has them,
+    /// every length kept and no write, and all but the oldest write kept) and durable;
     /// `disk_unsynced(who)` of what is left.
     DiskSettle,
     /// `disk_lose[lb](f, how)`: what no sync made durable of the file or directory `f` names
@@ -379,7 +380,8 @@ named_enum! {
         Accept => "op_accept",
         Listen => "op_listen",
         Connect => "op_connect",
-        /// `op_openat(dir, path, flags)`: a file or directory beneath `dir` (R-Path).
+        /// `op_openat(dir, path, flags, mode)`: a file or directory beneath `dir` (R-Path), a file it
+        /// creates with permissions `mode`.
         Openat => "op_openat",
         /// `op_close(fd)`: consumes any descriptor and answers the close's error (decision 4155).
         Close => "op_close",
@@ -400,6 +402,8 @@ named_enum! {
         Preopen => "op_preopen",
         Mkdirat => "op_mkdirat",
         Removeat => "op_removeat",
+        /// `op_renameat(dir, from, to, how)`: replaces `to` (`how` 0), refuses a taken one (1) or
+        /// swaps the two (2).
         Renameat => "op_renameat",
         Size => "op_size",
         /// `op_list(dir, b, at)`: `dir`'s names, sorted, from the `at`th (systems.md §11.13).
@@ -416,6 +420,40 @@ named_enum! {
         Readlinkat => "op_readlinkat",
         /// `op_symlinkat(dir, target, path)`: makes `path` a link to `target` (systems.md §27.4).
         Symlinkat => "op_symlinkat",
+        /// `op_linkat(dir, from, to)`: `to`, a second name of the file or link `from` names.
+        Linkat => "op_linkat",
+        /// `op_set_size(f, len, reserve)`: `f` cut or grown with zeros to `len` bytes, their blocks
+        /// allocated first when `reserve` is 1.
+        SetSize => "op_set_size",
+        /// `op_lock(f, how)`: the descriptor's advisory lock, given up (0), shared (1) or exclusive
+        /// (2), taken at once or `EAGAIN`.
+        Lock => "op_lock",
+        /// `op_bind(addr, flags)`: a UDP socket bound to an address record.
+        Bind => "op_bind",
+        /// `op_send_to(s, b, addr, until)`: one datagram.
+        SendTo => "op_send_to",
+        /// `op_recv_from(s, b, from, until)`: one datagram, its sender's record into `from`.
+        RecvFrom => "op_recv_from",
+        SetOption => "op_set_option",
+        GetOption => "op_get_option",
+        /// `op_resolve(name, b)`: the address records of a host's name.
+        Resolve => "op_resolve",
+        /// `op_spawn(prog, cwd, spec)`: runs the program of file `prog` in directory `cwd` with the
+        /// arguments, environment and streams `spec` records, and answers a child descriptor, whose
+        /// `op_recv` answers what the child writes and how it ends.
+        Spawn => "op_spawn",
+        /// `op_child_pipe(c, stream)`: this side's end of a child's pipe, once.
+        ChildPipe => "op_child_pipe",
+        /// `op_kill(c, signal)`: a signal to a child, or to the group it leads.
+        Kill => "op_kill",
+        /// `op_search_path()`: a descriptor of the directories `PATH` named as the program
+        /// started, which finds programs to run and does nothing else (R-Path clause 11).
+        SearchPath => "op_search_path",
+        /// `op_find_program(path, name)`: the program `name` of a search path, to run alone.
+        FindProgram => "op_find_program",
+        /// `op_signals(set)`: a descriptor of the signals whose bits `set` has, which `op_recv`
+        /// reads and `op_kill` sends (R-Device clause 17).
+        Signals => "op_signals",
         /// `op_shutdown(s, how)`: `shutdown(2)` of a connection, reading (0), writing (1) or both
         /// (2) (systems.md §27.7).
         Shutdown => "op_shutdown",
@@ -500,24 +538,31 @@ impl StatField {
 /// `GID`, `ATIME`, `MTIME`, `CTIME`, `INO`, `SIZE`, `BLOCKS` and `BTIME` (0x1 to 0x800).
 pub const STAT_MASK_ALL: u32 = 0xfff;
 
-/// A field of the address record `op_sockname` writes (systems.md §27.2): the family, a zero byte,
-/// the port little-endian, then the IPv4 octets in order; IPv6's 28-byte form is room left
-/// (§28.4). The one statement of the layout, as `StatField` is of the metadata record's.
+/// A field of the address record every address operand is and `op_sockname` writes (systems.md
+/// §27.2): the family, a zero byte, the port little-endian, the octets in order, IPv4's 4 or
+/// IPv6's 16, then IPv6's scope. The one statement of the layout, as `StatField` is of the metadata
+/// record's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddrField {
-    /// `u8`: 4 for IPv4.
+    /// `u8`: 4 for IPv4, 6 for IPv6.
     Family,
     /// `u16`, little-endian.
     Port,
-    /// The four octets, first the most significant of the `u32` the ops take.
+    /// IPv4's four octets; IPv6's sixteen start here too.
     Ip,
+    /// `u32`, little-endian: an IPv6 address's scope id.
+    Scope,
 }
 
 impl AddrField {
     /// An IPv4 record's length, which `op_sockname` answers; a buffer shorter is `ERANGE`.
     pub const LEN: usize = 8;
+    /// An IPv6 record's length, and the longest.
+    pub const LEN_V6: usize = 24;
     /// The family byte of an IPv4 address.
     pub const IPV4: u8 = 4;
+    /// The family byte of an IPv6 address.
+    pub const IPV6: u8 = 6;
 
     /// The field's byte offset and width.
     pub const fn span(self) -> (usize, usize) {
@@ -525,6 +570,7 @@ impl AddrField {
             AddrField::Family => (0, 1),
             AddrField::Port => (2, 2),
             AddrField::Ip => (4, 4),
+            AddrField::Scope => (20, 4),
         }
     }
 }
@@ -567,10 +613,6 @@ pub enum DeviceParam {
     Buf,
     /// `usize`: a file offset
     Off,
-    /// `u32`: an IPv4 address, its first octet the most significant byte
-    Ip,
-    /// `u16`: a TCP port
-    Port,
     Int,
 }
 
@@ -619,34 +661,59 @@ impl DeviceOp {
             DeviceOp::Shutdown => 26,
             DeviceOp::Sockname => 27,
             DeviceOp::ParkTimeout => 28,
+            DeviceOp::Linkat => 29,
+            DeviceOp::SetSize => 30,
+            DeviceOp::Lock => 31,
+            DeviceOp::Bind => 32,
+            DeviceOp::SendTo => 33,
+            DeviceOp::RecvFrom => 34,
+            DeviceOp::SetOption => 35,
+            DeviceOp::GetOption => 36,
+            DeviceOp::Resolve => 37,
+            DeviceOp::Spawn => 38,
+            DeviceOp::ChildPipe => 39,
+            DeviceOp::Kill => 40,
+            DeviceOp::SearchPath => 41,
+            DeviceOp::FindProgram => 42,
+            DeviceOp::Signals => 43,
         }
     }
 
     pub const fn params(self) -> &'static [DeviceParam] {
         use DeviceParam as P;
         match self {
-            DeviceOp::Recv => &[P::FdRef, P::BufMut],
-            DeviceOp::Send => &[P::FdRef, P::Buf],
+            DeviceOp::Recv => &[P::FdRef, P::BufMut, P::Int],
+            DeviceOp::Send => &[P::FdRef, P::Buf, P::Int],
+            DeviceOp::SendTo => &[P::FdRef, P::Buf, P::Buf, P::Int],
+            DeviceOp::RecvFrom => &[P::FdRef, P::BufMut, P::BufMut, P::Int],
             DeviceOp::ReadAt => &[P::FdRef, P::BufMut, P::Off],
             DeviceOp::WriteAt => &[P::FdRef, P::Buf, P::Off],
-            DeviceOp::Accept => &[P::FdRef],
-            DeviceOp::Listen => &[P::Ip, P::Port, P::Int],
-            DeviceOp::Connect => &[P::Ip, P::Port],
-            DeviceOp::Openat => &[P::FdRef, P::Buf, P::Int],
+            DeviceOp::Accept
+            | DeviceOp::Lock
+            | DeviceOp::GetOption
+            | DeviceOp::ChildPipe
+            | DeviceOp::Kill => &[P::FdRef, P::Int],
+            DeviceOp::Spawn => &[P::FdRef, P::FdRef, P::Buf],
+            DeviceOp::Listen => &[P::Buf, P::Int, P::Int],
+            DeviceOp::Bind | DeviceOp::Connect => &[P::Buf, P::Int],
+            DeviceOp::Openat => &[P::FdRef, P::Buf, P::Int, P::Int],
             DeviceOp::Close => &[P::Fd],
-            DeviceOp::Poll => &[P::FdRef, P::Int],
-            DeviceOp::Timeout | DeviceOp::ParkTimeout => &[P::Int],
-            DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Cwd => &[],
+            DeviceOp::Poll | DeviceOp::SetOption => &[P::FdRef, P::Int, P::Int],
+            DeviceOp::Timeout | DeviceOp::ParkTimeout | DeviceOp::Signals => &[P::Int],
+            DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Cwd | DeviceOp::SearchPath => &[],
             DeviceOp::Preopen => &[P::Buf],
             DeviceOp::Getrandom => &[P::BufMut],
-            DeviceOp::Mkdirat | DeviceOp::Removeat => &[P::FdRef, P::Buf],
-            DeviceOp::Renameat => &[P::FdRef, P::Buf, P::Buf],
+            DeviceOp::Resolve => &[P::Buf, P::BufMut, P::Int],
+            DeviceOp::Removeat | DeviceOp::FindProgram => &[P::FdRef, P::Buf],
+            DeviceOp::Mkdirat => &[P::FdRef, P::Buf, P::Int],
+            DeviceOp::Renameat => &[P::FdRef, P::Buf, P::Buf, P::Int],
+            DeviceOp::SetSize => &[P::FdRef, P::Off, P::Int],
             DeviceOp::Size | DeviceOp::Sync => &[P::FdRef],
             DeviceOp::List => &[P::FdRef, P::BufMut, P::Off],
             DeviceOp::Statat => &[P::FdRef, P::Buf, P::Int, P::BufMut],
             DeviceOp::Fstat => &[P::FdRef, P::BufMut],
             DeviceOp::Readlinkat => &[P::FdRef, P::Buf, P::BufMut],
-            DeviceOp::Symlinkat => &[P::FdRef, P::Buf, P::Buf],
+            DeviceOp::Symlinkat | DeviceOp::Linkat => &[P::FdRef, P::Buf, P::Buf],
             DeviceOp::Shutdown => &[P::FdRef, P::Int],
             DeviceOp::Sockname => &[P::FdRef, P::Int, P::BufMut],
         }
@@ -663,6 +730,7 @@ impl DeviceOp {
                 | DeviceOp::Statat
                 | DeviceOp::Readlinkat
                 | DeviceOp::Symlinkat
+                | DeviceOp::Linkat
         )
     }
 
@@ -675,7 +743,11 @@ impl DeviceOp {
     /// `device-fault` may give its completion.
     pub const fn kind(self) -> DeviceKind {
         match self {
-            DeviceOp::Recv | DeviceOp::Send | DeviceOp::Accept => DeviceKind::Socket,
+            DeviceOp::Recv
+            | DeviceOp::Send
+            | DeviceOp::Accept
+            | DeviceOp::SendTo
+            | DeviceOp::RecvFrom => DeviceKind::Socket,
             DeviceOp::Connect | DeviceOp::Poll => DeviceKind::Wait,
             DeviceOp::Timeout => DeviceKind::Timer,
             DeviceOp::ReadAt | DeviceOp::WriteAt => DeviceKind::FileAccess,
@@ -694,6 +766,19 @@ impl DeviceOp {
             | DeviceOp::Fstat
             | DeviceOp::Readlinkat
             | DeviceOp::Symlinkat
+            | DeviceOp::Linkat
+            | DeviceOp::SetSize
+            | DeviceOp::Lock
+            | DeviceOp::Bind
+            | DeviceOp::SetOption
+            | DeviceOp::GetOption
+            | DeviceOp::Resolve
+            | DeviceOp::Spawn
+            | DeviceOp::ChildPipe
+            | DeviceOp::Kill
+            | DeviceOp::SearchPath
+            | DeviceOp::FindProgram
+            | DeviceOp::Signals
             | DeviceOp::Shutdown
             | DeviceOp::Sockname => DeviceKind::Prompt,
             DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Getrandom => DeviceKind::AtCall,
@@ -756,12 +841,21 @@ impl DeviceOp {
             | DeviceOp::Statat
             | DeviceOp::Fstat
             | DeviceOp::Readlinkat
+            | DeviceOp::SendTo
+            | DeviceOp::RecvFrom
+            | DeviceOp::Resolve
             | DeviceOp::Sockname => result(Ty::Fixed(IntTy::Usize)),
-            DeviceOp::Poll => result(Ty::Int),
+            DeviceOp::Poll | DeviceOp::GetOption => result(Ty::Int),
             DeviceOp::Now | DeviceOp::Realtime => Ty::Int,
             DeviceOp::Accept
             | DeviceOp::Listen
             | DeviceOp::Connect
+            | DeviceOp::Bind
+            | DeviceOp::Spawn
+            | DeviceOp::ChildPipe
+            | DeviceOp::SearchPath
+            | DeviceOp::FindProgram
+            | DeviceOp::Signals
             | DeviceOp::Openat
             | DeviceOp::Cwd
             | DeviceOp::Preopen => result(Ty::Fd),
@@ -771,6 +865,11 @@ impl DeviceOp {
             | DeviceOp::Close
             | DeviceOp::Sync
             | DeviceOp::Symlinkat
+            | DeviceOp::Linkat
+            | DeviceOp::SetSize
+            | DeviceOp::Lock
+            | DeviceOp::SetOption
+            | DeviceOp::Kill
             | DeviceOp::Shutdown => result(Ty::Unit),
             DeviceOp::Timeout | DeviceOp::Getrandom => Ty::Unit,
             DeviceOp::ParkTimeout => Ty::Bool,
@@ -786,8 +885,6 @@ impl DeviceParam {
             DeviceParam::BufMut => Ty::byte_view(Mutability::Mut),
             DeviceParam::Buf => Ty::byte_view(Mutability::Shared),
             DeviceParam::Off => Ty::Fixed(IntTy::Usize),
-            DeviceParam::Ip => Ty::Fixed(IntTy::U32),
-            DeviceParam::Port => Ty::Fixed(IntTy::U16),
             DeviceParam::Int => Ty::Int,
         }
     }
@@ -796,7 +893,7 @@ impl DeviceParam {
 /// A device op's kind (R-Device clause 9): which carriers take it and its fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
-    /// `op_recv`, `op_send`, `op_accept`: every carrier, `sys_try` too; `ECONNRESET`.
+    /// `op_recv`, `op_send`, `op_accept`, `op_send_to`, `op_recv_from`: every carrier, `sys_try` too; `ECONNRESET`.
     Socket,
     /// `op_connect`, `op_poll`: every carrier but `sys_try`; `ECONNRESET`.
     Wait,
@@ -844,6 +941,14 @@ named_enum! {
         /// carries, or with `peer` the label of the socket its op reaches (a connection's peer,
         /// the listener a `connect` names), -1 when it reaches none or `i` is not below the count.
         LabelAt => "slot_label_at",
+        /// `slot_timed[lb](self.s)`: the `Loopback` waits in flight that have a deadline, enabled
+        /// or not, which the next two number in submission order.
+        Timed => "slot_timed",
+        /// `slot_until_at[lb](self.s, i)`: the `i`th's deadline as its op was given it, the `Int`
+        /// maximum when there is none.
+        UntilAt => "slot_until_at",
+        /// `slot_end_at[lb](self.s, i, e)`: ends the `i`th with `Err(e)`, moving nothing.
+        EndAt => "slot_end_at",
         /// `slot_label(self.s, l)`: the label the running thread's continuations take entering
         /// the table from now on is `l`; answers the one it was. `slot_take` and
         /// `slot_take_parked` set it to the label of the continuation they hand out, so in a clause
@@ -894,6 +999,9 @@ impl SlotOp {
             | SlotOp::ShortAt
             | SlotOp::BytesAt
             | SlotOp::LabelAt
+            | SlotOp::Timed
+            | SlotOp::UntilAt
+            | SlotOp::EndAt
             | SlotOp::JoinedParked
             | SlotOp::TakeJoinedParked => true,
             SlotOp::New
@@ -1715,6 +1823,7 @@ impl Builtin {
                     | SlotOp::CancelAll
                     | SlotOp::Inflight
                     | SlotOp::Enabled
+                    | SlotOp::Timed
                     | SlotOp::Killed
                     | SlotOp::Group
                     | SlotOp::GroupCancelled
@@ -1725,6 +1834,7 @@ impl Builtin {
                     | SlotOp::Cancel
                     | SlotOp::ReapAt
                     | SlotOp::BytesAt
+                    | SlotOp::UntilAt
                     | SlotOp::Label
                     | SlotOp::Kill
                     | SlotOp::GroupClose
@@ -1733,6 +1843,7 @@ impl Builtin {
                     | SlotOp::FailAt
                     | SlotOp::ShortAt
                     | SlotOp::LabelAt
+                    | SlotOp::EndAt
                     | SlotOp::GroupJoin => 3,
                 };
                 let caps = match op {
@@ -1742,7 +1853,10 @@ impl Builtin {
                     | SlotOp::FailAt
                     | SlotOp::ShortAt
                     | SlotOp::BytesAt
-                    | SlotOp::LabelAt => C::Loopback,
+                    | SlotOp::LabelAt
+                    | SlotOp::Timed
+                    | SlotOp::UntilAt
+                    | SlotOp::EndAt => C::Loopback,
                     SlotOp::New
                     | SlotOp::Park
                     | SlotOp::Wake

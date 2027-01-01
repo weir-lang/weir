@@ -11,9 +11,9 @@ use lsp::library::{Files, InMemory};
 use lsp::locals::{in_scope};
 use lsp::source::{is_member, name_of};
 use lsp::text::{Text};
-use lsp::typer::{Typer, parent, path_before, path_of};
+use lsp::typer::{Typer, impl_in, named_before, parent, path_before, path_of};
 use lsp::world::{Node, OWN, World, joined_path};
-use surface::token::{Ident, Sym};
+use surface::token::{Ident, Kw, Sym};
 use surface::tree;
 use surface::tree::{Kind, Tree};
 
@@ -25,6 +25,10 @@ pub fn meaning(w: &World, t: tree::Id) -> Option<Node> with
     Panic,
 {
     let (tree, src) = (w.tree(OWN), w.src(OWN));
+    // What it stands for: the type of the `impl` around it, the trait.
+    if tree.tok(t) is Some(Kw(SelfType) | Ident(SelfType)) {
+        return Typer::new(w, tree.lo(t)).own_type()
+    };
     let id = parent(tree, t)?;
     let n = Node { unit: OWN, id };
     let name = Buf::from_slice(tree.text(src, t));
@@ -41,7 +45,9 @@ pub fn meaning(w: &World, t: tree::Id) -> Option<Node> with
     };
     let (path, sep) = path_before(tree, src, t);
     if sep is Some(Sym(Dot)) && path.is_empty() {
-        if let Some(e) = capability(w, t) { return op_of(w, e, &name, 0) };
+        if let Some(e) = named_before(tree, t).and_then(|c| capability(w, c)) {
+            return op_of(w, e, &name, 0)
+        };
         return Some(origin(w, Typer::new(w, before(tree, t)).member(t)?))
     };
     let y = Typer::new(w, tree.lo(t));
@@ -57,7 +63,7 @@ fn brought(w: &World, t: tree::Id) -> Option<Node> with Alloc {alloc: tail}, Fil
         for (item, bound) in &u.names {
             if item.as_bytes() != name && bound.as_bytes() != name { continue };
             let from = w.module(OWN, &u.module)?;
-            return w.item(from, item, |k| !(k is Impl))
+            return w.item(from, item, |k| !(k is Impl)).or_else(|| impl_in(w, from, item))
         }
     };
     None
@@ -116,11 +122,15 @@ pub fn op_of(w: &World, e: Node, name: &[u8], depth: usize) -> Option<Node> with
     None
 }
 
-// The effect of what is before the `.` before token `t`, where that is an effect's name or a
-// capability's: one a row names, or a handler installed under a name.
-fn capability(w: &World, t: tree::Id) -> Option<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
+// The effect that the name at token `word` stands for, where that is an effect's or a capability's:
+// one a row names, or a handler installed under a name.
+pub fn capability(w: &World, word: tree::Id) -> Option<Node> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
     let (tree, src) = (w.tree(OWN), w.src(OWN));
-    let word = word_before(tree, t)?;
     let name = tree.text(src, word);
     let (path, sep) = path_before(tree, src, word);
     if sep is Some(Sym(Dot)) { return None };
@@ -165,20 +175,6 @@ fn before(tree: &Tree, t: tree::Id) -> u32 with Panic {
     0
 }
 
-// The one word before the `.` before token `t`.
-fn word_before(tree: &Tree, t: tree::Id) -> Option<tree::Id> with Panic {
-    let (k, dot) = (t.0, false);
-    while 0 < k {
-        k -= 1;
-        let tok = tree.tok(tree::Id(k)) ?? continue;
-        if tok.is_trivia() { continue };
-        if dot { return if tok is Ident(_) { Some(tree::Id(k)) } else { None } };
-        if !(tok is Sym(Dot)) { return None };
-        dot = true
-    };
-    None
-}
-
 const MAIN: &[u8] = b"use std::map::{HashMap, get as fetch};
 use util;
 use util::{Shape, Log, Area};
@@ -211,6 +207,58 @@ fn main(p: P) with c: Log {
     unknown()
 }
 ";
+
+const NEWER: &[u8] = b"use std::debug::{Debug, DeriveDebug};
+
+effect Log { fn line(m: Str); }
+handler H for Log with outer: Log {
+    fn line(m) { outer.line(m) }
+    ..outer
+}
+struct P { x: Int } drop with Log { self.x }
+impl P { fn made() -> Self { Self { x: 1 } } }
+impl Debug for P = DeriveDebug;
+
+fn main() {
+    let b = new P { x: 1 };
+    b.x;
+    with H;
+    with H { 1 }
+}
+";
+
+#[test]
+fn a_name_of_a_newer_form_is_found_too() with Alloc, Lock, Panic {
+    let files: [(&[u8], &[u8]); 1] = [
+        (b"/std/debug.weir", b"pub trait Debug {}\nimpl DeriveDebug<T> Debug for T {}\n"),
+    ];
+    with InMemory(&files);
+    let docs = mutex(Documents::new());
+    let doc = Document {
+        uri: String::from_str("file:///p/main.weir"),
+        path: Buf::from_slice(b"/p/main.weir"),
+        text: Text::new(Buf::from_slice(NEWER)),
+        version: None,
+        seq: 1,
+    };
+    let w = World::of(&docs, &doc);
+    let tree = w.tree(OWN);
+    let out = String::new();
+    for t in tree.leaves(tree.root()) {
+        let text = tree.text(NEWER, t);
+        if !(text is b"DeriveDebug" | b"line" | b"x" | b"Self" | b"H") { continue };
+        let line = NEWER[..tree.lo(t)].count(b"\n") + 1;
+        let to = match meaning(&w, t) {
+            Some(n) => w.src(n.unit)[..w.tree(n.unit).lo(n.id)].count(b"\n") + 1,
+            None => 0,
+        };
+        out.push_fmt(f"{text}{line}:{to} ")
+    };
+    assert_eq(
+        out.as_bytes(),
+        b"DeriveDebug1:2 line3:3 H4:4 line5:3 line5:3 x8:8 x8:8 Self9:8 Self9:8 x9:8 DeriveDebug10:2 x13:8 x14:8 H15:4 H16:4 ",
+    )
+}
 
 #[test]
 fn a_name_is_found_where_it_is_declared() with Alloc, Lock, Panic {

@@ -112,7 +112,7 @@ fn main() -> u64 with Panic, Alloc {
     let s = 0u64;
     let k = 0usize;
     while k < cs.len() {
-        let c = cs.get(k);
+        let c = cs[k];
         s +%= walk(&t, c.at, 3) +% c.seed;
         k += 1;
     };

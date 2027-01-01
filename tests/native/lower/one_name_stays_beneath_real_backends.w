@@ -11,14 +11,14 @@ fn opened[sy: Sys](r: Result<Fd, Int>) -> Int {
     fn open_in[sy: Sys, p: Panic](d: &Fd, name: Str, flags: Int) -> Int {
         let pb: Array[16] u8 = array_repeat(0u8, 16);
         let n = put_str[p](array_view_mut(&mut pb), 0usize, name);
-        opened[sy](sys_run[sy](op_openat(d, slice[p](array_view(&pb), 0usize, n), flags)))
+        opened[sy](sys_run[sy](op_openat(d, slice[p](array_view(&pb), 0usize, n), flags, 0o644)))
     }
     fn main[sy: Sys, p: Panic]() -> Int {
         let pb: Array[4] u8 = array_repeat(0u8, 4);
         match sys_run[sy](op_cwd()) {
             Ok(d) => {
                 let n = put_str[p](array_view_mut(&mut pb), 0usize, "box");
-                let r = match sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 32)) {
+                let r = match sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 32, 0o644)) {
                     Ok(b) => {
                         let v = open_in[sy, p](&b, "esc", 1);
                         v = v *% 100 +% open_in[sy, p](&b, "esc", 32);

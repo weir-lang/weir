@@ -1,0 +1,89 @@
+// What a handler's clause waits for while it answers an operation performed inside `shield` is inside
+// that `shield` too: the clause holds the performer, which a cancel of the clause would cancel. Each task
+// works twice under `shield`, a sleep each time, is cancelled in the first and does both; the third work
+// is outside and ends it. Each halted, "cancel of a suspension inside `shield`". Once a clause has driven
+// the performer on, what it waits for is its own, and a cancel ends it there (`Then`).
+use std::string::{String};
+use std::task::{Pool, Scope, Tasks};
+use std::time::{Duration, sleep};
+
+effect Work default portable cross {
+    once fn work();
+}
+
+// Its clause ends by answering, so it runs where the operation is performed.
+handler Sleeps(n: &Atomic<Int>): shared strict cross for Work with Tasks portable {
+    once fn work() cont k {
+        let _ = self.n.fetch_add(100, SeqCst);
+        sleep(Duration::from_millis(5)) on_abort { cancel k };
+        resume k(())
+    }
+}
+
+// Decides only then, so it runs at the `with`.
+handler Decides(n: &Atomic<Int>): shared strict cross for Work with Tasks portable {
+    once fn work() cont k {
+        let _ = self.n.fetch_add(100, SeqCst);
+        sleep(Duration::from_millis(5)) on_abort { cancel k };
+        if self.n.load(SeqCst) < 0 { cancel k } else { resume k(()) }
+    }
+}
+
+// Passes the work on, and waits again once the performer is done.
+handler Then(n: &Atomic<Int>): shared strict cross for Work with Tasks portable, Alloc portable {
+    once fn work() cont k {
+        sleep(Duration::from_millis(5)) on_abort { cancel k };
+        resume k(());
+        let _ = self.n.fetch_add(100, SeqCst);
+        sleep(Duration::from_millis(5));
+        let _ = self.n.fetch_add(1000, SeqCst);
+    }
+}
+
+fn works(n: &Atomic<Int>) with Work {
+    shield { work() };
+    let _ = n.fetch_add(1, SeqCst);
+    shield { work() };
+    let _ = n.fetch_add(1, SeqCst);
+    work();
+    let _ = n.fetch_add(10, SeqCst);
+}
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    let (sleeps, decides, then) = (atomic(0), atomic(0), atomic(0));
+    with Pool(slots(), 2, atomic(false)) {
+        {
+            with Scope(open());
+            fork(|| {
+                with Sleeps(&sleeps);
+                works(&sleeps)
+            });
+            sleep(Duration::from_millis(1));
+            cancel_scope()
+        };
+        {
+            with Scope(open());
+            fork(|| {
+                with Decides(&decides);
+                works(&decides)
+            });
+            sleep(Duration::from_millis(1));
+            cancel_scope()
+        };
+        {
+            with Scope(open());
+            fork(|| {
+                with Then(&then);
+                shield { work() };
+                let _ = then.fetch_add(1, SeqCst);
+            });
+            sleep(Duration::from_millis(1));
+            cancel_scope()
+        }
+    };
+    let line = f"{sleeps.load(SeqCst)} {decides.load(SeqCst)} {then.load(SeqCst)}";
+    event(String::from_fmt(line))
+}
+
+//> outcome: value ()
+//> trace: 302 302 101

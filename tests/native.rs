@@ -8,6 +8,8 @@ mod base64;
 mod bind;
 #[path = "native/cgu.rs"]
 mod cgu;
+#[path = "native/children.rs"]
+mod children;
 #[path = "native/claims.rs"]
 mod claims;
 #[path = "native/cleanup.rs"]
@@ -37,6 +39,8 @@ mod nul_text;
 mod pool_moves;
 #[path = "native/scan.rs"]
 mod scan;
+#[path = "native/signals.rs"]
+mod signals;
 #[path = "native/simd.rs"]
 mod simd;
 #[path = "native/stack.rs"]
@@ -124,6 +128,17 @@ fn covered(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
         };
         files.retain(|p| l.changed.contains(p) || turn(p) == tenth);
     }
+    files
+}
+
+/// The programs of `tests/std`. What has no `main` there has only tests, which
+/// tests/cases/native/std_tests1.case and the rest run natively.
+fn std_programs(root: &Path) -> Vec<PathBuf> {
+    let mut files = common::case_files_ext(root, "tests/std", "weir");
+    files.retain(|p| {
+        let src = std::fs::read_to_string(p).expect("read std program");
+        src.lines().any(|l| l.starts_with("fn main("))
+    });
     files
 }
 
@@ -2130,7 +2145,7 @@ fn examples_differential() {
 #[test]
 fn std_programs_differential() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = covered(common::case_files_ext(root, "tests/std", "weir"));
+    let files = covered(std_programs(root));
     let tested = common::par_map(&files, |path| {
         let src = std::fs::read_to_string(path).expect("read std program");
         let label = path
@@ -2226,7 +2241,7 @@ fn buf_primitives_differential() {
         (
             "buf-primitives-checked",
             r#"
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_checked as buf_get_checked, Buf::swap_checked as buf_swap_checked, Buf::insert_checked as buf_insert_checked, Buf::remove_checked as buf_remove_checked, Buf::swap_remove_checked as buf_swap_remove_checked, Buf::truncate as buf_truncate, Buf::clear as buf_clear};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_checked as buf_get_checked, Buf::swap_checked as buf_swap_checked, Buf::insert_checked as buf_insert_checked, Buf::remove_checked as buf_remove_checked, Buf::swap_remove_checked as buf_swap_remove_checked, Buf::truncate as buf_truncate, Buf::clear as buf_clear};
 fn main[a: Alloc, p: Panic]() -> Int {
     let v = buf_with_capacity<Int>[a](0usize);
     buf_push<Int>[a](&mut v, 1);
@@ -3482,8 +3497,8 @@ fn lockfree_map_on_threads() {
 fn accept_without_connector_deadlocks() {
     let src = r#"
 fn main[sy: Sys]() -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 9090u16, 4)) {
-        Ok(l) => match sys_run[sy](op_accept(&l)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x82\x23\x7f\x00\x00\x01", 4, 0)) {
+        Ok(l) => match sys_run[sy](op_accept(&l, 9223372036854775807)) {
             Ok(s) => { sys_run[sy](op_close(s)); sys_run[sy](op_close(l)); 1 },
             Err(e) => { sys_run[sy](op_close(l)); e }
         },
@@ -3610,6 +3625,128 @@ fn cancelled_timeout_unwinds_real_backends() {
     for opts in [O0, O2] {
         run_real_backends(&Bin::build(src, opts), None, &[], 5, want);
     }
+}
+
+/// An IPv6 record on the real backends answers as on the simulated network, where the host has
+/// `::1`.
+#[test]
+fn ipv6_real_backends() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no `::1` on this host");
+        return;
+    }
+    let bin = Bin::build(include_str!("corpus/accept/A-io-ipv6.w"), O2);
+    run_real_backends(&bin, None, &[], 3, "outcome: value 0\ntrace: \n");
+}
+
+/// A wait's `until` (R-Device clause 10), a shared port, a socket's options, the look-up of a name and
+/// datagrams on the real backends, by blocking calls and in flight: what the simulated device answers
+/// for the same programs, which end in no order of the clock's.
+#[test]
+fn until_real_backends() {
+    for (src, want) in [
+        (
+            include_str!("corpus/accept/A-io-until-run.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-until-submit.w"),
+            "outcome: value 1121\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-share-port.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-options.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-listen-domain.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-resolve.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-socket-kinds.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-udp.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-udp-submit.w"),
+            "outcome: value 5312\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-loopback-until.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+    ] {
+        run_real_backends(&Bin::build(src, O2), None, &[], 3, want);
+    }
+}
+
+/// A send to a peer that reads nothing ends at its deadline, and what was sent before it arrives
+/// (`tests/native/send_until.w`). A simulated connection is never full, so on real devices alone.
+#[test]
+fn a_full_send_ends_at_its_deadline() {
+    let bin = Bin::build(include_str!("native/send_until.w"), O2);
+    run_real_backends(&bin, None, &[], 2, "outcome: value 2\ntrace: \n");
+}
+
+/// The same through `std::net`, under `Evented` and `Blocking`
+/// (`tests/native/net_send_deadline.weir`).
+#[test]
+fn a_full_socket_send_ends_at_its_deadline() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/net_send_deadline.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    let bin = Bin::of(&file_analysis(&path, &src), O2);
+    run_real_backends(
+        &bin,
+        None,
+        &[],
+        2,
+        "outcome: value ()\ntrace: evented, blocking\n",
+    );
+}
+
+/// Deadlines raced with what they wait for (`tests/native/until_race.w`): no byte and no connection
+/// is lost, twice or out of order, on either backend and on the simulated device; and no data race.
+#[test]
+fn until_race_loses_nothing() {
+    let src = include_str!("native/until_race.w");
+    let want = "outcome: value 4400\ntrace: late\n";
+    let bin = Bin::build(src, O2);
+    let sim = bin.run(Device::Sim, &[]);
+    assert_eq!(String::from_utf8_lossy(&sim.stdout), want, "sim");
+    run_real_backends(&bin, None, &[], 3, want);
+    if tsan_skipped() {
+        return;
+    }
+    let tsan = Bin::build(src, O2_TSAN);
+    run_real_backends(&tsan, Some(Sanitizer::Thread), &[], 1, want);
+}
+
+/// Datagrams raced with deadlines and with each other (`tests/native/udp_race.w`): each is received
+/// once, on either backend and on the simulated device, though several wait on one socket and find
+/// that another took what there was; and no data race.
+#[test]
+fn udp_race_loses_nothing() {
+    let src = include_str!("native/udp_race.w");
+    let want = "outcome: value 8002000\ntrace: late\n";
+    let bin = Bin::build(src, O2);
+    let sim = bin.run(Device::Sim, &[]);
+    assert_eq!(String::from_utf8_lossy(&sim.stdout), want, "sim");
+    run_real_backends(&bin, None, &[], 3, want);
+    if tsan_skipped() {
+        return;
+    }
+    let tsan = Bin::build(src, O2_TSAN);
+    run_real_backends(&tsan, Some(Sanitizer::Thread), &[], 1, want);
 }
 
 /// Decision 3994: a listed entry's completion wakes every waiter its device access may let go
@@ -3761,10 +3898,10 @@ fn par_fanout_src(branches: usize, width: ParWidth) -> String {
     )
 }
 
-/// A `par` inside `unsafe { }` in a handler's `finally` still marks the handler's frame shared,
-/// so the `Open` executor driven from outside keeps it on one thread, as without `unsafe`.
+/// A `par` inside `unsafe { }` in a handler's `finally` still marks the handler's frame shared, so
+/// each thread asks for its own copy of the per-drive fields, as without `unsafe`.
 #[test]
-fn par_inside_unsafe_keeps_its_verdict() {
+fn par_inside_unsafe_still_shares_its_frame() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/corpus/accept/A-io-accept-field-operand.w");
     let src = std::fs::read_to_string(path).expect("read case");
@@ -3779,48 +3916,44 @@ fn par_inside_unsafe_keeps_its_verdict() {
         "        } };\n        loop {",
         1,
     );
-    let blockers = |src: &str| {
+    let shared = |src: &str| {
         let an = analysis(src);
-        let pars = native::emit_llvm(&typed(&an), EmitOpts::new(an.sources()))
-            .expect("in slice")
-            .pars;
-        pars.into_iter().map(|p| p.blocker).collect::<Vec<_>>()
+        let made = native::emit_llvm(&typed(&an), EmitOpts::new(an.sources())).expect("in slice");
+        let blockers: Vec<_> = made.pars.into_iter().map(|p| p.blocker).collect();
+        assert_eq!(blockers, vec![None]);
+        made.ir.matches("@weir_rt_comm").count()
     };
-    let plain = blockers(&src);
-    assert_eq!(plain, vec![Some("Open".to_string())]);
-    assert_eq!(blockers(&wrapped), plain);
+    let plain = shared(&src);
+    assert!(plain > 1, "a declaration and a call");
+    assert_eq!(shared(&wrapped), plain);
 }
 
-/// A handler whose clause holds a `par` keeps it on one thread only for a handler outside it that
-/// drives (`FnBuilder::note_par_handler`): one whose clauses all run in place is no drive,
-/// whether `tail` or a `linear` clause ending in `resume` (decision 11020), while one holding its
-/// continuation in a queue is named. Both run as the interpreter does.
+/// A `par` runs on threads whatever handler is installed outside its own, one that drives its body
+/// included, as no suspension leaves a branch towards it (`FnBuilder::note_par_handler`). Each
+/// runs as the interpreter does.
 #[test]
-fn par_kept_on_one_thread_only_by_a_driving_handler() {
+fn par_runs_on_threads_under_any_handler() {
     let fan = r#"
 effect Fan { tail op fill() -> Int; }
 handler Fanout[th: Threads](out: Atomic[Int]) for Fan shared strict cross {
     tail fill() { par[th] i in 0..2 { fetch_add(&self.out, i, SeqCst); }; atomic_load(&self.out, SeqCst) }
 }
 "#;
-    for (label, outer, install, blocker) in [
+    for (label, outer, install) in [
         (
             "tail",
             "effect T { tail op t() -> Unit; }\nhandler F for T { tail t() { () } }",
             "F",
-            None,
         ),
         (
             "linear, in place",
             "effect T { linear op t() -> Unit; }\nhandler F for T { linear t() cont k { resume k(()) } }",
             "F",
-            None,
         ),
         (
             "linear, queued",
             "effect T { linear op t() -> Unit; }\nhandler F(mut q: Queue[Unit, linear]) for T {\n    linear t() cont k { push(self.q, k); let j = pop(self.q); resume j(()) }\n    finally { drop_empty(self.q) }\n}",
             "F(queue())",
-            Some("F"),
         ),
     ] {
         let src = format!(
@@ -3831,7 +3964,7 @@ handler Fanout[th: Threads](out: Atomic[Int]) for Fan shared strict cross {
             .expect("in slice")
             .pars;
         let got: Vec<_> = pars.into_iter().map(|p| p.blocker).collect();
-        assert_eq!(got, vec![blocker.map(str::to_string)], "{label}");
+        assert_eq!(got, vec![None], "{label}");
         in_slice(label, &src);
     }
 }
@@ -7685,7 +7818,7 @@ fn blocking_tsan_real_backends() {
 
 fn main() -> Int with Alloc, Reactor, Sys, Threads {
     let done = atomic(0);
-    with Blocking(slots(), atomic(false)) {
+    with Blocking(slots(), 256, atomic(false)) {
         for i in 0..200 {
             spawn(|| -> Unit {
                 sleep(20000000);

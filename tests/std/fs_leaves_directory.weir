@@ -14,7 +14,7 @@ use std::error::{Error, ErrorKind};
 use std::memfs::{MemFs, root};
 use std::string::{println};
 use std::test::{assert_eq};
-use std::device::{op_close, op_fstat, op_list, op_mkdirat, op_openat, op_read_at, op_readlinkat, op_removeat, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
+use std::device::{op_close, op_fstat, op_list, op_lock, op_mkdirat, op_openat, op_read_at, op_readlinkat, op_removeat, op_set_size, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
 
 // What reading `path` beneath `dir` answers: its error's text.
 fn read(dir: &Dir, path: &[u8]) with Fs, Alloc portable, Stdout {
@@ -42,8 +42,8 @@ fn kind(dir: &Dir, from: &[u8], to: &[u8]) with Fs, Stdout {
 
 // The root's file system, but every rename answers `EXDEV`, as one between two file systems does.
 handler Mounted: shared strict cross for Fs with Sys {
-    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int) {
-        sys_run(op_openat(dir, path, flags))
+    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) {
+        sys_run(op_openat(dir, path, flags, mode))
     }
     tail fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) {
         sys_run(op_read_at(f, b, off))
@@ -57,14 +57,20 @@ handler Mounted: shared strict cross for Fs with Sys {
     tail fn size_errno(f: &Fd) {
         sys_run(op_size(f))
     }
-    tail fn mkdir_errno(dir: &Fd, path: &[u8]) {
-        sys_run(op_mkdirat(dir, path))
+    tail fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) {
+        sys_run(op_mkdirat(dir, path, mode))
     }
     tail fn remove_errno(dir: &Fd, path: &[u8]) {
         sys_run(op_removeat(dir, path))
     }
-    tail fn rename_errno(_dir: &Fd, _from: &[u8], _to: &[u8]) {
+    tail fn rename_errno(_dir: &Fd, _from: &[u8], _to: &[u8], _how: Int) {
         Err(18)
+    }
+    tail fn hard_link_errno(_dir: &Fd, _from: &[u8], _to: &[u8]) {
+        Err(18)
+    }
+    tail fn set_len_errno(f: &Fd, len: usize, reserve: Int) {
+        sys_run(op_set_size(f, len, reserve))
     }
     tail fn list_errno(dir: &Fd, b: &mut [u8], at: usize) {
         sys_run(op_list(dir, b, at))
@@ -83,6 +89,9 @@ handler Mounted: shared strict cross for Fs with Sys {
     }
     tail fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) {
         sys_run(op_symlinkat(dir, original, link))
+    }
+    tail fn lock_errno(f: &Fd, how: Int) {
+        sys_run(op_lock(f, how))
     }
     tail fn close_errno(fd: Fd) {
         sys_run(op_close(fd))
