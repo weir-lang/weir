@@ -2835,14 +2835,15 @@ impl<'p> Checker<'p> {
                     }
                     (_, t) => held_tys.push(t.clone()),
                 }
-                // Storage with no type of its own (handler or capability state) is typed by the
+                // Storage with no type of its own (handler or capability state, `*self`) is typed by the
                 // argument's positions as the call instantiates them: an op, or a trait method
                 // of a type parameter's bound, may have handed out its mutex (decision 14888).
                 // A type parameter's value keeps its opaque type: no position inside it.
-                let untyped = matches!(
-                    ctx.locals[h].kind,
-                    LocalKind::State | LocalKind::SelfState | LocalKind::Frame
-                );
+                let untyped = ctx.self_deps == Some(h)
+                    || matches!(
+                        ctx.locals[h].kind,
+                        LocalKind::State | LocalKind::SelfState | LocalKind::Frame
+                    );
                 let positions: Vec<Ty> = match untyped {
                     true => (self.holder_positions(t).list.iter())
                         .filter(|p| p.kind == PosKind::Lock)
@@ -3010,14 +3011,22 @@ impl<'p> Checker<'p> {
                 // Where a store through what it hands lands, as through a local holding it, at
                 // each of its `&mut` positions however deep (`&mut &mut Option<&mut &Int>`).
                 let deps = ctx.op_deps(flow, c, r);
-                let mut through = vec![ty.clone()];
-                through.extend(
-                    (self.holder_positions(&ty).list.iter())
-                        .filter(|p| p.kind == PosKind::Mut && self.carries_borrow(&p.ty))
-                        .map(|p| Ty::Borrow(Mutability::Mut, Box::new(p.ty.clone()), None)),
-                );
+                let mut through = vec![(ty.clone(), Taken::Stored)];
+                // A mutex it lends is written where only a shared loan lends it, too.
+                through.extend((self.holder_positions(&ty).list.iter()).filter_map(|p| {
+                    let (lent, to, taken) = match p.kind {
+                        PosKind::Mut => (Mutability::Mut, p.ty.clone(), Taken::Stored),
+                        PosKind::Lock if p.lent => {
+                            let cell = Ty::Mutex(Box::new(p.ty.clone()));
+                            (Mutability::Shared, cell, Taken::Cell)
+                        }
+                        _ => return None,
+                    };
+                    (self.carries_borrow(&p.ty))
+                        .then(|| (Ty::Borrow(lent, Box::new(to), None), taken))
+                }));
                 let nodes: BTreeSet<usize> = (through.iter())
-                    .flat_map(|t| self.frontier(ctx, flow, (Some(t), Taken::Stored), &deps))
+                    .flat_map(|(t, taken)| self.frontier(ctx, flow, (Some(t), *taken), &deps))
                     .filter(|&x| !ctx.loan_marker(x))
                     .collect();
                 if !nodes.is_empty() {
@@ -3048,10 +3057,13 @@ impl<'p> Checker<'p> {
                 true => {
                     let deps = c.node.map(|n| flow.origins(n).iter().copied());
                     reached.extend(deps.into_iter().flatten());
-                    (
-                        c.node.into_iter().chain(c.state).collect(),
-                        self.lent_referents(c),
-                    )
+                    // Of an instance whose clauses are known here, only where one lends it.
+                    let own: BTreeSet<usize> = c.node.into_iter().chain(c.state).collect();
+                    let refs = match self.instance_lends(ctx, flow, c).is_disjoint(&own) {
+                        true => Some(Vec::new()),
+                        false => self.lent_referents(c),
+                    };
+                    (own, refs)
                 }
                 false => (BTreeSet::new(), Some(Vec::new())),
             })
@@ -6226,12 +6238,23 @@ impl<'p> Checker<'p> {
                     let lent = lends.then_some(path).and_then(|path| {
                         // They lie in the storage the argument points to, not in what that
                         // holds borrows of, at the place its own loans say.
-                        let of = match arg_lent.get(i) {
+                        let mut of: BTreeSet<usize> = match arg_lent.get(i) {
                             Some(Some(own)) => (own.iter().copied())
                                 .chain(ctx.own_loans(flow, ao))
                                 .collect(),
                             _ => ao.clone(),
                         };
+                        // Of several it may be, they lie where one of their type can.
+                        let several = of.iter().filter(|x| ctx.stood_ty(**x).is_some()).nth(1);
+                        if several.is_some()
+                            && let Some((_, Ty::Slice(t), _)) = ret_sub.declared_borrow()
+                        {
+                            let stores =
+                                |x: &usize| (ctx.stood_ty(*x)).map(|s| self.idx.may_store(s, t));
+                            if of.iter().any(|x| stores(x) == Some(true)) {
+                                of.retain(|x| stores(x) != Some(false));
+                            }
+                        }
                         // The marks of the borrow go with the result, below: code that only moves
                         // values out of the elements leaves them (`past_borrow`).
                         let mut held = deps.clone();

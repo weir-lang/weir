@@ -18262,17 +18262,19 @@ impl<S: Source> Gen<S> {
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
-    /// Decisions 17137 to 17139 (R-Store clause 9, W-ClosureBorrow clause 9, R-Loan clause 15): a
+    /// Decisions 17137 to 17139 and 17370 (R-Store clauses 9 and 15, W-ClosureBorrow clause 9,
+    /// R-Loan clause 15): a
     /// callee stores in one `&mut` of an element what lies past an `Rc` of an `&mut` beside it,
     /// or answers a type parameter's value out of a mutex, or a `destroy` enters an allocator
-    /// that writes through an `&mut` a shared borrow beside it ended; the storage is written and
+    /// that writes through an `&mut` a shared borrow beside it ended, or a callee stores what one
+    /// capability lends in the mutex another lends, borrowed out of an array; the storage is written and
     /// the borrow of it read: R-Loan; unchecked, frozen-referent. The twin, one draw in three,
     /// lends `t`, which nothing writes: accepted, quiet.
     fn told_past(&mut self, out: &mut Vec<String>) {
         let [p, f, name] = ["TpP", "tp_f", "told_past"].map(|n| self.fresh(n));
         let from = if self.rng.below(3) == 0 { "t" } else { "n" };
-        let shape = self.rng.below(3);
-        let lock = shape == 2;
+        let shape = self.rng.below(4);
+        let lock = shape >= 2;
         let Some(cap) = self.root_cap(if lock { CapK::Lock } else { CapK::Alloc }) else {
             return;
         };
@@ -18295,6 +18297,14 @@ impl<S: Source> Gen<S> {
                         "let e = &mut n; with u = {p}[k](&mut *e) {{ let w = {read}; let b = new[k] (5); destroy b; *w }}"
                     )
                 },
+            ),
+            3 => (
+                format!(
+                    "effect {p}G {{ tail op cell() -> &Mutex[Option<&Int>]; }}\nhandler {p}Gh(m: &Mutex[Option<&Int>]) for {p}G {{ tail cell() {{ self.m }} }}\neffect {p}L {{ tail op lend() -> &Int; }}\nhandler {p}Lh(v: &Int) for {p}L {{ tail lend() {{ self.v }} }}\nfn {f}p[k: Lock](m: &Mutex[Option<&Int>], v: &Int) -> Unit {{ k.with_lock(m, |o: &mut Option<&Int>| -> Unit {{ *o = Some<&Int>(v); }}) }}\nfn {f}[g: {p}G, l: {p}L, k: Lock]() -> Unit {{ {f}p[k](g.cell(), l.lend()) }}"
+                ),
+                format!(
+                    "let m = mutex<Option<&Int>>(None<&Int>()); let a = [&m]; let q = array_ref(&a, 0usize); with g = {p}Gh(&**q) {{ with l = {p}Lh(&{from}) {{ {f}[g, l, k]() }} }}; n = 22; k.with_lock(&m, |o: &mut Option<&Int>| -> Int {{ match *o {{ Some(x) => *x, None => 0 }} }})"
+                ),
             ),
             _ => (
                 format!(

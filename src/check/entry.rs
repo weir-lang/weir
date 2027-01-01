@@ -571,13 +571,16 @@ struct Found {
 impl Ctx {
     /// Whether this unit stores in `own`, the storage value `x` it received brings, a borrow of
     /// more of it (R-Store clause 18): one stand-in may be both (`receive_below`), and one the
-    /// body only reads gains nothing.
+    /// body only reads gains nothing. An `unsafe` block may store what no origin follows.
     pub(super) fn stores_within(
         &self,
         exits: &[(&Flow, Fact)],
         x: usize,
         own: &BTreeSet<usize>,
     ) -> bool {
+        if self.unsafe_code {
+            return true;
+        }
         let mine = |n: &usize| *n == x || own.contains(n);
         let of = |fl: &Flow, o: usize| {
             let lent = self.nodes.loans.get(&o).map(|l| &l.base);
