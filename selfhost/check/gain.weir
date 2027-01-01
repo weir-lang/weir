@@ -600,7 +600,17 @@ impl Gain {
         cx.types.has_error(o.ty)
             || may_borrow(cx, self.ty, o.ty)
             || payload && may_borrow_lent(cx, self.ty, o.ty)
+            || payload && may_borrow_behind(cx, self.ty, o.ty)
     }
+}
+
+// Whether a value of type `t` may borrow what the borrows in one of type `of` lead to, at any depth: a parameter's
+// node stands for all of that.
+fn may_borrow_behind(cx: &mut Cx, t: TyId, of: TyId) -> Bool with Alloc, Panic {
+    if !cx.borrows(of) { return false };
+    let l = pointees(cx, of) ?? return true;
+    for i in 0..cx.types.tys(l).len { if may_borrow(cx, t, cx.types.tys(l)[i]) { return true } };
+    false
 }
 
 // Code handed `vs` may store what one of them that is kept reaches where another leads.
@@ -700,9 +710,15 @@ fn between(cx: &mut Cx, s: &Nodes, v: ValId, parts: Parts, line: u32, out: &mut 
     Panic,
 {
     let own = s.reach(cx, Node::Val(v));
-    // A type names each region that its value lies in.
-    own.retain(|o| !(o.node is Node::Region(_)));
     let t = cx.here.trace.val(v).0;
+    // A type names each region that its value lies in. The glue that a tracked one runs may see its own storage.
+    own.retain(
+        |o| if let Node::Region(r) = o.node {
+            class_of(cx, r) is Some(RegionClass::Tracked)
+        } else {
+            true
+        },
+    );
     // Where only values of type parameters may hold a borrow, one is made of what names those.
     if cx.types.has_params(t) && !feet::names_borrow(cx, t) {
         own.retain(
@@ -743,7 +759,7 @@ fn between(cx: &mut Cx, s: &Nodes, v: ValId, parts: Parts, line: u32, out: &mut 
             g.of.retain(|o| !had.contains(&o.node))
         };
         let leads = |n: Node, to: Node| s.reach(cx, n).iter().any(|x| x.node == to);
-        g.of.retain(|o| !o.own || o.node != to && !leads(o.node, to));
+        g.of.retain(|o| !o.own || to is Node::Region(_) || o.node != to && !leads(o.node, to));
         if parts is Parts::Each {
             g.of.retain(|o| own.iter().any(|x| leads(x.node, to) && leads(x.node, o.node)))
         }
