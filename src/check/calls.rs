@@ -4220,8 +4220,8 @@ impl<'p> Checker<'p> {
     /// Whether a result of type `ret` points at no storage a parameter of type `param` lends, by
     /// their types: at most at what that storage holds shared borrows of (`eval_sig_origin_path`).
     /// What an `&mut` held there points to is lent through the parameter's borrow, as a reborrow
-    /// is (R-Loan clause 14), so a write through that `&mut` ends it. A raw pointer leads to
-    /// anything (`Index::holds_raw`): one there, or in the field that the origin `path` declares.
+    /// is (R-Loan clause 14), so a write through that `&mut` ends it. A foreign pointer leads to
+    /// anything (`Index::holds_foreign`): one there, or in the field the origin `path` declares.
     fn lends_held_only(&self, ret: &Ty, param: Option<&Ty>, path: Option<&OriginPath>) -> bool {
         let lent = match param {
             Some(Ty::Borrow(_, lent, _)) => lent,
@@ -4235,7 +4235,7 @@ impl<'p> Checker<'p> {
         let there = self.lent_through(lent);
         let named = field.map(|t| self.lent_through(&t));
         !(there.iter().any(|t| self.idx.may_borrow_into(ret, t))
-            || (named.as_ref().unwrap_or(&there).iter()).any(|t| self.idx.holds_raw(t)))
+            || (named.as_ref().unwrap_or(&there).iter()).any(|t| self.idx.holds_foreign(t)))
     }
 
     /// The type `lent` of storage a borrow lends, and those of what the `&mut`s held there lead
@@ -4256,6 +4256,23 @@ impl<'p> Checker<'p> {
             }
         }
         seen
+    }
+
+    /// What a call's answer of type `ret` depends on of the shapes of the storage `own` and of what
+    /// that reaches through its borrows (R-ShapeStable clause 7): those it can borrow into (clause
+    /// 10), each of the storage it lies in.
+    fn shape_lent(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &Flow,
+        ret: &Ty,
+        own: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        let mut there = ctx.storage_reach(flow, own);
+        there.retain(|&s| {
+            (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
+        });
+        self.shape_of(ctx, there, false)
     }
 
     /// What a call's answer of type `ret` that declares no origins may hold of arguments of types
@@ -6254,7 +6271,7 @@ impl<'p> Checker<'p> {
                     {
                         let own =
                             (arg_lent.get(i).cloned().flatten()).unwrap_or_else(|| ao.clone());
-                        let shape = self.shape_of(ctx, ctx.storage_reach(flow, &own), false);
+                        let shape = self.shape_lent(ctx, flow, &ret_sub, &own);
                         ctx.nodes.note_lent_tie(&shape, &tie_notes[i]);
                         deps.extend(shape);
                     }
@@ -6341,7 +6358,7 @@ impl<'p> Checker<'p> {
                         }
                         let own =
                             (arg_lent.get(i).cloned().flatten()).unwrap_or_else(|| ao.clone());
-                        let shape = self.shape_of(ctx, ctx.storage_reach(flow, &own), false);
+                        let shape = self.shape_lent(ctx, flow, &ret_sub, &own);
                         ctx.nodes.note_lent_tie(&shape, &tie_notes[i]);
                         set.extend(shape);
                     }

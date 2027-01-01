@@ -1910,12 +1910,12 @@ impl<'p> Checker<'p> {
     }
 
     /// Whether a value of type `held` may borrow into storage of type `storage` that is lent, or
-    /// into what the `&mut`s there lead to, which is lent with it. A raw pointer there leads to
-    /// anything (`Index::holds_raw`).
+    /// into what the `&mut`s there lead to, which is lent with it. A foreign pointer there leads
+    /// to anything (`Index::holds_foreign`).
     pub(super) fn may_borrow_lent(&self, held: &Ty, storage: &Ty) -> bool {
         let mut there = vec![storage.clone()];
         self.written_borrows(storage, true, &mut there, &mut BTreeSet::new());
-        (there.iter()).any(|t| self.idx.may_borrow_into(held, t) || self.idx.holds_raw(t))
+        (there.iter()).any(|t| self.idx.may_borrow_into(held, t) || self.idx.holds_foreign(t))
     }
 
     /// R-HandOut clause 10 where handler `h` is instantiated at `targs`: its clauses may
