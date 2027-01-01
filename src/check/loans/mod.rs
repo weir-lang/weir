@@ -323,6 +323,7 @@ impl Checker<'_> {
             holder: true,
             repoint: None,
             recv: None,
+            unplaced: false,
         });
         loan.base.extend(lp.base.iter().copied());
         loan.behind.extend(lp.behind.iter().copied());
@@ -456,6 +457,7 @@ impl Checker<'_> {
             holder: false,
             repoint: None,
             recv,
+            unplaced: false,
         });
         loan.base.extend(lp.base.iter().copied());
         loan.behind.extend(lp.behind.iter().copied());
@@ -893,6 +895,7 @@ impl Checker<'_> {
             holder: false,
             repoint: None,
             recv: None,
+            unplaced: false,
         });
         loan.base.extend(tp.base.iter().copied());
         loan.behind.extend(tp.behind.iter().copied());
@@ -1212,6 +1215,7 @@ impl Checker<'_> {
             holder: false,
             repoint: None,
             recv: None,
+            unplaced: false,
         });
         loan.base.extend(behind.iter().copied());
         loan.via.extend(through.iter().copied().filter(|&x| x != l));
@@ -1335,7 +1339,11 @@ impl Checker<'_> {
         let state = own_state.filter(|s| {
             !below.contains(s) && !own.iter().any(|l| ctx.nodes.loans[l].base.contains(s))
         });
-        if (srcs.is_empty() && state.is_none()) || lent.is_some_and(|l| srcs.contains(&l)) {
+        if let Some(l) = lent.filter(|l| srcs.contains(l)) {
+            self.forgets(ctx, (l, mine), e);
+            return;
+        }
+        if srcs.is_empty() && state.is_none() {
             return;
         }
         let l = ctx.loan_node(at, || print::expr(e));
@@ -1377,7 +1385,9 @@ impl Checker<'_> {
             let loan = ctx.nodes.loans.get_mut(&l).expect("a loan just taken");
             loan.past.extend(past.filter(|s| !loan.past.contains(s)));
             ctx.lends_behind(flow, (l, of), behind);
-            ctx.nodes.loans.get_mut(&l).expect("a loan just taken").excl = excl;
+            let loan = ctx.nodes.loans.get_mut(&l).expect("a loan just taken");
+            loan.excl = excl;
+            loan.unplaced = true;
         }
         if let Some(s) = state {
             let loan = ctx.nodes.loans.entry(l).or_insert_with(|| Loan {
@@ -1395,6 +1405,7 @@ impl Checker<'_> {
                 holder: false,
                 repoint: None,
                 recv: None,
+                unplaced: false,
             });
             join_into(&mut loan.path, &path);
             loan.excl = excl;
@@ -1576,8 +1587,10 @@ impl Checker<'_> {
             .filter(live)
             .collect();
         let at = self.element_spots(ctx, e, &via);
+        let starts = ctx.unplaced(&via);
         if let Some(r) = ctx.nodes.elements.get_mut(&e) {
             r.at = at.into();
+            r.starts = starts;
         }
         // Without a loan to refine, only storage this code may write through an `&mut`
         // parameter needs one: a range of a shared parameter's referent lives as its node.
@@ -1621,6 +1634,23 @@ impl Checker<'_> {
         }
         ctx.nodes.loans.insert(l, lp.loan(excl, what, span, None));
         Some(l)
+    }
+
+    /// The range that call `e` lends by loan `l`, inside a loop that made node `site` for the
+    /// call's result: `site` is the loan, of no place, that stands for the range where the pass
+    /// forgets its bounds (`widen_iteration_elements`).
+    fn forgets(&self, ctx: &mut Ctx, (l, site): (usize, Option<usize>), e: &Expr) {
+        let Some(site) = site else { return };
+        let of: Vec<usize> = (ctx.nodes.loans[&l].base.iter().copied())
+            .filter(|&x| ctx.is_element(x))
+            .collect();
+        for x in of {
+            ctx.nodes.elements.get_mut(&x).expect("an element").site = Some(site);
+        }
+        ctx.nodes.loans.entry(site).or_insert_with(|| Loan {
+            unplaced: true,
+            ..LoanPlace::default().loan(false, print::expr(e), e.span, None)
+        });
     }
 
     /// `bytes_storage(&mut p)` lends place `p`, under a field of `self`, to the handler's own
@@ -2482,6 +2512,7 @@ impl Ctx {
                     loan.behind.extend(then.behind);
                     loan.via.extend(then.via);
                     loan.also_below(&then.below);
+                    loan.unplaced |= then.unplaced;
                     join_into(&mut loan.path, &then.path);
                     for (way, s) in then.may {
                         join_spot(&mut loan.may, way, s);
@@ -2603,6 +2634,24 @@ impl Ctx {
         }
     }
 
+    /// What is held of `origins` being `held`, the loans among them that lend no place, which no
+    /// type tells to be held: each says where a slice beside it starts (`Loan::unplaced`).
+    pub(super) fn keep_starts(&self, origins: &BTreeSet<usize>, held: &mut BTreeSet<usize>) {
+        if held.is_empty() {
+            return;
+        }
+        let starts =
+            |l: &&usize| (self.nodes.loans.get(l)).is_some_and(|l| l.unplaced && l.base.is_empty());
+        held.extend(origins.iter().filter(starts));
+    }
+
+    /// Those of `loans` that say that what holds them may start anywhere in the place lent.
+    pub(super) fn unplaced(&self, loans: &BTreeSet<usize>) -> BTreeSet<usize> {
+        (loans.iter().copied())
+            .filter(|l| self.nodes.loans.get(l).is_some_and(|l| l.unplaced))
+            .collect()
+    }
+
     /// The loans a result holding own loans `own` refines (`result_loan`): the one no other of
     /// them is taken through (`direct_loan`); where several are, each exclusive one, whose
     /// places the result's loan lends at once (R-Loan clause 14, decision 1311): a write
@@ -2629,8 +2678,10 @@ impl Ctx {
     /// (R-Store clause 4): a borrow taken through the operand lends too what the `&mut`s held at
     /// its place point to (R-Loan clause 14), as a result handed back through it does
     /// (`Checker::result_loan`). The operand's own loan names its place alone, which a holder
-    /// that can borrow only what lies behind it would drop. `None` where nothing lies behind, or
-    /// no other argument (`beside`) is one a borrow may be stored through.
+    /// that can borrow only what lies behind it would drop. Where nothing lies behind, it lends no
+    /// place, and says that what is stored may start anywhere in the operand's (`Loan::unplaced`).
+    /// `None` of one that holds no loan, and where no other argument (`beside`) is one a borrow
+    /// may be stored through.
     pub(super) fn kept_loan(
         &mut self,
         flow: &Flow,
@@ -2642,18 +2693,29 @@ impl Ctx {
         ),
     ) -> Option<usize> {
         let mut own = self.own_loans(flow, origins);
+        if own.is_empty() {
+            return None;
+        }
         own.retain(|l| self.nodes.loans[l].excl);
         let behinds: Vec<_> = (own.iter())
             .map(|l| behind_mut(self, &self.nodes.loans[l].base))
             .collect();
-        if behinds.iter().all(BTreeSet::is_empty) || !beside(self) {
+        if !beside(self) {
             return None;
         }
         let l = self.loan_node(LoanAt::Kept(a.id), || print::expr(a));
-        for (of, behind) in own.into_iter().zip(behinds) {
-            self.refining_loan((l, of), vec![Step::Any]);
-            self.lends_behind(flow, (l, of), behind);
+        if behinds.iter().any(|b| !b.is_empty()) {
+            for (of, behind) in own.into_iter().zip(behinds) {
+                self.refining_loan((l, of), vec![Step::Any]);
+                self.lends_behind(flow, (l, of), behind);
+            }
         }
+        let loan = self
+            .nodes
+            .loans
+            .entry(l)
+            .or_insert_with(|| LoanPlace::default().loan(false, print::expr(a), a.span, None));
+        loan.unplaced = true;
         Some(l)
     }
 
@@ -2717,6 +2779,7 @@ impl Ctx {
             holder: false,
             repoint: None,
             recv: src.recv,
+            unplaced: false,
         });
         join_into(&mut loan.path, &path);
         loan.also_below(&lies_below);
