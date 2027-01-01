@@ -1111,7 +1111,7 @@ mod tests {
         let id = FileId::User(7);
         let text = "fn a() {}\n\n/// Said.\n#[inline(always)]\npub fn b() {}\n#[cold] fn c() {}\n";
         let (tree, _) = parse::parse(id, text);
-        let whole = parse::build_std(id, text, &tree, Bodies::Parse);
+        let whole = parse::build_std(id, text, &tree, Bodies::Parse, None);
         let decls = StdDeclarations::read(text).expect("declared");
         assert_eq!(whole.items.len(), 3);
         for item in &whole.items {
