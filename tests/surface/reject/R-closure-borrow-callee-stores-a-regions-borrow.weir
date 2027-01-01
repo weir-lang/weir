@@ -1,0 +1,29 @@
+// surface-only R-closure-borrow-callee-stores-a-regions-borrow ❌ W-ClosureBorrow: a closure hands a function that stores one in the other a mutex it is lent and a borrow of a region: as if it stored that itself (W-ClosureBorrow clause 5)
+//~ ERROR W-ClosureBorrow @28
+//~ UNCHECKED violation object-liveness
+struct Leaf: destruct {
+    d: u8,
+} drop {
+    event("leaf")
+}
+
+struct Node: destruct {
+    peer: Option<&Leaf>,
+} drop {
+    if let Some(l) = self.peer { if l.d == 1u8 { event("one") } }
+}
+
+fn own<R: owned>(x: &Mutex<Node>, f: fn(&mut &Mutex<Node>) -> R) -> R {
+    f(&mut x)
+}
+
+fn go(m: &Mutex<Node>, l: &Leaf) with Lock {
+    m.with_lock(|p| { p.peer = Some(l) })
+}
+
+fn main() with Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    own(&*o, |k| { go(&**k, &*b) })
+}
