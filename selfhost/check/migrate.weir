@@ -357,7 +357,7 @@ impl Judge {
                 if self.is_pinned(cx, p) { holds.push(Kept::plain(m, Hold::Stays)) }
             }
         };
-        for &Kept { by: m, is: h, .. } in &holds {
+        for &Kept { by: m, is: h, of, .. } in &holds {
             // A callback's closure is judged where it is supplied, with all that is held around it.
             let known = match h {
                 Behind(_) | Hold::Callback(_) | Fields | Aborts(_) | Throws(_) => true,
@@ -367,8 +367,9 @@ impl Judge {
                         !(self.stays(cx, u, b) is Stays::Never) || self.captures(cx, u, b).is_some()
                     },
                     // Its own, held across what it does itself, is its caller's to tell. Of another, which
-                    // is to be `portable`, what its handler's fields borrow is.
-                    Mover::Param(i) => b == By::Param(i)
+                    // is to be `portable`, what its handler's fields borrow is. Where glue out of view
+                    // holds it, the bound rules the move out.
+                    Mover::Param(i) => b == By::Param(i) && !(of.by is Keeper::Ended(_))
                         || b is By::Param(_) && self.is_fixed(cx, u, m),
                     Itself => false,
                 },
@@ -785,7 +786,9 @@ impl Judge {
             if !self.is_fixed(cx, u, m) {
                 let Mover::Param(of) = m else { continue };
                 if fixed { continue };
-                if self.is_held(cx, u, of, h, p.runs is Runs::Resume) {
+                // Glue out of view may use the one that moves it again.
+                let again = p.runs is Runs::Resume || k.of.by is Keeper::Ended(_);
+                if self.is_held(cx, u, of, h, again) {
                     let n = Need { of, is: What::Is(Nature::Stays) };
                     self.needs.push((u, n));
                     let t = self.says(cx, u, p, k);
@@ -1984,10 +1987,7 @@ impl Judge {
             },
             Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { self.by_cap(cx, u, b, &mut out) },
             // Glue out of view may do what the capabilities that end the value there may.
-            Glue(_) => for &b in rows(&self.m.by, p.views) {
-                let By::Param(i) = b else { continue };
-                if self.is_fixed(cx, u, Mover::Param(i)) { add(&mut out, Mover::Param(i)) }
-            },
+            Glue(_) => for &b in rows(&self.m.by, p.views) { self.by_cap(cx, u, b, &mut out) },
             // The body of a `strict` handler moves the task where it performs on it rerun.
             Resume => if let Unit_::Clause(h, _) = self.f.units[u].is {
                 if cx.prog.handler(h).policy is Policy::Strict {
