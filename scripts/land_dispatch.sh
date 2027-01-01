@@ -158,9 +158,8 @@ reap() {
     { read -r _; read -r u s; } 2>/dev/null <"$logs/cpu/$ended" &&
         spent[$ended]=$(awk -v u="$u" -v s="$s" 'function t(x) { split(x, a, "m"); return a[1] * 60 + a[2] } BEGIN { printf "%d", t(u) + t(s) + 1 }')
 }
-# `facts <id>`: a job's CPU-seconds, longest case, and whether it takes cpus once it runs, as every
-# one does but `model-matrices-diff`, whose workers are counted at its start.
-facts() { echo "${cost[$1]:--} ${long[$1]:--} $([ "$1" = mmd ] && echo fixed || echo grow)"; }
+# `facts <id>`: a job's CPU-seconds and its longest case.
+facts() { echo "${cost[$1]:--} ${long[$1]:--}"; }
 # `hand_out`: what `plan` decides for the queued jobs and the running ones it started, `pending`
 # CPU-seconds still to be queued; a job takes freed cpus, its processes re-pinned. A job starts through the caller's `start <id> <cpus>`. A plan that fails stops this
 # shell with SIGTERM (the landing's interruption), not a landing waiting on nothing.
