@@ -1101,6 +1101,7 @@ fn head_flow(s: &HeadSpec) -> (Ctx, Flow) {
         may: BTreeMap::new(),
         below: Vec::new(),
         recv: None,
+        unplaced: false,
     };
     let mut ctx = Ctx::default();
     ctx.nodes.loans = (s.loans.iter()).map(|(&l, b)| (l, loan(b))).collect();

@@ -1892,8 +1892,8 @@ fn hands_on(cx: &mut Cx, r: &mut Run, caps: &Buf<InstId>, given: &BitSet<Dep>, b
 }
 
 // What the callee keeps of an operand may be a loan of its own, of what the `&mut`s at the operand's place
-// lead to besides (clause 17), as those are when it is called: for each, where the callee may keep one at
-// all. The operand's own loan says it where nothing lies behind.
+// lead to besides (clause 17), as those are when it is called, and of a slice that starts anywhere in it:
+// for each, where the callee may keep one at all. The operand's own loan says it of any other.
 fn keeps(cx: &mut Cx, r: &mut Run, c: &Called, args: &mut Buf<Arg>, e: End) with Alloc, Panic {
     let some = c.caps.len != 0 || c.what is Callee::Op(_, _);
     for i in 0..args.len() {
@@ -1915,8 +1915,12 @@ fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> 
     // One that lends shared leads the callee through the `&mut`s behind it too, which it may read past.
     let shared = !into::lends_mut(cx, a.ty) || leads_past_shared(cx, a.ty);
     let past = if let Borrow(Mutability::Mut, u) = cx.ty(a.ty) { cx.has_mut(u) } else { true };
-    if if shared { !leads_to_mut(cx, a.ty) } else { !past } { return None };
+    let behind = if shared { leads_to_mut(cx, a.ty) } else { past };
+    // Nor is it known where in the operand's a slice starts that the callee keeps.
+    if !behind && !may_slice(cx, a.ty) { return None };
     let own = r.u.top(&r.u.exclusive(&if shared { a.reach.clone() } else { r.u.own(&a.of) }));
+    let excl = !own.is_empty();
+    if !excl && !behind { own = r.u.top(&r.u.loans_of(&a.of)) };
     let at: Option<Spot> = None;
     for l in &own {
         // An `&mut` that a borrow in it was taken through is another's.
@@ -1924,7 +1928,7 @@ fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> 
         let s = r.u.below_loan(cx, l, false, None);
         at = Some(
             if let Some(was) = at {
-                was.joins(&s);
+                r.u.either(&mut was, &s);
                 was
             } else {
                 s
@@ -1932,10 +1936,17 @@ fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> 
         )
     };
     let s = at ?? return None;
+    r.u.answers(&mut s, e.row);
     let nth = say_loan::KEPT + u32::try_from(j).expect("a call has few operands");
     let d = r.u.begins(Site { row: e.row, nth });
-    r.u.lends(d, &s, true);
+    r.u.lends(d, &s, excl);
     Some(Held { of: d, end: LIVE })
+}
+
+// Whether a value of type `t` may be or hold a slice.
+fn may_slice(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let Ty::Borrow(_, u) = cx.ty(t) else { return cx.borrows(t) };
+    cx.ty(u) is Ty::Slice(_) || cx.borrows(u)
 }
 
 // Whether an `&mut` lies past a shared borrow that a value of type `t` leads to.
@@ -2375,15 +2386,15 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
             at = s
         } else if (ranged || !excl) && at.path != s.path {
             // Of either, each where it is.
-            at.lies(l, &s)
+            r.u.lies_at(&mut at, l, &s)
         } else {
-            at.joins(&s)
+            r.u.either(&mut at, &s)
         };
         first = false
     };
     if first {
         for s in &passed {
-            if first { at = s.clone() } else { at.joins(s) };
+            if first { at = s.clone() } else { r.u.either(&mut at, s) };
             first = false
         }
     };
@@ -2402,11 +2413,12 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
             if let Some(u) = into::referent(cx, t) {
                 let _ = r.u.lies_under(cx, &mut s, u);
             };
-            if first { at = s } else { at.joins(&s) };
+            if first { at = s } else { r.u.either(&mut at, &s) };
             first = false
         }
     };
     if first { return };
+    if !ranged { r.u.answers(&mut at, e.row) };
     if let Op(i, _) = c.what {
         // Another result of the instance is judged where it is entered (clause 5).
         let of = r.dep(inst(i));
