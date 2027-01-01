@@ -31,24 +31,18 @@ impl<'p> Index<'p> {
     /// What a call of code unit `u` may do by the divergence call graph: a declared function's
     /// committed entry says (R-Interface), any other unit's body.
     pub(in crate::check) fn reach(&self, u: Unit<'_>) -> Reach {
-        let Some(i) = self.unit_item(u) else {
-            return Reach::default();
-        };
         let d = self.divergence();
         Reach {
-            ambient: d.ambient.get(&i).cloned().unwrap_or_default(),
-            recursive: d.recursive.contains(&i),
+            ambient: d.ambient.get(u).cloned().unwrap_or_default(),
+            recursive: d.recursive.get(u).is_some(),
         }
     }
     /// What code unit `u`'s body may do, reading declared callees' entries.
     pub(in crate::check) fn body_reach(&self, u: Unit<'_>) -> Reach {
-        let Some(i) = self.unit_item(u) else {
-            return Reach::default();
-        };
         let d = self.divergence();
         Reach {
-            ambient: d.body_ambient.get(&i).cloned().unwrap_or_default(),
-            recursive: d.recursive.contains(&i),
+            ambient: d.body_ambient.get(u).cloned().unwrap_or_default(),
+            recursive: d.recursive.get(u).is_some(),
         }
     }
     /// Whether `a` and `b` lie on one cycle of the frame graph: the divergence call graph
@@ -56,7 +50,7 @@ impl<'p> Index<'p> {
     /// frames from a table (R-FrameAlloc).
     pub(in crate::check) fn same_cycle(&self, a: Unit<'_>, b: Unit<'_>) -> bool {
         let cycles = &self.divergence().frame_cycles;
-        let cycle = |u| Some(*cycles.get(&self.unit_item(u)?)?);
+        let cycle = |u| cycles.get(u).copied();
         cycle(a).is_some_and(|c| cycle(b) == Some(c))
     }
     /// The divergence call graph's edges: each code unit with the units it may run.
@@ -83,20 +77,52 @@ impl<'p> Index<'p> {
     }
 }
 
-/// What the divergence call graph (`call_graph`) decides, by the item declaring each unit (a
-/// struct declares its drop glue).
+/// Something of each of some code units, by kind and name: an item's id is not a unit's, since the
+/// handlers that closures become have that of the code they are written in.
+#[derive(Debug, PartialEq)]
+struct ByUnit<T>([HashMap<Box<str>, T>; 5]);
+
+impl<T> ByUnit<T> {
+    fn place(u: Unit<'_>) -> (usize, &str) {
+        match u {
+            Unit::Fn(n) => (0, n),
+            Unit::Extern(n) => (1, n),
+            Unit::Handler(n) => (2, n),
+            Unit::Drop(n) => (3, n),
+            Unit::Const(n) => (4, n),
+        }
+    }
+    fn get(&self, u: Unit<'_>) -> Option<&T> {
+        let (kind, name) = Self::place(u);
+        self.0[kind].get(name)
+    }
+}
+
+/// Of a unit declared twice, the first's (W-Name reports it).
+impl<'u, T> FromIterator<(Unit<'u>, T)> for ByUnit<T> {
+    fn from_iter<I: IntoIterator<Item = (Unit<'u>, T)>>(all: I) -> ByUnit<T> {
+        let mut out = ByUnit(std::array::from_fn(|_| HashMap::new()));
+        for (u, t) in all {
+            let (kind, name) = Self::place(u);
+            out.0[kind].entry(name.into()).or_insert(t);
+        }
+        out
+    }
+}
+
+/// What the divergence call graph (`call_graph`) decides, by unit.
 #[derive(Debug, PartialEq)]
 pub(in crate::check) struct Divergence {
     /// What callers read: the ambient atoms of units that reach one (`Reach::ambient`), a
     /// declared function's by its committed entry.
-    ambient: HashMap<ItemId, Arc<BTreeSet<String>>>,
+    ambient: ByUnit<Arc<BTreeSet<String>>>,
     /// What each body runs, with each declared callee's committed ambient atoms.
-    body_ambient: HashMap<ItemId, Arc<BTreeSet<String>>>,
+    body_ambient: ByUnit<Arc<BTreeSet<String>>>,
     /// The component of each unit on a cycle of the frame graph (R-FrameAlloc).
-    frame_cycles: HashMap<ItemId, usize>,
+    frame_cycles: ByUnit<usize>,
     /// Handlers with a clause of a `terminates` op on a cycle that need not end (R-Canon
     /// clause 9), and other units on such a cycle.
-    recursive: HashSet<ItemId>,
+    recursive: ByUnit<()>,
 }
 
 /// What the divergence call graph decides about one code unit: the atoms it may perform with
@@ -489,7 +515,7 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
             _ => None,
         })
         .collect();
-    let rec = recursive_units(idx, &units, &items, &index, &edges);
+    let rec = recursive_units(idx, &units, &index, &edges);
     let mut comp_ambient: Vec<Arc<BTreeSet<String>>> = vec![Arc::default(); comps.len()];
     for (c, members) in comps.iter().enumerate() {
         let cyclic = members.len() > 1 || edges[members[0]].contains(&members[0]);
@@ -519,7 +545,7 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
         }
         Arc::new(row)
     };
-    let nonempty = |(m, a): (usize, Arc<BTreeSet<String>>)| (!a.is_empty()).then(|| (items[m], a));
+    let nonempty = |(m, a): (usize, Arc<BTreeSet<String>>)| (!a.is_empty()).then(|| (units[m], a));
     let body_ambient = (0..units.len())
         .map(|m| (m, body_of(m)))
         .filter_map(nonempty)
@@ -534,7 +560,7 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
         divergence: Divergence {
             ambient,
             body_ambient,
-            frame_cycles: on_cycles(&tarjan(&frame_edges), &frame_edges, &items),
+            frame_cycles: on_cycles(&tarjan(&frame_edges), &frame_edges, &units),
             recursive: rec.recursive,
         },
         // A check reading a handler's recursion reads what its trait capabilities reach too.
@@ -547,28 +573,19 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
     }
 }
 
-/// The item of each unit on a cycle of `edges`, with its component among `comps` (`tarjan`'s).
-fn on_cycles(
-    comps: &[Vec<usize>],
-    edges: &[Vec<usize>],
-    items: &[ItemId],
-) -> HashMap<ItemId, usize> {
-    let mut cycles = HashMap::new();
-    for (c, members) in comps.iter().enumerate() {
-        if members.len() > 1 || edges[members[0]].contains(&members[0]) {
-            for &m in members {
-                cycles.insert(items[m], c);
-            }
-        }
-    }
-    cycles
+/// Each unit on a cycle of `edges`, with its component among `comps` (`tarjan`'s).
+fn on_cycles(comps: &[Vec<usize>], edges: &[Vec<usize>], units: &[Unit<'_>]) -> ByUnit<usize> {
+    (comps.iter().enumerate())
+        .filter(|(_, members)| members.len() > 1 || edges[members[0]].contains(&members[0]))
+        .flat_map(|(c, members)| members.iter().map(move |&m| (units[m], c)))
+        .collect()
 }
 
 /// What R-Canon clause 9's graph decides (`recursive_units`).
 struct Recursion<'p> {
     /// Handlers with a clause of a `terminates` op on a cycle that need not end, and the other
     /// units on one (R-Canon clause 6).
-    recursive: HashSet<ItemId>,
+    recursive: ByUnit<()>,
     /// Per unit, whether one of its nodes lies on a cycle that need not end: a unit on a cycle
     /// of the divergence call graph has `diverge` only then (R-NoAmbient clause 1).
     unbounded: Vec<bool>,
@@ -600,7 +617,6 @@ type RecEdge = (usize, bool, bool);
 fn recursive_units<'p>(
     idx: &Decls<'p>,
     units: &[Unit<'p>],
-    items: &[ItemId],
     index: &HashMap<Unit<'p>, usize>,
     edges: &[Vec<usize>],
 ) -> Recursion<'p> {
@@ -748,7 +764,7 @@ fn recursive_units<'p>(
             }
         }
     }
-    let mut recursive = HashSet::new();
+    let mut recursive = Vec::new();
     let mut unbounded = vec![false; units.len()];
     for m in 0..units.len() {
         let cs = clauses(m);
@@ -766,13 +782,13 @@ fn recursive_units<'p>(
             if unbounded_node[v] {
                 unbounded[m] = true;
                 if terminates(i) {
-                    recursive.insert(items[m]);
+                    recursive.push((units[m], ()));
                 }
             }
         }
     }
     Recursion {
-        recursive,
+        recursive: recursive.into_iter().collect(),
         unbounded,
         caps_succ,
     }
