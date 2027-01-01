@@ -338,41 +338,55 @@ fn owes(fd: i64) -> Bool with Alloc, Futex {
 
 // ── What crosses ──
 
-// The ops whose first operand is a descriptor, a bit for the code of each: RECV to ACCEPT, OPENAT, POLL,
-// MKDIRAT to LIST, SYNC, STATAT to SOCKNAME, LINKAT to LOCK, SEND_TO to GET_OPTION, CHILD_PIPE, KILL,
-// FIND_PROGRAM.
-const ON_FD: u64 = 0x1F | 1 << 6 | 1 << 8 | 0x1F << 13 | 1 << 20 | 0x3F << 22 | 7 << 29 | 0xF << 33 | 3 << 39 | 1 << 42;
-
 // `p` for the real device, at an address of this thread's.
 #[inline(always)]
 pub fn crossing(p: &Pending) -> usize with Alloc, Futex {
-    if p.op == SPAWN { return of_spawn(p) };
     let to = own_op();
-    let (fd, y) = if p.op == CLOSE {
-        (p.x, if owes(p.x) { 1i64 } else { 0 })
-    } else {
-        (if ON_FD >> (p.op.wrap::<u64>() & 63) & 1 == 1 { p.fd() } else { -1 }, p.y)
+    let (fd, y) = match p.op {
+        // The ops whose descriptor is their first operand.
+        RECV
+        | SEND
+        | READ_AT
+        | WRITE_AT
+        | ACCEPT
+        | POLL
+        | OPENAT
+        | MKDIRAT
+        | REMOVEAT
+        | RENAMEAT
+        | SIZE
+        | LIST
+        | SYNC
+        | STATAT
+        | FSTAT
+        | READLINKAT
+        | SYMLINKAT
+        | LINKAT
+        | SET_SIZE
+        | LOCK
+        | SEND_TO
+        | RECV_FROM
+        | SET_OPTION
+        | GET_OPTION
+        | SPAWN
+        | CHILD_PIPE
+        | KILL
+        | FIND_PROGRAM
+        | SHUTDOWN
+        | SOCKNAME => (p.fd(), p.y),
+        CLOSE => (p.x, if owes(p.x) { 1 } else { 0 }),
+        _ => (-1, p.y),
     };
     *to.get() = DevOp { op: p.op, fd, buf: p.b, len: p.len, x: p.x, y, buf2: p.b2, len2: p.len2 };
+    if p.op == SPAWN { from_directory(p, to.get()) };
     to.0
 }
 
+// The directory of a SPAWN, its second descriptor, came where a first buffer does.
 #[inline(never)]
-fn of_spawn(p: &Pending) -> usize {
-    let to = own_op();
-    // The directory, its second descriptor, came where a first buffer does.
+fn from_directory(p: &Pending, to: &mut DevOp) {
     let dir = *At::<i64>(p.b).get();
-    *to.get() = DevOp {
-        op: SPAWN,
-        fd: p.fd(),
-        buf: p.b2,
-        len: p.len2,
-        x: dir,
-        y: 0,
-        buf2: 0,
-        len2: 0,
-    };
-    to.0
+    *to = DevOp { op: SPAWN, fd: p.fd(), buf: p.b2, len: p.len2, x: dir, y: 0, buf2: 0, len2: 0 }
 }
 
 // Submits `p` on this thread's worker.

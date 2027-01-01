@@ -1,0 +1,94 @@
+// What `open_journal` does to a journal's file and what it leaves alone: a finished journal, closed,
+// is opened and replayed with nothing written to it and no sync of it, and one whose run was killed
+// is made durable once; a file made beforehand, or a link to one, is where the journal goes, and no
+// other file is left in the directory.
+use std::durable::{Durable, JournalFile, Log, Workflow, open_journal};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::test::{assert, assert_eq, assert_ok};
+
+effect Notes {
+    once fn note(n: u8) -> u8;
+}
+
+handler Taker(calls: &Atomic<Int>): shared for Notes {
+    tail fn note(n) {
+        let _ = self.calls.fetch_add(1, SeqCst);
+        n *% 10
+    }
+}
+
+// Counts the writes of files.
+handler Counted(writes: &Atomic<Int>): shared strict cross for Fs with Fs portable, Alloc portable {
+    fn write_at_errno(f, b, off) {
+        let _ = self.writes.fetch_add(1, SeqCst);
+        write_at_errno(f, b, off)
+    }
+    ..Fs
+}
+
+const W: Workflow = Workflow { id: 1 };
+
+fn opened(d: &Dir) -> Log with Fs, Panic {
+    let Ok(log) = open_journal(d, W) else { Panic.panic("no journal") };
+    log
+}
+
+// Two notes on the journal beneath `d`: how many of them were taken.
+fn notes(log: &Log) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let calls = atomic(0);
+    let sum = with JournalFile(log) {
+        with Taker(&calls) { with Durable::<Notes> { note(1) +% note(2) } }
+    };
+    if sum == 30 { calls.load(SeqCst) } else { -1 }
+}
+
+fn run(d: &Dir) -> Int with Fs, Alloc {alloc: tail} portable, Panic portable {
+    let log = opened(d);
+    let taken = notes(&log);
+    if log.close().is_ok() { taken } else { -1 }
+}
+
+// The writes of one more run, which must take no note.
+fn writes(d: &Dir) -> Int with Alloc {alloc: tail} portable, Fs portable cross, Panic portable {
+    let n = atomic(0);
+    assert_eq(with Counted(&n) { run(d) }, 0);
+    n.load(SeqCst)
+}
+
+#[test]
+fn a_finished_journal_is_only_read() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let d = assert_ok(root());
+    assert_eq(run(&d), 2);
+    assert_eq(writes(&d), 0);
+    // As a run that was killed leaves it: whole, with no mark. The last record is written again,
+    // and its mark, once.
+    let name = W.name();
+    let all = assert_ok(d.read_all(&name));
+    assert_ok(d.write_all(&name, &all[..all.len() - 8]));
+    assert_eq(writes(&d), 2);
+    assert_eq(writes(&d), 0);
+    assert(&assert_ok(d.read_all(&name))[..] == &all[..], "as closing left it");
+    // A mark of another record says nothing.
+    all[all.len() - 1] ^= 1;
+    assert_ok(d.write_all(&name, &all));
+    assert_eq(writes(&d), 2)
+}
+
+#[test]
+fn a_file_made_beforehand_is_kept() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let d = assert_ok(root());
+    let name = W.name();
+    assert_ok(d.write_all(b"elsewhere", b""));
+    assert_ok(d.symlink(b"elsewhere", &name));
+    let before = assert_ok(d.metadata(b"elsewhere")).ino();
+    assert_eq(run(&d), 2);
+    assert_eq(run(&d), 0);
+    assert(assert_ok(d.symlink_metadata(&name)).is_symlink(), "the link is there");
+    let after = assert_ok(d.metadata(b"elsewhere"));
+    assert_eq(after.ino(), before);
+    assert(after.len() > 24, "and leads to the journal");
+    assert_eq(assert_ok(d.names()).len(), 2)
+}

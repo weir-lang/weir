@@ -2,7 +2,7 @@
 // was passed (`Typed` writes a number as a number and a text in JSON's quotes); `ToStderr` and
 // `Capture` write ` name=value` after the message, a text that is not one word in quotes, so that
 // none begins a line of its own; `Filter` passes them on, over a handler of one thread too; a
-// record that is not kept formats nothing. `ToStderr` writes a line of up to 1280 bytes at once.
+// record that is not kept formats nothing. `ToStderr` writes a line at once, of 1280 bytes at most.
 use std::buf::{Buf};
 use std::log::{Capture, Debug, Discard, Field, Filter, Info, Level, Log, ToStderr, ToValue, Value, Warn, debug_with, error_with, field, info_with, log_with, text, trace_with, warn_with};
 use std::string::{Display, Fmt, String, ToBuf, put_str};
@@ -102,18 +102,16 @@ fn levels() with Log {
     log_with(Warn, "net", "l", &f)
 }
 
-// How many writes a line takes whose one field is a text of `n` bytes, and whether they are the
-// line.
-fn writes(n: usize) -> usize with Alloc, Panic {
+// The line whose first field is a text of `n` bytes, written at once.
+fn written(n: usize) -> Buf<u8> with Alloc, Panic {
     let long: Buf<u8> = Buf::new();
     for _ in 0..n { long.push(b'x') };
     let (out, count) = (Buf::new(), 0usize);
     with Writes(&mut out, &mut count) {
         with ToStderr(Info) { info_with("m", &[text("t", &long), field("z", 1)]) }
     };
-    assert_eq(out.len(), "INFO m t= z=1\n".len() + n);
-    assert_eq(&out[out.len() - 5..], b" z=1\n");
-    count
+    assert_eq(count, 1);
+    out
 }
 
 fn main() with Alloc, Panic, Stderr {
@@ -151,10 +149,15 @@ fn main() with Alloc, Panic, Stderr {
         kept.as_bytes(),
         b"ERROR e n=1\nWARN w n=1\nINFO i n=1\nDEBUG probe n=1\nTRACE probe n=1\nWARN net: l n=1\n",
     );
-    // 14 bytes beside the text.
-    assert_eq((writes(1), writes(1266), writes(1267)), (1, 1, 2));
-    // A text that no buffer holds is a write of its own, between what stands before and after it.
-    assert_eq((writes(1280), writes(1281)), (3, 3))
+    // 14 bytes beside the text; past 1280 the line is cut, however long the text.
+    let whole = written(1266);
+    assert_eq(whole.len(), 1280);
+    assert_eq(&whole[1274..], b"x z=1\n");
+    for n in [1267, 1280, 1281, 5000] {
+        let cut = written(n);
+        assert_eq(cut.len(), 1280);
+        assert_eq(&cut[1274..], "xx…\n".as_bytes())
+    }
 }
 
 //> outcome: value ()

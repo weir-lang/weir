@@ -3,7 +3,7 @@
 use std::cmp::{DeriveEq, Eq};
 use std::debug::{Debug, DeriveDebug};
 use std::deque::{Deque};
-use rt::sys::{At, bytes};
+use rt::sys::{At, bytes, halt};
 
 // rt_dev.h's `WeirDevOp`, whose comment says which operands each code has.
 pub struct Op: forget copy {
@@ -28,9 +28,12 @@ impl Op {
 
     // The instant of the monotonic clock its wait ends at, `i64::MAX` for none (rt_dev.h
     // `weir_dev_until`).
+    #[inline]
     pub fn until(&self) -> i64 {
+        // No op with a deadline and this for another operand is one.
+        if self.x == i64::MAX { return i64::MAX };
         let until = match self.code {
-            RECV | SEND | ACCEPT | CONNECT | SEND_TO | RECV_FROM => self.x,
+            RECV | SEND | ACCEPT | CONNECT | SEND_TO | RECV_FROM | RESOLVE => self.x,
             POLL => self.y,
             _ => return i64::MAX,
         };
@@ -157,9 +160,15 @@ pub const ERANGE: i32 = 34;
 
 pub const ENOSYS: i32 = 38;
 
+pub const EMSGSIZE: i32 = 90;
+
 pub const ETIME: i32 = 62;
 
+pub const EOPNOTSUPP: i32 = 95;
+
 pub const EAFNOSUPPORT: i32 = 97;
+
+pub const ENETUNREACH: i32 = 101;
 
 pub const ENOTCONN: i32 = 107;
 
@@ -179,54 +188,77 @@ pub struct Lent: forget copy {
     pub len: usize,
 }
 
-// An IPv4 address and port.
-pub struct Address: forget copy {
-    ip: u32,
-    port: u16,
-}
+// A socket address as C's `sockaddr_in` and `sockaddr_in6` have it: the family, the port with the high
+// byte first, IPv4's octets or a flow label, then IPv6's octets and scope id.
+pub struct Address(pub [u64; 4]): forget copy;
 
-const INET: u64 = 2;
+pub const INET: i32 = 2;
+
+pub const INET6: i32 = 10;
 
 impl Address {
-    // Of the record an op was lent (docs/systems.md §27.2), or the errno of one that is none.
-    fn read(l: Lent) -> Result<Address, i32> {
-        let b = bytes(l.at, l.len);
+    // Of the record `b` starts with (docs/systems.md §27.2), or the errno of one that is none.
+    pub fn read(b: &[u8]) -> Result<Address, i32> {
         match b {
-            [4, 0, p0, p1, a, b, c, d, ..] => Ok(Address {
-                ip: u32::from(*a) << 24 | u32::from(*b) << 16 | u32::from(*c) << 8 | u32::from(*d),
-                port: u16::from(*p0) | u16::from(*p1) << 8,
-            }),
-            [6, 0, ..] if 24 <= b.len() => Err(ENOSYS),
+            [4, 0, ..] if 8 <= b.len() => {
+                let (port, ip): (u16, u32) = (load_be(b, 2), load_le(b, 4));
+                Ok(Address([2 | u64::from(port) << 16 | u64::from(ip) << 32, 0, 0, 0]))
+            },
+            [6, 0, ..] if 24 <= b.len() => {
+                let (port, high): (u16, u64) = (load_be(b, 2), load_le(b, 4));
+                // The kernel looks at the scope of a link-local address alone, fe80::/10.
+                let scope: u32 = if high & 0xC0FF == 0x80FE { load_le(b, 20) } else { 0 };
+                Ok(Address([10 | u64::from(port) << 16, high, load_le(b, 12), u64::from(scope)]))
+            },
             _ => Err(EINVAL),
         }
     }
 
-    // C's `sockaddr_in`: the family, then port and IP with the high byte first.
-    pub fn sockaddr(self) -> [u64; 2] {
-        let port = u64::from(self.port.swap_bytes());
-        [INET | port << 16 | u64::from(self.ip.swap_bytes()) << 32, 0]
+    // The same of one that was read, as an op holds it.
+    pub fn of(l: Lent) -> Address {
+        Address::read(bytes(l.at, l.len)).ok() ?? halt("an address was not looked at")
     }
 
-    pub fn of_sockaddr(a: [u64; 2]) -> Option<Address> {
-        if a[0] & 0xFFFF != INET { return None };
-        let port: u16 = (a[0] >> 16).wrap();
-        let ip: u32 = (a[0] >> 32).wrap();
-        Some(Address { ip: ip.swap_bytes(), port: port.swap_bytes() })
+    // The same of the one whose record starts at `at`.
+    pub fn at(at: usize) -> Address {
+        Address::of(Lent { at, len: if bytes(at, 1) is [6] { 24 } else { 8 } })
     }
 
-    // The record SOCKNAME writes (docs/systems.md §27.2).
-    pub fn record(self) -> [u8; 8] {
-        let Address { ip, port } = self;
-        [
-            4,
-            0,
-            port.wrap(),
-            (port >> 8).wrap(),
-            (ip >> 24).wrap(),
-            (ip >> 16).wrap(),
-            (ip >> 8).wrap(),
-            ip.wrap(),
-        ]
+    // Whether it names a port, as what one sends to does.
+    pub fn has_port(&self) -> Bool {
+        self.0[0] >> 16 & 0xFFFF != 0
+    }
+
+    pub fn family(&self) -> i32 {
+        (self.0[0] & 0xFFFF).wrap()
+    }
+
+    // How long C has it.
+    pub fn len(&self) -> u32 {
+        if self.family() == INET6 { 28 } else { 16 }
+    }
+
+    // Writes its record into `to`; how long that is, or an errno below 0.
+    pub fn record(&self, to: &mut [u8]) -> i64 {
+        let port: u16 = (self.0[0] >> 16).wrap();
+        match self.family() {
+            INET if 8 <= to.len() => {
+                store_le(to, 0, 4u16);
+                store_be(to, 2, port);
+                store_le::<u32>(to, 4, (self.0[0] >> 32).wrap());
+                8
+            },
+            INET6 if 24 <= to.len() => {
+                store_le(to, 0, 6u16);
+                store_be(to, 2, port);
+                store_le(to, 4, self.0[1]);
+                store_le(to, 12, self.0[2]);
+                store_le::<u32>(to, 20, self.0[3].wrap());
+                24
+            },
+            INET | INET6 => 0 -% i64::from(ERANGE),
+            _ => 0 -% i64::from(EAFNOSUPPORT),
+        }
     }
 }
 
@@ -238,19 +270,48 @@ pub enum Request: forget copy {
     ReadAt { fd: i32, into: Lent, at: i64 },
     WriteAt { fd: i32, from: Lent, at: i64 },
     Accept(i32),
-    Connect(Address),
+    // To an address, by its record.
+    Connect(Lent),
     // A connection under way: the socket is the op's until it answers it.
     Connecting(i32),
     Poll { fd: i32, events: u32 },
     // After so many nanoseconds, more than none or it is over.
     Timer(i64),
+    // A datagram to the address whose record is at `to`.
+    SendTo { fd: i32, from: Lent, to: usize },
+    // One, with its sender's record put at `from`, which has room for the longest.
+    RecvFrom { fd: i32, into: Lent, from: usize },
     // The rest never waits for anything.
-    Listen { on: Address, backlog: i32 },
+    Listen { on: Lent, backlog: i32, shared: Bool },
+    Bind { on: Lent, shared: Bool },
     Close { fd: i32, sync: Bool },
     Shutdown { fd: i32, how: i32 },
     Name { fd: i32, peer: Bool, into: Lent },
+    SetOption { fd: i32, option: i32, value: i32 },
+    GetOption { fd: i32, option: i32 },
     // One of the file system's or of the children's, which are the other part's (src/native/rt_dev.c).
     File,
+}
+
+// What SET_OPTION and GET_OPTION name (rt_dev.h `WEIR_DEV_OPTION_…`).
+pub const NO_DELAY: i64 = 1;
+
+pub const KEEP_ALIVE: i64 = 2;
+
+pub const RECV_BUFFER: i64 = 3;
+
+pub const SEND_BUFFER: i64 = 4;
+
+pub const BROADCAST: i64 = 5;
+
+// Whether `v` is a value of `option`; a keep-alive's most is the kernel's.
+pub fn can_be(option: i64, v: i64) -> Bool {
+    match option {
+        NO_DELAY | BROADCAST => v is 0 | 1,
+        KEEP_ALIVE => 0 <= v <= 32767,
+        RECV_BUFFER | SEND_BUFFER => 1 <= v <= i64::from(i32::MAX),
+        _ => false,
+    }
 }
 
 // The events a POLL may ask for: POLLIN and POLLOUT.
@@ -262,32 +323,51 @@ impl Request {
     pub fn read(op: &Op) -> Result<Request, i32> {
         let (fd, lent, x) = (op.descriptor(), op.lent(), op.x);
         Ok(match op.code {
-            // What no part of this runtime does yet.
-            BIND | SEND_TO | RECV_FROM | SET_OPTION | GET_OPTION | RESOLVE => return Err(ENOSYS),
             RECV => Recv { fd, into: lent, until: x },
             SEND => Send { fd, from: lent },
+            ACCEPT => Accept(fd),
+            CLOSE => Close { fd, sync: op.y != 0 },
             // The kernel would take -1 for the file's own position.
             READ_AT if 0 <= x => ReadAt { fd, into: lent, at: x },
             WRITE_AT if 0 <= x => WriteAt { fd, from: lent, at: x },
-            ACCEPT => Accept(fd),
             CONNECT => {
-                let to = Address::read(lent)?;
-                if to.port == 0 { return Err(EINVAL) };
-                Connect(to)
+                if !Address::read(bytes(op.buf, op.len))?.has_port() { return Err(EINVAL) };
+                Connect(lent)
             },
             LISTEN => {
-                let on = Address::read(lent)?;
+                Address::read(bytes(op.buf, op.len))?;
                 if x < 1 || !(0 <= op.y <= 1) { return Err(EINVAL) };
-                if op.y != 0 { return Err(ENOSYS) };
                 // The kernel cuts a backlog down as this does.
                 let most = i64::from(i32::MAX);
-                Listen { on, backlog: (if x < most { x } else { most }).wrap() }
+                Listen {
+                    on: lent,
+                    backlog: (if x < most { x } else { most }).wrap(),
+                    shared: op.y == 1,
+                }
             },
             // Any other bit would change how the descriptor is registered for its other ops.
             POLL if x != 0 && x & !POLLED == 0 => Poll { fd, events: x.wrap() },
             TIMEOUT | PARK_TIMEOUT => Timer(x),
-            CLOSE => Close { fd, sync: op.y != 0 },
             SHUTDOWN if 0 <= x <= 2 => Shutdown { fd, how: x.wrap() },
+            BIND => {
+                Address::read(bytes(op.buf, op.len))?;
+                if !(0 <= x <= 1) { return Err(EINVAL) };
+                Bind { on: lent, shared: x == 1 }
+            },
+            SEND_TO => {
+                if !Address::read(bytes(op.buf2, op.len2))?.has_port() { return Err(EINVAL) };
+                SendTo { fd, from: lent, to: op.buf2 }
+            },
+            // Room for the longest record, before anything is received.
+            RECV_FROM => {
+                if op.len2 < 24 { return Err(ERANGE) };
+                RecvFrom { fd, into: lent, from: op.buf2 }
+            },
+            SET_OPTION => {
+                if !can_be(x, op.y) { return Err(EINVAL) };
+                SetOption { fd, option: x.wrap(), value: op.y.wrap() }
+            },
+            GET_OPTION if NO_DELAY <= x <= BROADCAST => GetOption { fd, option: x.wrap() },
             SOCKNAME if 0 <= x <= 1 => Name { fd, peer: x == 1, into: lent },
             STATAT if !(0 <= x <= 1) => return Err(EINVAL),
             _ => if is_file(op.code) { File } else { return Err(EINVAL) },
@@ -305,15 +385,15 @@ pub fn is_file(code: i64) -> Bool {
     0 <= code < 64 && FILES >> (code.wrap::<u64>() & 63) & 1 == 1
 }
 
-// A bit for the code of each: OPENAT, CWD to PREOPEN, SYNC, STATAT to SYMLINKAT, LINKAT to LOCK, SPAWN
-// to FIND_PROGRAM.
-const FILES: u64 = 1 << 6 | 0x7F << 12 | 1 << 20 | 0xF << 22 | 7 << 29 | 31 << 38;
+// A bit for the code of each: OPENAT, CWD to PREOPEN, SYNC, STATAT to SYMLINKAT, LINKAT to LOCK,
+// RESOLVE, whose files are the system's, and SPAWN to FIND_PROGRAM.
+const FILES: u64 = 1 << 6 | 0x7F << 12 | 1 << 20 | 0xF << 22 | 7 << 29 | 63 << 37;
 
 // Which of a file op's two buffers are paths: they are copied, with a NUL after, where the rest are
 // the device's to write.
 pub fn paths(code: i64) -> (Bool, Bool) {
     match code {
-        OPENAT | MKDIRAT | REMOVEAT | PREOPEN | STATAT | READLINKAT => (true, false),
+        OPENAT | MKDIRAT | REMOVEAT | PREOPEN | STATAT | READLINKAT | RESOLVE => (true, false),
         RENAMEAT | SYMLINKAT | LINKAT => (true, true),
         _ => (false, false),
     }
@@ -469,6 +549,7 @@ fn the_files_ops_are_those_named() with Free, Panic {
         LINKAT,
         SET_SIZE,
         LOCK,
+        RESOLVE,
         SPAWN,
         CHILD_PIPE,
         KILL,

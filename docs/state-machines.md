@@ -13,7 +13,7 @@ Symbols, not line numbers, locate code: `file` `item`. "Guarded" means a path th
 | Files on disk (`src/cache.rs`, `src/kept.rs`, `src/stdlib.rs`, `src/package.rs`, `src/package/`, `src/cli.rs`) | F-StdCopy, F-RtObjects, F-Checks, F-Replace, F-Deps, F-Build, F-Bound |
 | Playground (`playground/`) | P-Program, P-Command, P-Worker, P-Engine, P-Share |
 | Interpreter (`src/interp.rs`, `src/interp/`, `src/por.rs`) | I-Sim, I-Cont, I-Handler, I-Mutex, I-Slot, I-Region, I-Nested, I-Explore, I-Overlay |
-| Native runtime (`src/native/rt.c`, `rt_dev.c`) | R-Slot, R-Cont, R-Watch, R-Due, R-Waiter, R-Choice, R-Nap, R-Worker, R-Key, R-Entry, R-Mutex, R-Token, R-Table, R-Memory, R-Halt, R-Fault, R-Start, R-Pool, R-Tree |
+| Native runtime (`src/native/rt.c`, `rt_dev.c`) | R-Slot, R-Cont, R-Watch, R-Crew, R-Due, R-Waiter, R-Choice, R-Nap, R-Worker, R-Key, R-Entry, R-Mutex, R-Token, R-Table, R-Memory, R-Halt, R-Fault, R-Start, R-Pool, R-Tree |
 | Process (`src/main.rs` `malloc`) | M-Malloc |
 
 ## LSP
@@ -237,6 +237,19 @@ Who wakes a real backend's sleeper on a threaded `par`, for each event (decision
 | who ends a choice with `watch` read 1 | the watcher looks at every shard before its watch ends, and owes that again once it has | store 0 to `watch`, then the look, against the read of 1 (A-weak-watch-choice.w) |
 
 The watch ends in one place (`watch_end`; `Watch::goes_on` and `Watch::end`), and there its thread takes on a choice for anything queued (`CHOICE_ANY`): it looks again before it sleeps, or passes that on where it leaves, as any choice (R-Choice). Two pushes are never left out: a new task's (`slot_push_ready`), handed to a sleeper or the watcher, and one that finds a continuation queued before it. A worker whose lone continuation a thief took from behind a running task tells of its next `LATE_PUSHES` at once.
+
+**R-Crew** (rt.c `WeirCrew`, `hire`, `crew_arrive`, `par_crew`; selfhost/rt/crew.weir `hire`, `arrive`, threads.weir `as_crew`; decision 17281): the branches of a `par` that are all the same worker of one table (`Block::is_worker`), on a real device with threads at once. Branch 0 runs on the caller; the others are begun one by one, each at most once, and never where nothing needs them. Under the runtime lock but for the table's `crew` word, read first as a hint.
+
+| From | Event | To |
+|---|---|---|
+| unbound | the first `slot_next` of branch 0 | open: the table's `crew` names it; the thread owes a look at every shard (`CHOICE_ANY`) |
+| open, `coming` < wanted | `hire`: a push found no sleeper to choose (`wanted`: the queue it left), a choice was passed on to nobody or a timer's owner goes on with a task while nobody sleeps (1) | the next branch gets a thread, `coming` + 1; closed after the last branch |
+| open, `coming` ≥ wanted | `hire` | unchanged: a thread that comes looks |
+| a thread coming | its first `slot_next` | `coming` - 1, then it owes a look at every shard |
+| open | the system refuses a thread | closed, `coming` - 1: what is there does the work |
+| open or closed | branch 0 ended | closed, `over`: the caller waits until each start has returned and each started thread has ended (`ended` = 2 × the branches begun), then joins them |
+
+Invariant: while a crew is open, a queued continuation that its shard's owner does not take at once has a sleeper chosen or watching (R-Watch, R-Choice), or a thread that comes. The push queues and then reads `sleepers` and `coming`; a thread that comes takes itself out of `coming` and then scans, both under the runtime lock on `coming`'s side, so one of the two sees the other. A task that yields hires nobody: its thread goes to `slot_next` at once, and what was queued behind it hired as it was queued.
 
 **R-Due** (`due_add`, `timers_take`, `timers_told`, `timers_kept`, `keep_begin`, `keep_end`; selfhost/rt/due.weir; decision 16964): a sleep or timed park in flight on a device worker, whose thread reads what completed there only between tasks. In flight, and in the heap of its owner's shard by its deadline → applied by its owner (`dev_apply_batch`), or, `DUE_NS` past the deadline, by a thread of the table that looks and finds nothing else, one a look. Under the worker's lock the first of the two completes the slot. A thread that takes one readies the continuation on its own shard, clears the key's table and queues the key's cancel: the op and its key stay the owner's, which only frees the key once the kernel answers. A thread whose own timer is over takes no other's: its next pump finds it. Nobody takes one of an owner in the kernel (`idle`, or `pumps` where it waits in `dev_pump`), which wakes it for that: the task would move for nothing. Only the shards on the table's `timed` are read, which a shard joins with its first timer and never leaves, so a table whose tasks have none pays a load where a thread falls asleep.
 

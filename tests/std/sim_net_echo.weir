@@ -5,7 +5,8 @@
 // connects, sends `ping` and `pong` and reads the echo, so what it returns is what `net_world`
 // returns (a task may not capture the body's locals, std gap G15). The second exchange opens
 // its listener on the same port: the first server closed its own.
-use std::net::{Addr, Net, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Listener};
 use std::time::{Clock};
 use std::sim::{net_world, Network, Draws};
 use std::test::{assert_eq};
@@ -14,10 +15,12 @@ const PORT: u16 = 18401;
 
 // Accepts one connection on `l`, which it owns, echoes eight bytes, then closes both.
 fn server(l: Listener) with Net portable {
-    match l.accept() {
+    match l.accept(None) {
         Ok(s) => {
             let b = [0u8; 8];
-            if s.recv_exact(&mut b).is_err() || s.send_all(&b).is_err() { event("server failed") }
+            if s.recv_exact(&mut b, None).is_err() || s.send_all(&b, None).is_err() {
+                event("server failed")
+            }
         },
         Err(_) => event("accept failed"),
     }
@@ -25,11 +28,11 @@ fn server(l: Listener) with Net portable {
 
 // Connects, sends `ping` and `pong`, and answers the echo's byte count, 8 when it came back whole.
 fn client(port: u16) -> Int with Net portable {
-    match Socket::connect(Addr::loopback(port)) {
+    match Socket::connect(SocketAddr::loopback(port), None) {
         Ok(s) => {
-            if s.send_all(b"pingpong").is_ok() {
+            if s.send_all(b"pingpong", None).is_ok() {
                 let b = [0u8; 8];
-                if s.recv_exact(&mut b).is_err() { return -3 };
+                if s.recv_exact(&mut b, None).is_err() { return -3 };
                 if b[1] == b'i' && b[5] == b'o' { event("echoed ping pong") };
                 8
             } else {
@@ -48,7 +51,7 @@ fn client(port: u16) -> Int with Net portable {
 // client; the virtual clock does not move, since every op completes in zero time.
 fn exchange(seed: Int) -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        match Listener::bind(Addr::loopback(PORT), 8) {
+        match Listener::bind(SocketAddr::loopback(PORT), 8) {
             Ok(l) => {
                 spawn(move(l) || -> Unit { server(l) });
                 client(PORT) *% 10 +% Clock.now()

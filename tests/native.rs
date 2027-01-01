@@ -3625,8 +3625,21 @@ fn cancelled_timeout_unwinds_real_backends() {
     }
 }
 
-/// A wait's `until` (R-Device clause 10) on the real backends, by blocking calls and in flight: what
-/// the simulated device answers for the same programs, which end in no order of the clock's.
+/// An IPv6 record on the real backends answers as on the simulated network, where the host has
+/// `::1`.
+#[test]
+fn ipv6_real_backends() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no `::1` on this host");
+        return;
+    }
+    let bin = Bin::build(include_str!("corpus/accept/A-io-ipv6.w"), O2);
+    run_real_backends(&bin, None, &[], 3, "outcome: value 0\ntrace: \n");
+}
+
+/// A wait's `until` (R-Device clause 10), a shared port, a socket's options, the look-up of a name and
+/// datagrams on the real backends, by blocking calls and in flight: what the simulated device answers
+/// for the same programs, which end in no order of the clock's.
 #[test]
 fn until_real_backends() {
     for (src, want) in [
@@ -3639,6 +3652,34 @@ fn until_real_backends() {
             "outcome: value 1121\ntrace: \n",
         ),
         (
+            include_str!("corpus/accept/A-io-share-port.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-options.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-listen-domain.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-resolve.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-socket-kinds.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-udp.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-udp-submit.w"),
+            "outcome: value 5312\ntrace: \n",
+        ),
+        (
             include_str!("corpus/accept/A-io-loopback-until.w"),
             "outcome: value 0\ntrace: \n",
         ),
@@ -3647,12 +3688,54 @@ fn until_real_backends() {
     }
 }
 
+/// A send to a peer that reads nothing ends at its deadline, and what was sent before it arrives
+/// (`tests/native/send_until.w`). A simulated connection is never full, so on real devices alone.
+#[test]
+fn a_full_send_ends_at_its_deadline() {
+    let bin = Bin::build(include_str!("native/send_until.w"), O2);
+    run_real_backends(&bin, None, &[], 2, "outcome: value 2\ntrace: \n");
+}
+
+/// The same through `std::net`, under `Evented` and `Blocking`
+/// (`tests/native/net_send_deadline.weir`).
+#[test]
+fn a_full_socket_send_ends_at_its_deadline() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native/net_send_deadline.weir");
+    let src = std::fs::read_to_string(&path).expect("read case");
+    let bin = Bin::of(&file_analysis(&path, &src), O2);
+    run_real_backends(
+        &bin,
+        None,
+        &[],
+        2,
+        "outcome: value ()\ntrace: evented, blocking\n",
+    );
+}
+
 /// Deadlines raced with what they wait for (`tests/native/until_race.w`): no byte and no connection
 /// is lost, twice or out of order, on either backend and on the simulated device; and no data race.
 #[test]
 fn until_race_loses_nothing() {
     let src = include_str!("native/until_race.w");
     let want = "outcome: value 4400\ntrace: late\n";
+    let bin = Bin::build(src, O2);
+    let sim = bin.run(Device::Sim, &[]);
+    assert_eq!(String::from_utf8_lossy(&sim.stdout), want, "sim");
+    run_real_backends(&bin, None, &[], 3, want);
+    if tsan_skipped() {
+        return;
+    }
+    let tsan = Bin::build(src, O2_TSAN);
+    run_real_backends(&tsan, Some(Sanitizer::Thread), &[], 1, want);
+}
+
+/// Datagrams raced with deadlines and with each other (`tests/native/udp_race.w`): each is received
+/// once, on either backend and on the simulated device, though several wait on one socket and find
+/// that another took what there was; and no data race.
+#[test]
+fn udp_race_loses_nothing() {
+    let src = include_str!("native/udp_race.w");
+    let want = "outcome: value 8002000\ntrace: late\n";
     let bin = Bin::build(src, O2);
     let sim = bin.run(Device::Sim, &[]);
     assert_eq!(String::from_utf8_lossy(&sim.stdout), want, "sim");
@@ -7733,7 +7816,7 @@ fn blocking_tsan_real_backends() {
 
 fn main() -> Int with Alloc, Reactor, Sys, Threads {
     let done = atomic(0);
-    with Blocking(slots(), atomic(false)) {
+    with Blocking(slots(), 256, atomic(false)) {
         for i in 0..200 {
             spawn(|| -> Unit {
                 sleep(20000000);

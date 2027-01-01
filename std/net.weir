@@ -3,9 +3,78 @@
 //! [`std::task::Tasks`] (so `Clock`) and [`std::fs::Fs`]: one executor parks sleepers, tasks,
 //! socket ops and file ops in one table, and code written `with Tasks`, `with Clock` or
 //! `with Fs` runs in a `Net` task unchanged. A socket is a typed handle, as a file is one of
-//! [`std::fs`]: a [`Listener`] ([`Listener::bind`], [`Listener::accept`]) or a [`Socket`]
-//! ([`Socket::connect`], [`Socket::recv`], [`Socket::send_all`], …), each owning its descriptor
-//! and closing it when dropped, through `Fs`'s `close_errno`, the one close of every descriptor.
+//! [`std::fs`]: a [`Listener`] ([`Listener::bind`], [`Listener::accept`]), a [`Socket`]
+//! ([`Socket::connect`], [`Socket::recv`], [`Socket::send_all`], …) or a [`UdpSocket`], each
+//! owning its descriptor and closing it when dropped, through `Fs`'s `close_errno`, the one close
+//! of every descriptor. Addresses are [`std::ip`]'s; [`resolve`] finds a host name's.
+//!
+//! Every operation that waits for a peer takes the instant it ends at, last: `until:
+//! Option<Instant>`, `None` to wait as long as it takes. It is an instant and not a span, so that
+//! one bounds all it is given to: a connect, its retries, the request and the answer, and each
+//! round of a [`Socket::recv_exact`], however slowly a peer sends. A wait that meets it answers
+//! `TimedOut` and has moved nothing; one that can complete does, however late, so an instant that
+//! has passed tries once.
+//!
+//! The instant ends the wait and not the call, under every executor and in simulation: what came is
+//! never withheld for being taken late, so a server that is behind still answers what lies ready,
+//! and an instant long past is how to try without waiting. It does not end a loop of `recv`s whose
+//! peer always has more ready, and such a loop has a bound of its own, on the bytes or by the clock
+//! ([`Instant::left`]), as this one:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::error::{ErrorKind};
+//! use std::ip::{SocketAddr};
+//! use std::net::{Listener, Net, Socket};
+//! use std::sim::{Draws, Network, net_world};
+//! use std::string::{println};
+//! use std::time::{Duration, Instant};
+//!
+//! // The whole of what the peer at `addr` says, at most 64 kB, if it says it and closes within
+//! // `limit`: a flood ends by its size, and a silence by the instant.
+//! fn ask(addr: SocketAddr, limit: Duration) -> Result<Buf<u8>, ErrorKind> with Alloc, Net {
+//!     let until = Some(Instant::after(limit));
+//!     let s = Socket::connect(addr, until)?;
+//!     s.send_all(b"hello?", until)?;
+//!     let said: Buf<u8> = Buf::new();
+//!     let b = [0u8; 64];
+//!     loop {
+//!         let n = s.recv(&mut b, until)?;
+//!         if n == 0 { return Ok(said) };
+//!         if 65536 -| said.len() < n { return Err(TooLong) };
+//!         said.extend_from_slice(&b[..n])
+//!     }
+//! }
+//!
+//! fn main() with Alloc, Loopback, Panic, Stdout {
+//!     net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+//!         let l = Listener::bind(SocketAddr::loopback(7000), 8).expect("a listener");
+//!         let addr = SocketAddr::loopback(7000);
+//!         spawn(move(l) || {
+//!             // The first is answered; the second is accepted and hears nothing.
+//!             if let Ok(s) = l.accept(None) {
+//!                 let _ = s.recv(&mut [0u8; 6], None);
+//!                 let _ = s.send_all(b"hello", None);
+//!             };
+//!             let _silent = l.accept(None);
+//!             std::time::sleep(Duration::HOUR)
+//!         });
+//!         for _ in 0..2 {
+//!             match ask(addr, Duration::from_secs(5)) {
+//!                 Ok(said) => println(f"{said}"),
+//!                 Err(e) => println(f"{e}"),
+//!             }
+//!         };
+//!         stop()
+//!     })
+//! }
+//!
+//! //> hello
+//! //> Connection timed out
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
 //! Install [`Evented`] or [`Blocking`] in `main` (they need the root's `Reactor`, `Sys` and
 //! `Threads`); a test uses [`std::sim::net_world`].
 //!
@@ -17,166 +86,84 @@
 //!
 //! A bare `with Net` is `Net portable migrates cross`, the bound under which a function runs
 //! under either executor and under the simulated world; a written bound replaces it.
-use bytes::{is_ascii_digit};
 use task::{Tasks, threads_of};
-use time::{Duration};
+use time::{Duration, Instant, sleep};
 use fs::{Fs};
-use error::{ErrorKind, InputOutputError, kinded, kinded_count};
+use error::{ErrorKind, kinded, kinded_count};
 use cmp::{Eq, DeriveEq};
 use debug::{Debug, DeriveDebug};
-use string::{Display, Fmt, put_str};
-use device::{NO_DEADLINE, op_accept, op_close, op_connect, op_fstat, op_linkat, op_list, op_listen, op_lock, op_mkdirat, op_now, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_set_size, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_timeout, op_write_at, sys_run, sys_run_in, sys_try};
+use ip::{IpAddr, SocketAddr};
+use buf::{Buf};
+use device::{NO_DEADLINE, OPTION_BROADCAST, OPTION_KEEP_ALIVE, OPTION_NO_DELAY, OPTION_RECV_BUFFER, OPTION_SEND_BUFFER, SHARE_PORT, op_accept, op_bind, op_close, op_connect, op_fstat, op_get_option, op_linkat, op_list, op_listen, op_lock, op_mkdirat, op_now, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_recv_from, op_removeat, op_renameat, op_resolve, op_send, op_send_to, op_set_option, op_set_size, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_timeout, op_write_at, sys_run, sys_run_in, sys_try};
 use sched::{slot_cancel_all, slot_done, slot_drop, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
 
-// The address record the ops of `Net` take and `local_addr_errno` and `peer_addr_errno` write, one `const` per field of
-// `syntax::AddrField` (tests/std.rs `record_layouts_match_the_device`): the family byte, the port
-// little-endian, the IPv4 octets in order; `ADDR_LEN` bytes, the family `ADDR_IPV4`.
-const ADDR_FAMILY: usize = 0;
-const ADDR_PORT: usize = 2;
-const ADDR_IP: usize = 4;
-const ADDR_LEN: usize = 8;
-const ADDR_IPV4: u8 = 4;
-
-/// An IPv4 socket address: where a listener binds, or where a connection goes. Every `ip` and
-/// `port` make one. Port 0 in a [`Listener::bind`] asks the system for a free port, which
-/// [`Listener::local_addr`] reads back; a [`Socket::connect`] to port 0 is `InvalidInput`.
-///
-/// `std::net` is TCP over IPv4 by address: IPv6, UDP, name resolution and TLS are outside it.
-pub struct Addr: copy {
-    /// The address as one number, its first octet the most significant byte: `127.0.0.1` is
-    /// `0x7f000001`.
-    pub ip: u32,
-    pub port: u16,
-}
-
-impl Addr {
-    /// `a.b.c.d:port`.
-    pub const fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> Addr {
-        let ip = u32::from(a) << 24 | u32::from(b) << 16 | u32::from(c) << 8 | u32::from(d);
-        Addr { ip: ip, port: port }
-    }
-
-    /// `127.0.0.1:port`: this host, reachable only from it.
-    pub const fn loopback(port: u16) -> Addr {
-        Addr { ip: 0x7f000001u32, port: port }
-    }
-
-    /// `0.0.0.0:port`. A listener bound to it accepts connections to every address of this
-    /// host, loopback included, so other hosts reach it; a connection to it goes to this host.
-    pub const fn any(port: u16) -> Addr {
-        Addr { ip: 0u32, port: port }
-    }
-
-    /// The address record (`std::device`) of it, which the ops of [`Net`] take: the family 4, a
-    /// zero, the port little-endian, the four octets in order.
-    pub fn record(self) -> [u8; ADDR_LEN] {
-        let b = [0u8; ADDR_LEN];
-        b[ADDR_FAMILY] = ADDR_IPV4;
-        store_le(&mut b, ADDR_PORT, self.port);
-        store_be(&mut b, ADDR_IP, self.ip);
-        b
-    }
-
-    // Decision 10506: Rust's `SocketAddrV4::from_str` (core/src/net/parser.rs), byte for byte.
-    /// The address `text` writes as `a.b.c.d:port`, or `None` when it is not exactly that, as
-    /// Rust's `"…".parse::<SocketAddrV4>()` decides: four octets in decimal, each at most 255
-    /// and with no leading zero (`127.0.0.01` is refused, since a zero there means octal to C's
-    /// `inet_aton`), then `:` and a port in decimal up to 65535, whose leading zeros Rust
-    /// accepts. No sign, no whitespace, nothing before or after. O(`text.len()`).
-    pub fn parse(text: &[u8]) -> Option<Addr> {
-        let at = 0usize;
-        let ip = 0u32;
-        for k in 0..4 {
-            if k > 0 {
-                let Some(b'.') = text.get(at).copied() else { return None };
-                at +%= 1
-            };
-            let start = at;
-            let v = 0u32;
-            for j in 0..4 {
-                let Some(c) = text.get(at).copied() else { break };
-                if !is_ascii_digit(c) { break };
-                // A fourth digit is no octet.
-                if j == 3 { return None };
-                v = v *% 10 +% u32::from(c -% b'0');
-                at +%= 1
-            };
-            let n = at -% start;
-            if n == 0 || v > 255 || n > 1 && starts_zero(text, start) { return None };
-            ip = ip << 8 | v
-        };
-        let Some(b':') = text.get(at).copied() else { return None };
-        if at +% 1 >= text.len() { return None };
-        let port = 0u32;
-        for i in at +% 1..text.len() {
-            let c = text[i];
-            if !is_ascii_digit(c) { return None };
-            port = port *% 10 +% u32::from(c -% b'0');
-            if port > 65535 { return None }
-        };
-        Some(Addr { ip: ip, port: u16::try_from(port)? })
+// What `until` says to an op of `Net`.
+fn instant(until: Option<Instant>) -> Int {
+    match until {
+        Some(t) => t.since_origin().as_nanos(),
+        None => NO_DEADLINE,
     }
 }
 
-fn starts_zero(text: &[u8], at: usize) -> Bool {
-    match text.get(at).copied() {
-        Some(b'0') => true,
-        _ => false,
-    }
-}
-
-/// `a.b.c.d:port`, as [`Addr::parse`] reads it back.
-impl Display for Addr {
-    fn fmt(&self) with Fmt {
-        (self.ip >> 24).fmt();
-        put_str(".");
-        (self.ip >> 16 & 255).fmt();
-        put_str(".");
-        (self.ip >> 8 & 255).fmt();
-        put_str(".");
-        (self.ip & 255).fmt();
-        put_str(":");
-        self.port.fmt()
-    }
-}
-
-/// Its `Display` text, as Rust's `SocketAddrV4` shows itself: `127.0.0.1:8080`.
-impl Debug for Addr {
-    fn debug(&self) with Fmt {
-        self.fmt()
-    }
-}
-
-impl Eq for Addr = DeriveEq;
-
-/// TCP sockets over IPv4, plus tasks, the clock and files: the ops a handler implements, each
+/// TCP and UDP sockets, plus tasks, the clock and files: the ops a handler implements, each
 /// answering the kernel's errno on failure (the methods of their names, [`Socket::recv`] for
-/// `recv_errno`, answer an [`ErrorKind`]) and parking its task while it waits.
+/// `recv_errno`, answer an [`ErrorKind`]) and parking its task while it waits. An address is the
+/// 24-byte record of [`SocketAddr::to_record`], and `until` nanoseconds of the handler's own
+/// clock, `Int::MAX` for no deadline, past which the op answers 110 (`TimedOut`).
 ///
 /// On the simulated network ([`std::sim::net_world`], `weir run`, `weir explore`, `weir test`)
-/// there is one host and its addresses are loopback's, `127.0.0.0/8`: a connection reaches the
-/// listener bound to its address, or to [`Addr::any`] when the address is a loopback one, and is
-/// refused (`ConnectionRefused`) when there is none, whatever the address. A listener may bind
-/// any address there; on a real host one the host does not have is `AddrNotAvailable`.
+/// there is one host and its addresses are loopback's, `127.0.0.0/8` and `::1`: a connection
+/// reaches the listener bound to its address, or to [`SocketAddr::any`] when the address is a
+/// loopback one, and is refused (`ConnectionRefused`) when there is none, whatever the address. A
+/// listener may bind any address there; on a real host one the host does not have is
+/// `AddrNotAvailable`. Three more differ:
+///
+/// - A connection holds whatever is sent, so a `send` waits only as long as `Network`'s `latency`
+///   and `cut` make it, and a peer that stops reading shows only on a real device.
+/// - A `connect` to a listener whose backlog is full is `ConnectionRefused`, where Linux has it
+///   wait for room.
+/// - A connection whose peer closed reads to its end of stream, and its next `send` is
+///   `BrokenPipe`. On a real host that first `send` still answers `Ok`; and a peer that closes with
+///   bytes it did not read, as a listener with connections it did not accept, resets the
+///   connection, whose reader then gets `ConnectionReset`, at worst in place of the last bytes sent
+///   to it ([`Socket::close`]).
 pub effect Net : Tasks + Fs default portable migrates cross {
-    /// [`Listener::bind`], of the address record `addr` ([`Addr::record`]).
-    once fn listen_errno(addr: &[u8], backlog: Int) -> Result<Fd, Int>;
+    /// [`Listener::bind`], and [`Listener::bind_shared`] when `flags` is `SHARE_PORT`.
+    once fn listen_errno(addr: &[u8], backlog: Int, flags: Int) -> Result<Fd, Int>;
     /// [`Listener::accept`].
-    once fn accept_errno(l: &Fd) -> Result<Fd, Int>;
-    /// [`Socket::connect`], to the address record `addr` ([`Addr::record`]).
-    once fn connect_errno(addr: &[u8]) -> Result<Fd, Int>;
+    once fn accept_errno(l: &Fd, until: Int) -> Result<Fd, Int>;
+    /// [`Socket::connect`].
+    once fn connect_errno(addr: &[u8], until: Int) -> Result<Fd, Int>;
     /// [`Socket::recv`].
-    once fn recv_errno(fd: &Fd, b: &mut [u8]) -> Result<usize, Int>;
+    once fn recv_errno(fd: &Fd, b: &mut [u8], until: Int) -> Result<usize, Int>;
     /// [`Socket::send`].
-    once fn send_errno(fd: &Fd, b: &[u8]) -> Result<usize, Int>;
+    once fn send_errno(fd: &Fd, b: &[u8], until: Int) -> Result<usize, Int>;
     /// [`Socket::shutdown`], [`Listener::shutdown`].
     once fn shutdown_errno(s: &Fd, how: Shutdown) -> Result<Unit, Int>;
-    /// [`Socket::local_addr`], [`Listener::local_addr`]: the socket's own address as a record
-    /// of 8 bytes (the family 4, a zero, the port little-endian, the IPv4 octets in order)
-    /// written into `b`, its length; `ERANGE` when `b` is shorter.
-    once fn local_addr_errno(s: &Fd, b: &mut [u8]) -> Result<usize, Int>;
-    /// [`Socket::peer_addr`]: the peer's address, as `local_addr_errno` writes its own.
-    once fn peer_addr_errno(s: &Fd, b: &mut [u8]) -> Result<usize, Int>;
+    /// The socket's own address, and an accepted or connected socket's peer's when `peer`:
+    /// [`Socket::local_addr`], [`Listener::local_addr`], [`Socket::peer_addr`]. The record is
+    /// written into `b`, its length answered; `ERANGE` when `b` is shorter.
+    once fn addr_errno(s: &Fd, peer: Bool, b: &mut [u8]) -> Result<usize, Int>;
+    /// The typed setters of a socket's options ([`Socket::set_nodelay`]): `opt` is one of
+    /// [`std::device`]'s `OPTION_` constants.
+    once fn set_option_errno(s: &Fd, opt: Int, v: Int) -> Result<Unit, Int>;
+    /// The value of an option ([`Socket::nodelay`]).
+    once fn option_errno(s: &Fd, opt: Int) -> Result<Int, Int>;
+    /// [`UdpSocket::bind`].
+    once fn bind_errno(addr: &[u8]) -> Result<Fd, Int>;
+    /// [`UdpSocket::send_to`].
+    once fn send_to_errno(s: &Fd, b: &[u8], to: &[u8], until: Int) -> Result<usize, Int>;
+    /// [`UdpSocket::recv_from`]: the datagram's own length, which passes `b.len()` when it was
+    /// cut, its sender's record written into `from`.
+    once fn recv_from_errno(
+        s: &Fd,
+        b: &mut [u8],
+        from: &mut [u8],
+        until: Int,
+    ) -> Result<usize, Int>;
+    /// [`resolve`]: how many records of 24 bytes were written into `b`, `ERANGE` when they do not
+    /// fit.
+    once fn resolve_errno(name: &[u8], b: &mut [u8], until: Int) -> Result<usize, Int>;
 }
 
 /// Which directions of a connection [`Socket::shutdown`] ends [from Rust's
@@ -217,34 +204,32 @@ impl Shutdown {
 /// however it ends. The body is the client, and stops the world once its bytes came back:
 ///
 /// ```weir
-/// use std::net::{Addr, Listener, Net, Socket};
+/// use std::ip::{SocketAddr};
+/// use std::net::{Listener, Net, Socket};
 /// use std::sim::{net_world, Network, Draws};
 ///
 /// // Echoes one connection's bytes until its peer closes.
 /// fn echo(s: Socket) with Net {
 ///     let b = [0u8; 64];
 ///     loop {
-///         let Ok(n) = s.recv(&mut b) else { break };
-///         if n == 0 || s.send_all(&b[..n]).is_err() { break }
+///         let Ok(n) = s.recv(&mut b, None) else { break };
+///         if n == 0 || s.send_all(&b[..n], None).is_err() { break }
 ///     }
 /// }
 ///
 /// // Accepts until the world stops.
 /// fn serve(l: &Listener) with Net {
-///     loop {
-///         let Ok(s) = l.accept() else { break };
-///         spawn(move(s) || echo(s))
-///     }
+///     while let Ok(s) = l.accept_retrying(None) { spawn(move(s) || echo(s)) }
 /// }
 ///
 /// fn main() -> usize with Alloc, Loopback, Panic {
 ///     let net = Network { fail: 0, short: 0, latency: 0, cut: 0 };
 ///     net_world(0, Draws::Seed(1), net, || -> usize {
-///         let Ok(l) = Listener::bind(Addr::loopback(7000), 8) else { return 0 };
+///         let Ok(l) = Listener::bind(SocketAddr::loopback(7000), 8) else { return 0 };
 ///         spawn(move(l) || serve(&l));
-///         let Ok(s) = Socket::connect(Addr::loopback(7000)) else { return 0 };
+///         let Ok(s) = Socket::connect(SocketAddr::loopback(7000), None) else { return 0 };
 ///         let b = [0u8; 4];
-///         if s.send_all(b"ping").is_err() || s.recv_exact(&mut b).is_err() { return 0 };
+///         if s.send_all(b"ping", None).is_err() || s.recv_exact(&mut b, None).is_err() { return 0 };
 ///         stop();
 ///         b.len()
 ///     })
@@ -262,23 +247,73 @@ pub struct Listener {
 impl Listener {
     /// A socket listening on `addr`, with `backlog` pending connections. `AddrInUse` when a
     /// listener already has the address: the same port, on the same IP or with either on
-    /// [`Addr::any`]. On port 0 the system picks a free port, which [`Listener::local_addr`]
-    /// reads back: a test's server that needs no fixed port (`Listener::bind(Addr::loopback(0),
-    /// 16)`).
-    pub fn bind(addr: Addr, backlog: Int) -> Result<Listener, ErrorKind> with Net {
-        Ok(Listener { fd: kinded(listen_errno(&addr.record(), backlog))? })
+    /// [`SocketAddr::any`]. On port 0 the system picks a free port, which
+    /// [`Listener::local_addr`] reads back: a test's server that needs no fixed port
+    /// (`Listener::bind(SocketAddr::loopback(0), 16)`). A listener on an IPv6 address takes IPv6
+    /// connections alone, whatever the host's settings: a server of both families binds `0.0.0.0`
+    /// and `[::]` and accepts from each in a task of its own. `InvalidInput` for a `backlog`
+    /// below 1 and for an IPv4-mapped address, whose connections are the IPv4 address's.
+    pub fn bind(addr: SocketAddr, backlog: Int) -> Result<Listener, ErrorKind> with Net {
+        Ok(Listener { fd: kinded(listen_errno(&addr.to_record(), backlog, 0))? })
     }
 
-    /// The next connection.
-    pub fn accept(&self) -> Result<Socket, ErrorKind> with Net {
-        Ok(Socket { fd: kinded(accept_errno(&self.fd))? })
+    /// As [`Listener::bind`], with an address that other listeners bound so may have too
+    /// (`SO_REUSEPORT`): the kernel spreads the connections over them, one listener to a process
+    /// or a thread. All must be bound this way, by one user. A new process may so listen before
+    /// the old one stops, but not without loss: each waiting connection belongs to one listener,
+    /// and those not yet accepted are reset when it closes. To lose fewer, the old one accepts
+    /// what waits (`accept` with an instant that has passed, until `TimedOut`) before it closes.
+    pub fn bind_shared(addr: SocketAddr, backlog: Int) -> Result<Listener, ErrorKind> with Net {
+        Ok(Listener { fd: kinded(listen_errno(&addr.to_record(), backlog, SHARE_PORT))? })
+    }
+
+    /// The next connection, or `TimedOut` when none has come by `until`: one that comes later
+    /// waits for the next `accept`.
+    pub fn accept(&self, until: Option<Instant>) -> Result<Socket, ErrorKind> with Net {
+        Ok(Socket { fd: kinded(accept_errno(&self.fd, instant(until)))? })
+    }
+
+    /// The next connection, whatever fails meanwhile: what a server's loop calls, `while let
+    /// Ok(s) = l.accept_retrying(None) { … }`, where a loop over [`Listener::accept`] ends, and
+    /// the server with it, the first time it is out of descriptors or a client hangs up early.
+    /// A connection that failed while it waited is passed over at once. Any other failure (no
+    /// descriptor, no memory) is tried again after 5 ms, then twice as long each time up to a
+    /// second, while connections close and make room; those that wait stay queued.
+    ///
+    /// `Err` ends the loop: `InvalidInput` once the listener was shut down
+    /// ([`Listener::shutdown`]), `Cancelled` when the executor stops, `BadDescriptor` where this
+    /// is no listener, and what the last try answered once it is `until` (`TimedOut` when that
+    /// was a wait).
+    pub fn accept_retrying(&self, until: Option<Instant>) -> Result<Socket, ErrorKind> with Net {
+        let pause = Duration::from_millis(5);
+        loop {
+            let e = match self.accept(until) {
+                Ok(s) => return Ok(s),
+                Err(e) => e,
+            };
+            match e {
+                // 88: `ENOTSOCK`.
+                InvalidInput | Cancelled | BadDescriptor | Uncategorized(88) => return Err(e),
+                TimedOut if until.is_some() => return Err(e),
+                // The waiting connection's own end, and it is gone from the queue (71: `EPROTO`).
+                ConnectionAborted | ConnectionReset | Uncategorized(71) => continue,
+                _ => (),
+            };
+            let nap = pause;
+            if let Some(t) = until {
+                let Some(left) = t.left() else { return Err(e) };
+                if left < nap { nap = left }
+            };
+            sleep(nap);
+            pause = pause.saturating_mul(2);
+            if pause > Duration::SECOND { pause = Duration::SECOND }
+        }
     }
 
     /// The address the listener is bound to, its port the one the system picked when it was
     /// asked for port 0 (Rust's `TcpListener::local_addr`).
-    pub fn local_addr(&self) -> Result<Addr, ErrorKind> with Net {
-        let b = [0u8; ADDR_LEN];
-        addr_of(local_addr_errno(&self.fd, &mut b), &b)
+    pub fn local_addr(&self) -> Result<SocketAddr, ErrorKind> with Net {
+        addr_of(&self.fd, false)
     }
 
     /// On Linux and in simulation, stops the listener without closing its descriptor. A pending
@@ -332,57 +367,115 @@ pub struct Socket {
 }
 
 impl Socket {
-    /// A connection to the listener at `addr`.
-    pub fn connect(addr: Addr) -> Result<Socket, ErrorKind> with Net {
-        Ok(Socket { fd: kinded(connect_errno(&addr.record()))? })
+    /// A connection to the listener at `addr`, made by `until` or not at all. With `None` a host
+    /// that answers nothing is given up by the system, after some two minutes on Linux
+    /// (`TimedOut` too). An IPv4-mapped address is the IPv4 one in it. `ConnectionRefused` where
+    /// nobody listens, `InvalidInput` for port 0. [`Socket::connect_host`] takes a name.
+    pub fn connect(addr: SocketAddr, until: Option<Instant>) -> Result<Socket, ErrorKind> with Net {
+        addr.ip = addr.ip.to_canonical();
+        Ok(Socket { fd: kinded(connect_errno(&addr.to_record(), instant(until)))? })
+    }
+
+    /// A connection to `port` of the host `name`, a name or an address in text: each address
+    /// [`resolve`] answers is tried in turn until one takes the connection, and the last one's
+    /// error is the answer (Rust's `TcpStream::connect` of a `(name, port)`). Each may take the
+    /// time left divided by the addresses left, so one that answers nothing, as an IPv6 address
+    /// behind a broken route, leaves the next its share. With `None` it takes the system's two
+    /// minutes.
+    ///
+    /// The lookup counts too: one that is over at `until` is `TimedOut`, and nothing is tried. An
+    /// address in text needs none and is a [`Socket::connect`].
+    pub fn connect_host(
+        name: &[u8],
+        port: u16,
+        until: Option<Instant>,
+    ) -> Result<Socket, ErrorKind> with Net, Alloc portable {
+        if let Some(a) = literal(name, port) { return Socket::connect(a, until) };
+        let addrs: Buf<SocketAddr> = Buf::new();
+        resolve(name, port, &mut addrs, until)?;
+        let failed = NotFound;
+        let others = addrs.len();
+        for a in &addrs {
+            let end = None;
+            if let Some(t) = until {
+                let Some(left) = t.left() else { return Err(TimedOut) };
+                end = Some(Instant::after(share(left, others)))
+            };
+            others -|= 1;
+            match Socket::connect(*a, end) {
+                Ok(s) => return Ok(s),
+                Err(e) => failed = e,
+            }
+        };
+        Err(failed)
     }
 
     /// Reads into `b`: the count read, 0 at end of stream, at most `b.len()` (a larger answer is
-    /// the device's fault, `InputOutputError`).
-    pub fn recv(&self, b: &mut [u8]) -> Result<usize, ErrorKind> with
+    /// the device's fault, `InputOutputError`). It waits for the first bytes alone. After
+    /// `TimedOut` nothing was read: what comes later is the next `recv`'s. What is there is read
+    /// though `until` has passed, so `until` alone does not end a loop. An empty `b` waits too
+    /// and then answers 0, which is no end of the stream: a loop that fills a buffer tests first
+    /// whether it is full.
+    pub fn recv(&self, b: &mut [u8], until: Option<Instant>) -> Result<usize, ErrorKind> with
         Net ensures Ok(n) => n <= b.len {
-        let r = recv_errno(&self.fd, b);
+        let r = recv_errno(&self.fd, b, instant(until));
         kinded_count(r, b.len())
     }
 
-    /// Writes from `b`: the count written, which may be short, at most `b.len()`.
-    pub fn send(&self, b: &[u8]) -> Result<usize, ErrorKind> with Net ensures Ok(n) => n <= b.len {
-        let r = send_errno(&self.fd, b);
+    /// Writes from `b`: the count written, which may be short, at most `b.len()`. It waits while
+    /// the peer reads too slowly for the first of them; after `TimedOut` none was written.
+    pub fn send(&self, b: &[u8], until: Option<Instant>) -> Result<usize, ErrorKind> with
+        Net ensures Ok(n) => n <= b.len {
+        let r = send_errno(&self.fd, b, instant(until));
         kinded_count(r, b.len())
     }
 
     // Decision 10505. `WriteZero` and `UnexpectedEof` are the kinds Rust's `write_all` and
     // `read_exact` answer; a count past the view is the device's fault, `InputOutputError`, as
     // `std::fs` answers it. `EINTR` never reaches here: the device retries it.
-    /// Writes all of `b`, one `send` after another while each is short: `Ok(())` once every byte
-    /// is gone, else the first send's error, or `WriteZero` when a send of a nonempty rest wrote
-    /// nothing. After an error some prefix of `b` was sent, and how much is unknown: the
-    /// connection is in an unknown state. An empty `b` sends nothing. O(`b.len()`), one `send`
-    /// per short count.
-    pub fn send_all(&self, b: &[u8]) -> Result<Unit, ErrorKind> with Net {
-        // Each round sends at least one byte, so `b.len()` rounds send all of it.
+    /// Writes all of `b` by `until`, one `send` after another while each is short. After any error,
+    /// `TimedOut` included, some prefix of `b` was sent, how much is not known, and the
+    /// connection is good only for closing: to go on after a deadline, count what a loop of
+    /// `send`s wrote.
+    ///
+    /// `Ok(())` once every byte is gone, else the first send's error, or `WriteZero` when a send
+    /// of a nonempty rest wrote nothing. An empty `b` sends nothing. O(`b.len()`), one `send` per
+    /// short count.
+    pub fn send_all(&self, b: &[u8], until: Option<Instant>) -> Result<Unit, ErrorKind> with Net {
+        // Each round sends at least one byte, so `b.len()` rounds send all of it. The operation and
+        // not `send`: a round then costs no frame of its own.
+        let end = instant(until);
         let sent = 0usize;
         for _ in 0..b.len() {
             if sent >= b.len() { break };
             let rest = &b[sent..];
-            let k = self.send(rest)?;
+            let r = send_errno(&self.fd, rest, end);
+            let k = kinded_count(r, rest.len())?;
             if k == 0 { return Err(WriteZero) };
             sent +%= k
         };
         Ok(())
     }
 
-    /// Fills all of `b`, one `recv` after another while each is short: `Ok(())` once `b` is full,
-    /// else the first recv's error, or `UnexpectedEof` when the stream ends first (the peer
-    /// closed mid-message). After an error the bytes before it are in `b`, how many unknown, the
-    /// rest as they were. An empty `b` reads nothing. O(`b.len()`), one `recv` per short count.
-    pub fn recv_exact(&self, b: &mut [u8]) -> Result<Unit, ErrorKind> with Net {
+    /// Fills all of `b` by `until`, one `recv` after another while each is short. After any error,
+    /// `TimedOut` included, the bytes that came are in `b`, how many is not known, and the
+    /// connection is good only for closing: to go on after a deadline, read through a
+    /// `std::io::ReadBuffer`, which keeps what came, or count a loop of `recv`s.
+    ///
+    /// `Ok(())` once `b` is full, else the first recv's error, or `UnexpectedEof` when the stream
+    /// ends first (the peer closed mid-message). An empty `b` reads nothing. O(`b.len()`), one
+    /// `recv` per short count.
+    pub fn recv_exact(&self, b: &mut [u8], until: Option<Instant>) -> Result<Unit, ErrorKind> with
+        Net,
+    {
         // Each round reads at least one byte, so `b.len()` rounds fill it.
+        let end = instant(until);
         let got = 0usize;
         for _ in 0..b.len() {
             if got >= b.len() { break };
             let rest = &mut b[got..];
-            let k = self.recv(rest)?;
+            let r = recv_errno(&self.fd, rest, end);
+            let k = kinded_count(r, rest.len())?;
             if k == 0 { return Err(UnexpectedEof) };
             got +%= k
         };
@@ -404,22 +497,60 @@ impl Socket {
     }
 
     /// The address of this end of the connection.
-    pub fn local_addr(&self) -> Result<Addr, ErrorKind> with Net {
-        let b = [0u8; ADDR_LEN];
-        addr_of(local_addr_errno(&self.fd, &mut b), &b)
+    pub fn local_addr(&self) -> Result<SocketAddr, ErrorKind> with Net {
+        addr_of(&self.fd, false)
     }
 
     /// The address of the connection's peer (Rust's `TcpStream::peer_addr`): `NotConnected` once
     /// the connection was reset or neither end writes any more.
-    pub fn peer_addr(&self) -> Result<Addr, ErrorKind> with Net {
-        let b = [0u8; ADDR_LEN];
-        addr_of(peer_addr_errno(&self.fd, &mut b), &b)
+    pub fn peer_addr(&self) -> Result<SocketAddr, ErrorKind> with Net {
+        addr_of(&self.fd, true)
+    }
+
+    /// Whether what is sent goes out at once (`TCP_NODELAY`), where the system would hold a small
+    /// segment back until the last is acknowledged, or more is written (Nagle's algorithm, on
+    /// unless this turns it off). A protocol of requests and answers sent whole wants `true`.
+    pub fn set_nodelay(&self, on: Bool) -> Result<Unit, ErrorKind> with Net {
+        kinded(set_option_errno(&self.fd, OPTION_NO_DELAY, if on { 1 } else { 0 }))
+    }
+
+    /// What [`Socket::set_nodelay`] set last, `false` at first.
+    pub fn nodelay(&self) -> Result<Bool, ErrorKind> with Net {
+        Ok(kinded(option_errno(&self.fd, OPTION_NO_DELAY))? != 0)
+    }
+
+    /// Asks a peer that has been silent for `idle`, in whole seconds rounded up, whether it is
+    /// still there, so that a `recv` with no deadline ends (`TimedOut`) when the host at the
+    /// other end is gone; `None`, the default, never asks. How often it asks again is the
+    /// system's. A deadline finds a silent peer sooner, and also one that is there and stuck.
+    /// `InvalidInput` past 32,767 seconds.
+    pub fn set_keepalive(&self, idle: Option<Duration>) -> Result<Unit, ErrorKind> with Net {
+        kinded(set_option_errno(&self.fd, OPTION_KEEP_ALIVE, seconds(idle)))
+    }
+
+    /// Asks for `n` bytes of the system's memory for what came and was not read (`SO_RCVBUF`),
+    /// for a fast link to a far peer. Linux doubles it, bounds it, and stops tuning the size by
+    /// itself, so measure before setting one. `InvalidInput` for 0 and from 2^31 on.
+    pub fn set_recv_buffer(&self, n: usize) -> Result<Unit, ErrorKind> with Net {
+        set_buffer(&self.fd, OPTION_RECV_BUFFER, n)
+    }
+
+    /// As [`Socket::set_recv_buffer`] for what was sent and not yet taken by the peer
+    /// (`SO_SNDBUF`): a small one makes `send` wait sooner for a slow peer.
+    pub fn set_send_buffer(&self, n: usize) -> Result<Unit, ErrorKind> with Net {
+        set_buffer(&self.fd, OPTION_SEND_BUFFER, n)
     }
 
     /// Closes the connection now rather than where it is dropped, answering the close's error,
     /// which a drop drops: what was sent is already the device's, so the answer is rarely an
     /// error, but it is this one's to read (as [`std::fs::Writer::close`]'s). Never cancelled,
     /// so a descriptor is not leaked by a cancel.
+    ///
+    /// Closed or dropped while bytes from the peer are unread, or before it stops sending, a
+    /// connection is reset, and what was sent last may never reach the peer: an answer to a request
+    /// that was not read whole. To be sure of it, `shutdown(Write)`, then `recv` until 0, then
+    /// close; and give that loop an instant it tests itself and a count of bytes, or a peer that
+    /// never stops sending holds it for ever.
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
         let Socket { fd } = self;
         kinded(close_errno(fd))
@@ -445,21 +576,259 @@ impl Socket {
     }
 }
 
-// The address an op wrote into `b`, decoded once here: a record shorter than an IPv4 one, or of
-// another family, is the device's fault.
-fn addr_of(r: Result<usize, Int>, b: &[u8; ADDR_LEN]) -> Result<Addr, ErrorKind> {
-    if kinded(r)? < ADDR_LEN || b[ADDR_FAMILY] != ADDR_IPV4 { return Err(InputOutputError) };
-    let ip = u32::from(b[ADDR_IP]) << 24 | u32::from(b[ADDR_IP + 1]) << 16 | u32::from(
-        b[ADDR_IP + 2],
-    ) << 8 | u32::from(b[ADDR_IP + 3]);
-    Ok(Addr { ip: ip, port: load_le::<u16>(b, ADDR_PORT) })
+// The address of `s`, or of its peer: a record no `SocketAddr` is one of is the device's fault.
+fn addr_of(s: &Fd, peer: Bool) -> Result<SocketAddr, ErrorKind> with Net {
+    let b = [0u8; 24];
+    let r = addr_errno(s, peer, &mut b);
+    let n = kinded_count(r, 24)?;
+    match SocketAddr::from_record(&b[..n]) {
+        Some(a) => Ok(a),
+        None => Err(InputOutputError),
+    }
 }
+
+fn set_buffer(s: &Fd, opt: Int, n: usize) -> Result<Unit, ErrorKind> with Net {
+    kinded(set_option_errno(s, opt, Int::try_from(n) ?? Int::MAX))
+}
+
+// `d` in whole seconds, rounded up and at least 1; 0 for `None`.
+fn seconds(d: Option<Duration>) -> Int {
+    let Some(d) = d else { return 0 };
+    let s = d.as_secs();
+    if d.subsec_nanos() > 0 { s +% 1 } else if s < 1 { 1 } else { s }
+}
+
+/// A UDP socket: datagrams, each sent whole to an address and received whole from one, or lost.
+/// The network may drop one, deliver it twice or after one sent later, and tells nobody;
+/// `std::sim::Network` has a rate for each. It owns its descriptor and closes it when dropped, as
+/// a [`Socket`] does.
+///
+/// Asking until an answer comes, over a network that loses four datagrams in ten:
+///
+/// ```weir
+/// use std::ip::{SocketAddr};
+/// use std::net::{Net, UdpSocket};
+/// use std::sim::{Draws, Network, net_world};
+/// use std::time::{Duration, Instant};
+///
+/// const SERVER: SocketAddr = SocketAddr::loopback(7000);
+///
+/// fn serve(s: &UdpSocket) with Net {
+///     let b = [0u8; 512];
+///     while let Ok(d) = s.recv_from(&mut b, None) {
+///         let _ = s.send_to(&b[..d.len], d.from, None);
+///     }
+/// }
+///
+/// fn main() -> usize with Alloc, Loopback, Panic {
+///     let net = Network { fail: 0, short: 0, latency: 0, cut: 0, lose: 40 };
+///     net_world(0, Draws::Seed(8), net, || {
+///         let server = UdpSocket::bind(SERVER).expect("a socket");
+///         spawn(move(server) || serve(&server));
+///         let s = UdpSocket::bind(SocketAddr::loopback(0)).expect("a socket");
+///         let b = [0u8; 512];
+///         let tries = 1usize;
+///         loop {
+///             s.send_to(b"ping", SERVER, None).expect("sent");
+///             let until = Some(Instant::after(Duration::from_millis(100)));
+///             if let Ok(d) = s.recv_from(&mut b, until) {
+///                 if d.from == SERVER && &b[..d.len] == b"ping" { break }
+///             };
+///             tries += 1
+///         };
+///         stop();
+///         tries
+///     })
+/// }
+///
+/// //> outcome: value 3
+/// //> trace:
+/// ```
+pub struct UdpSocket {
+    fd: Fd,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
+/// What [`UdpSocket::recv_from`] received.
+pub struct Datagram: copy forget {
+    /// The sender.
+    pub from: SocketAddr,
+    /// How many bytes were written into the buffer.
+    pub len: usize,
+    /// The datagram was longer than the buffer, and its rest is gone (Rust does not tell).
+    pub cut: Bool,
+}
+
+impl UdpSocket {
+    /// A socket that receives what is sent to `addr`, and sends from it: port 0 for one the
+    /// system picks, all a client needs. `AddrInUse` when another socket has the address.
+    pub fn bind(addr: SocketAddr) -> Result<UdpSocket, ErrorKind> with Net {
+        Ok(UdpSocket { fd: kinded(bind_errno(&addr.to_record()))? })
+    }
+
+    /// Sends `b` to `to` as one datagram: `Ok(())` once the system has it, which says nothing of
+    /// whether it arrives. `MessageTooLong` past what one holds (65,507 bytes over IPv4), and past
+    /// about 1,400 bytes the network cuts it in pieces, one of which lost loses all. A socket
+    /// sends to its own family alone, else `AddrFamilyNotSupported`; an IPv4-mapped address is
+    /// the IPv4 one in it. `InvalidInput` for port 0. It waits only while the system's own buffer
+    /// is full.
+    pub fn send_to(
+        &self,
+        b: &[u8],
+        to: SocketAddr,
+        until: Option<Instant>,
+    ) -> Result<Unit, ErrorKind> with Net {
+        to.ip = to.ip.to_canonical();
+        let _ = kinded(send_to_errno(&self.fd, b, &to.to_record(), instant(until)))?;
+        Ok(())
+    }
+
+    /// The next datagram, its bytes at the start of `b`: from anyone at all, so compare `from`
+    /// where only one peer is meant. A datagram may hold no byte, and longer than `b` is cut
+    /// ([`Datagram`]). `TimedOut` when none has come by `until`.
+    pub fn recv_from(
+        &self,
+        b: &mut [u8],
+        until: Option<Instant>,
+    ) -> Result<Datagram, ErrorKind> with Net ensures Ok(d) => d.len <= b.len {
+        let from = [0u8; 24];
+        let whole = kinded(recv_from_errno(&self.fd, b, &mut from, instant(until)))?;
+        let Some(from) = SocketAddr::from_record(&from) else { return Err(InputOutputError) };
+        let room = b.len();
+        if whole <= room {
+            Ok(Datagram { from, len: whole, cut: false })
+        } else {
+            Ok(Datagram { from, len: room, cut: true })
+        }
+    }
+
+    /// The address the socket is bound to, its port the one the system picked for port 0.
+    pub fn local_addr(&self) -> Result<SocketAddr, ErrorKind> with Net {
+        addr_of(&self.fd, false)
+    }
+
+    /// Lets the socket send to a broadcast address (`SO_BROADCAST`), which the system refuses
+    /// (`PermissionDenied`) until it is told that this is meant.
+    pub fn set_broadcast(&self, on: Bool) -> Result<Unit, ErrorKind> with Net {
+        kinded(set_option_errno(&self.fd, OPTION_BROADCAST, if on { 1 } else { 0 }))
+    }
+
+    /// [`Socket::set_recv_buffer`] for datagrams that came and were not read: what comes while it
+    /// is full is lost.
+    pub fn set_recv_buffer(&self, n: usize) -> Result<Unit, ErrorKind> with Net {
+        set_buffer(&self.fd, OPTION_RECV_BUFFER, n)
+    }
+
+    /// Closes the socket now, answering the close's error, which a drop drops. Never cancelled.
+    pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
+        let UdpSocket { fd } = self;
+        kinded(close_errno(fd))
+    }
+
+    /// The socket over `fd`, a descriptor a device op (`op_bind`) opened as one, which it now
+    /// owns.
+    pub fn from_fd(fd: Fd) -> UdpSocket {
+        UdpSocket { fd }
+    }
+
+    /// The descriptor, handed on unclosed to its new owner: [`UdpSocket::from_fd`]'s inverse.
+    pub fn into_fd(self) -> Fd {
+        let UdpSocket { fd } = self;
+        fd
+    }
+
+    /// The descriptor, lent to a device op.
+    pub fn fd(&self) -> &Fd {
+        &self.fd
+    }
+}
+
+/// Appends to `out` the addresses of the host `name`, each with `port`, in the order to try them
+/// in (the system resolver's, RFC 6724). A name that is an address in text, an IPv6 one with its
+/// `%` and scope number too, answers itself, with no lookup; the short forms C reads, `127.1` or
+/// `0x7f000001`, are no address and no name. `NotFound` for a name with no address, `WouldBlock`
+/// when the servers that know could not be asked or said nothing for 30 seconds, which may pass,
+/// `InvalidInput` for one with a zero byte, `OutOfRange` for one of more than 4,096 addresses.
+/// After an error `out` is as it was.
+///
+/// The system's resolver answers (`getaddrinfo`: `/etc/hosts`, then DNS), by `until` or not at
+/// all (`TimedOut`). `cancel_scope()` cannot end it, so the task ends only after it. In
+/// `std::sim::net_world` a name is `localhost` or one of `Network`'s `hosts`.
+pub fn resolve<r>(
+    name: &[u8],
+    port: u16,
+    out: &mut Buf<SocketAddr> in r,
+    until: Option<Instant>,
+) -> Result<Unit, ErrorKind> with Net, Alloc in r portable {
+    if let Some(a) = literal(name, port) {
+        out.push(a);
+        return Ok(())
+    };
+    // Room for 16 addresses; a name with more is asked again with twice the room.
+    let room: Buf<u8> in r = Buf::new();
+    room.resize_with(384, || 0);
+    let end = instant(until);
+    let n = loop {
+        match resolve_errno(name, &mut room[..], end) {
+            Ok(n) => break n,
+            Err(ERANGE) if room.len() < MOST_ROOM => {
+                let more = room.len() *| 2;
+                room.resize_with(more, || 0)
+            },
+            Err(e) => return Err(ErrorKind::from_errno(e)),
+        }
+    };
+    if n > room.len() / 24 { return Err(InputOutputError) };
+    if n == 0 { return Err(NotFound) };
+    // Room for all before the first, so that no refused allocation leaves some of them.
+    out.reserve(n);
+    let had = out.len();
+    let left = n;
+    for record in room.as_slice().chunks_exact(24) {
+        if left == 0 { break };
+        left -= 1;
+        let Some(a) = SocketAddr::from_record(record) else {
+            out.truncate(had);
+            return Err(InputOutputError)
+        };
+        a.port = port;
+        out.push(a)
+    };
+    Ok(())
+}
+
+// `port` at the address `name` writes, if it writes one: `1.2.3.4`, `::1`, `fe80::1%2`.
+fn literal(name: &[u8], port: u16) -> Option<SocketAddr> {
+    if let Some(ip) = IpAddr::parse(name) { return Some(SocketAddr::new(ip, port)) };
+    // A zone is written within brackets alone: `[name]:0`.
+    let b = [0u8; 64];
+    let n = name.len();
+    if n > 60 { return None };
+    b[0] = b'[';
+    for i in 0..n { b[i + 1] = name[i] };
+    b[n + 1] = b']';
+    b[n + 2] = b':';
+    b[n + 3] = b'0';
+    let a = SocketAddr::parse(&b[..n + 4])?;
+    a.port = port;
+    Some(a)
+}
+
+// What one of `n` addresses still to try may take of `left`.
+fn share(left: Duration, n: usize) -> Duration {
+    left.checked_div(Int::try_from(n) ?? 1) ?? left
+}
+
+const ERANGE: Int = 34;
+// The room for 4,096 addresses, past which a name is refused with the resolver's `ERANGE`.
+const MOST_ROOM: usize = 98304;
 
 /// The completion executor, for a server: many connections on few threads.
 ///
-/// Each operation parks its task until the root's reactor completes it (`send` is tried first
-/// and parks only when the socket cannot take the bytes at once), so a connection costs a task
-/// frame, not a thread. Install it as
+/// Each operation parks its task until the root's reactor completes it (`send` and `send_to` are
+/// tried first, and park only when the socket cannot take the bytes at once), so a connection costs
+/// a task frame, not a thread. Install it as
 /// `with Evented(slots(), 4, atomic(false)) { … }`: `slots()` is its table, `workers` threads run
 /// ready tasks and reap completions (more than 256 is 256, the most the runtime holds: tasks are
 /// not limited by it), and `stopped` must start unset. The workers have the name and the CPUs of the
@@ -572,47 +941,47 @@ pub handler Evented(
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
-    once fn listen_errno(addr: &[u8], backlog: Int) cont k {
+    once fn listen_errno(addr: &[u8], backlog: Int, flags: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_listen(addr, backlog, 0))
+            slot_submit(self.s, w, k, op_listen(addr, backlog, flags))
         }
     }
-    once fn accept_errno(l: &Fd) cont k {
+    once fn accept_errno(l: &Fd, until: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_accept(l, NO_DEADLINE))
+            slot_submit(self.s, w, k, op_accept(l, until))
         }
     }
-    once fn connect_errno(addr: &[u8]) cont k {
+    once fn connect_errno(addr: &[u8], until: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_connect(addr, NO_DEADLINE))
+            slot_submit(self.s, w, k, op_connect(addr, until))
         }
     }
-    once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k {
+    once fn recv_errno(fd: &Fd, b: &mut [u8], until: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_recv(fd, b, NO_DEADLINE))
+            slot_submit(self.s, w, k, op_recv(fd, b, until))
         }
     }
-    once fn send_errno(fd: &Fd, b: &[u8]) cont k {
+    once fn send_errno(fd: &Fd, b: &[u8], until: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
-            match sys_try(op_send(fd, b, NO_DEADLINE)) {
+            match sys_try(op_send(fd, b, until)) {
                 Some(r) => resume k(r),
                 None => {
                     let w = slot_new(self.s);
-                    slot_submit(self.s, w, k, op_send(fd, b, NO_DEADLINE));
+                    slot_submit(self.s, w, k, op_send(fd, b, until));
                     ()
                 },
             }
@@ -714,20 +1083,66 @@ pub handler Evented(
             slot_submit(self.s, w, k, op_shutdown(s, how.how()))
         }
     }
-    once fn local_addr_errno(s: &Fd, b: &mut [u8]) cont k {
+    once fn addr_errno(s: &Fd, peer: Bool, b: &mut [u8]) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_sockname(s, 0, b))
+            slot_submit(self.s, w, k, op_sockname(s, if peer { 1 } else { 0 }, b))
         }
     }
-    once fn peer_addr_errno(s: &Fd, b: &mut [u8]) cont k {
+    once fn set_option_errno(s: &Fd, opt: Int, v: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_sockname(s, 1, b))
+            slot_submit(self.s, w, k, op_set_option(s, opt, v))
+        }
+    }
+    once fn option_errno(s: &Fd, opt: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_get_option(s, opt))
+        }
+    }
+    once fn bind_errno(addr: &[u8]) cont k {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_bind(addr, 0))
+        }
+    }
+    once fn send_to_errno(s: &Fd, b: &[u8], to: &[u8], until: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            match sys_try(op_send_to(s, b, to, until)) {
+                Some(r) => resume k(r),
+                None => {
+                    let w = slot_new(self.s);
+                    slot_submit(self.s, w, k, op_send_to(s, b, to, until));
+                    ()
+                },
+            }
+        }
+    }
+    once fn recv_from_errno(s: &Fd, b: &mut [u8], from: &mut [u8], until: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_recv_from(s, b, from, until))
+        }
+    }
+    once fn resolve_errno(name: &[u8], b: &mut [u8], until: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_resolve(name, b, until))
         }
     }
     once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
@@ -827,13 +1242,15 @@ pub handler Evented(
 // so it checks `stopped` before its call, as `listen` does.
 /// The blocking executor: each operation is one blocking system call on the calling thread.
 ///
-/// A task waiting on the network pins its thread; 256 threads, or as many as the system gives, run
-/// spawned tasks, each to its end or its next `sleep`, `yield_now`, `park` or `park_timeout`, which
-/// frees the thread for another until the task is ready again (a thread with no task ready reaps the
-/// timers of a `sleep` and a timed park, the ops it submits to the root's reactor). With one thread
-/// a server waiting in `accept` answers nobody: where the system refuses a thread, the run says so
-/// on standard error (`Threads`). Install it as `with Blocking(slots(), atomic(false)) { … }` (`stopped` starts unset; needs the root's `Reactor`, `Sys` and `Threads`). `now` and
-/// `sleep` are in nanoseconds.
+/// A task waiting on the network pins its thread. At most `threads` run tasks, 256 where more are asked for
+/// and 1 for none, each task to its end or its next `sleep`, `yield_now`, `park` or `park_timeout`, which
+/// frees the thread for another until the task is ready again. They are started as there is work: the first is
+/// the thread of the `with`, another comes where a task is ready and no thread is free, and each stays until
+/// the executor ends, so a program of one task has one thread. A server needs one more than the connections it
+/// answers at once, for the task in `accept`, and answers nobody past that until one ends; where the system
+/// refuses a thread the run says so on standard error (`Threads`) and goes on with those it has. Install it as
+/// `with Blocking(slots(), 256, atomic(false)) { … }` (`stopped` starts unset; needs the root's `Reactor`, `Sys`
+/// and `Threads`). `now` and `sleep` are in nanoseconds.
 ///
 /// Stopping: `stop()`, from a task or the `with` body, cancels every network call waiting and
 /// every operation made from then on: `accept`, `connect`, `recv` and `send` answer `Cancelled`
@@ -852,11 +1269,11 @@ pub handler Evented(
 /// parked: the one whose key was made first among the tasks of a [`std::task::Scope`] whose wait
 /// is parked, else among all. With two scopes waiting at once, a task that one scope's code would
 /// wake after its wait may so be cancelled first (tests/std/pool_scope_two_waits.weir).
-pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict cross for Net with
-    Reactor,
-    Sys,
-    th: Threads,
-{
+pub handler Blocking(
+    s: Slots<Unit, once>,
+    threads: usize,
+    stopped: Atomic<Bool>,
+): shared strict cross for Net with Reactor, Sys, th: Threads {
     fn now() {
         sys_run(op_now())
     }
@@ -945,37 +1362,37 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
-    tail fn listen_errno(addr: &[u8], backlog: Int) {
+    tail fn listen_errno(addr: &[u8], backlog: Int, flags: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_listen(addr, backlog, 0))
+            sys_run(op_listen(addr, backlog, flags))
         }
     }
-    tail fn accept_errno(l: &Fd) {
+    tail fn accept_errno(l: &Fd, until: Int) {
         if slot_group_cancelled(self.s) { return Err(125) };
-        match sys_run_in(self.s, op_accept(l, NO_DEADLINE)) {
+        match sys_run_in(self.s, op_accept(l, until)) {
             Some(r) => r,
             None => Err(125),
         }
     }
-    tail fn connect_errno(addr: &[u8]) {
+    tail fn connect_errno(addr: &[u8], until: Int) {
         if slot_group_cancelled(self.s) { return Err(125) };
-        match sys_run_in(self.s, op_connect(addr, NO_DEADLINE)) {
+        match sys_run_in(self.s, op_connect(addr, until)) {
             Some(r) => r,
             None => Err(125),
         }
     }
-    tail fn recv_errno(fd: &Fd, b: &mut [u8]) {
+    tail fn recv_errno(fd: &Fd, b: &mut [u8], until: Int) {
         if slot_group_cancelled(self.s) { return Err(125) };
-        match sys_run_in(self.s, op_recv(fd, b, NO_DEADLINE)) {
+        match sys_run_in(self.s, op_recv(fd, b, until)) {
             Some(r) => r,
             None => Err(125),
         }
     }
-    tail fn send_errno(fd: &Fd, b: &[u8]) {
+    tail fn send_errno(fd: &Fd, b: &[u8], until: Int) {
         if slot_group_cancelled(self.s) { return Err(125) };
-        match sys_run_in(self.s, op_send(fd, b, NO_DEADLINE)) {
+        match sys_run_in(self.s, op_send(fd, b, until)) {
             Some(r) => r,
             None => Err(125),
         }
@@ -1002,7 +1419,11 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
         }
     }
     tail fn sync_errno(f: &Fd) {
-        sys_run(op_sync(f))
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            Err(125)
+        } else {
+            sys_run(op_sync(f))
+        }
     }
     tail fn size_errno(f: &Fd) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
@@ -1060,18 +1481,53 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
             sys_run(op_shutdown(s, how.how()))
         }
     }
-    tail fn local_addr_errno(s: &Fd, b: &mut [u8]) {
+    tail fn addr_errno(s: &Fd, peer: Bool, b: &mut [u8]) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_sockname(s, 0, b))
+            sys_run(op_sockname(s, if peer { 1 } else { 0 }, b))
         }
     }
-    tail fn peer_addr_errno(s: &Fd, b: &mut [u8]) {
+    tail fn set_option_errno(s: &Fd, opt: Int, v: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_sockname(s, 1, b))
+            sys_run(op_set_option(s, opt, v))
+        }
+    }
+    tail fn option_errno(s: &Fd, opt: Int) {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            Err(125)
+        } else {
+            sys_run(op_get_option(s, opt))
+        }
+    }
+    tail fn bind_errno(addr: &[u8]) {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            Err(125)
+        } else {
+            sys_run(op_bind(addr, 0))
+        }
+    }
+    tail fn send_to_errno(s: &Fd, b: &[u8], to: &[u8], until: Int) {
+        if slot_group_cancelled(self.s) { return Err(125) };
+        match sys_run_in(self.s, op_send_to(s, b, to, until)) {
+            Some(r) => r,
+            None => Err(125),
+        }
+    }
+    tail fn recv_from_errno(s: &Fd, b: &mut [u8], from: &mut [u8], until: Int) {
+        if slot_group_cancelled(self.s) { return Err(125) };
+        match sys_run_in(self.s, op_recv_from(s, b, from, until)) {
+            Some(r) => r,
+            None => Err(125),
+        }
+    }
+    tail fn resolve_errno(name: &[u8], b: &mut [u8], until: Int) {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            Err(125)
+        } else {
+            sys_run(op_resolve(name, b, until))
         }
     }
     tail fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) {
@@ -1117,7 +1573,7 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
     }
     finally {
         loop {
-            par[th] _i in 0..256 {
+            par[th] _i in 0..(if self.threads == 0 { 1 } else { threads_of(self.threads) }) {
                 loop {
                     if slot_next(self.s) {
                         let k = slot_take(self.s);

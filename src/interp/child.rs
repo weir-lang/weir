@@ -609,12 +609,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 | DeviceOp::List
                 | DeviceOp::Fstat
         );
-        itself
-            && (self.fd_arg(args)).is_some_and(|f| match &self.fds[f] {
-                Desc::Search(_) => true,
-                Desc::File(of) => !of.read && !of.write,
-                _ => false,
-            })
+        itself && self.fd_arg(args).is_some_and(|f| self.fds[f].is_opaque())
     }
 
     /// `op_find_program(path, name)`: the program, open to be run and nothing else.

@@ -1,0 +1,113 @@
+// `std::durable` after a sync that failed. The kernel then reads back what the sync was to write
+// and calls it clean, so that a later sync succeeds without writing it, and a crash loses it. The
+// next run, before any reboot, finds the last record or the header whole in the journal: it must
+// make it durable itself before it answers from it. Here a power cut follows that second run, and
+// the third finds what the second was told: the note is not taken again.
+use std::buf::{Buf};
+use std::durable::{Durable, JournalFile, Workflow, open_journal};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::rand::{Calm};
+use std::sim::{lose_unsynced};
+use std::device::{disk_lose};
+use std::test::{assert, assert_eq};
+
+effect Notes {
+    once fn note(n: u8, text: Buf<u8>) -> u8;
+}
+
+// Counts the notes it takes.
+handler Taker(calls: &Atomic<Int>): shared for Notes with Free {
+    tail fn note(n, _text) {
+        let _ = self.calls.fetch_add(1, SeqCst);
+        n *% 10
+    }
+}
+
+// The panic of a journal that cannot go on ends the run, as it does a process.
+handler Killed<T: linear>: shared for Panic -> Option<T> {
+    fn panic(_message) {
+        None
+    }
+}
+
+fn text(len: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    b.resize(len, b'x');
+    b
+}
+
+// Every op of `Fs` forwarded, but the sync that finds `left` at 0 loses what it was to write.
+handler FailedSync(left: &Atomic<Int>): shared strict cross for Fs with
+    Fs portable,
+    Alloc portable,
+    Loopback portable,
+{
+    fn sync_errno(f) {
+        if self.left.fetch_sub(1, SeqCst) == 0 {
+            let _ = disk_lose(f, 0);
+        };
+        sync_errno(f)
+    }
+    ..Fs
+}
+
+// One run of two notes of `len` bytes: whether it came to its end, every answer as it should be.
+fn run(d: &Dir, calls: &Atomic<Int>, len: usize) -> Bool with
+    Fs,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let Ok(f) = open_journal(d, Workflow { id: 1 }) else { return false };
+    let sum = with JournalFile(&f) {
+        with Taker(calls);
+        with Durable::<Notes>;
+        note(1, text(len)) +% note(2, text(len))
+    };
+    let _ = f.close();
+    sum == 30
+}
+
+// The first run's sync number `at` fails, a second run comes to its end, and the power goes: how
+// many notes the third takes.
+fn taken_after(at: Int, len: usize) -> Int with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let d = root().expect("a root");
+    let calls = atomic(0);
+    let left = atomic(at);
+    let _ = with FailedSync(&left) { with Killed { Some(run(&d, &calls, len)) } };
+    assert(left.load(SeqCst) < 0, "the first run came to that sync");
+    assert(run(&d, &calls, len), "the second run ends");
+    with Calm { lose_unsynced(-1) };
+    let before = calls.load(SeqCst);
+    assert(run(&d, &calls, len), "the third run ends");
+    calls.load(SeqCst) - before
+}
+
+// The syncs of a run: the header's, the directory's, a record's each.
+#[test]
+fn the_header() with Alloc, Loopback, Panic {
+    assert_eq(taken_after(0, 4), 0)
+}
+
+// What it was to write is the journal's name.
+#[test]
+fn the_directory() with Alloc, Loopback, Panic {
+    assert_eq(taken_after(1, 4), 0)
+}
+
+#[test]
+fn the_first_record() with Alloc, Loopback, Panic {
+    assert_eq(taken_after(2, 4), 0)
+}
+
+#[test]
+fn the_last_record() with Alloc, Loopback, Panic {
+    assert_eq(taken_after(3, 4), 0)
+}
+
+// A record longer than what the journal reads at once.
+#[test]
+fn a_long_record() with Alloc, Loopback, Panic {
+    assert_eq(taken_after(3, 600), 0)
+}

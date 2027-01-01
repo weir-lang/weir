@@ -5,9 +5,10 @@
 // refused (R-Bound) in a task and in the body of `with Pool`, though a private function
 // `with Clock` ran there. `Clock` now declares `default migrates`. Likewise a `pub fn … with
 // Fork` published `Fork: local`, which `Scope`, whose tasks may start on another thread, does not
-// meet; `Fork` now declares `default cross`. One task sleeps, so the trace has one order.
+// meet, and one that did not say it may migrate was refused in a scope that library code opens over a
+// bare `Tasks`; `Fork` now declares `default migrates cross`. One task sleeps, so the trace has one order.
 use std::sim::{SimClock};
-use std::task::{Fork, Pool, Scope};
+use std::task::{Fork, Pool, Scope, Tasks};
 use std::test::{assert, assert_eq};
 use std::time::{Clock, Duration, Instant, sleep, sleep_until};
 
@@ -23,6 +24,12 @@ pub fn add_in(out: &Atomic<Int>, k: Int) with Fork inside(out) {
     fork(|| {
         let _ = out.fetch_add(k, SeqCst);
     })
+}
+
+// Library code opening a scope on whichever executor its caller has.
+pub fn add_all(out: &Atomic<Int>) with Tasks {
+    with Scope(open());
+    for k in 1..=4 { add_in(out, k) }
 }
 
 // `sleep` in a task of a `Pool`: the brief's program. 1 once the task has slept.
@@ -66,7 +73,8 @@ fn waits_measure_on_the_executor() -> Int with Alloc, Reactor, Sys, Threads {
 fn forks_under_scope() -> Int with Alloc, Reactor, Sys, Threads {
     let total = atomic(0);
     with Pool(slots(), 2, atomic(false)) {
-        with Scope(open()) { for k in 1..=4 { add_in(&total, k) } }
+        with Scope(open()) { add_in(&total, 0) };
+        add_all(&total)
     };
     total.load(SeqCst)
 }

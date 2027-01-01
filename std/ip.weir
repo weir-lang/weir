@@ -1,0 +1,692 @@
+//! Internet addresses: [`Ipv4Addr`], [`Ipv6Addr`], [`IpAddr`] which is either, and [`SocketAddr`],
+//! an address and a port. Pure values with their text: a program that reads addresses from a log
+//! or a configuration loads nothing of [`std::net`], which binds and connects to them.
+//!
+//! ```weir
+//! use std::ip::{IpAddr, SocketAddr};
+//! use std::string::{println};
+//!
+//! fn main() with Stdout {
+//!     let peers: [Str; 3] = ["192.168.0.7:80", "[2001:0DB8:0:0:0:0:0:1]:443", "[::ffff:127.0.0.1]:1"];
+//!     for text in &peers {
+//!         let Some(a) = SocketAddr::parse(text.as_bytes()) else { continue };
+//!         println(f"{a} private {a.ip.is_private()} loopback {a.ip.is_loopback()}")
+//!     };
+//!     println(f"{IpAddr::parse(b"127.0.0.01").is_none()}")
+//! }
+//!
+//! //> 192.168.0.7:80 private true loopback false
+//! //> [2001:db8::1]:443 private false loopback false
+//! //> [::ffff:127.0.0.1]:1 private false loopback true
+//! //> true
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Each `parse` takes exactly the texts Rust's `FromStr` of the same name does, no more and no
+//! fewer, and answers `None` for the rest; `Display` writes the canonical text (RFC 5952 for
+//! IPv6), which `parse` reads back to the same address. Both take `O(1)` memory and allocate
+//! nothing.
+use cmp::{DeriveEq, DeriveHash, DeriveOrd, Eq, Hash, Hasher, Ord, Order};
+use debug::{Debug};
+use option::{};
+use string::{Display, Fmt, put_str};
+
+/// An IPv4 address. Ordered as its octets are, the first the most significant.
+pub struct Ipv4Addr: copy forget {
+    bits: u32,
+}
+
+impl Eq for Ipv4Addr = DeriveEq;
+
+impl Ord for Ipv4Addr = DeriveOrd;
+
+impl Hash for Ipv4Addr = DeriveHash;
+
+impl Ipv4Addr {
+    /// `127.0.0.1`: this host, reachable only from it.
+    pub const LOCALHOST: Ipv4Addr = Ipv4Addr { bits: 0x7f000001 };
+    /// `0.0.0.0`: every address of this host, to a listener.
+    pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { bits: 0 };
+    /// `255.255.255.255`: every host of the local network.
+    pub const BROADCAST: Ipv4Addr = Ipv4Addr { bits: 0xffffffff };
+
+    /// `a.b.c.d`.
+    pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+        Ipv4Addr {
+            bits: u32::from(a) << 24 | u32::from(b) << 16 | u32::from(c) << 8 | u32::from(d),
+        }
+    }
+
+    /// The address as one number, its first octet the most significant: `127.0.0.1` is
+    /// `0x7f000001`. What arithmetic on a network's addresses and masks reads.
+    pub const fn to_bits(self) -> u32 {
+        self.bits
+    }
+
+    /// The address whose [`Ipv4Addr::to_bits`] is `bits`.
+    pub const fn from_bits(bits: u32) -> Ipv4Addr {
+        Ipv4Addr { bits }
+    }
+
+    /// The four octets, in the order they are written and sent.
+    pub const fn octets(self) -> [u8; 4] {
+        let n = self.bits;
+        [(n >> 24).wrap::<u8>(), (n >> 16).wrap::<u8>(), (n >> 8).wrap::<u8>(), n.wrap::<u8>()]
+    }
+
+    /// The address `text` writes as four decimal octets with dots between, each at most 255 and
+    /// with no leading zero (`127.0.0.01` is refused, since a zero there means octal to C's
+    /// `inet_aton`); `None` for any other text.
+    pub fn parse(text: &[u8]) -> Option<Ipv4Addr> {
+        let (ip, end) = v4_at(text, 0)?;
+        if end == text.len() { Some(ip) } else { None }
+    }
+
+    /// Whether this is `0.0.0.0`.
+    pub const fn is_unspecified(self) -> Bool {
+        self.bits == 0
+    }
+
+    /// Whether this is in `127.0.0.0/8`.
+    pub const fn is_loopback(self) -> Bool {
+        self.bits >> 24 == 127
+    }
+
+    /// Whether this is in a private network's `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`.
+    pub const fn is_private(self) -> Bool {
+        self.bits >> 24 == 10 || self.bits >> 20 == 0xac1 || self.bits >> 16 == 0xc0a8
+    }
+
+    /// Whether this is in `169.254.0.0/16`, the addresses a host gives itself. Cloud hosts answer
+    /// their metadata there.
+    pub const fn is_link_local(self) -> Bool {
+        self.bits >> 16 == 0xa9fe
+    }
+
+    /// Whether this is in `224.0.0.0/4`.
+    pub const fn is_multicast(self) -> Bool {
+        self.bits >> 28 == 14
+    }
+
+    /// `::ffff:a.b.c.d`, how an IPv6 socket names this address.
+    pub const fn to_ipv6_mapped(self) -> Ipv6Addr {
+        Ipv6Addr { hi: 0, lo: 0xffff00000000 | u64::from(self.bits) }
+    }
+}
+
+/// `a.b.c.d`.
+impl Display for Ipv4Addr {
+    fn fmt(&self) with Fmt {
+        let [a, b, c, d] = self.octets();
+        a.fmt();
+        put_str(".");
+        b.fmt();
+        put_str(".");
+        c.fmt();
+        put_str(".");
+        d.fmt()
+    }
+}
+
+/// Its `Display` text.
+impl Debug for Ipv4Addr {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+/// An IPv6 address. Ordered as its octets are, the first the most significant.
+///
+/// Its zone, where a link-local address needs one, is the [`SocketAddr`]'s
+/// ([`SocketAddr::scope_id`]).
+pub struct Ipv6Addr: copy forget {
+    // The first four groups and the last four, the first of each the most significant.
+    hi: u64,
+    lo: u64,
+}
+
+impl Eq for Ipv6Addr = DeriveEq;
+
+impl Ord for Ipv6Addr = DeriveOrd;
+
+impl Hash for Ipv6Addr = DeriveHash;
+
+impl Ipv6Addr {
+    /// `::1`: this host, reachable only from it.
+    pub const LOCALHOST: Ipv6Addr = Ipv6Addr { hi: 0, lo: 1 };
+    /// `::`: every IPv6 address of this host, to a listener.
+    pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { hi: 0, lo: 0 };
+
+    /// The address of the eight groups `s`, the first written first: `[0x2001, 0xdb8, 0, 0, 0, 0,
+    /// 0, 1]` is `2001:db8::1`.
+    pub const fn from_segments(s: [u16; 8]) -> Ipv6Addr {
+        Ipv6Addr { hi: four(s[0], s[1], s[2], s[3]), lo: four(s[4], s[5], s[6], s[7]) }
+    }
+
+    /// The eight groups, the first written first.
+    pub const fn segments(self) -> [u16; 8] {
+        let (h, l) = (self.hi, self.lo);
+        [
+            (h >> 48).wrap::<u16>(),
+            (h >> 32).wrap::<u16>(),
+            (h >> 16).wrap::<u16>(),
+            h.wrap::<u16>(),
+            (l >> 48).wrap::<u16>(),
+            (l >> 32).wrap::<u16>(),
+            (l >> 16).wrap::<u16>(),
+            l.wrap::<u16>(),
+        ]
+    }
+
+    /// The address of the sixteen octets `b`, in the order they are sent.
+    pub fn from_octets(b: [u8; 16]) -> Ipv6Addr {
+        Ipv6Addr { hi: load_be::<u64>(&b, 0), lo: load_be::<u64>(&b, 8) }
+    }
+
+    /// The sixteen octets, in the order they are sent.
+    pub fn octets(self) -> [u8; 16] {
+        let b = [0u8; 16];
+        store_be::<u64>(&mut b, 0, self.hi);
+        store_be::<u64>(&mut b, 8, self.lo);
+        b
+    }
+
+    /// The address `text` writes: eight groups of one to four hexadecimal digits with `:`
+    /// between, one `::` for one or more groups of zeros, and the last two groups as an IPv4
+    /// address if wished (`::ffff:1.2.3.4`). `None` for any other text, brackets and a `%` zone
+    /// included, which a [`SocketAddr`] writes.
+    pub fn parse(text: &[u8]) -> Option<Ipv6Addr> {
+        let (ip, end) = v6_at(text, 0)?;
+        if end == text.len() { Some(ip) } else { None }
+    }
+
+    /// Whether this is `::`.
+    pub const fn is_unspecified(self) -> Bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    /// Whether this is `::1`. An IPv4-mapped loopback address is not, here; [`IpAddr`]'s test
+    /// says yes to it.
+    pub const fn is_loopback(self) -> Bool {
+        self.hi == 0 && self.lo == 1
+    }
+
+    /// Whether this is in `fc00::/7`, IPv6's private addresses.
+    pub const fn is_unique_local(self) -> Bool {
+        self.hi >> 57 == 0x7e
+    }
+
+    /// Whether this is in `fe80::/10`, the addresses a host gives itself on each of its links. One
+    /// reaches a peer only with the link's [`SocketAddr::scope_id`].
+    pub const fn is_unicast_link_local(self) -> Bool {
+        self.hi >> 54 == 0x3fa
+    }
+
+    /// Whether this is in `ff00::/8`.
+    pub const fn is_multicast(self) -> Bool {
+        self.hi >> 56 == 0xff
+    }
+
+    /// The IPv4 address in `::ffff:a.b.c.d`, `None` for any other address.
+    pub const fn to_ipv4_mapped(self) -> Option<Ipv4Addr> {
+        if self.hi == 0 && self.lo >> 32 == 0xffff {
+            Some(Ipv4Addr { bits: self.lo.wrap::<u32>() })
+        } else {
+            None
+        }
+    }
+}
+
+const fn four(a: u16, b: u16, c: u16, d: u16) -> u64 {
+    u64::from(a) << 48 | u64::from(b) << 32 | u64::from(c) << 16 | u64::from(d)
+}
+
+/// The text of RFC 5952: lowercase groups without leading zeros, the longest run of two or more
+/// zero groups as `::` (the first of equal ones), and `::ffff:a.b.c.d` for an IPv4-mapped address.
+impl Display for Ipv6Addr {
+    fn fmt(&self) with Fmt {
+        if let Some(v4) = self.to_ipv4_mapped() {
+            put_str("::ffff:");
+            return v4.fmt()
+        };
+        let s = self.segments();
+        // The run of zeros to write as `::`, `len` 1 when there is none worth it.
+        let (start, len) = (8usize, 1usize);
+        let run = 0usize;
+        for i in 0usize..8 {
+            if s[i] == 0 {
+                run +%= 1;
+                if run > len {
+                    len = run;
+                    start = i +% 1 -% run
+                }
+            } else {
+                run = 0
+            }
+        };
+        let colon = false;
+        for i in 0usize..8 {
+            if i == start {
+                put_str("::");
+                colon = false
+            } else if i < start || i >= start +% len {
+                if colon { put_str(":") };
+                f"{s[i]:x}".fmt();
+                colon = true
+            }
+        }
+    }
+}
+
+/// Its `Display` text.
+impl Debug for Ipv6Addr {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+/// An IPv4 or an IPv6 address. Every IPv4 address is ordered before every IPv6 one.
+///
+/// The tests below read an IPv4-mapped address, `::ffff:127.0.0.1`, as the IPv4 address in it: a
+/// filter that refuses loopback or private addresses is not passed by writing one that way. This
+/// is not Rust's answer, whose `IpAddr::is_loopback` says no there. [`Ipv6Addr`]'s own tests say
+/// what the IPv6 address itself is. Equality tells `::ffff:1.2.3.4` from `1.2.3.4`; compare
+/// [`IpAddr::to_canonical`] where they should be one.
+///
+/// A filter of what a program may connect to on another's word refuses the unspecified address
+/// too, since a connection to it goes to this host, and the link-local ones:
+///
+/// ```weir
+/// use std::ip::{IpAddr};
+/// use std::string::{println};
+///
+/// fn is_outside(ip: IpAddr) -> Bool {
+///     !(ip.is_loopback()
+///         || ip.is_unspecified()
+///         || ip.is_private()
+///         || ip.is_link_local()
+///         || ip.is_multicast())
+/// }
+///
+/// fn main() with Stdout {
+///     for text in &["93.184.215.14", "::ffff:10.0.0.1", "0.0.0.0", "169.254.169.254"] {
+///         let Some(ip) = IpAddr::parse(text.as_bytes()) else { continue };
+///         println(f"{ip} {is_outside(ip)}")
+///     }
+/// }
+///
+/// //> 93.184.215.14 true
+/// //> ::ffff:10.0.0.1 false
+/// //> 0.0.0.0 false
+/// //> 169.254.169.254 false
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub enum IpAddr: copy forget {
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+}
+
+impl Eq for IpAddr = DeriveEq;
+
+impl Ord for IpAddr = DeriveOrd;
+
+impl Hash for IpAddr = DeriveHash;
+
+impl IpAddr {
+    /// The address `text` writes, as [`Ipv4Addr::parse`] or [`Ipv6Addr::parse`] reads it.
+    pub fn parse(text: &[u8]) -> Option<IpAddr> {
+        if let Some(v4) = Ipv4Addr::parse(text) { return Some(V4(v4)) };
+        Ipv6Addr::parse(text).map(|v6| V6(v6))
+    }
+
+    /// The IPv4 address in an IPv4-mapped one, any other address as it is.
+    pub const fn to_canonical(self) -> IpAddr {
+        match self {
+            V6(a) => match a.to_ipv4_mapped() {
+                Some(v4) => V4(v4),
+                None => self,
+            },
+            V4(_) => self,
+        }
+    }
+
+    /// Whether this is `0.0.0.0` or `::`.
+    pub const fn is_unspecified(self) -> Bool {
+        match self.to_canonical() {
+            V4(a) => a.is_unspecified(),
+            V6(a) => a.is_unspecified(),
+        }
+    }
+
+    /// Whether this is in `127.0.0.0/8` or is `::1`.
+    pub const fn is_loopback(self) -> Bool {
+        match self.to_canonical() {
+            V4(a) => a.is_loopback(),
+            V6(a) => a.is_loopback(),
+        }
+    }
+
+    /// Whether this is an address of a private network: [`Ipv4Addr::is_private`],
+    /// [`Ipv6Addr::is_unique_local`].
+    pub const fn is_private(self) -> Bool {
+        match self.to_canonical() {
+            V4(a) => a.is_private(),
+            V6(a) => a.is_unique_local(),
+        }
+    }
+
+    /// Whether this is in `169.254.0.0/16` or `fe80::/10`.
+    pub const fn is_link_local(self) -> Bool {
+        match self.to_canonical() {
+            V4(a) => a.is_link_local(),
+            V6(a) => a.is_unicast_link_local(),
+        }
+    }
+
+    /// Whether this is in `224.0.0.0/4` or `ff00::/8`.
+    pub const fn is_multicast(self) -> Bool {
+        match self.to_canonical() {
+            V4(a) => a.is_multicast(),
+            V6(a) => a.is_multicast(),
+        }
+    }
+}
+
+/// The text of the address it is.
+impl Display for IpAddr {
+    fn fmt(&self) with Fmt {
+        match self {
+            V4(a) => a.fmt(),
+            V6(a) => a.fmt(),
+        }
+    }
+}
+
+/// Its `Display` text.
+impl Debug for IpAddr {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+/// An address and a port: where a listener binds, or where a connection goes. One struct for
+/// both families, so `a.ip` and `a.port` need no `match`. Ordered by address, then port.
+pub struct SocketAddr: copy forget {
+    pub ip: IpAddr,
+    pub port: u16,
+    // An IPv6 address's; what is here beside an IPv4 one, put in `ip` later, says nothing, so every
+    // reader but the record's asks `scope_id()`.
+    scope: u32,
+}
+
+impl Eq for SocketAddr {
+    fn eq(&self, o: &SocketAddr) -> Bool {
+        self.port == o.port && self.ip == o.ip && self.scope_id() == o.scope_id()
+    }
+}
+
+impl Ord for SocketAddr {
+    fn cmp(&self, o: &SocketAddr) -> Order {
+        match self.ip.cmp(&o.ip) {
+            Equal => match self.port.cmp(&o.port) {
+                Equal => self.scope_id().cmp(&o.scope_id()),
+                r => r,
+            },
+            r => r,
+        }
+    }
+}
+
+impl Hash for SocketAddr {
+    fn hash(&self, h: &mut Hasher) {
+        self.ip.hash(h);
+        self.port.hash(h);
+        self.scope_id().hash(h)
+    }
+}
+
+// The device's address record (std/device.weir `op_sockname`), one `const` a field of the
+// compiler's `AddrField`: the family, a zero, the port little-endian, the octets in order, then an
+// IPv6 address's scope little-endian.
+const ADDR_FAMILY: usize = 0;
+const ADDR_PORT: usize = 2;
+const ADDR_IP: usize = 4;
+const ADDR_SCOPE: usize = 20;
+const ADDR_LEN: usize = 8;
+const ADDR_LEN_V6: usize = 24;
+const ADDR_IPV4: u8 = 4;
+const ADDR_IPV6: u8 = 6;
+
+impl SocketAddr {
+    /// `ip` at `port`.
+    pub const fn new(ip: IpAddr, port: u16) -> SocketAddr {
+        SocketAddr { ip, port, scope: 0 }
+    }
+
+    /// `a.b.c.d:port`.
+    pub const fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
+        SocketAddr::new(V4(Ipv4Addr::new(a, b, c, d)), port)
+    }
+
+    /// `127.0.0.1:port`: this host, reachable only from it. IPv6's is `SocketAddr::new(
+    /// V6(Ipv6Addr::LOCALHOST), port)`.
+    pub const fn loopback(port: u16) -> SocketAddr {
+        SocketAddr::new(V4(Ipv4Addr::LOCALHOST), port)
+    }
+
+    /// `0.0.0.0:port`. A listener bound to it accepts connections to every IPv4 address of this
+    /// host, loopback included, so other hosts reach it; a connection to it goes to this host.
+    pub const fn any(port: u16) -> SocketAddr {
+        SocketAddr::new(V4(Ipv4Addr::UNSPECIFIED), port)
+    }
+
+    /// The number of the network interface an IPv6 link-local address is on, written after `%`;
+    /// 0 when none is named, and for every IPv4 address. It is the pair's, not the `ip`'s: another
+    /// IPv6 address put in `ip` is on the same interface.
+    pub const fn scope_id(self) -> u32 {
+        match self.ip {
+            V4(_) => 0,
+            V6(_) => self.scope,
+        }
+    }
+
+    /// This address on network interface `id`; an IPv4 address as it is, which has no scope.
+    pub const fn with_scope_id(self, id: u32) -> SocketAddr {
+        match self.ip {
+            V4(_) => self,
+            V6(_) => SocketAddr { scope: id, ..self },
+        }
+    }
+
+    /// The address `text` writes: an IPv4 address or an IPv6 one in brackets, then `:` and a
+    /// decimal port up to 65535, whose leading zeros are accepted. The brackets may hold a `%`
+    /// and a scope number after the address: `[fe80::1%2]:80`. No name, sign or space, nothing
+    /// before or after. O(`text.len()`).
+    pub fn parse(text: &[u8]) -> Option<SocketAddr> {
+        let (ip, scope, at) = match v4_at(text, 0) {
+            Some((ip, at)) => (V4(ip), 0u32, at),
+            None => {
+                let (ip, at) = v6_at(text, after(text, 0, b'[')?)?;
+                let scope = 0u32;
+                if let Some(from) = after(text, at, b'%') {
+                    (scope, at) = decimal_at(text, from, 0xffffffff)?
+                };
+                (V6(ip), scope, after(text, at, b']')?)
+            },
+        };
+        let (port, end) = decimal_at(text, after(text, at, b':')?, 65535)?;
+        if end != text.len() { return None };
+        Some(SocketAddr { ip, port: u16::try_from(port)?, scope })
+    }
+
+    /// The record the device operations take for this address (`std::device`'s `op_connect`,
+    /// `op_listen`): for the author of an executor of `std::net::Net`.
+    pub fn to_record(self) -> [u8; 24] {
+        let b = [0u8; ADDR_LEN_V6];
+        store_le::<u16>(&mut b, ADDR_PORT, self.port);
+        match self.ip {
+            V4(a) => {
+                b[ADDR_FAMILY] = ADDR_IPV4;
+                store_be::<u32>(&mut b, ADDR_IP, a.bits)
+            },
+            V6(a) => {
+                b[ADDR_FAMILY] = ADDR_IPV6;
+                store_be::<u64>(&mut b, ADDR_IP, a.hi);
+                store_be::<u64>(&mut b, ADDR_IP + 8, a.lo);
+                store_le::<u32>(&mut b, ADDR_SCOPE, self.scope)
+            },
+        };
+        b
+    }
+
+    /// The address of a record the device wrote (`op_sockname`), `None` for one that is too short
+    /// for its family or of another.
+    pub fn from_record(b: &[u8]) -> Option<SocketAddr> {
+        if b.len() < ADDR_LEN { return None };
+        let port = load_le::<u16>(b, ADDR_PORT);
+        if b[ADDR_FAMILY] == ADDR_IPV4 {
+            let ip = V4(Ipv4Addr { bits: load_be::<u32>(b, ADDR_IP) });
+            return Some(SocketAddr::new(ip, port))
+        };
+        if b[ADDR_FAMILY] != ADDR_IPV6 || b.len() < ADDR_LEN_V6 { return None };
+        let ip = V6(Ipv6Addr {
+            hi: load_be::<u64>(b, ADDR_IP),
+            lo: load_be::<u64>(b, ADDR_IP + 8),
+        });
+        Some(SocketAddr { ip, port, scope: load_le::<u32>(b, ADDR_SCOPE) })
+    }
+}
+
+/// `a.b.c.d:port`, `[a:b::c]:port` or `[a:b::c%scope]:port`, as [`SocketAddr::parse`] reads it
+/// back.
+impl Display for SocketAddr {
+    fn fmt(&self) with Fmt {
+        match self.ip {
+            V4(a) => a.fmt(),
+            V6(a) => {
+                put_str("[");
+                a.fmt();
+                if self.scope != 0 {
+                    put_str("%");
+                    self.scope.fmt()
+                };
+                put_str("]")
+            },
+        };
+        put_str(":");
+        self.port.fmt()
+    }
+}
+
+/// Its `Display` text.
+impl Debug for SocketAddr {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+// The parsers of parts: each reads at `at` and answers what it read and where it ended, or `None`
+// when its form is not there. Together they decide as Rust's core/src/net/parser.rs does.
+
+// Past the byte `c` at `at`.
+fn after(text: &[u8], at: usize, c: u8) -> Option<usize> {
+    if text.get(at).copied() == Some(c) { Some(at +% 1) } else { None }
+}
+
+// A decimal number of any length, its value at most `max`.
+fn decimal_at(text: &[u8], at: usize, max: u64) -> Option<(u32, usize)> {
+    let v = 0u64;
+    let end = at;
+    while let Some(c) = text.get(end).copied() {
+        if c < b'0' || c > b'9' { break };
+        v = v *% 10 +% u64::from(c -% b'0');
+        if v > max { return None };
+        end +%= 1
+    };
+    if end == at { None } else { Some((v.wrap::<u32>(), end)) }
+}
+
+// The value of the hexadecimal digit at `at`. `std::bytes` has one, and every simulated network
+// would load that module for it.
+fn hex_at(text: &[u8], at: usize) -> Option<u32> {
+    match text.get(at).copied()? {
+        c @ b'0'..=b'9' => Some(u32::from(c -% b'0')),
+        c @ b'a'..=b'f' => Some(u32::from(c -% b'a') +% 10),
+        c @ b'A'..=b'F' => Some(u32::from(c -% b'A') +% 10),
+        _ => None,
+    }
+}
+
+fn v4_at(text: &[u8], at: usize) -> Option<(Ipv4Addr, usize)> {
+    let bits = 0u32;
+    for k in 0..4 {
+        if k > 0 { at = after(text, at, b'.')? };
+        let (v, end) = decimal_at(text, at, 255)?;
+        // No leading zero, and so no fourth digit.
+        if end -% at > 1 && text.get(at).copied() == Some(b'0') { return None };
+        bits = bits << 8 | v;
+        at = end
+    };
+    Some((Ipv4Addr { bits }, at))
+}
+
+fn v6_at(text: &[u8], at: usize) -> Option<(Ipv6Addr, usize)> {
+    let head = groups_at(text, at, 8);
+    if head.n == 8 { return Some((Ipv6Addr::from_segments(head.g), head.end)) };
+    if head.v4 { return None };
+    // `::` stands for one group or more, so at most seven are written beside it.
+    let from = after(text, after(text, head.end, b':')?, b':')?;
+    let tail = groups_at(text, from, 7 -% head.n);
+    let s = head.g;
+    let first = 8 -% tail.n;
+    for i in 0usize..8 {
+        let j = i -% first;
+        if i >= first && j < 8 { s[i] = tail.g[j] }
+    };
+    Some((Ipv6Addr::from_segments(s), tail.end))
+}
+
+// Groups with `:` between: the first `n` of `g` are theirs. `v4` when the last two were written
+// as an IPv4 address, after which nothing but the end may come.
+struct Groups: copy {
+    g: [u16; 8],
+    n: usize,
+    end: usize,
+    v4: Bool,
+}
+
+// As many groups as stand at `at`, at most `most`.
+fn groups_at(text: &[u8], at: usize, most: usize) -> Groups {
+    let g = [0u16; 8];
+    let i = 0usize;
+    let end = at;
+    while i < most && i < 8 {
+        let from = end;
+        if i > 0 {
+            let Some(next) = after(text, end, b':') else { break };
+            from = next
+        };
+        let v = 0u32;
+        let past = from;
+        while let Some(d) = hex_at(text, past) {
+            v = v << 4 | d;
+            past +%= 1;
+            if past -% from > 4 { break }
+        };
+        if past == from || past -% from > 4 { break };
+        // The digits were an IPv4 address's first.
+        if text.get(past).copied() == Some(b'.') && i < 7 && i + 1 < most {
+            if let Some((ip, past)) = v4_at(text, from) {
+                g[i] = (ip.bits >> 16).wrap::<u16>();
+                g[i + 1] = ip.bits.wrap::<u16>();
+                return Groups { g, n: i + 2, end: past, v4: true }
+            }
+        };
+        g[i] = v.wrap::<u16>();
+        end = past;
+        i += 1
+    };
+    Groups { g, n: i, end, v4: false }
+}

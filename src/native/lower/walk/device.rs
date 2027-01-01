@@ -98,6 +98,9 @@ impl<'p> FnBuilder<'_, '_, 'p> {
     /// the op's class joins the program's root authority (systems.md §26.2).
     fn device_operands(&mut self, op: DeviceOp, oargs: &'p [Expr]) -> Res<Option<[Operand; 7]>> {
         self.cx.authority.add(op);
+        if op == DeviceOp::Resolve {
+            self.rt(None, RtFn::Resolves, vec![]);
+        }
         let mut fd = None;
         let mut bufs = Vec::new();
         let mut ints = Vec::new();

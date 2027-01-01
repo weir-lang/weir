@@ -10,16 +10,21 @@ use std::cmp::{DeriveEq, Eq};
 use std::deque::{Deque};
 use std::id::{DeriveId, Id, Table};
 use std::result::{catch};
+use rt::names::{simulated};
 use rt::simchild::{Proc, Spec};
 use rt::simfs::{Access, NodeId, Opened, Refused, Rename, Stat, Told, Tree};
-use rt::simfs::{EAGAIN, EBADF, EINVAL, EIO, EISDIR, ENOSYS, ENOTDIR, ERANGE};
+use rt::simfs::{EAGAIN, EBADF, EINVAL, EIO, EISDIR, ENOTDIR, ERANGE};
 
 const ESPIPE: Refused = Refused::Errno(29);
 const EPIPE: Refused = Refused::Errno(32);
 const ENOTSOCK: Refused = Refused::Errno(88);
+const EACCES: Refused = Refused::Errno(13);
+const EMSGSIZE: Refused = Refused::Errno(90);
+const EAFNOSUPPORT: Refused = Refused::Errno(97);
 const EADDRINUSE: Refused = Refused::Errno(98);
 const EADDRNOTAVAIL: Refused = Refused::Errno(99);
 const ECONNRESET: Refused = Refused::Errno(104);
+const EOPNOTSUPP: Refused = Refused::Errno(95);
 const ENOTCONN: Refused = Refused::Errno(107);
 const ECONNREFUSED: Refused = Refused::Errno(111);
 
@@ -34,34 +39,113 @@ impl Eq for Handle = DeriveEq;
 
 // ── Addresses ──
 
+// An address of one of the two families, a socket's own for good.
+enum Ip: forget copy {
+    V4(u32),
+    // Its first eight octets and its last, and its scope id where it is a link's own, else 0.
+    V6(u64, u64, u32),
+}
+
+impl Eq for Ip = DeriveEq;
+
+impl Ip {
+    // Every address of the host to a listener, the host itself to what is sent there.
+    fn is_any(self) -> Bool {
+        self is V4(0) | V6(0, 0, _)
+    }
+
+    // Whether the host has it: 127.0.0.0/8 and ::1.
+    fn is_ours(self) -> Bool {
+        match self {
+            V4(ip) => ip >> 24 == 127,
+            V6(high, low, _) => high == 0 && low == 1,
+        }
+    }
+
+    // Whether it is of IPv6 and stands for one of IPv4, which no socket of IPv6 alone is bound to.
+    fn is_mapped(self) -> Bool {
+        if let V6(0, low, _) = self { low >> 32 == 0xFFFF } else { false }
+    }
+
+    fn is_like(self, o: Ip) -> Bool {
+        (self is V4(_)) == (o is V4(_))
+    }
+
+    // The host's own address of this one's family.
+    fn own(self) -> Ip {
+        if self is V4(_) { V4(0x7f00_0001) } else { V6(0, 1, 0) }
+    }
+}
+
+// Writes the addresses of the host `name` into `to`, 24 bytes each; how many. The network's one host
+// is the program's, `localhost`.
+pub fn resolved(name: &[u8], to: &mut [u8]) -> usize with Alloc, Panic, Throw<Refused> {
+    let all = Buf::new();
+    if let Err(e) = simulated(name, &mut all) { throw(Refused::Errno(i64::from(e))) };
+    if to.len() / 24 < all.len() { throw(ERANGE) };
+    for ip in &all, at in 0usize.. { for &b in &ip.0, i in 0usize.. { to[at * 24 + i] = b } };
+    all.len()
+}
+
 pub struct Addr: forget copy {
-    pub ip: u32,
+    ip: Ip,
     pub port: u16,
 }
 
-// Every address of the host to a listener, the host itself to a connect.
-const ANY: u32 = 0;
-
-const LOOPBACK: u32 = 0x7f00_0001;
+impl Eq for Addr = DeriveEq;
 
 impl Addr {
     // Of the record `b` starts with (docs/systems.md §27.2).
     pub fn of_record(b: &[u8]) -> Addr with Throw<Refused> {
-        match b {
-            [4, 0, ..] if 8 <= b.len() => Addr { ip: load_be(b, 4), port: load_le(b, 2) },
-            [6, 0, ..] if 24 <= b.len() => throw(ENOSYS),
+        let ip = match b {
+            [4, 0, ..] if 8 <= b.len() => V4(load_be(b, 4)),
+            [6, 0, ..] if 24 <= b.len() => {
+                let high: u64 = load_be(b, 4);
+                V6(high, load_be(b, 12), if high >> 54 == 0x3FA { load_le(b, 20) } else { 0 })
+            },
             _ => throw(EINVAL),
+        };
+        Addr { ip, port: load_le(b, 2) }
+    }
+
+    // Writes its record into `to`; its length.
+    fn record(self, to: &mut [u8]) -> usize with Throw<Refused> {
+        match self.ip {
+            V4(ip) if 8 <= to.len() => {
+                store_le(to, 0, 4u16);
+                store_le(to, 2, self.port);
+                store_be(to, 4, ip);
+                8
+            },
+            V6(high, low, scope) if 24 <= to.len() => {
+                store_le(to, 0, 6u16);
+                store_le(to, 2, self.port);
+                store_be(to, 4, high);
+                store_be(to, 12, low);
+                store_le(to, 20, scope);
+                24
+            },
+            _ => throw(ERANGE),
         }
+    }
+
+    // Where what is sent to it arrives.
+    fn reached(self) -> Addr {
+        if self.ip.is_any() { Addr { ip: self.ip.own(), ..self } } else { self }
     }
 
     // Whether two sockets, one at each, would share an address.
     fn overlaps(self, o: Addr) -> Bool {
-        self.port == o.port && (self.ip == o.ip || self.ip == ANY || o.ip == ANY)
+        let any = self.ip.is_any() || o.ip.is_any();
+        self == o || any && self.port == o.port && self.ip.is_like(o.ip)
     }
 
-    // Whether a listener here takes a connect to `to`; the host has 127.0.0.0/8.
-    fn serves(self, to: Addr) -> Bool {
-        self.port == to.port && (self.ip == to.ip || self.ip == ANY && to.ip >> 24 == 127)
+    // How well a socket here serves what is sent to `to`: 2 on that address, 1 on every one of the
+    // host's, 0 not.
+    fn serves(self, to: Addr) -> u32 {
+        if self == to { return 2 };
+        let any = self.ip.is_any() && to.ip.is_ours() && self.ip.is_like(to.ip);
+        if any && self.port == to.port { 1 } else { 0 }
     }
 }
 
@@ -116,6 +200,39 @@ const HUP: i64 = 16;
 fn is_asked(mask: i64) -> Bool {
     mask != 0 && mask & !(IN | OUT) == 0
 }
+
+// ── Options ──
+
+// What a socket's option may be set to, by the options' numbers (std::device `OPTION_…`).
+pub fn can_be(opt: i64, v: i64) -> Bool {
+    match opt {
+        NO_DELAY | BROADCAST => v is 0 | 1,
+        KEEP_ALIVE => 0 <= v <= 32767,
+        RECV_BUFFER | SEND_BUFFER => 1 <= v <= i64::from(i32::MAX),
+        _ => false,
+    }
+}
+
+const NO_DELAY: i64 = 1;
+
+const KEEP_ALIVE: i64 = 2;
+
+const RECV_BUFFER: i64 = 3;
+
+const SEND_BUFFER: i64 = 4;
+
+const BROADCAST: i64 = 5;
+
+struct Options([i64; 5]): forget copy;
+
+impl Clone for Options {
+    fn clone(&self) -> Options {
+        *self
+    }
+}
+
+// The bytes a socket's buffers are said to have until an option says otherwise.
+const BUFFER: i64 = 65536;
 
 // ── Connections ──
 
@@ -245,6 +362,10 @@ impl Conn {
 
 struct Listener {
     addr: Addr,
+    // Whether others that do too may listen on its address.
+    shares: Bool,
+    // How many connections reached it.
+    reached: u64,
     backlog: usize,
     // The accepted ends nobody took yet, the oldest first; `None` once a read shutdown stopped it.
     waiting: Option<Deque<Handle>>,
@@ -289,9 +410,49 @@ struct ProcId(u32): forget copy;
 
 impl Id for ProcId = DeriveId;
 
+// ── Datagrams ──
+
+struct Datagram {
+    from: Addr,
+    bytes: Buf<u8>,
+}
+
+// A socket of datagrams, with those that came to it, the oldest first.
+struct Udp {
+    addr: Addr,
+    // Whether others that do too may be bound to its address.
+    shares: Bool,
+    // How many datagrams reached it.
+    reached: u64,
+    inbox: Deque<Datagram>,
+    // How many of those, the last, are held back: the next that comes goes before them.
+    held: usize,
+}
+
+// What becomes of a datagram on its way: it queues as ever, or a world misplaces it.
+pub enum Fate: forget copy {
+    Last,
+    Lost,
+    Twice,
+    // Held back: behind the next that comes.
+    Held,
+}
+
+impl Fate {
+    // The one of a world's that `draw` stands for.
+    pub fn drawn(draw: i64) -> Fate {
+        match (draw % 3 +% 3) % 3 {
+            0 => Lost,
+            1 => Twice,
+            _ => Held,
+        }
+    }
+}
+
 enum Desc {
     Listener(Listener),
     Conn(Conn),
+    Udp(Udp),
     File(OpenFile),
     Dir(NodeId),
     // A child, and the end of its pipe of a stream that it handed out.
@@ -308,6 +469,8 @@ struct Row {
     label: i64,
     // Whether its next sync tells of one that failed.
     owes: Bool,
+    // A socket's options by their numbers less one, kept and answered with no effect.
+    options: Options,
 }
 
 pub struct Sim {
@@ -319,6 +482,9 @@ pub struct Sim {
     // The listeners that take connections.
     listening: Buf<Handle>,
     ports: Ports,
+    // The sockets of datagrams, and the ports of theirs.
+    bound: Buf<Handle>,
+    udp_ports: Ports,
     pub tree: Tree,
     clock: i64,
     // How many bytes of entropy it gave.
@@ -330,6 +496,8 @@ impl Clone for Inbox = DeriveClone;
 impl Clone for Conn = DeriveClone;
 impl Clone for Listener = DeriveClone;
 impl Clone for OpenFile = DeriveClone;
+impl Clone for Datagram = DeriveClone;
+impl Clone for Udp = DeriveClone;
 impl Clone for Desc = DeriveClone;
 impl Clone for Row = DeriveClone;
 impl Clone for Sim = DeriveClone;
@@ -344,6 +512,8 @@ impl Sim {
             procs: Table::new(),
             listening: Buf::new(),
             ports: Ports { held: Buf::new(), from: 0 },
+            bound: Buf::new(),
+            udp_ports: Ports { held: Buf::new(), from: 0 },
             tree: Tree::new(EPOCH),
             clock: 0,
             drawn: 0,
@@ -422,7 +592,12 @@ impl Sim {
     }
 
     fn add(&mut self, desc: Desc, owes: Bool) -> Handle with Alloc, Panic {
-        let fd = self.rows.push(Row { desc, label: -1, owes });
+        let fd = self.rows.push(Row {
+            desc,
+            label: -1,
+            owes,
+            options: Options([0, 0, BUFFER, BUFFER, 0]),
+        });
         self.open.push(fd);
         fd
     }
@@ -436,6 +611,10 @@ impl Sim {
             let _ = self.open.swap_remove(i);
         };
         match was {
+            Udp(u) => {
+                self.udp_ports.leave(u.addr.port);
+                self.bound.retain(|b| *b != fd)
+            },
             Conn(c) => {
                 self.ports.leave(c.here.port);
                 if let Some(p) = self.conn_mut(c.peer) { p.ends(Gone) }
@@ -474,19 +653,43 @@ impl Sim {
 
     // ── Sockets ──
 
-    // The listener that a connect to `to` reaches: one at most serves an address.
+    // The listener that a connect to `to` reaches. Of those that serve it best, which are more than one
+    // where they share the port, it is the one that the fewest reached, the oldest of equals; the kernel
+    // spreads connections over them by a hash.
     fn serving(&self, to: Addr) -> Option<Handle> {
-        let to = if to.ip == ANY { Addr { ip: LOOPBACK, ..to } } else { to };
-        for &fd in &self.listening {
-            if let Some(Listener(l)) = self.desc(fd) && l.addr.serves(to) { return Some(fd) }
-        };
-        None
+        self.best(&self.listening, to)
     }
 
-    // Whether a listener at `a` would share its address: with a listener, or with a connect's own end.
-    fn is_taken(&self, a: Addr) -> Bool {
+    // The one of `sockets` that what is sent to `to` reaches.
+    fn best(&self, sockets: &Buf<Handle>, to: Addr) -> Option<Handle> {
+        let to = to.reached();
+        let best: Option<(Handle, u32, u64)> = None;
+        for &fd in sockets {
+            let (addr, reached) = match self.desc(fd) {
+                Some(Listener(l)) => (l.addr, l.reached),
+                Some(Udp(u)) => (u.addr, u.reached),
+                _ => continue,
+            };
+            let how_well = addr.serves(to);
+            if how_well == 0 { continue };
+            if let Some((_, w, n)) = best && (how_well < w || how_well == w && n <= reached) {
+                continue
+            };
+            best = Some((fd, how_well, reached))
+        };
+        best.map(|b| b.0)
+    }
+
+    // Whether a listener at `a`, which `shares` it or not, would take the address of a listener, or of a
+    // connect's own end.
+    fn is_taken(&self, a: Addr, shares: Bool) -> Bool {
         for &fd in &self.listening {
-            if let Some(Listener(l)) = self.desc(fd) && l.addr.overlaps(a) { return true }
+            if let Some(Listener(l)) = self.desc(fd)
+                && !(shares && l.shares)
+                && l.addr.overlaps(a)
+            {
+                return true
+            }
         };
         if !self.ports.is_held(a.port) { return false };
         for &fd in &self.open {
@@ -504,11 +707,12 @@ impl Sim {
         if !(flags is 0 | 1) { throw(EINVAL) };
         let backlog = usize::try_from(backlog) ?? 0;
         if backlog == 0 { throw(EINVAL) };
-        if flags != 0 { throw(ENOSYS) };
+        if addr.ip.is_mapped() { throw(EINVAL) };
         if addr.port == 0 { addr.port = self.ports.free() ?? throw(EADDRINUSE) };
-        if self.is_taken(addr) { throw(EADDRINUSE) };
+        let shares = flags == 1;
+        if self.is_taken(addr, shares) { throw(EADDRINUSE) };
         self.ports.hold(addr.port);
-        let l = Listener { addr, backlog, waiting: Some(Deque::new()) };
+        let l = Listener { addr, shares, reached: 0, backlog, waiting: Some(Deque::new()) };
         let fd = self.add(Desc::Listener(l), false);
         self.listening.push(fd);
         fd
@@ -519,8 +723,7 @@ impl Sim {
         let at = self.serving(to) ?? throw(ECONNREFUSED);
         if let Some(Listener(l)) = self.desc(at) && l.is_full() { throw(ECONNREFUSED) };
         let port = self.ports.free() ?? throw(EADDRNOTAVAIL);
-        let here = Addr { ip: LOOPBACK, port };
-        let there = Addr { ip: if to.ip == ANY { LOOPBACK } else { to.ip }, port: to.port };
+        let (here, there) = (Addr { ip: to.ip.own(), port }, to.reached());
         self.ports.hold(here.port);
         self.ports.hold(there.port);
         // The two ends are the next two descriptors, each the other's peer.
@@ -528,11 +731,104 @@ impl Sim {
         let ours = self.add(Desc::Conn(Conn::new(theirs, here, there, true)), false);
         self.add(Desc::Conn(Conn::new(ours, there, here, false)), false);
         // Until it is accepted an end is its listener's.
-        self.rows.at_mut(theirs).label = self.rows.at(at).label;
+        let l = self.rows.at(at);
+        let (label, options) = (l.label, l.options);
+        let r = self.rows.at_mut(theirs);
+        (r.label, r.options) = (label, options);
         if let Listener(l) = &mut self.rows.at_mut(at).desc && let Some(q) = &mut l.waiting {
-            q.push_back(theirs)
+            q.push_back(theirs);
+            l.reached +%= 1
         };
         ours
+    }
+
+    // Port 0 is one the device picks.
+    pub fn bind(&mut self, addr: Addr, flags: i64) -> Handle with Alloc, Panic, Throw<Refused> {
+        if !(flags is 0 | 1) { throw(EINVAL) };
+        let shares = flags == 1;
+        if addr.ip.is_mapped() { throw(EINVAL) };
+        if addr.port == 0 { addr.port = self.udp_ports.free() ?? throw(EADDRINUSE) };
+        for &fd in &self.bound {
+            if let Some(Udp(u)) = self.desc(fd) && !(shares && u.shares) && u.addr.overlaps(addr) {
+                throw(EADDRINUSE)
+            }
+        };
+        self.udp_ports.hold(addr.port);
+        let u = Udp { addr, shares, reached: 0, inbox: Deque::new(), held: 0 };
+        let fd = self.add(Desc::Udp(u), false);
+        self.bound.push(fd);
+        fd
+    }
+
+    // Sends `b` as one datagram, which reaches the socket at `to` as `fate` says, or nobody: it is sent
+    // all the same.
+    pub fn send_to(&mut self, fd: Handle, b: &[u8], to: Addr, fate: Fate) -> usize with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if to.port == 0 { throw(EINVAL) };
+        let r = self.row(fd);
+        let Udp(u) = &r.desc else { throw(r.desc.no_datagrams()) };
+        let from = u.addr;
+        if !from.ip.is_like(to.ip) { throw(EAFNOSUPPORT) };
+        // The most that a packet of the family has room for.
+        if (if to.ip is V4(_) { 65507 } else { 65527 }) < b.len() { throw(EMSGSIZE) };
+        if to.ip is V4(0xFFFF_FFFF) && r.options.0[4] == 0 { throw(EACCES) };
+        if from.ip.is_any() { from.ip = from.ip.own() };
+        if let Some(at) = self.best(&self.bound, to)
+            && !(fate is Lost)
+            && let Udp(u) = &mut self.rows.at_mut(at).desc
+        {
+            u.reached +%= 1;
+            let d = || Datagram { from, bytes: Buf::from_slice(b) };
+            if fate is Held {
+                u.inbox.push_back(d());
+                u.held += 1
+            } else {
+                let at = u.inbox.len() - u.held;
+                // What was held back joins the queue right behind it.
+                u.held = 0;
+                for _ in 0..if fate is Twice { 2 } else { 1 } {
+                    let one = d();
+                    if at <= u.inbox.len() { u.inbox.insert(at, one) }
+                }
+            }
+        };
+        b.len()
+    }
+
+    // Whether a receive of a datagram from `fd` is answered now, with `room` for its sender's record.
+    pub fn receives_from(&self, fd: Handle, room: usize) -> Bool {
+        match self.desc(fd) {
+            Some(Udp(u)) => room < 24 || !u.inbox.is_empty(),
+            _ => true,
+        }
+    }
+
+    // Whether datagrams are there for `fd` and each is held back.
+    pub fn is_held(&self, fd: Handle) -> Bool {
+        match self.desc(fd) {
+            Some(Udp(u)) => 0 < u.held && u.held == u.inbox.len(),
+            _ => false,
+        }
+    }
+
+    // The oldest datagram: what of it `to` takes, and its sender's record. Its own length.
+    pub fn recv_from(&mut self, fd: Handle, to: &mut [u8], from: &mut [u8]) -> usize with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if from.len() < 24 { throw(ERANGE) };
+        let r = self.row(fd);
+        let Udp(u) = &mut r.desc else { throw(r.desc.no_datagrams()) };
+        let d = u.inbox.pop_front() ?? throw(Refused::Ill("a receive of no datagram completed"));
+        u.held = u.held.min(u.inbox.len());
+        let n = to.len().min(d.bytes.len());
+        to[..n].copy_from_slice(&d.bytes[..n]);
+        d.from.record(from);
+        d.bytes.len()
     }
 
     // Whether an accept of `fd` is answered now.
@@ -619,8 +915,31 @@ impl Sim {
                 let peer = c.peer;
                 if how != 0 && let Some(p) = self.conn_mut(peer) { p.ends(Done) }
             },
+            Udp(_) => throw(ENOTCONN),
             _ => throw(ENOTSOCK),
         }
+    }
+
+    // The place of socket `fd`'s option `opt`.
+    fn option(&mut self, fd: Handle, opt: i64) -> &mut i64 with Panic, Throw<Refused> {
+        if !(1 <= opt <= 5) { throw(EINVAL) };
+        let r = self.row(fd);
+        let has = match r.desc {
+            Listener(_) | Conn(_) => opt != BROADCAST,
+            Udp(_) => RECV_BUFFER <= opt,
+            _ => throw(r.desc.no_socket()),
+        };
+        if !has { throw(EOPNOTSUPP) };
+        &mut r.options.0[(opt - 1).wrap::<usize>()]
+    }
+
+    pub fn set_option(&mut self, fd: Handle, opt: i64, v: i64) with Panic, Throw<Refused> {
+        if !can_be(opt, v) { throw(EINVAL) };
+        *self.option(fd, opt) = v
+    }
+
+    pub fn option_of(&mut self, fd: Handle, opt: i64) -> i64 with Panic, Throw<Refused> {
+        *self.option(fd, opt)
     }
 
     // The address record of `fd`'s own end, or of its peer's (1); its length.
@@ -631,16 +950,12 @@ impl Sim {
         if !(peer is 0 | 1) { throw(EINVAL) };
         let a = match &self.row(fd).desc {
             Listener(l) => if peer == 0 { l.addr } else { throw(ENOTCONN) },
+            Udp(u) => if peer == 0 { u.addr } else { throw(ENOTCONN) },
             Conn(c) if peer == 0 => c.here,
             Conn(c) => if c.is_over() { throw(ENOTCONN) } else { c.there },
             _ => throw(ENOTSOCK),
         };
-        if to.len() < 8 { throw(ERANGE) };
-        // The family, IPv4.
-        store_le(to, 0, 4u16);
-        store_le(to, 2, a.port);
-        store_be(to, 4, a.ip);
-        8
+        a.record(to)
     }
 
     // Which events of `mask`, input, 1, output, 4, or both, `fd` has, or an error or a hang-up, which a
@@ -649,6 +964,7 @@ impl Sim {
         let has = match self.desc(fd)? {
             Listener(l) => l.events(),
             Conn(c) => c.events(),
+            Udp(u) => if u.inbox.is_empty() { OUT } else { IN | OUT },
             Pipe(_, 0) => OUT,
             Child(_) | Pipe(_, _) => if self.has_come(fd, i64::MAX) { IN } else { 0 },
             _ => IN | OUT,
@@ -689,10 +1005,7 @@ impl Sim {
 
     // Whether `fd` finds programs, or is one that was found: every op on the descriptor itself is `EBADF`.
     pub fn is_opaque(&self, fd: Handle) -> Bool {
-        match self.desc(fd) {
-            Some(File(f)) => !f.read && !f.write,
-            d => d is Some(Desc::Search(_)),
-        }
+        self.desc(fd).is_some_and(|d| d.is_opaque())
     }
 
     pub fn search_path(&mut self) -> Handle with Alloc, Panic {
@@ -789,6 +1102,11 @@ impl Sim {
     }
 
     // The label of the listener that a connect to `to` reaches, or -1.
+    // The label of the socket that a datagram to `to` reaches, or -1.
+    pub fn bound_label(&self, to: Addr) -> i64 {
+        self.label_of(self.best(&self.bound, to) ?? return -1)
+    }
+
     pub fn serving_label(&self, to: Addr) -> i64 {
         self.label_of(self.serving(to) ?? return -1)
     }
@@ -1098,6 +1416,26 @@ impl Sim {
         let r = self.rows.as_slice().get(fd.index()) ?? return Buf::new();
         let n = r.node() ?? return Buf::new();
         self.tree.losing(n, 0 < how)
+    }
+}
+
+impl Desc {
+    // Why it, which is no socket of datagrams, sends and receives none.
+    fn no_datagrams(&self) -> Refused {
+        if self is Listener(_) | Conn(_) { EINVAL } else { self.no_socket() }
+    }
+
+    // Why it, which is no socket, takes no op of one.
+    fn no_socket(&self) -> Refused {
+        if self.is_opaque() { EBADF } else { ENOTSOCK }
+    }
+
+    // Whether it finds programs, or is one that was found.
+    fn is_opaque(&self) -> Bool {
+        match self {
+            File(f) => !f.read && !f.write,
+            d => d is Desc::Search(_),
+        }
     }
 }
 

@@ -310,7 +310,7 @@ In a test:
 | a value out of a field behind `&mut` | `std::default::take` |
 | flags, `--help`, subcommands | `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli` |
 | stdin | `std::io::{read_line, read_line_within, read_to_end}` |
-| bytes from a socket or a file, by the line or the count | a source is a closure, `\|b\| socket.recv(b)`, `\|b\| file.read_next(b, &mut at)`, in a test `read_slice`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
+| bytes from a socket or a file, by the line or the count | a source is a closure, `\|b\| socket.recv(b, until)`, `\|b\| file.read_next(b, &mut at)`, in a test `read_slice`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
 | many small writes | `std::io::WriteBuffer`, `std::fs::BufferedWriter` |
 | a file as text; of a bounded size; too large to hold | `dir.read_to_string(p)`, `dir.read_all_within(p, max)`, `std::fs::LineBlocks` |
 | a file appended to; locked | `dir.append(p)`; `std::filelock::lock` |
