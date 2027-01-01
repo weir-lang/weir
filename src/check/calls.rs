@@ -7175,7 +7175,7 @@ impl<'p> Checker<'p> {
                     if code {
                         continue;
                     }
-                    self.hand_over(ctx, flow, o, &mut given);
+                    self.hand_over(ctx, flow, o, None, &mut given);
                     reached.extend(flow.reach(o).iter().copied());
                     if let Some(d) = self.non_portable_dep(ctx, flow, o) {
                         handed.push(hands(&format!(
@@ -7232,7 +7232,7 @@ impl<'p> Checker<'p> {
                 let nodes = flow.reach(o);
                 if !matches!(f.params.get(i).map(|p| &p.ty), Some(Ty::Fn(_))) {
                     handed.extend(why.clone());
-                    self.hand_over(ctx, flow, o, &mut given);
+                    self.hand_over(ctx, flow, o, None, &mut given);
                     reached.extend(nodes.iter().copied());
                 }
                 pin.why.extend(why);
@@ -9988,7 +9988,8 @@ impl<'p> Checker<'p> {
             pin.handed_of.extend(self.unportable_params(t));
         }
         for (i, o) in origins.iter().enumerate() {
-            self.hand_over(ctx, flow, o, &mut pin);
+            let lent = tys.get(i).and_then(|t| ctx.handed_place(flow, t, o));
+            self.hand_over(ctx, flow, o, lent.as_ref(), &mut pin);
             pin.nodes.extend(flow.reach(o));
             if let Some(d) = self.non_portable_dep(ctx, flow, o) {
                 let msg = format!(

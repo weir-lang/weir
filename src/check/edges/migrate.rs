@@ -2,6 +2,7 @@
 //! suspension state holds and those left behind, and what a task on another thread captures.
 
 use super::*;
+use crate::check::loanstate::LoanPlace;
 
 impl<'p> Checker<'p> {
     /// Whether code after the current point reads field `name` of `self`, one of `fields`.
@@ -404,12 +405,14 @@ impl<'p> Checker<'p> {
     }
 
     /// Adds to `pin` that the callback is handed what `origins` reach, as far as that may not
-    /// move: always, or where the values of the type parameters in its type may not.
+    /// move: always, or where the values of the type parameters in its type may not. Of storage
+    /// that a borrow handed there lends a part of (`lent`), that part's type says which.
     pub(in crate::check) fn hand_over(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         origins: &BTreeSet<usize>,
+        lent: Option<&LoanPlace>,
         pin: &mut Pin,
     ) {
         let reached = flow.reach(origins);
@@ -424,7 +427,12 @@ impl<'p> Checker<'p> {
                     LocalKind::State | LocalKind::SelfState | LocalKind::Instance
                 );
             match plain.then(|| self.portable_but_for(l.ty())).flatten() {
-                Some(of) => pin.handed_of.extend(of),
+                Some(of) => {
+                    let part = (lent.filter(|p| p.base.contains(&d)))
+                        .and_then(|p| self.ty_at_path(l.ty(), &p.path));
+                    pin.handed_of
+                        .extend(part.map_or(of, |t| self.unportable_params(&t)));
+                }
                 None => pin.handed = true,
             }
         }

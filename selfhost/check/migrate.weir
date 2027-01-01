@@ -1821,9 +1821,10 @@ impl Judge {
             for a in args {
                 for &(is, of) in rows(&self.m.holds, a.held), k in 0.. {
                     out.push(Kept { by: Mover::Callback(g), is, of, how: Route::Own });
-                    if is is Hold::Stays && (k != 0 || of.at.is_some()) {
-                        self.hands_on(cx, u, g, of.ty, &mut out)
-                    }
+                    if !(is is Hold::Stays) || k == 0 && of.at.is_none() { continue };
+                    // Of a local that it lends a part of, the part's type has told.
+                    if of.at.is_some() && a.lends == of.at && moves_filled(cx, of.ty) { continue };
+                    self.hands_on(cx, u, g, of.ty, &mut out)
                 }
             }
         };
@@ -1978,14 +1979,8 @@ impl Judge {
         Alloc,
         Panic,
     {
-        let of = unportable(cx, t);
-        let to = Inst::new();
-        for &q in &of { to.types.push((q, INT)) };
-        let filled = cx.types.at(t, &to);
-        if of.is_empty() || !cx.portable(filled) {
-            return out.push(Kept::plain(Mover::Callback(g), Hold::Handed))
-        };
-        for &q in &of { self.values_of(cx, u, g, q, out) }
+        if !moves_filled(cx, t) { return out.push(Kept::plain(Mover::Callback(g), Hold::Handed)) };
+        for &q in &unportable(cx, t) { self.values_of(cx, u, g, q, out) }
     }
 
     // The same of values of type parameter `q`; one that is none of the function's own no caller supplies.
@@ -2332,6 +2327,15 @@ fn unportable(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
         if !cx.portable(t) { out.push(q) }
     };
     out
+}
+
+// Whether type `t`, which may not move, would where the values of its type parameters do.
+fn moves_filled(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let of = unportable(cx, t);
+    let to = Inst::new();
+    for &q in &of { to.types.push((q, INT)) };
+    let filled = cx.types.at(t, &to);
+    !of.is_empty() && cx.portable(filled)
 }
 
 // Whether a capability of the function at `p` has values of its `j`th type parameter in its ops.
