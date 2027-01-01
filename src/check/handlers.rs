@@ -1055,6 +1055,7 @@ impl<'p> Checker<'p> {
             rparams: &rparams,
             wanted: &[],
             settle: false,
+            ensures: false,
             perform: None,
             apart: &[],
             lockless: false,

@@ -404,13 +404,13 @@ pub struct FnRow {
     pub closes: bool,
 }
 
-/// Whether `e` is a `const` or a field path of one (`TABLE.xs`): a frozen value written out,
+/// The `const` that `e` is, or is a field path of (`TABLE.xs`): a frozen value written out,
 /// whose rest needs no drop (W-Const clause 1).
-fn const_path(e: &Expr) -> bool {
+fn const_path(e: &Expr) -> Option<&str> {
     match &e.kind {
-        ExprKind::Const(..) => true,
+        ExprKind::Const(c, _) => Some(c),
         ExprKind::Field(b, _) => const_path(b),
-        _ => false,
+        _ => None,
     }
 }
 
@@ -2542,7 +2542,7 @@ impl<'a> BodyLowerer<'a> {
         // Of a field of a temporary the whole temporary is bound, and the field is a place of
         // it: binding the projection would drop the rest of it at the `let`. A `const`'s rest
         // needs no drop (W-Const clause 1), so a field of one is bound itself (`&TABLE.xs`).
-        if !const_path(&e)
+        if const_path(&e).is_none()
             && let ExprKind::Field(base, field) = e.kind
         {
             let (base_ty, base_span) = (self.ity(base.id).clone(), base.span);

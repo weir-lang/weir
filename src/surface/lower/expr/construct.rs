@@ -666,7 +666,7 @@ impl BodyLowerer<'_> {
         let whole = state || !matches!(at.kind, ExprKind::Field(..) | ExprKind::Deref(..));
         let copies = tys.iter().all(|t| self.ity_is_copy(t));
         if sd.destr != Destr::Linear && (copies || !whole) {
-            let place = if self.is_local_place(&at) || const_path(&at) {
+            let place = if self.is_local_place(&at) || const_path(&at).is_some() {
                 at
             } else {
                 for g in &mut given {
@@ -1299,7 +1299,21 @@ impl BodyLowerer<'_> {
                 .with_regions(&region);
             let (cs, _) = lower_row(self.env, row, sc, &mut taken, RowSite::Closure);
             cap_binders = cs.iter().map(|c| c.binder).collect();
-            cs.iter().map(ICapParam::from_cap_param).collect()
+            let mut caps: Vec<ICapParam> = cs.iter().map(ICapParam::from_cap_param).collect();
+            // An atom that writes no bound has the one the expected type gives it: that of the
+            // type's atom of the same effect, the first of the first.
+            for (i, c) in cs
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.bound.span.is_none())
+            {
+                let before = cs[..i].iter().filter(|b| b.effect == c.effect).count();
+                let mut of = (exp_caps.iter().flatten()).filter(|e| e.effect == c.effect);
+                if let Some(e) = of.nth(before) {
+                    caps[i].bound.clone_from(&e.bound);
+                }
+            }
+            caps
         } else {
             exp_caps.unwrap_or_default()
         };
