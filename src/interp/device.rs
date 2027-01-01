@@ -834,6 +834,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             DeviceOp::Spawn => self.spawn(&args)?,
             DeviceOp::ChildPipe => self.child_pipe(&args)?,
             DeviceOp::SearchPath => self.search_path(loopback),
+            DeviceOp::Signals => self.signals(&args, loopback)?,
             DeviceOp::FindProgram => self.find_program(&args)?,
             DeviceOp::Kill => self.kill(&args)?,
             DeviceOp::Close => {
@@ -1040,6 +1041,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | Desc::HostChild(_)
             | Desc::HostPipe(_)
             | Desc::Search(_)
+            | Desc::Signals(_)
             | Desc::Closed => {}
         }
         Ok(())

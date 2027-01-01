@@ -412,7 +412,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 (ask.op, of),
                 (DeviceOp::Recv, Of::Pipe(0)) | (DeviceOp::Send, Of::Whole | Of::Pipe(1 | 2))
             ),
-            Some(Desc::HostChild(_)) => ask.op == DeviceOp::Send,
+            Some(Desc::HostChild(_) | Desc::Signals(_)) => ask.op == DeviceOp::Send,
             _ => false,
         };
         refused || polled != Some(0)
@@ -466,6 +466,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         match ask.fd.map(|f| &self.fds[f]) {
             Some(Desc::HostChild(c)) => to.extend(c.fds()),
             Some(Desc::HostPipe(p)) => to.push((p.fd(), events)),
+            Some(Desc::Signals(s)) => to.extend(s.host_fd().map(|fd| (fd, events))),
             _ => {}
         }
     }
@@ -479,11 +480,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// Whether `f` is a child's descriptor, which no fault of a network's takes.
+    /// Whether `f` is a child's descriptor or a signal descriptor, which no fault of a network's takes.
     pub(super) fn is_child(&self, f: usize) -> bool {
         matches!(
             self.fds[f],
-            Desc::Child(..) | Desc::HostChild(_) | Desc::HostPipe(_)
+            Desc::Child(..) | Desc::HostChild(_) | Desc::HostPipe(_) | Desc::Signals(_)
         )
     }
 
@@ -503,6 +504,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let (input, output) = match &self.fds[f] {
             Desc::HostPipe(c) => return Some(c.ready(mask)),
             Desc::HostChild(c) => (c.ready(), false),
+            Desc::Signals(s) => (s.is_ready(), false),
             _ => {
                 let now = self.device_clock[0];
                 let (p, of) = self.proc(f)?;
@@ -636,8 +638,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let Ok(sig @ 1..=64) = i64::try_from(bytes::int_arg(&args[1])?) else {
             return Ok(Err(EINVAL));
         };
-        if let Desc::HostChild(c) = &mut self.fds[f] {
-            return Ok(c.kill(sig).map(|()| Value::Unit));
+        match &mut self.fds[f] {
+            Desc::HostChild(c) => return Ok(c.kill(sig).map(|()| Value::Unit)),
+            Desc::Signals(s) => return Ok(s.kill(sig).map(|()| Value::Unit)),
+            _ => {}
         }
         Ok(match self.proc_mut(f) {
             Some((p, Of::Whole)) if p.ended(now).is_some() => Err(ESRCH),
@@ -665,6 +669,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 return Some(r);
             }
             Desc::HostPipe(c) => return Some(c.read(want)),
+            Desc::Signals(_) if want == 0 => return Some(Err(EINVAL)),
+            Desc::Signals(s) => return Some(Ok(s.take(want))),
             _ => {}
         }
         let (p, of) = self.proc_mut(f)?;
@@ -692,8 +698,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// Whether descriptor `f` is a child's, and sends `b` to it: how many bytes went.
     pub(super) fn child_send(&mut self, f: usize, b: &[u8]) -> Option<Result<usize, i64>> {
         let now = self.device_clock[0];
-        if let Desc::HostPipe(c) = &mut self.fds[f] {
-            return Some(c.write(b));
+        match &mut self.fds[f] {
+            Desc::HostPipe(c) => return Some(c.write(b)),
+            Desc::Signals(_) => return Some(Err(super::desc::ENOTSOCK)),
+            _ => {}
         }
         let (p, of) = self.proc_mut(f)?;
         Some(match of {

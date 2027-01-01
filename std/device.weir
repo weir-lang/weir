@@ -117,7 +117,7 @@ pub const SPAWN_GROUP: u8 = 1;
 /// A raw descriptor: a socket, a listener, an open file, a directory, a child process or its pipe,
 /// made only by an op's completion (`op_accept`, `op_listen`, `op_connect`, `op_bind`,
 /// `op_openat`, `op_cwd`, `op_preopen`, `op_spawn`, `op_child_pipe`, `op_search_path`,
-/// `op_find_program`).
+/// `op_find_program`, `op_signals`).
 ///
 /// `Fd` is `linear` and not `copy`: it is closed explicitly by `op_close`, which consumes it and
 /// answers the close's error, and a path that loses one is rejected rather than closing it behind
@@ -647,6 +647,21 @@ pub fn op_search_path() -> Result<Fd, Int>;
 #[builtin]
 pub fn op_find_program(path: &Fd, name: &[u8]) -> Result<Fd, Int>;
 
+/// Asks for the signals whose bits `set` has, `1 << 2` for number 2, `SIGINT`: `Ok` of a descriptor
+/// whose [`op_recv`] answers the numbers of those that came and nobody read, a byte each, the lowest
+/// first, and waits while there is none. One that came twice meanwhile is there once.
+///
+/// `EINVAL` for an empty set and for a bit other than `SIGHUP` 1, `SIGINT` 2, `SIGUSR1` 10,
+/// `SIGUSR2` 12, `SIGTERM` 15 and `SIGWINCH` 28, by Linux's numbers; `EBUSY` where another open
+/// descriptor has one of them; `ENOSYS` on a system other than Linux. [`op_kill`] of the descriptor
+/// sends this process one of the set, which on the simulated device is the only way one comes. Until
+/// its [`op_close`] each does nothing else, and then what it did before. One that the process was
+/// started ignoring stays ignored. A `SIGINT` or a `SIGTERM` that came and that no [`op_recv`] told
+/// of is sent again by the close, and ends the process. Runners: `sys_run`, `slot_submit` (R-Device
+/// clauses 9 and 17). `sigaction(2)`, tokio's `signal`.
+#[builtin]
+pub fn op_signals(set: Int) -> Result<Fd, Int>;
+
 /// Takes this side's end of the pipe that is child `c`'s input (`stream` 0), output (1) or errors
 /// (2): `Ok` of it once, or `Err(22)` (`EINVAL`) where there is none or it was taken.
 ///
@@ -661,7 +676,8 @@ pub fn op_child_pipe(c: &Fd, stream: Int) -> Result<Fd, Int>;
 /// The number is the system's, of Linux on the simulated device. It reaches this child or none: a
 /// child that ended keeps its number until its descriptor closes. Runners: `sys_run`,
 /// `slot_submit` (R-Device clause 9). `pidfd_send_signal(2)` or `kill(2)`, Rust's `Child::kill`
-/// for `SIGKILL`.
+/// for `SIGKILL`. Of a signal descriptor ([`op_signals`]) it is this process, and one of its set;
+/// one that the process was started ignoring is `Ok(())` too, and never comes.
 #[builtin]
 pub fn op_kill(c: &Fd, signal: Int) -> Result<Unit, Int>;
 

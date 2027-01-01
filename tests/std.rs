@@ -1542,8 +1542,9 @@ struct Timed {
 /// wait left parked (`tests/std/pool_timed_cancel.weir`, 111 and 211); a `stop()` under
 /// `net::Evented` cancels a task in a 10 s timed wait, whose timer never completes first
 /// (`tests/std/evented_timed_stop.weir`); a signal ends the child another thread waits for, or the
-/// child's own end was first (`tests/std/command_raced_signal.weir`).
-const TIMED_WAITS: [Timed; 5] = [
+/// child's own end was first (`tests/std/command_raced_signal.weir`); a wait for signals that another
+/// thread sends takes each once, the lowest there first (`tests/std/signal_raced.weir`).
+const TIMED_WAITS: [Timed; 6] = [
     Timed {
         path: "tests/std/pool_timed_race.weir",
         counted: false,
@@ -1572,6 +1573,11 @@ const TIMED_WAITS: [Timed; 5] = [
         path: "tests/std/command_raced_signal.weir",
         counted: false,
         want: &["value 1003", "value 271"],
+    },
+    Timed {
+        path: "tests/std/signal_raced.weir",
+        counted: false,
+        want: &["value 1502", "value 215"],
     },
 ];
 

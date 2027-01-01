@@ -144,6 +144,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("sched.weir", include_str!("../std/sched.weir")),
     ("set.weir", include_str!("../std/set.weir")),
     ("set.iface", include_str!("../std/set.iface")),
+    ("signal.weir", include_str!("../std/signal.weir")),
+    ("signal.iface", include_str!("../std/signal.iface")),
     ("sim.weir", include_str!("../std/sim.weir")),
     ("sim.iface", include_str!("../std/sim.iface")),
     ("simd.weir", include_str!("../std/simd.weir")),

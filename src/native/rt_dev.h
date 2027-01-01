@@ -60,6 +60,7 @@ enum {
   WEIR_DEV_KILL = 40,
   WEIR_DEV_SEARCH_PATH = 41,
   WEIR_DEV_FIND_PROGRAM = 42,
+  WEIR_DEV_SIGNALS = 43,
 };
 
 /* The metadata record STATAT and FSTAT write (systems.md §27.3): each field's name, byte offset
@@ -171,6 +172,8 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *   SEARCH_PATH         (none)                a descriptor of the directories PATH named
  *   FIND_PROGRAM        fd=search path, buf/len=name  the first program of that name there, open to
  *                                             be run alone; ENOENT, EACCES, EINVAL for a path
+ *   SIGNALS             x=set                 a signal descriptor: RECV answers the numbers of those
+ *                                             that came, KILL sends one; EINVAL, EBUSY
  *   REALTIME            (none)                CLOCK_REALTIME in ns, saturating (weir_dev_realtime;
  *                                             never submitted)
  *   STATAT              fd=dir, buf/len=path, buf2/len2=record, x=follow (1 the last link
@@ -305,7 +308,26 @@ static inline int weir_dev_file_op(int64_t op) {
          op == WEIR_DEV_SYMLINKAT || op == WEIR_DEV_LINKAT || op == WEIR_DEV_SET_SIZE ||
          op == WEIR_DEV_LOCK || op == WEIR_DEV_RESOLVE || op == WEIR_DEV_SPAWN ||
          op == WEIR_DEV_CHILD_PIPE || op == WEIR_DEV_KILL || op == WEIR_DEV_SEARCH_PATH ||
-         op == WEIR_DEV_FIND_PROGRAM;
+         op == WEIR_DEV_FIND_PROGRAM || op == WEIR_DEV_SIGNALS;
+}
+
+/* The signals SIGNALS may ask for, a bit each by Linux's numbers: HUP, INT, USR1, USR2, TERM and
+ * WINCH. */
+enum { WEIR_DEV_SIGNAL_LAST = 28 };
+#define WEIR_DEV_SIGNAL_ALL INT64_C(0x10009406)
+
+/* Whether `set` is one SIGNALS takes. */
+static inline int weir_dev_signal_set(int64_t set) { return set != 0 && (set & ~WEIR_DEV_SIGNAL_ALL) == 0; }
+
+/* Takes signals of `*came` into the `n` bytes at `b`, a byte each, the lowest number first: how many. */
+static inline int64_t weir_dev_signal_take(uint32_t *came, uint8_t *b, uint64_t n) {
+  int64_t k = 0;
+  for (int sig = 1; sig <= WEIR_DEV_SIGNAL_LAST && (uint64_t)k < n; sig++) {
+    if (!(*came >> sig & 1)) continue;
+    *came &= ~(UINT32_C(1) << sig);
+    b[k++] = (uint8_t)sig;
+  }
+  return k;
 }
 
 /* Which of a file op's buffers are paths, which a pool job copies (rt_dev.c `pool_post`): 1 for

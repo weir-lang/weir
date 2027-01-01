@@ -231,6 +231,8 @@ pub(super) enum Desc {
     HostPipe(child::host::HostPipe),
     /// `op_search_path`: what finds programs.
     Search(Programs),
+    /// `op_signals`: `op_recv` answers the numbers of the signals that came.
+    Signals(super::signals::Signals),
     Closed,
 }
 
@@ -1040,7 +1042,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         match (ask.op, ask.fd.map(|f| &self.fds[f])) {
             (
                 DeviceOp::Recv | DeviceOp::Send | DeviceOp::Poll,
-                Some(Desc::Child(..) | Desc::HostChild(_) | Desc::HostPipe(_)),
+                Some(Desc::Child(..) | Desc::HostChild(_) | Desc::HostPipe(_) | Desc::Signals(_)),
             ) => self.child_enabled(ask),
             (DeviceOp::Accept, Some(Desc::Listener(l))) => l.accepts(),
             (DeviceOp::Recv, Some(Desc::Conn(cn))) => cn.unread() > 0 || cn.at_eof(),
@@ -1100,7 +1102,11 @@ pub(super) fn polled(d: &Desc, mask: i64) -> i64 {
         Desc::Udp(_) => POLL_IN | POLL_OUT,
         Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => POLL_IN | POLL_OUT,
         // What `M::child_polled` answers.
-        Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => 0,
+        Desc::Child(..)
+        | Desc::Proc(_)
+        | Desc::HostChild(_)
+        | Desc::HostPipe(_)
+        | Desc::Signals(_) => 0,
         // At once: a poll of it is refused (`M::refuses`).
         Desc::Search(_) => POLL_IN | POLL_OUT,
     };

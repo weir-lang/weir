@@ -11135,6 +11135,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-par-branch-throw-outside** ❌ R-Par: a `par` branch throws through a handler installed outside the `par`
 
+**A-signals-sim** ✅ R-Device clause 17: `op_signals` answers a descriptor whose `op_recv` answers the numbers of the signals sent, each once however often it came, the lowest first and as many as the buffer holds, and waits to its deadline (`ETIMEDOUT`, 110) while there is none; `op_poll` says whether one is there. In the simulated world `op_kill` of the descriptor sends them. A set that is empty or has another signal is `EINVAL` (22), one with a signal that an open descriptor has `EBUSY` (16), until its close, which forgets what was not read
+
 **A-spawn-child-throw-caught-inside** ✅ R-spawn-child-throw-outside's fix: the task installs the `Throw` handler it throws through
 
 **R-spawn-child-throw-outside** ❌ R-Held: a task throws through a stateless `Throw` handler installed outside it

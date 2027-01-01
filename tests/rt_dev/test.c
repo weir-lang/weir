@@ -1211,6 +1211,81 @@ static int64_t child_recv(int way, int64_t c, void *b, size_t n, int64_t until) 
   return run_way(way, &o, &v) ? v : -v;
 }
 
+/* ---- signals ---- */
+
+static int64_t signals_of(int way, int64_t set, int64_t *fd) {
+  WeirDevOp o = op_of(WEIR_DEV_SIGNALS);
+  o.x = set;
+  return run_way(way, &o, fd) ? 0 : *fd;
+}
+
+static void *kill_later(void *arg) {
+  struct timespec ts = {.tv_nsec = 20 * 1000 * 1000};
+  nanosleep(&ts, NULL);
+  kill(getpid(), *(int *)arg);
+  return NULL;
+}
+
+/* A signal descriptor tells of what came, by number and once, wakes who waits, and gives each signal back
+ * what it did. */
+static void signal_checks(int way) {
+  const char *w = way_name[way];
+  const int64_t asked = 1 << SIGINT | 1 << SIGTERM | 1 << SIGWINCH;
+  struct sigaction was;
+  int64_t f = -1, g = -1, v = 0;
+  uint8_t b[4];
+  signal(SIGHUP, SIG_IGN);
+  int before = open_fds();
+  for (int round = 0; round < 3; round++) {
+    CHECK(signals_of(way, 0, &v) == EINVAL, "%s: no signal", w);
+    CHECK(signals_of(way, asked | 1 << SIGKILL, &v) == EINVAL, "%s: KILL", w);
+    CHECK(signals_of(way, asked, &f) == 0, "%s: signals: %ld", w, (long)f);
+    CHECK(signals_of(way, 1 << SIGTERM, &v) == EBUSY, "%s: TERM twice", w);
+    CHECK(signals_of(way, 1 << SIGHUP | 1 << SIGUSR1, &g) == 0, "%s: others: %ld", w, (long)g);
+    CHECK(child_recv(way, f, b, sizeof b, 0) == -ETIMEDOUT, "%s: none", w);
+    kill(getpid(), SIGWINCH);
+    kill(getpid(), SIGTERM);
+    kill(getpid(), SIGINT);
+    kill(getpid(), SIGINT);
+    CHECK(child_recv(way, g, b, sizeof b, 0) == -ETIMEDOUT, "%s: the other's", w);
+    CHECK(child_recv(way, f, b, 2, INT64_MAX) == 2 && b[0] == SIGINT && b[1] == SIGTERM, "%s: two: %d %d", w, b[0], b[1]);
+    CHECK(child_recv(way, f, b, sizeof b, INT64_MAX) == 1 && b[0] == SIGWINCH, "%s: the third", w);
+    CHECK(child_recv(way, f, b, sizeof b, 0) == -ETIMEDOUT, "%s: no more", w);
+    pthread_t t;
+    int sig = SIGTERM;
+    pthread_create(&t, NULL, kill_later, &sig);
+    CHECK(child_recv(way, f, b, sizeof b, INT64_MAX) == 1 && b[0] == SIGTERM, "%s: waited for", w);
+    pthread_join(t, NULL);
+    WeirDevOp k = op_of(WEIR_DEV_KILL);
+    k.fd = g;
+    k.x = SIGUSR1;
+    CHECK(run_way(way, &k, &v), "%s: kill: %ld", w, (long)v);
+    CHECK(child_recv(way, g, b, sizeof b, INT64_MAX) == 1 && b[0] == SIGUSR1, "%s: its own", w);
+    k.x = SIGHUP; /* ignored since the start */
+    CHECK(run_way(way, &k, &v), "%s: HUP: %ld", w, (long)v);
+    CHECK(child_recv(way, g, b, sizeof b, weir_dev_now() + 2000000) == -ETIMEDOUT, "%s: HUP comes", w);
+    k.x = SIGINT;
+    CHECK(!run_way(way, &k, &v) && v == EINVAL, "%s: the other's: %ld", w, (long)v);
+    WeirDevOp p = op_of(WEIR_DEV_POLL);
+    p.fd = f;
+    p.x = WEIR_DEV_POLLIN;
+    p.y = 0;
+    CHECK(!run_way(way, &p, &v) && v == ETIMEDOUT, "%s: poll of none: %ld", w, (long)v);
+    kill(getpid(), SIGINT);
+    p.y = INT64_MAX;
+    CHECK(run_way(way, &p, &v) && v == WEIR_DEV_POLLIN, "%s: poll: %ld", w, (long)v);
+    dev_close_fd(f);
+    dev_close_fd(g);
+    sigaction(SIGINT, NULL, &was);
+    CHECK(was.sa_handler == SIG_DFL, "%s: INT is not given back", w);
+    sigaction(SIGHUP, NULL, &was);
+    CHECK(was.sa_handler == SIG_IGN, "%s: HUP is not ignored", w);
+  }
+  /* The two eventfds stay for the next. */
+  CHECK(open_fds() <= before + 2, "%s: %d descriptors left", w, open_fds() - before);
+  signal(SIGHUP, SIG_DFL);
+}
+
 /* All the child writes, each output's bytes in its `out`, up to `cap`; how it ended, -1 for a
  * failure. */
 static int child_drain(int way, int64_t c, char out[2][64], size_t got[2]) {
@@ -1734,6 +1809,7 @@ int main(int argc, char **argv) {
   deadline_races(1);
 #ifdef __linux__
   for (int way = 0; way < WAYS; way++) child_checks(way);
+  for (int way = 0; way < WAYS; way++) signal_checks(way);
 #endif
 
   /* TIMEOUT: completes after the delay. */

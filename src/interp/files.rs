@@ -169,6 +169,12 @@ struct Split<'b> {
 }
 
 impl<'b> Split<'b> {
+    /// The path when it is one name: a lookup that follows no link finds it in its directory or
+    /// nowhere.
+    fn name(&self) -> Option<&'b [u8]> {
+        (self.lead.is_empty() && !self.slash && !dots(self.last)).then_some(self.last)
+    }
+
     /// Every component a walk takes, a trailing `/` as a last empty one (`fs_resolve`, `beneath`).
     fn walk(&self) -> Vec<&'b [u8]> {
         let mut all = self.lead.clone();
@@ -1394,7 +1400,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::Dir { .. } | Desc::HostDir(_) => Err(EISDIR),
             Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => Err(ESPIPE),
             Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => Err(ESPIPE),
-            Desc::Search(_) => Err(ESPIPE),
+            Desc::Search(_) | Desc::Signals(_) => Err(ESPIPE),
             Desc::Closed => return ill("a size of a closed descriptor"),
         };
         Ok(n.map(bytes::usize_val))
@@ -1636,7 +1642,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | Desc::Proc(_)
             | Desc::HostChild(_)
             | Desc::HostPipe(_)
-            | Desc::Search(_) => return Ok(Err(EINVAL)),
+            | Desc::Search(_)
+            | Desc::Signals(_) => return Ok(Err(EINVAL)),
         };
         let refused = (self.fds.iter().enumerate()).any(|(i, d)| {
             i != f

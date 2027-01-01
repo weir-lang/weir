@@ -451,6 +451,9 @@ named_enum! {
         SearchPath => "op_search_path",
         /// `op_find_program(path, name)`: the program `name` of a search path, to run alone.
         FindProgram => "op_find_program",
+        /// `op_signals(set)`: a descriptor of the signals whose bits `set` has, which `op_recv`
+        /// reads and `op_kill` sends (R-Device clause 17).
+        Signals => "op_signals",
         /// `op_shutdown(s, how)`: `shutdown(2)` of a connection, reading (0), writing (1) or both
         /// (2) (systems.md §27.7).
         Shutdown => "op_shutdown",
@@ -672,6 +675,7 @@ impl DeviceOp {
             DeviceOp::Kill => 40,
             DeviceOp::SearchPath => 41,
             DeviceOp::FindProgram => 42,
+            DeviceOp::Signals => 43,
         }
     }
 
@@ -695,7 +699,7 @@ impl DeviceOp {
             DeviceOp::Openat => &[P::FdRef, P::Buf, P::Int, P::Int],
             DeviceOp::Close => &[P::Fd],
             DeviceOp::Poll | DeviceOp::SetOption => &[P::FdRef, P::Int, P::Int],
-            DeviceOp::Timeout | DeviceOp::ParkTimeout => &[P::Int],
+            DeviceOp::Timeout | DeviceOp::ParkTimeout | DeviceOp::Signals => &[P::Int],
             DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Cwd | DeviceOp::SearchPath => &[],
             DeviceOp::Preopen => &[P::Buf],
             DeviceOp::Getrandom => &[P::BufMut],
@@ -774,6 +778,7 @@ impl DeviceOp {
             | DeviceOp::Kill
             | DeviceOp::SearchPath
             | DeviceOp::FindProgram
+            | DeviceOp::Signals
             | DeviceOp::Shutdown
             | DeviceOp::Sockname => DeviceKind::Prompt,
             DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Getrandom => DeviceKind::AtCall,
@@ -850,6 +855,7 @@ impl DeviceOp {
             | DeviceOp::ChildPipe
             | DeviceOp::SearchPath
             | DeviceOp::FindProgram
+            | DeviceOp::Signals
             | DeviceOp::Openat
             | DeviceOp::Cwd
             | DeviceOp::Preopen => result(Ty::Fd),

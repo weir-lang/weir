@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #if !defined(__APPLE__)
@@ -5510,7 +5511,7 @@ static int64_t pending_fd(const WeirPending *p) {
 // halves, up to its backlog, and `accept` pops the oldest. A file or directory descriptor names a
 // node of the simulated file tree below. An op's access happens at its completion: its reap, or
 // its `sys_run`.
-enum { DESC_CLOSED, DESC_LISTENER, DESC_CONN, DESC_UDP, DESC_FILE, DESC_DIR, DESC_CHILD, DESC_PIPE, DESC_SEARCH };
+enum { DESC_CLOSED, DESC_LISTENER, DESC_CONN, DESC_UDP, DESC_FILE, DESC_DIR, DESC_CHILD, DESC_PIPE, DESC_SEARCH, DESC_SIGNALS };
 
 // A byte buffer: a connection's inbox (drained from the front) or a file's bytes.
 typedef struct WeirBytes {
@@ -5549,6 +5550,7 @@ typedef struct WeirDesc {
     int64_t options[6];    // a socket's options by their numbers, kept and answered with no effect
     WeirBytes data;        // a connection's inbox
     int64_t node;          // a file's or directory's node of the simulated tree
+    uint32_t signals, came; // a signal descriptor's set, and those sent and not read, a bit each
     int read, write;       // the access a file was opened for
     int append;            // each write through it goes at the file's end
     int unsynced;          // its close brings nothing to the device (OPENAT's UNSYNCED)
@@ -7357,8 +7359,24 @@ static int sim_child_pipe(int64_t fd, int64_t stream, int64_t *v) {
     return 0;
 }
 
+// SIGNALS: none comes but by a KILL of the descriptor.
+static int sim_signals(int64_t set, int64_t *v) {
+    if (!weir_dev_signal_set(set)) return EINVAL;
+    for (int64_t i = 0; i < ndescs; i++) {
+        if (descs[i].kind == DESC_SIGNALS && (descs[i].signals & (uint32_t)set)) return EBUSY;
+    }
+    *v = desc_new(DESC_SIGNALS);
+    descs[*v - 3].signals = (uint32_t)set;
+    return 0;
+}
+
 static int sim_kill(int64_t fd, int64_t sig) {
-    const WeirDesc *d = desc_of(fd);
+    WeirDesc *d = desc_of(fd);
+    if (d->kind == DESC_SIGNALS) {
+        if (sig < 1 || sig > WEIR_DEV_SIGNAL_LAST || !(d->signals >> sig & 1)) return EINVAL;
+        d->came |= UINT32_C(1) << sig;
+        return 0;
+    }
     if (d->kind != DESC_CHILD || sig < 1 || sig > 64) return EINVAL;
     if (procs[d->proc].end <= sim_clock) return ESRCH;
     proc_signal(&procs[d->proc], sig);
@@ -7496,6 +7514,8 @@ static int64_t sim_polled(const WeirDesc *d, int64_t mask) {
               (ended ? WEIR_DEV_POLLHUP : 0) | (d->err ? WEIR_DEV_POLLERR : 0);
     } else if (d->kind == DESC_UDP) {
         has = WEIR_DEV_POLLOUT | (d->ngrams ? WEIR_DEV_POLLIN : 0);
+    } else if (d->kind == DESC_SIGNALS) {
+        has = d->came ? WEIR_DEV_POLLIN : 0;
     }
     return has & (mask | WEIR_DEV_POLL_UNASKED);
 }
@@ -7513,6 +7533,7 @@ uint8_t weir_rt_sim_enabled(const WeirPending *p) {
     case WEIR_DEV_RECV: {
         const WeirDesc *c = desc_open(pending_fd(p));
         if (c && (c->kind == DESC_CHILD || (c->kind == DESC_PIPE && c->stream != 0))) return child_comes(c, p->x) <= sim_clock;
+        if (c && c->kind == DESC_SIGNALS) return c->came || p->len == 0;
         return !c || c->kind != DESC_CONN || sim_receives(c);
     }
     case WEIR_DEV_RECV_FROM: {
@@ -7773,6 +7794,10 @@ static WeirCompletion device_complete(const WeirPending *p) {
             int err = sim_child_recv(c, (uint8_t *)p->b, (size_t)p->len, &v);
             return res_of(err, v);
         }
+        if (c->kind == DESC_SIGNALS) {
+            int64_t n = weir_dev_signal_take(&c->came, (uint8_t *)p->b, (uint64_t)p->len);
+            return n ? res_ok(n) : res_err(EINVAL);
+        }
         if (c->kind != DESC_CONN) return res_err(EINVAL);
         if (c->data.len == 0 && c->err) {
             int e = c->err;
@@ -7788,6 +7813,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
         WeirDesc *c = desc_of(pending_fd(p));
         if (c->kind == DESC_CHILD || c->kind == DESC_PIPE)
             return res_of(sim_child_send(c, (const uint8_t *)p->b, (size_t)p->len), p->len);
+        if (c->kind == DESC_SIGNALS) return res_err(ENOTSOCK);
         if (c->kind != DESC_CONN) return res_err(EINVAL);
         if (c->peer_closed || c->shut_write || c->reset) return res_err(EPIPE);
         WeirDesc *q = &descs[c->peer - 3];
@@ -7890,6 +7916,10 @@ static WeirCompletion device_complete(const WeirPending *p) {
     }
     case WEIR_DEV_SEARCH_PATH:
         return res_ok(desc_new(DESC_SEARCH));
+    case WEIR_DEV_SIGNALS: {
+        int err = sim_signals(p->x, &v);
+        return res_of(err, v);
+    }
     case WEIR_DEV_FIND_PROGRAM: {
         int err = sim_find_program(pending_fd(p), (const uint8_t *)p->b, (size_t)p->len, &v);
         return res_of(err, v);
@@ -10749,6 +10779,17 @@ void weir_rt_stdin_read(uint8_t *b, uint64_t cap, int8_t line, WeirResult *out) 
 // `WEIR_DEVICE=sim` or `--report`, whose answers are the interpreter's.
 uint8_t weir_rt_is_terminal(int8_t fd) {
     return dev_real && !report && isatty(fd);
+}
+
+// Its columns, or its `rows`, of the first of stdout, stderr and stdin that is one; 0 where none is.
+int64_t weir_rt_terminal_size(int8_t rows) {
+    static const int streams[] = {1, 2, 0};
+    if (!dev_real || report) return 0;
+    for (int i = 0; i < 3; i++) {
+        struct winsize w = {0};
+        if (ioctl(streams[i], TIOCGWINSZ, &w) == 0) return rows ? w.ws_row : w.ws_col;
+    }
+    return 0;
 }
 
 // The run ends `exit <code>` (W-Root clause 4): `main` returned `ExitCode { code }`, or the root's

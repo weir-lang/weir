@@ -6,168 +6,13 @@
 // before CLOSE does, so its number and its group's name no other process meanwhile. A cell of `CELLS`
 // says what a descriptor is: a child, or the end of a pipe CHILD_PIPE handed out, which RECV and SEND
 // read and write.
-//
-// A call of the kernel's answers as the kernel does: its value, or an errno below 0.
-use std::raw::{fn_addr, ptr_addr, slice_ptr};
+use std::raw::{fn_addr, ptr_addr};
 use rt::futex::{Futex, Word, lock, try_lock, unlock};
-use rt::linux::{CLOSE, CLOSE_RANGE, DIRECTORY, DUP3, EPOLL_CREATE, EPOLL_CTL, EXECVEAT, EXIT_GROUP, FACCESSAT2, FCHDIR, FCNTL, GETPGID, IOCTL, KILL, MEMFD_CREATE, MMAP, MUNMAP, NANOSLEEP, OPENAT, PIDFD_SEND_SIGNAL, PIPE2, PPOLL, PREAD, PWRITE, READ, SETPGID, SIGACTION, SIGPROCMASK, STATX, WAITID, WRITE};
+use rt::linux::{CLOSE_RANGE, DIRECTORY, DUP3, EPOLL_CREATE, EPOLL_CTL, EXECVEAT, EXIT_GROUP, FACCESSAT2, FCHDIR, FCNTL, GETPGID, IOCTL, KILL, MEMFD_CREATE, MMAP, MUNMAP, NANOSLEEP, OPENAT, PIDFD_SEND_SIGNAL, PIPE2, PPOLL, PREAD, PWRITE, READ, SETPGID, SIGACTION, SIGPROCMASK, STATX, WAITID, WRITE};
+use rt::kernel::{Kernel, at_of, call1, call3, call4, known, low, shut, whole, wide, words};
 use rt::op::{EAGAIN, EINTR, EINVAL, ENOSYS, EPERM, ETIMEDOUT, Op, RECV};
-use rt::paths::{syscall};
+use rt::signals;
 use rt::sys::{At, Heap, bytes_mut, halt, out_of_memory, zero};
-
-pub effect Kernel {
-    fn call(n: i64, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64;
-    // The same with `w` for the first of what it is given, the second, the third or the fourth: as long
-    // as the longest that the kernel reads or writes, C's `siginfo_t`.
-    fn first(n: i64, w: &mut [u64; 16], b: usize, c: usize, d: usize) -> i64;
-    fn second(n: i64, a: usize, w: &mut [u64; 16], c: usize, d: usize) -> i64;
-    fn third(n: i64, a: usize, b: usize, w: &mut [u64; 16], d: usize, e: usize) -> i64;
-    fn fourth(n: i64, a: usize, b: usize, c: usize, w: &mut [u64; 16]) -> i64;
-    // Starts a process in this one's memory, whose thread waits until it runs its program or ends: it
-    // runs the C function at `run` with `with_` on the stack that ends at `stack`. Its number, and its
-    // descriptor at `to`.
-    fn start(stack: usize, to: usize, run: usize, with_: usize) -> i64;
-}
-
-extern "C" fn c_call(
-    run: Ptr<u8> in foreign,
-    n: i64,
-    a: usize,
-    b: usize,
-    c: usize,
-    d: usize,
-    e: usize,
-    f: usize,
-) -> i64 with {block} link *run;
-
-extern "C" fn c_first(
-    run: Ptr<u8> in foreign,
-    n: i64,
-    w: &mut [u64; 16],
-    b: usize,
-    c: usize,
-    d: usize,
-) -> i64 with {block} link *run;
-
-extern "C" fn c_second(
-    run: Ptr<u8> in foreign,
-    n: i64,
-    a: usize,
-    w: &mut [u64; 16],
-    c: usize,
-    d: usize,
-) -> i64 with {block} link *run;
-
-extern "C" fn c_third(
-    run: Ptr<u8> in foreign,
-    n: i64,
-    a: usize,
-    b: usize,
-    w: &mut [u64; 16],
-    d: usize,
-    e: usize,
-) -> i64 with {block} link *run;
-
-extern "C" fn c_fourth(
-    run: Ptr<u8> in foreign,
-    n: i64,
-    a: usize,
-    b: usize,
-    c: usize,
-    w: &mut [u64; 16],
-) -> i64 with {block} link *run;
-
-extern "C" fn c_start(
-    stack: usize,
-    to: usize,
-    run: usize,
-    with_: usize,
-) -> i64 with {block} link "rt_process_start";
-
-// What C's `syscall` answered, its errno in the place of -1.
-fn answered(r: i64) -> i64 {
-    if r != -1 { return r };
-    let why: At<i32> = At(errno_at());
-    0 -% i64::from(*why.get())
-}
-
-extern "C" fn errno_at() -> usize link "__errno_location" {
-    0
-}
-
-handler CKernel: link shared for Kernel {
-    fn call(n, a, b, c, d, e, f) {
-        answered(c_call(syscall(), n, a, b, c, d, e, f))
-    }
-    fn first(n, w, b, c, d) {
-        answered(c_first(syscall(), n, w, b, c, d))
-    }
-    fn second(n, a, w, c, d) {
-        answered(c_second(syscall(), n, a, w, c, d))
-    }
-    fn third(n, a, b, w, d, e) {
-        answered(c_third(syscall(), n, a, b, w, d, e))
-    }
-    fn fourth(n, a, b, c, w) {
-        answered(c_fourth(syscall(), n, a, b, c, w))
-    }
-    fn start(stack, to, run, with_) {
-        c_start(stack, to, run, with_)
-    }
-}
-
-fn call1(n: i64, a: usize) -> i64 with Kernel {
-    call(n, a, 0, 0, 0, 0, 0)
-}
-
-fn call3(n: i64, a: usize, b: usize, c: usize) -> i64 with Kernel {
-    call(n, a, b, c, 0, 0, 0)
-}
-
-fn call4(n: i64, a: usize, b: usize, c: usize, d: usize) -> i64 with Kernel {
-    call(n, a, b, c, d, 0, 0)
-}
-
-// The value of what the kernel answered, or its errno.
-fn known(r: i64) -> Result<i64, i32> {
-    if r < 0 { Err((0 -% r).wrap()) } else { Ok(r) }
-}
-
-// The same of a call that a signal may cut short.
-fn whole<F: Fn() -> i64>(call: F) -> i64 with F::E {
-    loop {
-        let r = call();
-        if r != 0 -% i64::from(EINTR) { return r }
-    }
-}
-
-// A number of 32 bits as the kernel takes one, its sign kept.
-fn wide(n: i32) -> usize {
-    i64::from(n).wrap()
-}
-
-fn shut(fd: i32) with Kernel {
-    if 0 <= fd {
-        call1(CLOSE, wide(fd));
-    }
-}
-
-// [u64; 16] that start with `a` and `b`.
-fn words(a: u64, b: u64) -> [u64; 16] {
-    let w = [0u64; 16];
-    w[0] = a;
-    w[1] = b;
-    w
-}
-
-// The number of 32 bits at the start of a word.
-fn low(w: u64) -> i32 {
-    w.wrap()
-}
-
-fn at_of<T>(b: &[T]) -> usize {
-    ptr_addr(slice_ptr(b))
-}
 
 // ── Which descriptors are children ──
 
@@ -198,7 +43,7 @@ struct Process: forget copy {
 }
 
 // A cell for each descriptor, in chunks made as one of theirs is asked for: the address of its `Child`,
-// `END`, `SEARCH`, `PROGRAM`, or 0.
+// `END`, `SEARCH`, `PROGRAM`, `SIGNALS`, or 0.
 const CHUNK: usize = 4096;
 
 const CHUNK_SIZE: usize = 4096 * 8;
@@ -212,6 +57,9 @@ const SEARCH: usize = 2;
 
 // The cell of a program one found, open to be run alone.
 const PROGRAM: usize = 3;
+
+// The cell of a signal descriptor (rt::signals).
+const SIGNALS: usize = 4;
 
 static CELLS: [Atomic<usize>; 65536];
 
@@ -765,6 +613,17 @@ fn listed(prog: i32, cwd: i32, b: &[u8], t: &Texts) -> Result<i64, i32> with
     Ok(i64::from(c.epoll))
 }
 
+// ── SIGNALS ──
+
+// A descriptor of the signals of the set `asked`.
+pub fn open_signals(asked: i64) -> Result<i64, i32> with Futex, Heap, Kernel {
+    let fd = signals::open(asked)?;
+    lock(every());
+    note(fd, SIGNALS);
+    unlock(every());
+    Ok(i64::from(fd))
+}
+
 // ── SEARCH_PATH, FIND_PROGRAM ──
 //
 // The directories are opened for their names alone (`O_PATH`), and a program for its execution, so
@@ -982,6 +841,11 @@ export "C" fn weir_dev_child_io(op: &Op) -> i64 with Futex, Kernel {
     let fd = op.descriptor();
     match what(fd) {
         0 | SEARCH | PROGRAM => ENOTSOCK,
+        SIGNALS => if op.code == RECV {
+            signals::next(fd, bytes_mut(op.buf, op.len))
+        } else {
+            ENOTSOCK
+        },
         END => {
             let n = if op.code == RECV { READ } else { WRITE };
             whole(|| call3(n, wide(fd), op.buf, op.len))
@@ -1008,7 +872,8 @@ export "C" fn weir_dev_child_io(op: &Op) -> i64 with Futex, Kernel {
 // no record.
 export "C" fn weir_dev_child_ready(fd: i32) -> i32 with Futex, Kernel {
     let at = what(fd);
-    if at <= PROGRAM { return 1 };
+    if at == SIGNALS { return if signals::is_ready(fd) { 1 } else { 0 } };
+    if at < SIGNALS { return 1 };
     let c = At::<Child>(at).get();
     lock(Word::new(at));
     // C's `pollfd` of each output's pipe and of its end.
@@ -1042,7 +907,7 @@ fn asked(fd: i32) -> u64 {
 pub fn pipe(fd: i32, i: i64) -> Result<i64, i32> with Futex, Heap, Kernel {
     let at = what(fd);
     let i: usize = i.wrap();
-    if at <= PROGRAM || 3 <= i { return Err(EINVAL) };
+    if at <= SIGNALS || 3 <= i { return Err(EINVAL) };
     let c = At::<Child>(at).get();
     lock(Word::new(at));
     let p = replace(&mut c.pipes[i], -1);
@@ -1061,7 +926,8 @@ const ESRCH: i32 = 3;
 
 pub fn kill(fd: i32, signal: i64) -> Result<i64, i32> with Futex, Kernel {
     let at = what(fd);
-    if at <= PROGRAM || !(1 <= signal <= 64) { return Err(EINVAL) };
+    if at == SIGNALS { return signals::send(fd, signal) };
+    if at < SIGNALS || !(1 <= signal <= 64) { return Err(EINVAL) };
     let c = At::<Child>(at).get();
     lock(Word::new(at));
     let r = if c.has_ended() { Err(ESRCH) } else { known(c.process.kill(signal.wrap())) };
@@ -1073,10 +939,11 @@ pub fn kill(fd: i32, signal: i64) -> Result<i64, i32> with Futex, Kernel {
 pub fn closing(fd: i32) with Futex, Heap, Kernel {
     let at = what(fd);
     if at == 0 { return };
+    if at == SIGNALS { signals::closing(fd) };
     let r = 0i64;
     lock(every());
     note(fd, 0);
-    if PROGRAM < at {
+    if SIGNALS < at {
         // Killed while a halt still finds it.
         r = At::<Child>(at).get().process.kill(SIGKILL);
         let (next, back) = (At::<Child>(at).get().next, At::<Child>(at).get().back);
@@ -1085,7 +952,7 @@ pub fn closing(fd: i32) with Futex, Heap, Kernel {
     };
     sweep();
     unlock(every());
-    if at <= PROGRAM { return };
+    if at <= SIGNALS { return };
     let c = At::<Child>(at).get();
     c.process.gone(r);
     for p in &c.pipes { shut(*p) };

@@ -2297,6 +2297,8 @@ static Child g_child_end;
 static Child g_search_path;
 /* The cell of a program one found, open to be run alone. */
 static Child g_search_program;
+/* The cell of a signal descriptor. */
+static Child g_signals;
 
 enum { CHILD_CHUNK = 4096, CHILD_CHUNKS = 1 << 16 };
 static Child **g_child_of[CHILD_CHUNKS];
@@ -2336,6 +2338,11 @@ static int child_opaque(int fd) {
 int weir_dev_child(int fd) {
   const Child *c = child_at(fd);
   return !c ? CHILD_NONE : c == &g_child_end ? CHILD_END : CHILD_PROCESS;
+}
+
+/* Whether `c` is a cell of what is no process. */
+static int child_marked(const Child *c) {
+  return c == &g_child_end || c == &g_search_path || c == &g_search_program || c == &g_signals;
 }
 
 /* Under `g_child_lock`. */
@@ -2709,10 +2716,162 @@ static int64_t child_next(Child *c, uint8_t *b, size_t n, int64_t until) {
   return r ? r : -EAGAIN;
 }
 
+/* ---- signals (systems.md §28.3) ----
+ *
+ * SIGNALS answers a copy of a wake descriptor, which the handler makes readable once it has marked its
+ * signal as come; a RECV of it takes the marks. The handler finds the wake descriptor by its signal, and
+ * may still be at it on another thread while the signal descriptor is closed, so a wake descriptor is
+ * never closed: it goes to the next SIGNALS, for which a late post is a wake for nothing. Which of the
+ * two a signal has changes under `g_signal_lock`. */
+typedef struct {
+  int wake; /* its holder's wake descriptor + 1, 0 for none (atomic) */
+  int fd;   /* its holder, the signal descriptor + 1, 0 for none (atomic) */
+  struct sigaction was;
+} Signal;
+
+/* Those that ask a process to end: one its holder never told of is sent again as the holder closes. */
+#define SIGNAL_ENDS (UINT32_C(1) << SIGINT | UINT32_C(1) << SIGTERM)
+
+static Signal g_signal[WEIR_DEV_SIGNAL_LAST + 1];
+/* Those that came and nobody read, a bit each (atomic), and those their holder told of (atomic). */
+static uint32_t g_signal_came;
+static uint32_t g_signal_told;
+static pthread_mutex_t g_signal_lock = PTHREAD_MUTEX_INITIALIZER;
+/* The wake descriptors no signal has, at most one for each signal. */
+static int g_signal_spare[WEIR_DEV_SIGNAL_LAST];
+static int g_signal_spares;
+
+/* Sends `sig`, which came and has no holder any more, to what it does without one, where it asks for an
+ * end nobody was told of. Either the handler or the close comes here first, and takes the mark. */
+static void signal_passed_on(int sig) {
+  uint32_t bit = UINT32_C(1) << sig;
+  uint32_t came = __atomic_fetch_and(&g_signal_came, ~bit, __ATOMIC_SEQ_CST) & bit;
+  if (came & SIGNAL_ENDS & ~__atomic_load_n(&g_signal_told, __ATOMIC_ACQUIRE)) kill(getpid(), sig);
+}
+
+static void signal_came(int sig) {
+  int err = errno;
+  __atomic_or_fetch(&g_signal_came, UINT32_C(1) << sig, __ATOMIC_SEQ_CST);
+  /* The mark, then the holder; the close takes the holder away, then looks at the mark. */
+  int wake = __atomic_load_n(&g_signal[sig].wake, __ATOMIC_SEQ_CST);
+  if (wake) wake_post(wake - 1);
+  else signal_passed_on(sig);
+  errno = err;
+}
+
+/* The signals that `fd` has, a bit each. */
+static uint32_t signals_of(int fd) {
+  uint32_t set = 0;
+  for (int sig = 1; sig <= WEIR_DEV_SIGNAL_LAST; sig++) {
+    if (__atomic_load_n(&g_signal[sig].fd, __ATOMIC_ACQUIRE) == fd + 1) set |= UINT32_C(1) << sig;
+  }
+  return set;
+}
+
+/* SIGNALS. */
+static int signals_open(int64_t set, int64_t *val) {
+  if (!weir_dev_signal_set(set)) return EINVAL;
+  int err = 0, wake = -1, fd = -1;
+  pthread_mutex_lock(&g_signal_lock);
+  for (int sig = 1; sig <= WEIR_DEV_SIGNAL_LAST; sig++) {
+    if ((set >> sig & 1) && g_signal[sig].fd) err = EBUSY;
+  }
+  if (!err) {
+    wake = g_signal_spares ? g_signal_spare[--g_signal_spares] : wake_make();
+    if (wake < 0) err = -wake;
+    else if ((fd = fcntl(wake, F_DUPFD_CLOEXEC, 0)) < 0) err = errno;
+    if (err && wake >= 0) g_signal_spare[g_signal_spares++] = wake;
+  }
+  if (!err) {
+    pthread_mutex_lock(&g_child_lock);
+    child_set(fd, &g_signals);
+    pthread_mutex_unlock(&g_child_lock);
+    /* What came before the last holder's close is not this one's. */
+    __atomic_and_fetch(&g_signal_came, ~(uint32_t)set, __ATOMIC_ACQ_REL);
+    __atomic_and_fetch(&g_signal_told, ~(uint32_t)set, __ATOMIC_ACQ_REL);
+    sigset_t open;
+    sigemptyset(&open);
+    for (int sig = 1; sig <= WEIR_DEV_SIGNAL_LAST; sig++) {
+      if (!(set >> sig & 1)) continue;
+      __atomic_store_n(&g_signal[sig].wake, wake + 1, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_signal[sig].fd, fd + 1, __ATOMIC_RELEASE);
+      sigaddset(&open, sig);
+      sigaction(sig, NULL, &g_signal[sig].was);
+      if (g_signal[sig].was.sa_handler == SIG_IGN) continue;
+      struct sigaction sa;
+      memset(&sa, 0, sizeof sa);
+      sa.sa_handler = signal_came;
+      sa.sa_flags = SA_RESTART | SA_ONSTACK;
+      sigemptyset(&sa.sa_mask);
+      sigaction(sig, &sa, NULL);
+    }
+    /* A signal the process was started with held back would come to no thread. */
+    pthread_sigmask(SIG_UNBLOCK, &open, NULL);
+    *val = fd;
+  }
+  pthread_mutex_unlock(&g_signal_lock);
+  return err;
+}
+
+/* RECV of signal descriptor `fd`: how many signals it wrote, or -EAGAIN. */
+static int64_t signals_next(int fd, uint8_t *b, size_t n) {
+  if (n == 0) return -EINVAL;
+  uint32_t set = signals_of(fd);
+  wake_drain(fd);
+  uint32_t there = __atomic_fetch_and(&g_signal_came, ~set, __ATOMIC_ACQ_REL) & set, came = there;
+  int64_t k = weir_dev_signal_take(&came, b, n);
+  __atomic_or_fetch(&g_signal_told, there & ~came, __ATOMIC_ACQ_REL);
+  if (came) {
+    __atomic_or_fetch(&g_signal_came, came, __ATOMIC_ACQ_REL);
+    wake_post(fd);
+  }
+  return k ? k : -EAGAIN;
+}
+
+/* Whether a RECV of signal descriptor `fd`, found ready to read, would be answered. A late post would
+ * keep it ready for nothing. */
+static int signals_ready(int fd) {
+  uint32_t set = signals_of(fd);
+  if (__atomic_load_n(&g_signal_came, __ATOMIC_ACQUIRE) & set) return 1;
+  wake_drain(fd);
+  if (!(__atomic_load_n(&g_signal_came, __ATOMIC_ACQUIRE) & set)) return 0;
+  wake_post(fd);
+  return 1;
+}
+
+/* KILL of signal descriptor `fd`: to this process, which may be ignoring it. */
+static int signals_kill(int fd, int64_t sig) {
+  if (sig < 1 || sig > WEIR_DEV_SIGNAL_LAST || !(signals_of(fd) >> sig & 1)) return EINVAL;
+  return kill(getpid(), (int)sig) < 0 ? errno : 0;
+}
+
+/* Before the close of signal descriptor `fd`: each signal does again what it did. One still on its way,
+ * by a KILL of the program's own say, does nothing, unless it asks for an end that was never told of:
+ * that one is not to be lost. */
+static void signals_close(int fd) {
+  uint32_t set = signals_of(fd);
+  int wake = -1;
+  pthread_mutex_lock(&g_signal_lock);
+  for (int sig = 1; sig <= WEIR_DEV_SIGNAL_LAST; sig++) {
+    if (!(set >> sig & 1)) continue;
+    uint32_t told = __atomic_load_n(&g_signal_told, __ATOMIC_ACQUIRE);
+    /* What is pending goes as the signal is ignored. */
+    if (!(SIGNAL_ENDS & ~told & UINT32_C(1) << sig)) signal(sig, SIG_IGN);
+    sigaction(sig, &g_signal[sig].was, NULL);
+    wake = g_signal[sig].wake - 1;
+    __atomic_store_n(&g_signal[sig].wake, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_signal[sig].fd, 0, __ATOMIC_RELEASE);
+    signal_passed_on(sig);
+  }
+  if (wake >= 0) g_signal_spare[g_signal_spares++] = wake;
+  pthread_mutex_unlock(&g_signal_lock);
+}
+
 int64_t weir_dev_child_io(const WeirDevOp *op) {
   int fd = (int)op->fd;
   Child *c = child_at(fd);
   if (!c || (c != &g_child_end && op->op != WEIR_DEV_RECV)) return -ENOTSOCK;
+  if (c == &g_signals) return signals_next(fd, op->buf, (size_t)op->len);
   if (c != &g_child_end) return child_next(c, op->buf, (size_t)op->len, op->x);
   ssize_t n;
   do {
@@ -2724,6 +2883,7 @@ int64_t weir_dev_child_io(const WeirDevOp *op) {
 int weir_dev_child_ready(int fd) {
   Child *c = child_at(fd);
   if (!c || c == &g_child_end) return 1;
+  if (c == &g_signals) return signals_ready(fd);
   pthread_mutex_lock(&c->lock);
   struct pollfd p[3] = {{c->pipe[1], POLLIN, 0}, {c->pipe[2], POLLIN, 0}, {c->pidfd, POLLIN, 0}};
   poll(p, 3, 0);
@@ -2740,7 +2900,7 @@ int weir_dev_child_ready(int fd) {
 
 static int child_pipe(int fd, int64_t stream, int64_t *val) {
   Child *c = child_at(fd);
-  if (!c || c == &g_child_end || stream < 0 || stream > 2) return EINVAL;
+  if (!c || child_marked(c) || stream < 0 || stream > 2) return EINVAL;
   pthread_mutex_lock(&c->lock);
   int p = c->pipe[stream];
   if (p >= 0) {
@@ -2846,6 +3006,7 @@ static int find_program(int fd, const char *name, size_t n, int64_t *val) {
 
 static int child_kill(int fd, int64_t sig) {
   Child *c = child_at(fd);
+  if (c == &g_signals) return signals_kill(fd, sig);
   if (!c || c == &g_child_end || sig < 1 || sig > 64) return EINVAL;
   pthread_mutex_lock(&c->lock);
   int r = child_ended(c) ? ESRCH : child_signal(c, (int)sig);
@@ -2857,10 +3018,11 @@ static int child_kill(int fd, int64_t sig) {
 static void child_close(int fd) {
   Child *c = cell_at(fd);
   if (!c) return;
+  if (c == &g_signals) signals_close(fd);
   int err = 0;
   pthread_mutex_lock(&g_child_lock);
   child_set(fd, NULL);
-  int marked = c == &g_child_end || c == &g_search_path || c == &g_search_program;
+  int marked = child_marked(c);
   if (!marked) {
     /* Killed while a halt still finds it. */
     err = child_signal(c, SIGKILL);
@@ -2921,6 +3083,10 @@ static int child_opaque(int fd) {
 static int search_path(int64_t *val) {
   (void)val;
   return ENOSYS;
+}
+static int signals_open(int64_t set, int64_t *val) {
+  (void)val;
+  return weir_dev_signal_set(set) ? ENOSYS : EINVAL;
 }
 static int find_program(int fd, const char *name, size_t n, int64_t *val) {
   (void)fd, (void)name, (void)n, (void)val;
@@ -3074,11 +3240,24 @@ static int fs_stat(int fd, uint8_t *b, uint64_t cap) {
 
 /* STATAT: `path` opened beneath `dir` as an O_PATH descriptor, its last link followed unless
  * `follow` is 0 (O_PATH | O_NOFOLLOW opens a link itself, and a trailing slash follows it as
- * the interpreter's walk does), then its record; `statx` alone has no RESOLVE_BENEATH. */
+ * the interpreter's walk does), then its record; `statx` has no RESOLVE_BENEATH. One name needs
+ * none unless it is a link to follow: a lookup that follows nothing finds it in `dir` or nowhere,
+ * whatever others rename meanwhile, so one `statx` answers it. A link is then looked up anew, and
+ * the answer is what the name is by then. */
 static int fs_statat(int dir, char *s, size_t n, int64_t follow, uint8_t *b, uint64_t cap) {
   FsPath p;
   int err = fs_split(&p, s, n);
   if (err) return err;
+  if (fs_one_name(&p)) {
+    struct statx st;
+    int how = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_AS_STAT;
+    if (statx(dir, s, how, STATX_BASIC_STATS | STATX_BTIME, &st) < 0) return errno;
+    if (!follow || !S_ISLNK(st.stx_mode)) {
+      if (cap < WEIR_DEV_STAT_LEN) return ERANGE;
+      fs_record(b, &st);
+      return 0;
+    }
+  }
   int fd = fs_beneath(dir, s, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW), 0);
   if (fd < 0) return errno;
   err = fs_stat(fd, b, cap);
@@ -3089,18 +3268,20 @@ static int fs_statat(int dir, char *s, size_t n, int64_t follow, uint8_t *b, uin
 /* READLINKAT: `path` opened beneath `dir` as an O_PATH | O_NOFOLLOW descriptor (a trailing `/`
  * follows its last link, and a `..` above `dir` is EXDEV, as everywhere), then read with an empty
  * name, which answers ENOENT for anything but a link: EINVAL then, readlink(2)'s for a non-link.
+ * One name is read from `dir` itself, as STATAT's is.
  * ERANGE when the target does not fit with a byte to spare (readlink(2) truncates silently, and
  * refuses a buffer of 0 bytes with EINVAL, so a link is read into one byte then). */
 static int fs_readlink(int dir, char *s, size_t n, uint8_t *b, uint64_t cap, int64_t *val) {
   FsPath p;
   int err = fs_split(&p, s, n);
   if (err) return err;
-  int fd = fs_beneath(dir, s, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+  int name = fs_one_name(&p);
+  int fd = name ? dir : fs_beneath(dir, s, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
   if (fd < 0) return errno;
   char one;
-  ssize_t r = readlinkat(fd, "", cap ? (char *)b : &one, cap ? (size_t)cap : 1);
-  err = r >= 0 ? ((uint64_t)r >= cap ? ERANGE : 0) : errno == ENOENT ? EINVAL : errno;
-  close(fd);
+  ssize_t r = readlinkat(fd, name ? s : "", cap ? (char *)b : &one, cap ? (size_t)cap : 1);
+  err = r >= 0 ? ((uint64_t)r >= cap ? ERANGE : 0) : !name && errno == ENOENT ? EINVAL : errno;
+  if (!name) close(fd);
   if (!err) *val = r;
   return err;
 }
@@ -3343,6 +3524,9 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
     break;
   case WEIR_DEV_FIND_PROGRAM:
     err = find_program(fd, (const char *)op->buf, (size_t)op->len, val);
+    break;
+  case WEIR_DEV_SIGNALS:
+    err = signals_open(op->x, val);
     break;
   case WEIR_DEV_LIST:
     err = fs_list(fd, (uint8_t *)op->buf, op->len, (uint64_t)op->x, val);

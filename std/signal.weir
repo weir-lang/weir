@@ -1,0 +1,402 @@
+//! Signals: the Ctrl-C, the request to end, the closed or resized terminal that the world sends to
+//! this program. [`signals`] asks for some of them, and from then on they are values that a task
+//! waits for by [`Signals::next`], as it waits for a socket; those nobody asks for do what they
+//! always did, so Ctrl-C ends the program.
+//!
+//! A tool that a Ctrl-C ends, which leaves nothing half made behind. One task works, another waits for
+//! the signal, and [`std::task::race`] takes whichever is first; a third here is who presses the keys:
+//!
+//! ```weir
+//! use std::error::{ErrorKind};
+//! use std::fs::{Dir, Fs, cwd};
+//! use std::net::{Evented, Net};
+//! use std::signal::{InTasks, Signals, signals};
+//! use std::string::{println};
+//! use std::task::{Join, Scope, race};
+//!
+//! // Parts in a directory of their own, then the one file.
+//! fn make(d: &Dir) -> Result<Unit, ErrorKind> with Fs {
+//!     d.mkdir(b"tmp")?;
+//!     for part in [b"tmp/a", b"tmp/b"] { d.write_all(part, b"part")? };
+//!     d.write_all(b"tmp/out", b"whole")?;
+//!     d.rename(b"tmp/out", b"out")
+//! }
+//!
+//! // The status to end with.
+//! fn tool(d: &Dir, s: &Signals) -> u8 with Alloc, Lock, Net, Panic {
+//!     let ends: [Join<u8>; 2] = [Join::new(), Join::new()];
+//!     let status = {
+//!         with Scope(open());
+//!         fork(|| ends[0].set(if make(d).is_ok() { 0 } else { 1 }));
+//!         fork(|| {
+//!             with InTasks;
+//!             if let Ok(kind) = s.next(None) { ends[1].set(kind.exit_status()) }
+//!         });
+//!         race(&ends[..]).expect("one of two").1
+//!     };
+//!     // `s` is still there, so no second Ctrl-C cuts this short.
+//!     for name in [b"tmp/a", b"tmp/b", b"tmp/out", b"tmp"] {
+//!         let _ = d.remove(name);
+//!     };
+//!     status
+//! }
+//!
+//! fn main() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
+//!     with Evented(slots(), 2, atomic(false));
+//!     let (d, s) = (cwd().expect("a directory"), signals(&[Interrupt, Terminate]).expect("signals"));
+//!     s.raise(Interrupt).expect("one of them");
+//!     let status = tool(&d, &s);
+//!     println(f"{status}, left behind: {d.try_exists(b"tmp") == Ok(true)}")
+//! }
+//!
+//! //> 130, left behind: false
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! A server that is asked to end takes no client any more and gives those it has a moment to finish.
+//! Each client has a permit of a [`std::sync::Semaphore`], so all have gone once every permit is
+//! back:
+//!
+//! ```weir
+//! use std::ip::{SocketAddr};
+//! use std::net::{Evented, Listener, Net, Socket};
+//! use std::signal::{InTasks, Signals, signals};
+//! use std::string::{println};
+//! use std::sync::{Semaphore};
+//! use std::task::{Join, Scope, race_within};
+//! use std::time::{Duration};
+//!
+//! const MOST: usize = 8;
+//!
+//! // Answers a client until it goes.
+//! fn attend(c: &Socket) with Net {
+//!     let b = [0u8; 64];
+//!     while let Ok(1..) = c.recv(&mut b, None) { if c.send_all(b"there\n", None).is_err() { return } }
+//! }
+//!
+//! // Takes clients until a signal comes, then nobody any more, and gives those there `rest` to end:
+//! // whether they did.
+//! fn serve(l: Listener, s: &Signals, rest: Duration) -> Bool with Alloc, Lock, Net {
+//!     let room = Semaphore::new(MOST);
+//!     let gone: [Join<Unit>; 1] = [Join::new()];
+//!     with clients = Scope(open());
+//!     {
+//!         with Scope(open());
+//!         fork(
+//!             || while let Ok(c) = l.accept(None) {
+//!                 room.acquire();
+//!                 clients.fork(move(c) || {
+//!                     attend(&c);
+//!                     destroy c;
+//!                     room.release()
+//!                 })
+//!             },
+//!         );
+//!         fork(|| {
+//!             with InTasks;
+//!             let _ = s.next(None);
+//!             cancel_scope()
+//!         });
+//!     };
+//!     destroy l;
+//!     // All of the room is free again: each client went.
+//!     clients.fork(|| {
+//!         for _ in 0..MOST { room.acquire() };
+//!         gone[0].set(())
+//!     });
+//!     race_within(rest, &gone[..]).is_some()
+//! }
+//!
+//! fn main() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
+//!     with Evented(slots(), 2, atomic(false));
+//!     let s = signals(&[Interrupt, Terminate]).expect("signals");
+//!     let l = Listener::bind(SocketAddr::loopback(0), 16).expect("a port");
+//!     let addr = l.local_addr().expect("an address");
+//!     with Scope(open());
+//!     // A client that is served and stays, as the server is asked to end.
+//!     fork(|| {
+//!         let c = Socket::connect(addr, None).expect("a client");
+//!         let b = [0u8; 64];
+//!         c.send_all(b"hello", None).expect("sent");
+//!         println(f"answered: {c.recv(&mut b, None):?}");
+//!         s.raise(Terminate).expect("one of them");
+//!         let _ = c.recv(&mut b, None);
+//!     });
+//!     println(f"all went: {serve(l, &s, Duration::from_millis(20))}")
+//! }
+//!
+//! //> answered: Ok(6)
+//! //> all went: false
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! No code of the program's runs inside a signal. A computation that never waits hears of none, nor
+//! does a thread that is in `read_line`: work that is to be ended belongs in a task, whose waits a
+//! cancel ends, and input that may never come in another program.
+//!
+//! # The second Ctrl-C
+//!
+//! Every Ctrl-C comes to the [`Signals`] that asked for it, the second too, and does nothing else: a
+//! program that is slow, or deaf, is ended by Ctrl-\, which cannot be asked for. Keep the
+//! [`Signals`] until the cleaning up is done. Dropping it gives each signal back what it did before,
+//! so a Ctrl-C after that ends the program at once, and one press often arrives twice, from the
+//! terminal and from the program that started this one.
+//!
+//! A drop loses no request to end: a `SIGINT` or a `SIGTERM` that came, and of which
+//! [`Signals::next`] never told, is sent again as the drop gives it back, and ends the program.
+//!
+//! # Handlers
+//!
+//! [`Blocking`] waits and holds its thread; [`Evented`] waits on the reactor, its body one strand;
+//! [`InTasks`] waits by the [`Net`] of the task it is installed in, whose others go on.
+//!
+//! # Children
+//!
+//! A terminal's Ctrl-C goes to the programs this one started as well, but for those of
+//! [`std::command::Command::own_group`]: send those a signal ([`std::command::Child::signal`]) or
+//! drop them. No child inherits what was asked for here.
+//!
+//! # Tests
+//!
+//! In the simulated world, that of `weir test` and `weir explore`, no signal comes but by
+//! [`Signals::raise`]. To try one at each step of a program, run it in a [`std::sim::net_world`]
+//! beside a task that does so many operations of its own first:
+//!
+//! ```weir
+//! use std::error::{ErrorKind};
+//! use std::fs::{Dir, Fs};
+//! use std::net::{Net};
+//! use std::signal::{InTasks, Signals, signals};
+//! use std::sim::{Draws, Network, disk_root, net_world};
+//! use std::task::{Join, Scope, race};
+//! use std::test::{assert};
+//!
+//! fn make(d: &Dir) -> Result<Unit, ErrorKind> with Fs {
+//!     d.write_all(b"out.new", b"text")?;
+//!     d.rename(b"out.new", b"out")
+//! }
+//!
+//! // Whether it was done; what it had begun is gone where it was not.
+//! fn tool(d: &Dir, s: &Signals) -> Bool with Alloc, Lock, Net, Panic {
+//!     let ends: [Join<Bool>; 2] = [Join::new(), Join::new()];
+//!     let done = {
+//!         with Scope(open());
+//!         fork(|| ends[0].set(make(d).is_ok()));
+//!         fork(|| {
+//!             with InTasks;
+//!             if s.next(None).is_ok() { ends[1].set(false) }
+//!         });
+//!         race(&ends[..]).expect("one of two").1
+//!     };
+//!     let _ = d.remove(b"out.new");
+//!     done
+//! }
+//!
+//! fn main() with Alloc, Lock, Loopback, Panic, Sys {
+//!     let (ended, went) = (0, 0);
+//!     for steps in 0..16 {
+//!         let calm = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+//!         let done = net_world(0, Draws::Seed(1), calm, || {
+//!             let (d, s) = (disk_root().expect("a disk"), signals(&[Interrupt]).expect("signals"));
+//!             let done = {
+//!                 with Scope(open());
+//!                 fork(|| {
+//!                     for _ in 0..steps {
+//!                         let _ = d.try_exists(b".");
+//!                     };
+//!                     let _ = s.raise(Interrupt);
+//!                 });
+//!                 tool(&d, &s)
+//!             };
+//!             assert(d.try_exists(b"out.new") == Ok(false), "nothing half made is left");
+//!             assert(!done || d.try_exists(b"out") == Ok(true), "what is done is there");
+//!             done
+//!         });
+//!         if done { went += 1 } else { ended += 1 }
+//!     };
+//!     assert(ended > 1 && went > 0, "ended at more than one step, and done before the signal")
+//! }
+//!
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Under `weir run`, and in a program built for a real device, signals are the system's, and a
+//! `net_world` hears of none.
+use cmp::{DeriveEq, Eq};
+use debug::{Debug, DeriveDebug};
+use error::{ErrorKind, InputOutputError, kinded, kinded_count};
+use fs::{Fs};
+use net::{Net};
+use result::{};
+use string::{Display, Fmt};
+use time::{Instant};
+use device::{NO_DEADLINE, op_kill, op_recv, op_signals, sys_run};
+use sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
+
+/// A signal a program can ask for. The others are not here: a child's end is told by
+/// [`std::command::Child::next`], Ctrl-\ (`SIGQUIT`) ends a program whatever it does, and those of a
+/// fault are no message.
+pub enum SignalKind: copy forget {
+    /// `SIGHUP`: the terminal is gone. To a daemon it says by custom to read its settings again.
+    Hangup,
+    /// `SIGINT`: Ctrl-C.
+    Interrupt,
+    /// `SIGUSR1`: what the program says it means.
+    User1,
+    /// `SIGUSR2`: what the program says it means.
+    User2,
+    /// `SIGTERM`: end, please; what `kill`, a service manager and a container send.
+    Terminate,
+    /// `SIGWINCH`: the terminal's size changed; the new one is `Terminal.columns()`.
+    WindowChange,
+}
+
+impl Eq for SignalKind = DeriveEq;
+
+impl Debug for SignalKind = DeriveDebug;
+
+/// The name in C: `SIGINT`.
+impl Display for SignalKind {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Hangup => "SIGHUP",
+            Interrupt => "SIGINT",
+            User1 => "SIGUSR1",
+            User2 => "SIGUSR2",
+            Terminate => "SIGTERM",
+            WindowChange => "SIGWINCH",
+        }.fmt()
+    }
+}
+
+impl SignalKind {
+    /// Its number, Linux's on every system.
+    pub fn number(self) -> u8 ensures result < 29 {
+        match self {
+            Hangup => 1,
+            Interrupt => 2,
+            User1 => 10,
+            User2 => 12,
+            Terminate => 15,
+            WindowChange => 28,
+        }
+    }
+
+    /// The status a program ends with by custom when it ends because of this signal: 128 more than
+    /// its number, 130 for a Ctrl-C.
+    pub fn exit_status(self) -> u8 {
+        128 + self.number()
+    }
+
+    fn of(n: u8) -> Option<SignalKind> {
+        match n {
+            1 => Some(Hangup),
+            2 => Some(Interrupt),
+            10 => Some(User1),
+            12 => Some(User2),
+            15 => Some(Terminate),
+            28 => Some(WindowChange),
+            _ => None,
+        }
+    }
+}
+
+/// The wait for a signal, over a raw descriptor and answering the kernel's errno on failure. `until` is nanoseconds of the handler's own clock, `Int::MAX` for no
+/// deadline, past which an op answers 110 (`TimedOut`). The descriptor is closed by [`std::fs::Fs`].
+pub effect Interrupts default portable migrates cross {
+    /// [`Signals::next`], the bytes [`std::device::op_recv`] answers.
+    once fn signal_next_errno(signals: &Fd, b: &mut [u8], until: Int) -> Result<usize, Int>;
+}
+
+/// The signals a program asked for, which nobody else gets while it lives. Dropping it gives each
+/// back what it did before. One that came and was not read is forgotten, but for a `SIGINT` or a
+/// `SIGTERM` that [`Signals::next`] never told of, which is sent again and ends the program.
+pub struct Signals {
+    fd: Fd,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
+/// Asks for the signals `kinds`: from here on each is told by [`Signals::next`] and does nothing
+/// else. `ResourceBusy` where another [`Signals`] has one of them, and none is taken then;
+/// `InvalidInput` for no kind at all; `NotPermitted` in a library, whose host has the signals.
+///
+/// One that the program was started ignoring stays ignored and never comes: `SIGHUP` under `nohup`,
+/// `SIGINT` in a job that a script puts in the background.
+pub fn signals(kinds: &[SignalKind]) -> Result<Signals, ErrorKind> with Sys {
+    let set = 0;
+    for k in kinds { set |= 1 << Int::from(k.number()) };
+    Ok(Signals { fd: kinded(sys_run(op_signals(set)))? })
+}
+
+impl Signals {
+    /// The next signal that came, waited for if none did; `TimedOut` when none has come by `until`.
+    /// Of several, the one with the lowest number; one that came twice before it was read comes
+    /// once, as the system has it.
+    pub fn next(&self, until: Option<Instant>) -> Result<SignalKind, ErrorKind> with Interrupts {
+        let until = match until {
+            Some(t) => t.since_origin().as_nanos(),
+            None => NO_DEADLINE,
+        };
+        let b = [0u8; 1];
+        kinded_count(signal_next_errno(&self.fd, &mut b, until), 1)?;
+        SignalKind::of(b[0]).ok_or(InputOutputError)
+    }
+
+    /// Sends this program the signal `kind`, as another program would by `kill`; how a test does.
+    /// `InvalidInput` for one that was not asked for. `Ok` too for one that the program was started
+    /// ignoring, which never comes.
+    pub fn raise(&self, kind: SignalKind) -> Result<Unit, ErrorKind> with Sys {
+        kinded(sys_run(op_kill(&self.fd, Int::from(kind.number()))))
+    }
+
+    /// The descriptor, lent to a device op.
+    pub fn fd(&self) -> &Fd {
+        &self.fd
+    }
+}
+
+/// The executor of tasks: [`Signals::next`] parks its task on the [`Net`] there is, as a socket's
+/// receive does, and the task's cancel ends the wait. Install it as `with InTasks;` in the task that
+/// waits (`R-Held` where it is outside of it).
+pub handler InTasks: shared cross for Interrupts with Net portable {
+    fn signal_next_errno(signals: &Fd, b: &mut [u8], until: Int) {
+        recv_errno(signals, b, until)
+    }
+}
+
+/// The blocking executor: each op runs to its end and the caller waits. Install it as
+/// `with Blocking { … }` (needs `Sys`).
+pub handler Blocking: shared strict cross for Interrupts with Sys {
+    tail fn signal_next_errno(signals: &Fd, b: &mut [u8], until: Int) {
+        sys_run(op_recv(signals, b, until))
+    }
+}
+
+/// The completion executor: each op is submitted to the root's reactor and the body parks until it
+/// completes. Install it as `with Evented(slots()) { … }` (needs `Reactor`), as
+/// [`std::fs::Evented`], beside an executor of [`Fs`]; the body is its one strand.
+pub handler Evented(s: Slots<Unit, once>): shared strict cross for Interrupts with Reactor {
+    once fn signal_next_errno(signals: &Fd, b: &mut [u8], until: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_recv(signals, b, until))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else if slot_inflight(self.s) > 0 {
+                let _n = slot_reap(self.s);
+                ()
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}

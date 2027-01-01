@@ -225,7 +225,7 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
     World,
 {
     let fd: u32 = 0;
-    if d is Cwd | Preopen | Realtime | Getrandom | SearchPath {
+    if d is Cwd | Preopen | Realtime | Getrandom | SearchPath | Signals {
         if by.loopback { return None }
     } else {
         let Value::Fd(n) = task::followed(m, args.first().copied()?).0 else { return None };
@@ -291,6 +291,7 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
             n = if int(args[2]) <= m.device.sim.now() { 0 } else { i64::MAX }
         },
         Send if is_child => a = view(m, args[1]),
+        Signals => n = int(args[0]),
         Cwd | Size | Sync | Realtime | SearchPath => (),
         // The host says so of a program's by its metadata, which it refuses of no other.
         Recv | Send | Accept | Shutdown | Sockname | Poll if !is_child && is_refused(fd) => {
@@ -338,7 +339,7 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
         Err(e) => return Some(Err(Refused::Errno(e))),
     };
     if d is Recv | Send | ChildPipe { deafens(m, fd) };
-    if d is Spawn | ChildPipe { m.device.children.push((u32::try_from(r) ?? 0, 0)) };
+    if d is Spawn | ChildPipe | Signals { m.device.children.push((u32::try_from(r) ?? 0, 0)) };
     if d is Openat && n & MAP != 0 {
         let fd = u32::try_from(r) ?? 0;
         let of: Buf<u8> = Buf::new();
@@ -361,9 +362,9 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
     };
     Some(
         Ok(match d {
-            Cwd | Preopen | Openat | Spawn | ChildPipe | SearchPath | FindProgram => Got::Hosted(
-                u32::try_from(r) ?? 0,
-            ),
+            Cwd | Preopen | Openat | Spawn | ChildPipe | SearchPath | FindProgram | Signals => {
+                Got::Hosted(u32::try_from(r) ?? 0)
+            },
             Close | Mkdirat | Removeat | Renameat | Symlinkat | Sync | Getrandom => Got::Nothing,
             Linkat | SetSize | Lock | Kill => Got::Nothing,
             Realtime => Got::Number(r),
@@ -548,6 +549,10 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
         },
         Cwd => Ok(Got::Opened(m.device.sim.cwd())),
         SearchPath => Ok(Got::Opened(m.device.sim.search_path())),
+        Signals => {
+            let set = int(args[0]);
+            catch(|| Got::Opened(m.device.sim.signals(set)))
+        },
         FindProgram => {
             let fd = handle(m, args[0]);
             let name = view(m, args[1]);

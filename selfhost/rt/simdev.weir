@@ -10,6 +10,7 @@ use std::cmp::{DeriveEq, Eq};
 use std::deque::{Deque};
 use std::id::{DeriveId, Id, Table};
 use std::result::{catch};
+use rt::asked::{ALL, take};
 use rt::names::{simulated};
 use rt::simchild::{Proc, Spec};
 use rt::simfs::{Access, NodeId, Opened, Refused, Rename, Stat, Told, Tree};
@@ -19,6 +20,7 @@ const ESPIPE: Refused = Refused::Errno(29);
 const EPIPE: Refused = Refused::Errno(32);
 const ENOTSOCK: Refused = Refused::Errno(88);
 const EACCES: Refused = Refused::Errno(13);
+const EBUSY: Refused = Refused::Errno(16);
 const EMSGSIZE: Refused = Refused::Errno(90);
 const EAFNOSUPPORT: Refused = Refused::Errno(97);
 const EADDRINUSE: Refused = Refused::Errno(98);
@@ -460,6 +462,8 @@ enum Desc {
     Pipe(ProcId, usize),
     // What finds the programs of directory `bin` at the tree's root.
     Search(NodeId),
+    // The signals asked for, and those sent and not read, a bit each.
+    Signals { set: u32, came: u32 },
     Closed,
 }
 
@@ -636,7 +640,7 @@ impl Sim {
                 let now = self.clock;
                 self.procs.at_mut(p).close_pipe(i, now)
             },
-            Dir(_) | Search(_) | Closed => (),
+            Dir(_) | Search(_) | Signals { set: _, came: _ } | Closed => (),
         }
     }
 
@@ -853,6 +857,7 @@ impl Sim {
         match self.desc(fd) {
             Some(Conn(c)) => c.receives(),
             Some(Child(_) | Pipe(_, 1 | 2)) => self.has_come(fd, until),
+            Some(Signals { set: _, came }) => *came != 0,
             _ => true,
         }
     }
@@ -871,6 +876,10 @@ impl Sim {
                 let (p, i) = (*p, *i);
                 self.procs.at_mut(p).read(i, now, to)
             },
+            Signals { set: _, came } => {
+                if to.is_empty() { throw(EINVAL) };
+                take(came, to)
+            },
             _ => throw(EINVAL),
         }
     }
@@ -884,7 +893,7 @@ impl Sim {
                 return from.len()
             },
             Pipe(_, _) => throw(EBADF),
-            Child(_) => throw(ENOTSOCK),
+            Child(_) | Signals { set: _, came: _ } => throw(ENOTSOCK),
             _ => throw(EINVAL),
         };
         if !c.sends() { throw(EPIPE) };
@@ -967,6 +976,7 @@ impl Sim {
             Udp(u) => if u.inbox.is_empty() { OUT } else { IN | OUT },
             Pipe(_, 0) => OUT,
             Child(_) | Pipe(_, _) => if self.has_come(fd, i64::MAX) { IN } else { 0 },
+            Signals { set: _, came } => if *came != 0 { IN } else { 0 },
             _ => IN | OUT,
         };
         Some(has & (mask | ERR | HUP))
@@ -1052,7 +1062,22 @@ impl Sim {
         self.add(Desc::Pipe(p, i), false)
     }
 
+    // A descriptor of the signals of the bits `set`, which come by `kill` alone.
+    pub fn signals(&mut self, set: i64) -> Handle with Alloc, Panic, Throw<Refused> {
+        if set == 0 || set & !ALL != 0 { throw(EINVAL) };
+        let set = set.wrap::<u32>();
+        for r in self.rows.iter() {
+            if let Signals { set: other, came: _ } = &r.desc && *other & set != 0 { throw(EBUSY) }
+        };
+        self.add(Desc::Signals { set, came: 0 }, false)
+    }
+
     pub fn kill(&mut self, fd: Handle, sig: i64) with Alloc, Panic, Throw<Refused> {
+        if let Signals { set, came } = &mut self.row(fd).desc {
+            if !(0 < sig < 32) || *set >> sig.wrap::<u32>() & 1 == 0 { throw(EINVAL) };
+            *came |= 1 << sig.wrap::<u32>();
+            return
+        };
         let (p, now) = (self.child(fd), self.clock);
         self.procs.at_mut(p).kill(sig, now)
     }
@@ -1065,7 +1090,7 @@ impl Sim {
     }
 
     pub fn is_childs(&self, fd: Handle) -> Bool {
-        self.desc(fd) is Some(Child(_) | Pipe(_, _))
+        self.desc(fd) is Some(Child(_) | Pipe(_, _) | Signals { set: _, came: _ })
     }
 
     // When the child that `fd` is of answers a receive from it, or a poll for input, by itself; `None`

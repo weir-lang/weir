@@ -39,6 +39,8 @@ mod nul_text;
 mod pool_moves;
 #[path = "native/scan.rs"]
 mod scan;
+#[path = "native/signals.rs"]
+mod signals;
 #[path = "native/simd.rs"]
 mod simd;
 #[path = "native/stack.rs"]
