@@ -497,9 +497,7 @@ impl<'p> Checker<'p> {
         let spared = |o: usize| match by {
             By::Use => false,
             By::Exit => ctx.ended_loan(o).is_some(),
-            By::Release => {
-                ctx.ended_loan(o).is_some() || ctx.locals[o].kind == LocalKind::Replaced
-            }
+            By::Release => ctx.ended_loan(o).is_some() || ctx.locals[o].kind == LocalKind::Replaced,
         };
         while let Some(o) = work.pop() {
             if !seen.insert(o) || spared(o) {

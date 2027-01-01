@@ -1189,6 +1189,7 @@ impl<'p> Checker<'p> {
     ) {
         ctx.note_shape_write(targets);
         let hit: Vec<usize> = (targets.iter())
+            .filter(|&&t| !self.frozen_stand_in(ctx, t))
             .filter_map(|t| ctx.nodes.variants.get(t).copied())
             .collect();
         if hit.is_empty() {

@@ -514,7 +514,7 @@ fn ends(
     let hit: Buf<(Dep, Dep)> = Buf::new();
     for d in of {
         let s = r.dep(What::Shape(d.0));
-        if r.u.web.is_held(&r.u.now, s) { hit.push((d, s)) }
+        if r.u.web.is_held(&r.u.now, s) && !is_frozen(cx, r, d) { hit.push((d, s)) }
     };
     if hit.is_empty() { return };
     let keep: BitSet<Dep> = BitSet::new();
@@ -555,6 +555,14 @@ fn ends(
         };
         r.u.web.ends(&mut r.u.now, s, e, &keep)
     }
+}
+
+// Whether `d` is what the unit received a shared borrow of, which freezes its shapes: no write of the unit
+// changes one.
+fn is_frozen(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
+    let Behind(k) = r.u.web.what(d) else { return false };
+    let Ty::Borrow(Mutability::Shared, u) = cx.ty(r.u.stands[k].by) else { return false };
+    into::freezes(cx, u)
 }
 
 // Whether all that `h` borrows of the storage `d` lies apart from the places `at`, some of them there.
@@ -858,7 +866,10 @@ pub fn stays(cx: &mut Cx, r: &mut Run) with Checking {
                 |m| !is_brought(cx, r, *m, s.of),
             )
         } else {
-            left(r, d)
+            // The loans that it held already freeze what it borrows shared.
+            marked(r, &r.u.of(d)).iter().map(|h| r.u.web.what(h.of)).find(
+                |m| !is_held_frozen(cx, r, *m, s.of),
+            )
         };
         if let Some(m) = m {
             let x = show::local(cx, s.of);
@@ -891,6 +902,14 @@ pub fn stays(cx: &mut Cx, r: &mut Run) with Checking {
         let what = String::from_fmt(f"what {who} stores behind field `{show::text(cx, f.name)}`");
         return tells_of(cx, r, m, line, &what, f.ty)
     }
+}
+
+// Whether `m` marks a shape in what lies behind a shared borrow that parameter `l` held when it came.
+fn is_held_frozen(cx: &mut Cx, r: &Run, m: What, l: LocalId) -> Bool with Alloc, Panic {
+    let Shape(d) = m else { return false };
+    let Behind(k) = r.u.web.what(Dep(d)) else { return false };
+    let s = r.u.stands[k];
+    s.of == l && !s.first && is_frozen(cx, r, Dep(d))
 }
 
 // Whether `m` marks a shape in what the values of a type parameter that parameter `l` brought lead to.
