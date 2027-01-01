@@ -841,9 +841,13 @@ Serves the language server over stdio for `.w` and `.weir` files. It has no opti
 It answers diagnostics, hover (a local or an expression as `name: Type` or its type, spelled as the file writes types;
 a function, method or op by its signature and doc comment;
 other items by their interface, effects by their declaration;
+an attribute by what it does, a module in a `use` by the doc comment that opens its file;
 items named as written), completion in `.weir` files (after `e.` the fields and methods of `e`'s type as the check typed it, else as the declarations `e`'s initializer calls give it, nothing when neither does;
 those methods are its own, the ones the traits it implements give it, derived and provided ones included, and for a slice, a byte view or an iterator the std functions that are its methods (surface.md §10 "A view's methods"); a string or byte-string literal starts `e` as a local bound to it would;
+after `c.` the operations of the effect that capability `c` is of;
 after `p::` the modules under `p` and module `p`'s `pub` items, or a type's variants and associated functions, and after `T::` the associated functions and consts its traits give `T`; in a `use` before its first `::` the package's root modules, its dependencies' names and `std`;
+where one place takes few names, those: in the braces of a literal or a pattern the fields it does not name yet, after `#[` the attributes the item takes, after `within` the limits, after the `:` of a `struct`, an `enum` or a `handler` what may stand there, after the `=` of `impl Tr for T =` the derives of `Tr`, each with its `use`, after a handler's last `..` the capabilities of its row;
+where a pattern starts, in a `match` or after `is`, the variants of what is matched, first;
 elsewhere the names in scope, the built-in functions and the keywords, and once a name is begun the `pub` items of modules the file does not import, each with its `use` as an additional edit), definition, references, document highlight, rename, document symbols, formatting, code actions and work-done progress.
 In a package, completion reads every module under its root and under each `dep`'s root, whether or not a file imports it, an open file as the editor has it; a module file created or removed outside the editor is seen once the manifest, or a module file not yet seen, is next opened, saved or closed in the editor, and one changed outside it once it is.
 A begun name offers at most 100 items that need a `use`, the list then marked incomplete so the editor asks again as the name grows.
@@ -858,7 +862,7 @@ Inlay hints (`textDocument/inlayHint`, `.weir` files) show what elaboration know
 and `with A, B` where a closure passed for an `Fn` bound would write its row: such a row is never written, and elaboration infers it from what the body performs (surface.md §10, "A closure literal's row"); an empty row shows nothing, and a function's row, always written, gets no hint.
 While the buffer does not elaborate, the hints are those of its last text that did, each where the edit since leaves its whole `let` or closure unchanged.
 A request for one range supersedes only an earlier one for the same range, so a client's requests for each range it shows are all answered; a client that sets `workspace.inlayHint.refreshSupport` is sent `workspace/inlayHint/refresh` when a module's edit re-checks a document that loads it.
-Signature help (`textDocument/signatureHelp`, triggered by `(` and `,`, `.weir` files) shows, inside a call's argument list, the callee's declaration on one line with its `with` row and `requires`, its doc comment, and the parameter the position is at:
+Signature help (`textDocument/signatureHelp`, triggered by `(` and `,`, `.weir` files) shows, inside a call's argument list, the callee's declaration on one line with its `with` row and `requires`, its doc comment, and the parameter the position is at, a handler's state in `with H(` and a tuple struct's fields among them:
 the commas of the call's own list before it, never those inside a nested call, a string, a closure's parameters or type arguments; a receiver written before `.` is counted as the first; an argument past the last parameter is at the last. Outside a call the answer is `null`.
 The callee is what the name resolves to, a method its receiver's type's; while the buffer does not elaborate, it is resolved in its last text that did, at its place there, or for a call typed since by its name there, a method among those of the type its receiver, a local, has there.
 
@@ -1182,6 +1186,7 @@ Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (s
 - 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
 - AFL smoke;
 - playground smoke (the page's engine = `weir`, both of selfhost/);
+- `just broken-loans`: a read of a borrow that a write ended, put into every function of std/ and selfhost/, which both checkers must tell (a function either does not judge fails it; 17801);
 - `just rt-jitter 24` (a lost wake of either native scheduler);
 - `just land-reads` (what the suites open, against the tables by which a landing keeps their verdicts);
 - native and model differentials.
@@ -1413,6 +1418,7 @@ Generator failures are minimised (Hegel choice-sequence shrinking, then the muta
 | `just fuzz <target> [secs] [jobs]` | AFL campaign of one target (full, io, kernel, full-accepted, io-accepted, kernel-accepted, weir, w) on jobs cores (default all) for secs (default 0: until interrupted); findings in target/afl/<target>/out/*/crashes |
 | `just fuzz-smoke [secs]` | every AFL target for secs (default 60) side by side; fails on a crash, a target that ran nothing, or a hang that still exceeds 10 s replayed alone on the uninstrumented build (`fuzz/afl.sh replay <target> <file>…`); every hang is listed; `WEIR_ALLOW_NO_AFL=1` skips it without cargo-afl |
 | `just mutate [secs]` | mutation fuzzer ([below](#just-mutate)) |
+| `just broken-loans [flags]` | a broken loan in every function of std/ and selfhost/, held to both checkers (`scripts/broken_loans.py`; `--files <glob>…` for some, `--alone <n>` of each file one at a time too); a step of `just deep` |
 | `just mutate-carriers [secs]`, `just self-fuzz [secs] [flags]` | the carriers of the Rust checker and of the one written in Weir, an hour by default ([below](#carriers)) |
 | `just mutate-set [n] [seed]` | `just check`'s fixed mutant set: mutants 0..n (default 130000) of seed (default 1) in release, about 7 min on 20 cores; exported `WEIR_MUT_SEED`/`WEIR_MUT_SECS` do not reach it (decision 3280). Workers are processes (`WEIR_MUT_JOBS`; by default one per core, as many as free memory holds at 1.5 GiB each); each is replaced once it holds more than 1 GiB after a mutant, so 20 workers peak at 19 GiB (decision 6640). Its last line is the run's "Fuzzer exposure" row, as `mutate`'s |
 

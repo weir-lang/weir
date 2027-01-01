@@ -136,7 +136,7 @@ fn written(l: &mut Loaded, coverage: Bool, elaborated: Bool) -> Exit with
 }
 
 // `items`, a program's own and then those of std, as weir has them: std's come first, but after every
-// function the methods, those that traits provide, and what is made of effect-generic handlers; what
+// effect the traits, after every function the methods, those that traits provide, and what is made of effect-generic handlers; what
 // is copied for a row is last.
 fn as_loaded(items: Buf<Item>, at: &[Place], lines: &[Line], sources: &Sources) -> Buf<Item> with
     Alloc {alloc: tail},
@@ -162,7 +162,7 @@ fn as_loaded(items: Buf<Item>, at: &[Place], lines: &[Line], sources: &Sources) 
             }
         }
     };
-    let ranks: Buf<Buf<Item>> = (0..10).iter().map(|_| Buf::new()).collect_exact();
+    let ranks: Buf<Buf<Item>> = (0..12).iter().map(|_| Buf::new()).collect_exact();
     for i in items.into_iter() {
         let (_, n, name) = heading(&i);
         let n = usize::from(n);
@@ -170,13 +170,15 @@ fn as_loaded(items: Buf<Item>, at: &[Place], lines: &[Line], sources: &Sources) 
             continue
         };
         let rank = if contains(name.as_bytes(), b"__row_") {
-            4usize
+            5usize
+        } else if is_trait(&i) {
+            1
         } else if i is Item::Fn(_) {
             // A method's place is its body, any other's starts before its `fn`.
             let p = at[n];
             match sources.at(p.file).text[p.lo] {
-                b'{' => if is_provided(name.as_bytes(), &effects) { 2 } else { 1 },
-                _ => if contains(name.as_bytes(), b"__each") { 3 } else { 0 },
+                b'{' => if is_provided(name.as_bytes(), &effects) { 3 } else { 2 },
+                _ => if contains(name.as_bytes(), b"__each") { 4 } else { 0 },
             }
         } else {
             0
@@ -186,6 +188,15 @@ fn as_loaded(items: Buf<Item>, at: &[Place], lines: &[Line], sources: &Sources) 
     let out: Buf<Item> = Buf::new();
     for r in &mut ranks { out.append(r) };
     out
+}
+
+// Whether `i` is the effect that a trait is, which has the type it is of for its first parameter.
+fn is_trait(i: &Item) -> Bool {
+    if let Item::Effect(e) = i && let Some(t) = e.tparams.first() {
+        t.name.eq_str("Self_")
+    } else {
+        false
+    }
 }
 
 // Whether the method `name` is one that a trait, one of `effects`, provides: `Tr__m`.

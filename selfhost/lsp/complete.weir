@@ -4,6 +4,7 @@
 // braces of a literal or a pattern the fields they do not name yet; elsewhere every name in reach,
 // and once a name is begun those of the modules the file does not import, each with its `use`.
 use std::buf::{Buf};
+use std::id::{Id};
 use std::set::{HashSet};
 use std::string::{String};
 use std::test::{assert_eq};
@@ -11,75 +12,48 @@ use lsp::answer::{Completion, CompletionKind as As, Completions, TextEdit};
 use lsp::attribute::{attributes};
 use lsp::declared::{head};
 use lsp::document::{Document, Documents};
+use lsp::expected::{expected};
 use lsp::library::{Files, InMemory};
+use lsp::locals::{in_scope};
+use lsp::meaning::{capability};
 use lsp::scope::{Local, declared_kind};
 use lsp::semantics::{Stop, View};
 use lsp::source::{name_of};
 use lsp::text::{Position, Text};
-use lsp::typer::{BUILTIN, Members, Typer, VARIANTS, has_recv, path_of};
+use lsp::typer::{BUILTIN, Members, TyId, Typer, VARIANTS, has_recv, parent, path_of};
 use lsp::world::{Node, OWN, UnitId, Use, World};
+use native::prelude::{LINES};
 use surface::token::{BlockComment, Char, Doc, FmtSpec, Interp, LineComment, Sym};
 use surface::tree;
 use surface::tree::{Kind, Tree};
+use surface::word::{Word};
 use word::{is_word};
-
-// The words of the grammar offered where a name may start.
-const KEYWORDS: [Str; 49] = [
-    "fn",
-    "let",
-    "mut",
-    "if",
-    "else",
-    "match",
-    "loop",
-    "while",
-    "for",
-    "in",
-    "is",
-    "return",
-    "break",
-    "continue",
-    "struct",
-    "enum",
-    "effect",
-    "handler",
-    "trait",
-    "impl",
-    "use",
-    "pub",
-    "const",
-    "extern",
-    "limit",
-    "row",
-    "within",
-    "type",
-    "with",
-    "where",
-    "requires",
-    "ensures",
-    "self",
-    "Self",
-    "true",
-    "false",
-    "move",
-    "dyn",
-    "unsafe",
-    "shield",
-    "wrapping",
-    "comptime",
-    "resume",
-    "cancel",
-    "destroy",
-    "discard",
-    "forget",
-    "finally",
-    "cont",
-];
-
-const MORE_KEYWORDS: [Str; 3] = ["on_abort", "par", "as"];
 
 // What the compiler knows and no file of std declares.
 const UNDECLARED: [(Str, As); 2] = [("Bytes", As::Struct), ("level", As::Function)];
+
+// What each kind after a `:` says, and what is written of it where that is not its word alone. Which
+// go where, `Word::is_kind_of` knows.
+const KINDS: [(Word, Str, Str); 18] = [
+    (Word::Copy, "copy", "a use of it is a copy"),
+    (Word::Forget, "forget", "it may be let go with nothing run"),
+    (Word::Destruct, "destruct", "its destructor runs where its owner ends"),
+    (Word::Linear, "linear", "it must be consumed on every path"),
+    (Word::Affine, "affine", "it may be used once"),
+    (Word::Fix, "fix", "it stays where it was made"),
+    (Word::Align, "align(", "at least so many bytes apart"),
+    (Word::Unsafe, "unsafe portable", "it may cross threads, by its author's word"),
+    (Word::Portable, "portable", "it may cross threads"),
+    (Word::Owned, "owned", "it borrows nothing"),
+    (Word::Drops, "drops {", "what its destructor may perform"),
+    (Word::Reflect, "reflect(", "its fields and variants can be walked, each of these traits"),
+    (Word::FnTrait, "Fn(", "it is called with these"),
+    (Word::Shared, "shared", "several tasks may perform its operations"),
+    (Word::Strict, "strict", "what waits in it is resumed on every path"),
+    (Word::Cross, "cross", "tasks on other threads may perform its operations"),
+    (Word::Link, "link", "it answers a foreign effect by its C functions"),
+    (Word::Model, "model", "it answers a foreign effect as `weir run` does"),
+];
 
 // How many items that need a `use` are offered at most: past it the client is told to ask again as
 // the name grows. clangd's default, and more than an editor shows at once.
@@ -110,28 +84,33 @@ pub fn complete(v: View, at: Position) -> Completions with Alloc {alloc: tail}, 
     let at = v.doc.text.offset(at) ?? return none;
     let w = World::of(v.docs, v.doc);
     let place = place(&w, at);
-    // Before the `.`: after it a closure whose body is written has ended.
-    let from = match &place {
-        Member(dot) => w.tree(OWN).lo(*dot),
-        _ => at,
+    if !(place is Nowhere | Attribute(_) | Hint) { w.read_all() };
+    let (out, cut) = {
+        // Before the `.`: after it a closure whose body is written has ended.
+        let from = match &place {
+            Member(dot) => w.tree(OWN).lo(*dot),
+            _ => at,
+        };
+        let c = Completer { w: &w, y: Typer::new(&w, from), at, out: Buf::new(), cut: false };
+        match place {
+            Nowhere => (),
+            Attribute(from) => c.out = attributes(w.tree(OWN), w.src(OWN), from, w.in_std),
+            Hint => {
+                c.add("always", As::Keyword, "hint: inline every call");
+                c.add("never", As::Keyword, "hint: inline no call")
+            },
+            Member(dot) => c.members(dot),
+            Path(path) => c.path(&w.unaliased(OWN, &path)),
+            Package => {
+                c.submodules(b"");
+                c.add("std", As::Module, "the standard library")
+            },
+            Name(from) => c.names(from),
+        };
+        let Completer { out, cut, .. } = c;
+        (out, cut)
     };
-    let c = Completer { w: &w, y: Typer::new(&w, from), at, out: Buf::new(), cut: false };
-    match place {
-        Nowhere => (),
-        Attribute(from) => c.out = attributes(w.tree(OWN), w.src(OWN), from, w.in_std),
-        Hint => {
-            c.add("always", As::Keyword, "hint: inline every call");
-            c.add("never", As::Keyword, "hint: inline no call")
-        },
-        Member(dot) => c.members(dot),
-        Path(path) => c.path(&w.unaliased(OWN, &path)),
-        Package => {
-            c.submodules(b"");
-            c.add("std", As::Module, "the standard library")
-        },
-        Name(from) => c.names(from),
-    };
-    let Completer { out, cut, .. } = c;
+    w.keep();
     let seen: HashSet<String> = HashSet::new();
     out.retain(|i| seen.insert(i.label.clone()));
     for i in &mut out, k in 0.. { i.sort_text = String::from_fmt(f"{k:05}") };
@@ -158,14 +137,13 @@ impl Completer {
     fn members(&mut self, t: tree::Id) with Alloc {alloc: tail}, Files, Lock, Panic {
         let w = self.w;
         let (tree, src) = (w.tree(OWN), w.src(OWN));
-        if let Some(name) = word_before(tree, t) {
-            let name = tree.text(src, name);
-            let n = self.y.scope.locals.len();
-            if self.y.scope.local(tree, src, name, n).is_none() {
-                if let Some(e) = self.effect(OWN, name) {
-                    self.ops(e, 0);
-                    if !self.out.is_empty() { return }
-                }
+        if let Some(at) = word_before(tree, t) {
+            let name = tree.text(src, at);
+            let is_local = self.y.scope.local(tree, src, name, self.y.scope.locals.len()).is_some();
+            let e = capability(w, at).or_else(|| if is_local { None } else { self.effect(name) });
+            if let Some(e) = e {
+                self.ops(e, 0);
+                if !self.out.is_empty() { return }
             }
         };
         let of = self.y.before_dot(t);
@@ -233,20 +211,9 @@ impl Completer {
 
     // ---- effects
 
-    // The effect `name` as unit `from` names it, or else any that has the name.
-    fn effect(&self, from: UnitId, name: &[u8]) -> Option<Node> with
-        Alloc {alloc: tail},
-        Files,
-        Lock,
-        Panic,
-    {
+    // Any effect called `name`, the file importing none.
+    fn effect(&self, name: &[u8]) -> Option<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
         let w = self.w;
-        if let Some(n) = w.item(from, name, |k| k is Effect) { return Some(n) };
-        if let Some((module, item)) = w.imported(from, name) {
-            if let Some(u) = w.module(from, module) {
-                if let Some(n) = w.item(u, item, |k| k is Effect) { return Some(n) }
-            }
-        };
         let line: Buf<u8> = Buf::from_slice(b"effect ");
         line.extend_from_slice(name);
         for u in w.units() {
@@ -262,16 +229,7 @@ impl Completer {
         let t = w.tree(n.unit);
         for c in t.nodes(n.id) {
             if !t.is(c, Kind::QualName) || depth == 8 { continue };
-            let path = path_of(t, w.src(n.unit), c);
-            let (module, name) = path.rsplit_once_str(b"::") ?? (b"", path.as_bytes());
-            let above = if module.is_empty() {
-                self.effect(n.unit, name)
-            } else {
-                match w.module(n.unit, module) {
-                    Some(u) => w.item(u, name, |k| k is Effect),
-                    None => None,
-                }
-            };
+            let above = w.named_by(Node { unit: n.unit, id: c }, |k| k is Effect);
             if let Some(p) = above { self.ops(p, depth + 1) }
         };
         for c in t.nodes(n.id) {
@@ -295,12 +253,29 @@ impl Completer {
         if let Some(u) = w.module(OWN, path) {
             let t = w.tree(u);
             for c in t.nodes(t.root()) {
+                if let Some(id) = t.child(c, Kind::ImplName) {
+                    self.declared(Node { unit: u, id }, None);
+                    continue
+                };
                 let n = Node { unit: u, id: c };
                 if !t.is(c, Kind::Impl) && w.is_visible(n) { self.declared(n, None) }
             };
             return
         };
         let of = self.y.path_type(path);
+        self.variants(of);
+        for from in &self.y.members(of, true) {
+            match *from {
+                Impl(n) => self.methods(n, false),
+                Trait(n, _) => self.methods(n, false),
+                _ => (),
+            }
+        }
+    }
+
+    // The variants of the enum `of`, or what a trait declares.
+    fn variants(&mut self, of: TyId) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
         match self.y.at(of) {
             Named { decl: Item(n), .. } => {
                 let t = w.tree(n.unit);
@@ -317,13 +292,6 @@ impl Completer {
                 if *of == e { self.variant(*of, *name) }
             },
             _ => (),
-        };
-        for from in &self.y.members(of, true) {
-            match *from {
-                Impl(n) => self.methods(n, false),
-                Trait(n, _) => self.methods(n, false),
-                _ => (),
-            }
         }
     }
 
@@ -359,15 +327,47 @@ impl Completer {
     fn names(&mut self, from: u32) with Alloc {alloc: tail}, Files, Lock, Panic {
         let w = self.w;
         let (tree, src) = (w.tree(OWN), w.src(OWN));
-        if let Some(n) = self.braced(from) {
-            self.fields(n);
-            let named = named_fields(tree, src, from);
-            self.out.retain(|i| !named.iter().any(|f| f.as_bytes() == i.label.as_bytes()));
-            return
+        match expected(tree, src, from) {
+            Name => (),
+            Field { of, named } => if let Some(n) = self.y.braced(&w.unaliased(OWN, &of)) {
+                self.fields(n);
+                self.out.retain(|i| !named.iter().any(|f| f.as_bytes() == i.label.as_bytes()));
+                return
+            },
+            Pattern(end) => {
+                let of = self.y.ending_at(end);
+                self.variants(self.y.behind(of))
+            },
+            Limit => return self.limits(),
+            Attribute(of) => {
+                for (k, form, says) in &KINDS {
+                    if k.is_kind_of(of) { self.add(*form, As::Keyword, *says) }
+                };
+                // A trait may stand there too.
+                if of != Word::Type { return }
+            },
+            Impl(of) => {
+                self.impls(&of);
+                if !self.out.is_empty() { return }
+            },
+            Rest(all) => {
+                for c in &all {
+                    self.out.push(made(c, As::Variable, String::from_str("the other operations")))
+                };
+                return
+            },
+            Fact => self.add("result", As::Variable, "what the function gives"),
         };
         for l in self.y.scope.locals.iter().rev() {
             let name = tree.text(src, l.at);
             self.out.push(made(name, As::Variable, local_detail(w, &self.y, l)))
+        };
+        for b in in_scope(tree, src, self.at).iter().rev() {
+            // The capabilities that a row names.
+            let of = parent(tree, b.at) ?? continue;
+            if !tree.is(of, Kind::RowAtom) { continue };
+            let detail = one_line(tree.text(src, of));
+            self.out.push(made(tree.text(src, b.at), As::Variable, detail))
         };
         for &p in self.y.scope.params.iter().rev() {
             let detail = String::from_str("type parameter");
@@ -381,8 +381,11 @@ impl Completer {
         };
         for u in w.uses(OWN) { self.imports(u) };
         self.prelude();
-        for k in &KEYWORDS { self.add(*k, As::Keyword, "keyword") };
-        for k in &MORE_KEYWORDS { self.add(*k, As::Keyword, "keyword") };
+        let n = 0;
+        while let Some(k) = Word::of(n) {
+            if k.is_offered() { self.add(k.text(), As::Keyword, "keyword") };
+            n += 1
+        };
         if from < self.at && !declares_at(tree, src, from) {
             self.importable(&Buf::from_slice(&src[from..self.at]))
         }
@@ -432,8 +435,6 @@ impl Completer {
     fn prelude(&mut self) with Alloc {alloc: tail}, Files, Lock, Panic {
         let w = self.w;
         for (name, module) in &BUILTIN {
-            // `weir lsp`, whose answers these are compared with, leaves it out.
-            if *name == "Atomic" { continue };
             let kind = if *name is "Option" | "Result" { As::Enum } else { As::Struct };
             self.out.push(made(name.as_bytes(), kind, String::from_fmt(f"std::{*module}")))
         };
@@ -467,10 +468,11 @@ impl Completer {
             let t = w.tree(u);
             let at: Option<Import> = None;
             for c in t.nodes(t.root()) {
-                let n = Node { unit: u, id: c };
+                let n = Node { unit: u, id: t.child(c, Kind::ImplName) ?? c };
                 let name = w.name(n) ?? continue;
                 if name.len() < begun.len() { continue };
-                if !name[..begun.len()].eq_ignore_ascii_case(begun) || !w.is_visible(n) {
+                let named = w.kind(n) is ImplName;
+                if !name[..begun.len()].eq_ignore_ascii_case(begun) || !named && !w.is_visible(n) {
                     continue
                 };
                 if self.brings(u, name) { continue };
@@ -499,12 +501,44 @@ impl Completer {
         false
     }
 
-    // The declaration whose fields are named where a name starts at byte `at`.
-    fn braced(&mut self, at: u32) -> Option<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
+    // The limits there are: the file's, those it imports and the prelude's, which no file declares.
+    fn limits(&mut self) with Alloc {alloc: tail}, Files, Lock, Panic {
         let w = self.w;
-        let (tree, src) = (w.tree(OWN), w.src(OWN));
-        let path = path_of(tree, src, braces_at(tree, at)?);
-        self.y.braced(&w.unaliased(OWN, &path))
+        let tree = w.tree(OWN);
+        for c in tree.nodes(tree.root()) {
+            if tree.is(c, Kind::LimitItem) { self.declared(Node { unit: OWN, id: c }, None) }
+        };
+        for u in w.uses(OWN) { self.imports(u) };
+        self.out.retain(|i| i.kind is TypeParameter | Module);
+        for line in &LINES {
+            let rest = line.as_bytes().strip_prefix(b"limit ") ?? continue;
+            let (name, _) = rest.split_once(b' ') ?? continue;
+            let detail = String::from_utf8_lossy(line.as_bytes().trim_end_with(|c| c == b';'));
+            self.out.push(made(name, As::TypeParameter, detail))
+        }
+    }
+
+    // The named `impl`s of the trait `of`, each with the `use` it needs.
+    fn impls(&mut self, of: &[u8]) with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        for u in w.units() {
+            if w.src(u).find(of).is_none() { continue };
+            let t = w.tree(u);
+            for c in t.nodes(t.root()) {
+                let id = t.child(c, Kind::ImplName) ?? continue;
+                let to = t.child(c, Kind::ImplTrait).and_then(|i| t.child(i, Kind::QualName));
+                let path = path_of(t, w.src(u), to ?? continue);
+                let (_, last) = path.rsplit_once_str(b"::") ?? (b"", path.as_bytes());
+                if last != of { continue };
+                let n = Node { unit: u, id };
+                let found = completion(w, n) ?? continue;
+                let name = w.name(n) ?? continue;
+                if u != OWN && !self.brings(u, name) {
+                    found.additional_text_edits = Some(import_at(w, u).edits(w, name))
+                };
+                self.out.push(found)
+            }
+        }
     }
 }
 
@@ -538,6 +572,10 @@ fn completion(w: &World, n: Node) -> Option<Completion> with
         LimitItem => As::TypeParameter,
         Variant => As::EnumMember,
         Param => As::Field,
+        ImplName => {
+            let of = parent(w.tree(n.unit), n.id)?;
+            return Some(made(w.name(n)?, As::Reference, line_of(w, Node { unit: n.unit, id: of })))
+        },
         _ => return None,
     };
     Some(made(w.name(n)?, kind, line_of(w, n)))
@@ -784,34 +822,6 @@ fn holding(tree: &Tree, at: u32) -> Buf<tree::Id> with Alloc {alloc: tail}, Pani
         };
         n = next ?? return out
     }
-}
-
-// The literal or the pattern in whose braces a field is named at byte `at`: after their `{` or a
-// comma of theirs.
-fn braces_at(tree: &Tree, at: u32) -> Option<tree::Id> with Alloc {alloc: tail}, Panic {
-    let path = holding(tree, at);
-    let n = path.pop()?;
-    if tree.kind(n) is Some(FieldInit | PatField) { n = path.pop()? };
-    if !(tree.kind(n) is Some(ExprStructLit | ExprNew | PatternAlt)) { return None };
-    let (open, starts) = (false, false);
-    for c in tree.parts(n) {
-        if at < tree.hi(c) { break };
-        let tok = tree.tok(c);
-        open |= tok is Some(Sym(LBrace));
-        starts = tok is Some(Sym(LBrace | Comma))
-    };
-    if open && starts { Some(n) } else { None }
-}
-
-// The fields those braces name already, the one at `at` aside.
-fn named_fields(tree: &Tree, src: &[u8], at: u32) -> Buf<Buf<u8>> with Alloc {alloc: tail}, Panic {
-    let out: Buf<Buf<u8>> = Buf::new();
-    let n = braces_at(tree, at) ?? return out;
-    for c in tree.nodes(n) {
-        if !(tree.kind(c) is Some(FieldInit | PatField)) || tree.lo(c) == at { continue };
-        if let Some(name) = name_of(tree, c) { out.push(Buf::from_slice(tree.text(src, name))) }
-    };
-    out
 }
 
 // Whether the name that starts at byte `at` is the one a declaration or a `let` declares.

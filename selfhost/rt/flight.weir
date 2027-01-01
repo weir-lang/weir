@@ -7,7 +7,7 @@ use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
 use rt::due::{applied};
-use rt::flags::{at_once, in_par, is_real};
+use rt::flags::{at_once, has_children, in_par, is_real};
 use rt::futex::{Futex};
 use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, ETIMEDOUT, Host, LISTEN, PARK_TIMEOUT, POLL};
 use rt::host::{READ_AT, RECV, RECV_FROM, SEND, SEND_TO, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT};
@@ -286,13 +286,18 @@ fn is_timed(s: &Slot) -> Bool {
 // of the loopback network's, whose time is the program's. A simulated child does what it does next at
 // an instant of its own, on either.
 fn due(s: At<Slot>) -> Option<i64> with Host {
+    let d = unready_due(s)?;
+    if is_timer(s.get().pend.op) || !sim_enabled(pend_at(s)) { Some(d) } else { None }
+}
+
+// `due` of an op that, a timer aside, cannot complete yet.
+fn unready_due(s: At<Slot>) -> Option<i64> with Host {
     let at = s.get();
     if is_timer(at.pend.op) { return if at.woken != 0 { None } else { Some(at.pend.y) } };
     let until = if at.loopback.load(Relaxed) != 0 { i64::MAX } else { until_of(&at.pend) };
     let comes = sim_comes(pend_at(s));
     if comes < until { until = comes };
-    if until == i64::MAX || is_asked(at) { return None };
-    if sim_enabled(pend_at(s)) { None } else { Some(if until < 0 { 0 } else { until }) }
+    if until == i64::MAX || is_asked(at) { None } else { Some(if until < 0 { 0 } else { until }) }
 }
 
 // Whether op `s`, listed, completes now; `wake` is `next_sleep`, since sleeps and timers fall due in
@@ -301,10 +306,12 @@ fn completes(s: At<Slot>, wake: i64) -> Bool with Host {
     let at = s.get();
     if is_asked(at) { return true };
     if !is_simulated(at) { return at.woken != 0 || clock() >= at.pend.y };
-    match due(s) {
-        Some(d) => wake < 0 || d <= wake,
-        None => sim_enabled(pend_at(s)),
-    }
+    if sim_enabled(pend_at(s)) {
+        return !is_timer(at.pend.op) || wake < 0 || at.woken != 0 || at.pend.y <= wake
+    };
+    // Most waits that are looked at are not over and have no deadline.
+    if !has_children() && until_of(&at.pend) == i64::MAX { return false };
+    unready_due(s).is_some_and(|d| wake < 0 || d <= wake)
 }
 
 fn is_any_ready(t: At<Table>) -> Bool with Host {
