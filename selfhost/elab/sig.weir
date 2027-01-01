@@ -28,7 +28,8 @@ use elab::name::{UNIT as UNIT_NAME};
 use elab::name::{tuple_core};
 use elab::naming;
 use elab::naming::{Sought};
-use elab::prog::{CanonBound, Const, Data, Field, Fn, Glue, Head, Item, Limit, Linkage, Order, Param};
+use elab::prog::{CanonBound, CanonId, Const, Data, Field, Fn, Glue, Head, Item, Limit, Linkage};
+use elab::prog::{Order, Param};
 use elab::poison::{note};
 use elab::prog::{NamedRow, PRELUDE, Shape, Sort, TParam, Variant};
 use elab::rowtab::{enter_fn, has_row, leave};
@@ -46,10 +47,12 @@ use place::{Place};
 use refuse::{Refusing};
 use table::{List, Span, put, rows};
 
-// A function whose signature is to come: a trait's provided method, or not.
+// A function whose signature is to come: a trait's provided method, one that runs for such a method
+// where a `canon` serves, or neither.
 pub struct Signed: forget copy {
     pub id: FnId,
     pub provides: Option<EffectId>,
+    pub serves: Option<CanonId>,
 }
 
 // Declares every item of every file.
@@ -376,7 +379,7 @@ fn name_item(
             let id = fn_name(cx, f, order(f, i, 0), core, r, None);
             cx.scopes.declare(f, h.name, Item::Fn(id));
             if h.test && !is_test(cx, h) { cx.prog.blame(Item::Fn(id)) };
-            fns.push(Signed { id, provides: None })
+            fns.push(Signed { id, provides: None, serves: None })
         },
         hir::Item::Const(c) => const_name(cx, f, i, c),
         // A type or an effect std documents is the prelude's.
@@ -392,7 +395,7 @@ fn name_item(
         hir::Item::Handler(h) => {
             if let Some(id) = template::function(cx, f, order(f, i, 0), h) {
                 cx.scopes.declare(f, cx.hir.handlers[h].name, Item::Fn(id));
-                fns.push(Signed { id, provides: None });
+                fns.push(Signed { id, provides: None, serves: None });
                 return
             };
             heads.push(traits::name(cx, f, i, item))
@@ -420,7 +423,7 @@ fn name_item(
             let id = fn_name(cx, f, order(f, i, 0), core, r, None);
             cx.prog.fns.at_mut(id).linkage = Some(Linkage { abi: x.abi, row: None, link: x.link });
             cx.scopes.declare(f, x.sig.name, Item::Fn(id));
-            fns.push(Signed { id, provides: None })
+            fns.push(Signed { id, provides: None, serves: None })
         },
     }
 }
@@ -861,7 +864,7 @@ fn implementation(cx: &mut Cx, f: FileId, i: u32, h: hir::Impl, fns: &mut Buf<Si
         // The `impl`'s parameters come before the method's own.
         cx.prog.add_method(head, name, id);
         cx.prog.fns.at_mut(id).outer = h.tparams;
-        fns.push(Signed { id, provides: None })
+        fns.push(Signed { id, provides: None, serves: None })
     };
     for k in 0..h.consts.len {
         let from = h.consts.at + k;
@@ -894,6 +897,13 @@ fn implementation(cx: &mut Cx, f: FileId, i: u32, h: hir::Impl, fns: &mut Buf<Si
 }
 
 fn signature(cx: &mut Cx, s: Signed) with Refusing {
+    let regions: Buf<TParam> = Buf::new();
+    if let Some(c) = s.serves {
+        let this = cx.types.tys(cx.prog.canon(c).args)[0];
+        let (this, own) = traits::own_regions(cx, this);
+        cx.prog.fns.at_mut(s.id).self_ty = Some(this);
+        regions = own
+    };
     let f = cx.prog.fn_of(s.id);
     let h = cx.hir.fn_row(f.from.expect("a function has its text"));
     let all: Buf<hir::TParam> = Buf::from_slice(rows(&cx.hir.tparams, f.outer));
@@ -953,6 +963,20 @@ fn signature(cx: &mut Cx, s: Signed) with Refusing {
     let linkage = f.linkage.map(|l| linkage(cx, f, l));
     leave(cx);
     let caps = cx.types.caps.id(&b.caps);
+    if let (Some(of), Some(c), Some(this)) = (f.runs_for, s.serves, f.self_ty) {
+        let own = (tps, f.outer.count());
+        let d = traits::served(cx, of, c, (this, &regions), own, &b.caps, (params, ret));
+        let of = cx.prog.fn_of(of);
+        let r = cx.prog.fns.at_mut(s.id);
+        r.tparams = d.tparams;
+        r.caps = d.caps;
+        r.params = d.params;
+        r.ret = d.ret;
+        r.limit = of.limit;
+        r.requires = of.requires;
+        r.ensures = of.ensures;
+        return
+    };
     let r = cx.prog.fns.at_mut(s.id);
     r.tparams = tps;
     r.caps = caps;

@@ -609,6 +609,7 @@ impl Copier<'_> {
         for (q, tr) in &imp.params {
             if let Some((_, a)) = sub.iter().find(|(n, _)| n == q) {
                 self.impl_at(by, tr, a, row, at);
+                self.bounds_at(by, (&imp.tparams, q, tr), a, row, at);
             }
         }
         let user = User {
@@ -617,6 +618,35 @@ impl Copier<'_> {
             at,
         };
         self.uses(&impl_name(imp, row), user);
+    }
+
+    /// `impl_at` for the traits that bound type parameter `p` of `tps` besides `first`, whose row
+    /// `p`'s is: the copy bounds `p` by each at `row` (`rename_bounds`). One whose own row `row`
+    /// does not hold has none there.
+    fn bounds_at(
+        &mut self,
+        by: &str,
+        (tps, p, first): (&[TypeParam], &str, &str),
+        ty: &Ty,
+        row: &Row,
+        at: Span,
+    ) {
+        let env = self.env;
+        let Some(tp) = tps.iter().find(|tp| tp.name == p) else {
+            return;
+        };
+        let others = (tp.bound.canon.iter().map(|b| b.effect.as_str()))
+            .filter(|&tr| tr != first && env.rows.has_row(tr));
+        for tr in others {
+            let held = match ty {
+                Ty::Param(_) => true,
+                _ => (env.rows.row_of(tr, ty, &HashMap::new()))
+                    .is_none_or(|own| own.iter().all(|e| row.contains(e))),
+            };
+            if held {
+                self.impl_at(by, tr, ty, row, at);
+            }
+        }
     }
 
     fn rename_bounds(&mut self, tparams: &mut [TypeParam], cur: &HashMap<String, Row>) {
@@ -735,6 +765,7 @@ impl Copier<'_> {
         let by = self.item.clone();
         for ((s, ty), row) in slots.iter().zip(&args).zip(&t1) {
             self.impl_at(&by, &s.trait_, ty, row, at);
+            self.bounds_at(&by, (&sig.tparams, &s.tparam, &s.trait_), ty, row, at);
         }
         let sub = (slots.iter().map(|s| s.tparam.clone())).zip(args).collect();
         self.uses(&callee.clone(), User { by, sub, at });

@@ -242,6 +242,9 @@ pub(super) struct Demand<'n> {
     early: Vec<Item>,
     /// The unwritten `canon` of each `copy` type, by the type's item.
     copies: FxMap<Item, usize>,
+    /// What runs for each function not reached yet at types of reached `canon`s, which its
+    /// reach reaches (R-Override).
+    overrides: FxMap<Item, Vec<Item>>,
     /// The first unwritten `canon`.
     unwritten: usize,
     /// Whether `Clone` is reached: from the start where an earlier set declares it, whose
@@ -371,6 +374,7 @@ impl<'n> Demand<'n> {
             pending: PerPass::default(),
             early: Vec::new(),
             copies,
+            overrides: FxMap::default(),
             unwritten,
             clone,
             from: None,
@@ -459,6 +463,9 @@ impl<'n> Demand<'n> {
             && let Some(&i) = self.copies.get(&item)
         {
             self.mark(Item::Canon(i));
+        }
+        for by in self.overrides.remove(&item).unwrap_or_default() {
+            self.mark(by);
         }
         match item {
             Item::Body(pass, i) => {
@@ -816,10 +823,21 @@ impl<'n> Demand<'n> {
             handler,
             handler_span: _,
             targs,
+            overrides,
             span: _,
         } = c;
         self.reach(effect);
         self.reach(handler);
+        for o in overrides {
+            match (self.item(&o.provided), self.item(&o.by)) {
+                // One of a file judged is held to what it runs for.
+                (Some(f), Some(by)) if self.reached.contains(&by) => self.mark(f),
+                (Some(f), Some(by)) if !self.reached.contains(&f) => {
+                    self.overrides.entry(f).or_default().push(by)
+                }
+                _ => self.reach(&o.by),
+            }
+        }
         self.tparams(tparams);
         self.targs(effect_args);
         self.targs(targs);

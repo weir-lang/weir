@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use super::edges::By;
 use super::loanstate::Spot;
 use super::places::{Landing, NODE_MOVE, RegionStore, is_handle_target, is_node};
 use super::*;
@@ -3123,7 +3124,7 @@ impl<'p> Checker<'p> {
     /// 1460), so `*self` is checked too, and every depth with it (decision 7315).
     fn self_held(&mut self, ctx: &Ctx, flow: &Flow, span: Span) {
         for n in [ctx.self_state, ctx.self_deps].into_iter().flatten() {
-            self.local_deps(ctx, flow, (n, true), span, Vec::new());
+            self.local_deps(ctx, flow, (n, By::Use), span, Vec::new());
         }
     }
 

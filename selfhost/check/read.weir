@@ -13,7 +13,8 @@ use check::installs;
 use check::cx::{Bound, Cx, Instance, Pending, Place};
 use check::decl::{Canon, CanonBound, CapParam, Clause, Const, Data, Effect, EffectAt, Extern, Fact};
 use check::decl::{FactConst, FactTerm, Fn, Guarded};
-use check::decl::{FnId, Handler, HandlerId, Held, Item, Limit, Op, Param, Reflect, Shape};
+use check::decl::{FnId, Handler, HandlerId, Held, Item, Limit, Op, Overrides, Param, Reflect};
+use check::decl::{Shape};
 use check::decl::{ALL, Lends, Site, Sort, TParam, Unending, Variant};
 use check::entry::{publish};
 use check::expr::{bare};
@@ -1115,6 +1116,14 @@ fn handled(cx: &mut Cx, e: &String, args: List<TyId>) -> Option<EffectAt> with C
     effect_at(cx, effect_of(cx, e)?, args)
 }
 
+// The function called `n`, named at `line`.
+fn function(cx: &mut Cx, n: &String, line: u32) -> Option<FnId> with Checking {
+    let of = cx.names.of(n.as_bytes());
+    if let Some(Item::Fn(f)) = cx.item(of) { return Some(f) };
+    tells(Rule::Name, line, || told(f"unknown function `{*n}`"));
+    None
+}
+
 // Reads `d`, the item at `item` of its program.
 fn canon(cx: &mut Cx, d: &ast::CanonDecl, item: u32, given: Bool) with Checking {
     let ps = tparams(cx, &d.tparams);
@@ -1146,6 +1155,23 @@ fn canon(cx: &mut Cx, d: &ast::CanonDecl, item: u32, given: Bool) with Checking 
     let site = Site { line: d.line, given };
     let head = if let Some(&t) = cx.types.tys(of.args).first() { cx.types.head(t) } else { None };
     let (handler_line, targs_line) = (either(d.handler_line, d.line), d.targs_line);
-    let c = Canon { site, item, tparams: ps, of, handler, args: targs, handler_line, targs_line };
+    let overrides: Buf<Overrides> = Buf::new();
+    for o in &d.overrides {
+        let line = either(o.line, d.line);
+        let (of, by) = (function(cx, &o.provided, line), function(cx, &o.by, line));
+        if let (Some(of), Some(by)) = (of, by) { overrides.push(Overrides { of, by, line }) }
+    };
+    let overrides = put(&mut cx.prog.overrides, &overrides);
+    let c = Canon {
+        site,
+        item,
+        tparams: ps,
+        of,
+        handler,
+        args: targs,
+        handler_line,
+        targs_line,
+        overrides,
+    };
     cx.prog.serve(c, head)
 }

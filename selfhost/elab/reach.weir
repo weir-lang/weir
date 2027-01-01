@@ -485,9 +485,31 @@ fn canon(cx: &Cx, r: &mut Reached, c: CanonId) with Alloc, Panic {
     let c = cx.prog.canon(c);
     add(r, Item::Effect(c.effect));
     add(r, Item::Handler(c.handler));
+    // One whose method nothing reaches runs for nothing, but one of a file judged is held to it.
+    for &g in rows(&cx.prog.provided, c.overrides) {
+        let of = cx.prog.fn_of(g).runs_for.expect("it runs for one");
+        if r.seen.contains(&Item::Fn(of)) {
+            add(r, Item::Fn(g))
+        } else if r.seen.contains(&Item::Fn(g)) {
+            add(r, Item::Fn(of))
+        }
+    };
     tparams(cx, r, c.tparams);
     all(cx, r, c.args);
     all(cx, r, c.targs)
+}
+
+// Adds what runs for `f`, a method that trait `e` provides, at the types of the `impl`s reached.
+fn served(cx: &Cx, r: &mut Reached, f: FnId, e: EffectId) with Alloc, Panic {
+    let next = cx.prog.canons_of(e);
+    while let Some(c) = next {
+        let of = cx.prog.canon(c);
+        next = of.next;
+        if !r.seen.contains(&Item::Canon(c)) { continue };
+        for &g in rows(&cx.prog.provided, of.overrides) {
+            if cx.prog.fn_of(g).runs_for == Some(f) { add(r, Item::Fn(g)) }
+        }
+    }
 }
 
 fn handler(cx: &Cx, r: &mut Reached, h: HandlerId) with Alloc, Panic {
@@ -502,6 +524,7 @@ fn handler(cx: &Cx, r: &mut Reached, h: HandlerId) with Alloc, Panic {
 
 fn signature(cx: &Cx, r: &mut Reached, f: FnId) with Alloc, Panic {
     let sig = cx.prog.fn_of(f);
+    if let Some(e) = sig.provides { served(cx, r, f, e) };
     // The rows of its type parameters, whether or not its own names them.
     if let Some(ss) = cx.rowful.of_fn(f) {
         for s in rows(&cx.rowful.slots, ss) { add(r, Item::Effect(s.stand_in)) }

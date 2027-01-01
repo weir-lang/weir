@@ -30,7 +30,7 @@ pub(super) use callgraph::DIVERGENCES;
 pub(super) use callgraph::Divergence;
 pub(super) use callgraph::{Reach, unit_bodies};
 pub use canon::CANON_LIMIT;
-pub(super) use canon::{Binds, Fuel, bound_text, cap_text, handler_bound_text};
+pub(super) use canon::{Binds, Fuel, bound_text, cap_text, handler_bound_text, trait_cap};
 pub use canon::{CanonCap, ReflField, ReflVariant, Resolved, match_pattern};
 pub use claims::{ClaimCmp, ClaimRange, ClaimValue, Claims, FnClaims, Relation};
 pub(super) use constant::not_frozen;

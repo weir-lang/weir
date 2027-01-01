@@ -6,10 +6,10 @@ use std::result::{catch};
 use std::string::{Display, String};
 use ast;
 use check::canon::{Search, Spend, fits, is_region_bound, is_trait, matching_self, trait_cap};
-use check::decl::{Canon, EffectAt};
+use check::decl::{Canon, EffectAt, FnId};
 use check::show;
-use check::types::{ERROR, Inst, Region, TyId};
-use interp::code::{Op, Pc, Reg, With};
+use check::types::{ERROR, Inst, ParamId, Region, TyId};
+use interp::code::{HandlerAt, Op, Pc, Reg, With};
 use interp::compile::call::{cap_effect, caps};
 use interp::compile::cx::{Around, Bind, Cx, count};
 use interp::compile::flow::{block};
@@ -191,6 +191,50 @@ fn supplied(cc: &Cx, need: EffectAt, given: &Buf<Given>) -> Option<Reg> with Pan
 
 // The declaration that serves `at`, and its handler's type arguments there.
 fn serving(cc: &mut Cx, at: EffectAt) -> Option<(Canon, List<TyId>)> with Alloc, Panic {
+    let (d, sub) = matching(cc, at)?;
+    let args = cc.decls.types.all_at(d.args, &sub);
+    Some((d, cc.decls.types.bare_all(args)))
+}
+
+// What a call runs in the place of the function it names (R-Override).
+pub struct Overridden: forget copy {
+    pub by: FnId,
+    pub args: List<TyId>,
+    // The capability among the call's that is to be an installation of the handler: with another's, the
+    // function itself runs.
+    pub cap: Option<(u32, HandlerAt)>,
+}
+
+// What `f` at `args` is overridden by.
+pub fn overridden(cc: &mut Cx, f: FnId, args: List<TyId>) -> Option<Overridden> with Alloc, Panic {
+    if !cc.decls.prog.overrides.iter().any(|o| o.of == f) { return None };
+    let effect = cc.decls.prog.canons.iter().find(
+        |c| rows(&cc.decls.prog.overrides, c.overrides).iter().any(|o| o.of == f),
+    )?.of.effect;
+    let own: Buf<ParamId> = Buf::new();
+    cc.decls.prog.types_of(cc.decls.prog.effect(effect).tparams, &mut own);
+    let given: Buf<TyId> = Buf::from_slice(cc.decls.types.tys(args));
+    if given.len() < own.len() { return None };
+    let at = EffectAt { effect, args: cc.decls.types.list(&given[..own.len()]) };
+    let (d, sub) = matching(cc, at)?;
+    let &o = rows(&cc.decls.prog.overrides, d.overrides).iter().find(|o| o.of == f)?;
+    let (ps, to): (Buf<ParamId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    cc.decls.prog.types_of(d.tparams, &mut ps);
+    for &p in &ps { to.push(sub.types.iter().find(|x| x.0 == p)?.1) };
+    to.extend_from_slice(&given[own.len()..]);
+    let caps = rows(&cc.decls.prog.caps, cc.decls.prog.fun(f).caps);
+    let i = caps.iter().position(|c| c.ty.is_some_and(|t| t.effect == effect));
+    let cap = i.map(|i| {
+        let args = cc.decls.types.all_at(d.args, &sub);
+        let args = cc.decls.types.bare_all(args);
+        (count(i), shape::handler(cc, d.handler, args))
+    });
+    let args = cc.decls.types.list(&to);
+    Some(Overridden { by: o.by, args: cc.decls.types.bare_all(args), cap })
+}
+
+// The declaration that serves `at`, and what its parameters are there.
+fn matching(cc: &mut Cx, at: EffectAt) -> Option<(Canon, Inst)> with Alloc, Panic {
     if !is_trait(&cc.decls, at.effect) { return None };
     let &this = cc.decls.types.tys(at.args).first()?;
     let s = Search::new(Region::Ambient);
@@ -201,6 +245,5 @@ fn serving(cc: &mut Cx, at: EffectAt) -> Option<(Canon, List<TyId>)> with Alloc,
         let (p, u) = (cc.decls.types.tys(d.of.args)[i], cc.decls.types.tys(at.args)[i]);
         if !fits(&mut cc.decls.types, p, u, d.tparams, &mut sub) { return None }
     };
-    let args = cc.decls.types.all_at(d.args, &sub);
-    Some((d, cc.decls.types.bare_all(args)))
+    Some((d, sub))
 }

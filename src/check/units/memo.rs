@@ -1075,8 +1075,12 @@ fn same_canon(a: &CanonDecl, b: &CanonDecl) -> bool {
         handler,
         handler_span: _,
         targs,
+        overrides,
         span: _,
     } = a;
+    let named = |o: &[Override]| -> Vec<(String, String)> {
+        (o.iter().map(|o| (o.provided.clone(), o.by.clone()))).collect()
+    };
     (tparams, effect, effect_span, effect_args, handler, targs)
         == (
             &b.tparams,
@@ -1086,6 +1090,7 @@ fn same_canon(a: &CanonDecl, b: &CanonDecl) -> bool {
             &b.handler,
             &b.targs,
         )
+        && named(overrides) == named(&b.overrides)
 }
 
 /// Whether two functions declare alike. Their return and bound spans are left out: the whole
@@ -1312,6 +1317,7 @@ mod tests {
             handler: "EqInt".into(),
             handler_span: at(1),
             targs: targs.iter().map(|(t, lo)| (t.clone(), at(*lo))).collect(),
+            overrides: Vec::new(),
             span: at(targs.len() as u32),
         }
     }

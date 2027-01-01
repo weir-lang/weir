@@ -701,6 +701,7 @@ pub fn emit(
         effect_args: canon_args,
         handler: handler_name,
         handler_span: c.span,
+        overrides: Vec::new(),
         span: c.span,
     };
     out.closures.push(Items {
