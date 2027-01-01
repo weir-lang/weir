@@ -1194,6 +1194,7 @@ fn met(cx: &mut Cx, r: &Run, a: &Arg, b: &Arg) -> Bool with Alloc, Panic {
         if leads_apart(r, p, q) { return false };
         if r.u.overlaps(p, q) { return true }
     };
+    if writes_above(r, a, b) { return true };
     let out: BitSet<Dep> = BitSet::new();
     shared(r, &a.at, &b.at, &mut out);
     shared(r, &a.at, &b.inner, &mut out);
@@ -1208,6 +1209,27 @@ fn met(cx: &mut Cx, r: &Run, a: &Arg, b: &Arg) -> Bool with Alloc, Panic {
     both.intersect_with(&b.apart);
     out.union_with(&r.u.held_apart(cx, to, &both, &b.of));
     collide(r, a, b, &out)
+}
+
+// Whether `b` has some elements that were taken through a loan of elements by which `a` writes: two loans say
+// where those lie, and no storage does. Of two that neither was taken through, a write by one would have ended
+// the other by now.
+fn writes_above(r: &Run, a: &Arg, b: &Arg) -> Bool with Alloc, Panic {
+    let by = r.u.parts_among(&a.writes, true);
+    if by.is_empty() { return false };
+    // What holds a loan names those that it was taken through too, by which it writes nothing.
+    let own = r.u.top(&a.of);
+    for d in &a.reach {
+        if r.u.is_storage(d) {
+            own.union_with(&r.u.top(&r.u.live(d)));
+        }
+    };
+    by.intersect_with(&own);
+    if by.is_empty() { return false };
+    for d in &r.u.parts_among(&b.apart, false) {
+        if !by.contains(d) && excl::meets(&r.u.above(&only(d)), &by) { return true }
+    };
+    false
 }
 
 // Whether `a` writes what `b` reaches beside the storage `out`, where they are apart.

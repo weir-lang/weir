@@ -707,17 +707,18 @@ fn between(cx: &mut Cx, s: &Nodes, v: ValId, parts: Parts, line: u32, out: &mut 
     if let Ty::Borrow(_, u) = cx.ty(cx.here.trace.val(v).0) {
         // The borrow itself is not stored where it leads.
         for x in &s.of(Node::Val(v)) {
-            let is_it = x.own && !(x.node is Node::Local(_))
-                || match x.node {
-                    // What an answer leads to besides may lie there too.
-                    Local(l) => {
-                        let t = cx.local_of(l).ty;
-                        x.own && in_place(cx, u, t) || is_past(cx, u, t)
-                    },
-                    // What a parameter's own parts bring its callers are told.
-                    Behind(_) => true,
-                    _ => false,
-                };
+            // The type of the storage that it is, or that a parameter leads to.
+            let there = match x.node {
+                Local(l) => Some(cx.local_of(l).ty),
+                Behind(l) if origin::is_local(l) => { into::referent(cx, cx.local_of(l).ty) },
+                _ => None,
+            };
+            let is_it = if let Some(t) = there {
+                // What an answer leads to besides may lie there too.
+                x.own && in_place(cx, u, t) || is_past(cx, u, t)
+            } else {
+                x.own || x.node is Node::Behind(_)
+            };
             if is_it { own.retain(|o| o.node != x.node) }
         }
     };
