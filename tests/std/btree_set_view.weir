@@ -1,0 +1,77 @@
+// `BTreeSet`'s lookups and removals by a key's view against those by the key: words of every length
+// to three over two letters, half of them held, in a tree of `String`s and one of `Buf<u8>`s. Each
+// view that finds a key finds that one, none makes a key (no allocation is granted), and `check`
+// proves the tree after each removal.
+use std::alloc::{Quota};
+use std::btree::{BTreeSet};
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_ok};
+
+// The words, from the empty one to `bbb`.
+fn words() -> Buf<Buf<u8>> with Alloc {
+    let all: Buf<Buf<u8>> = Buf::new();
+    all.push(Buf::new());
+    for a in b"ab" {
+        all.push(Buf::from_slice(&[*a]));
+        for b in b"ab" {
+            all.push(Buf::from_slice(&[*a, *b]));
+            for c in b"ab" { all.push(Buf::from_slice(&[*a, *b, *c])) }
+        }
+    };
+    all
+}
+
+#[test]
+fn of_strings() with Alloc, Panic {
+    let all = words();
+    let s: BTreeSet<String> = BTreeSet::new();
+    for w in &all, i in 0.. {
+        if i % 2 == 0 {
+            s.insert(String::from_utf8_lossy(w));
+        }
+    };
+    let n = s.len();
+    for w in &all, i in 0.. {
+        let (held, w) = (i % 2 == 0, &w[..]);
+        assert_eq(s.contains_view(w), held);
+        assert_eq(s.get_view(w).map(|k| k.as_bytes() == w), if held { Some(true) } else { None });
+        let gone = if i % 4 == 0 {
+            s.take_view(w).map(|k| k.as_bytes() == w) == Some(true)
+        } else {
+            s.remove_view(w)
+        };
+        assert_eq(gone, held);
+        if held { n -= 1 };
+        assert_eq(s.len(), n);
+        assert(!s.contains_view(w), "it is gone");
+        assert_ok(s.check());
+    };
+    assert(s.is_empty(), "each was found")
+}
+
+#[test]
+fn of_bytes_with_nothing_made() with Alloc, Panic {
+    let all = words();
+    let s: BTreeSet<Buf<u8>> = BTreeSet::new();
+    for w in &all, i in 0.. {
+        if i % 3 == 0 {
+            s.insert(w.clone());
+        }
+    };
+    let found = with Quota(0) {
+        let n = 0;
+        for w in &all {
+            let w = &w[..];
+            if s.contains_view(w) && s.get_view(w).is_some() && s.remove_view(w) { n += 1 }
+        };
+        Some(n)
+    };
+    assert_eq(found, Some(5));
+    assert(s.is_empty(), "each was found")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

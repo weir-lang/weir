@@ -243,6 +243,8 @@ pub fn example_files(ext: &str) -> Vec<PathBuf> {
             "examples/bank",
             "examples/kvstore",
             "examples/durable",
+            "examples/find",
+            "examples/markdown",
             "examples/raft",
             "examples/ffi/sqlite",
             "playground/landing",

@@ -1,0 +1,53 @@
+// `std::id`'s tables and `std::graph` in a region other than the caller's: `kept` names `heap`'s
+// allocator alone and answers what it made there, and `scratch` makes the like in an arena it owns
+// and answers numbers. What reads or joins another of its kind takes one of any region.
+use std::buf::{Buf};
+use std::graph::{Edges};
+use std::id::{BitSet, IdMap, Interner, ListInterner, Table};
+use std::string::{String};
+use std::test::{assert_eq};
+
+fn kept() -> (Table<u32, String in heap> in heap, BitSet<u32> in heap) with Alloc in heap, Panic {
+    let t: Table<u32, String in heap> in heap = Table::new();
+    for s in ["a", "b", "c"] {
+        t.push(String::from_str(s));
+    };
+    t.pop();
+    let s: BitSet<u32> in heap = BitSet::new();
+    s.insert_range(60..=130);
+    s.remove_range(64..=127);
+    (t, s)
+}
+
+fn scratch(also: &BitSet<u32>) -> (usize, usize) with Alloc in heap, Panic {
+    let ar = arena();
+    with ar;
+    let s: BitSet<u32> = BitSet::new();
+    s.insert(200);
+    s.union_with(also);
+    let m: IdMap<u32, usize> = IdMap::new();
+    for i in &s {
+        m.insert(i, m.len());
+    };
+    let names: Interner<u32, Buf<u8>> = Interner::new();
+    for w in "a b a c".split(" ") {
+        names.id_view(w, |w| w.to_buf());
+    };
+    let lists: ListInterner<u32, u32> = ListInterner::new();
+    let one = lists.id(&[1, 2]);
+    assert_eq(lists.id(&[1, 2]), one);
+    let g = Edges::from_pairs(names.len(), &[(0u32, 1u32), (1, 2), (2, 0)]);
+    (m.get(200).copied() ?? 0, names.len() * 100 + lists.len() * 10 + g.components().len())
+}
+
+fn main() -> usize with Alloc in heap, Free, Panic {
+    let (t, s) = kept();
+    assert_eq((t.len(), t.at(1).as_bytes()[0]), (2, b'b'));
+    assert_eq(s.len(), 4 + 3);
+    let (last, n) = scratch(&s);
+    assert_eq(last, 7);
+    n
+}
+
+//> outcome: value 321
+//> trace:

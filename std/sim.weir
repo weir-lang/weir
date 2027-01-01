@@ -16,8 +16,8 @@ use error::{ErrorKind, InputOutputError, AlreadyExists, DirectoryNotEmpty};
 use buf::{Buf};
 // `clear`'s `Dir::names` needs `std::scan`, which `std::fs` loads only for a program naming it.
 use scan::{};
-use device::{NO_DEADLINE, disk_lose, disk_settle, disk_unsynced, op_accept, op_close, op_connect, op_fstat, op_linkat, op_list, op_listen, op_lock, op_mkdirat, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_set_size, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_write_at};
-use sched::{slot_bytes_at, slot_cancel_all, slot_done, slot_drop, slot_enabled, slot_fail_at, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_kill, slot_killed, slot_label, slot_label_at, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_reap_at, slot_short_at, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
+use device::{NO_DEADLINE, disk_lose, disk_settle, disk_unsynced, op_accept, op_close, op_connect, op_cwd, op_fstat, op_linkat, op_list, op_listen, op_lock, op_mkdirat, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_set_size, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_timeout, op_write_at};
+use sched::{slot_bytes_at, slot_cancel, slot_cancel_all, slot_done, slot_drop, slot_enabled, slot_fail_at, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_kill, slot_killed, slot_label, slot_label_at, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_reap_at, slot_short_at, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
 
 /// A clock stopped at `t` that runs no tasks: `sleep` moves it forward and returns at once.
 /// Install it as `with SimClock(0) { … }`.
@@ -1351,7 +1351,8 @@ handler NetWorld(
 ///
 /// The world's machine boots on an empty disk: what an earlier world left in the `Loopback` tree
 /// is removed, durably, when it starts, and what it leaves stays readable (`disk_root()`) once it
-/// has returned, until the next world starts.
+/// has returned, until the next world starts. The times of its files are not of its clock but of the
+/// device's (`std::memfs`), so `sleep` between two writes does not part them.
 ///
 /// A task may borrow `portable` state declared outside the call (a server's counters the test
 /// reads once `net_world` returns): `Nodes` is installed inside the call, so it ends before they
@@ -1524,8 +1525,10 @@ fn crashes(down: &Atomic<Bool>, p: Int) -> Bool with Draw, Loopback {
 /// are settled as `Draw.pick(n)` answers among the `n` ways `disk_unsynced` and `disk_settle`
 /// count: lost (the common arm), kept, or torn, a file's last write cut to its first half,
 /// missing its first half, or missing its second half with the file as long as if it were
-/// written (a missing byte reads as before the write, zero past the file's old end). What a
-/// failed sync left is lost either way. A crash calls it where it happens, before anything
+/// written (a missing byte reads as before the write, zero past the file's old end). Of two or more
+/// writes to one file with no sync between them, the oldest may also be lost and the later ones
+/// kept: a commit mark may be there without what it commits. What a failed sync left is lost either
+/// way. A crash calls it where it happens, before anything
 /// closes a file, since a close syncs.
 pub fn lose_unsynced(who: Int) with Draw any cross, Loopback any {
     let ways = disk_unsynced(who);
@@ -1632,127 +1635,97 @@ const CREATE: Int = 4;
 const TRUNC: Int = 8;
 const DIR: Int = 32;
 
-// `disk_world`'s machine (systems.md §21.14): `std::memfs::MemFs` over the root's `Loopback`,
-// whose simulated tree is the disk, its root the directory `home` beneath `top`, with the
-// disk's faults decided in each op's clause. An op that changes the disk (a `write_at`, `sync`,
-// `set_len`, `mkdir`, `remove`, `rename` or `hard_link`, an `open` that creates or truncates) sets `after`, and the
-// boot's next op but `close` is a crash point: a crash settles the disk, sets `down` and cancels
-// the boot there, before that op. From then on every op but `close` is cancelled in its clause;
-// a `close`, which `Fs` never cancels, meets a disk with nothing unsynced, so the dying boot
-// changes nothing more. A `close` that finds something unsynced is a crash point too, before it
-// syncs: the boot then runs on to its next op, told that the close failed (`LastClose`). The
-// `with` body is its one strand.
+// The simulated tree on a machine that may go down.
+effect Machine : MemTree default portable migrates cross {
+    // The machine is down: ends the code that performs it, or answers where a `shield` covers it.
+    once fn off();
+}
+
+// `disk_world`'s disk (systems.md §21.14): `std::memfs::MemFs` over the root's `Loopback`,
+// whose simulated tree is the disk, with the disk's faults decided in each op's clause. An op that changes the disk (a `write_at`, `sync`,
+// `set_len`, `mkdir`, `remove`, `rename`, `symlink` or `hard_link`, an `open` that creates or
+// truncates) sets `after`, and the boot's next op but `close` is a crash point (`Crashing`): a
+// crash settles the disk, sets `down` and ends the boot there, before that op. From then on every
+// op but `close` ends it; a `close`, which `Fs` never cancels, meets a disk with nothing unsynced,
+// so the dying boot changes nothing more. A `close` that finds something unsynced is a crash point
+// too, before it syncs. The `with` body is its one strand.
 handler DiskWorld(
     s: Slots<Unit, once>,
-    top: &Fd,
-    home: &[u8],
-    down: &Atomic<Bool>,
-    after: Atomic<Bool>,
+    after: &Atomic<Bool>,
     disk: Disk,
-): shared cross for MemTree with Draw, Loopback {
+): shared cross for Machine with Draw, Loopback {
+    // A timer asked to cancel at once, which a cancel always beats, but which no request reaches
+    // where a `shield` covers the wait (R-Device clause 7).
+    once fn off() cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_timeout(1));
+        slot_cancel(self.s, w)
+    }
     once fn root_errno() cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(self.top, self.home, READ | DIR, 0o644))
-        }
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_cwd())
     }
     once fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            self.after.store(flags & (CREATE | TRUNC) != 0, SeqCst);
-            let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(dir, path, flags, mode))
-        }
+        self.after.store(flags & (CREATE | TRUNC) != 0, SeqCst);
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_openat(dir, path, flags, mode))
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            match byte_fault(self.disk, false, b.len()) {
-                Err(e) => resume k(Err(e)),
-                Ok(m) => {
-                    if m < b.len() {
-                        let w = slot_new(self.s);
-                        slot_submit(self.s, w, k, op_read_at(f, &mut b[..m], off))
-                    } else {
-                        let w = slot_new(self.s);
-                        slot_submit(self.s, w, k, op_read_at(f, b, off))
-                    }
-                },
-            }
+        match byte_fault(self.disk, false, b.len()) {
+            Err(e) => resume k(Err(e)),
+            Ok(m) => {
+                if m < b.len() {
+                    let w = slot_new(self.s);
+                    slot_submit(self.s, w, k, op_read_at(f, &mut b[..m], off))
+                } else {
+                    let w = slot_new(self.s);
+                    slot_submit(self.s, w, k, op_read_at(f, b, off))
+                }
+            },
         }
     }
     once fn write_at_errno(f: &Fd, b: &[u8], off: usize) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            match byte_fault(self.disk, true, b.len()) {
-                Err(e) => resume k(Err(e)),
-                Ok(m) => {
-                    self.after.store(true, SeqCst);
-                    if m < b.len() {
-                        let w = slot_new(self.s);
-                        slot_submit(self.s, w, k, op_write_at(f, &b[..m], off))
-                    } else {
-                        let w = slot_new(self.s);
-                        slot_submit(self.s, w, k, op_write_at(f, b, off))
-                    }
-                },
-            }
+        match byte_fault(self.disk, true, b.len()) {
+            Err(e) => resume k(Err(e)),
+            Ok(m) => {
+                self.after.store(true, SeqCst);
+                if m < b.len() {
+                    let w = slot_new(self.s);
+                    slot_submit(self.s, w, k, op_write_at(f, &b[..m], off))
+                } else {
+                    let w = slot_new(self.s);
+                    slot_submit(self.s, w, k, op_write_at(f, b, off))
+                }
+            },
         }
     }
     once fn sync_errno(f: &Fd) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            sync_fails(f, self.disk.fail);
-            self.after.store(true, SeqCst);
-            let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_sync(f))
-        }
+        sync_fails(f, self.disk.fail);
+        self.after.store(true, SeqCst);
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_sync(f))
     }
     once fn size_errno(f: &Fd) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_size(f))
-        }
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_size(f))
     }
     once fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            self.after.store(true, SeqCst);
-            let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_mkdirat(dir, path, mode))
-        }
+        self.after.store(true, SeqCst);
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_mkdirat(dir, path, mode))
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            self.after.store(true, SeqCst);
-            let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_removeat(dir, path))
-        }
+        self.after.store(true, SeqCst);
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_removeat(dir, path))
     }
     once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            self.after.store(true, SeqCst);
-            let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_renameat(dir, from, to, how))
-        }
+        self.after.store(true, SeqCst);
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_renameat(dir, from, to, how))
     }
     once fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else if eio(self.disk.fail) {
+        if eio(self.disk.fail) {
             resume k(Err(5))
         } else {
             self.after.store(true, SeqCst);
@@ -1761,31 +1734,21 @@ handler DiskWorld(
         }
     }
     once fn set_len_errno(f: &Fd, len: usize, reserve: Int) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            match len_fault(self.disk, reserve) {
-                Some(e) => resume k(Err(e)),
-                None => {
-                    self.after.store(true, SeqCst);
-                    let w = slot_new(self.s);
-                    slot_submit(self.s, w, k, op_set_size(f, len, reserve))
-                },
-            }
+        match len_fault(self.disk, reserve) {
+            Some(e) => resume k(Err(e)),
+            None => {
+                self.after.store(true, SeqCst);
+                let w = slot_new(self.s);
+                slot_submit(self.s, w, k, op_set_size(f, len, reserve))
+            },
         }
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else {
-            let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_list(dir, b, at))
-        }
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_list(dir, b, at))
     }
     once fn metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else if eio(self.disk.fail) {
+        if eio(self.disk.fail) {
             resume k(Err(5))
         } else {
             let w = slot_new(self.s);
@@ -1793,9 +1756,7 @@ handler DiskWorld(
         }
     }
     once fn symlink_metadata_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else if eio(self.disk.fail) {
+        if eio(self.disk.fail) {
             resume k(Err(5))
         } else {
             let w = slot_new(self.s);
@@ -1803,9 +1764,7 @@ handler DiskWorld(
         }
     }
     once fn fd_metadata_errno(f: &Fd, b: &mut [u8]) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else if eio(self.disk.fail) {
+        if eio(self.disk.fail) {
             resume k(Err(5))
         } else {
             let w = slot_new(self.s);
@@ -1813,9 +1772,7 @@ handler DiskWorld(
         }
     }
     once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else if eio(self.disk.fail) {
+        if eio(self.disk.fail) {
             resume k(Err(5))
         } else {
             let w = slot_new(self.s);
@@ -1823,9 +1780,7 @@ handler DiskWorld(
         }
     }
     once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
-        if stops(self.down, &self.after, self.disk.crash) {
-            cancel k
-        } else if eio(self.disk.fail) {
+        if eio(self.disk.fail) {
             resume k(Err(5))
         } else {
             self.after.store(true, SeqCst);
@@ -1839,10 +1794,6 @@ handler DiskWorld(
         ()
     }
     linear fn close_errno(fd: Fd) cont k {
-        // A close brings what was written to the disk, so the machine may crash before it does.
-        if !self.down.load(SeqCst) && disk_unsynced(-1) > 0 {
-            let _ = crashes(self.down, self.disk.crash);
-        };
         let w = slot_new(self.s);
         slot_submit(self.s, w, k, op_close(fd));
         ()
@@ -1864,18 +1815,108 @@ handler DiskWorld(
     }
 }
 
-// Answers the close at which the machine crashed (`down`) with `EIO`: the boot, which `Fs` never
-// cancels in a close, runs on to its next op, and must not take what it closed for durable.
-handler LastClose(down: &Atomic<Bool>): shared cross for MemTree with
-    MemTree portable,
-    Alloc portable,
-{
+// Whether the machine is down at this operation, which ends the code that performs it. `true` comes
+// back only where a `shield` covers that code: no cancel may end it, so the operation is to answer
+// `EIO` and the code runs on to its next one outside.
+fn is_down(down: &Atomic<Bool>, after: &Atomic<Bool>, p: Int) -> Bool with Draw, Loopback, Machine {
+    let stops = stops(down, after, p);
+    if stops { off() };
+    stops
+}
+
+// A boot on `DiskWorld`, its root the directory `home` beneath `top`, with its crash points, `p` in
+// a hundred. A close at which the machine crashed answers `EIO`: the boot, which `Fs` never cancels
+// in a close, runs on to its next op, and must not take what it closed for durable.
+handler Crashing(
+    top: &Fd,
+    home: &[u8],
+    down: &Atomic<Bool>,
+    after: &Atomic<Bool>,
+    p: Int,
+): shared cross for MemTree with Machine portable, Alloc portable, Draw, Loopback portable {
+    fn root_errno() {
+        if is_down(self.down, self.after, self.p) {
+            Err(5)
+        } else {
+            open_errno(self.top, self.home, READ | DIR, 0o644)
+        }
+    }
+    fn open_errno(dir, path, flags, mode) {
+        if is_down(self.down, self.after, self.p) {
+            Err(5)
+        } else {
+            open_errno(dir, path, flags, mode)
+        }
+    }
+    fn read_at_errno(f, b, off) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { read_at_errno(f, b, off) }
+    }
+    fn write_at_errno(f, b, off) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { write_at_errno(f, b, off) }
+    }
+    fn sync_errno(f) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { sync_errno(f) }
+    }
+    fn size_errno(f) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { size_errno(f) }
+    }
+    fn mkdir_errno(dir, path, mode) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { mkdir_errno(dir, path, mode) }
+    }
+    fn remove_errno(dir, path) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { remove_errno(dir, path) }
+    }
+    fn rename_errno(dir, from, to, how) {
+        if is_down(self.down, self.after, self.p) {
+            Err(5)
+        } else {
+            rename_errno(dir, from, to, how)
+        }
+    }
+    fn hard_link_errno(dir, from, to) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { hard_link_errno(dir, from, to) }
+    }
+    fn set_len_errno(f, len, reserve) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { set_len_errno(f, len, reserve) }
+    }
+    fn list_errno(dir, b, at) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { list_errno(dir, b, at) }
+    }
+    fn metadata_errno(dir, path, b) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { metadata_errno(dir, path, b) }
+    }
+    fn symlink_metadata_errno(dir, path, b) {
+        if is_down(self.down, self.after, self.p) {
+            Err(5)
+        } else {
+            symlink_metadata_errno(dir, path, b)
+        }
+    }
+    fn fd_metadata_errno(f, b) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { fd_metadata_errno(f, b) }
+    }
+    fn read_link_errno(dir, path, b) {
+        if is_down(self.down, self.after, self.p) { Err(5) } else { read_link_errno(dir, path, b) }
+    }
+    fn symlink_errno(dir, original, link) {
+        if is_down(self.down, self.after, self.p) {
+            Err(5)
+        } else {
+            symlink_errno(dir, original, link)
+        }
+    }
     fn close_errno(fd) {
         let was = self.down.load(SeqCst);
+        // A close brings what was written to the disk, so the machine may crash before it does.
+        if !was && disk_unsynced(-1) > 0 {
+            let _ = crashes(self.down, self.p);
+        };
         let r = close_errno(fd);
         if !was && self.down.load(SeqCst) { Err(5) } else { r }
     }
-    ..MemTree
+    fn lock_errno(f, how) {
+        lock_errno(f, how)
+    }
 }
 
 // Boots `boot` on the disk `home` beneath `top` until a boot runs to its end: its value. A
@@ -1890,12 +1931,10 @@ fn boots<T: drops {Alloc}>(
     let more = true;
     while more {
         let down = atomic(false);
-        with DiskWorld(slots(), top, home, &down, atomic(false), disk) {
-            if disk.crash > 0 {
-                with LastClose(&down) { out = Some(boot()) }
-            } else {
-                out = Some(boot())
-            }
+        let after = atomic(false);
+        with DiskWorld(slots(), &after, disk) {
+            with Crashing(top, home, &down, &after, disk.crash);
+            out = Some(boot())
         };
         more = down.load(SeqCst)
     };
@@ -2003,29 +2042,34 @@ pub enum Cut<T> {
 }
 
 /// Runs `body` for its first `n` file operations and cuts the power at the next, over an [`Fs`]
-/// of the simulated tree ([`std::memfs::MemFs`]'s): the operation does nothing, what no sync made
+/// of its own of the simulated tree, the one [`std::memfs::MemFs`] serves: the operation does nothing, what no sync made
 /// durable is left as `how` says, and `body` stops there, its guards and drop glue run and its
 /// descriptors closed, as a killed process's are. A `close` is an operation too, which cannot
-/// stop `body`: it answers `EIO` (5), and `body` stops at the next one.
+/// stop `body`: it answers `EIO` (5), and `body` stops at the next one. So does an operation inside
+/// a `shield`, which nothing may cut short ([`Dir::write_atomic`] has two).
 ///
 /// `how` has a digit for each unsynced item, the name changes first and then each file's writes,
 /// the first digit the lowest and each in the base of that item's ways: 0, lost; 1, kept; 2 or
-/// more, torn, the last write half there, or the last name change alone taken back
-/// ([`std::device::disk_settle`]). So `how` 0 loses every item, and a rename may reach the disk
-/// where the bytes it names did not.
+/// more, torn, the last write half there, or the last name change alone taken back; and last, of a
+/// file with several writes, the oldest alone lost ([`std::device::disk_settle`]). So `how` 0 loses
+/// every item, and a rename may reach the disk where the bytes it names did not.
 ///
 /// Trying every `n`, and for each every `how` below the most `ways` any of them gave, meets every
 /// place a program can be interrupted, with nothing drawn at random: [`every_cut`] is that loop.
 pub fn power_cut<T: drops {Alloc}>(
     n: Int,
     how: Int,
-    body: fn() -> T within edges {A, S} with Fs any portable cross,
-) -> Cut<T> with Fs any portable cross, Alloc {alloc: tail} portable, Loopback portable {
+    body: fn() -> T within edges {S} with Fs any portable cross,
+) -> Cut<T> with Alloc {alloc: tail} portable, Loopback portable {
     let left = atomic(n);
     let ways = atomic(0);
-    let out = with Dark {
+    let out = None;
+    let after = atomic(false);
+    with SimRandom(atomic(0));
+    with Sampled;
+    with DiskWorld(slots(), &after, Disk { fail: 0, short: 0, full: 0, crash: 0 }) {
         with Powered(&left, how, &ways);
-        Some(body())
+        out = Some(body())
     };
     match out {
         Some(v) if left.load(SeqCst) >= 0 => Finished(v),
@@ -2055,11 +2099,11 @@ pub fn failing<T>(
 /// with whether `run` ended before the cut, as it does the last time. Each is given the tree's
 /// root. `check` says what must hold: that a store opens, and has all that `run` was told is
 /// durable. The runs at one operation are the product of the ways of what is unsynced there, 3
-/// for names and up to 5 a file, so a `run` that leaves many files unsynced at once has many:
+/// for names and up to 7 a file, so a `run` that leaves many files unsynced at once has many:
 /// natively they take no fuel (`weir test --native`).
 pub fn every_cut(
     make: fn(&Dir) within edges {A, S} with Fs any portable cross,
-    run: fn(&Dir) within edges {A, S} with Fs any portable cross,
+    run: fn(&Dir) within edges {S} with Fs any portable cross,
     check: fn(&Dir, Bool) within edges {A, S} with Fs any portable cross,
 ) with
     MemTree any portable cross,
@@ -2098,17 +2142,6 @@ pub fn every_cut(
 
 const NO_TREE: Str = "std::sim::every_cut: the tree does not open";
 
-// The power going: the body unwinds to `power_cut`.
-effect Dead {
-    raise fn dead() -> !;
-}
-
-handler Dark<T: linear> for Dead -> Option<T> {
-    fn dead() {
-        None
-    }
-}
-
 // Whether the power is off at this operation, the first to find `left` at 0 settling each unsynced
 // item as its digit of `how` says and leaving in `ways` the product of their ways.
 fn is_off(left: &Atomic<Int>, how: Int, ways: &Atomic<Int>) -> Bool with Loopback {
@@ -2128,81 +2161,82 @@ fn is_off(left: &Atomic<Int>, how: Int, ways: &Atomic<Int>) -> Bool with Loopbac
     i <= 0
 }
 
-// Ends the body at an operation the power is off at.
-fn on(left: &Atomic<Int>, how: Int, ways: &Atomic<Int>) with Loopback, Dead {
-    if is_off(left, how, ways) { dead() }
+// Whether the power is off at this operation, which ends the body (`is_down`).
+fn is_cut(left: &Atomic<Int>, how: Int, ways: &Atomic<Int>) -> Bool with Loopback, Machine {
+    let cut = is_off(left, how, ways);
+    if cut { off() };
+    cut
 }
 
 // `power_cut`'s handler of `Fs`.
 handler Powered(left: &Atomic<Int>, how: Int, ways: &Atomic<Int>): shared cross for Fs with
-    Fs portable,
+    Machine portable,
     Alloc portable,
     Loopback portable,
-    Dead,
 {
     fn open_errno(dir, path, flags, mode) {
-        on(self.left, self.how, self.ways);
-        open_errno(dir, path, flags, mode)
+        if is_cut(self.left, self.how, self.ways) {
+            Err(5)
+        } else {
+            open_errno(dir, path, flags, mode)
+        }
     }
     fn read_at_errno(f, b, off) {
-        on(self.left, self.how, self.ways);
-        read_at_errno(f, b, off)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { read_at_errno(f, b, off) }
     }
     fn write_at_errno(f, b, off) {
-        on(self.left, self.how, self.ways);
-        write_at_errno(f, b, off)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { write_at_errno(f, b, off) }
     }
     fn sync_errno(f) {
-        on(self.left, self.how, self.ways);
-        sync_errno(f)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { sync_errno(f) }
     }
     fn size_errno(f) {
-        on(self.left, self.how, self.ways);
-        size_errno(f)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { size_errno(f) }
     }
     fn mkdir_errno(dir, path, mode) {
-        on(self.left, self.how, self.ways);
-        mkdir_errno(dir, path, mode)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { mkdir_errno(dir, path, mode) }
     }
     fn remove_errno(dir, path) {
-        on(self.left, self.how, self.ways);
-        remove_errno(dir, path)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { remove_errno(dir, path) }
     }
     fn rename_errno(dir, from, to, how) {
-        on(self.left, self.how, self.ways);
-        rename_errno(dir, from, to, how)
+        if is_cut(self.left, self.how, self.ways) {
+            Err(5)
+        } else {
+            rename_errno(dir, from, to, how)
+        }
     }
     fn hard_link_errno(dir, from, to) {
-        on(self.left, self.how, self.ways);
-        hard_link_errno(dir, from, to)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { hard_link_errno(dir, from, to) }
     }
     fn set_len_errno(f, len, reserve) {
-        on(self.left, self.how, self.ways);
-        set_len_errno(f, len, reserve)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { set_len_errno(f, len, reserve) }
     }
     fn list_errno(dir, b, at) {
-        on(self.left, self.how, self.ways);
-        list_errno(dir, b, at)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { list_errno(dir, b, at) }
     }
     fn metadata_errno(dir, path, b) {
-        on(self.left, self.how, self.ways);
-        metadata_errno(dir, path, b)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { metadata_errno(dir, path, b) }
     }
     fn symlink_metadata_errno(dir, path, b) {
-        on(self.left, self.how, self.ways);
-        symlink_metadata_errno(dir, path, b)
+        if is_cut(self.left, self.how, self.ways) {
+            Err(5)
+        } else {
+            symlink_metadata_errno(dir, path, b)
+        }
     }
     fn fd_metadata_errno(f, b) {
-        on(self.left, self.how, self.ways);
-        fd_metadata_errno(f, b)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { fd_metadata_errno(f, b) }
     }
     fn read_link_errno(dir, path, b) {
-        on(self.left, self.how, self.ways);
-        read_link_errno(dir, path, b)
+        if is_cut(self.left, self.how, self.ways) { Err(5) } else { read_link_errno(dir, path, b) }
     }
     fn symlink_errno(dir, original, link) {
-        on(self.left, self.how, self.ways);
-        symlink_errno(dir, original, link)
+        if is_cut(self.left, self.how, self.ways) {
+            Err(5)
+        } else {
+            symlink_errno(dir, original, link)
+        }
     }
     fn lock_errno(f, how) {
         let off = is_off(self.left, self.how, self.ways);

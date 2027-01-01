@@ -44,6 +44,7 @@ fn host(home: &str) -> Host {
         program: b"t.weir".to_vec(),
         cwd: PathBuf::from("/w"),
         dirs: Vec::new(),
+        missing: Vec::new(),
         overlay: Some(Snapshot::default()),
     }
 }

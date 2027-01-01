@@ -2114,7 +2114,7 @@ static int fs_list(int fd, uint8_t *buf, uint64_t cap, uint64_t at, int64_t *val
 
 /* `fd`'s data brought to the device, as the interpreter's `sync_data`: fdatasync(2); on Darwin
  * `F_FULLFSYNC` (Rust's `sync_data` there; `fsync` leaves it in the drive's cache), whose
- * failure on a socket or a pipe is Linux's EINVAL. 0, or -1 with errno set. */
+ * failure on a socket, a pipe or a character device is Linux's EINVAL. 0, or -1 with errno set. */
 static int fs_datasync(int fd) {
 #if !defined(__APPLE__)
   return fdatasync(fd);
@@ -2122,7 +2122,7 @@ static int fs_datasync(int fd) {
   if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
   int err = errno;
   struct stat st;
-  if (fstat(fd, &st) == 0 && (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))) err = EINVAL;
+  if (fstat(fd, &st) == 0 && (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode))) err = EINVAL;
   errno = err;
   return -1;
 #endif
@@ -2246,7 +2246,7 @@ static uint32_t child_u32(const uint8_t *b) {
 /* Reads the `n` bytes at `b` into `*s`, whose `argv` the caller frees: 0, or EINVAL. */
 static int child_spec(uint8_t *b, size_t n, ChildSpec *s) {
   if (n < WEIR_DEV_SPEC_HEAD || (b[0] & ~WEIR_DEV_SPAWN_GROUP) || b[1] > WEIR_DEV_STREAM_BYTES ||
-      b[2] > WEIR_DEV_STREAM_PIPE || b[3] > WEIR_DEV_STREAM_PIPE)
+      b[2] > WEIR_DEV_STREAM_PIPE || (b[3] > WEIR_DEV_STREAM_PIPE && b[3] != WEIR_DEV_STREAM_OUTPUT))
     return EINVAL;
   size_t nargs = child_u32(b + 4), nvars = child_u32(b + 8), at = WEIR_DEV_SPEC_HEAD;
   /* Each string has its NUL at least. */
@@ -2505,9 +2505,11 @@ static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
       break;
     }
   }
+  /* The descriptor of its output twice, or this process's own output. */
+  if (b[3] == WEIR_DEV_STREAM_OUTPUT) s.streams[2] = s.streams[1] >= 0 ? s.streams[1] : 1;
   if (!err) err = child_clone(&s, c);
   for (int i = 0; i < 3; i++) {
-    if (s.streams[i] >= 0) close(s.streams[i]);
+    if (s.streams[i] >= 0 && b[1 + i] != WEIR_DEV_STREAM_OUTPUT) close(s.streams[i]);
   }
   free(spec.argv);
   if (!err && (err = child_watch(c, c->pidfd))) child_reap(c, child_signal(c, SIGKILL));
@@ -2810,12 +2812,13 @@ void weir_dev_children_end(void) {}
 
 /* CLOSE (decisions 4137, 4155, 4508), every descriptor's: under `sync` (a write through it that no
  * sync covers, rt.c's `fd_sync_take`) its data is brought to the device first (`fs_datasync`),
- * then it is closed; the first error of the two. A close interrupted by a signal has still closed
- * on Linux and Darwin, so EINTR is no error. */
+ * then it is closed; the first error of the two. A device file or a pipe has no disk behind it, of
+ * which the sync says EINVAL: no error here. A close interrupted by a signal has still closed on
+ * Linux and Darwin, so EINTR is no error. */
 int weir_dev_fs_close(int fd, int sync) {
   int err = map_close(fd);
   child_close(fd);
-  if (sync && fs_datasync(fd) < 0 && !err) err = errno;
+  if (sync && fs_datasync(fd) < 0 && errno != EINVAL && !err) err = errno;
   if (weir_dev_close(fd) < 0 && errno != EINTR && !err) err = errno;
   return err;
 }
@@ -2883,8 +2886,9 @@ static int open_directory(const char *p, size_t n, int flags) {
 }
 
 /* PREOPEN: a new descriptor of the directory handed under `name`, by `--dir` or as the directory
- * part of a path an argument names, or ENOENT. A new open directory, not a `dup` sharing the held
- * one's offset, which LIST rewinds (`g_list_locks`). */
+ * part of a path an argument names, or the open's errno; EACCES for any other name, found without
+ * asking the kernel, so it says nothing of what is there. A new open directory, not a `dup`
+ * sharing the held one's offset, which LIST rewinds (`g_list_locks`). */
 static int fs_preopen(const char *name, size_t n, int64_t *val) {
   for (size_t i = 0; i < g_npreopens; i++) {
     if (g_preopens[i].n == n && memcmp(g_preopens[i].name, name, n) == 0) {
@@ -2904,7 +2908,7 @@ static int fs_preopen(const char *name, size_t n, int64_t *val) {
       return 0;
     }
   }
-  return ENOENT;
+  return EACCES;
 }
 
 #if !defined(__APPLE__)

@@ -59,6 +59,7 @@ const DIR: i64 = 32;
 const MAP: i64 = 64;
 const APPEND: i64 = 128;
 const NOFOLLOW: i64 = 256;
+const UNSYNCED: i64 = 512;
 
 /// The permissions a creation may ask for (R-Path clause 10).
 const MODES: std::ops::RangeInclusive<i128> = 0..=0o777;
@@ -88,6 +89,7 @@ struct Open {
     map: bool,
     append: bool,
     nofollow: bool,
+    unsynced: bool,
     /// The permissions of a file it makes.
     mode: u32,
 }
@@ -106,6 +108,7 @@ impl Open {
             read: self.read,
             write: self.write,
             append: self.append,
+            unsynced: self.unsynced,
             lock: Lock::None,
             dirty,
             failed,
@@ -126,8 +129,8 @@ impl Open {
 }
 
 /// `flags` and `mode` read as an open, or `EINVAL` outside the domain: an unknown bit, no access,
-/// `DIR` with a write or `MAP`, `CREATE`, `TRUNC` or `APPEND` without `WRITE`, `EXCL` without
-/// `CREATE`, `MAP` with `WRITE`, a mode past `0o777`.
+/// `DIR` with a write or `MAP`, `CREATE`, `TRUNC`, `APPEND` or `UNSYNCED` without `WRITE`, `EXCL`
+/// without `CREATE`, `MAP` with `WRITE`, a mode past `0o777`.
 fn open_flags(flags: i64, mode: i128) -> Result<Open, i64> {
     let has = |b: i64| flags & b != 0;
     let o = Open {
@@ -140,16 +143,17 @@ fn open_flags(flags: i64, mode: i128) -> Result<Open, i64> {
         map: has(MAP),
         append: has(APPEND),
         nofollow: has(NOFOLLOW),
+        unsynced: has(UNSYNCED),
         mode: u32::try_from(mode).unwrap_or(0),
     };
-    let known = READ | WRITE | CREATE | TRUNC | EXCL | DIR | MAP | APPEND | NOFOLLOW;
+    let known = READ | WRITE | CREATE | TRUNC | EXCL | DIR | MAP | APPEND | NOFOLLOW | UNSYNCED;
     let bad = flags & !known != 0
         || !MODES.contains(&mode)
         || if o.dir {
-            o.write || o.create || o.trunc || o.excl || o.map || o.append
+            o.write || o.create || o.trunc || o.excl || o.map || o.append || o.unsynced
         } else {
             !(o.read || o.write)
-                || ((o.create || o.trunc || o.append) && !o.write)
+                || ((o.create || o.trunc || o.append || o.unsynced) && !o.write)
                 || (o.excl && !o.create)
                 || (o.map && o.write)
         };
@@ -573,9 +577,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// the simulated tree's root.
     pub(super) fn fs_cwd(&mut self, loopback: bool) -> Result<Value<'p>, i64> {
         let d = match self.left.world {
-            Some(h) if !loopback && h.overlay.is_some() => self.dir_desc(HOST_ROOT),
-            Some(_) if !loopback => Desc::HostDir(self.host_dirs.cwd()?),
-            _ => self.dir_desc(0),
+            Some(h) if !loopback && h.overlay.is_none() => Desc::HostDir(self.host_dirs.cwd()?),
+            _ => self.dir_desc(self.sim_cwd(loopback)),
         };
         Ok(Value::Fd(self.fds.push(d)))
     }
@@ -599,7 +602,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `op_preopen(name)`: the host directory the run was handed under `name` (`weir run --dir`)
     /// when the run has a host and the op is not the `Loopback` device's (its overlay node when
-    /// the host's files are overlaid); `ENOENT` for a name it was not handed, and always in the
+    /// the host's files are overlaid); `ENOENT` for one that was no directory as the run started.
+    /// `EACCES` for a name it was not handed, whatever the host has there, and always in the
     /// simulated world, which is handed none.
     pub(super) fn fs_preopen(
         &mut self,
@@ -614,9 +618,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     Ok(d) => Desc::HostDir(d),
                     Err(e) => return Ok(Err(e)),
                 },
-                None => return Ok(Err(ENOENT)),
+                None if h.missing.contains(&name) => return Ok(Err(ENOENT)),
+                None => return Ok(Err(super::child::EACCES)),
             },
-            _ => return Ok(Err(ENOENT)),
+            _ => return Ok(Err(super::child::EACCES)),
         };
         Ok(Ok(Value::Fd(self.fds.push(d))))
     }
@@ -781,9 +786,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// The program `name` of the simulated system's own directory, `bin` at the tree's root, opened.
-    pub(super) fn sim_program(&mut self, name: &[u8]) -> Result<usize, i64> {
-        let n = self.fs_walk(0, &[b"bin", name])?;
+    /// The working directory of the simulated tree: the host's under its overlay, but for the
+    /// `Loopback` device, else the root.
+    pub(super) fn sim_cwd(&self, loopback: bool) -> usize {
+        match self.left.world {
+            Some(h) if !loopback && h.overlay.is_some() => HOST_ROOT,
+            _ => 0,
+        }
+    }
+
+    /// The program `name` of `bin` in directory `cwd` of the simulated tree, opened.
+    pub(super) fn sim_program(&mut self, cwd: usize, name: &[u8]) -> Result<usize, i64> {
+        let n = self.fs_walk(cwd, &[b"bin", name])?;
         self.load_file(n, false)?;
         let runs = self.permissions(n) & 0o111 != 0;
         match &mut self.files[n] {
@@ -1640,10 +1654,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Closes file descriptor `of`: one written through since its last successful sync first
-    /// syncs its file's data (decision 4508: a close after a sync with nothing written since
-    /// makes no second `fdatasync`); a simulated file nothing holds open, no directory names and
-    /// no unsynced name change could link again gives its bytes back. `op_close` answers the
-    /// error a host file's data met on its way to the device (decisions 4137, 4155).
+    /// syncs its file's data, unless opened `UNSYNCED` (decision 4508: a close after a sync with
+    /// nothing written since makes no second `fdatasync`); a simulated file nothing holds open, no
+    /// directory names and no unsynced name change could link again gives its bytes back.
+    /// `op_close` answers the error a host file's data met on its way to the device (decisions
+    /// 4137, 4155); a device file has no disk behind it, of which the sync says `EINVAL`, and that
+    /// is no error here.
     pub(super) fn close_file(&mut self, of: OpenFile) -> Result<(), i64> {
         if let Some(o) = of.snapshot {
             self.end_storage(o, Monitor::BorrowLiveness);
@@ -1659,7 +1675,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     ..
                 } = &mut self.files[n]
                 {
-                    if of.dirty {
+                    if of.owes_sync() {
                         synced(bytes, unsynced);
                     }
                     *opens -= 1;
@@ -1671,7 +1687,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.reclaim_file(n);
                 Ok(())
             }
-            FileRef::Host(h) if of.dirty => h.sync_data().map_err(|e| errno(&e)),
+            FileRef::Host(h) if of.owes_sync() => match h.sync_data().map_err(|e| errno(&e)) {
+                Err(EINVAL) => Ok(()),
+                r => r,
+            },
             FileRef::Host(_) => Ok(()),
         }
     }

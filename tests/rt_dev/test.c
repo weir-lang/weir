@@ -1262,6 +1262,21 @@ static void child_checks(int way) {
   CHECK(!strcmp(out[0], "SigBlk:0000000000000000SigIgn:0000000000000000"), "%s: signals '%s'", w, out[0]);
   dev_close_fd(c);
 
+  /* Both by one pipe, in the order they were written; there is no second. */
+  SH("124", "echo one; echo two >&2; echo three", NULL);
+  WeirDevOp second = op_of(WEIR_DEV_CHILD_PIPE);
+  second.fd = c;
+  second.x = 2;
+  CHECK(!run_way(way, &second, &v) && v == EINVAL, "%s: a pipe of joined errors: %ld", w, (long)v);
+  end = child_drain(way, c, out, got);
+  CHECK(end == 0 && !strcmp(out[0], "one\ntwo\nthree\n") && got[1] == 0, "%s: joined %d '%s'", w, end, out[0]);
+  dev_close_fd(c);
+  /* The output's own place in this process is not closed by it. */
+  SH("104", "test /proc/self/fd/1 -ef /proc/self/fd/2", NULL);
+  CHECK(child_drain(way, c, out, got) == 0, "%s: errors where this process's output goes", w);
+  dev_close_fd(c);
+  CHECK(fcntl(1, F_GETFD) >= 0, "%s: this process's output is open", w);
+
   SH("322", "cat; cat", "some input");
   end = child_drain(way, c, out, got);
   CHECK(end == 0 && !strcmp(out[0], "some input"), "%s: input %d '%s'", w, end, out[0]);
@@ -1452,6 +1467,8 @@ static void child_checks(int way) {
   chmod(path, 0700);
   CHECK(!spawn(way, fd, "122", args, NULL, &v) && v == ENOEXEC, "%s: no program: %ld", w, (long)v);
   CHECK(!spawn(way, sh, "422", args, NULL, &v) && v == EINVAL, "%s: a stream of no kind: %ld", w, (long)v);
+  CHECK(!spawn(way, sh, "142", args, NULL, &v) && v == EINVAL, "%s: an output that goes to itself: %ld", w, (long)v);
+  CHECK(!spawn(way, sh, "123", args, NULL, &v) && v == EINVAL, "%s: errors of the input's kind: %ld", w, (long)v);
   CHECK(!spawn(way, sh, "122", args, "input", &v) && v == EINVAL, "%s: input nobody reads: %ld", w, (long)v);
   CHECK(!spawn(way, sh, "122", (const char *const[]){NULL}, NULL, &v) && v == EINVAL, "%s: no arguments: %ld", w, (long)v);
   close(fd);

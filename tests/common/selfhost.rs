@@ -51,8 +51,11 @@ pub fn sample() -> (usize, usize) {
     let step = step.map_or(20, |s| number(&s).expect("WEIR_SELFHOST_STEP is a number"));
     let step = step.max(1);
     let first = std::env::var("WEIR_NATIVE_SINCE").map_or(0, |since| {
+        // The maintainers' checkout grafts an older history under the root, which a clone has not:
+        // GitHub's gate and the landing drew other samples of one commit.
         let out = Command::new("git")
             .current_dir(root())
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .args(["rev-list", "--count", "--first-parent", &since])
             .output()
             .expect("run git");

@@ -18,7 +18,7 @@ use interp::value::{ObjId, Value};
 use interp::watch::{Watch, Watching};
 use interp::world::{Choice, Choose, World};
 use rt::simdev::{Addr, Handle};
-use rt::simfs::{ENOENT, ENOSYS, Refused};
+use rt::simfs::{EACCES, ENOSYS, Refused};
 use token::{IntTy};
 
 // How many of the bytes it could move an operation moves.
@@ -402,7 +402,9 @@ fn simulated(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got,
     Choose,
     World,
 {
-    if d is Cwd | Preopen && !by.loopback && let Some(r) = mounted(m, d, args) { return r };
+    if d is Cwd | Preopen | SearchPath && !by.loopback && let Some(r) = mounted(m, d, args) {
+        return r
+    };
     loop {
         let r = asked(m, d, args, by);
         if d is Openat && let Ok(Got::Opened(fd)) = r && int(args[2]) & MAP != 0 {
@@ -421,7 +423,8 @@ fn simulated(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got,
     }
 }
 
-// Opens the directory of the host's that `d` names, `None` where the run overlays none.
+// Opens the directory of the host's that `d` names, or what finds the programs of the working one's
+// `bin`; `None` where the run overlays none.
 fn mounted(m: &mut Machine, d: Device, args: &[Value]) -> Option<Result<Got, Refused>> with
     Watching,
     World,
@@ -438,7 +441,8 @@ fn mounted(m: &mut Machine, d: Device, args: &[Value]) -> Option<Result<Got, Ref
         m.device.mounts.push((root, n));
         n
     };
-    Some(Ok(Got::Opened(m.device.sim.open_dir(n))))
+    let sim = &mut m.device.sim;
+    Some(Ok(Got::Opened(if d is SearchPath { sim.search_path_in(n) } else { sim.open_dir(n) })))
 }
 
 // Asks the device for `d`. Its answer into a view of the program's is written there only once it is
@@ -661,7 +665,7 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
             })
         },
         // A run is handed no directory but the tree's root.
-        Preopen => Err(ENOENT),
+        Preopen => Err(EACCES),
         // Who completes it moves the clock.
         Timeout => Ok(Got::Nothing),
         Now => Ok(Got::Number(m.device.sim.now())),

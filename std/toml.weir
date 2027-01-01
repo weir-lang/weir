@@ -2,10 +2,10 @@
 //!
 //! - [`parse`] reads a document into a [`Table`], as `toml::from_str::<toml::Table>` does: TOML
 //!   1.1 (`\e` and `\xHH` escapes, optional seconds, newlines and a trailing comma in inline
-//!   tables), the same first error, and that error rendered as `toml::de::Error` renders it
-//!   ([`TomlError`]: `TOML parse error at line L, column C`, the line, a caret, the message).
-//!   Every value keeps its byte [`Span`], and every table entry its key's, so a typed reader
-//!   reports its own errors at the place serde would ([`TomlError::new`]).
+//!   tables), the same first error ([`TomlError`]), and that error beside the text rendered as
+//!   `toml::de::Error` renders it ([`TomlError::show`]: `TOML parse error at line L, column C`,
+//!   the line, a caret, the message). Every value keeps its byte [`Span`], and every table entry
+//!   its key's, so a typed reader reports its own errors at the place serde would ([`ReadError`]).
 //! - [`to_string_pretty`] writes a table as `toml::to_string_pretty` does, and
 //!   [`push_string_value`], [`push_key`] and [`push_float`] write one string, key or float in the
 //!   form `toml_writer` picks.
@@ -25,17 +25,18 @@
 // keys and scalars and checks tables (`toml` 1.2.1's `de::parser`). A syntax error anywhere wins
 // over a decoding or table error, as it does there (the crate parses the whole token stream
 // before it builds). Errors are `Throw<Fail>` inside, a `Fail` being static text and a span, so
-// throwing allocates nothing; `read` catches the first and makes the `TomlError`.
+// throwing allocates nothing; `read` catches the first and finds its place, a `TomlError`.
 use buf::{Buf};
-use bytes::{contains, decimal_tail, find, find_byte, hex_digit, is_ascii_alphanumeric, is_ascii_digit, parse_f64};
+use bytes::{contains, decimal_tail, digit_value, find, find_byte, hex_digit, is_ascii_alphanumeric, is_ascii_digit, parse_f64};
 use clone::{Clone, DeriveClone};
-use cmp::{Eq, DeriveEq, Hasher};
+use cmp::{Eq, DeriveEq, Hasher, min};
 use debug::{Debug, DeriveDebug};
 use json::{Json, Map, Number, Unexpected};
 use math::{};
 use num::{};
 use option::{};
 use result::{catch};
+use scan;
 use string::{String, Display, Fmt, Utf8View, put_char, put_f64_plain, put_str, put_utf8_lossy};
 use tuple::{};
 
@@ -669,120 +670,283 @@ impl Debug for Table {
 // ---------------------------------------------------------------------------------------------
 // Errors.
 
-// The reader's first error: the crate's message as `desc` then `, expected <exp>` unless `exp`
-// is empty (the crate's `None`; its empty list is written `nothing`), and the span it points
-// at (none for the crate's span-less errors). Static text, so a throw allocates nothing.
+// The reader's first error: its message, and the span it points at (none for the crate's
+// span-less errors). Static text, so a throw allocates nothing.
 struct Fail: copy {
-    desc: Str,
-    exp: Str,
+    message: Message,
     span: Option<Span>,
 }
 
 fn fail(desc: Str, exp: Str, at: Span) -> Fail {
-    Fail { desc, exp, span: Some(at) }
+    Fail { message: Message { why: Words(desc, exp) }, span: Some(at) }
 }
 
 fn sp(start: usize, end: usize) -> Span {
     Span { start, end }
 }
 
-/// An error in a TOML text, as `toml::de::Error` (and `toml_edit::TomlError`) carries one: the
-/// message, the span it points at, and a copy of the text, which `Display` quotes:
-///
-/// ```text
-/// TOML parse error at line 2, column 5
-///   |
-/// 2 | b = = 2
-///   |     ^
-/// extra `=`, expected nothing
-/// ```
-///
-/// with the final newline the crate writes. Without a span it is the message and a newline.
-pub struct TomlError {
-    message: String,
-    span: Option<Span>,
-    input: Buf<u8>,
+/// What is wrong with a TOML text, in the crate's words: ``extra `=`, expected nothing``.
+pub struct Message: copy forget {
+    why: Why,
 }
 
-impl<r> TomlError in r {
-    /// An error about `input` (the whole text) pointing at `span`: how a typed reader reports
-    /// what serde reports through the crate (`unknown field`, `invalid type`), at the key's span
-    /// for an unknown field, the value's for a wrong value, the table's for a missing field.
-    pub fn new(message: String in r, span: Option<Span>, input: &[u8]) -> TomlError in r with
-        Alloc in r,
-    {
-        let copy: Buf<u8> in r = Buf::with_capacity(input.len());
-        copy.extend_from_slice(input);
-        TomlError { message, span, input: copy }
+enum Why: copy forget {
+    // The message, then `, expected <exp>` unless `exp` is empty (the crate's `None`; its empty
+    // list is written `nothing`).
+    Words(Str, Str),
+    // A number no `toml::Value` holds.
+    TooLarge(Over),
+}
+
+impl Display for Message {
+    fn fmt(&self) with Fmt {
+        match self.why {
+            Words(desc, exp) => {
+                put_str(desc);
+                if exp.len() > 0 {
+                    put_str(", expected ");
+                    put_str(exp)
+                }
+            },
+            TooLarge(over) => put_overflow(over),
+        }
     }
+}
+
+// Where an error is: its span, and that span's line and column, from 1 (0 with no span).
+struct Spot: copy forget {
+    span: Option<Span>,
+    line: usize,
+    column: usize,
+}
+
+fn spot(span: Option<Span>, text: &[u8]) -> Spot {
+    let Some(at) = span else { return Spot { span, line: 0, column: 0 } };
+    let (line, column) = translate_position(text, at.start);
+    Spot { span, line: line +% 1, column: column +% 1 }
+}
+
+// ` at line 2 column 5`; nothing with no span.
+fn put_place(at: Spot) with Fmt {
+    if at.line == 0 { return };
+    put_str(" at line ");
+    at.line.fmt();
+    put_str(" column ");
+    at.column.fmt()
+}
+
+/// Why a text is not TOML, or not a table this module holds, and where: the crate's
+/// `toml::de::Error` (and `toml_edit::TomlError`) without the text. `Display` writes
+/// ``extra `=`, expected nothing at line 2 column 5``, and [`TomlError::show`] what the crate
+/// prints, the line quoted. It owns nothing, so a result of it is taken by `expect` or `ok`, and
+/// `?` puts it in a variant of a program's own error, `from Settings(TomlError)`. What a program
+/// itself finds wrong with a table is a [`ReadError`].
+pub struct TomlError: copy forget {
+    message: Message,
+    at: Spot,
 }
 
 impl TomlError {
     /// The message alone.
-    pub fn message(&self) -> &{self} String {
-        &self.message
+    pub fn message(&self) -> Message {
+        self.message
+    }
+
+    /// Where the error points; `None` for one of no place, a table nested too deep by its keys.
+    pub fn span(&self) -> Option<Span> {
+        self.at.span
+    }
+
+    /// The line the error is in, from 1; 0 when it has no place.
+    pub fn line(&self) -> usize {
+        self.at.line
+    }
+
+    /// The column of the error's first character, from 1, in characters as the crate counts them;
+    /// 0 when it has no place.
+    pub fn column(&self) -> usize {
+        self.at.column
+    }
+
+    /// The error beside `text`, the one that was read, as a value to print: the crate's message,
+    /// its final newline included.
+    ///
+    /// ```text
+    /// TOML parse error at line 2, column 5
+    ///   |
+    /// 2 | b = = 2
+    ///   |     ^
+    /// extra `=`, expected nothing
+    /// ```
+    pub fn show(&self, text: &[u8]) -> Shown<Message> {
+        Shown { message: &self.message, at: self.at, text }
+    }
+}
+
+impl Display for TomlError {
+    fn fmt(&self) with Fmt {
+        self.message.fmt();
+        put_place(self.at)
+    }
+}
+
+/// As `std::json`'s: `Error("duplicate key", line: 3, column: 1)`.
+impl Debug for TomlError {
+    fn debug(&self) with Fmt {
+        put_str("Error(\"");
+        self.message.fmt();
+        put_str("\", line: ");
+        self.at.line.fmt();
+        put_str(", column: ");
+        self.at.column.fmt();
+        put_str(")")
+    }
+}
+
+/// What a program finds wrong with a table it read: a message of its own and where in the text,
+/// for a typed reader to report what serde reports through the crate, at the key's span for an
+/// unknown field, the value's for a wrong value, the table's for a missing field. `M` is a `Str`,
+/// a `String`, or a type of the program's own, `std::json::DataError` for serde's words
+/// ([`Value::unexpected`]). `Display` and [`ReadError::show`] write it as a [`TomlError`]'s.
+///
+/// ```weir
+/// use std::string::{print, println};
+/// use std::toml::{ReadError, TomlError, parse};
+///
+/// enum Refused {
+///     from Syntax(TomlError),
+///     from Wrong(ReadError<Str>),
+/// }
+///
+/// // The `port` of a server's settings.
+/// fn port(text: &[u8]) -> Result<i64, Refused> with Alloc {
+///     let t = parse(text)?;
+///     let Some(e) = t.get_entry(b"port") else {
+///         return Err(Wrong(ReadError::new("no port", None, text)))
+///     };
+///     match e.value.as_integer() {
+///         Some(n) if 0 < n < 65536 => Ok(n),
+///         _ => Err(Wrong(ReadError::new("a port is 1 to 65535", Some(e.span), text))),
+///     }
+/// }
+///
+/// fn main() with Alloc, Stdout {
+///     for text in [&b"port = 80"[..], b"port = ", b"host = 1\nport = 70000"] {
+///         match port(text) {
+///             Ok(n) => println(f"{n}"),
+///             Err(Syntax(e)) => println(&e),
+///             Err(Wrong(e)) => print(f"{e}\n{e.show(text)}"),
+///         }
+///     }
+/// }
+///
+/// //> 80
+/// //> string values must be quoted, expected literal string at line 1 column 8
+/// //> a port is 1 to 65535 at line 2 column 8
+/// //> TOML parse error at line 2, column 8
+/// //>   |
+/// //> 2 | port = 70000
+/// //>   |        ^^^^^
+/// //> a port is 1 to 65535
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct ReadError<M: linear>: copy forget {
+    /// What is wrong.
+    pub message: M,
+    at: Spot,
+}
+
+impl<M: linear> ReadError<M> {
+    /// The error `message` at `span` of `text`, the whole text the table was read from; with no
+    /// span, of no place.
+    pub fn new(message: M, span: Option<Span>, text: &[u8]) -> ReadError<M> {
+        ReadError { message, at: spot(span, text) }
     }
 
     /// Where the error points.
     pub fn span(&self) -> Option<Span> {
-        self.span
+        self.at.span
+    }
+
+    /// As [`TomlError::line`].
+    pub fn line(&self) -> usize {
+        self.at.line
+    }
+
+    /// As [`TomlError::column`].
+    pub fn column(&self) -> usize {
+        self.at.column
+    }
+
+    /// As [`TomlError::show`].
+    pub fn show(&self, text: &[u8]) -> Shown<M> {
+        Shown { message: &self.message, at: self.at, text }
     }
 }
 
-/// The crate's rendering: where (line and column, 1-based, the column in chars), the line, a
-/// caret under the span (`^` per byte, at least one, up to the line's end), the message.
-impl Display for TomlError {
+impl<M: Display> Display for ReadError<M> {
     fn fmt(&self) with Fmt {
-        if let Some(at) = self.span {
-            let input = self.input.as_bytes();
-            let (line, column) = translate_position(input, at.start);
-            let line_num = line +% 1;
-            let gutter = decimal_width(line_num);
-            let content = nth_line(input, line);
-            let width = if at.end > at.start { at.end -% at.start } else { 0 };
-            let room = if content.len() > column { content.len() -% column } else { 0 };
-            let highlight = if width < room { width } else { room };
+        self.message.fmt();
+        put_place(self.at)
+    }
+}
+
+/// `Error("a port is 1 to 65535", line: 2, column: 8)`, the message by its own `Debug`.
+impl<M: Debug> Debug for ReadError<M> {
+    fn debug(&self) with Fmt {
+        put_str("Error(");
+        self.message.debug();
+        put_str(", line: ");
+        self.at.line.fmt();
+        put_str(", column: ");
+        self.at.column.fmt();
+        put_str(")")
+    }
+}
+
+/// An error beside its text, made by [`TomlError::show`] or [`ReadError::show`].
+pub struct Shown<M: linear> {
+    message: &M,
+    at: Spot,
+    text: &[u8],
+}
+
+/// The crate's rendering: where (line and column, 1-based, the column in chars), the line, a
+/// caret under the span (`^` per byte, at least one, up to the line's end), the message; the
+/// message alone for an error of no place.
+impl<M: Display> Display for Shown<M> {
+    fn fmt(&self) with Fmt {
+        if let Some(at) = self.at.span {
+            let gutter = decimal_width(self.at.line);
+            let column = self.at.column -| 1;
+            let content = nth_line(self.text, self.at.line -| 1);
+            let highlight = min(at.end -| at.start, content.len() -| column);
             put_str("TOML parse error at line ");
-            put_usize(line_num);
+            self.at.line.fmt();
             put_str(", column ");
-            put_usize(column +% 1);
+            self.at.column.fmt();
             put_char('\n');
-            for _ in 0..gutter +% 1 { put_char(' ') }
+            put_spaces(gutter +% 1);
             put_str("|\n");
-            put_usize(line_num);
+            self.at.line.fmt();
             put_str(" | ");
             put_utf8_lossy(content);
             put_char('\n');
-            for _ in 0..gutter +% 1 { put_char(' ') }
+            put_spaces(gutter +% 1);
             put_char('|');
-            for _ in 0..column +% 1 { put_char(' ') }
+            put_spaces(column +% 1);
             put_char('^');
             for _ in 1..highlight { put_char('^') }
             put_char('\n');
-        }
-        put_utf8_lossy(self.message.as_bytes());
+        };
+        self.message.fmt();
         put_char('\n')
     }
 }
 
-/// `TomlError { message: "invalid key", span: Some(0..1) }`: the fields Rust's derive on the
-/// crate's error writes, but the copy of the text, whose line `Display` quotes; so
-/// `parse(text).expect("a config")` shows why it failed.
-impl Debug for TomlError {
-    fn debug(&self) with Fmt {
-        put_str("TomlError { message: ");
-        self.message.debug();
-        put_str(", span: ");
-        self.span.debug();
-        put_str(" }")
-    }
-}
-
-// Writes `n` in decimal.
-fn put_usize(n: usize) with Fmt {
-    let d = [0u8; 21];
-    let k = decimal_tail(&mut d, false, u64::from(n));
-    put_utf8_lossy(&d[k..])
+fn put_spaces(n: usize) with Fmt {
+    for _ in 0..n { put_char(' ') }
 }
 
 // The number of decimal digits of `n`.
@@ -826,14 +990,11 @@ fn translate_position(input: &[u8], index: usize) -> (usize, usize) {
     if n == 0 { return (0, index) }
     let safe = if index < n { index } else { n -% 1 };
     let past = index -% safe;
-    let line_start: usize = 0;
-    let line: usize = 0;
-    for i in 0..safe {
-        if i < n && input[i] == b'\n' {
-            line_start = i +% 1;
-            line +%= 1;
-        }
-    }
+    let line = scan::count(slice(input, 0, safe), 0, b'\n');
+    let line_start = match scan::rfind(input, safe, b'\n') {
+        Some(i) => i +% 1,
+        None => 0,
+    };
     let upto = slice(input, line_start, safe +% 1);
     let column = if Utf8View::new(upto).is_ok() {
         char_count(upto) -% 1
@@ -2703,7 +2864,12 @@ fn descend<r>(
             if !a.of_tables { throw(extend_fail(&e.value, key.span)) }
             let Some(last) = a.items.last_mut() else { throw(extend_fail(&e.value, key.span)) };
             match &mut last.value {
-                Value::Table(c) => descend(c, path, i +% 1, dotted),
+                Value::Table(c) => {
+                    // The crate takes `b.c.d = 1` under `[a]` after `[[a.b]]`, where it refuses
+                    // `b.c = 1`; the specification lets no dotted key into a table a header made.
+                    if dotted && i +% 1 < path.len() { throw(duplicate(key.span)) }
+                    descend(c, path, i +% 1, dotted)
+                },
                 other => throw(extend_fail(other, key.span)),
             }
         },
@@ -2767,7 +2933,9 @@ fn on_key<r>(b: &mut B in r, src: &[u8], first: Ev) -> (Buf<Key in r> in r, Key 
     }
     let name: String in r = decode_key(src, current);
     let last = Key { name, span: current.span() };
-    if path.len() >= MAX_DEPTH { throw(Fail { desc: "recursion limit", exp: "", span: None }) }
+    if path.len() >= MAX_DEPTH {
+        throw(Fail { message: Message { why: Words("recursion limit", "") }, span: None })
+    }
     (path, last)
 }
 
@@ -2796,10 +2964,8 @@ fn int_class(text: &[u8], radix: u32) -> IntClass {
     let hi: u64 = 0;
     let lo: u64 = 0;
     while i < text.len() {
-        let d = match hex_digit(text[i]) {
-            Some(d) => d,
-            None => 0,
-        };
+        // The decoder checks a decimal number's bytes only at its ends and beside each `_`.
+        let Some(d) = digit_value(text[i], radix) else { return IntClass::Wide(Over::Int) };
         let Some((h, l)) = mul_add(hi, lo, u64::from(radix), u64::from(d)) else {
             return IntClass::Wide(Over::Int)
         };
@@ -2826,8 +2992,8 @@ fn int_class(text: &[u8], radix: u32) -> IntClass {
     }
 }
 
-// Appends the 128-bit `(hi, lo)` in decimal, after a `-` when `neg`.
-fn push_decimal_128<r>(out: &mut String in r, neg: Bool, hi: u64, lo: u64) with Alloc in r {
+// Writes the 128-bit `(hi, lo)` in decimal, after a `-` when `neg`.
+fn put_decimal_128(neg: Bool, hi: u64, lo: u64) with Fmt {
     let digits = [0u8; 40];
     let n: usize = 40;
     let h = hi;
@@ -2842,26 +3008,26 @@ fn push_decimal_128<r>(out: &mut String in r, neg: Bool, hi: u64, lo: u64) with 
         l = ((x1 / 10) << 32) | (x0 / 10);
         if h == 0 && l == 0 || n == 0 { break }
     }
-    if neg { out.push('-') }
-    out.push_utf8_lossy(slice(&digits, n, 40))
+    if neg { put_char('-') }
+    put_utf8_lossy(slice(&digits, n, 40))
 }
 
 // `toml::Value`'s message for a number it cannot hold, as its deserializer reports it.
-fn push_overflow_message<r>(out: &mut String in r, o: Over) with Alloc in r {
+fn put_overflow(o: Over) with Fmt {
     match o {
-        Over::Float => out.push_str("floating-point number overflowed"),
-        Over::U64 => out.push_str("u64 value was too large"),
+        Over::Float => put_str("floating-point number overflowed"),
+        Over::U64 => put_str("u64 value was too large"),
         Over::I128(neg, hi, lo) => {
-            out.push_str("invalid type: integer `");
-            push_decimal_128(out, neg, hi, lo);
-            out.push_str("` as i128, expected any valid TOML value");
+            put_str("invalid type: integer `");
+            put_decimal_128(neg, hi, lo);
+            put_str("` as i128, expected any valid TOML value");
         },
         Over::U128(hi, lo) => {
-            out.push_str("invalid type: integer `");
-            push_decimal_128(out, false, hi, lo);
-            out.push_str("` as u128, expected any valid TOML value");
+            put_str("invalid type: integer `");
+            put_decimal_128(false, hi, lo);
+            put_str("` as u128, expected any valid TOML value");
         },
-        Over::Int => out.push_str("integer number overflowed"),
+        Over::Int => put_str("integer number overflowed"),
     }
 }
 
@@ -3185,18 +3351,15 @@ fn value_overflow<r>(v: &Value, s: Span, ov: &Buf<Overflow> in r) -> Option<Over
     }
 }
 
-// The error a `Fail` is: its message, its span, the text.
-fn error_of<r>(f: Fail, src: &[u8]) -> TomlError in r with Alloc in r {
-    let msg: String in r = String::from_str(f.desc);
-    if f.exp.len() > 0 {
-        msg.push_str(", expected ");
-        msg.push_str(f.exp);
-    }
-    TomlError::new(msg, f.span, src)
+fn located(f: Fail, src: &[u8]) -> TomlError {
+    TomlError { message: f.message, at: spot(f.span, src) }
 }
 
-// The whole reader: text to tree, or the first error; `edit` reports overflow as `toml_edit`.
-fn read<r>(src: &[u8], edit: Bool) -> Result<Table in r, TomlError in r> with Alloc in r {
+// The whole reader: text to tree, or the first error; `edit` reports overflow as `toml_edit`. What
+// follows it may take `src` for UTF-8, as the crate's `&str` is.
+fn read<r>(src: &[u8], edit: Bool) -> Result<Table in r, TomlError> with Alloc in r {
+    let text = Utf8View::prefix(src).len();
+    if text != src.len() { return Err(located(fail("invalid UTF-8", "", sp(text, text)), src)) }
     let built = catch(|| {
         let b: B in r = B { evs: parse_events(src), pos: 0, edit, overflow: Buf::new() };
         let root = build_document(&mut b, src);
@@ -3207,28 +3370,60 @@ fn read<r>(src: &[u8], edit: Bool) -> Result<Table in r, TomlError in r> with Al
         Ok((root, overflow)) => {
             if overflow.len() > 0 {
                 if let Some(o) = first_overflow(&root, &overflow) {
-                    let msg: String in r = String::new();
-                    push_overflow_message(&mut msg, o.over);
-                    return Err(TomlError::new(msg, Some(o.span), src))
+                    let message = Message { why: TooLarge(o.over) };
+                    return Err(located(Fail { message, span: Some(o.span) }, src))
                 }
             }
             Ok(root)
         },
-        Err(f) => Err(error_of(f, src)),
+        Err(f) => Err(located(f, src)),
     }
 }
 
 /// Parses a TOML document, as `toml::from_str::<toml::Table>` does: the root table, or the
-/// first error, with the crate's message and span. A number too large for its type (an integer
-/// past `i64`, a float past `f64`) is reported after the whole text parsed, the first in sorted
-/// key order, as serde visits the crate's table; any syntax or table error wins over it.
+/// first error, with the crate's message and span. Bytes that are not UTF-8, which the crate is
+/// never given, are the error `invalid UTF-8` at the first of them, whatever else is wrong. A
+/// number too large for its type (an integer past `i64`, a float past `f64`) is reported after the
+/// whole text parsed, the first in sorted key order, as serde visits the crate's table; any syntax
+/// or table error wins over it. One text the crate reads is refused, as the specification has it:
+/// a dotted key of three parts or more into an array of tables (`[[a.b]]`, `[a]`, `b.c.d = 1`).
 ///
 /// Time and memory are in proportion to the text's length, and brackets, a key's dots and a
 /// header's each nest at most 80 levels, so a table is no deeper than a stack takes to drop or
 /// write. A table's index hashes alike on every run, so keys written
 /// to collide make a table of `n` of them take `n²` steps: a text from someone not trusted is held
 /// to a length first.
-pub fn parse<r>(src: &[u8]) -> Result<Table in r, TomlError in r> with Alloc in r {
+///
+/// ```weir
+/// use std::string::{println};
+/// use std::toml::{Value, parse};
+///
+/// fn main() with Alloc, Stdout {
+///     match parse(b"[package]\nname = \"weir\"\nkeywords = [\"a\", \"b\"]\n") {
+///         Ok(t) => if let Some(Value::Table(p)) = t.get(b"package") {
+///             if let Some(Value::String(name)) = p.get(b"name") { println(f"{name}") };
+///             for e in p.entries() { println(f"{e.key}: {e.value.type_str()}") }
+///         },
+///         Err(e) => println(&e),
+///     };
+///     let text = b"a = 1\nb = = 2\n";
+///     if let Err(e) = parse(text) { println(f"{e}\n{e.show(text)}") }
+/// }
+///
+/// //> weir
+/// //> name: string
+/// //> keywords: array
+/// //> extra `=`, expected nothing at line 2 column 5
+/// //> TOML parse error at line 2, column 5
+/// //>   |
+/// //> 2 | b = = 2
+/// //>   |     ^
+/// //> extra `=`, expected nothing
+/// //>
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn parse<r>(src: &[u8]) -> Result<Table in r, TomlError> with Alloc in r {
     read(src, false)
 }
 
@@ -3711,8 +3906,8 @@ impl<r> Document in r {
     /// Reads `src` as `toml_edit` does (`str::parse::<DocumentMut>`): the same errors as
     /// [`parse`], except that a number too large for its type is an error where it is read
     /// (`integer number overflowed`), not after the whole text.
-    pub fn parse(src: &[u8]) -> Result<Document in r, TomlError in r> with Alloc in r {
-        let checked: Result<Table in r, TomlError in r> = read(src, true);
+    pub fn parse(src: &[u8]) -> Result<Document in r, TomlError> with Alloc in r {
+        let checked: Result<Table in r, TomlError> = read(src, true);
         if let Err(e) = checked { return Err(e) }
         let text: Buf<u8> in r = Buf::with_capacity(src.len());
         text.extend_from_slice(src);

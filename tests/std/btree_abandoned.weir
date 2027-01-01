@@ -1,0 +1,208 @@
+// A `BTreeMap` whose callbacks are left half way and whose allocations are refused, against a `Buf`
+// of pairs sorted by key: after each operation `check` proves the tree and every entry is as the
+// reference has it, less those a `retain` had already refused when it was left. Keys and values are
+// blocks of their own, so a run that ends with as many blocks freed as taken has dropped each once,
+// natively too. The value is how many operations were cut short. With an argument, long runs.
+use std::alloc::{Allocated, Counting, FailAfter};
+use std::btree::{BTreeMap, BTreeSet, Bound};
+use std::buf::{Buf};
+use std::env::{args_len};
+use std::test::{assert, assert_eq, assert_ok};
+
+effect Leave {
+    raise fn leave();
+}
+
+handler Left<T>() for Leave -> Option<T> {
+    fn leave() {
+        None
+    }
+}
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    fn below(&mut self, n: usize) -> usize with Panic {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33).wrap::<usize>() % n
+    }
+}
+
+fn place(model: &Buf<(usize, usize)>, k: usize) -> usize ensures result <= model.len {
+    for &(id, _) in model, i in 0.. { if k <= id { return i } };
+    model.len()
+}
+
+fn run(seed: u64, keys: usize, steps: usize) -> usize with Alloc, Panic {
+    let taken = Allocated {};
+    let cut = with Counting(&mut taken) { cut_short(seed, keys, steps) };
+    assert_eq(taken.freed, taken.blocks);
+    cut
+}
+
+fn cut_short(seed: u64, keys: usize, steps: usize) -> usize with Alloc, Panic {
+    let g = Lcg { s: seed };
+    let cut = 0;
+    let m: BTreeMap<Box<usize>, Box<usize>> = BTreeMap::new();
+    let model: Buf<(usize, usize)> = Buf::new();
+    for now in 0..steps {
+        let id = g.below(keys);
+        let (k, v) = (Box::new(id), Box::new(now));
+        let i = place(&model, id);
+        let held = i < model.len() && model[i].0 == id;
+        let grant = g.below(4);
+        let stop = g.below(2 * keys);
+        // Grows for a while, then shrinks.
+        let op = if now / (3 * keys) % 2 == 0 { g.below(12) } else { 6 + g.below(6) };
+        let done = match op {
+            0..4 => match with FailAfter(grant) { Some(m.insert(k, v)) } {
+                Some(old) => {
+                    assert_eq(old.map(|x| *x), if held { Some(model[i].1) } else { None });
+                    if held { model[i].1 = now } else { model.insert(i, (id, now)) };
+                    true
+                },
+                None => false,
+            },
+            4 => {
+                let got = with FailAfter(grant) {
+                    with Left() {
+                        Some(
+                            **m.get_or_insert_with(k, || {
+                                if stop % 4 == 0 { leave() };
+                                Box::new(now)
+                            }),
+                        )
+                    }
+                };
+                if got.is_some() && !held { model.insert(i, (id, now)) };
+                if let Some(n) = got { assert_eq(n, model[i].1) };
+                got.is_some()
+            },
+            5 => {
+                let got = with FailAfter(grant) {
+                    with Left() {
+                        Some(
+                            **m.get_or_insert_from(&k, |k| {
+                                let own = Box::new(**k);
+                                if stop % 4 == 0 { leave() };
+                                (own, Box::new(now))
+                            }),
+                        )
+                    }
+                };
+                if got.is_some() && !held { model.insert(i, (id, now)) };
+                if let Some(n) = got { assert_eq(n, model[i].1) };
+                got.is_some()
+            },
+            6 | 7 => {
+                let got = m.remove_entry(&k).map(|(k, v)| (*k, *v));
+                assert_eq(got, if held { Some(model[i]) } else { None });
+                if held {
+                    model.remove(i);
+                };
+                true
+            },
+            8 => {
+                let calls = 0;
+                let done = with Left() {
+                    m.retain(|k, v| {
+                        calls += 1;
+                        if calls == stop { leave() };
+                        if (**k + **v) % 5 != 0 { return true };
+                        let i = place(&model, **k);
+                        if i < model.len() {
+                            model.remove(i);
+                        };
+                        false
+                    });
+                    Some(())
+                };
+                done.is_some()
+            },
+            9 => {
+                let got = with Left() {
+                    Some(
+                        m.pop_first_if(|k, _| {
+                            if stop % 3 == 0 { leave() };
+                            **k <= id
+                        }).map(|(k, v)| (*k, *v)),
+                    )
+                };
+                if let Some(out) = got {
+                    let goes = !model.is_empty() && model[0].0 <= id;
+                    assert_eq(out, if goes { Some(model[0]) } else { None });
+                    if goes {
+                        model.remove(0);
+                    }
+                };
+                got.is_some()
+            },
+            10 => match with FailAfter(grant) { Some(m.clone()) } {
+                Some(c) => {
+                    assert(c == m, "a clone differs");
+                    m = c;
+                    true
+                },
+                None => false,
+            },
+            _ => {
+                if stop == 0 {
+                    // Some leave by value from both ends, the rest are the iterator's to drop.
+                    let it = replace(&mut m, BTreeMap::new()).into_iter();
+                    assert_eq(it.next().map(|(k, _)| *k), model.first().map(|p| p.0));
+                    if 1 < model.len() {
+                        let last = it.next_back().map(|(k, _)| *k);
+                        assert_eq(last, model.last().map(|p| p.0))
+                    };
+                    model.clear()
+                };
+                true
+            },
+        };
+        if !done { cut += 1 };
+        assert_ok(m.check());
+        assert_eq(m.len(), model.len());
+        for (k, v) in &m, i in 0.. { assert_eq((**k, **v), model[i]) };
+    }
+    cut
+}
+
+// Every byte: a range that ends at the greatest there is has it, and one past it is empty.
+#[test]
+fn test_range_inclusive_max_value() with Alloc, Panic {
+    let s: BTreeSet<u8> = BTreeSet::from_iter((0u8..=255).iter());
+    let upto = |lo: Bound<&u8>, hi: Bound<&u8>| s.range(lo, hi).count();
+    assert_eq(upto(Included(&0), Included(&255)), 256);
+    assert_eq(upto(Included(&255), Unbounded), 1);
+    assert_eq(upto(Excluded(&255), Unbounded), 0);
+    assert_eq(upto(Unbounded, Excluded(&0)), 0);
+    assert_eq(upto(Excluded(&254), Excluded(&255)), 0);
+    assert_eq(s.range(Included(&250), Included(&255)).rev().copied().next(), Some(255));
+}
+
+// There is one key of no size, so a map of them holds one.
+#[test]
+fn test_zst() with Alloc, Panic {
+    let m: BTreeMap<Unit, Unit> = BTreeMap::new();
+    assert(m.insert((), ()).is_none(), "the first");
+    for _ in 0..20 { assert_eq(m.insert((), ()), Some(())) };
+    assert_eq(m.len(), 1);
+    assert_eq(m.iter().count(), 1);
+    assert_ok(m.check());
+    assert_eq(m.pop_last(), Some(((), ())));
+    assert(m.pop_first().is_none() && m.first_key_value().is_none(), "none is left");
+    assert_ok(m.check());
+}
+
+fn main() -> usize with Alloc, Env, Panic {
+    if args_len() == 0 { return run(1, 20, 50) };
+    for seed in 0..100u64 {
+        run(seed, 20 + seed.wrap::<usize>() * 3, 2000);
+    };
+    0
+}
+
+//> outcome: value 9
+//> trace:

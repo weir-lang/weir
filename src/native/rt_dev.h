@@ -128,7 +128,7 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *   CWD                 (none)                the working directory, opened as a directory
  *   PREOPEN             buf/len=name          a new descriptor of the directory handed under
  *                                             `name` (`weir_dev_preopen`, `weir_dev_args`);
- *                                             ENOENT for another
+ *                                             EACCES for another
  *   OPENAT              fd=dir, buf/len=path, x=flags (WEIR_DEV_O_*), y=mode  fd (cloexec); with
  *                                             WEIR_DEV_O_MAP a mapping descriptor (`fs_map`); a
  *                                             file it creates has permissions `mode`
@@ -217,6 +217,8 @@ enum {
   WEIR_DEV_O_APPEND = 128,
   /* A last link is not followed: ELOOP. */
   WEIR_DEV_O_NOFOLLOW = 256,
+  /* The descriptor's CLOSE brings nothing to the device; with WRITE. */
+  WEIR_DEV_O_UNSYNCED = 512,
 };
 
 /* SPAWN's record: a byte of flags, a byte for each standard stream, how many arguments and how many
@@ -225,8 +227,15 @@ enum {
 #define WEIR_DEV_SPEC_HEAD 12
 /* Its flag: the child leads a process group of its own. */
 #define WEIR_DEV_SPAWN_GROUP 1
-/* A stream: this process's, /dev/null, a pipe, and of the input the record's bytes. */
-enum { WEIR_DEV_STREAM_INHERIT = 0, WEIR_DEV_STREAM_NULL = 1, WEIR_DEV_STREAM_PIPE = 2, WEIR_DEV_STREAM_BYTES = 3 };
+/* A stream: this process's, /dev/null, a pipe, of the input the record's bytes, and of the errors
+ * what the output is. */
+enum {
+  WEIR_DEV_STREAM_INHERIT = 0,
+  WEIR_DEV_STREAM_NULL = 1,
+  WEIR_DEV_STREAM_PIPE = 2,
+  WEIR_DEV_STREAM_BYTES = 3,
+  WEIR_DEV_STREAM_OUTPUT = 4,
+};
 
 /* RECV of a child descriptor answers a record: a byte, 1 or 2, and that output's next bytes, or 0
  * and how the child ended, a little-endian u16: what it exited with, or 256 and its signal, and 128
@@ -246,19 +255,20 @@ enum { WEIR_DEV_LOCK_NONE = 0, WEIR_DEV_LOCK_SHARED = 1, WEIR_DEV_LOCK_EXCLUSIVE
 #define WEIR_DEV_MODES 0777
 
 /* Whether OPENAT's flags `f` lie in their domain (R-Path clause 2): no unknown bit, an access,
- * DIR with no write or MAP, CREATE, TRUNC or APPEND only with WRITE, EXCL only with CREATE, MAP
- * never with WRITE; else EINVAL. */
+ * DIR with no write or MAP, CREATE, TRUNC, APPEND or UNSYNCED only with WRITE, EXCL only with CREATE,
+ * MAP never with WRITE; else EINVAL. */
 static inline int weir_dev_open_flags_ok(int64_t f) {
   int64_t all = WEIR_DEV_O_READ | WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC |
                 WEIR_DEV_O_EXCL | WEIR_DEV_O_DIR | WEIR_DEV_O_MAP | WEIR_DEV_O_APPEND |
-                WEIR_DEV_O_NOFOLLOW;
+                WEIR_DEV_O_NOFOLLOW | WEIR_DEV_O_UNSYNCED;
   if (f & ~all) return 0;
   if (f & WEIR_DEV_O_DIR) {
     return !(f & (WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_EXCL |
-                  WEIR_DEV_O_MAP | WEIR_DEV_O_APPEND));
+                  WEIR_DEV_O_MAP | WEIR_DEV_O_APPEND | WEIR_DEV_O_UNSYNCED));
   }
   if (!(f & (WEIR_DEV_O_READ | WEIR_DEV_O_WRITE))) return 0;
-  if ((f & (WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_APPEND)) && !(f & WEIR_DEV_O_WRITE))
+  if ((f & (WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_APPEND | WEIR_DEV_O_UNSYNCED)) &&
+      !(f & WEIR_DEV_O_WRITE))
     return 0;
   if ((f & WEIR_DEV_O_MAP) && (f & WEIR_DEV_O_WRITE)) return 0;
   return !(f & WEIR_DEV_O_EXCL) || (f & WEIR_DEV_O_CREATE);

@@ -588,13 +588,28 @@ fn programs() -> Vec<StdProgram> {
         .collect()
 }
 
+/// Whether the program's `#[test]`s are all it has to run.
+fn has_no_main(src: &str) -> bool {
+    !src.lines().any(|l| l.starts_with("fn main("))
+}
+
+/// How a program is loaded with every body: as a library where it has no `main`.
+fn whole_load(src: &str) -> LoadOptions {
+    LoadOptions {
+        library: has_no_main(src),
+        ..Default::default()
+    }
+}
+
 /// The program is accepted with std read as headers, as `weir check` reads it, prints its
 /// footer under `weir run`, which loads every body, and passes each of its `#[test]`s as
-/// `weir test` runs them (an outcome value; systems.md §13.1).
+/// `weir test` runs them (an outcome value; systems.md §13.1). One with no `main` has its tests
+/// alone, and no footer.
 fn prints_its_footer((path, src): &StdProgram) -> Result<(), String> {
+    let tests_alone = has_no_main(src);
     let headers = LoadOptions {
         headers: true,
-        library: false,
+        library: tests_alone,
         imports: false,
         std: StdLoad::Reached,
         partial: weir::surface::Partial::Dropped,
@@ -614,10 +629,13 @@ fn prints_its_footer((path, src): &StdProgram) -> Result<(), String> {
     if !diags.is_empty() {
         return Err(format!("weir check:\n{}", diags.join("\n")));
     }
-    let an = Analysis::load(path, src, &FsLoader, Default::default());
+    let an = Analysis::load(path, src, &FsLoader, whole_load(src));
     let got = match an.accepted() {
         Some(idx) => {
-            let tests = (idx.program().fns.iter()).filter(|f| f.test);
+            let tests: Vec<_> = (idx.program().fns.iter()).filter(|f| f.test).collect();
+            if tests_alone && tests.is_empty() {
+                return Err("neither a `main` nor a `#[test]`".to_string());
+            }
             for t in tests {
                 let none = interp::Forced::Made(&[]);
                 let r = interp::run_path(&idx, &t.name, Limits::default(), none, None).0;
@@ -628,7 +646,11 @@ fn prints_its_footer((path, src): &StdProgram) -> Result<(), String> {
                     return Err(format!("test {} failed:\n{r}", t.name));
                 }
             }
-            (an.sources().show(&interp::run(&idx, Limits::default()))).to_string()
+            if tests_alone {
+                String::new()
+            } else {
+                (an.sources().show(&interp::run(&idx, Limits::default()))).to_string()
+            }
         }
         _ => "rejected when every body is loaded".to_string(),
     };
@@ -684,7 +706,7 @@ fn doc_test_passes((file, t): &StdDoc) -> Result<(), String> {
 /// the check's run-order graph (`weir::conform`). The graph and the report come from one check
 /// pass (`Analysis::run_graph`), whose report must be the plain check's.
 fn conforms((path, src): &StdProgram) -> Result<(), String> {
-    let load = || Analysis::load(path, src, &FsLoader, Default::default());
+    let load = || Analysis::load(path, src, &FsLoader, whole_load(src));
     let an = load();
     an.run_graph().expect("parses");
     let plain = load();
@@ -698,16 +720,25 @@ fn conforms((path, src): &StdProgram) -> Result<(), String> {
     let Some(idx) = an.accepted() else {
         return Err("rejected".to_string());
     };
+    let entries: Vec<&str> = if has_no_main(src) {
+        (idx.program().fns.iter())
+            .filter(|f| f.test)
+            .map(|f| f.name.as_str())
+            .collect()
+    } else {
+        vec!["main"]
+    };
     let mut walk = Walk::default();
-    let budget = ExploreBudget::paths(64);
-    interp::explore(
-        &idx,
-        "main",
-        Limits::default(),
-        budget,
-        Reduction::None,
-        Some(&mut walk),
-    );
+    for entry in entries {
+        interp::explore(
+            &idx,
+            entry,
+            Limits::default(),
+            ExploreBudget::paths(64),
+            Reduction::None,
+            Some(&mut walk),
+        );
+    }
     common::conforms(&an, &walk)
 }
 
@@ -775,8 +806,11 @@ fn world_programs_explore_one_outcome() {
 /// that of the run whose charge was journaled, which every replay answers: 3 when the charge's
 /// record kept its two refusals (`search_durable_refusals.weir`). A crash at a `close` with
 /// something to bring to the disk leaves each state a crash at a write does, a bit each
-/// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for.
-const SEARCHED_WORLDS: [Searched; 16] = [
+/// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for. A
+/// `Channel` whose value and close come before either of two receivers is queued, their
+/// notifications kept as one, leaves neither waiting (`search_channel_close.weir`): one of its 129
+/// histories did.
+const SEARCHED_WORLDS: [Searched; 17] = [
     Searched {
         path: "tests/std/search_close_crash.weir",
         paths: 22,
@@ -798,6 +832,11 @@ const SEARCHED_WORLDS: [Searched; 16] = [
         path: "tests/std/search_channel.weir",
         paths: 11353,
         want: &["value 66"],
+    },
+    Searched {
+        path: "tests/std/search_channel_close.weir",
+        paths: 129,
+        want: &["value 4"],
     },
     Searched {
         path: "tests/std/search_node_tasks.weir",
@@ -850,12 +889,12 @@ const SEARCHED_WORLDS: [Searched; 16] = [
     },
     Searched {
         path: "tests/std/search_durable_retry.weir",
-        paths: 181,
+        paths: 182,
         want: &["value 2999"],
     },
     Searched {
         path: "tests/std/search_durable_refusals.weir",
-        paths: 181,
+        paths: 182,
         want: &["value 3", "value 1", "value 2"],
     },
     Searched {
@@ -1330,6 +1369,81 @@ fn scope_programs_explore_one_outcome() {
     assert!(fails.is_empty(), "{}", fails.join("\n\n"));
 }
 
+/// What `ring_looks_again_at_a_moved_place` puts after `std::sync`'s own text.
+const RING_BESIDE: &str = "
+// Two values in a ring of two, and a task that takes the first beside one that asks whether there
+// is any: there always is.
+fn a_value_is_seen() -> Int with Alloc, Panic {
+    let ring: Ring<Int> = Ring::new(2);
+    let seen = atomic(1);
+    for v in 0..2 { if let Claimed(p) = ring.claim() { ring.fill(p, v) } };
+    world(0, Draws::Search(2), || {
+        spawn(|| { if !ring.has_value() { seen.store(0, SeqCst) } });
+        spawn(|| {
+            let _ = ring.take();
+        })
+    });
+    seen.load(SeqCst)
+}
+
+// The same of the room in an empty ring of two, beside a task that fills one place.
+fn room_is_seen() -> Int with Alloc, Panic {
+    let ring: Ring<Int> = Ring::new(2);
+    let seen = atomic(1);
+    world(0, Draws::Search(2), || {
+        spawn(|| { if !ring.has_room() { seen.store(0, SeqCst) } });
+        spawn(|| { if let Claimed(p) = ring.claim() { ring.fill(p, 1) } })
+    });
+    seen.load(SeqCst)
+}
+
+fn main() -> Int with Alloc, Panic {
+    a_value_is_seen() * 10 + room_is_seen()
+}
+";
+
+/// `std::sync`'s `Ring`: a receiver that asks whether a value is left while a `try_recv` takes one
+/// of two is told yes, and a sender of the room beside a `try_send`, on every history. Told no, it
+/// passed no notification on and another task slept beside the value: `head` is read, then the word
+/// of the slot it names, which had moved on. A searched world stops no task inside std (src/interp/
+/// pause.rs `Point`), so the module's own text, with nothing `pub` and std's names in full, is the
+/// program explored, in a package that grants it `unsafe`.
+fn ring_looks_again_at_a_moved_place() {
+    let module = std::fs::read_to_string(Path::new(ROOT).join("std/sync.weir")).expect("read std");
+    let mut src = String::from("use std::sim::{Draws, world};\n");
+    for line in module.lines() {
+        let item = line.trim_start();
+        let indent = &line[..line.len() - item.len()];
+        src += &match (item.strip_prefix("use "), item.strip_prefix("pub ")) {
+            (Some(path), _) if indent.is_empty() => format!("use std::{path}\n"),
+            (_, Some(item)) => format!("{indent}{item}\n"),
+            _ => format!("{line}\n"),
+        };
+    }
+    src += RING_BESIDE;
+    let dir = Scratch::new("std-ring");
+    std::fs::write(dir.join("weir.pkg"), "package inside\nunsafe sync\n").expect("write weir.pkg");
+    let path = dir.join("sync.weir");
+    std::fs::write(&path, &src).expect("write the program");
+    let path = path.to_str().expect("a UTF-8 scratch path");
+    let an = Analysis::load(path, &src, &FsLoader, Default::default());
+    let idx = (an.accepted()).unwrap_or_else(|| panic!("std/sync.weir as a program: rejected"));
+    let ex = interp::explore(
+        &idx,
+        "main",
+        Limits::default(),
+        ExploreBudget::paths(1024),
+        Reduction::None,
+        None,
+    );
+    let got: Vec<String> = (ex.outcomes.iter()).map(|(o, ..)| o.to_string()).collect();
+    assert!(
+        ex.exhaustive() && ex.inconclusive == 0 && got == ["value 11"] && ex.paths > 20,
+        "{} paths, outcomes {got:?}",
+        ex.paths
+    );
+}
+
 /// `std::sync::Channel` on `std::task::Pool`'s two workers: `tests/std/pool_channel_explore.weir`
 /// (one producer, two consumers, a channel of one slot) ends in its one outcome on every
 /// interleaving `weir explore` runs under sleep sets, all of them: each value received exactly
@@ -1369,7 +1483,8 @@ struct Timed {
 /// (`tests/std/pool_timed_race.weir`, 11 on every path, as its native runs print), and where
 /// (`tests/std/timed_race_paths.weir`, the paths of each outcome counted, since on some the
 /// value comes between the wait leaving the queue and `recv_timeout`'s last look, which alone
-/// takes it there: without the last look 218 paths answer 11 in place of 229); a
+/// takes it there: without the last look 218 paths answered 11 in place of 229, before a wait's
+/// look at `Notify`'s last ticket ahead of its lock added three); a
 /// `stop()` landing anywhere among a timed receive, a timed notification wait, the send, the
 /// notify and the wakes loses neither, and a channel closed under a timed receive answers
 /// `Closed`, or `Timeout` where the device ran the timer out first, never a value and never a
@@ -1388,8 +1503,8 @@ const TIMED_WAITS: [Timed; 5] = [
         counted: true,
         want: &[
             "value 1100: 323 paths",
-            "value 110: 361 paths",
-            "value 11: 229 paths",
+            "value 110: 367 paths",
+            "value 11: 232 paths",
         ],
     },
     Timed {
@@ -1784,7 +1899,7 @@ struct Case<'p> {
 }
 
 /// The checks over the whole, by name.
-const WHOLE: [(&str, fn()); 26] = [
+const WHOLE: [(&str, fn()); 27] = [
     ("std_items_have_doc_comments", std_items_have_doc_comments),
     (
         "std_search_index_lands_on_its_pages",
@@ -1862,6 +1977,10 @@ const WHOLE: [(&str, fn()); 26] = [
     (
         "lockfree_program_explores_one_outcome",
         lockfree_program_explores_one_outcome,
+    ),
+    (
+        "ring_looks_again_at_a_moved_place",
+        ring_looks_again_at_a_moved_place,
     ),
     (
         "notify_cancel_tests_explore_to_a_pass",

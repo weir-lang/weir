@@ -1,0 +1,102 @@
+// `char`'s own methods over U+0000 to U+024F, so that a class or a mapping that reaches past ASCII
+// shows: of each class how many characters it has and their sum, and a hash of both case mappings, as
+// rustc 1.101.0-nightly 2026-11-01 answers them. Then every digit in every radix both ways, with what
+// is none, and `encode_utf8` into every buffer too short, which it leaves as it was.
+use std::test::{assert_eq};
+
+fn class<P: Fn(char) -> Bool>(p: P, count: u32, sum: u32) with Alloc, Panic, P::E {
+    let (n, total) = (0u32, 0u32);
+    for u in 0..0x250u32 {
+        let c = char::from_u32(u).expect("a scalar");
+        if p(c) {
+            n += 1;
+            total += u
+        }
+    };
+    assert_eq((n, total), (count, sum))
+}
+
+#[test]
+fn letters_and_digits() with Alloc, Panic {
+    class(|c| c.is_ascii_alphabetic(), 52, 4862);
+    class(|c| c.is_ascii_digit(), 10, 525);
+    class(|c| c.is_ascii_hexdigit(), 22, 1527);
+    class(|c| c.is_ascii_uppercase(), 26, 2015);
+    class(|c| c.is_ascii_lowercase(), 26, 2847);
+    class(|c| c.is_ascii_alphanumeric(), 62, 5387)
+}
+
+#[test]
+fn the_other_classes() with Alloc, Panic {
+    class(|c| c.is_ascii(), 128, 8128);
+    class(|c| c.is_ascii_punctuation(), 32, 2086);
+    class(|c| c.is_ascii_graphic(), 94, 7473);
+    class(|c| c.is_ascii_whitespace(), 5, 76);
+    class(|c| c.is_ascii_control(), 33, 623);
+    class(|c| c.is_control(), 65, 5215)
+}
+
+#[test]
+fn ascii_case() with Alloc, Panic {
+    let h = 0u32;
+    for u in 0..0x250u32 {
+        let c = char::from_u32(u).expect("a scalar");
+        h = h *% 31 +% u32::from(c.to_ascii_lowercase());
+        h = h *% 31 +% u32::from(c.to_ascii_uppercase())
+    };
+    assert_eq(h, 2848242816);
+    assert_eq('K'.eq_ignore_ascii_case('k'), true);
+    // The Kelvin sign lowers to `k`, but is no ASCII letter; `@` and a backquote are 32 apart.
+    assert_eq('\u{212A}'.eq_ignore_ascii_case('k'), false);
+    assert_eq('@'.eq_ignore_ascii_case('`'), false)
+}
+
+#[test]
+fn digits() with Alloc, Panic {
+    for radix in 0..38u32 {
+        for d in 0..38u32 {
+            let c = char::from_digit(d, radix);
+            assert_eq(c.is_some(), d < radix && radix <= 36);
+            if let Some(c) = c {
+                assert_eq(c.to_digit(radix), Some(d));
+                assert_eq(c.to_ascii_uppercase().to_digit(radix), Some(d));
+                assert_eq(c.to_digit(d), None)
+            }
+        }
+    };
+    for c in ['/', ':', '@', '[', '`', '{', 'g', 'G', '\u{FF11}', '٣'] {
+        assert_eq(c.to_digit(16), None)
+    };
+    assert_eq('z'.to_digit(36), Some(35));
+    assert_eq('0'.to_digit(37), None)
+}
+
+#[test]
+fn encodings() with Alloc, Panic {
+    for (c, bytes) in [
+        ('\0', &b"\0"[..]),
+        ('\u{7F}', &b"\x7f"[..]),
+        ('\u{80}', &b"\xc2\x80"[..]),
+        ('\u{7FF}', &b"\xdf\xbf"[..]),
+        ('\u{800}', &b"\xe0\xa0\x80"[..]),
+        ('\u{FFFF}', &b"\xef\xbf\xbf"[..]),
+        ('\u{10000}', &b"\xf0\x90\x80\x80"[..]),
+        ('\u{10FFFF}', &b"\xf4\x8f\xbf\xbf"[..]),
+    ] {
+        assert_eq(c.len_utf8(), bytes.len());
+        for n in 0..6usize {
+            let e = [0x55u8; 6];
+            let w = c.encode_utf8(&mut e[..n]);
+            assert_eq(w, if n < bytes.len() { 0 } else { bytes.len() });
+            assert_eq(&e[..w], &bytes[..w]);
+            for i in w..6 { assert_eq(e[i], 0x55) }
+        }
+    }
+}
+
+fn main() with Alloc, Panic {
+    assert_eq(char::from_digit(35, 36), Some('z'))
+}
+
+//> outcome: value ()
+//> trace:
