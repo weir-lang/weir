@@ -1,0 +1,1008 @@
+// From a chunk's tree to its code. A local variable is a register for as long as its block lasts,
+// and what an expression works on is in the registers after the variables' own, given back as soon
+// as it is used.
+use std::buf::{Buf};
+use std::result::{catch};
+use ast::{Arm, Block, Call, Chunk, CmpOp, Expr, Field, Function, Label, Stat, Var, VarId};
+use code::{BATCH, Capture, LocalName, OPEN, Op, Proto};
+use lex::{SyntaxError, Why};
+use number::{BinOp};
+use table::{Table};
+use value::{StrId, Value};
+
+// Registers are numbered by a byte, and `OPEN` is no number.
+const MAX_REGISTERS: usize = 250;
+
+struct Pending: copy {
+    label: Label,
+    // The jump to complete.
+    jump: usize,
+    // How many variables are visible there.
+    visible: usize,
+}
+
+struct Mark: copy {
+    label: Label,
+    target: usize,
+    visible: usize,
+}
+
+// The function being compiled.
+struct Frame {
+    proto: Proto,
+    captures: Buf<VarId>,
+    depth: usize,
+    // The first register not in use.
+    free: usize,
+    // The visible variables: each one's entry in `proto.names`.
+    visible: Buf<usize>,
+    // Each constant's place, by its value.
+    placed: Table,
+    marks: Buf<Mark>,
+    gotos: Buf<Pending>,
+    // The `break`s of each loop around here.
+    breaks: Buf<Buf<usize>>,
+}
+
+struct Compiler {
+    vars: Buf<Var>,
+    // The register of each variable that has one now.
+    registers: Buf<u8>,
+    protos: Buf<Proto>,
+    f: Frame,
+    line: u32,
+}
+
+// The functions of the chunk; the last is the chunk itself, and the first is `Proto::bound`, which
+// is no part of it.
+pub fn compile(chunk: &Chunk) -> Result<Buf<Proto>, SyntaxError> with Alloc, Panic {
+    let registers: Buf<u8> = Buf::new();
+    registers.resize(chunk.vars.len(), 0);
+    let c = Compiler {
+        vars: chunk.vars.clone(),
+        registers,
+        protos: one(Proto::bound()),
+        f: Frame::new(&chunk.main, 0),
+        line: 0,
+    };
+    catch(|| c.function(&chunk.main))?;
+    let Compiler { protos, .. } = c;
+    Ok(protos)
+}
+
+impl Frame {
+    fn new(f: &Function, depth: usize) -> Frame with Alloc {
+        let proto = Proto::new();
+        proto.params = f.params.len();
+        proto.vararg = f.vararg;
+        proto.line = f.line;
+        Frame {
+            proto,
+            captures: f.captures.clone(),
+            depth,
+            free: 0,
+            visible: Buf::new(),
+            placed: Table::new(),
+            marks: Buf::new(),
+            gotos: Buf::new(),
+            breaks: Buf::new(),
+        }
+    }
+}
+
+impl Compiler {
+    // Compiles `f` and answers its place among the functions.
+    fn function(&mut self, f: &Function) -> u16 with Alloc, Panic, Throw<SyntaxError> {
+        let depth = self.f.depth + 1;
+        let outer = replace(&mut self.f, Frame::new(f, depth));
+        self.line = f.line;
+        for &v in &f.captures {
+            let var = self.vars[v.0];
+            self.f.proto.upvalues.push(var.name);
+            self.f.proto.captures.push(
+                if var.depth == outer.depth {
+                    Capture::Register(self.registers[v.0])
+                } else {
+                    let i = outer.captures.position(|c| c.0 == v.0) ?? 0;
+                    Capture::Upvalue(i.wrap())
+                },
+            )
+        };
+        if MAX_REGISTERS < f.captures.len() { self.fail("too many upvalues") };
+        let first = self.reserve(f.params.len());
+        self.show(&f.params, first);
+        self.block(&f.body);
+        self.line = f.last_line;
+        self.emit(ReturnNone);
+        if let Some(g) = self.f.gotos.first() {
+            let why = NoLabel(g.label.name, g.label.line);
+            throw(SyntaxError { line: g.label.line, why, near: None })
+        };
+        let Frame { proto, .. } = replace(&mut self.f, outer);
+        let place = u16::try_from(self.protos.len()) ?? self.fail("too many functions");
+        self.protos.push(proto);
+        place
+    }
+
+    fn fail(&self, m: Str) -> ! with Throw<SyntaxError> {
+        throw(SyntaxError { line: self.line, why: Plain(m), near: None })
+    }
+
+    // Code.
+
+    fn emit(&mut self, op: Op) with Alloc {
+        self.f.proto.code.push(op);
+        self.f.proto.lines.push(self.line)
+    }
+
+    fn here(&self) -> usize {
+        self.f.proto.code.len()
+    }
+
+    // A jump whose target is not known yet, noted in `list`.
+    fn emit_jump(&mut self, op: Op, list: &mut Buf<usize>) with Alloc {
+        list.push(self.here());
+        self.emit(op)
+    }
+
+    fn land(&mut self, list: &Buf<usize>, target: usize) with Panic, Throw<SyntaxError> {
+        let t = u16::try_from(target) ?? self.fail("control structure too long");
+        for &i in list {
+            match &mut self.f.proto.code[i] {
+                Jump { target }
+                | JumpIf { target, .. }
+                | JumpEqual { target, .. }
+                | JumpLess { target, .. }
+                | JumpAtMost { target, .. }
+                | JumpEqualK { target, .. }
+                | JumpLessK { target, .. }
+                | JumpAtMostK { target, .. }
+                | JumpGreaterK { target, .. }
+                | JumpAtLeastK { target, .. }
+                | ForStart { target, .. }
+                | ForNext { target, .. }
+                | ForTest { target, .. } => *target = t,
+                _ => {},
+            }
+        }
+    }
+
+    fn land_here(&mut self, list: &Buf<usize>) with Panic, Throw<SyntaxError> {
+        self.land(list, self.here())
+    }
+
+    // `count` registers in a row; the first.
+    fn reserve(&mut self, count: usize) -> u8 with Panic, Throw<SyntaxError> {
+        let first = self.f.free;
+        self.f.free += count;
+        self.need(self.f.free);
+        first.wrap()
+    }
+
+    fn need(&mut self, registers: usize) with Throw<SyntaxError> {
+        if MAX_REGISTERS < registers {
+            self.fail("function or expression needs too many registers")
+        };
+        if self.f.proto.registers < registers { self.f.proto.registers = registers }
+    }
+
+    fn constant(&mut self, v: Value) -> u32 with Alloc {
+        // Two zeros are equal and print apart; nil is no key.
+        let keyed = match v {
+            Nil => false,
+            Float(x) => x != 0.0,
+            _ => true,
+        };
+        if keyed && let Integer(i) = self.f.placed.get(v) { return i.wrap() };
+        let place = self.f.proto.constants.len();
+        self.f.proto.constants.push(v);
+        if keyed { self.f.placed.set(v, Value::Integer(place.wrap())) };
+        place.wrap()
+    }
+
+    fn load(&mut self, v: Value, to: u8) with Alloc, Throw<SyntaxError> {
+        let place = self.constant(v);
+        let high = u8::try_from(place >> 16) ?? self.fail("function has too many constants");
+        self.emit(Load { to, high, low: place.wrap() })
+    }
+
+    // The constant of a name, which most instructions give two bytes.
+    fn name(&mut self, s: StrId) -> u16 with Alloc, Throw<SyntaxError> {
+        u16::try_from(self.constant(String(s))) ?? self.fail("function has too many constants")
+    }
+
+    // Variables and blocks.
+
+    // Makes variables visible, their values in the registers from `first` on.
+    fn show(&mut self, vars: &[VarId], first: u8) with Alloc, Panic {
+        let register = first;
+        for &v in vars {
+            let var = self.vars[v.0];
+            self.registers[v.0] = register;
+            self.f.visible.push(self.f.proto.names.len());
+            let from = self.here().wrap::<u32>();
+            self.f.proto.names.push(LocalName { name: var.name, register, from, to: u32::MAX });
+            if var.is_shared() { self.emit(Share { at: register }) };
+            register += 1
+        }
+    }
+
+    // Ends the variables after the first `count`.
+    fn hide(&mut self, count: usize) with Panic {
+        let to = self.here().wrap::<u32>();
+        while count < self.f.visible.len() {
+            if let Some(i) = self.f.visible.pop() { self.f.proto.names[i].to = to }
+        }
+    }
+
+    fn block(&mut self, b: &Block) with Alloc, Panic, Throw<SyntaxError> {
+        self.scope(b, None)
+    }
+
+    // A block, and the test after it that sees its variables: `until e` jumps to `target` unless
+    // `e` holds.
+    fn scope(&mut self, b: &Block, until: Option<(&Expr, usize)>) with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let visible = self.f.visible.len();
+        let free = self.f.free;
+        let (marks, gotos) = (self.f.marks.len(), self.f.gotos.len());
+        for s in &b.statements, i in 0.. {
+            self.line = s.line;
+            if let Mark(l) = &s.kind {
+                // At the end of a block no variable is used after it, so a jump there enters none.
+                let last = until is None && b.statements[i..].iter().all(|s| s.kind is Mark(_));
+                self.mark(*l, if last { visible } else { self.f.visible.len() })
+            } else {
+                self.statement(&s.kind)
+            };
+            // What the statement worked on is done with; its variables stay.
+            self.f.free = free + (self.f.visible.len() - visible)
+        };
+        if let Some((e, target)) = until {
+            let back: Buf<usize> = Buf::new();
+            self.branch(e, false, &mut back);
+            self.land(&back, target)
+        };
+        self.settle(marks, gotos, visible);
+        self.hide(visible);
+        self.f.free = free
+    }
+
+    fn mark(&mut self, label: Label, visible: usize) with Alloc, Throw<SyntaxError> {
+        if let Some(m) = self.f.marks.iter().find(|m| m.label.name.row == label.name.row) {
+            throw(SyntaxError {
+                line: label.line,
+                why: SecondLabel(label.name, m.label.line),
+                near: None,
+            })
+        };
+        self.f.marks.push(Mark { label, target: self.here(), visible })
+    }
+
+    // At the end of a block: its `goto`s to its labels are completed, the others left to the block
+    // around it, where only the variables outside are visible.
+    fn settle(&mut self, marks: usize, gotos: usize, visible: usize) with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let i = gotos;
+        while i < self.f.gotos.len() {
+            let g = self.f.gotos[i];
+            let found = self.f.marks[marks..].iter().find(
+                |m| m.label.name.row == g.label.name.row,
+            ).copied();
+            let Some(m) = found else {
+                self.f.gotos[i].visible = if g.visible < visible { g.visible } else { visible };
+                i += 1;
+                continue
+            };
+            if g.visible < m.visible {
+                let local = self.f.proto.names[self.f.visible[g.visible]].name;
+                let why = IntoScope { label: g.label.name, line: g.label.line, local };
+                throw(SyntaxError { line: g.label.line, why, near: None })
+            };
+            self.land(&Buf::from_slice(&[g.jump]), m.target);
+            self.f.gotos.remove_checked(i);
+        };
+        self.f.marks.truncate(marks)
+    }
+
+    // Statements.
+
+    fn statement(&mut self, s: &Stat) with Alloc, Panic, Throw<SyntaxError> {
+        match s {
+            Local { vars, values } => {
+                let first = self.list(values, vars.len());
+                self.show(vars, first)
+            },
+            LocalFunction { var, function } => {
+                let r = self.reserve(1);
+                if self.vars[var.0].is_shared() {
+                    self.emit(LoadNil { to: r, count: 1 });
+                    self.show(&[*var], r);
+                    let t = self.reserve(1);
+                    self.closure(function, t);
+                    self.emit(WriteCell { cell: r, from: t })
+                } else {
+                    self.show(&[*var], r);
+                    self.closure(function, r)
+                }
+            },
+            Assign { targets, values } => self.assign(targets, values),
+            Do(e) => if let Call(c) = e {
+                self.call(c, 0);
+            },
+            Stat::Scope(b) => self.block(b),
+            While { test, body } => {
+                let start = self.here();
+                let out: Buf<usize> = Buf::new();
+                self.branch(test, false, &mut out);
+                self.f.breaks.push(out);
+                self.block(body);
+                self.jump_to(start);
+                self.end_loop()
+            },
+            Repeat { body, until } => {
+                self.f.breaks.push(Buf::new());
+                self.scope(body, Some((until, self.here())));
+                self.end_loop()
+            },
+            If { arms, otherwise } => self.if_statement(arms, otherwise),
+            For { var, from, to, step, body } => self.numeric_for(*var, from, to, step, body),
+            ForIn { vars, values, body } => {
+                let line = self.line;
+                let at = self.list(values, 3);
+                let first = self.reserve(vars.len());
+                // The call of the function takes three registers from there.
+                self.need(self.f.free - vars.len() + 3);
+                self.f.breaks.push(Buf::new());
+                let test: Buf<usize> = Buf::new();
+                self.emit_jump(Jump { target: 0 }, &mut test);
+                let start = self.here();
+                let visible = self.f.visible.len();
+                self.show(vars, first);
+                self.block(body);
+                self.hide(visible);
+                self.land_here(&test);
+                // An iterator's fault is the loop's, not its body's last line's.
+                self.line = line;
+                self.emit(ForCall { at, results: vars.len().wrap() });
+                let back: Buf<usize> = Buf::new();
+                self.emit_jump(ForTest { at, target: 0 }, &mut back);
+                self.land(&back, start);
+                self.end_loop()
+            },
+            Return(values) => self.return_statement(values),
+            Goto(label) => {
+                let jump = self.here();
+                self.emit(Jump { target: 0 });
+                self.f.gotos.push(Pending { label: *label, jump, visible: self.f.visible.len() })
+            },
+            // `scope` has the labels.
+            Mark(_) => {},
+            Break => {
+                let jump = self.here();
+                self.emit(Jump { target: 0 });
+                match self.f.breaks.last_mut() {
+                    Some(list) => list.push(jump),
+                    None => throw(SyntaxError {
+                        line: self.line,
+                        why: NoLoop(self.line),
+                        near: None,
+                    }),
+                }
+            },
+        }
+    }
+
+    fn jump_to(&mut self, target: usize) with Alloc, Panic, Throw<SyntaxError> {
+        let list: Buf<usize> = Buf::new();
+        self.emit_jump(Jump { target: 0 }, &mut list);
+        self.land(&list, target)
+    }
+
+    fn end_loop(&mut self) with Alloc, Panic, Throw<SyntaxError> {
+        if let Some(breaks) = self.f.breaks.pop() { self.land_here(&breaks) }
+    }
+
+    fn if_statement(&mut self, arms: &Buf<Arm>, otherwise: &Option<Block>) with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let end: Buf<usize> = Buf::new();
+        for arm in arms, i in 1.. {
+            let next: Buf<usize> = Buf::new();
+            self.branch(&arm.test, false, &mut next);
+            self.block(&arm.body);
+            if i < arms.len() || otherwise is Some(_) {
+                self.emit_jump(Jump { target: 0 }, &mut end)
+            };
+            self.land_here(&next)
+        };
+        if let Some(b) = otherwise { self.block(b) };
+        self.land_here(&end)
+    }
+
+    fn numeric_for(
+        &mut self,
+        var: VarId,
+        from: &Expr,
+        to: &Expr,
+        step: &Option<Expr>,
+        body: &Block,
+    ) with Alloc, Panic, Throw<SyntaxError> {
+        let at = self.fresh(from);
+        self.fresh(to);
+        match step {
+            Some(e) => {
+                self.fresh(e);
+            },
+            None => {
+                let r = self.reserve(1);
+                self.emit(LoadInteger { to: r, value: 1 })
+            },
+        };
+        let register = self.reserve(1);
+        self.f.breaks.push(Buf::new());
+        let skip: Buf<usize> = Buf::new();
+        self.emit_jump(ForStart { at, target: 0 }, &mut skip);
+        let start = self.here();
+        let visible = self.f.visible.len();
+        self.show(&[var], register);
+        self.block(body);
+        self.hide(visible);
+        let back: Buf<usize> = Buf::new();
+        self.emit_jump(ForNext { at, target: 0 }, &mut back);
+        self.land(&back, start);
+        self.land_here(&skip);
+        self.end_loop()
+    }
+
+    fn return_statement(&mut self, values: &Buf<Expr>) with Alloc, Panic, Throw<SyntaxError> {
+        match &values[..] {
+            [] => self.emit(ReturnNone),
+            [Call(c)] => {
+                let (at, args) = self.call_frame(c);
+                self.emit(TailCall { at, args });
+                // For a function of the library, which has returned.
+                self.emit(Op::Return { first: at, count: OPEN })
+            },
+            [e] if !e.is_open() => {
+                let from = self.operand(e);
+                self.emit(ReturnOne { from })
+            },
+            _ => {
+                let (first, count) = self.open_list(values);
+                self.emit(Op::Return { first, count })
+            },
+        }
+    }
+
+    fn assign(&mut self, targets: &Buf<Expr>, values: &Buf<Expr>) with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        if let ([target], [value]) = (&targets[..], &values[..]) {
+            match target {
+                Var(v) if self.own_register(*v) is Some(_) => {
+                    let r = self.registers[v.0];
+                    // Whatever reads the variable has done so before the last instruction writes it,
+                    // but in these.
+                    if value is And(_, _) | Or(_, _) {
+                        let t = self.operand(value);
+                        self.emit(Move { to: r, from: t })
+                    } else {
+                        self.expr(value, r)
+                    }
+                },
+                Index { object, key, line } => {
+                    let o = self.operand(object);
+                    if let Expr::Text(name) = &**key {
+                        let v = self.operand(value);
+                        self.line = *line;
+                        self.set_field(o, *name, v)
+                    } else {
+                        let k = self.operand(key);
+                        let v = self.operand(value);
+                        self.line = *line;
+                        self.emit(Set { object: o, key: k, from: v })
+                    }
+                },
+                _ => {
+                    let v = self.operand(value);
+                    self.store(target, (0, 0), v)
+                },
+            };
+            return
+        };
+        // The places first, then the values, then the stores from the last to the first. A place
+        // held in a variable is copied: an earlier store may change the variable.
+        let places: Buf<(u8, u8)> = Buf::new();
+        for t in targets {
+            places.push(
+                if let Index { object, key, .. } = t {
+                    (self.fresh(object), self.fresh(key))
+                } else {
+                    (0, 0)
+                },
+            )
+        };
+        let first = self.list(values, targets.len());
+        for i in (0..targets.len()).iter().rev() {
+            self.store(&targets[i], places[i], first + i.wrap::<u8>())
+        }
+    }
+
+    fn set_field(&mut self, object: u8, name: StrId, from: u8) with Alloc, Throw<SyntaxError> {
+        let name = self.name(name);
+        self.emit(SetField { object, from, name })
+    }
+
+    // Gives the value in `from` to a target; `place` is an index's object and key.
+    fn store(&mut self, target: &Expr, place: (u8, u8), from: u8) with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        match target {
+            Var(v) => {
+                let shared = self.vars[v.0].is_shared();
+                if self.vars[v.0].depth == self.f.depth {
+                    let r = self.registers[v.0];
+                    self.emit(
+                        if shared { WriteCell { cell: r, from } } else { Move { to: r, from } },
+                    )
+                } else {
+                    self.emit(WriteUpCell { up: self.upvalue(*v), from })
+                }
+            },
+            Global(name) => {
+                let name = self.name(*name);
+                self.emit(WriteGlobal { from, name })
+            },
+            Index { line, .. } => {
+                self.line = *line;
+                self.emit(Set { object: place.0, key: place.1, from })
+            },
+            _ => {},
+        }
+    }
+
+    // Expressions.
+
+    // The register of a variable of this function whose value is in it.
+    fn own_register(&self, v: VarId) -> Option<u8> with Panic {
+        let var = self.vars[v.0];
+        if var.depth == self.f.depth && !var.is_shared() { Some(self.registers[v.0]) } else { None }
+    }
+
+    fn upvalue(&self, v: VarId) -> u8 {
+        (self.f.captures.position(|c| c.0 == v.0) ?? 0).wrap()
+    }
+
+    // A register with the value of `e`: its own for a variable, else a new one.
+    fn operand(&mut self, e: &Expr) -> u8 with Alloc, Panic, Throw<SyntaxError> {
+        if let Var(v) = e && let Some(r) = self.own_register(*v) { return r };
+        self.fresh(e)
+    }
+
+    // The same for an expression that answers in `to`, which it may use before.
+    fn operand_in(&mut self, e: &Expr, to: u8) -> u8 with Alloc, Panic, Throw<SyntaxError> {
+        if let Var(v) = e && let Some(r) = self.own_register(*v) { return r };
+        if !self.is_scratch(to) { return self.fresh(e) };
+        self.expr(e, to);
+        to
+    }
+
+    // Whether register `r` is the last in use and no variable's, so that nothing reads it before
+    // the expression it is for is worked out.
+    fn is_scratch(&self, r: u8) -> Bool with Panic {
+        let variable = self.f.visible.last().is_some_and(|i| r <= self.f.proto.names[*i].register);
+        !variable && usize::from(r) + 1 == self.f.free
+    }
+
+    fn fresh(&mut self, e: &Expr) -> u8 with Alloc, Panic, Throw<SyntaxError> {
+        let r = self.reserve(1);
+        self.expr(e, r);
+        r
+    }
+
+    // Exactly `count` values in new registers; the first of them.
+    fn list(&mut self, values: &Buf<Expr>, count: usize) -> u8 with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let first = self.f.free;
+        for e in values, i in 0.. {
+            if i + 1 == values.len() && i + 1 < count && e.is_open() {
+                self.open(e, (count - i).wrap());
+                self.f.free = first;
+                return self.reserve(count)
+            };
+            let r = self.fresh(e);
+            // One too many: worked out and dropped.
+            if count <= i { self.f.free = usize::from(r) }
+        };
+        if values.len() < count {
+            let missing = count - values.len();
+            let to = self.reserve(missing);
+            self.emit(LoadNil { to, count: missing.wrap() })
+        };
+        first.wrap()
+    }
+
+    // All the values of a list in new registers: the first, and how many, or `OPEN`.
+    fn open_list(&mut self, values: &Buf<Expr>) -> (u8, u8) with Alloc, Panic, Throw<SyntaxError> {
+        let first = self.f.free.wrap::<u8>();
+        for e in values, i in 1.. {
+            if i == values.len() && e.is_open() {
+                self.open(e, OPEN);
+                return (first, OPEN)
+            };
+            self.fresh(e)
+        };
+        (first, values.len().wrap())
+    }
+
+    // `count` values of a call or `...`, from the first free register on, which stays free.
+    fn open(&mut self, e: &Expr, count: u8) with Alloc, Panic, Throw<SyntaxError> {
+        if count != OPEN { self.need(self.f.free + usize::from(count)) };
+        match e {
+            Call(c) => {
+                self.call(c, count);
+            },
+            _ => {
+                let to = self.reserve(1);
+                self.emit(Varargs { to, count });
+                self.f.free -= 1
+            },
+        }
+    }
+
+    // A call, its results from the register it answers on, which is free again.
+    fn call(&mut self, c: &Call, results: u8) -> u8 with Alloc, Panic, Throw<SyntaxError> {
+        let (at, args) = self.call_frame(c);
+        self.emit(Op::Call { at, args, results });
+        at
+    }
+
+    // The function and the arguments of a call in a row of registers, free again.
+    fn call_frame(&mut self, c: &Call) -> (u8, u8) with Alloc, Panic, Throw<SyntaxError> {
+        let at = self.reserve(1);
+        let extra: u8 = match c.method {
+            Some(name) => {
+                let object = self.operand_in(&c.callee, at);
+                self.reserve(1);
+                let name = self.name(name);
+                self.line = c.line;
+                self.emit(Method { to: at, object, name });
+                1
+            },
+            None => {
+                self.expr(&c.callee, at);
+                0
+            },
+        };
+        let (_, args) = self.open_list(&c.args);
+        self.f.free = usize::from(at);
+        self.line = c.line;
+        (at, if args == OPEN { OPEN } else { args + extra })
+    }
+
+    fn closure(&mut self, f: &Function, to: u8) with Alloc, Panic, Throw<SyntaxError> {
+        let line = self.line;
+        let function = self.function(f);
+        self.line = line;
+        self.emit(NewClosure { to, function })
+    }
+
+    // The value of `e` in `to`.
+    fn expr(&mut self, e: &Expr, to: u8) with Alloc, Panic, Throw<SyntaxError> {
+        let free = self.f.free;
+        match e {
+            Nil => self.emit(LoadNil { to, count: 1 }),
+            Boolean(b) => self.emit(LoadBoolean { to, value: *b }),
+            Number(v) => {
+                if let Integer(n) = v && let Some(value) = i16::try_from(*n) {
+                    self.emit(LoadInteger { to, value })
+                } else {
+                    self.load(*v, to)
+                }
+            },
+            Text(s) => { self.load(String(*s), to) },
+            Vararg => self.emit(Varargs { to, count: 1 }),
+            Var(v) => self.variable(*v, to),
+            Global(name) => {
+                let name = self.name(*name);
+                self.emit(ReadGlobal { to, name })
+            },
+            Index { object, key, line } => {
+                let object = self.operand_in(object, to);
+                if let Expr::Text(name) = &**key {
+                    let name = self.name(*name);
+                    self.line = *line;
+                    self.emit(GetField { to, object, name })
+                } else {
+                    let key = self.operand(key);
+                    self.line = *line;
+                    self.emit(Get { to, object, key })
+                }
+            },
+            Call(c) => {
+                if self.is_scratch(to) { self.f.free = usize::from(to) };
+                let at = self.call(c, 1);
+                if at != to { self.emit(Move { to, from: at }) }
+            },
+            Expr::Function(f) => self.closure(f, to),
+            Expr::Table(fields) => self.table(fields, to),
+            Binary { op, left, right, line } => self.binary(*op, left, right, *line, to),
+            Concat { parts, line } => {
+                let first = self.f.free.wrap::<u8>();
+                for p in parts {
+                    self.fresh(p);
+                };
+                self.line = *line;
+                self.emit(Op::Concat { to, first, count: parts.len().wrap() })
+            },
+            Compare { .. } | Not(_) => self.truth(e, to),
+            And(a, b) => {
+                let end: Buf<usize> = Buf::new();
+                self.expr(a, to);
+                self.emit_jump(JumpIf { when: false, test: to, target: 0 }, &mut end);
+                self.expr(b, to);
+                self.land_here(&end)
+            },
+            Or(a, b) => {
+                let end: Buf<usize> = Buf::new();
+                let other: Buf<usize> = Buf::new();
+                // `test and x or y`: where the test fails the answer is `y`, whatever the test gave.
+                if let And(test, x) = &**a {
+                    self.branch(test, false, &mut other);
+                    self.expr(x, to)
+                } else {
+                    self.expr(a, to)
+                };
+                self.emit_jump(JumpIf { when: true, test: to, target: 0 }, &mut end);
+                self.land_here(&other);
+                self.expr(b, to);
+                self.land_here(&end)
+            },
+            Neg { of, line } => {
+                let from = self.operand_in(of, to);
+                self.line = *line;
+                self.emit(Op::Neg { to, from })
+            },
+            BitNot { of, line } => {
+                let from = self.operand_in(of, to);
+                self.line = *line;
+                self.emit(Op::BitNot { to, from })
+            },
+            Len { of, line } => {
+                let from = self.operand_in(of, to);
+                self.line = *line;
+                self.emit(Op::Len { to, from })
+            },
+            Paren(inner) => self.expr(inner, to),
+        };
+        self.f.free = free
+    }
+
+    fn variable(&mut self, v: VarId, to: u8) with Alloc, Panic {
+        let var = self.vars[v.0];
+        let r = self.registers[v.0];
+        if var.depth == self.f.depth {
+            if var.is_shared() {
+                self.emit(ReadCell { to, cell: r })
+            } else if r != to {
+                self.emit(Move { to, from: r })
+            }
+        } else {
+            let up = self.upvalue(v);
+            self.emit(if var.is_shared() { ReadUpCell { to, up } } else { Op::Upvalue { to, up } })
+        }
+    }
+
+    // A numeral as a constant, for the instructions that take one, in two bytes.
+    fn numeral(&mut self, e: &Expr) -> Option<u16> with Alloc {
+        if let Number(v) = e { u16::try_from(self.constant(*v)) } else { None }
+    }
+
+    fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr, line: u32, to: u8) with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let left = self.operand_in(a, to);
+        if op is Add | Sub | Mul | Div | Mod | IDiv && let Some(right) = self.numeral(b) {
+            self.line = line;
+            self.emit(match op {
+                Add => AddK { to, left, right },
+                Sub => SubK { to, left, right },
+                Mul => MulK { to, left, right },
+                Div => DivK { to, left, right },
+                Mod => ModK { to, left, right },
+                _ => IDivK { to, left, right },
+            });
+            return
+        };
+        let right = self.operand(b);
+        self.line = line;
+        self.emit(match op {
+            Add => Op::Add { to, left, right },
+            Sub => Op::Sub { to, left, right },
+            Mul => Op::Mul { to, left, right },
+            Div => Op::Div { to, left, right },
+            Mod => Op::Mod { to, left, right },
+            IDiv => Op::IDiv { to, left, right },
+            _ => Arith { op, to, left, right },
+        })
+    }
+
+    // A test's answer as a boolean.
+    fn truth(&mut self, e: &Expr, to: u8) with Alloc, Panic, Throw<SyntaxError> {
+        let no: Buf<usize> = Buf::new();
+        let end: Buf<usize> = Buf::new();
+        self.branch(e, false, &mut no);
+        self.emit(LoadBoolean { to, value: true });
+        self.emit_jump(Jump { target: 0 }, &mut end);
+        self.land_here(&no);
+        self.emit(LoadBoolean { to, value: false });
+        self.land_here(&end)
+    }
+
+    // Jumps, by the instructions it adds to `list`, when `e` is as true as `when`; goes on
+    // otherwise.
+    fn branch(&mut self, e: &Expr, when: Bool, list: &mut Buf<usize>) with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let free = self.f.free;
+        match e {
+            Nil | Boolean(false) => if !when { self.emit_jump(Jump { target: 0 }, list) },
+            Boolean(true) | Number(_) | Text(_) => {
+                if when { self.emit_jump(Jump { target: 0 }, list) }
+            },
+            Not(inner) => self.branch(inner, !when, list),
+            And(a, b) | Or(a, b) => {
+                // The answer of `a` that settles the whole.
+                let settles = e is Or(_, _);
+                if settles == when {
+                    self.branch(a, settles, list);
+                    self.branch(b, when, list)
+                } else {
+                    let end: Buf<usize> = Buf::new();
+                    self.branch(a, settles, &mut end);
+                    self.branch(b, when, list);
+                    self.land_here(&end)
+                }
+            },
+            Compare { op, left, right, line } => {
+                let op = self.comparison(*op, left, right, when, *line);
+                self.emit_jump(op, list)
+            },
+            _ => {
+                let test = self.operand(e);
+                self.emit_jump(JumpIf { when, test, target: 0 }, list)
+            },
+        };
+        self.f.free = free
+    }
+
+    fn comparison(&mut self, op: CmpOp, a: &Expr, b: &Expr, when: Bool, line: u32) -> Op with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let target: u16 = 0;
+        if op is Equal | Unequal {
+            // One instruction for both.
+            let when = (op is Equal) == when;
+            let left = self.operand(a);
+            let known = match b {
+                Nil => Some(Value::Nil),
+                Boolean(b) => Some(Value::Boolean(*b)),
+                Number(v) => Some(*v),
+                Text(s) => Some(String(*s)),
+                _ => None,
+            };
+            if let Some(v) = known && let Some(right) = u16::try_from(self.constant(v)) {
+                self.line = line;
+                return JumpEqualK { when, left, right, target }
+            };
+            let right = self.operand(b);
+            self.line = line;
+            return JumpEqual { when, left, right, target }
+        };
+        if let Some(k) = self.numeral(a) {
+            // `1 < x` is `x > 1`.
+            let left = self.operand(b);
+            self.line = line;
+            return match op {
+                Less => JumpGreaterK { when, left, right: k, target },
+                AtMost => JumpAtLeastK { when, left, right: k, target },
+                Greater => JumpLessK { when, left, right: k, target },
+                _ => JumpAtMostK { when, left, right: k, target },
+            }
+        };
+        let left = self.operand(a);
+        if let Some(right) = self.numeral(b) {
+            self.line = line;
+            return match op {
+                Less => JumpLessK { when, left, right, target },
+                AtMost => JumpAtMostK { when, left, right, target },
+                Greater => JumpGreaterK { when, left, right, target },
+                _ => JumpAtLeastK { when, left, right, target },
+            }
+        };
+        let right = self.operand(b);
+        self.line = line;
+        match op {
+            Less => JumpLess { when, left, right, target },
+            AtMost => JumpAtMost { when, left, right, target },
+            Greater => JumpLess { when, left: right, right: left, target },
+            _ => JumpAtMost { when, left: right, right: left, target },
+        }
+    }
+
+    // A constructor. Its items wait in the registers after the table.
+    fn table(&mut self, fields: &Buf<Field>, to: u8) with Alloc, Panic, Throw<SyntaxError> {
+        let table = if self.is_scratch(to) { to } else { self.reserve(1) };
+        let items = fields.iter().filter(|f| f is Item(_)).count();
+        self.emit(NewTable { to: table, items: items.sat(), fields: (fields.len() - items).sat() });
+        let free = self.f.free;
+        let stored = 0usize;
+        let waiting = 0usize;
+        for f in fields, i in 1.. {
+            match f {
+                Item(e) if i == fields.len() && e.is_open() => {
+                    self.open(e, OPEN);
+                    self.items(table, OPEN, stored);
+                    waiting = 0
+                },
+                Item(e) => {
+                    self.fresh(e);
+                    waiting += 1;
+                    if waiting == BATCH {
+                        self.items(table, waiting.wrap(), stored);
+                        stored += waiting;
+                        waiting = 0;
+                        self.f.free = free
+                    }
+                },
+                Pair(key, value) => {
+                    let before = self.f.free;
+                    if let Expr::Text(name) = key {
+                        let v = self.operand(value);
+                        self.set_field(table, *name, v)
+                    } else {
+                        let k = self.operand(key);
+                        let v = self.operand(value);
+                        self.emit(Set { object: table, key: k, from: v })
+                    };
+                    self.f.free = before
+                },
+            }
+        };
+        if 0 < waiting { self.items(table, waiting.wrap(), stored) };
+        if table != to { self.emit(Move { to, from: table }) }
+    }
+
+    fn items(&mut self, table: u8, count: u8, stored: usize) with Alloc, Throw<SyntaxError> {
+        let batch = u16::try_from(stored / BATCH) ?? self.fail("constructor too long");
+        self.emit(SetItems { table, count, batch })
+    }
+}
+
+fn one(p: Proto) -> Buf<Proto> with Alloc {
+    let all: Buf<Proto> = Buf::new();
+    all.push(p);
+    all
+}

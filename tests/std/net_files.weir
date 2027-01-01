@@ -5,7 +5,8 @@
 // the simulated tree under `weir run`'s library default and `WEIR_DEVICE=sim`, the real one on
 // io_uring and epoll (tests/native.rs runs it there in a scratch directory). The file is removed
 // before the end, so the directory is left as it was.
-use std::net::{Addr, Net, Evented, Blocking, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Evented, Blocking, Socket, Listener};
 use std::fs::{cwd};
 use std::buf::{Buf};
 
@@ -16,7 +17,7 @@ fn recv_all(s: &Socket, b: &mut [u8]) -> usize with Net {
     let got = 0;
     let open = true;
     while open && got < b.len() {
-        match s.recv(&mut b[got..]) {
+        match s.recv(&mut b[got..], None) {
             Ok(k) => { if k == 0 || k > b.len() - got { open = false } else { got = got +% k } },
             Err(_) => open = false,
         }
@@ -27,7 +28,7 @@ fn recv_all(s: &Socket, b: &mut [u8]) -> usize with Net {
 // Keeps the four bytes the connection on `l` sends in `got.txt` beneath the working directory,
 // reads them back with `Dir::read_all` and removes the file: socket ops and file ops on one executor.
 fn server(l: Listener) with Net, Sys, Alloc portable, Panic {
-    match l.accept() {
+    match l.accept(None) {
         Ok(s) => {
             let b = [0u8; 4];
             if recv_all(&s, &mut b) == 4 { keep(&b) } else { event("short") }
@@ -62,11 +63,11 @@ fn keep(b: &[u8]) with Net, Sys, Alloc portable, Panic {
 
 // Connects and sends `ping`.
 fn client(port: u16) with Net, Panic {
-    match Socket::connect(Addr::loopback(port)) {
+    match Socket::connect(SocketAddr::loopback(port), None) {
         Ok(s) => {
             let out = [0u8; 4];
             out.put_str(0, "ping");
-            if s.send(&out).is_err() { event("send failed") }
+            if s.send(&out, None).is_err() { event("send failed") }
         },
         Err(_) => event("connect failed"),
     }
@@ -74,7 +75,7 @@ fn client(port: u16) with Net, Panic {
 
 // Opens the listener, starts the client, then the server, which the listener moves into.
 fn start(port: u16) with Net, Sys, Alloc portable, Panic {
-    match Listener::bind(Addr::loopback(port), 8) {
+    match Listener::bind(SocketAddr::loopback(port), 8) {
         Ok(l) => {
             spawn(|| -> Unit { client(port) });
             spawn(move(l) || server(l))
@@ -86,7 +87,7 @@ fn start(port: u16) with Net, Sys, Alloc portable, Panic {
 fn main() -> Int with Alloc, Reactor, Sys, Threads, Panic {
     with Evented(slots(), 2, atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
     event("evented done");
-    with Blocking(slots(), atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
+    with Blocking(slots(), 256, atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
     event("blocking done");
     0
 }

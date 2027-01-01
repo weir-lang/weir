@@ -1,0 +1,190 @@
+// Assertions of a `std::prop` case where a panic may not pass: the body of a drawn world needs
+// nothing, a task and a `MemFs` stand them in `in_case`. The case fails as any does, with both sides,
+// whichever of them it was; and an allocation refused by a draw is one more input.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::ip::{SocketAddr};
+use std::memfs::{MemFs, root};
+use std::net::{Listener, Socket};
+use std::panic::{catch_detail};
+use std::prop::{Failure, any, any_in, check, find, in_case};
+use std::rand::{Draw};
+use std::sim::{Disk, Network, disk_faults, drawn_net_world, drawn_world};
+use std::string::{String, println};
+use std::task::{Tasks};
+use std::test::{assert, assert_eq, assert_some};
+use std::time::{Duration, sleep};
+
+fn found(f: Option<Failure>) -> (Str, String) with Panic {
+    let Failure { why, kept, .. } = assert_some(f);
+    (why, kept)
+}
+
+// The body panics while a task sleeps, and the world still ends: the task is cancelled.
+#[test]
+fn the_body_of_a_world() with Alloc, Panic {
+    let late = atomic(0);
+    let f = assert_some(
+        find(60, || {
+            let n = any_in(0..9);
+            drawn_world(0, || {
+                spawn(|| {
+                    sleep(Duration::from_secs(5));
+                    let _ = late.fetch_add(1, SeqCst);
+                });
+                sleep(Duration::from_secs(1));
+                assert(n < 7, "seven")
+            })
+        }),
+    );
+    // Once a case that passed: those before it, and the smaller ones tried after.
+    assert_eq(late.load(SeqCst), (f.case + f.runs).wrap::<Int>());
+    let Failure { why, kept, .. } = f;
+    assert_eq((why, kept.as_bytes()), ("seven", b"7"))
+}
+
+// What the assertion said comes out of the world with its message.
+#[test]
+fn both_sides_leave_a_world() with Alloc, Panic {
+    let b = [0u8; 60];
+    let r: Result<Unit, (Str, usize)> = catch_detail(&mut b, || {
+        with std::rand::Calm;
+        drawn_world(0, || assert_eq(1, 2))
+    });
+    assert(r == Err(("assert_eq failed", 15)), "its message");
+    assert_eq(&b[..15], b"left 1, right 2")
+}
+
+#[test]
+fn a_task() with Alloc, Panic {
+    let (why, kept) = found(
+        find(60, || {
+            let n = any_in(0..9);
+            let after = atomic(false);
+            drawn_world(0, || {
+                for _ in 0..2 {
+                    spawn(
+                        || in_case(|| {
+                            sleep(Duration::from_secs(1));
+                            assert_eq(n / 5, 0)
+                        }),
+                    )
+                };
+                sleep(Duration::from_secs(2));
+                after.store(true, SeqCst)
+            });
+            // The case goes on, and has failed.
+            assert(after.load(SeqCst), "the world ran to its end")
+        }),
+    );
+    assert_eq((why, kept.as_bytes()), ("assert_eq failed", b"5"))
+}
+
+#[test]
+fn files_and_sockets() with Alloc, Loopback, Panic {
+    let (why, kept) = found(
+        find(60, || {
+            let n: Buf<u8> = any();
+            with MemFs(slots());
+            in_case(|| {
+                let dir = root().expect("a root");
+                dir.write_all(b"f", &n[..]).expect("written");
+                assert(dir.read_all(b"f").expect("read").len() < 2, "two bytes")
+            })
+        }),
+    );
+    assert_eq((why, kept.as_bytes()), ("two bytes", b"1.0.1"));
+    let (why, _) = found(
+        find(30, || {
+            let n = any_in(0..3);
+            drawn_net_world(0, Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+                let l = Listener::bind(SocketAddr::loopback(7131), 1).expect("bound");
+                spawn(
+                    || in_case(|| {
+                        let s = Socket::connect(SocketAddr::loopback(7131), None).expect(
+                            "connected",
+                        );
+                        s.send_all(&[7u8; 2][..n], None).expect("sent")
+                    }),
+                );
+                let s = l.accept(None).expect("accepted");
+                assert(s.recv(&mut [0u8; 4], None) != Ok(2), "two came")
+            })
+        }),
+    );
+    assert_eq(why, "two came")
+}
+
+// An allocator that asks the case whether to refuse.
+handler Refuses for Alloc in up -> Option<Unit> with up: Alloc, Draw {
+    fallible fn alloc(l: Layout) {
+        if Draw.fault(10) { abort(None) } else { up.alloc(l) }
+    }
+    ..up
+}
+
+// Wrong: the first of the two is there though the second was refused.
+fn push_two(v: &mut Buf<Buf<u8>>, x: &Buf<u8>) with Alloc {
+    v.push(x.clone());
+    v.push(x.clone())
+}
+
+// Wrong when two things fail: the old file is away, and neither the new one nor the old one comes.
+fn replace(dir: &Dir, text: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+    dir.rename(b"file", b"old")?;
+    if let Err(e) = dir.write_all(b"file", text) {
+        dir.rename(b"old", b"file")?;
+        return Err(e)
+    };
+    Ok(())
+}
+
+// No single fault shows it, and the case has the two that do.
+#[test]
+fn two_faults_of_a_disk() with Alloc, Loopback, Panic {
+    let (why, kept) = found(
+        find(100, || {
+            with MemFs(slots());
+            in_case(|| {
+                let dir = root().expect("a root");
+                dir.write_all(b"file", b"one").expect("a file");
+                let _ = disk_faults(Disk { fail: 10, names: 10 }, || replace(&dir, b"two"));
+                assert(dir.read_all(b"file").is_ok(), "no file")
+            })
+        }),
+    );
+    assert_eq((why, kept.as_bytes()), ("no file", b"0.1.1"))
+}
+
+#[test]
+fn a_refused_allocation_is_a_draw() with Alloc, Panic {
+    let (why, _) = found(
+        find(100, || {
+            let x: Buf<u8> = any();
+            let v: Buf<Buf<u8>> = Buf::with_capacity(2);
+            let _ = with Refuses {
+                push_two(&mut v, &x);
+                Some(())
+            };
+            assert(v.len() != 1, "half of it")
+        }),
+    );
+    assert_eq(why, "half of it")
+}
+
+fn main() with Alloc, Panic, Stdout {
+    println("a task fails");
+    check(|| {
+        let n = any_in(0..9);
+        drawn_world(0, || spawn(|| in_case(|| assert_eq(n * n < 20, true))))
+    })
+}
+
+//> a task fails
+//> outcome: halt "assert_eq failed: left false, right true" at 178:5
+//> trace:
+//> case 5 fails, after 2 runs to make it simpler, with
+//>   5
+//> to keep it: kept("5", …)
+//> , fatal:assert_eq failed: left false, right true

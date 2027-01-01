@@ -1,0 +1,721 @@
+// The parser: a statement's text to its tree, by precedence climbing over one token of lookahead.
+use ast::{Binary, Column, Expr, Item, Key, Kind, Name, Node, Rows, Select, Source, Statement, Unary};
+use error::{Error, wrong};
+use lex::{Token, lex};
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{Display, Fmt};
+use std::test::{assert, assert_eq};
+
+// What reading a statement takes.
+row Reads = Alloc {alloc: tail}, Throw<Error>;
+
+// Nodes one within another in an expression, and brackets open at once.
+const DEPTH: usize = 400;
+
+// The words that are no name where one may stand; `"order"` is one all the same.
+const RESERVED: [&[u8]; 47] = [
+    b"and",
+    b"as",
+    b"asc",
+    b"between",
+    b"by",
+    b"case",
+    b"create",
+    b"cross",
+    b"delete",
+    b"desc",
+    b"distinct",
+    b"drop",
+    b"else",
+    b"end",
+    b"exists",
+    b"from",
+    b"group",
+    b"having",
+    b"in",
+    b"index",
+    b"inner",
+    b"insert",
+    b"into",
+    b"is",
+    b"isnull",
+    b"join",
+    b"left",
+    b"like",
+    b"limit",
+    b"not",
+    b"notnull",
+    b"null",
+    b"offset",
+    b"on",
+    b"or",
+    b"order",
+    b"primary",
+    b"select",
+    b"set",
+    b"table",
+    b"then",
+    b"union",
+    b"unique",
+    b"update",
+    b"values",
+    b"when",
+    b"where",
+];
+
+pub struct Parser {
+    text: &[u8],
+    token: Token,
+    // Where the token before it ended.
+    before: usize,
+    depth: usize,
+}
+
+// A token as a message shows it.
+struct Shown {
+    text: &[u8],
+    token: Token,
+}
+
+impl Display for Shown {
+    fn fmt(&self) with Fmt {
+        match self.token.kind {
+            lex::Kind::End => "the end".fmt(),
+            lex::Kind::Text => f"'{self.token.place.of(self.text)}'".fmt(),
+            lex::Kind::Stray if self.text.get(
+                self.token.place.at,
+            ).copied() is Some(b'\'' | b'"') => { "a quote that nothing closes".fmt() },
+            _ => f"`{self.token.place.of(self.text)}`".fmt(),
+        }
+    }
+}
+
+impl Parser {
+    // A parser of the statements of `text` from byte `at` on.
+    pub fn at(text: &[u8], at: usize) -> Parser {
+        Parser { text, token: lex(text, at), before: at, depth: 0 }
+    }
+
+    // Where it goes on.
+    pub fn place(&self) -> usize {
+        self.token.place.at
+    }
+
+    fn step(&mut self) -> Token {
+        let t = self.token;
+        self.before = t.next;
+        self.token = lex(self.text, t.next);
+        t
+    }
+
+    fn fail(&self, wanted: Str) -> ! with Reads {
+        let found = Shown { text: self.text, token: self.token };
+        wrong(self.token.place.at, f"expected {wanted}, found {found}")
+    }
+
+    fn is_word(&self, w: &[u8]) -> Bool {
+        self.token.kind is lex::Kind::Word && self.token.place.of(self.text).eq_ignore_ascii_case(w)
+    }
+
+    fn is_mark(&self, m: &[u8]) -> Bool {
+        self.token.kind is lex::Kind::Mark && self.token.place.of(self.text) == m
+    }
+
+    fn take(&mut self, w: &[u8]) -> Bool {
+        let is = self.is_word(w);
+        if is {
+            self.step();
+        };
+        is
+    }
+
+    fn take_mark(&mut self, m: &[u8]) -> Bool {
+        let is = self.is_mark(m);
+        if is {
+            self.step();
+        };
+        is
+    }
+
+    fn word(&mut self, w: &[u8], wanted: Str) with Reads {
+        if !self.take(w) { self.fail(wanted) }
+    }
+
+    fn mark(&mut self, m: &[u8], wanted: Str) with Reads {
+        if !self.take_mark(m) { self.fail(wanted) }
+    }
+
+    fn at_name(&self) -> Bool {
+        match self.token.kind {
+            lex::Kind::Quoted => true,
+            lex::Kind::Word => {
+                let w = self.token.place.of(self.text);
+                !RESERVED.iter().any(|r| r.eq_ignore_ascii_case(w))
+            },
+            _ => false,
+        }
+    }
+
+    fn name(&mut self, wanted: Str) -> Name with Reads {
+        if !self.at_name() { self.fail(wanted) };
+        self.step().place
+    }
+
+    // What follows a statement, or the rest of one that is wrong, up to and with its `;`.
+    pub fn skip(&mut self) {
+        self.depth = 0;
+        while !(self.token.kind is lex::Kind::End) && !self.take_mark(b";") {
+            self.step();
+        }
+    }
+
+    // The next statement, or `None` at the end of the text.
+    pub fn statement(&mut self) -> Option<Statement> with Reads {
+        while self.take_mark(b";") {};
+        if self.token.kind is lex::Kind::End { return None };
+        let s = self.one();
+        if !(self.token.kind is lex::Kind::End) { self.mark(b";", "`;`") };
+        Some(s)
+    }
+
+    fn one(&mut self) -> Statement with Reads {
+        let at = self.token.place.at;
+        if self.is_word(b"select") { return Query(self.select()) };
+        if self.take(b"insert") { return self.insert() };
+        if self.take(b"update") { return self.update() };
+        if self.take(b"delete") {
+            self.word(b"from", "FROM");
+            let table = self.name("a table");
+            return Delete { table, rows: self.rows(table) }
+        };
+        if self.take(b"create") {
+            if self.take(b"table") { return self.create_table(at) };
+            let unique = self.take(b"unique");
+            self.word(b"index", if unique { "INDEX" } else { "TABLE or INDEX" });
+            return self.create_index(at, unique)
+        };
+        if self.take(b"drop") {
+            let table = self.take(b"table");
+            if !table { self.word(b"index", "TABLE or INDEX") };
+            let unless = self.take(b"if");
+            if unless { self.word(b"exists", "EXISTS") };
+            let name = self.name("a name");
+            return if table { DropTable { name, unless } } else { DropIndex { name, unless } }
+        };
+        if self.take(b"explain") { return Explain(self.select()) };
+        let done = if self.take(b"begin") {
+            Begin
+        } else if self.take(b"commit") || self.take(b"end") {
+            Commit
+        } else if self.take(b"rollback") {
+            Rollback
+        } else if self.take(b"pragma") {
+            self.word(b"integrity_check", "integrity_check");
+            return Check
+        } else {
+            self.fail("a statement")
+        };
+        self.take(b"transaction");
+        done
+    }
+
+    fn unless_exists(&mut self) -> Bool with Reads {
+        if !self.take(b"if") { return false };
+        self.word(b"not", "NOT");
+        self.word(b"exists", "EXISTS");
+        true
+    }
+
+    fn create_table(&mut self, at: usize) -> Statement with Reads {
+        let unless = self.unless_exists();
+        let name = self.name("a table's name");
+        self.mark(b"(", "`(`");
+        let (columns, keys): (Buf<Column>, Buf<Key>) = (Buf::new(), Buf::new());
+        loop {
+            let primary = self.take(b"primary");
+            if primary || self.take(b"unique") {
+                if primary { self.word(b"key", "KEY") };
+                keys.push(Key { columns: self.key_columns(), unique: true, primary })
+            } else {
+                self.column(&mut columns, &mut keys)
+            };
+            if !self.take_mark(b",") { break }
+        };
+        self.mark(b")", "`,` or `)`");
+        CreateTable { name, unless, columns, keys, text: Name { at, end: self.before } }
+    }
+
+    fn column(&mut self, columns: &mut Buf<Column>, keys: &mut Buf<Key>) with Reads {
+        let name = self.name("a column");
+        let kind = if self.take(b"integer") || self.take(b"int") {
+            Whole
+        } else if self.take(b"real") {
+            Number
+        } else if self.take(b"text") {
+            Words
+        } else {
+            self.fail("INTEGER, REAL or TEXT")
+        };
+        let required = false;
+        loop {
+            let primary = self.take(b"primary");
+            if primary { self.word(b"key", "KEY") };
+            if primary || self.take(b"unique") {
+                keys.push(Key { columns: Buf::from_slice(&[(name, false)]), unique: true, primary })
+            } else if self.take(b"not") {
+                self.word(b"null", "NULL");
+                required = true
+            } else {
+                break
+            }
+        };
+        columns.push(Column { name, kind, required })
+    }
+
+    fn key_columns(&mut self) -> Buf<(Name, Bool)> with Reads {
+        self.mark(b"(", "`(`");
+        let columns: Buf<(Name, Bool)> = Buf::new();
+        loop {
+            columns.push((self.name("a column"), self.downwards()));
+            if !self.take_mark(b",") { break }
+        };
+        self.mark(b")", "`,` or `)`");
+        columns
+    }
+
+    fn downwards(&mut self) -> Bool {
+        let down = self.take(b"desc");
+        if !down {
+            self.take(b"asc");
+        };
+        down
+    }
+
+    fn create_index(&mut self, at: usize, unique: Bool) -> Statement with Reads {
+        let unless = self.unless_exists();
+        let name = self.name("an index's name");
+        self.word(b"on", "ON");
+        let table = self.name("a table");
+        let key = Key { columns: self.key_columns(), unique, primary: false };
+        CreateIndex { name, unless, table, key, text: Name { at, end: self.before } }
+    }
+
+    fn insert(&mut self) -> Statement with Reads {
+        self.word(b"into", "INTO");
+        let table = self.name("a table");
+        let columns: Buf<Name> = Buf::new();
+        if self.take_mark(b"(") {
+            loop {
+                columns.push(self.name("a column"));
+                if !self.take_mark(b",") { break }
+            };
+            self.mark(b")", "`,` or `)`")
+        };
+        if self.is_word(b"select") {
+            return Insert { table, columns, source: Selected(self.select()) }
+        };
+        self.word(b"values", "VALUES or SELECT");
+        let rows: Buf<Buf<Expr>> = Buf::new();
+        loop {
+            self.mark(b"(", "`(`");
+            rows.push(self.exprs());
+            self.mark(b")", "`,` or `)`");
+            if !self.take_mark(b",") { break }
+        };
+        Insert { table, columns, source: Values(rows) }
+    }
+
+    fn update(&mut self) -> Statement with Reads {
+        let table = self.name("a table");
+        self.word(b"set", "SET");
+        let sets: Buf<(Name, Expr)> = Buf::new();
+        loop {
+            let column = self.name("a column");
+            self.mark(b"=", "`=`");
+            sets.push((column, self.expr()));
+            if !self.take_mark(b",") { break }
+        };
+        Update { table, sets, rows: self.rows(table) }
+    }
+
+    // The rows of `table` that a `WHERE` chooses, or all.
+    fn rows(&mut self, table: Name) -> Select with Reads {
+        let from: Buf<Source> = Buf::new();
+        from.push(Source { table, alias: None, left: false, on: None });
+        Select {
+            at: table.at,
+            distinct: false,
+            items: Buf::new(),
+            from,
+            filter: self.filter(),
+            group: Buf::new(),
+            having: None,
+            order: Buf::new(),
+            limit: None,
+            offset: None,
+        }
+    }
+
+    fn filter(&mut self) -> Option<Expr> with Reads {
+        if self.take(b"where") { Some(self.expr()) } else { None }
+    }
+
+    fn select(&mut self) -> Select with Reads {
+        let at = self.token.place.at;
+        self.word(b"select", "SELECT");
+        let distinct = self.take(b"distinct");
+        if !distinct {
+            self.take(b"all");
+        };
+        let items: Buf<Item> = Buf::new();
+        loop {
+            items.push(self.item());
+            if !self.take_mark(b",") { break }
+        };
+        let from = if self.take(b"from") { self.sources() } else { Buf::new() };
+        let filter = self.filter();
+        let group: Buf<Expr> = Buf::new();
+        let having = None;
+        if self.take(b"group") {
+            self.word(b"by", "BY");
+            group = self.exprs()
+        };
+        if self.take(b"having") { having = Some(self.expr()) };
+        let order: Buf<(Expr, Bool)> = Buf::new();
+        if self.take(b"order") {
+            self.word(b"by", "BY");
+            loop {
+                order.push((self.expr(), self.downwards()));
+                if !self.take_mark(b",") { break }
+            }
+        };
+        let limit = if self.take(b"limit") { Some(self.expr()) } else { None };
+        let offset = if self.take(b"offset") { Some(self.expr()) } else { None };
+        Select { at, distinct, items, from, filter, group, having, order, limit, offset }
+    }
+
+    fn item(&mut self) -> Item with Reads {
+        if self.take_mark(b"*") { return All(None) };
+        let e = self.expr();
+        // `t.*` is read as the column `t`, a `.` and what stops it.
+        if let Column { table: None, name } = &e.node && self.is_mark(b".") {
+            self.step();
+            self.mark(b"*", "a column or `*`");
+            return All(Some(*name))
+        };
+        One(e, self.alias("a heading"))
+    }
+
+    fn alias(&mut self, wanted: Str) -> Option<Name> with Reads {
+        if self.take(b"as") || self.at_name() { Some(self.name(wanted)) } else { None }
+    }
+
+    fn sources(&mut self) -> Buf<Source> with Reads {
+        let from: Buf<Source> = Buf::new();
+        from.push(self.source(false));
+        loop {
+            if self.take_mark(b",") {
+                from.push(self.source(false));
+                continue
+            };
+            let left = self.take(b"left");
+            if left {
+                self.take(b"outer");
+            };
+            let said = left || self.take(b"inner") || self.take(b"cross");
+            if !said && !self.is_word(b"join") { return from };
+            self.word(b"join", "JOIN");
+            let s = self.source(left);
+            if self.take(b"on") { s.on = Some(self.expr()) } else if left { self.fail("ON") };
+            from.push(s)
+        }
+    }
+
+    fn source(&mut self, left: Bool) -> Source with Reads {
+        let table = self.name("a table");
+        Source { table, alias: self.alias("another name for the table"), left, on: None }
+    }
+
+    fn exprs(&mut self) -> Buf<Expr> with Reads {
+        let list: Buf<Expr> = Buf::new();
+        loop {
+            list.push(self.expr());
+            if !self.take_mark(b",") { return list }
+        }
+    }
+
+    fn expr(&mut self) -> Expr with Reads {
+        self.binary(0)
+    }
+
+    // An expression whose operators bind as tightly as `least` or more: 0 `OR`, 1 `AND`, 2 `NOT`,
+    // 3 `=` and its like, 4 `<` and its like, 5 `+`, 6 `*`, 7 `||`.
+    fn binary(&mut self, least: usize) -> Expr with Reads {
+        let depth = self.depth;
+        if DEPTH <= depth { wrong(self.token.place.at, "the expression is too deep") };
+        self.depth = depth + 1;
+        let at = self.token.place.at;
+        let left = if least <= 2 && self.take(b"not") {
+            let x = self.binary(2);
+            self.made(at, x.height, Node::Unary(Not, Box::new(x)))
+        } else {
+            self.unary()
+        };
+        loop {
+            if least <= 3 && self.at_test() {
+                left = self.test(at, left);
+                continue
+            };
+            let Some((op, binds)) = self.operator() else { break };
+            if binds < least { break };
+            self.step();
+            let right = self.binary(binds +| 1);
+            let height = usize::max(left.height, right.height);
+            left = self.made(at, height, Node::Binary(op, Box::new(left), Box::new(right)))
+        };
+        self.depth = depth;
+        left
+    }
+
+    fn at_test(&self) -> Bool {
+        const TESTS: [&[u8]; 7] = [
+            b"is",
+            b"isnull",
+            b"notnull",
+            b"not",
+            b"like",
+            b"in",
+            b"between",
+        ];
+        TESTS.iter().any(|w| self.is_word(*w))
+    }
+
+    // What `IS`, `IN`, `LIKE` or `BETWEEN` makes of `x`, which is before it.
+    fn test(&mut self, at: usize, x: Expr) -> Expr with Reads {
+        let height = x.height;
+        if self.take(b"isnull") { return self.made(at, height, Node::Unary(IsNull, Box::new(x))) };
+        if self.take(b"notnull") {
+            return self.made(at, height, Node::Unary(NotNull, Box::new(x)))
+        };
+        if self.take(b"is") {
+            let not = self.take(b"not");
+            if self.take(b"null") {
+                let op = if not { NotNull } else { IsNull };
+                return self.made(at, height, Node::Unary(op, Box::new(x)))
+            };
+            let y = self.binary(4);
+            let higher = usize::max(height, y.height);
+            let op = if not { IsNot } else { Is };
+            return self.made(at, higher, Node::Binary(op, Box::new(x), Box::new(y)))
+        };
+        let not = self.take(b"not");
+        if self.take(b"like") {
+            let y = self.binary(4);
+            let higher = usize::max(height, y.height);
+            let op = if not { NotLike } else { Like };
+            return self.made(at, higher, Node::Binary(op, Box::new(x), Box::new(y)))
+        };
+        if self.take(b"between") {
+            let low = self.binary(4);
+            self.word(b"and", "AND");
+            let high = self.binary(4);
+            let higher = usize::max(height, usize::max(low.height, high.height));
+            let (x, low, high) = (Box::new(x), Box::new(low), Box::new(high));
+            return self.made(at, higher, Between { x, low, high, not })
+        };
+        self.word(b"in", "LIKE, IN or BETWEEN");
+        self.mark(b"(", "`(`");
+        let list = if self.is_mark(b")") { Buf::new() } else { self.exprs() };
+        self.mark(b")", "`,` or `)`");
+        let higher = usize::max(height, highest(&list));
+        self.made(at, higher, In { x: Box::new(x), list, not })
+    }
+
+    fn unary(&mut self) -> Expr with Reads {
+        let at = self.token.place.at;
+        // Nothing binds as tightly as 8: what follows a sign is another, or a term.
+        if self.take_mark(b"+") { return self.binary(8) };
+        if self.take_mark(b"-") {
+            // The least integer has no positive twin.
+            if self.token.kind is lex::Kind::Whole {
+                let digits = self.step().place.of(self.text);
+                let minus: Buf<u8> = Buf::from_slice(b"-");
+                minus.extend_from_slice(digits);
+                return self.made(at, 0, whole(&minus))
+            };
+            let x = self.binary(8);
+            return self.made(at, x.height, Node::Unary(Minus, Box::new(x)))
+        };
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Expr with Reads {
+        let at = self.token.place.at;
+        let node = match self.token.kind {
+            lex::Kind::Whole => whole(self.step().place.of(self.text)),
+            lex::Kind::Decimal => {
+                Node::Real(self.step().place.of(self.text).parse_f64().ok() ?? 0.0)
+            },
+            lex::Kind::Text => Node::Text(self.step().place.of(self.text).replace(b"''", b"'")),
+            lex::Kind::Mark if self.take_mark(b"(") => {
+                let e = self.expr();
+                self.mark(b")", "`)`");
+                return Expr { place: Name { at, end: self.before }, ..e }
+            },
+            _ => {
+                if self.take(b"null") { return self.made(at, 0, Nothing) };
+                if self.take(b"case") { return self.case(at) };
+                let name = self.name("an expression");
+                if self.take_mark(b"(") { return self.call(at, name) };
+                if !self.is_mark(b".") {
+                    return self.made(at, 0, Node::Column { table: None, name })
+                };
+                // `t.*` is a column of a query and no expression: `item` reads on.
+                let dot = self.step();
+                if self.is_mark(b"*") {
+                    self.token = dot;
+                    return self.made(at, 0, Node::Column { table: None, name })
+                };
+                Node::Column { table: Some(name), name: self.name("a column") }
+            },
+        };
+        self.made(at, 0, node)
+    }
+
+    fn call(&mut self, at: usize, name: Name) -> Expr with Reads {
+        let star = self.take_mark(b"*");
+        let distinct = !star && self.take(b"distinct");
+        let args = if star || self.is_mark(b")") { Buf::new() } else { self.exprs() };
+        self.mark(b")", "`,` or `)`");
+        self.made(at, highest(&args), Call { name, args, star, distinct })
+    }
+
+    fn case(&mut self, at: usize) -> Expr with Reads {
+        let height: usize = 0;
+        let x = None;
+        if !self.is_word(b"when") {
+            let e = self.expr();
+            height = e.height;
+            x = Some(Box::new(e))
+        };
+        let arms: Buf<(Expr, Expr)> = Buf::new();
+        while self.take(b"when") {
+            let when = self.expr();
+            self.word(b"then", "THEN");
+            let then = self.expr();
+            height = usize::max(height, usize::max(when.height, then.height));
+            arms.push((when, then))
+        };
+        if arms.is_empty() { self.fail("WHEN") };
+        let otherwise = None;
+        if self.take(b"else") {
+            let e = self.expr();
+            height = usize::max(height, e.height);
+            otherwise = Some(Box::new(e))
+        };
+        self.word(b"end", "WHEN, ELSE or END");
+        self.made(at, height, Case { x, arms, otherwise })
+    }
+
+    // A node over others of which the highest is `height`.
+    fn made(&self, at: usize, height: usize, node: Node) -> Expr with Reads {
+        if DEPTH <= height { wrong(at, "the expression is too deep") };
+        Expr { place: Name { at, end: self.before }, height: height + 1, node }
+    }
+
+    fn operator(&self) -> Option<(Binary, usize)> {
+        let w = self.token.place.of(self.text);
+        Some(match self.token.kind {
+            lex::Kind::Mark => match w {
+                b"=" | b"==" => (Equal, 3),
+                b"<>" | b"!=" => (Differs, 3),
+                b"<" => (Below, 4),
+                b"<=" => (AtMost, 4),
+                b">" => (Above, 4),
+                b">=" => (AtLeast, 4),
+                b"+" => (Add, 5),
+                b"-" => (Subtract, 5),
+                b"*" => (Multiply, 6),
+                b"/" => (Divide, 6),
+                b"%" => (Remainder, 6),
+                b"||" => (Join, 7),
+                _ => return None,
+            },
+            lex::Kind::Word if w.eq_ignore_ascii_case(b"and") => (And, 1),
+            lex::Kind::Word if w.eq_ignore_ascii_case(b"or") => (Or, 0),
+            _ => return None,
+        })
+    }
+}
+
+// A whole number's node: a real where no integer holds it.
+fn whole(digits: &[u8]) -> Node {
+    match digits.parse_i64() {
+        Ok(n) => Node::Integer(n),
+        Err(_) => Node::Real(digits.parse_f64().ok() ?? 0.0),
+    }
+}
+
+fn highest(list: &[Expr]) -> usize {
+    let most: usize = 0;
+    for e in list { most = usize::max(most, e.height) }
+    most
+}
+
+// The place of the mistake in the first statement of `sql`, `None` where there is none.
+fn mistake(sql: &[u8]) -> Option<usize> with Alloc {alloc: tail} {
+    let parser = Parser::at(sql, 0);
+    let read: Result<Option<Statement>, Error> = catch(|| parser.statement());
+    match read {
+        Err(Statement { at, .. }) => Some(at),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_mistake_is_placed() with Alloc, Panic {
+    let cases: [(&[u8], Option<usize>); 12] = [
+        (b"-- nothing\n /* at all */ ;", None),
+        (b"SELECT a.b, t.*, \"order\" FROM t AS u, v LEFT JOIN w ON 1 WHERE NOT a = b OR c IS NOT 3", None),
+        (b"SELECT count(*), -1.5e3 || 'it''s' FROM t GROUP BY 1 HAVING 2 ORDER BY 1 DESC LIMIT 1 OFFSET 2", None),
+        (b"SELECT", Some(6)),
+        (b"SELECT 1 FROM", Some(13)),
+        (b"SELECT (1 + 2", Some(13)),
+        (b"SELECT 1 2", Some(9)),
+        (b"SELECT 'a", Some(7)),
+        (b"SELECT a FROM t LEFT JOIN u", Some(27)),
+        (b"SELECT CASE 1 ELSE 2 END", Some(14)),
+        (b"CREATE TABLE t (a BLOB)", Some(18)),
+        (b"SELECT 1 # 2", Some(9)),
+    ];
+    for (sql, at) in &cases { assert_eq(mistake(*sql), *at) }
+}
+
+// However deep the brackets or long the chain, reading it takes no more of the stack than `DEPTH`.
+fn refuses_endless(piece: &[u8]) with Alloc, Panic {
+    let sql: Buf<u8> = Buf::from_slice(b"SELECT ");
+    for _ in 0..DEPTH + 2 { sql.extend_from_slice(piece) };
+    sql.extend_from_slice(b"1");
+    assert(mistake(&sql).is_some(), "too deep")
+}
+
+#[test]
+fn endless_brackets_are_refused() with Alloc, Panic {
+    refuses_endless(b"(")
+}
+
+#[test]
+fn an_endless_sum_is_refused() with Alloc, Panic {
+    refuses_endless(b"1+")
+}
+
+#[test]
+fn the_next_statement_is_read_after_a_mistake() with Alloc, Panic {
+    let parser = Parser::at(b"SELECT ( FROM; COMMIT", 0);
+    let first: Result<Option<Statement>, Error> = catch(|| parser.statement());
+    assert(first is Err(_), "a mistake");
+    parser.skip();
+    let second: Result<Option<Statement>, Error> = catch(|| parser.statement());
+    assert(second is Ok(Some(Commit)), "the one after it")
+}

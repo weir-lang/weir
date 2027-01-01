@@ -7,7 +7,7 @@
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
-use std::id::{DeriveId, Id, Table};
+use std::id::{DeriveId, Id, Slab, Table};
 use std::map::{HashMap};
 use ast::{RegionClass};
 use interp::code::{Layout, Reg};
@@ -172,8 +172,7 @@ pub struct State {
     pub ranges: HashMap<Range, ObjId>,
     leases: Table<LeaseId, Lease>,
     leases_free: Buf<LeaseId>,
-    asks: Table<u32, Ask>,
-    asks_free: Buf<u32>,
+    asks: Slab<u32, Ask>,
 }
 
 impl Clone for Area = DeriveClone;
@@ -188,8 +187,7 @@ impl State {
             ranges: HashMap::new(),
             leases: Table::new(),
             leases_free: Buf::new(),
-            asks: Table::new(),
-            asks_free: Buf::new(),
+            asks: Slab::new(),
         };
         s.open(None, None);
         s
@@ -285,11 +283,7 @@ impl State {
     }
 
     pub fn asked(&mut self, a: Ask) -> u32 with Alloc, Panic {
-        if let Some(n) = self.asks_free.pop() {
-            *self.asks.at_mut(n) = a;
-            return n
-        };
-        self.asks.push(a)
+        self.asks.insert(a)
     }
 
     pub fn ask(&self, n: u32) -> Ask with Panic {
@@ -301,9 +295,8 @@ impl State {
     }
 
     // Row `n`, which is over.
-    pub fn answered(&mut self, n: u32) -> Ask with Alloc, Panic {
-        self.asks_free.push(n);
-        self.ask(n)
+    pub fn answered(&mut self, n: u32) -> Ask with Panic {
+        self.asks.remove(n).expect("a request is answered once")
     }
 }
 

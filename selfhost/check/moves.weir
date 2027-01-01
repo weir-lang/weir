@@ -1422,6 +1422,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
     // Where the body of a closure called by name is there again, its own locals are there.
     for c in &cx.here.trace.copies { if c.0 <= w.row && w.row < c.1 { inside = inside.max(c.3) } };
     let held = state(cx, f, s, known, of, w.row, inside, own, m);
+    let seen = views(cx, f, runs);
     // The glue holds what it ends wherever it may move the task (R-Migrate clause 2); that of a counted
     // handle, which has let go of it, what is behind it.
     if let Runs::Glue(a) = runs && let Did::Ends(t, _) = f.act(a).did {
@@ -1430,6 +1431,8 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
         ends.now.by = Keeper::Ended(t);
         ends.now.made = cx.here.trace.rows[w.row].line;
         typed(cx, t, &mut ends);
+        // What is not seen of it may use any that the parameter's `drops` names, past its own move.
+        for &b in &seen { ends.add(Hold::Token(b)) };
         held.extend_from_slice(&ends.done())
     };
     let withs: Buf<By> = Buf::new();
@@ -1524,7 +1527,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
         withs: put(&mut m.by, &withs),
         nests: put(&mut m.nests, &nests),
         lent: put(&mut m.lent, &lent),
-        views: put(&mut m.by, &views(cx, f, runs)),
+        views: put(&mut m.by, &seen),
         cleans: runs is Runs::Glue(_) | Runs::Finally(_, _, _)
             || cx.here.trace.on_aborts.iter().any(|g| g.0 <= w.row && w.row < g.1),
         held: put(&mut m.holds, &held),

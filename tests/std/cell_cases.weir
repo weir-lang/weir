@@ -1,0 +1,75 @@
+// `std::cell` past what its threads do (tests/std/cell.weir, pool_once_init.weir): the cases of
+// Rust's `OnceLock` and crossbeam's `CachePadded` tests that a type here can fail. Values in an
+// arena, of no size, lost to a cell that is set; and a padded value's size and place, of a small, an
+// exact and a large one, and its one destruction.
+use std::cell::{CachePadded, OnceCell};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+struct Counted {
+    gone: &Atomic<Int>,
+} drop {
+    let _ = self.gone.fetch_add(1, Relaxed);
+}
+
+#[test]
+fn a_cell_in_an_arena() with Alloc, Panic {
+    let ar = arena();
+    with ar;
+    let c: OnceCell<String> = OnceCell::new();
+    assert(c.get().is_none() && !c.is_set(), "unset");
+    let first: String = String::from_str("one");
+    assert(c.try_set(first).is_ok(), "unset until here");
+    let second: String = String::from_str("two");
+    if let Err(s) = c.try_set(second) {
+        assert_eq(s.as_bytes(), b"two")
+    } else {
+        panic("set twice")
+    };
+    assert_eq(c.get().map(|s| s.as_bytes().len()), Some(3))
+}
+
+#[test]
+fn a_cell_of_nothing() with Alloc, Panic {
+    let c: OnceCell<Unit> = OnceCell::new();
+    assert(c.get().is_none(), "unset");
+    c.set(());
+    assert(c.is_set(), "set")
+}
+
+#[test]
+fn padded_sizes() with Free, Panic {
+    assert_eq(size_of::<CachePadded<u8>>(), 128);
+    assert_eq(size_of::<CachePadded<[u64; 15]>>(), 128);
+    // One variant needs no tag.
+    assert_eq(size_of::<CachePadded<[u64; 16]>>(), 128);
+    assert_eq(size_of::<CachePadded<[u64; 17]>>(), 256);
+    assert_eq(size_of::<CachePadded<Unit>>(), 128)
+}
+
+#[test]
+fn a_padded_value_goes_once() with Free, Panic {
+    let gone = atomic(0);
+    let whole = CachePadded::new(Counted { gone: &gone });
+    destroy whole;
+    assert_eq(gone.load(Relaxed), 1);
+    let inner = CachePadded::new(Counted { gone: &gone }).into_inner();
+    assert_eq(gone.load(Relaxed), 1);
+    destroy inner;
+    assert_eq(gone.load(Relaxed), 2);
+    let n = CachePadded::new([1, 2]);
+    n.get_mut()[1] += 5;
+    let copy = n;
+    n.get_mut()[0] = 9;
+    assert_eq(copy.get()[0] + copy.get()[1], 8)
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let c: OnceCell<Int> = OnceCell::new();
+    c.set(1);
+    println(f"{c.get().copied()}")
+}
+
+//> Some(1)
+//> outcome: value ()
+//> trace:

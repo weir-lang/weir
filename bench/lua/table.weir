@@ -1,0 +1,395 @@
+// A Lua table: a list for the keys 1..=n, and a hash table for the others.
+//
+// The hash table is open addressing with linear probing over a power of two of nodes. It is the
+// program's own and not `std::map::HashMap` because of what Lua asks of a traversal: `next(t, k)`
+// finds its place again from the key alone, and assigning nil to a field while `pairs` runs must
+// not move the others. So a node set to nil keeps its key, and only a table with no node left for
+// a new key drops such nodes.
+use std::buf::{Buf};
+use std::cmp::{Ordinal};
+use std::test::{assert, assert_eq};
+use value::{StrId, TableId, Value};
+
+pub struct Node: forget copy {
+    pub key: Value,
+    pub value: Value,
+}
+
+pub struct Table {
+    // t[1], t[2], …: the last is never nil, and the key after it is not in `nodes`, so `#t` is its
+    // length.
+    pub list: Buf<Value>,
+    // None, or a power of two of them, at least one with a nil key.
+    nodes: Buf<Node>,
+    // The nodes that have a key.
+    used: usize,
+    pub meta: Option<TableId>,
+}
+
+// Where the key's search starts: the top bits of a product, so that rows given out in sequence
+// spread. `mask` is the count of nodes less one.
+#[inline]
+fn home(key: Value, mask: usize) -> usize {
+    let bits: u64 = match key {
+        String(s) => return string_home(s, mask),
+        Integer(n) => n.wrap(),
+        Float(x) => x.to_bits(),
+        Table(t) => u64::from(t.0) ^ 0x5000000000,
+        Closure(c) => u64::from(c.0) ^ 0x6000000000,
+        Library(n) => n.ordinal().wrap::<u64>() ^ 0x7000000000,
+        Boolean(b) => if b { 1 } else { 2 },
+        Nil | Cell(_) => 0,
+    };
+    spread(bits, mask)
+}
+
+#[inline]
+fn string_home(s: StrId, mask: usize) -> usize {
+    spread(u64::from(s.row), mask)
+}
+
+#[inline]
+fn spread(bits: u64, mask: usize) -> usize {
+    (bits *% 0x9E3779B97F4A7C15 >> 32).wrap::<usize>() & mask
+}
+
+// The place in the list of the key `n`: past its end for a key below 1.
+#[inline]
+fn slot(n: i64) -> usize {
+    (n -% 1).wrap()
+}
+
+impl Table {
+    pub fn new() -> Table with Alloc {
+        Table { list: Buf::new(), nodes: Buf::new(), used: 0, meta: None }
+    }
+
+    // Room for a constructor's items and fields.
+    pub fn with_room(items: usize, fields: usize) -> Table with Alloc {
+        let t = Table { list: Buf::with_capacity(items), nodes: Buf::new(), used: 0, meta: None };
+        if 0 < fields { t.rebuild(fields) };
+        t
+    }
+
+    // The bytes it owns.
+    pub fn memory(&self) -> usize {
+        self.list.capacity() *% size_of::<Value>() +% self.nodes.capacity() *% size_of::<Node>()
+    }
+
+    // The value of `key`, in its normal form (`Heap::key`); nil when it has none.
+    #[inline]
+    pub fn get(&self, key: Value) -> Value {
+        match key {
+            Integer(n) => self.get_int(n),
+            String(s) => self.get_str(s),
+            _ => self.get_hashed(key),
+        }
+    }
+
+    #[inline]
+    pub fn get_int(&self, n: i64) -> Value {
+        match self.list.as_slice().get(slot(n)) {
+            Some(&v) => v,
+            None => self.get_hashed(Integer(n)),
+        }
+    }
+
+    pub fn get_str(&self, s: StrId) -> Value {
+        self.peek_str(s).copied() ?? Nil
+    }
+
+    // Where the value of an item of the list is, not nil: the machine copies it from there to a
+    // register.
+    #[inline]
+    pub fn peek_int(&self, n: i64) -> Option<&Value> {
+        let v = self.list.as_slice().get(slot(n))?;
+        if *v is Nil { None } else { Some(v) }
+    }
+
+    // Where the value of a field is, not nil.
+    #[inline]
+    pub fn peek_str(&self, s: StrId) -> Option<&Value> {
+        let nodes = self.nodes.as_slice();
+        if nodes.len() == 0 { return None };
+        let mask = nodes.len() - 1;
+        let i = string_home(s, mask);
+        loop {
+            let node = nodes.get(i)?;
+            match node.key {
+                String(k) if k.row == s.row => {
+                    return if node.value is Nil { None } else { Some(&node.value) }
+                },
+                Nil => return None,
+                _ => i = (i +% 1) & mask,
+            }
+        }
+    }
+
+    // Whether `t[n] = v` makes the list one longer.
+    #[inline]
+    pub fn is_next(&self, n: i64) -> Bool {
+        slot(n) == self.list.len()
+    }
+
+    fn get_hashed(&self, key: Value) -> Value {
+        match self.find(key) {
+            Some(i) => self.nodes[i].value,
+            None => Nil,
+        }
+    }
+
+    fn find(&self, key: Value) -> Option<usize> ensures Some(i) => i < self.nodes.len {
+        if self.nodes.len() == 0 { return None };
+        let mask = self.nodes.len() - 1;
+        let i = home(key, mask);
+        while i < self.nodes.len() {
+            let k = self.nodes[i].key;
+            if k.same_key(key) { return Some(i) };
+            if k is Nil { return None };
+            i = (i +% 1) & mask
+        }
+        None
+    }
+
+    // Changes a field that is there, not nil. Whether it was: a table's metamethod and its growth
+    // are for one that is not.
+    #[inline]
+    pub fn replace_int(&mut self, n: i64, v: Value) -> Bool {
+        let last = self.list.len() -% 1;
+        if let Some(p) = self.list.as_mut_slice().get_mut(slot(n))
+            && !(*p is Nil)
+            && (slot(n) != last || !(v is Nil))
+        {
+            *p = v;
+            return true
+        };
+        false
+    }
+
+    #[inline]
+    pub fn replace_str(&mut self, s: StrId, v: Value) -> Bool {
+        let nodes = self.nodes.as_mut_slice();
+        if nodes.len() == 0 { return false };
+        let mask = nodes.len() - 1;
+        let i = string_home(s, mask);
+        loop {
+            let node = nodes.get_mut(i) ?? return false;
+            match node.key {
+                String(k) if k.row == s.row => {
+                    if node.value is Nil { return false };
+                    node.value = v;
+                    return true
+                },
+                Nil => return false,
+                _ => i = (i +% 1) & mask,
+            }
+        }
+    }
+
+    // `t[key] = v`, the key in its normal form and neither nil nor NaN.
+    pub fn set(&mut self, key: Value, v: Value) with Alloc {
+        if let Integer(n) = key {
+            let i = slot(n);
+            if i < self.list.len() {
+                self.list[i] = v;
+                if v is Nil { self.trim() };
+                return
+            };
+            if i == self.list.len() {
+                if !(v is Nil) { self.push(v) };
+                return
+            }
+        };
+        if let Some(i) = self.find(key) {
+            // The key is written again: that of a field that was nil may be a string freed since,
+            // whose row has another tenant.
+            self.nodes[i] = Node { key, value: v };
+            return
+        };
+        if v is Nil { return };
+        // One node in four stays free, so a search ends soon.
+        if self.used *% 4 +% 4 > self.nodes.len() *% 3 { self.rebuild(1) };
+        self.add(key, v)
+    }
+
+    // `t[#t + 1] = v`, `v` not nil.
+    #[inline]
+    pub fn push(&mut self, v: Value) with Alloc {
+        if self.is_full() && self.is_sparse() {
+            let n = self.list.len().wrap::<i64>() +% 1;
+            self.spill();
+            return self.set(Integer(n), v)
+        };
+        self.list.push(v);
+        if 0 < self.used { self.adopt() }
+    }
+
+    // Whether one more item makes the list take new storage.
+    #[inline]
+    pub fn is_full(&self) -> Bool {
+        self.list.len() == self.list.capacity()
+    }
+
+    // Whether most of a list of some length is nil, as that of a queue whose head moves on.
+    fn is_sparse(&self) -> Bool {
+        16 <= self.list.len()
+            && self.list.iter().filter(|v| !(v is Nil)).count() < self.list.len() / 2
+    }
+
+    // Leaves the list its items up to the first nil; the others become nodes.
+    fn spill(&mut self) with Alloc {
+        let kept = self.list.position(|v| v is Nil) ?? return;
+        self.rebuild(self.list.len() / 2);
+        for i in kept..self.list.len() {
+            if let Some(&v) = self.list.as_slice().get(i) && !(v is Nil) {
+                self.add(Integer((i +% 1).wrap()), v)
+            }
+        };
+        self.list.truncate(kept);
+        self.list.shrink_to_fit()
+    }
+
+    // The items of a constructor from `t[first + 1]` on, nil among them or not, over the fields it
+    // was given by key.
+    pub fn set_items(&mut self, first: usize, items: &[Value]) with Alloc {
+        if self.list.len() <= first {
+            while self.list.len() < first { self.list.push(Nil) };
+            self.list.extend_from_slice(items)
+        } else {
+            let i = first;
+            for &v in items {
+                if i < self.list.len() { self.list[i] = v } else { self.list.push(v) };
+                i +%= 1
+            }
+        };
+        if 0 < self.used { self.cover(first) };
+        self.trim();
+        if 0 < self.used { self.adopt() }
+    }
+
+    // Takes from the nodes the keys that the list has grown over: a field given by its key is in
+    // its place among the items before `first`, and gives way to those after it.
+    fn cover(&mut self, first: usize) {
+        for n in &mut self.nodes {
+            if let Integer(k) = n.key
+                && let Some(item) = self.list.as_mut_slice().get_mut(slot(k))
+            {
+                if slot(k) < first && item is Nil { *item = n.value };
+                n.value = Nil
+            }
+        }
+    }
+
+    // `v`, not nil, before the item `i`, counted from 0; those after it move up.
+    pub fn insert(&mut self, i: usize, v: Value) with Alloc {
+        if self.list.len() < i { return };
+        self.list.insert(i, v);
+        if 0 < self.used { self.adopt() }
+    }
+
+    // Takes the item `i` out, counted from 0; those after it move down.
+    pub fn remove(&mut self, i: usize) -> Value {
+        if self.list.len() <= i { return Nil };
+        let v = self.list.remove(i);
+        self.trim();
+        v
+    }
+
+    // Moves the keys that follow the list out of the nodes.
+    fn adopt(&mut self) with Alloc {
+        loop {
+            let i = self.find(Integer(self.list.len().wrap::<i64>() +% 1)) ?? return;
+            let v = self.nodes[i].value;
+            if v is Nil { return };
+            self.nodes[i].value = Nil;
+            self.list.push(v)
+        }
+    }
+
+    // Keeps the last item from being nil.
+    pub fn trim(&mut self) {
+        while self.list.last() is Some(&Nil) {
+            self.list.pop();
+        }
+    }
+
+    // A key that is not there, given that a node is free.
+    fn add(&mut self, key: Value, v: Value) {
+        let nodes = self.nodes.as_mut_slice();
+        if nodes.len() == 0 { return };
+        let mask = nodes.len() - 1;
+        let i = home(key, mask);
+        while i < nodes.len() {
+            if nodes[i].key is Nil {
+                nodes[i] = Node { key, value: v };
+                self.used +%= 1;
+                return
+            };
+            i = (i +% 1) & mask
+        }
+    }
+
+    // Nodes for the fields that are not nil and `more` of them, at most half full.
+    fn rebuild(&mut self, more: usize) with Alloc {
+        let live = self.nodes.iter().filter(|n| !(n.value is Nil)).count();
+        let size: usize = 4;
+        while size < (live +| more) *| 2 { size *%= 2 };
+        let fresh: Buf<Node> = Buf::new();
+        fresh.resize(size, Node { key: Nil, value: Nil });
+        let old = replace(&mut self.nodes, fresh);
+        self.used = 0;
+        for n in &old { if !(n.value is Nil) { self.add(n.key, n.value) } }
+    }
+
+    // The field after `key` in an order that lasts until a new key is added; the first one after
+    // nil. `Err` when there is no such key.
+    pub fn next(&self, key: Value) -> Result<Option<(Value, Value)>, Unit> {
+        let at: usize = match key {
+            Nil => 0,
+            Integer(n) if slot(n) < self.list.len() => slot(n) +% 1,
+            _ => match self.find(key) {
+                Some(i) => self.list.len() +% i +% 1,
+                // A key of the list as it was before its end became nil: it had room for it.
+                None => match key {
+                    Integer(n) if slot(n) < self.list.capacity() => self.list.len(),
+                    _ => return Err(()),
+                },
+            },
+        };
+        while at < self.list.len() {
+            let v = self.list[at];
+            at += 1;
+            if !(v is Nil) { return Ok(Some((Integer(at.wrap()), v))) }
+        };
+        let i = at -% self.list.len();
+        while i < self.nodes.len() {
+            let n = self.nodes[i];
+            if !(n.value is Nil) { return Ok(Some((n.key, n.value))) };
+            i += 1
+        }
+        Ok(None)
+    }
+
+    // The hash table's nodes, for a collection to follow.
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+}
+
+// A queue whose head moves on, and what a collection of rows does to a key.
+#[test]
+fn a_queue_takes_the_room_of_what_it_holds() with Alloc, Panic {
+    let t = Table::new();
+    for i in 1i64..=600 {
+        t.set(Integer(i), Integer(i));
+        if 8 < i { t.set(Integer(i - 8), Nil) }
+    };
+    assert(t.memory() <= 64 * size_of::<Node>(), "as many as it held at once");
+    let sum: i64 = 0;
+    let key: Value = Nil;
+    while let Ok(Some((k, Integer(n)))) = t.next(key) {
+        key = k;
+        sum += n
+    };
+    assert_eq(sum, (593i64..=600).iter().sum())
+}

@@ -45,6 +45,7 @@ function!(
     writes,
     moves,
     gains,
+    unstored,
     returned,
     within,
     destroys,

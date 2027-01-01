@@ -1,0 +1,274 @@
+//! The commands of a key that holds bytes.
+use std::buf::{Buf};
+use std::bytes::{put_int};
+use args::{int, integer, is, places};
+use db::{Db, Entry, NEVER, NOT_INTEGER, Refusal, SYNTAX, TOO_LONG, Expiry, Say, Text};
+use resp::{Reply, Request};
+
+// The longest value, as `Limits`'s longest argument: a client cannot build by parts what it may
+// not send whole.
+const LONGEST: usize = 512 << 20;
+
+pub fn get(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    match db.text(r.arg(1)) {
+        Some(b) => out.bulk(b),
+        None => out.nil(),
+    }
+}
+
+/// How an expiry is written: seconds or milliseconds, from now or since 1970.
+pub enum TimeUnit: copy {
+    Seconds,
+    Millis,
+    AtSeconds,
+    AtMillis,
+}
+
+impl TimeUnit {
+    /// The unit that an option names.
+    pub fn of(r: Request, i: usize) -> Option<TimeUnit> {
+        if is(r, i, "EX") {
+            Some(Seconds)
+        } else if is(r, i, "PX") {
+            Some(Millis)
+        } else if is(r, i, "EXAT") {
+            Some(AtSeconds)
+        } else if is(r, i, "PXAT") {
+            Some(AtMillis)
+        } else {
+            None
+        }
+    }
+
+    /// The moment that `n` of it is, in milliseconds since 1970: `None` past what is counted.
+    pub fn moment(self, n: Int, now: Int) -> Option<Int> {
+        let at = match self {
+            Seconds => n.checked_mul(1000)?.checked_add(now)?,
+            Millis => n.checked_add(now)?,
+            AtSeconds => n.checked_mul(1000)?,
+            AtMillis => n,
+        };
+        if at < NEVER { Some(at) } else { None }
+    }
+}
+
+// The deadline that argument `i` is, for the command `name`, where none may be in the past.
+fn deadline(db: &Db, r: Request, i: usize, unit: TimeUnit, name: Str) -> Int with Throw<Refusal> {
+    let n = int(r, i);
+    if n <= 0 { throw(Expiry(name)) };
+    unit.moment(n, db.now) ?? throw(Expiry(name))
+}
+
+// Gives the key a value and logs it with the moment it goes, not the time it had left.
+fn store(db: &mut Db, key: &[u8], value: &[u8], until: Int) with Alloc, Panic {
+    db.put(key, Text(Buf::from_slice(value)), until);
+    if until == NEVER {
+        db.record(&[b"SET", key, value])
+    } else {
+        let at: Buf<u8> = Buf::new();
+        put_int(&mut at, until);
+        db.record(&[b"SET", key, value, b"PXAT", at.as_slice()])
+    }
+}
+
+/// `SET key value [NX | XX] [GET] [EX s | PX ms | EXAT s | PXAT ms | KEEPTTL]`.
+pub fn set(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let key = r.arg(1);
+    let (fresh, there, old, keep) = (false, false, false, false);
+    let until = NEVER;
+    let timed = false;
+    let i = 3;
+    while i < r.len() {
+        if is(r, i, "NX") {
+            fresh = true
+        } else if is(r, i, "XX") {
+            there = true
+        } else if is(r, i, "GET") {
+            old = true
+        } else if is(r, i, "KEEPTTL") {
+            keep = true
+        } else {
+            let unit = TimeUnit::of(r, i) ?? throw(SYNTAX);
+            i += 1;
+            if timed || r.len() <= i { throw(SYNTAX) };
+            timed = true;
+            until = deadline(db, r, i, unit, "set")
+        };
+        i += 1
+    };
+    if (fresh && there) || (keep && timed) { throw(SYNTAX) };
+    if old {
+        match db.text(key) {
+            Some(b) => out.bulk(b),
+            None => out.nil(),
+        }
+    };
+    // Asked only where the answer matters: a plain `SET` finds its key once.
+    let had = if fresh || there || keep { db.entry(key).map(|e| e.until) } else { None };
+    if (fresh && had.is_some()) || (there && had.is_none()) {
+        if !old { out.nil() };
+        return
+    };
+    store(db, key, r.arg(2), if keep { had ?? NEVER } else { until });
+    if !old { out.ok() }
+}
+
+pub fn setnx(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic {
+    let fresh = !db.has(r.arg(1));
+    if fresh { store(db, r.arg(1), r.arg(2), NEVER) };
+    out.flag(fresh)
+}
+
+/// `SETEX` and `PSETEX`: `key time value`.
+pub fn set_for(db: &mut Db, r: Request, out: &mut Reply, unit: TimeUnit) with
+    Alloc,
+    Panic,
+    Throw<Refusal>,
+{
+    let until = deadline(db, r, 2, unit, if unit is Seconds { "setex" } else { "psetex" });
+    store(db, r.arg(1), r.arg(3), until);
+    out.ok()
+}
+
+pub fn getset(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    get(db, r, out);
+    store(db, r.arg(1), r.arg(2), NEVER)
+}
+
+pub fn getdel(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    get(db, r, out);
+    db.remove(r.arg(1));
+}
+
+/// `GETEX key [EX s | PX ms | EXAT s | PXAT ms | PERSIST]`.
+pub fn getex(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let key = r.arg(1);
+    let until = match r.len() {
+        2 => None,
+        3 if is(r, 2, "PERSIST") => Some(NEVER),
+        4 => Some(deadline(db, r, 3, TimeUnit::of(r, 2) ?? throw(SYNTAX), "getex")),
+        _ => throw(SYNTAX),
+    };
+    get(db, r, out);
+    if let Some(until) = until {
+        keep_until(db, key, until);
+    }
+}
+
+/// Changes when `key` goes and logs the moment itself: whether there is such a key.
+pub fn keep_until(db: &mut Db, key: &[u8], until: Int) -> Bool with Alloc, Panic {
+    if !db.has(key) { return false };
+    if until <= db.now && until != NEVER {
+        db.remove(key);
+        db.record(&[b"DEL", key]);
+        return true
+    };
+    db.keep_until(key, until);
+    if until == NEVER {
+        db.record(&[b"PERSIST", key])
+    } else {
+        let at: Buf<u8> = Buf::new();
+        put_int(&mut at, until);
+        db.record(&[b"PEXPIREAT", key, at.as_slice()])
+    };
+    true
+}
+
+pub fn mget(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic {
+    out.array(r.len() - 1);
+    for i in 1..r.len() {
+        // A key of another kind is as one that is not there.
+        match db.entry(r.arg(i)) {
+            Some(Entry { value: Text(b), .. }) => out.bulk(b),
+            _ => out.nil(),
+        }
+    }
+}
+
+fn put_all(db: &mut Db, r: Request) with Alloc {
+    for i in (1..r.len()).iter().step_by(2) {
+        db.put(r.arg(i), Text(Buf::from_slice(r.arg(i +% 1))), NEVER)
+    }
+}
+
+pub fn mset(db: &mut Db, r: Request, out: &mut Reply) with Alloc {
+    put_all(db, r);
+    out.ok()
+}
+
+pub fn msetnx(db: &mut Db, r: Request, out: &mut Reply) with Alloc {
+    let fresh = !(1..r.len()).iter().step_by(2).any(|i| db.has(r.arg(i)));
+    if fresh { put_all(db, r) };
+    out.flag(fresh)
+}
+
+pub fn append(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let (key, more) = (r.arg(1), r.arg(2));
+    let len = strlen_of(db, key) + more.len();
+    if LONGEST < len { throw(TOO_LONG) };
+    text_or_new(db, key).extend_from_slice(more);
+    db.touch(key);
+    out.count(len)
+}
+
+fn text_or_new(db: &mut Db, key: &[u8]) -> &{db} mut Buf<u8> with Alloc, Throw<Refusal> {
+    match db.value_or(key, |_| Text(Buf::new())) {
+        Text(b) => b,
+        _ => throw(db::WRONG_TYPE),
+    }
+}
+
+fn strlen_of(db: &Db, key: &[u8]) -> usize with Throw<Refusal> {
+    match db.text(key) {
+        Some(b) => b.len(),
+        None => 0,
+    }
+}
+
+pub fn strlen(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    out.count(strlen_of(db, r.arg(1)))
+}
+
+/// `INCR`, `DECR`, `INCRBY` and `DECRBY`: adds `by` to the key's integer.
+pub fn add(db: &mut Db, r: Request, out: &mut Reply, by: Option<Int>) with Alloc, Throw<Refusal> {
+    let key = r.arg(1);
+    let by = by ?? throw(Say("ERR decrement would overflow"));
+    let old = match db.text(key) {
+        Some(b) => integer(b) ?? throw(NOT_INTEGER),
+        None => 0,
+    };
+    let sum = old.checked_add(by) ?? throw(Say("ERR increment or decrement would overflow"));
+    let text = text_or_new(db, key);
+    text.clear();
+    put_int(text, sum);
+    db.touch(key);
+    out.int(sum)
+}
+
+pub fn getrange(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let (from, to) = (int(r, 2), int(r, 3));
+    let Some(b) = db.text(r.arg(1)) else { return out.bulk(b"") };
+    // Unlike a list's, an end before the first byte is the first.
+    let before = to < 0 && to + b.len().wrap::<Int>() < 0 && !(from < 0 && to < from);
+    let (lo, hi) = places(from, if before { 0 } else { to }, b.len());
+    out.bulk(b.as_slice().get_range(lo, hi) ?? b"")
+}
+
+pub fn setrange(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let (key, more) = (r.arg(1), r.arg(3));
+    let from = usize::try_from(int(r, 2)) ?? throw(Say("ERR offset is out of range"));
+    let had = strlen_of(db, key);
+    if more.is_empty() { return out.count(had) };
+    let end = from + more.len();
+    if LONGEST < end { throw(TOO_LONG) };
+    let text = text_or_new(db, key);
+    if had < end {
+        text.extend_zeroed(end - had);
+    };
+    if let Some(part) = text.as_mut_slice().get_range_mut(from, end) && part.len() == more.len() {
+        part.copy_from_slice(more)
+    };
+    let n = text.len();
+    db.touch(key);
+    out.count(n)
+}

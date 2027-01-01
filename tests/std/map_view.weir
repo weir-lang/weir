@@ -3,52 +3,15 @@
 // `(u32, &[u8])` view of its own, on hits and misses, among keys that all hash alike and after
 // the table grew. Each std impl's `hash_view` feeds the words its `hash` does (the finished hashes
 // equal under one seed, over empty, one-byte, word-edge, long and non-ASCII bytes); a user impl
-// that breaks that contract only misses. Under `Quota(0)`, which refuses every allocation, a
-// lookup, an update and a `get_or_insert_view` hit by view allocate nothing, and a miss refused
-// at the load limit runs no `make` and leaves the map as it was.
+// that breaks that contract only misses. A lookup, an update and a `get_or_insert_view` hit by view
+// allocate nothing, and a miss refused at the load limit runs no `make` and leaves the map as it
+// was.
 use std::buf::{Buf};
 use std::cmp::{Eq, Hash, Hasher, KeyView};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String, Utf8View};
-use std::test::{assert, assert_eq};
-
-// Grants `left` allocations and declines every `resize`, so a buffer that grows asks `alloc`.
-handler NoResize(mut left: Int) for Alloc in up with up: Alloc {
-    fallible fn alloc(l: Layout) {
-        if self.left == 0 {
-            abort(0u64)
-        } else {
-            self.left -%= 1;
-            up.alloc(l)
-        }
-    }
-    fn free(p: Mem) {
-        up.free(p)
-    }
-    fn resize(_p: &mut Mem, _l: Layout) {}
-}
-
-// Grants `left` allocations and aborts the next one with 0; counts in `asked` each `alloc` and
-// `resize` asked of it, granted or not.
-handler Quota(mut left: Int, mut asked: &mut Int) for Alloc in up with up: Alloc {
-    fallible fn alloc(l: Layout) {
-        *self.asked +%= 1;
-        if self.left == 0 {
-            abort(0u64)
-        } else {
-            self.left -%= 1;
-            up.alloc(l)
-        }
-    }
-    fn free(p: Mem) {
-        up.free(p)
-    }
-    fn resize(p: &mut Mem, l: Layout) {
-        *self.asked +%= 1;
-        up.resize(p, l)
-    }
-}
+use std::test::{assert, assert_eq, assert_no_alloc, each_alloc_refused};
 
 // A key of a bank and an owner, hashed by the words its view writes.
 struct Account {
@@ -361,68 +324,63 @@ fn view_hits_allocate_nothing() with Alloc, Panic {
     assert_eq(m.capacity(), 12);
     let probe = name(5);
     let q = probe.as_bytes();
-    let asked = 0;
-    let got = with Quota(0, &mut asked) {
+    let got = assert_no_alloc(|| {
         let a = m.get_view(q).copied().unwrap_or(0);
         if let Some(n) = m.get_mut_view(q) { *n += 100 };
         let c = if m.contains_view(q) && s.contains_view(q) { 1 } else { 0 };
         let d = if s.get_view(q).is_some() { 1 } else { 0 };
-        (a + c + d).wrap::<u64>()
-    };
+        a + c + d
+    });
     assert_eq(got, 7);
-    assert_eq(asked, 0);
-    // A `make` that allocates captures the `Alloc` in scope, which `Quota`'s borrow of `asked`
-    // keeps from going beside it (R-Loan): `NoResize(0)` refuses every allocation, holding no
-    // borrow.
     let made = 0;
-    let hit = with NoResize(0) {
+    let hit = assert_no_alloc(|| {
         let b = m.get_or_insert_view(q, |_| {
             made += 1;
             (String::new(), 0)
         });
         *b += 1000;
-        (*b).wrap::<u64>()
-    };
+        *b
+    });
     assert_eq(hit, 1105);
     assert_eq(made, 0);
     assert_eq(m.get_view(q).copied(), Some(1105));
     assert_eq(m.capacity(), 12);
 }
 
+// The thirteenth key, by view; `made` counts the runs of its `make`.
+fn thirteenth(m: &mut HashMap<String, Int>, made: &mut Int) with Alloc, Panic {
+    let v = *m.get_or_insert_view(b"k12", |b| {
+        let key = name(12);
+        *made += 1;
+        (key, b.len().wrap::<Int>() *% 40)
+    });
+    assert_eq((v, *made, m.capacity()), (120, 1, 24));
+    assert_eq(m.get_view(b"k12").copied(), Some(120))
+}
+
 // A key the full map lacks needs the table to grow: refused at either of its two buffers, no
-// `make` runs and the map keeps its table and its twelve entries; once both are granted `make`
-// runs, and a refusal inside it (the key's own `String`) still leaves twelve entries.
+// `make` runs and the map keeps its table, its room and its twelve entries; once both are granted
+// `make` runs, and a refusal inside it (the key's own `String`) still leaves twelve entries.
 #[test]
 fn a_refused_view_miss_runs_no_make() with Alloc, Panic {
-    let m: HashMap<String, Int> = HashMap::new();
-    for i in 0..12 {
-        m.insert(name(i), i);
-    };
-    let fresh = name(12);
-    let k = 0;
-    loop {
-        let made = 0;
-        let got = with NoResize(k) {
-            let v = *m.get_or_insert_view(fresh.as_bytes(), |b| {
-                let key = name(12);
-                made += 1;
-                (key, b.len().wrap::<Int>() *% 40)
-            });
-            v.wrap::<u64>()
-        };
-        if got != 0 {
-            assert_eq(got, 120);
-            assert_eq(made, 1);
-            break
-        };
-        assert_eq(made, 0);
-        assert_eq(m.len(), 12);
-        if k < 2 { assert_eq(m.capacity(), 12) };
-        k += 1;
-    };
-    assert(k >= 2, "the tags and the slots refused in turn");
-    assert_eq(m.capacity(), 24);
-    assert_eq(m.get_view(b"k12").copied(), Some(120));
+    let refused = atomic(0);
+    let n = each_alloc_refused(
+        || {
+            let m: HashMap<String, Int> = HashMap::new();
+            for i in 0..12 {
+                m.insert(name(i), i);
+            }
+            (m, 0)
+        },
+        |(m, made)| thirteenth(m, made),
+        |(m, made)| {
+            assert_eq((*made, m.len()), (0, 12));
+            if refused.fetch_add(1, SeqCst) < 2 { assert_eq(m.capacity(), 12) };
+            // The same map then takes it.
+            thirteenth(m, made)
+        },
+    );
+    assert(3 <= n, "the tags, the slots and the key refused in turn")
 }
 
 fn main() -> Int with Alloc {

@@ -1,0 +1,463 @@
+// Laws of std's own modules as `std::prop` properties: what one function writes another reads back,
+// what is done in pieces is what is done at once, and what a clever structure answers a plain one
+// does. A handful of cases each here; `weir test --native` with more in `SOME` is the longer look.
+use std::buf::{Buf};
+use std::calendar::{Date, DateTime, Time, Timestamp};
+use std::cmp::{Less};
+use std::debug::{Debug, DeriveDebug};
+use std::glob::{Pattern};
+use std::heap::{BinaryHeap};
+use std::id::{BitSet};
+use std::ip::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::json::{Json};
+use std::path::{Path, PathBuf};
+use std::percent::{FORM, NOTHING};
+use std::prop::{Arbitrary, Case, DeriveArbitrary, any, any_in, any_of, check_n};
+use std::string::{String, println};
+use std::sync::{Semaphore};
+use std::sim::{drawn_world};
+use std::task::{Tasks};
+use std::test::{assert, assert_eq, assert_some};
+use std::toml::{Array, Table, Value};
+use std::wire::{Cursor, put_bytes, put_sleb128, put_varint, put_zigzag};
+
+const SOME: usize = 30;
+
+// ---- 1. an address is read back from its text, and has one text ----
+
+pub fn addresses() with Alloc, Case, Panic {
+    let ip = if any() {
+        IpAddr::V6(
+            Ipv6Addr::from_segments([any(), any(), any(), any(), any(), any(), any(), any()]),
+        )
+    } else {
+        IpAddr::V4(Ipv4Addr::from_bits(any()))
+    };
+    let text = String::from_fmt(f"{ip}");
+    assert_eq(IpAddr::parse(text.as_bytes()), Some(ip));
+    let at = SocketAddr::new(ip, any());
+    let text = String::from_fmt(f"{at}");
+    assert_eq(SocketAddr::parse(text.as_bytes()), Some(at))
+}
+
+// ---- 2. days and instants ----
+
+pub fn dates() with Alloc, Case, Panic {
+    let days = any_in(-800_000..=2_900_000);
+    let Some(d) = Date::from_unix_days(days) else { return };
+    assert_eq(d.unix_days(), days);
+    assert_eq(Date::new(d.year(), d.month(), d.day()).map(|d| d.unix_days()), Some(days));
+    if let Some(next) = d.checked_add_days(1) {
+        let first = next.day() == 1
+            && (next.month() == d.month() + 1 || next.month() == 1 && d.month() == 12);
+        assert(first || next.day() == d.day() + 1, "the day after");
+        assert(d.cmp(&next) == Less, "in order")
+    };
+    if !(0 <= d.year() <= 9999) { return };
+    let time = Time::new(any_in(0..24), any_in(0..60), any_in(0..60), any_in(0..1_000_000_000));
+    let t = DateTime::new(d, assert_some(time)).to_timestamp();
+    let text: Buf<u8> = Buf::new();
+    t.append_to(&mut text);
+    assert_eq(Timestamp::parse_rfc3339(&text[..]).ok().map(|x| x == t), Some(true))
+}
+
+// ---- 3. percent-encoding, whole and in pieces ----
+
+pub fn percent_encoded() with Alloc, Case, Panic {
+    let (raw, kept): (Buf<u8>, Buf<u8>) = any();
+    // A text of a `%` or a form's `+` that was kept says something else.
+    let set = (if any() { NOTHING } else { FORM }).add_all(&kept[..]).remove_all(b"%+");
+    let coded: Buf<u8> = Buf::new();
+    set.encode(&raw[..], &mut coded);
+    assert_eq(set.encoded_len(&raw[..]), Some(coded.len()));
+    let back: Buf<u8> = Buf::new();
+    assert(set.decode(&coded[..], &mut back).is_ok(), "it decodes");
+    assert_eq(&back[..], &raw[..]);
+    // Any text at all, cut anywhere, is decoded alike, or fails alike.
+    let text: Buf<u8> = Buf::new();
+    while more() { text.push(any_of(b"%%0aF+z")) };
+    let cut = any_in(0..=text.len());
+    let (whole, parts): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    let one = set.decode(&text[..], &mut whole);
+    let d = set.decoder();
+    let two = match d.update(&text[..cut], &mut parts) {
+        Ok(()) => match d.update(&text[cut..], &mut parts) {
+            Ok(()) => d.finish(),
+            e => e,
+        },
+        e => e,
+    };
+    assert_eq(two.is_ok(), one.is_ok());
+    if one.is_ok() { assert_eq(&parts[..], &whole[..]) }
+}
+
+// ---- 4. a pattern against the plainest matcher ----
+
+fn plain(p: &[u8], s: &[u8]) -> Bool {
+    match p {
+        [] => s.is_empty(),
+        [b'*', p @ ..] => plain(p, s)
+            || (match s {
+                [_, t @ ..] => star(p, t),
+                [] => false,
+            }),
+        [b'?', p @ ..] => match s {
+            [_, s @ ..] => plain(p, s),
+            [] => false,
+        },
+        [b'[', b'!', a, b'-', b, b']', p @ ..] => match s {
+            [c, s @ ..] => !(*a <= *c <= *b) && plain(p, s),
+            [] => false,
+        },
+        [b'[', a, b'-', b, b']', p @ ..] => match s {
+            [c, s @ ..] => *a <= *c <= *b && plain(p, s),
+            [] => false,
+        },
+        [a, p @ ..] => match s {
+            [c, s @ ..] => a == c && plain(p, s),
+            [] => false,
+        },
+    }
+}
+
+fn star(p: &[u8], s: &[u8]) -> Bool {
+    plain(p, s)
+        || (match s {
+            [_, t @ ..] => star(p, t),
+            [] => false,
+        })
+}
+
+pub fn globs() with Alloc, Case, Panic {
+    let (p, s): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    // Short, since the plain matcher tries every way.
+    for _ in 0..any_in(0..9) {
+        // Two stars side by side are another thing.
+        let part = any_of(["a", "b", "?", "[a-b]", "[!b-c]", "*"].as_slice());
+        if part != "*" || p.last().copied() != Some(b'*') { p.extend_from_slice(part.as_bytes()) }
+    };
+    for _ in 0..any_in(0..12) { s.push(any_in(b'a'..=b'd')) };
+    let made = Pattern::new(&p[..]).ok();
+    assert_eq(assert_some(made).matches(&s[..]), plain(&p[..], &s[..]));
+    let exact = Pattern::new(&Pattern::escape(&p[..])[..]).ok();
+    assert(assert_some(exact).matches(&p[..]), "an escaped text matches itself")
+}
+
+// ---- 5. a path is its components ----
+
+pub fn paths() with Alloc, Case, Panic {
+    let text: Buf<u8> = Buf::new();
+    while more() { text.push(any_of(b"/.ab")) };
+    let p = Path::new(&text[..]);
+    let (fore, aft): (Buf<&[u8]>, Buf<&[u8]>) = (Buf::new(), Buf::new());
+    for c in p.components() { fore.push(c.as_bytes()) };
+    let cs = p.components();
+    while let Some(c) = cs.next_back() { aft.push(c.as_bytes()) };
+    aft.reverse();
+    assert(fore.len() == aft.len(), "as many from the end");
+    let again = PathBuf::new();
+    for c in &fore, d in &aft {
+        assert_eq(*c, *d);
+        again.push(*c)
+    };
+    assert(again.as_path() == p, "put together again");
+    if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+        assert(dir.join(name).as_path() == p, "a directory and a name")
+    }
+}
+
+// ---- 6. a heap against a sorted list ----
+
+enum HeapOp {
+    Push(u8),
+    Pop,
+    Top(u8),
+    Update(u8),
+    Retain(u8),
+    Again,
+}
+
+impl Debug for HeapOp = DeriveDebug;
+impl Arbitrary for HeapOp = DeriveArbitrary;
+
+pub fn heaps() with Alloc, Case, Panic {
+    let (h, m): (BinaryHeap<u8>, Buf<u8>) = (BinaryHeap::new(), Buf::new());
+    while more() {
+        match any() {
+            HeapOp::Push(x) => {
+                h.push(x);
+                m.push(x)
+            },
+            Pop => assert_eq(h.pop(), m.pop()),
+            Top(x) => {
+                let had = h.replace_top(x);
+                assert_eq(had.ok(), m.pop());
+                if had.is_ok() { m.push(x) }
+            },
+            Update(x) => if h.update_top(|t| { *t = *t ^ x }) {
+                let t = assert_some(m.pop());
+                m.push(t ^ x)
+            },
+            Retain(k) => {
+                h.retain(|x| *x % 4 != k % 4);
+                m.retain(|x| *x % 4 != k % 4)
+            },
+            Again => h = BinaryHeap::from_buf(h.into_buf()),
+        };
+        m.sort();
+        assert_eq((h.len(), h.peek().copied()), (m.len(), m.last().copied()))
+    };
+    assert_eq(h.into_sorted_buf(), m)
+}
+
+// ---- 7. a set of small numbers against a list of them ----
+
+fn none() -> Buf<Bool> with Alloc {
+    let b = Buf::new();
+    b.resize(130, false);
+    b
+}
+
+fn is(s: &BitSet<u32>, b: &Buf<Bool>) with Free, Panic {
+    let (n, m) = (0usize, 0usize);
+    for x in s {
+        assert(b[usize::from(x)], "none that is not there");
+        n += 1
+    };
+    for x in b { if *x { m += 1 } };
+    assert_eq((n, s.len()), (m, m))
+}
+
+// One to one of the two.
+fn change(s: &mut BitSet<u32>, b: &mut Buf<Bool>) with Alloc, Case, Panic {
+    let x = any_in(0u32..130);
+    let i = usize::from(x);
+    match any_in(0..4) {
+        0 => {
+            assert_eq(s.insert(x), !b[i]);
+            b[i] = true
+        },
+        1 => {
+            assert_eq(s.remove(x), b[i]);
+            b[i] = false
+        },
+        _ => {
+            let y = any_in(x..130);
+            let on: Bool = any();
+            if on { s.insert_range(x..=y) } else { s.remove_range(x..=y) };
+            for j in i..=usize::from(y) { b[j] = on }
+        },
+    }
+}
+
+pub fn bit_sets() with Alloc, Case, Panic {
+    let (l, r): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
+    let (p, q) = (none(), none());
+    while more() {
+        let how = any_in(0..5);
+        match how {
+            0 => change(&mut l, &mut p),
+            1 => change(&mut r, &mut q),
+            2 => {
+                let _ = l.union_with(&r);
+            },
+            3 => l.intersect_with(&r),
+            _ => l.difference_with(&r),
+        };
+        if how < 2 { continue };
+        for j in 0..130usize {
+            p[j] = match how {
+                2 => p[j] || q[j],
+                3 => p[j] && q[j],
+                _ => p[j] && !q[j],
+            }
+        }
+    };
+    is(&l, &p);
+    is(&r, &q);
+    let (sub, apart) = (true, true);
+    for j in 0..130usize {
+        if p[j] && !q[j] { sub = false };
+        if p[j] && q[j] { apart = false }
+    };
+    assert_eq((l.is_subset(&r), l.is_disjoint(&r)), (sub, apart))
+}
+
+// ---- 8. numbers of any length on the wire ----
+
+pub fn varints() with Alloc, Case, Panic {
+    let (u, s, z): (u64, i64, i64) = any();
+    let b: Buf<u8> = any();
+    let out: Buf<u8> = Buf::new();
+    put_varint(&mut out, u);
+    put_sleb128(&mut out, s);
+    put_bytes(&mut out, &b[..]);
+    put_zigzag(&mut out, z);
+    let c = Cursor::new(&out[..]);
+    assert_eq((c.get_varint().ok(), c.get_sleb128().ok()), (Some(u), Some(s)));
+    assert_eq(c.get_bytes().ok(), Some(&b[..]));
+    assert_eq(c.get_zigzag().ok(), Some(z));
+    assert(c.is_empty(), "no more of it");
+    // Of any bytes, what is read is what its own text says, which is never longer.
+    let c = Cursor::new(&b[..]);
+    if let Ok(v) = c.get_varint() {
+        let again: Buf<u8> = Buf::new();
+        put_varint(&mut again, v);
+        assert(again.len() <= c.position(), "no longer than what was read");
+        assert_eq(Cursor::new(&again[..]).get_varint().ok(), Some(v))
+    }
+}
+
+// ---- 9. JSON and TOML are read back from their text ----
+
+fn json() -> Json with Alloc, Case {
+    match any_in(0..8) {
+        0 => Json::Null,
+        1 => Json::Bool(any()),
+        2 => Json::from_i64(any()),
+        3 => Json::from_u64(any()),
+        4 => Json::from_f64(any_in(-9999..=9999).nearest::<f64>() / 8.0),
+        5 => Json::String(any()),
+        6 => {
+            let xs: Buf<Json> = Buf::new();
+            while more() { xs.push(json()) };
+            Json::Array(xs)
+        },
+        _ => {
+            let m = std::json::Map::new();
+            while more() {
+                let _ = m.insert(any(), json());
+            };
+            Json::Object(m)
+        },
+    }
+}
+
+pub fn json_text() with Alloc, Case, Panic {
+    let v = json();
+    let text = assert_some(std::json::to_string(&v).ok());
+    let back: Option<Json> = std::json::from_slice(text.as_bytes()).ok();
+    assert(back == Some(v.clone()), "read back");
+    let text = assert_some(std::json::to_string_pretty(&v).ok());
+    let back: Option<Json> = std::json::from_slice(text.as_bytes()).ok();
+    assert(back == Some(v), "read back from many lines")
+}
+
+fn toml() -> Value with Alloc, Case {
+    match any_in(0..6) {
+        0 => Value::Integer(any()),
+        1 => Value::Boolean(any()),
+        2 => Value::Float(any()),
+        3 => Value::String(any()),
+        4 => {
+            let xs = Array::new();
+            while more() { xs.push(toml()) };
+            Value::Array(xs)
+        },
+        _ => Value::Table(toml_table()),
+    }
+}
+
+fn toml_table() -> Table with Alloc, Case {
+    let t = Table::new();
+    while more() {
+        let _ = t.insert(any(), toml());
+    };
+    t
+}
+
+pub fn toml_text() with Alloc, Case, Panic {
+    let t = toml_table();
+    let text = std::toml::to_string_pretty(&t);
+    match std::toml::parse(text.as_bytes()) {
+        Ok(back) => assert(Value::Table(back) == Value::Table(t), "another table"),
+        Err(_) => assert(false, "it is read"),
+    }
+}
+
+// ---- 10. a semaphore holds its count, whichever task runs next ----
+
+pub fn permits() with Alloc {alloc: tail} portable, Case portable, Lock portable, Panic {
+    let room = any_in(1usize..=3);
+    let s = Semaphore::new(room);
+    let (within, most, done) = (atomic(0usize), atomic(0usize), atomic(0usize));
+    let tasks = any_in(1usize..=4);
+    drawn_world(0, || {
+        for _ in 0..tasks {
+            spawn(|| {
+                s.acquire();
+                let n = within.fetch_add(1, SeqCst) +% 1;
+                let _ = most.fetch_max(n, SeqCst);
+                yield_now();
+                let _ = within.fetch_sub(1, SeqCst);
+                s.release();
+                let _ = done.fetch_add(1, SeqCst);
+            })
+        }
+    });
+    assert(most.load(SeqCst) <= room, "more than it has room for");
+    assert_eq(done.load(SeqCst), tasks)
+}
+
+#[test]
+fn addresses_hold() with Alloc, Panic {
+    check_n(SOME, || addresses())
+}
+
+#[test]
+fn dates_hold() with Alloc, Panic {
+    check_n(SOME, || dates())
+}
+
+#[test]
+fn percent_holds() with Alloc, Panic {
+    check_n(SOME, || percent_encoded())
+}
+
+#[test]
+fn globs_hold() with Alloc, Panic {
+    check_n(SOME, || globs())
+}
+
+#[test]
+fn paths_hold() with Alloc, Panic {
+    check_n(SOME, || paths())
+}
+
+#[test]
+fn heaps_hold() with Alloc, Panic {
+    check_n(SOME, || heaps())
+}
+
+#[test]
+fn bit_sets_hold() with Alloc, Panic {
+    check_n(16, || bit_sets())
+}
+
+#[test]
+fn varints_hold() with Alloc, Panic {
+    check_n(SOME, || varints())
+}
+
+#[test]
+fn json_holds() with Alloc, Panic {
+    check_n(SOME, || json_text())
+}
+
+#[test]
+fn toml_holds() with Alloc, Panic {
+    check_n(SOME, || toml_text())
+}
+
+#[test]
+fn permits_hold() with Alloc, Lock, Panic {
+    check_n(SOME, || permits())
+}
+
+fn main() with Stdout {
+    println("see the tests")
+}
+
+//> see the tests
+//> outcome: value ()
+//> trace:

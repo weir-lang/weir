@@ -1,0 +1,175 @@
+//! Git's configuration files: `[section "name"]`, then `key = value` lines.
+use error::{Error, Files, if_there};
+use std::buf::{Buf};
+use std::fs::{Dir};
+use std::test::{assert_eq};
+
+/// The settings of a repository. The user's own, in the home directory, are out of reach: a program
+/// is given the directory it runs in and those its arguments name.
+pub struct Config {
+    // Each setting's full name, `user.name`, its section and key in lower case, and its value.
+    settings: Buf<(Buf<u8>, Buf<u8>)>,
+}
+
+impl Config {
+    /// Reads the settings of the repository `git`.
+    pub fn read(git: &Dir) -> Result<Config, Error> with Files {
+        let c = Config { settings: Buf::new() };
+        if let Some(text) = if_there(b"config", git.read_all(b"config"))? {
+            c.add(&text) ?? return Err(
+                Damaged(Buf::from_slice(b"config"), "a line of it is no setting"),
+            )
+        };
+        Ok(c)
+    }
+
+    /// Every setting's full name and value, in the order they were given.
+    pub fn all(&self) -> &[(Buf<u8>, Buf<u8>)] {
+        &self.settings
+    }
+
+    /// The value of the setting `name`, written `user.name`; the last one given counts.
+    pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
+        let i = self.settings.iter().rposition(|s| &s.0[..] == name)?;
+        Some(&self.settings.as_slice().get(i)?.1[..])
+    }
+
+    // Adds the settings of `text`, or answers `None` at a line that is none.
+    fn add(&mut self, text: &[u8]) -> Option<Unit> with Alloc {
+        let section: Buf<u8> = Buf::new();
+        let rest = text;
+        while !rest.is_empty() {
+            let (line, after) = line_of(rest);
+            rest = after;
+            let line = line.trim();
+            if line.starts_with(b"[") {
+                let (head, tail) = head_of(line)?;
+                section = head;
+                line = tail.trim()
+            };
+            if line is [] | [b'#' | b';', ..] { continue };
+            let (key, value) = line.split_once(b'=') ?? (line, &[]);
+            let (key, value) = match key.find_any(b"#;") {
+                // A key alone is a switch that is on; the `=` was in its comment.
+                Some(i) if i <= key.len() => (&key[..i], b"true"),
+                _ => (key, if key.len() == line.len() { b"true" } else { value }),
+            };
+            let name = section.clone();
+            name.push(b'.');
+            name.extend_from_slice(&key.trim().to_ascii_lowercase());
+            self.settings.push((name, value_of(value.trim())?))
+        };
+        Some(())
+    }
+}
+
+// The first line of `text` and what follows it. A `\` at a line's end, but not a comment's, has the
+// setting go on in the next one.
+fn line_of(text: &[u8]) -> (&[u8], &[u8]) {
+    let comment = text.trim_start() is [b'#' | b';', ..];
+    let end: usize = 0;
+    let odd = false;
+    while let Some(c) = text.get(end).copied() && (c != b'\n' || odd && !comment) {
+        odd = c == b'\\' && !odd;
+        end +%= 1
+    };
+    let (line, rest) = text.try_split_at(end) ?? (text, &[]);
+    (line, rest.strip_prefix(b"\n") ?? rest)
+}
+
+// The section `line` starts with, and what follows it: `[core]` is `core`, `[remote "Up"]` is
+// `remote.Up`.
+fn head_of(line: &[u8]) -> Option<(Buf<u8>, &[u8])> with Alloc {
+    let line = line.strip_prefix(b"[")?;
+    let end = line.find_any(b"]\"")?;
+    let (section, rest) = line.try_split_at(end)?;
+    let full = section.trim().to_ascii_lowercase();
+    if let Some(rest) = rest.strip_prefix(b"]") { return Some((full, rest)) };
+    full.push(b'.');
+    let i: usize = 1;
+    loop {
+        match rest.get(i).copied()? {
+            b'"' => break,
+            b'\\' => {
+                i +%= 1;
+                full.push(rest.get(i).copied()?)
+            },
+            c => full.push(c),
+        };
+        i +%= 1
+    };
+    Some((full, rest.get_range(i +% 1, rest.len())?.strip_prefix(b"]")?))
+}
+
+// A value without its quotes and what follows a `#` or `;` outside them.
+fn value_of(text: &[u8]) -> Option<Buf<u8>> with Alloc {
+    let value: Buf<u8> = Buf::new();
+    let quoted = false;
+    // Where the value ends unless more follows the spaces after it.
+    let end: usize = 0;
+    let i: usize = 0;
+    while i < text.len() {
+        let c = text[i];
+        i +%= 1;
+        match c {
+            b'"' => quoted = !quoted,
+            b'\\' => {
+                value.push(match text.get(i).copied()? {
+                    // The setting goes on in the next line.
+                    b'\n' => {
+                        i +%= 1;
+                        continue
+                    },
+                    b'b' => 8,
+                    b'n' => b'\n',
+                    b't' => b'\t',
+                    c @ (b'"' | b'\\') => c,
+                    _ => return None,
+                });
+                i +%= 1
+            },
+            b'#' | b';' if !quoted => break,
+            b' ' | b'\t' if !quoted => {
+                value.push(c);
+                continue
+            },
+            _ => value.push(c),
+        };
+        end = value.len()
+    };
+    value.truncate(end);
+    if quoted { None } else { Some(value) }
+}
+
+#[test]
+fn a_setting_goes_on_after_a_backslash() with Alloc, Panic {
+    let c = Config { settings: Buf::new() };
+    let text = b"# mine \\\n[alias]\n\tx = one \\\n  two\\\\\n\ty = a\\bc\n";
+    assert_eq(c.add(text), Some(()));
+    assert_eq(c.get(b"alias.x"), Some(&b"one   two\\"[..]));
+    assert_eq(c.get(b"alias.y"), Some(&b"a\x08c"[..]));
+    assert_eq(c.all().len(), 2)
+}
+
+#[test]
+fn reads_what_git_config_writes() with Alloc, Panic {
+    let c = Config { settings: Buf::new() };
+    let text = b"[core]\n\tbare = false\n\tFileMode ; a comment = 1\n[user] # mine\n\temail = c@d\n";
+    assert_eq(c.add(text), Some(()));
+    assert_eq(c.get(b"core.bare"), Some(&b"false"[..]));
+    assert_eq(c.get(b"core.filemode"), Some(&b"true"[..]));
+    assert_eq(c.get(b"user.email"), Some(&b"c@d"[..]));
+    assert_eq(
+        c.add(
+            b"[User]\n\tname = \"A  U\" Thor  # me\n email=a@b\n[remote \"Up\"] url = \"a;b\\\\c\\n\"\n",
+        ),
+        Some(()),
+    );
+    assert_eq(c.get(b"user.name"), Some(&b"A  U Thor"[..]));
+    assert_eq(c.get(b"user.email"), Some(&b"a@b"[..]));
+    assert_eq(c.get(b"remote.Up.url"), Some(&b"a;b\\c\n"[..]));
+    assert_eq(c.get(b"user.none"), None);
+    assert_eq(c.add(b"[user]\nname = B\n"), Some(()));
+    assert_eq(c.get(b"user.name"), Some(&b"B"[..]));
+    assert_eq(c.add(b"[a]\nx = \"open\n"), None)
+}

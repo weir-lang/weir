@@ -191,7 +191,6 @@ module.exports = grammar({
     [$.array_type, $._literal],
     // `dyn[c](x)` calls a local `dyn` with a capability; `dyn[0]` indexes it.
     [$._contextual_identifier, $._contextual_callee],
-    [$._contextual_identifier, $._pattern_alt],
   ],
 
   rules: {
@@ -1637,7 +1636,7 @@ module.exports = grammar({
     ),
 
     // `n @ 1..=9`: binds one alternative; `|` binds looser, as in Rust.
-    at_pattern: $ => seq(field('name', $.identifier), '@', field('pattern', $._pattern_alt)),
+    at_pattern: $ => seq(field('name', choice($.identifier, $._contextual_identifier)), '@', field('pattern', $._pattern_alt)),
 
     tuple_pattern: $ => seq('(', commaSep($._pattern), ')'),
 
@@ -1649,12 +1648,15 @@ module.exports = grammar({
     )), ']'),
 
     segment_pattern: $ => seq(
-      optional(seq(field('name', $.identifier), '@')), '..', '[', field('width', $.integer_literal), ']',
+      optional(seq(field('name', choice($.identifier, $._contextual_identifier)), '@')), '..', '[', field('width', $.integer_literal), ']',
     ),
 
     // `..` or `name @ ..` among an array pattern's elements: the elements between those before
     // and after it, `name` binding them as a view. A `..` before a literal is a range.
-    rest_pattern: $ => choice('..', seq(field('name', $.identifier), '@', '..')),
+    rest_pattern: $ => choice(
+      '..',
+      seq(field('name', choice($.identifier, $._contextual_identifier)), '@', '..'),
+    ),
 
     tuple_struct_pattern: $ => seq(
       field('type', $._path),

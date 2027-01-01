@@ -1,0 +1,201 @@
+// Go's `encoding/csv` tests (`readTests`, go1.26), each text's records as Go reads them, or as a note
+// says where this reader differs on purpose. Not here: comment lines and delimiters of several bytes,
+// which it does not have.
+use std::buf::{Buf};
+use std::csv::{CsvError, CsvReadOptions, CsvReader};
+use std::io::{read_slice};
+use std::string::{append_fmt};
+use std::test::{assert_eq};
+
+// The records of `text` between `d`s, a `|` between fields and a `;` after each, and where a fault is.
+fn show(text: &[u8], d: u8, options: CsvReadOptions) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    if d == 34 || d == 10 || d == 13 { return out };
+    let at = 0usize;
+    let r = CsvReader::with_options(d, options);
+    loop {
+        match r.next(|b| read_slice(text, &mut at, b)) {
+            Ok(Some(rec)) => {
+                for x in rec.iter(), i in 0.. {
+                    if 0 < i { out.push(b'|') };
+                    out.extend_from_slice(x)
+                };
+                out.push(b';')
+            },
+            Ok(None) => return out,
+            Err(Malformed(e)) => {
+                append_fmt(&mut out, f"!{e.line}:{e.column}");
+                return out
+            },
+            Err(e) => {
+                append_fmt(&mut out, f"{e};");
+                if e is Unread(_) { return out }
+            },
+        }
+    }
+}
+
+#[test]
+fn plain_texts() with Alloc, Panic {
+    assert_eq(show(b"a,b,c\n", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|c;"));
+    assert_eq(show(b"a,b\r\nc,d\r\n", b',', CsvReadOptions {}), Buf::from_slice(b"a|b;c|d;"));
+    // BareCR: Go has one record, `b\rc` in it; Python and Rust end one at a lone `\r`.
+    assert_eq(show(b"a,b\rc,d\r\n", b',', CsvReadOptions {}), Buf::from_slice(b"a|b;c|d;"));
+    assert_eq(
+        show(
+            b"#field1,field2,field3\n\"aaa\",\"bb\nb\",\"ccc\"\n\"a,a\",\"b\"\"bb\",\"ccc\"\nzzz,yyy,xxx\n",
+            b',',
+            CsvReadOptions {},
+        ),
+        Buf::from_slice(b"#field1|field2|field3;aaa|bb\nb|ccc;a,a|b\"bb|ccc;zzz|yyy|xxx;"),
+    );
+    assert_eq(show(b"a,b,c", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|c;"));
+    assert_eq(show(b"a;b;c\n", b';', CsvReadOptions {}), Buf::from_slice(b"a|b|c;"));
+    assert_eq(
+        show(b"\"two\nline\",\"one line\",\"three\nline\nfield\"", b',', CsvReadOptions {}),
+        Buf::from_slice(b"two\nline|one line|three\nline\nfield;"),
+    );
+    assert_eq(
+        show(b"a,b,c\n\nd,e,f\n\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;d|e|f;"),
+    );
+    assert_eq(
+        show(b" a,  b,   c\n", b',', CsvReadOptions { trim: true }),
+        Buf::from_slice(b"a|b|c;"),
+    );
+    assert_eq(show(b" a,  b,   c\n", b',', CsvReadOptions {}), Buf::from_slice(b" a|  b|   c;"));
+    assert_eq(show(b"#1,2,3\na,b,c", b',', CsvReadOptions {}), Buf::from_slice(b"#1|2|3;a|b|c;"));
+    assert_eq(
+        show(b" \"a\",\" b\",c", b',', CsvReadOptions { trim: true }),
+        Buf::from_slice(b"a| b|c;"),
+    );
+    assert_eq(
+        show(b"x09A\xb4\x1c,aktau", b',', CsvReadOptions {}),
+        Buf::from_slice(b"x09A\xb4\x1c|aktau;"),
+    );
+    assert_eq(show(b"\"\n\n\n\n\"", b',', CsvReadOptions {}), Buf::from_slice(b"\n\n\n\n;"));
+    assert_eq(show(b"\r\n\r\n\r\n\r\n", b',', CsvReadOptions {}), Buf::from_slice(b""));
+}
+
+#[test]
+fn trailing_delimiters() with Alloc, Panic {
+    assert_eq(show(b"a,b,c,", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|c|;"));
+    assert_eq(show(b"a,b,c,\n", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|c|;"));
+    assert_eq(show(b"a,b,c, ", b',', CsvReadOptions { trim: true }), Buf::from_slice(b"a|b|c|;"));
+    assert_eq(show(b"a,b,c, \n", b',', CsvReadOptions { trim: true }), Buf::from_slice(b"a|b|c|;"));
+    assert_eq(
+        show(b"a,b,c\nd,e,f\ng,hi,", b',', CsvReadOptions { trim: true }),
+        Buf::from_slice(b"a|b|c;d|e|f;g|hi|;"),
+    );
+    assert_eq(show(b"a,b,c, \n", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|c| ;"));
+    assert_eq(
+        show(
+            b"x,y,z,w\nx,y,z,\nx,y,,\nx,,,\n,,,\n\"x\",\"y\",\"z\",\"w\"\n\"x\",\"y\",\"z\",\"\"\n\"x\",\"y\",\"\",\"\"\n\"x\",\"\",\"\",\"\"\n\"\",\"\",\"\",\"\"\n",
+            b',',
+            CsvReadOptions {},
+        ),
+        Buf::from_slice(b"x|y|z|w;x|y|z|;x|y||;x|||;|||;x|y|z|w;x|y|z|;x|y||;x|||;|||;"),
+    );
+    assert_eq(
+        show(b"a,b,\nc,d,e", b',', CsvReadOptions { trim: true }),
+        Buf::from_slice(b"a|b|;c|d|e;"),
+    );
+}
+
+#[test]
+fn carriage_returns() with Alloc, Panic {
+    // CRLFInQuotedField: Go makes the `\r\n` a `\n`; a quoted field's bytes are kept here.
+    assert_eq(
+        show(b"A,\"Hello\r\nHi\",B\r\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"A|Hello\r\nHi|B;"),
+    );
+    assert_eq(
+        show(b"field1,field2\r", b',', CsvReadOptions {}),
+        Buf::from_slice(b"field1|field2;"),
+    );
+    assert_eq(show(b"\"field\"\r", b',', CsvReadOptions {}), Buf::from_slice(b"field;"));
+    // QuotedTrailingCRCR: an error in Go. From here on a `\r` ends a record, where Go keeps it.
+    assert_eq(show(b"\"field\"\r\r", b',', CsvReadOptions {}), Buf::from_slice(b"field;"));
+    assert_eq(show(b"field\rfield\r", b',', CsvReadOptions {}), Buf::from_slice(b"field;field;"));
+    assert_eq(
+        show(b"field\r\rfield\r\r", b',', CsvReadOptions {}),
+        Buf::from_slice(b"field;field;"),
+    );
+    assert_eq(
+        show(b"field\r\r\nfield\r\r\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"field;field;"),
+    );
+    assert_eq(
+        show(b"field\r\r\n\rfield\r\r\n\r", b',', CsvReadOptions {}),
+        Buf::from_slice(b"field;field;"),
+    );
+    assert_eq(
+        show(b"field1,field2\r\r\n\r\rfield1,field2\r\r\n\r\r,", b',', CsvReadOptions {}),
+        Buf::from_slice(b"field1|field2;field1|field2;|;"),
+    );
+}
+
+#[test]
+fn quotes() with Alloc, Panic {
+    assert_eq(show(b"a \"word\",b", b',', CsvReadOptions {}), Buf::from_slice(b"!1:3"));
+    assert_eq(
+        show(b"a \"word\",b,a\"", b',', CsvReadOptions { bare_quotes: true }),
+        Buf::from_slice(b"a \"word\"|b|a\";"),
+    );
+    assert_eq(
+        show(b"a\"\"b,c", b',', CsvReadOptions { bare_quotes: true }),
+        Buf::from_slice(b"a\"\"b|c;"),
+    );
+    // LazyQuotes: Go reads `1"2`, Python and Rust `12"`: an error here.
+    assert_eq(
+        show(b"\"1\"2\",a", b',', CsvReadOptions { bare_quotes: true }),
+        Buf::from_slice(b"!1:4"),
+    );
+    assert_eq(show(b"a\"\"b,c", b',', CsvReadOptions {}), Buf::from_slice(b"!1:2"));
+    assert_eq(show(b"a \"word\",\"b\"", b',', CsvReadOptions {}), Buf::from_slice(b"!1:3"));
+    assert_eq(show(b"\"a word\",b\"", b',', CsvReadOptions {}), Buf::from_slice(b"!1:11"));
+    // ExtraneousQuote: Go names the quote, this reader the byte after it.
+    assert_eq(show(b"\"a \"word\",\"b\"", b',', CsvReadOptions {}), Buf::from_slice(b"!1:5"));
+    assert_eq(show(b"a,\"b\nc\"d,e", b',', CsvReadOptions {}), Buf::from_slice(b"!2:3"));
+    // StartLine2: Go names the end of the input, this reader the quote never closed.
+    assert_eq(show(b"a,b\n\"d\n\n,e", b',', CsvReadOptions {}), Buf::from_slice(b"a|b;!2:1"));
+    assert_eq(show(b"\"foo\"bar\"\r\n", b',', CsvReadOptions {}), Buf::from_slice(b"!1:6"));
+    assert_eq(show(b"\"foo\"\"bar\"\r\n", b',', CsvReadOptions {}), Buf::from_slice(b"foo\"bar;"));
+    assert_eq(show(b"\"\"\"\"\"\"\"\"", b',', CsvReadOptions {}), Buf::from_slice(b"\"\"\";"));
+    assert_eq(show(b"\"\"\"\"\"\"\"", b',', CsvReadOptions {}), Buf::from_slice(b"!1:1"));
+}
+
+#[test]
+fn field_counts() with Alloc, Panic {
+    assert_eq(
+        show(b"a,b,c\nd,e", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;2 fields at line 2, where the first record has 3;"),
+    );
+    assert_eq(
+        show(b"a,b,c\nd,e\nf", b',', CsvReadOptions {}),
+        Buf::from_slice(
+            b"a|b|c;2 fields at line 2, where the first record has 3;1 fields at line 3, where the first record has 3;",
+        ),
+    );
+    assert_eq(
+        show(b"a,b,c\nd,e", b',', CsvReadOptions { ragged: true }),
+        Buf::from_slice(b"a|b|c;d|e;"),
+    );
+}
+
+#[test]
+fn a_huge_line() with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    text.resize(5000, b'@');
+    text.push(b',');
+    text.resize(10001, b'*');
+    let want: Buf<u8> = Buf::from_slice(&text);
+    want[5000] = b'|';
+    want.push(b';');
+    assert_eq(show(&text, b',', CsvReadOptions {}), want)
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

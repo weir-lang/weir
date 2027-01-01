@@ -1,0 +1,1531 @@
+// The machine: one stack of values, a frame for each Lua function on it, and a loop over the
+// running one's instructions. A call from Lua to Lua pushes a frame and goes on in the same loop,
+// so a deep recursion takes the program's stack and not the machine's; a metamethod, `pcall` and
+// `table.sort` run a loop of their own inside.
+//
+// What a collection must know. `stack[..top]` holds every value the running functions can use, and
+// `pins` what the library holds while it calls back. `collect` marks those and sets the rest of
+// the stack to nil, so a register always holds nil, a live object, or one made since the last
+// collection: a new frame's registers need no clearing.
+use std::buf::{Buf};
+use std::io::{ReadBuffer};
+use std::rand::{Xoshiro};
+use std::string::{append_fmt};
+use std::time::{WallClock};
+use code::{BATCH, Capture, OPEN, Op, Proto, wide};
+use heap::{Closure, Heap, SHORT};
+use library::{call_native};
+use native::{Native};
+use number::{BinOp, Fault, at_most, bitwise, compute, float_modulo, floor_div, less, modulo, parse, put_number, to_float, to_integer};
+use pattern::{Matcher};
+use table::{Table};
+use value::{ClosureId, StrId, TableId, Value};
+
+// What running a program may do. An error is any value of Lua's.
+pub row Runs = Catches, Throw<Value>;
+
+// The same where every error is caught.
+pub row Catches = Alloc, Panic, Stdin, Stdout, WallClock;
+
+// The most values on the stack, and the most loops inside each other: each is some of the
+// machine's own stack.
+const MAX_STACK: usize = 1_000_000;
+
+const MAX_DEPTH: usize = 180;
+
+// The most bytes a program's objects may take.
+const MAX_MEMORY: usize = 0xFFFF_FFFF;
+
+// A chain of `__index` tables longer than this is taken for a cycle.
+const MAX_CHAIN: usize = 2000;
+
+struct Frame: forget copy {
+    proto: u32,
+    closure: ClosureId,
+    // The instruction to go on with; the running function's is in `Vm::pc`.
+    pc: u32,
+    base: u32,
+    // The place of the function called, where its results go, and how many are wanted.
+    to: u32,
+    want: u8,
+    // The arguments past its parameters, in the registers before `base`.
+    extra: u32,
+    // Called by the library: its return ends the loop.
+    outer: Bool,
+}
+
+// The metamethods' names.
+struct Names {
+    index: StrId,
+    newindex: StrId,
+    call: StrId,
+    concat: StrId,
+    len: StrId,
+    eq: StrId,
+    lt: StrId,
+    le: StrId,
+    unm: StrId,
+    bnot: StrId,
+    name: StrId,
+}
+
+pub struct Vm {
+    pub heap: Heap,
+    pub stack: Buf<Value>,
+    // The first register that no running function uses.
+    pub top: usize,
+    // What a collection keeps besides: the code's strings, and what the library holds.
+    pub pins: Buf<Value>,
+    frames: Buf<Frame>,
+    pc: usize,
+    depth: usize,
+    // The library function running was called by another, not by a Lua function.
+    inner: Bool,
+    pub globals: TableId,
+    // The metatable of strings.
+    pub strings: TableId,
+    names: Names,
+    // The chunk's name in messages.
+    pub chunk: Buf<u8>,
+    scratch: Buf<u8>,
+    // The last match of a pattern.
+    pub matcher: Matcher,
+    // What was read of the standard input and not yet asked for.
+    pub input: ReadBuffer,
+    pub random: Xoshiro,
+    // When the run began, by the wall clock, in nanoseconds.
+    pub started: Int,
+}
+
+impl Vm {
+    pub fn new(heap: Heap, chunk: &[u8]) -> Vm with Alloc, Panic {
+        let pins: Buf<Value> = Buf::new();
+        let name = |b: &[u8]| {
+            let s = heap.string(b);
+            pins.push(String(s));
+            s
+        };
+        let names = Names {
+            index: name(b"__index"),
+            newindex: name(b"__newindex"),
+            call: name(b"__call"),
+            concat: name(b"__concat"),
+            len: name(b"__len"),
+            eq: name(b"__eq"),
+            lt: name(b"__lt"),
+            le: name(b"__le"),
+            unm: name(b"__unm"),
+            bnot: name(b"__bnot"),
+            name: name(b"__name"),
+        };
+        let globals = heap.add_table(Table::new());
+        let strings = heap.add_table(Table::new());
+        let stack: Buf<Value> = Buf::new();
+        stack.resize(256, Nil);
+        Vm {
+            heap,
+            stack,
+            top: 0,
+            pins,
+            frames: Buf::new(),
+            pc: 0,
+            depth: 0,
+            inner: false,
+            globals,
+            strings,
+            names,
+            chunk: Buf::from_slice(chunk),
+            scratch: Buf::new(),
+            matcher: Matcher::new(),
+            input: ReadBuffer::new(),
+            random: Xoshiro::seed(0),
+            started: 0,
+        }
+    }
+
+    // Runs the chunk, the last of `protos`.
+    pub fn main(&mut self, protos: &[Proto]) with Runs {
+        // The code's own strings stay: its constants, and the names its messages use.
+        for p in protos {
+            self.pins.extend_from_slice(&p.constants);
+            for n in &p.names { self.pins.push(String(n.name)) };
+            for &name in &p.upvalues { self.pins.push(String(name)) }
+        };
+        let main = Closure { proto: (protos.len() - 1).wrap(), ups: Buf::new() };
+        self.stack[0] = Value::Closure(self.heap.add_closure(main));
+        self.top = 1;
+        self.call(protos, 0, 0, 0);
+    }
+
+    pub fn reseed(&mut self, seed: i64) {
+        self.random = Xoshiro::seed(seed.wrap())
+    }
+
+    // Collection.
+
+    #[inline]
+    pub fn collect_if_due(&mut self) with Alloc, Panic {
+        if self.heap.is_due() { self.collect() }
+    }
+
+    #[inline(never)]
+    pub fn collect(&mut self) with Alloc, Panic {
+        self.heap.begin();
+        for &v in &self.stack[..self.top] { self.heap.reach(v) };
+        self.stack[self.top..].fill(Nil);
+        for &v in &self.pins { self.heap.reach(v) };
+        self.heap.reach(Value::Table(self.globals));
+        self.heap.reach(Value::Table(self.strings));
+        self.heap.finish()
+    }
+
+    // Throws where `bytes` more are too many. The program may catch it, so it is asked before a string
+    // or a table takes much at once; nothing is collected first, as the caller may hold an object.
+    pub fn demand(&mut self, bytes: usize) with Alloc, Panic, Throw<Value> {
+        if MAX_MEMORY < self.heap.used +| bytes {
+            throw(String(self.heap.string(b"not enough memory")))
+        }
+    }
+
+    // Errors.
+
+    // Throws `message` with the place where the running function is.
+    pub fn fail(&mut self, protos: &[Proto], message: &[u8]) -> ! with Alloc, Panic, Throw<Value> {
+        let out: Buf<u8> = Buf::new();
+        self.put_place(protos, 1, &mut out);
+        out.extend_from_slice(message);
+        throw(String(self.heap.string_from(out)))
+    }
+
+    // `name:line: ` of the function at `level`, 1 the one that is running or that called the library
+    // function that is; nothing for the library's.
+    pub fn put_place(&self, protos: &[Proto], level: usize, out: &mut Buf<u8>) with Alloc, Panic {
+        if self.inner && level == 1 { return };
+        let up = level - if self.inner { 2 } else { 1 };
+        if self.frames.len() <= up { return };
+        let i = self.frames.len() - 1 - up;
+        for f in &self.frames[i + 1..] { if f.outer { return } };
+        let f = self.frames[i];
+        let pc = if up == 0 { self.pc } else { usize::from(f.pc) };
+        let line = protos[f.proto].lines.as_slice().get(pc -| 1).copied() ?? return;
+        // `Proto::bound` is on no line: the place is its caller's.
+        if line == 0 { return self.put_place(protos, level + 1, out) };
+        append_fmt(out, f"{self.chunk}:{line}: ")
+    }
+
+    // What the running instruction names its operand by, as ` (local 'x')`: its first, or the
+    // second.
+    fn put_operand(&self, protos: &[Proto], second: Bool, out: &mut Buf<u8>) with Alloc, Panic {
+        let f = self.frames.last() ?? return;
+        let p = &protos[f.proto];
+        let at = self.pc -| 1;
+        let register = match p.code[at] {
+            ForCall { .. } => { return out.extend_from_slice(b" (for iterator 'for iterator')") },
+            GetField { object, .. } | Get { object, .. } | SetField { object, .. } => object,
+            Set { object, .. } | Method { object, .. } => object,
+            Op::Call { at, .. } | TailCall { at, .. } => at,
+            Op::Len { from, .. } | Op::Neg { from, .. } | Op::BitNot { from, .. } => from,
+            AddK { left, .. } | SubK { left, .. } | MulK { left, .. } => left,
+            DivK { left, .. } | ModK { left, .. } | IDivK { left, .. } => left,
+            Op::Add { left, right, .. }
+            | Op::Sub { left, right, .. }
+            | Op::Mul { left, right, .. }
+            | Op::Div { left, right, .. }
+            | Op::Mod { left, right, .. }
+            | Op::IDiv { left, right, .. }
+            | Arith { left, right, .. } => if second { right } else { left },
+            _ => return,
+        };
+        let (kind, name) = p.describe(at, register) ?? return;
+        append_fmt(out, f" ({kind} '{self.heap.bytes(name)}')")
+    }
+
+    // Whether the library function running was called by another.
+    pub fn is_inner(&self) -> Bool {
+        self.inner
+    }
+
+    // Whether the library function running was called as `object:name(…)`.
+    pub fn is_method_call(&self, protos: &[Proto]) -> Bool with Panic {
+        if self.inner { return false };
+        let p = &protos[(self.frames.last() ?? return false).proto];
+        let at = self.pc -| 1;
+        match p.code[at] {
+            Op::Call { at: r, .. } | TailCall { at: r, .. } => {
+                p.describe(at, r).is_some_and(|(kind, _)| kind == "method")
+            },
+            _ => false,
+        }
+    }
+
+    // `attempt to <what> a nil value (local 'x')`
+    fn fail_on(&mut self, protos: &[Proto], what: Str, v: Value, second: Bool) -> ! with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        let out: Buf<u8> = Buf::new();
+        append_fmt(&mut out, f"attempt to {what} a {self.type_name(v)} value");
+        self.put_operand(protos, second, &mut out);
+        self.fail(protos, &out)
+    }
+
+    // Its type's name for a message: `__name` of a table's metatable.
+    pub fn type_name(&self, v: Value) -> &[u8] with Panic {
+        if v is Value::Table(_) && let String(s) = self.metamethod(v, self.names.name) {
+            return self.heap.bytes(s)
+        };
+        v.type_name().as_bytes()
+    }
+
+    // Metamethods.
+
+    #[inline]
+    pub fn metatable(&self, v: Value) -> Option<TableId> with Panic {
+        match v {
+            Value::Table(t) => self.heap.table(t).meta,
+            String(_) => Some(self.strings),
+            _ => None,
+        }
+    }
+
+    // Nil when there is none.
+    pub fn metamethod(&self, v: Value, name: StrId) -> Value with Panic {
+        match self.metatable(v) {
+            Some(m) => self.heap.table(m).get_str(name),
+            None => Nil,
+        }
+    }
+
+    pub fn metamethod_named(&mut self, v: Value, name: &[u8]) -> Value with Alloc, Panic {
+        let name = self.heap.string(name);
+        self.metamethod(v, name)
+    }
+
+    // Calls `f` with `args` past the registers in use, for one value.
+    pub fn call_with(&mut self, protos: &[Proto], f: Value, args: &[Value]) -> Value with Runs {
+        let at = self.top;
+        self.make_room(protos, at + 1 + args.len());
+        self.stack[at] = f;
+        for &v in args, i in at + 1.. { self.stack[i] = v };
+        self.top = at + 1 + args.len();
+        self.call(protos, at, args.len(), 1);
+        self.top = at;
+        self.stack[at]
+    }
+
+    // `object[key]`
+    pub fn index(&mut self, protos: &[Proto], object: Value, key: Value) -> Value with Runs {
+        let o = object;
+        for _ in 0..MAX_CHAIN {
+            let handler = match o {
+                Value::Table(t) => {
+                    let k = self.heap.key(key);
+                    let t = self.heap.table(t);
+                    let v = t.get(k);
+                    if !(v is Nil) { return v };
+                    let m = t.meta ?? return Nil;
+                    let h = self.heap.table(m).get_str(self.names.index);
+                    if h is Nil { return Nil };
+                    h
+                },
+                _ => {
+                    let h = self.metamethod(o, self.names.index);
+                    if h is Nil { self.fail_index(protos, o, key) };
+                    h
+                },
+            };
+            if handler is Value::Closure(_) | Library(_) {
+                return self.call_with(protos, handler, &[o, key])
+            };
+            o = handler
+        };
+        self.fail(protos, b"'__index' chain too long; possibly a loop")
+    }
+
+    fn fail_index(&mut self, protos: &[Proto], o: Value, key: Value) -> ! with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        let out: Buf<u8> = Buf::new();
+        append_fmt(&mut out, f"attempt to index a {self.type_name(o)} value");
+        let before = out.len();
+        self.put_operand(protos, false, &mut out);
+        // An operand without a name is told by the key it was asked for.
+        if out.len() == before && let String(s) = key {
+            append_fmt(&mut out, f" (field '{self.heap.bytes(s)}')")
+        };
+        self.fail(protos, &out)
+    }
+
+    // `object[key] = v`
+    pub fn set_index(&mut self, protos: &[Proto], object: Value, key: Value, v: Value) with Runs {
+        let o = object;
+        for _ in 0..MAX_CHAIN {
+            let handler = match o {
+                Value::Table(id) => {
+                    let t = self.heap.table(id);
+                    let h = match t.meta {
+                        Some(m) => self.heap.table(m).get_str(self.names.newindex),
+                        None => Nil,
+                    };
+                    if !(h is Nil) {
+                        let k = self.heap.key(key);
+                        if !(self.heap.table(id).get(k) is Nil) { h = Nil }
+                    };
+                    if h is Nil {
+                        match key {
+                            Nil => self.fail(protos, b"table index is nil"),
+                            Float(x) if x.is_nan() => self.fail(protos, b"table index is NaN"),
+                            _ => {},
+                        };
+                        // A table that takes more room takes at most as much again and copies.
+                        if !(v is Nil) { self.demand(self.heap.table(id).memory() *| 2) };
+                        self.heap.set(id, key, v);
+                        return
+                    };
+                    h
+                },
+                _ => {
+                    let h = self.metamethod(o, self.names.newindex);
+                    if h is Nil { self.fail_index(protos, o, key) };
+                    h
+                },
+            };
+            if handler is Value::Closure(_) | Library(_) {
+                self.call_with(protos, handler, &[o, key, v]);
+                return
+            };
+            o = handler
+        };
+        self.fail(protos, b"'__newindex' chain too long; possibly a loop")
+    }
+
+    // Arithmetic whose operands are not two integers or two floats.
+    #[inline(never)]
+    fn arith(&mut self, protos: &[Proto], op: BinOp, x: Value, y: Value) -> Value with Runs {
+        let fault = match compute(op, x, y) {
+            Ok(v) => return v,
+            Err(e) => e,
+        };
+        // A string that spells a number is one to arithmetic, not to a bitwise operator.
+        if fault is NotNumbers
+            && !op.is_bitwise()
+            && let (Some(a), Some(b)) = (self.to_number(x), self.to_number(y))
+        {
+            match compute(op, a, b) {
+                Ok(v) => return v,
+                Err(e) => fault = e,
+            }
+        };
+        if fault is NotNumbers {
+            let name = self.heap.string(op.event());
+            let h = self.metamethod(x, name);
+            if h is Nil { h = self.metamethod(y, name) };
+            if !(h is Nil) { return self.call_with(protos, h, &[x, y]) }
+        };
+        // The operand at fault: the first, unless that one is as it should be.
+        let second = if fault is NoInteger {
+            to_integer(x).is_some()
+        } else {
+            x is Integer(_) | Float(_)
+        };
+        if fault is DivideByZero | ModuloZero && (x is String(_) || y is String(_)) {
+            // Lua's strings do their arithmetic in the library, which is on no line.
+            let why: &[u8] = if fault is DivideByZero {
+                b"attempt to divide by zero"
+            } else {
+                b"attempt to perform 'n%0'"
+            };
+            throw(String(self.heap.string(why)))
+        };
+        match fault {
+            DivideByZero => self.fail(protos, b"attempt to divide by zero"),
+            ModuloZero => self.fail(protos, b"attempt to perform 'n%0'"),
+            NoInteger => self.fail_integer(protos, second),
+            NotNumbers if op.is_bitwise() => {
+                let v = if second { y } else { x };
+                self.fail_on(protos, "perform bitwise operation on", v, second)
+            },
+            NotNumbers if x is String(_) || y is String(_) => {
+                self.fail_strings(protos, &op.event()[2..], x, y)
+            },
+            NotNumbers => {
+                self.fail_on(protos, "perform arithmetic on", if second { y } else { x }, second)
+            },
+        }
+    }
+
+    // Arithmetic on a string that is no number.
+    fn fail_strings(&mut self, protos: &[Proto], what: &[u8], x: Value, y: Value) -> ! with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        let out: Buf<u8> = Buf::new();
+        let (a, b) = (x.type_name(), y.type_name());
+        append_fmt(&mut out, f"attempt to {what} a '{a}' with a '{b}'");
+        self.fail(protos, &out)
+    }
+
+    fn fail_integer(&mut self, protos: &[Proto], second: Bool) -> ! with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        let out = Buf::from_slice(b"number");
+        self.put_operand(protos, second, &mut out);
+        out.extend_from_slice(b" has no integer representation");
+        self.fail(protos, &out)
+    }
+
+    #[inline(never)]
+    fn arith_into(&mut self, protos: &[Proto], op: BinOp, to: usize, x: Value, y: Value) with Runs {
+        let v = self.arith(protos, op, x, y);
+        self.stack[to] = v
+    }
+
+    #[inline(never)]
+    fn index_into(&mut self, protos: &[Proto], to: usize, object: Value, key: Value) with Runs {
+        let v = self.index(protos, object, key);
+        self.stack[to] = v
+    }
+
+    #[inline(never)]
+    fn unary_into(&mut self, protos: &[Proto], bitwise: Bool, to: usize, x: Value) with Runs {
+        let v = self.unary(protos, bitwise, x);
+        self.stack[to] = v
+    }
+
+    // A number, or a string that spells one.
+    pub fn to_number(&self, v: Value) -> Option<Value> with Panic {
+        match v {
+            Integer(_) | Float(_) => Some(v),
+            String(s) => parse(self.heap.bytes(s)),
+            _ => None,
+        }
+    }
+
+    // `-x`, or `~x`.
+    fn unary(&mut self, protos: &[Proto], bitwise: Bool, x: Value) -> Value with Runs {
+        let number = if bitwise { x } else { self.to_number(x) ?? x };
+        match number {
+            Integer(n) => return Integer(if bitwise { !n } else { 0 -% n }),
+            Float(x) => {
+                if !bitwise { return Float(-x) };
+                let n = i64::try_from(x) ?? self.fail_integer(protos, false);
+                return Integer(!n)
+            },
+            _ => {},
+        };
+        let name = if bitwise { self.names.bnot } else { self.names.unm };
+        let h = self.metamethod(x, name);
+        if !(h is Nil) { return self.call_with(protos, h, &[x, x]) };
+        if bitwise { self.fail_on(protos, "perform bitwise operation on", x, false) };
+        if x is String(_) { self.fail_strings(protos, b"unm", x, x) };
+        self.fail_on(protos, "perform arithmetic on", x, false)
+    }
+
+    pub fn length(&mut self, protos: &[Proto], v: Value) -> Value with Runs {
+        if let String(s) = v { return Integer(self.heap.bytes(s).len().wrap()) };
+        let h = self.metamethod(v, self.names.len);
+        if !(h is Nil) { return self.call_with(protos, h, &[v, v]) };
+        if let Value::Table(t) = v { return Integer(self.heap.table(t).list.len().wrap()) };
+        self.fail_on(protos, "get length of", v, false)
+    }
+
+    #[inline(never)]
+    pub fn equal(&mut self, protos: &[Proto], x: Value, y: Value) -> Bool with Runs {
+        if self.heap.equal(x, y) { return true };
+        if !((x, y) is (Value::Table(_), Value::Table(_))) { return false };
+        let h = self.metamethod(x, self.names.eq);
+        if h is Nil { h = self.metamethod(y, self.names.eq) };
+        if h is Nil { return false };
+        self.call_with(protos, h, &[x, y]).truthy()
+    }
+
+    #[inline(never)]
+    pub fn less(&mut self, protos: &[Proto], x: Value, y: Value) -> Bool with Runs {
+        if let Some(b) = less(x, y) { return b };
+        if let (String(a), String(b)) = (x, y) { return self.heap.bytes(a) < self.heap.bytes(b) };
+        self.compared(protos, self.names.lt, x, y)
+    }
+
+    #[inline(never)]
+    fn at_most(&mut self, protos: &[Proto], x: Value, y: Value) -> Bool with Runs {
+        if let Some(b) = at_most(x, y) { return b };
+        if let (String(a), String(b)) = (x, y) { return self.heap.bytes(a) <= self.heap.bytes(b) };
+        self.compared(protos, self.names.le, x, y)
+    }
+
+    fn compared(&mut self, protos: &[Proto], name: StrId, x: Value, y: Value) -> Bool with Runs {
+        let h = self.metamethod(x, name);
+        if h is Nil { h = self.metamethod(y, name) };
+        if !(h is Nil) { return self.call_with(protos, h, &[x, y]).truthy() };
+        let (a, b) = (self.type_name(x), self.type_name(y));
+        let out: Buf<u8> = Buf::new();
+        if a == b {
+            append_fmt(&mut out, f"attempt to compare two {a} values")
+        } else {
+            append_fmt(&mut out, f"attempt to compare {a} with {b}")
+        };
+        self.fail(protos, &out)
+    }
+
+    // `..` over `count` registers from `first` on, from the right as Lua's associates; it works in
+    // them.
+    fn concat(&mut self, protos: &[Proto], first: usize, count: usize) -> Value with Runs {
+        let n = count;
+        while 1 < n {
+            let run = 0usize;
+            while run < n && self.stack[first + n - 1 - run] is String(_) | Integer(_) | Float(_) {
+                run += 1
+            };
+            let last = first + n - 1;
+            if run < 2 {
+                let (a, b) = (self.stack[last - 1], self.stack[last]);
+                let h = self.metamethod(a, self.names.concat);
+                if h is Nil { h = self.metamethod(b, self.names.concat) };
+                if h is Nil {
+                    let culprit = if a is String(_) | Integer(_) | Float(_) { b } else { a };
+                    self.fail_concat(protos, culprit)
+                };
+                self.stack[last - 1] = self.call_with(protos, h, &[a, b]);
+                n -= 1
+            } else {
+                self.stack[last + 1 - run] = String(self.joined(last + 1 - run, run));
+                n -= run - 1
+            }
+        };
+        self.stack[first]
+    }
+
+    // The text of `count` registers, strings and numbers, as one string.
+    fn joined(&mut self, first: usize, count: usize) -> StrId with Alloc, Panic, Throw<Value> {
+        let length = 0usize;
+        for &v in &self.stack[first..first + count] {
+            length += if let String(s) = v { self.heap.bytes(s).len() } else { 24 }
+        };
+        self.demand(length);
+        // A short one may exist: it is put together where nothing is allocated for it.
+        let out = if length <= SHORT {
+            self.scratch.clear();
+            replace(&mut self.scratch, Buf::new())
+        } else {
+            Buf::with_capacity(length)
+        };
+        for &v in &self.stack[first..first + count] {
+            if let String(s) = v {
+                out.extend_from_slice(self.heap.bytes(s))
+            } else {
+                put_number(&mut out, v)
+            }
+        };
+        if SHORT < length { return self.heap.string_from(out) };
+        let s = self.heap.string(&out);
+        self.scratch = out;
+        s
+    }
+
+    fn fail_concat(&mut self, protos: &[Proto], v: Value) -> ! with Alloc, Panic, Throw<Value> {
+        let out: Buf<u8> = Buf::new();
+        append_fmt(&mut out, f"attempt to concatenate a {self.type_name(v)} value");
+        // The operands were copied into a row; the culprit is told by what put it there.
+        if let Some(f) = self.frames.last()
+            && let Op::Concat { first, count, .. } = protos[f.proto].code[self.pc -| 1]
+        {
+            for r in first..first + count {
+                if self.stack[usize::from(f.base) + usize::from(r)].same_key(v) {
+                    if let Some((kind, name)) = protos[f.proto].describe(self.pc -| 1, r) {
+                        append_fmt(&mut out, f" ({kind} '{self.heap.bytes(name)}')")
+                    };
+                    break
+                }
+            }
+        };
+        self.fail(protos, &out)
+    }
+
+    // Calls.
+
+    pub fn make_room(&mut self, protos: &[Proto], size: usize) with Alloc, Panic, Throw<Value> {
+        if size <= self.stack.len() { return };
+        if MAX_STACK < size { self.fail(protos, b"stack overflow") };
+        self.stack.resize(size * 2, Nil)
+    }
+
+    // Pushes the frame of the closure in `at`, given `args` arguments after it.
+    fn enter(&mut self, protos: &[Proto], at: usize, args: usize, want: u8, outer: Bool) with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        let Value::Closure(c) = self.stack[at] else { return };
+        let proto = self.heap.closure(c).proto;
+        let p = &protos[proto];
+        let base = at + 1;
+        let extra = 0usize;
+        if p.vararg {
+            // The parameters go past all the arguments, of which `...` is the last, before `base`.
+            let given = if args < p.params { p.params } else { args };
+            base += given;
+            extra = given - p.params;
+            self.make_room(protos, base + p.registers);
+            for i in args..p.params { self.stack[at + 1 + i] = Nil };
+            for i in 0..p.params {
+                let v = self.stack[at + 1 + i];
+                self.stack[base + i] = v
+            }
+        } else {
+            self.make_room(protos, base + p.registers);
+            for i in args..p.params { self.stack[base + i] = Nil }
+        };
+        if let Some(f) = self.frames.last_mut() { f.pc = self.pc.wrap() };
+        self.top = base + p.registers;
+        self.pc = 0;
+        self.frames.push(Frame {
+            proto,
+            closure: c,
+            pc: 0,
+            base: base.wrap(),
+            to: at.wrap(),
+            want,
+            extra: extra.wrap(),
+            outer,
+        })
+    }
+
+    // Puts the function that `v`'s `__call` is before `v` and its arguments.
+    fn enter_callable(&mut self, protos: &[Proto], at: usize, args: usize) with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        let v = self.stack[at];
+        let h = self.metamethod(v, self.names.call);
+        if h is Nil { self.fail_on(protos, "call", v, false) };
+        self.make_room(protos, at + args + 2);
+        for i in (at..at + args + 1).iter().rev() {
+            let v = self.stack[i];
+            self.stack[i + 1] = v
+        };
+        self.stack[at] = h
+    }
+
+    // Calls what is in `at` with the `args` registers after it, for a function of the library: its
+    // results are from `at` on, `want` of them or, for `OPEN`, as many as it answers.
+    pub fn call(&mut self, protos: &[Proto], at: usize, args: usize, want: u8) -> usize with Runs {
+        self.call_from(protos, true, at, args, want)
+    }
+
+    // `call`, by the library or by a Lua function.
+    fn call_from(
+        &mut self,
+        protos: &[Proto],
+        library: Bool,
+        at: usize,
+        args: usize,
+        want: u8,
+    ) -> usize with Runs {
+        let (args, top, pc, inner) = (args, self.top, self.pc, self.inner);
+        while !(self.stack[at] is Value::Closure(_) | Library(_)) {
+            self.enter_callable(protos, at, args);
+            args += 1
+        };
+        if MAX_DEPTH <= self.depth { self.fail(protos, b"stack overflow") };
+        self.depth += 1;
+        let count = if let Library(n) = self.stack[at] {
+            self.top = at + 1 + args;
+            self.inner = library;
+            let count = call_native(self, protos, n, at, args);
+            self.settle(protos, at, count, want);
+            count
+        } else {
+            self.enter(protos, at, args, want, true);
+            self.inner = false;
+            run(self, protos)
+        };
+        self.depth -= 1;
+        self.top = top;
+        self.pc = pc;
+        self.inner = inner;
+        count
+    }
+
+    // Makes `count` results from `at` on the `want` that are wanted.
+    #[inline]
+    fn settle(&mut self, protos: &[Proto], at: usize, count: usize, want: u8) with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        if want == OPEN { return };
+        let want = usize::from(want);
+        if count < want {
+            self.make_room(protos, at + want);
+            for i in count..want { self.stack[at + i] = Nil }
+        }
+    }
+
+    // Prepares a numeric loop: its index, the rounds after the first (of integers) or the limit, and
+    // the step from `at` on, and the variable after them. Whether it has a first round.
+    fn start_loop(&mut self, protos: &[Proto], at: usize) -> Bool with Alloc, Panic, Throw<Value> {
+        let (from, limit, step) = (self.stack[at], self.stack[at + 1], self.stack[at + 2]);
+        if let (Integer(i), Integer(by)) = (from, step) {
+            if by == 0 { self.fail(protos, b"'for' step is zero") };
+            let last = match self.to_number(limit) ?? limit {
+                Integer(n) => n,
+                // The last integer that is not past it.
+                Float(x) => {
+                    // As Lua has it: below every integer, so a loop that goes down has no end.
+                    if x.is_nan() && by < 0 { x = f64::MIN };
+                    if x.is_nan() { return false };
+                    // Past every integer, on the side the loop starts from: no round.
+                    if if 0 < by {
+                        x < -9223372036854775808.0
+                    } else {
+                        9223372036854775808.0 <= x
+                    } {
+                        return false
+                    };
+                    (if 0 < by { x.floor() } else { x.ceil() }).sat::<i64>()
+                },
+                _ => self.fail_loop(protos, "limit", limit),
+            };
+            if if 0 < by { last < i } else { i < last } { return false };
+            let span = (if 0 < by { last -% i } else { i -% last }).wrap::<u64>();
+            let stride = (if 0 < by { by } else { 0 -% by }).wrap::<u64>();
+            self.stack[at + 1] = Integer((span / stride).wrap());
+            self.stack[at + 3] = from;
+            return true
+        };
+        let float = |v: Value| to_float(self.to_number(v) ?? v);
+        let (to, by, i) = (float(limit), float(step), float(from));
+        let to = to ?? self.fail_loop(protos, "limit", limit);
+        let by = by ?? self.fail_loop(protos, "step", step);
+        let i = i ?? self.fail_loop(protos, "initial value", from);
+        if by == 0.0 { self.fail(protos, b"'for' step is zero") };
+        if if 0.0 < by { to < i } else { i < to } { return false };
+        self.stack[at] = Float(i);
+        self.stack[at + 1] = Float(to);
+        self.stack[at + 2] = Float(by);
+        self.stack[at + 3] = Float(i);
+        true
+    }
+
+    fn fail_loop(&mut self, protos: &[Proto], what: Str, v: Value) -> ! with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        let out: Buf<u8> = Buf::new();
+        append_fmt(&mut out, f"bad 'for' {what} (number expected, got {self.type_name(v)})");
+        self.fail(protos, &out)
+    }
+
+    // What a failed call left behind, given back: for `pcall`.
+    pub fn mark(&self) -> Mark {
+        Mark {
+            frames: self.frames.len(),
+            pins: self.pins.len(),
+            top: self.top,
+            pc: self.pc,
+            depth: self.depth,
+            inner: self.inner,
+        }
+    }
+
+    pub fn unwind(&mut self, m: Mark) with Free {
+        self.frames.truncate(m.frames);
+        self.pins.truncate(m.pins);
+        self.top = m.top;
+        self.pc = m.pc;
+        self.depth = m.depth;
+        self.inner = m.inner
+    }
+}
+
+pub struct Mark: copy {
+    frames: usize,
+    pins: usize,
+    top: usize,
+    pc: usize,
+    depth: usize,
+    inner: Bool,
+}
+
+// The place on the stack of an instruction's register.
+#[inline]
+fn reg(base: usize, r: &u8) -> usize {
+    base +% usize::from(*r)
+}
+
+// Runs the function on top of the frames until it returns: how many results it left where it was
+// called.
+fn run(vm: &mut Vm, protos: &[Proto]) -> usize with Runs {
+    let f = vm.frames[vm.frames.len() - 1];
+    let p = &protos[f.proto];
+    let code = p.code.as_slice();
+    let constants = p.constants.as_slice();
+    let closure = f.closure;
+    let base = usize::from(f.base);
+    let pc = 0usize;
+    // Where the values that `OPEN` counts end.
+    let open = 0usize;
+    loop {
+        let op = &code[pc];
+        pc +%= 1;
+        match op {
+            Move { to, from } => vm.stack[reg(base, to)] = vm.stack[reg(base, from)],
+            LoadNil { to, count } => {
+                let at = reg(base, to);
+                vm.stack[at..at + usize::from(*count)].fill(Nil)
+            },
+            LoadBoolean { to, value } => vm.stack[reg(base, to)] = Boolean(*value),
+            LoadInteger { to, value } => { vm.stack[reg(base, to)] = Integer(i64::from(*value)) },
+            Load { to, high, low } => vm.stack[reg(base, to)] = constants[wide(*high, *low)],
+
+            Share { at } => {
+                let r = reg(base, at);
+                let v = vm.stack[r];
+                vm.stack[r] = Cell(vm.heap.add_cell(v));
+                vm.collect_if_due()
+            },
+            ReadCell { to, cell } => {
+                if let Cell(c) = vm.stack[reg(base, cell)] {
+                    vm.stack[reg(base, to)] = vm.heap.cell(c)
+                }
+            },
+            WriteCell { cell, from } => {
+                let v = vm.stack[reg(base, from)];
+                if let Cell(c) = vm.stack[reg(base, cell)] { vm.heap.set_cell(c, v) }
+            },
+            Upvalue { to, up } => { vm.stack[reg(base, to)] = vm.heap.closure(closure).ups[*up] },
+            ReadUpCell { to, up } => {
+                if let Cell(c) = vm.heap.closure(closure).ups[*up] {
+                    vm.stack[reg(base, to)] = vm.heap.cell(c)
+                }
+            },
+            WriteUpCell { up, from } => {
+                let v = vm.stack[reg(base, from)];
+                if let Cell(c) = vm.heap.closure(closure).ups[*up] { vm.heap.set_cell(c, v) }
+            },
+
+            ReadGlobal { to, name } => {
+                let to = reg(base, to);
+                if let String(s) = constants[*name]
+                    && let Some(v) = vm.heap.table(vm.globals).peek_str(s)
+                {
+                    vm.stack[to] = *v;
+                    continue
+                };
+                vm.pc = pc;
+                vm.index_into(protos, to, Value::Table(vm.globals), constants[*name])
+            },
+            WriteGlobal { from, name } => {
+                let k = constants[*name];
+                let v = vm.stack[reg(base, from)];
+                vm.pc = pc;
+                vm.set_index(protos, Value::Table(vm.globals), k, v)
+            },
+            Get { to, object, key } => {
+                let to = reg(base, to);
+                let (o, k) = (reg(base, object), reg(base, key));
+                match (vm.stack[o], vm.stack[k]) {
+                    (Value::Table(t), Integer(n)) => {
+                        if let Some(v) = vm.heap.table(t).peek_int(n) {
+                            vm.stack[to] = *v;
+                            continue
+                        }
+                    },
+                    (Value::Table(t), String(s)) if !s.long => {
+                        if let Some(v) = vm.heap.table(t).peek_str(s) {
+                            vm.stack[to] = *v;
+                            continue
+                        }
+                    },
+                    _ => {},
+                };
+                vm.pc = pc;
+                vm.index_into(protos, to, vm.stack[o], vm.stack[k])
+            },
+            GetField { to, object, name } => {
+                let (to, o) = (reg(base, to), reg(base, object));
+                if let (Value::Table(t), String(s)) = (vm.stack[o], constants[*name])
+                    && let Some(v) = vm.heap.table(t).peek_str(s)
+                {
+                    vm.stack[to] = *v;
+                    continue
+                };
+                vm.pc = pc;
+                vm.index_into(protos, to, vm.stack[o], constants[*name])
+            },
+            Set { object, key, from } => {
+                let (o, k) = (reg(base, object), reg(base, key));
+                let from = reg(base, from);
+                if let (Value::Table(id), Integer(n)) = (vm.stack[o], vm.stack[k]) {
+                    let t = vm.heap.table_mut(id);
+                    if t.replace_int(n, vm.stack[from]) { continue };
+                    if t.meta is None && t.is_next(n) && !t.is_full() && !(vm.stack[from] is Nil) {
+                        vm.heap.append(id, vm.stack[from]);
+                        continue
+                    }
+                };
+                vm.pc = pc;
+                vm.set_index(protos, vm.stack[o], vm.stack[k], vm.stack[from])
+            },
+            SetField { object, from, name } => {
+                let (o, from) = (reg(base, object), reg(base, from));
+                if let (Value::Table(t), String(s)) = (vm.stack[o], constants[*name])
+                    && vm.heap.table_mut(t).replace_str(s, vm.stack[from])
+                {
+                    continue
+                };
+                vm.pc = pc;
+                vm.set_index(protos, vm.stack[o], constants[*name], vm.stack[from])
+            },
+            Method { to, object, name } => {
+                let (to, o) = (reg(base, to), reg(base, object));
+                vm.stack[to +% 1] = vm.stack[o];
+                vm.pc = pc;
+                vm.index_into(protos, to, vm.stack[to +% 1], constants[*name])
+            },
+            NewTable { to, items, fields } => {
+                let t = vm.heap.add_table(
+                    Table::with_room(usize::from(*items), usize::from(*fields)),
+                );
+                vm.stack[reg(base, to)] = Value::Table(t);
+                vm.collect_if_due()
+            },
+            SetItems { table, count, batch } => {
+                let at = reg(base, table) + 1;
+                let end = if *count == OPEN { open } else { at + usize::from(*count) };
+                if let Value::Table(t) = vm.stack[at - 1] {
+                    vm.heap.set_items(t, usize::from(*batch) * BATCH, &vm.stack[at..end])
+                }
+            },
+            NewClosure { to, function } => {
+                let ups: Buf<Value> = Buf::with_capacity(protos[*function].captures.len());
+                let c = vm.heap.add_closure(Closure { proto: u32::from(*function), ups });
+                // It is in its register before it takes its upvalues: a local function names itself.
+                vm.stack[reg(base, to)] = Value::Closure(c);
+                for &from in &protos[*function].captures {
+                    let v = match from {
+                        Capture::Register(r) => vm.stack[base +% usize::from(r)],
+                        Capture::Upvalue(u) => vm.heap.closure(closure).ups[u],
+                    };
+                    vm.heap.add_upvalue(c, v)
+                };
+                vm.collect_if_due()
+            },
+
+            Op::Add { to, left, right } => {
+                let (to, l, r) = (reg(base, to), reg(base, left), reg(base, right));
+                match (vm.stack[l], vm.stack[r]) {
+                    (Integer(x), Integer(y)) => vm.stack[to] = Integer(x +% y),
+                    (Float(x), Float(y)) => vm.stack[to] = Float(x + y),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Add, to, vm.stack[l], vm.stack[r])
+                    },
+                }
+            },
+            Op::Sub { to, left, right } => {
+                let (to, l, r) = (reg(base, to), reg(base, left), reg(base, right));
+                match (vm.stack[l], vm.stack[r]) {
+                    (Integer(x), Integer(y)) => vm.stack[to] = Integer(x -% y),
+                    (Float(x), Float(y)) => vm.stack[to] = Float(x - y),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Sub, to, vm.stack[l], vm.stack[r])
+                    },
+                }
+            },
+            Op::Mul { to, left, right } => {
+                let (to, l, r) = (reg(base, to), reg(base, left), reg(base, right));
+                match (vm.stack[l], vm.stack[r]) {
+                    (Integer(x), Integer(y)) => vm.stack[to] = Integer(x *% y),
+                    (Float(x), Float(y)) => vm.stack[to] = Float(x * y),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Mul, to, vm.stack[l], vm.stack[r])
+                    },
+                }
+            },
+            Op::Div { to, left, right } => {
+                let (to, l, r) = (reg(base, to), reg(base, left), reg(base, right));
+                match (vm.stack[l], vm.stack[r]) {
+                    (Float(x), Float(y)) => vm.stack[to] = Float(x / y),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Div, to, vm.stack[l], vm.stack[r])
+                    },
+                }
+            },
+            Op::Mod { to, left, right } => {
+                let (to, l, r) = (reg(base, to), reg(base, left), reg(base, right));
+                match (vm.stack[l], vm.stack[r]) {
+                    (Integer(x), Integer(y)) if y != 0 => vm.stack[to] = Integer(modulo(x, y) ?? 0),
+                    (Float(x), Float(y)) => vm.stack[to] = Float(float_modulo(x, y)),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Mod, to, vm.stack[l], vm.stack[r])
+                    },
+                }
+            },
+            Op::IDiv { to, left, right } => {
+                let (to, l, r) = (reg(base, to), reg(base, left), reg(base, right));
+                match (vm.stack[l], vm.stack[r]) {
+                    (Integer(x), Integer(y)) if y != 0 => vm.stack[to] = Integer(
+                        floor_div(x, y) ?? 0,
+                    ),
+                    (Float(x), Float(y)) => vm.stack[to] = Float((x / y).floor()),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::IDiv, to, vm.stack[l], vm.stack[r])
+                    },
+                }
+            },
+            Arith { op, to, left, right } => {
+                let (to, l, r) = (reg(base, to), reg(base, left), reg(base, right));
+                if let (Integer(x), Integer(y)) = (vm.stack[l], vm.stack[r])
+                    && let Some(n) = bitwise(*op, x, y)
+                {
+                    vm.stack[to] = Integer(n);
+                    continue
+                };
+                vm.pc = pc;
+                vm.arith_into(protos, *op, to, vm.stack[l], vm.stack[r])
+            },
+            AddK { to, left, right } => {
+                let (to, l) = (reg(base, to), reg(base, left));
+                match (vm.stack[l], constants[*right]) {
+                    (Integer(x), Integer(y)) => vm.stack[to] = Integer(x +% y),
+                    (Float(x), Float(y)) => vm.stack[to] = Float(x + y),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Add, to, vm.stack[l], constants[*right])
+                    },
+                }
+            },
+            SubK { to, left, right } => {
+                let (to, l) = (reg(base, to), reg(base, left));
+                match (vm.stack[l], constants[*right]) {
+                    (Integer(x), Integer(y)) => vm.stack[to] = Integer(x -% y),
+                    (Float(x), Float(y)) => vm.stack[to] = Float(x - y),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Sub, to, vm.stack[l], constants[*right])
+                    },
+                }
+            },
+            MulK { to, left, right } => {
+                let (to, l) = (reg(base, to), reg(base, left));
+                match (vm.stack[l], constants[*right]) {
+                    (Integer(x), Integer(y)) => vm.stack[to] = Integer(x *% y),
+                    (Float(x), Float(y)) => vm.stack[to] = Float(x * y),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Mul, to, vm.stack[l], constants[*right])
+                    },
+                }
+            },
+            DivK { to, left, right } => {
+                let (to, l) = (reg(base, to), reg(base, left));
+                match (vm.stack[l], constants[*right]) {
+                    (Float(x), Float(y)) => vm.stack[to] = Float(x / y),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Div, to, vm.stack[l], constants[*right])
+                    },
+                }
+            },
+            ModK { to, left, right } => {
+                let (to, l) = (reg(base, to), reg(base, left));
+                match (vm.stack[l], constants[*right]) {
+                    (Integer(x), Integer(y)) if y != 0 => vm.stack[to] = Integer(modulo(x, y) ?? 0),
+                    (Float(x), Float(y)) => vm.stack[to] = Float(float_modulo(x, y)),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::Mod, to, vm.stack[l], constants[*right])
+                    },
+                }
+            },
+            IDivK { to, left, right } => {
+                let (to, l) = (reg(base, to), reg(base, left));
+                match (vm.stack[l], constants[*right]) {
+                    (Integer(x), Integer(y)) if y != 0 => vm.stack[to] = Integer(
+                        floor_div(x, y) ?? 0,
+                    ),
+                    (Float(x), Float(y)) => vm.stack[to] = Float((x / y).floor()),
+                    _ => {
+                        vm.pc = pc;
+                        vm.arith_into(protos, BinOp::IDiv, to, vm.stack[l], constants[*right])
+                    },
+                }
+            },
+            Op::Neg { to, from } => {
+                let (to, from) = (reg(base, to), reg(base, from));
+                match vm.stack[from] {
+                    Integer(n) => vm.stack[to] = Integer(0 -% n),
+                    Float(x) => vm.stack[to] = Float(-x),
+                    _ => {
+                        vm.pc = pc;
+                        vm.unary_into(protos, false, to, vm.stack[from])
+                    },
+                }
+            },
+            Op::BitNot { to, from } => {
+                let (to, from) = (reg(base, to), reg(base, from));
+                if let Integer(n) = vm.stack[from] {
+                    vm.stack[to] = Integer(!n);
+                    continue
+                };
+                vm.pc = pc;
+                vm.unary_into(protos, true, to, vm.stack[from])
+            },
+            Op::Not { to, from } => {
+                let x = vm.stack[reg(base, from)];
+                vm.stack[reg(base, to)] = Boolean(!x.truthy())
+            },
+            Op::Len { to, from } => {
+                let x = vm.stack[reg(base, from)];
+                if let Value::Table(t) = x && vm.heap.table(t).meta is None {
+                    let n = vm.heap.table(t).list.len();
+                    vm.stack[reg(base, to)] = Integer(n.wrap());
+                    continue
+                };
+                vm.pc = pc;
+                let v = vm.length(protos, x);
+                vm.stack[reg(base, to)] = v
+            },
+            Op::Concat { to, first, count } => {
+                vm.pc = pc;
+                let v = vm.concat(protos, reg(base, first), usize::from(*count));
+                vm.stack[reg(base, to)] = v;
+                vm.collect_if_due()
+            },
+
+            Jump { target } => pc = usize::from(*target),
+            JumpIf { when, test, target } => {
+                if vm.stack[reg(base, test)].truthy() == *when { pc = usize::from(*target) }
+            },
+            JumpEqual { when, left, right, target } => {
+                let x = vm.stack[reg(base, left)];
+                let y = vm.stack[reg(base, right)];
+                let same = x.same(y);
+                if !same && (x, y) is (Value::Table(_), Value::Table(_)) | (String(_), String(_)) {
+                    vm.pc = pc;
+                    same = vm.equal(protos, x, y)
+                };
+                if same == *when { pc = usize::from(*target) }
+            },
+            JumpLess { when, left, right, target } => {
+                let yes = match (vm.stack[reg(base, left)], vm.stack[reg(base, right)]) {
+                    (Integer(x), Integer(y)) => x < y,
+                    (Float(x), Float(y)) => x < y,
+                    _ => {
+                        vm.pc = pc;
+                        vm.less(protos, vm.stack[reg(base, left)], vm.stack[reg(base, right)])
+                    },
+                };
+                if yes == *when { pc = usize::from(*target) }
+            },
+            JumpAtMost { when, left, right, target } => {
+                let yes = match (vm.stack[reg(base, left)], vm.stack[reg(base, right)]) {
+                    (Integer(x), Integer(y)) => x <= y,
+                    (Float(x), Float(y)) => x <= y,
+                    _ => {
+                        vm.pc = pc;
+                        vm.at_most(protos, vm.stack[reg(base, left)], vm.stack[reg(base, right)])
+                    },
+                };
+                if yes == *when { pc = usize::from(*target) }
+            },
+            JumpEqualK { when, left, right, target } => {
+                let x = vm.stack[reg(base, left)];
+                let y = constants[*right];
+                let same = x.same(y)
+                    || x is String(StrId { long: true, .. }) && vm.heap.equal(x, y);
+                if same == *when { pc = usize::from(*target) }
+            },
+            JumpLessK { when, left, right, target } => {
+                let yes = match (vm.stack[reg(base, left)], constants[*right]) {
+                    (Integer(x), Integer(y)) => x < y,
+                    (Float(x), Float(y)) => x < y,
+                    _ => {
+                        vm.pc = pc;
+                        vm.less(protos, vm.stack[reg(base, left)], constants[*right])
+                    },
+                };
+                if yes == *when { pc = usize::from(*target) }
+            },
+            JumpAtMostK { when, left, right, target } => {
+                let yes = match (vm.stack[reg(base, left)], constants[*right]) {
+                    (Integer(x), Integer(y)) => x <= y,
+                    (Float(x), Float(y)) => x <= y,
+                    _ => {
+                        vm.pc = pc;
+                        vm.at_most(protos, vm.stack[reg(base, left)], constants[*right])
+                    },
+                };
+                if yes == *when { pc = usize::from(*target) }
+            },
+            JumpGreaterK { when, left, right, target } => {
+                let yes = match (constants[*right], vm.stack[reg(base, left)]) {
+                    (Integer(x), Integer(y)) => x < y,
+                    (Float(x), Float(y)) => x < y,
+                    _ => {
+                        vm.pc = pc;
+                        vm.less(protos, constants[*right], vm.stack[reg(base, left)])
+                    },
+                };
+                if yes == *when { pc = usize::from(*target) }
+            },
+            JumpAtLeastK { when, left, right, target } => {
+                let yes = match (constants[*right], vm.stack[reg(base, left)]) {
+                    (Integer(x), Integer(y)) => x <= y,
+                    (Float(x), Float(y)) => x <= y,
+                    _ => {
+                        vm.pc = pc;
+                        vm.at_most(protos, constants[*right], vm.stack[reg(base, left)])
+                    },
+                };
+                if yes == *when { pc = usize::from(*target) }
+            },
+            Op::Call { at, args, results } => {
+                let at = reg(base, at);
+                let args = if *args == OPEN { open - at - 1 } else { usize::from(*args) };
+                vm.pc = pc;
+                if let Value::Closure(c) = vm.stack[at] {
+                    let proto = vm.heap.closure(c).proto;
+                    let callee = &protos[proto];
+                    let top = at +% 1 +% callee.registers;
+                    // `enter`, for the plain case: this is where a program's calls are made.
+                    if !callee.vararg && top <= vm.stack.len() && args == callee.params {
+                        let last = vm.frames.len() -% 1;
+                        vm.frames[last].pc = pc.wrap();
+                        p = callee;
+                        code = p.code.as_slice();
+                        constants = p.constants.as_slice();
+                        closure = c;
+                        base = at +% 1;
+                        pc = 0;
+                        vm.top = top;
+                        vm.frames.push(Frame {
+                            proto,
+                            closure,
+                            pc: 0,
+                            base: base.wrap(),
+                            to: at.wrap(),
+                            want: *results,
+                            extra: 0,
+                            outer: false,
+                        });
+                        continue
+                    };
+                    vm.enter(protos, at, args, *results, false);
+                    let f = vm.frames[vm.frames.len() - 1];
+                    p = &protos[f.proto];
+                    code = p.code.as_slice();
+                    constants = p.constants.as_slice();
+                    closure = f.closure;
+                    base = usize::from(f.base);
+                    pc = 0;
+                    continue
+                };
+                let count = vm.call_from(protos, false, at, args, *results);
+                open = at + count;
+                if *results == OPEN && vm.top < open { vm.top = open };
+                vm.collect_if_due();
+                vm.top = base + p.registers
+            },
+            TailCall { at, args } => {
+                let at = reg(base, at);
+                let args = if *args == OPEN { open - at - 1 } else { usize::from(*args) };
+                vm.pc = pc;
+                if vm.stack[at] is Value::Closure(_) {
+                    // Its frame takes the place of this one.
+                    let f = vm.frames.pop() ?? return 0;
+                    let to = usize::from(f.to);
+                    vm.stack.as_mut_slice().copy_within(at, at + args + 1, to);
+                    vm.pc = if let Some(caller) = vm.frames.last() {
+                        usize::from(caller.pc)
+                    } else {
+                        0
+                    };
+                    vm.enter(protos, to, args, f.want, f.outer);
+                    let f = vm.frames[vm.frames.len() - 1];
+                    p = &protos[f.proto];
+                    code = p.code.as_slice();
+                    constants = p.constants.as_slice();
+                    closure = f.closure;
+                    base = usize::from(f.base);
+                    pc = 0;
+                    continue
+                };
+                open = at + vm.call_from(protos, false, at, args, OPEN);
+                if vm.top < open { vm.top = open };
+                vm.collect_if_due();
+                vm.top = base + p.registers
+            },
+            Return { first, count } => {
+                let from = reg(base, first);
+                let count = if *count == OPEN { open - from } else { usize::from(*count) };
+                let f = vm.frames.pop() ?? return 0;
+                let to = usize::from(f.to);
+                vm.stack.as_mut_slice().copy_within(from, from + count, to);
+                vm.settle(protos, to, count, f.want);
+                if f.outer { return count };
+                open = to + count;
+                let f = vm.frames[vm.frames.len() - 1];
+                p = &protos[f.proto];
+                code = p.code.as_slice();
+                constants = p.constants.as_slice();
+                closure = f.closure;
+                base = usize::from(f.base);
+                pc = usize::from(f.pc);
+                vm.top = base + p.registers
+            },
+            ReturnOne { from } => {
+                let v = vm.stack[reg(base, from)];
+                let f = vm.frames.pop() ?? return 0;
+                let to = usize::from(f.to);
+                vm.stack[to] = v;
+                if f.want != 1 { vm.settle(protos, to, 1, f.want) };
+                if f.outer { return 1 };
+                open = to +% 1;
+                let f = vm.frames[vm.frames.len() - 1];
+                p = &protos[f.proto];
+                code = p.code.as_slice();
+                constants = p.constants.as_slice();
+                closure = f.closure;
+                base = usize::from(f.base);
+                pc = usize::from(f.pc);
+                vm.top = base + p.registers
+            },
+            ReturnNone => {
+                let f = vm.frames.pop() ?? return 0;
+                let to = usize::from(f.to);
+                vm.settle(protos, to, 0, f.want);
+                if f.outer { return 0 };
+                open = to;
+                let f = vm.frames[vm.frames.len() - 1];
+                p = &protos[f.proto];
+                code = p.code.as_slice();
+                constants = p.constants.as_slice();
+                closure = f.closure;
+                base = usize::from(f.base);
+                pc = usize::from(f.pc);
+                vm.top = base + p.registers
+            },
+            Varargs { to, count } => {
+                let extra = usize::from(vm.frames[vm.frames.len() - 1].extra);
+                let at = reg(base, to);
+                let wanted = if *count == OPEN { extra } else { usize::from(*count) };
+                vm.make_room(protos, at + wanted);
+                for i in 0..wanted {
+                    let v = if i < extra { vm.stack[base - extra + i] } else { Nil };
+                    vm.stack[at + i] = v
+                };
+                open = at + wanted
+            },
+
+            ForStart { at, target } => {
+                vm.pc = pc;
+                if !vm.start_loop(protos, reg(base, at)) { pc = usize::from(*target) }
+            },
+            ForNext { at, target } => {
+                let at = reg(base, at);
+                match (vm.stack[at], vm.stack[at +% 1], vm.stack[at +% 2]) {
+                    (Integer(i), Integer(left), Integer(step)) => {
+                        if left == 0 { continue };
+                        let i = Integer(i +% step);
+                        vm.stack[at] = i;
+                        vm.stack[at +% 1] = Integer(left -% 1);
+                        vm.stack[at +% 3] = i;
+                        pc = usize::from(*target)
+                    },
+                    (Float(i), Float(limit), Float(step)) => {
+                        let i = i + step;
+                        if if 0.0 < step {
+                            i <= limit
+                        } else {
+                            limit <= i
+                        } {
+                            vm.stack[at] = Float(i);
+                            vm.stack[at +% 3] = Float(i);
+                            pc = usize::from(*target)
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            ForCall { at, results } => {
+                let at = reg(base, at);
+                let (f, state, control) = (vm.stack[at], vm.stack[at + 1], vm.stack[at + 2]);
+                // `ipairs` over the items of a list, with nothing called.
+                if let (Library(Native::IPairsNext), Value::Table(t), Integer(i)) = (f, state, control)
+                    && *results <= 2
+                    && let Some(v) = vm.heap.table(t).peek_int(i +% 1)
+                {
+                    vm.stack[at + 4] = *v;
+                    vm.stack[at + 3] = Integer(i +% 1);
+                    continue
+                };
+                // `pairs` over a table, the same.
+                if let (Library(Native::Next), Value::Table(t)) = (f, state) && *results <= 2 {
+                    let key = vm.heap.key(control);
+                    match vm.heap.table(t).next(key) {
+                        Ok(Some((k, v))) => {
+                            vm.stack[at + 3] = k;
+                            vm.stack[at + 4] = v;
+                            continue
+                        },
+                        Ok(None) => {
+                            vm.stack[at + 3] = Nil;
+                            continue
+                        },
+                        // `next` itself says what is wrong.
+                        Err(()) => {},
+                    }
+                };
+                vm.stack[at + 3] = f;
+                vm.stack[at + 4] = state;
+                vm.stack[at + 5] = control;
+                vm.pc = pc;
+                if let Value::Closure(c) = f && vm.heap.closure(c).proto == 0 {
+                    // One of the library's with a state, as `gmatch` gives: called without
+                    // `Proto::bound` between.
+                    vm.stack[at + 3] = vm.heap.closure(c).ups[0];
+                    vm.stack[at + 4] = vm.heap.closure(c).ups[1];
+                    vm.call_from(protos, false, at + 3, 1, *results);
+                    vm.collect_if_due();
+                    continue
+                };
+                if f is Value::Closure(_) {
+                    vm.enter(protos, at + 3, 2, *results, false);
+                    let f = vm.frames[vm.frames.len() - 1];
+                    p = &protos[f.proto];
+                    code = p.code.as_slice();
+                    constants = p.constants.as_slice();
+                    closure = f.closure;
+                    base = usize::from(f.base);
+                    pc = 0;
+                    continue
+                };
+                vm.call_from(protos, false, at + 3, 2, *results);
+                vm.collect_if_due()
+            },
+            ForTest { at, target } => {
+                let at = reg(base, at);
+                let v = vm.stack[at + 3];
+                if !(v is Nil) {
+                    vm.stack[at + 2] = v;
+                    pc = usize::from(*target)
+                }
+            },
+        }
+    }
+}

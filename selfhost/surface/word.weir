@@ -3,7 +3,7 @@
 // byte where it would compare text, and a keyword misspelt in the grammar does not compile. A word
 // is a keyword only where the grammar reads it as one: `Tok::Ident(Word::Limit)` is still a name.
 use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
-use std::id::{DeriveId, Id};
+use std::id::{DeriveVariantId, Id};
 
 pub enum Word: forget copy {
     // An identifier the grammar gives no meaning.
@@ -177,7 +177,7 @@ impl Eq for Word = DeriveEq;
 
 impl Ordinal for Word = DeriveOrdinal;
 
-impl Id for Word = DeriveId;
+impl Id for Word = DeriveVariantId;
 
 // Each word's text, in `Word`'s order.
 const TEXTS: [Str; 157] = [
@@ -421,6 +421,82 @@ impl Word {
             Wrapping => "wrapping { … }",
             _ => return None,
         })
+    }
+
+    // Whether an editor offers it where a name may start: the words of items, statements and
+    // expressions, and not those that one place alone reads. Each word says so, that a new one is
+    // offered or is not by someone's choice.
+    pub fn is_offered(self) -> Bool {
+        match self {
+            Pub | Use | As | Effect | Limit | Struct | Enum | Word::Fn | Extern | Export => true,
+            Word::Static | Handler | Trait | Impl | Const | Type | Drop | Where | Requires => true,
+            Ensures | Invariant | Finally | Cont | Link | Word::Row | For | In | Is | With => true,
+            Within | SelfValue | OnAbort | Word::Forget | Word::Unsafe => true,
+            Let | Mut | Else | If | Match | Loop | While | Shield | Wrapping | Par => true,
+            Comptime | True | False | New | Destroy | Discard | Resume | Cancel | Return => true,
+            Break | Continue | Move | Word::Dyn | Word::SelfType => true,
+            // The old keyword of `limit`, and a name.
+            Bound | Word::Name | Wild => false,
+            // Those of one place: a declaration's, an attribute's, a bound's, a limit's.
+            Default | Model | Env | From | Held | Keep | Reserve => false,
+            Test | Builtin | Inline | Cold | ThreadLocal => false,
+            Destruct | Linear | Fix | Affine | Copy | Align | Portable | Owned | Drops => false,
+            Reflect | Shared | Strict | Cross | Any | Unpinned | Local | Quiet => false,
+            Terminates | Movable | Migrates | Inside => false,
+            Tail | Fallible | Raise | Terminal | Once => false,
+            Names | Ground | Edges | Only | Except | Heap | Block | Io | Halt | Thread => false,
+            Diverge | Foreign | EdgeA | EdgeS => false,
+            // Functions, as an editor has it.
+            Out | Variants | Fields | Alloc | Free | Len => false,
+            // Types, which are offered with their modules.
+            Word::Unit | Word::Int | Word::Bool | Word::Str | Word::ContType | Word::Queue => false,
+            Word::Box | Word::Ref | Word::Ptr | Word::Mem | Word::Rc | Word::Arc => false,
+            Word::Arena | Word::Tracked | Word::Pool | Word::Gen | Word::Waker | Word::Fd => false,
+            Word::Mutex | Word::Slots | Word::Simd | Word::Mask | Word::Char | Word::I8 => false,
+            Word::I16 | Word::I32 | Word::I64 | Word::Isize | Word::U8 | Word::U16 => false,
+            Word::U32 | Word::U64 | Word::Usize | Word::F32 | Word::F64 | Word::Atomic => false,
+            Word::FnTrait | Word::FnMutTrait => false,
+        }
+    }
+
+    // Whether it is an attribute, `#[…]`: of an item, or where `member` of a method or a clause.
+    pub fn is_attribute(self, member: Bool) -> Bool {
+        match self {
+            Inline | Cold | Builtin => true,
+            Test | OnAbort | ThreadLocal => !member,
+            _ => false,
+        }
+    }
+
+    // Whether that attribute goes before the item that starts with `item`.
+    pub fn goes_before(self, item: Word) -> Bool {
+        match self {
+            Test => item is Word::Fn,
+            Inline | Cold => item is Word::Fn | Export,
+            OnAbort => item is Struct,
+            ThreadLocal => item is Word::Static,
+            Builtin => item is Word::Fn | Type | Effect | Handler,
+            _ => false,
+        }
+    }
+
+    // Whether it is one of the kinds after the `:` of what `of` declares: a `struct`, an `enum`, a
+    // `handler` or, where it is `type`, a type parameter.
+    pub fn is_kind_of(self, of: Word) -> Bool {
+        match of {
+            Struct | Enum => match self {
+                Word::Forget | Destruct | Linear | Fix | Affine | Copy | Align => true,
+                Word::Unsafe => of is Struct,
+                _ => false,
+            },
+            Handler => self is Shared | Strict | Cross | Fix | Destruct | Link | Model,
+            Type => match self {
+                Word::Forget | Destruct | Linear | Copy | Portable | Fix | Owned | Drops => true,
+                Reflect | Word::FnTrait => true,
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     // Whether it is an operation's control kind.

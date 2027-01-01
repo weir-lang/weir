@@ -313,7 +313,7 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
             if let Some(u) = u {
                 let (tparams, name) = (cx.prog.data(id).tparams, cx.prog.data(id).name);
                 let own = (of.f.caps_of(cx, u), tparams);
-                bounds(cx, &g.caps, By_::Inferred(&of.needs[u]), None, own, &mut lines);
+                bounds(cx, &g.caps, By_::Inferred(&asked(cx, of, &[u])), None, own, &mut lines);
                 let b = Body { u, of: None, caps: of.f.caps_of(cx, u), tparams, name };
                 does(cx, &b, of, &mut lines);
                 beyond(cx, of, u, &mut more)
@@ -356,6 +356,22 @@ fn handler_head(d: &ast::HandlerDecl) with Fmt {
     if let Some(k) = d.foreign { put_str(if k is ast::Foreign::Link { " link" } else { " model" }) }
 }
 
+// What `units` need of the capabilities they share. One that ends values of a type parameter is to move
+// no task, which is written of `Alloc` and `Free` too, though nothing is asked there: they never do.
+fn asked(cx: &Cx, of: &Told, units: &[usize]) -> Buf<Need> with Alloc, Panic {
+    let out: Buf<Need> = Buf::new();
+    for &u in units {
+        for &n in &of.needs[u] { if !out.contains(&n) { out.push(n) } };
+        for &i in &of.f.ending(cx, u) {
+            let t = cap_at(cx, of.f.caps_of(cx, u), i) ?? continue;
+            let e = cx.prog.effect(t.effect).name;
+            let n = Need { of: i, is: What::Is(Nature::Stays) };
+            if (e == name::ALLOC || e == name::FREE) && !out.contains(&n) { out.push(n) }
+        }
+    };
+    out
+}
+
 // The lines of handler `id`, declared by `d`.
 fn handler(cx: &mut Cx, d: &ast::HandlerDecl, id: HandlerId, of: &Told, out: &mut Buf<u8>) with
     Alloc {alloc: tail},
@@ -370,7 +386,7 @@ fn handler(cx: &mut Cx, d: &ast::HandlerDecl, id: HandlerId, of: &Told, out: &mu
         for &n in &of.needs[u] { if !needs.contains(&n) { needs.push(n) } }
     };
     let own = (cx.prog.handler(id).caps, cx.prog.handler(id).tparams);
-    bounds(cx, &d.caps, By_::Inferred(&needs), None, own, out);
+    bounds(cx, &d.caps, By_::Inferred(&asked(cx, of, &units)), None, own, out);
     if units.iter().any(|&u| of.f.diverges_at(u)) { out.extend_from_str("may diverge\n") };
     ambient(cx, of, &units, out);
     let tparams = cx.prog.handler(id).tparams;
@@ -397,6 +413,7 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
         lacking("a function whose body is not judged", name);
         return entry(Sort::Fn, name, d.public, &header, &lines, &Beyond::none(), d.line)
     };
+    let needs = asked(cx, of, &[u]);
     let by = if of.f.is_root(cx, u) {
         By_::Root(of)
     } else if d.public {
@@ -410,7 +427,7 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
             ),
         )
     } else {
-        By_::Inferred(&of.needs[u])
+        By_::Inferred(&needs)
     };
     bounds(cx, &d.caps, by, limit, (row.caps, row.tparams), &mut lines);
     does(
@@ -570,11 +587,6 @@ fn bounds(
     own: (Span<decl::CapParam>, Span<TParam>),
     out: &mut Buf<u8>,
 ) with Alloc, Panic, Entries {
-    // What ends a value of one moves no task (R-TypeBound clause 7).
-    let ending: Buf<Name> = Buf::new();
-    for t in rows(&cx.prog.tparams, own.1) {
-        ending.extend_from_slice(rows(&cx.prog.names, t.drops ?? continue))
-    };
     for c in cs, i in 0u32.. {
         append_fmt(out, f"bound {c.name}: {In(&Of(c))}");
         let root = if let By_::Root(of) = by {
@@ -623,9 +635,7 @@ fn bounds(
                 )
         };
         let opts = |o: Str| b.opt_in.iter().any(|x| opted(*x) == o);
-        let any = has("any")
-            || public && !opts("migrates")
-            || ending.contains(&cx.names.of(c.name.as_bytes()));
+        let any = has("any") || public && !opts("migrates");
         for a in ["any", "unpinned", "quiet", "movable", "forget", "shared", "portable"] {
             let holds = if a == "any" { any } else { has(a) && !(a == "unpinned" && any) };
             if holds { append_fmt(out, f" {a}") }

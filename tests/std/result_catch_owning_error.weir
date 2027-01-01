@@ -1,0 +1,37 @@
+// `catch` around a `pub fn` that waits and whose error owns memory: the `Throw` that `catch`
+// serves stays in its thread, which the `pub` default asks of a `Throw` whose error reaches a
+// region.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::result::{catch};
+
+pub enum Error {
+    Named(Buf<u8>),
+    from Disk(ErrorKind),
+}
+
+pub fn size(dir: &Dir, name: &[u8]) -> usize with Alloc portable, Fs local portable, Throw<Error> {
+    if name.is_empty() { throw(Named(Buf::from_slice(b"no name"))) };
+    let all: Buf<u8> = dir.read_all(name)?;
+    all.len()
+}
+
+fn answer(dir: &Dir, name: &[u8]) -> usize with Alloc portable, Fs local {
+    match catch(|| size(dir, name)) {
+        Ok(n) => n,
+        Err(Named(why)) => 100 +% why.len(),
+        Err(Disk(_)) => 200,
+    }
+}
+
+fn main() -> usize with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"12345").expect("a written");
+    answer(&dir, b"a") * 1000000 + answer(&dir, b"") * 1000 + answer(&dir, b"b")
+}
+
+//> outcome: value 5107200
+//> trace:

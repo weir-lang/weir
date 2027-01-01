@@ -69,6 +69,10 @@ pub struct Terms {
     pub literals: Buf<Span<Wrote>>,
     // What the last call answered, where it wrote what it ensures that by (R-EnsureFact clause 3).
     pub early: Option<Read>,
+    // Whether what takes the arguments judged next says what it ensures, and what of those it was given
+    // last (`Passed`).
+    pub ensures: Bool,
+    pub passed: Option<Passed>,
     // What each `with`, by its place, answered (clause 4).
     pub carried: Buf<(u32, Taken)>,
     // What is true of the payloads that `Paid`s name.
@@ -100,7 +104,36 @@ pub enum Wrote: forget copy {
     Made,
 }
 
+// How many writes and closures were met, and the last closure made (`Terms::met`).
+pub struct Met: forget copy {
+    wrote: usize,
+    closed: usize,
+    closures: usize,
+    literals: usize,
+    made: Span<Wrote>,
+}
+
 impl Terms {
+    pub fn met(&self) -> Met {
+        Met {
+            wrote: self.wrote.len(),
+            closed: self.closed.len(),
+            closures: self.closures.len(),
+            literals: self.literals.len(),
+            made: self.made,
+        }
+    }
+
+    // Forgets the writes and the closures met since `m`: a walk that is undone met them, and the one after
+    // it meets them again. Kept, those of a closure in loops would be written again for every walk of each.
+    pub fn leave(&mut self, m: Met) with Free {
+        self.wrote.truncate(m.wrote);
+        self.closed.truncate(m.closed);
+        self.closures.truncate(m.closures);
+        self.literals.truncate(m.literals);
+        self.made = m.made
+    }
+
     pub fn new() -> Terms with Alloc {
         Terms {
             steps: ListInterner::new(),
@@ -113,6 +146,8 @@ impl Terms {
             made: Span::none(),
             literals: Buf::new(),
             early: None,
+            ensures: false,
+            passed: None,
             carried: Buf::new(),
             later: Buf::new(),
             ended: Buf::new(),
@@ -1057,6 +1092,42 @@ fn stales(cx: &Cx, ps: Span<Param>, facts: Span<Fact>, ws: Span<Write>) -> Bool 
     false
 }
 
+// The arguments that a call was given, by the places they are written at, and of each that is a view, and
+// comes before one that writes, its length as it was passed: no write changes the view that was.
+pub struct Passed {
+    at: Buf<u32>,
+    lens: Buf<Option<Value>>,
+}
+
+impl Passed {
+    pub fn new() -> Passed with Alloc {
+        Passed { at: Buf::new(), lens: Buf::new() }
+    }
+
+    // Argument `i` of `es`, of type `t`, was judged just now.
+    pub fn takes(&mut self, cx: &mut Cx, es: &[Expr], i: usize, t: TyId) with Alloc, Panic {
+        let e = &es[i];
+        self.at.push(if let Expr::At(l, _) = e { *l } else { u32::MAX });
+        let is_view = if let Ty::Borrow(_, u) = cx.ty(t) {
+            cx.ty(u) is Ty::Slice(_)
+        } else {
+            false
+        };
+        let len = if is_view && any_of(cx, &es[i + 1..]) { length(cx, e) } else { Read::Unknown };
+        self.lens.push(if let Exactly(v) = len { Some(keeps(cx, v)) } else { None })
+    }
+
+    // The length of argument `i` of `es`, where it was given them.
+    fn len(&self, es: &[Expr], i: usize) -> Option<Value> with Panic {
+        if self.at.len() != es.len() { return None };
+        for e in es, &at in &self.at {
+            let Expr::At(l, _) = e else { return None };
+            if *l != at { return None }
+        };
+        self.lens[i]
+    }
+}
+
 // What the call or perform `e` runs takes, ensures and answers, and its arguments; none where it
 // ensures nothing.
 pub fn promised(cx: &mut Cx, e: &Expr) -> Option<(Promise, &{e} Buf<Expr>)> with Alloc, Panic {
@@ -1168,7 +1239,7 @@ fn promises(
     holds: &mut Buf<Atom>,
 ) -> Option<Buf<Part>> with Alloc, Panic {
     let Promise { params: ps, facts, ret, stale } = p;
-    if stale || any_of(cx, args) { return None };
+    if stale { return None };
     let out: Buf<Part> = Buf::new();
     for i in 0..facts.count() {
         let f = rows(&cx.prog.facts, facts)[i];
@@ -1220,7 +1291,21 @@ fn side(
     } else {
         USIZE
     };
-    match given(cx, ps, args, t, 0) {
+    let from = settled(cx, args);
+    // Of one that comes before an argument that writes, an array's length, or a view's as it was passed.
+    if from != 0 && t.path.len == 2 && rows(&cx.prog.names, t.path)[1] == name::LEN {
+        let x = rows(&cx.prog.names, t.path)[0];
+        let i = rows(&cx.prog.params, ps).iter().position(|p| p.name == x)?;
+        if i < from && i < args.len() {
+            let c = constant(cx, t)?;
+            if let Exactly(Const(n)) = length(cx, &args[i]) {
+                return Some(Value::Const(n).plus(c))
+            };
+            let v = if let Some(p) = &cx.here.terms.passed { p.len(args, i) } else { None };
+            return Some((v?).plus(c))
+        }
+    };
+    match given(cx, ps, args, t, from) {
         Exactly(v) => Some(v),
         Within(b) => {
             let g = Value::of(ghost(cx, u));

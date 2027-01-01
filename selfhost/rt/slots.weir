@@ -6,6 +6,7 @@
 // compare fails, where with two it could act on the slot's next use. Every other field is written
 // before the tag is stored with release and read after it is loaded with acquire.
 use std::raw::{fn_addr, ptr_addr};
+use rt::cpus::{Likeness};
 use rt::flags::{is_real, waiter_at};
 use std::buf::{Buf};
 use std::num::{};
@@ -265,6 +266,36 @@ pub struct Table {
     // The continuations in the table whose label is not 0, and the labels that were killed.
     pub labels: Buf<Labelled>,
     pub killed: Buf<i64>,
+    // The workers of its executor that have no thread yet (`Crew`), or 0.
+    pub crew: Atomic<usize>,
+}
+
+// The branches of a `par` that are workers of one table (`rt::crew`). Under the runtime's lock but for
+// what it is made with.
+pub struct Crew: forget {
+    // How many threads were started or refused, and how many ended or never were: a `JOIN` is over at
+    // twice the branches begun. First, for its address is the crew's.
+    pub ended: i64,
+    // The table, once the first branch asked it for work.
+    pub table: At<Table>,
+    // The next branch to begin, and how many there are.
+    pub next: usize,
+    pub width: usize,
+    // How many threads started and have not asked for work yet.
+    pub coming: i64,
+    // Whether its first branch ended, whose thread waits for the others.
+    pub over: Bool,
+    // Whether another `par` is around it.
+    pub inner: Bool,
+    // The `Branch` of each and its thread, 0 where the system refused it one, both written as it begins.
+    pub branches: usize,
+    pub threads: usize,
+    // Of the first branch's: what runs it, on what, and where its frame is, or 0, and how far the next.
+    pub f: usize,
+    pub env: usize,
+    pub frames: usize,
+    pub stride: usize,
+    pub looks: Likeness,
 }
 
 pub struct Labelled: copy {
@@ -274,7 +305,7 @@ pub struct Labelled: copy {
 
 // What a table's state takes of its backing: src/layout.rs `SLOTS_STATE`, which the interpreter
 // counts too.
-pub const TABLE: usize = 9016;
+pub const TABLE: usize = 9024;
 
 // A `Slots` value, as the lowering lays it out.
 pub struct Store: forget {
@@ -592,6 +623,8 @@ pub struct Mine {
     // The completion for the perform site that this thread drove last.
     pub taken: Completion,
     pub shields: i64,
+    // The crew it works in, until its first `slot_next`, or none.
+    pub crew: At<Crew>,
     // How many of its waits are one inside the other.
     pub waits: usize,
     // On the simulated machine, the CPUs it is not to run on, a bit for each.

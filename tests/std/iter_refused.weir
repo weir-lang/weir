@@ -1,0 +1,92 @@
+// The consumers that build buffers from items that own storage, under an allocator that refuses
+// its `k`th request for each `k`: `collect`, `partition`, `unzip`, `try_collect`, `Buf::extend`
+// and `resize_with`. What was built, the item in hand and those not pulled are each destroyed once
+// (a leak or a second drop ends the run); an `extend` or a `resize_with` cut short leaves what the
+// buffer held, then the items placed before the refusal.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::iter::{unzip};
+use std::string::{String};
+use std::test::{assert};
+
+fn text(i: Int) -> String with Alloc {
+    String::from_fmt(f"text {i}")
+}
+
+fn texts(n: Int) -> Buf<String> with Alloc {
+    (0..n).iter().map(|i| text(i)).collect()
+}
+
+fn is_odd(s: &String) -> Bool {
+    s.as_bytes() is [.., b'1' | b'3']
+}
+
+// Runs `f` with the first request refused, then the second, until none is; how many were.
+fn refusals(f: fn() -> usize with Alloc) -> usize with Alloc, Panic {
+    let k = 0usize;
+    while (with FailAfter(k) { Some(f()) }).is_none() { k += 1 };
+    k
+}
+
+#[test]
+fn built_or_nothing() with Alloc, Panic {
+    let four = refusals(|| texts(4).len());
+    assert(four > 5, "each text, and the buffer more than once");
+    assert(
+        refusals(|| {
+            let (a, b): (Buf<String>, Buf<String>) = texts(4).into_iter().partition(|s| is_odd(s));
+            a.len() *% 10 +% b.len()
+        }) > four,
+        "two buffers more",
+    );
+    assert(
+        refusals(|| {
+            let pairs = (0..4).iter().map(|i| (text(i), text(i)));
+            let (a, b): (Buf<String>, Buf<String>) = unzip(&mut pairs);
+            a.len() +% b.len()
+        }) > 9,
+        "eight texts, two buffers",
+    );
+    assert(
+        refusals(|| {
+            let r: Result<Buf<String>, String> = (0..4).iter().map(
+                |i| if i == 3 { Err(text(i)) } else { Ok(text(i)) },
+            ).try_collect();
+            match r {
+                Ok(v) => v.len(),
+                Err(s) => s.byte_len(),
+            }
+        }) > 4,
+        "three texts, the error, the buffer",
+    )
+}
+
+#[test]
+fn what_is_placed_stays() with Alloc, Panic {
+    let k = 0usize;
+    loop {
+        let v = texts(2);
+        let done = with FailAfter(k) { Some(v.extend((2..5).iter().map(|i| text(i)))) }.is_some();
+        assert(2 <= v.len() <= 5, "the items placed");
+        for s in &v, i in 0.. { assert(*s == text(i.wrap::<Int>()), "another text") };
+        let w = texts(2);
+        let i = 1;
+        with FailAfter(k) {
+            Some(
+                w.resize_with(5, || {
+                    i += 1;
+                    text(i)
+                }),
+            )
+        };
+        for s in &w, i in 0.. { assert(*s == text(i.wrap::<Int>()), "another text") };
+        if done { break };
+        k += 1
+    };
+    assert(k > 3, "three texts and a growth")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

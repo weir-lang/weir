@@ -1,0 +1,164 @@
+// sql: a small SQL database in one file.
+//
+//   weir build -O examples/sql/main.weir -o sql
+//   ./sql shop.db "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
+//   ./sql shop.db < script.sql
+//
+// Statements end in `;` and are run in their order, each whole or not at all; one that fails is
+// reported, the rest are run, and the status is 1. Rows are printed as `sqlite3` prints them, a line
+// each, columns apart by `|`. Without a file the database is in memory, 15 MiB of it at most, and
+// gone at the end. README.md says which SQL it takes.
+//
+// The layers, from the disk up: `page` (a page's layout), `pager` (pages, the log, transactions),
+// `btree`, `value` and `schema` (rows and keys as bytes), `lex` and `parse` (text to a tree),
+// `bind` and `plan` (names to columns, and the way to the rows), `walk` (joins), `query` (groups,
+// sorts), `db` (statements).
+use db::{Database};
+use error::{Error};
+use lex::{lex};
+use pager::{Setup};
+use query::{Answer};
+use std::buf::{Buf};
+use std::cli::{Args, DeriveArgs, Opt, Options, arg, flag, from_env, opt};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, named};
+use std::io::{StdoutWrite, Write, read_to_end, write_all};
+use std::memfs::{MemFs, root};
+use std::rand::{OsRandom, next_u64};
+use std::result::{catch};
+use std::string::{append_fmt, eprintln, joined};
+use std::text::{position};
+use value::{Row};
+
+struct Command {
+    headers: Bool,
+    cache: usize,
+    file: Option<Buf<u8>>,
+    statements: Option<Buf<u8>>,
+}
+
+impl Args for Command = DeriveArgs;
+
+impl Options for Command {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 4] = [
+            flag("headers", "print the names of the columns before their rows").short('H'),
+            opt("cache", "PAGES", "keep this many pages of 4 KiB in memory").or("4000"),
+            arg("file", "FILE", "the database, made where there is none"),
+            arg("statements", "SQL", "what to run, standard input where it is not given"),
+        ];
+        &OPTS
+    }
+}
+
+// The bytes of output held before they are written.
+const HELD: usize = 1 << 16;
+
+// Prints an answer, a line a row.
+handler Lines(headers: Bool, mut out: Buf<u8>, mut broken: &mut Bool) for Answer with Alloc, Write {
+    fn headings(names) {
+        if self.headers { append_fmt(&mut self.out, f"{joined(names, "|")}\n") }
+    }
+    fn row(row) {
+        for i in 0..row.len() {
+            if 0 < i { self.out.push(b'|') };
+            append_fmt(&mut self.out, &row.at(i))
+        };
+        self.out.push(b'\n');
+        if HELD <= self.out.len() {
+            if write_all(&self.out).is_err() { *self.broken = true };
+            self.out.clear()
+        }
+    }
+    finally {
+        if write_all(&self.out).is_err() { *self.broken = true }
+    }
+}
+
+// Runs the statements of `sql` on the database `name` of `dir`: whether all of them succeeded.
+fn script(dir: &Dir, name: &[u8], setup: Setup, headers: Bool, sql: &[u8]) -> Bool with
+    Alloc {alloc: tail},
+    Fs local portable,
+    Panic,
+    Stderr,
+    Write,
+{
+    let opened: Result<Database, Error> = catch(|| Database::open(dir, name, setup));
+    let db = match opened {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln(f"sql: {name}: {e}");
+            return false
+        },
+    };
+    let at: usize = 0;
+    let (well, broken) = (true, false);
+    loop {
+        // Where a complaint that names no place of its own points: the statement.
+        let start = lex(sql, at).place.at;
+        match print_next(&mut db, sql, &mut at, headers, &mut broken) {
+            Ok(true) => (),
+            Ok(false) => break,
+            Err(e) => {
+                well = false;
+                let place = if let Statement { at, .. } = &e { *at } else { start };
+                eprintln(f"sql: {position(sql, place)}: {e}")
+            },
+        };
+        if broken { return false }
+    };
+    db.settle();
+    well
+}
+
+// Runs one statement and prints its answer; `broken` tells that standard output takes no more.
+fn print_next(
+    db: &mut Database,
+    sql: &[u8],
+    at: &mut usize,
+    headers: Bool,
+    broken: &mut Bool,
+) -> Result<Bool, Error> with Alloc {alloc: tail}, Fs local portable, Panic, Write {
+    catch(|| {
+        with Lines(headers, Buf::new(), broken);
+        db.next(sql, at)
+    })
+}
+
+fn main() -> ExitCode with Alloc, Env, Exit, Loopback, Panic, Stderr, Stdin, Stdout, Sys {
+    let c: Command = from_env("sql", "a small SQL database in one file");
+    let sql: Buf<u8> = Buf::new();
+    match &c.statements {
+        Some(text) => sql.extend_from_slice(text),
+        None => if let Err(e) = read_to_end(&mut sql) {
+            eprintln(f"sql: standard input: {e}");
+            return ExitCode::FAILURE
+        },
+    };
+    let setup = Setup { cache: c.cache, id: with OsRandom([0; 256], 0) { next_u64() } };
+    with StdoutWrite;
+    let well = match &c.file {
+        Some(path) => {
+            with Blocking;
+            match named(path) {
+                Ok((dir, name)) => script(&dir, name, setup, c.headers, &sql),
+                Err(e) => {
+                    eprintln(f"sql: {path}: {e}");
+                    false
+                },
+            }
+        },
+        None => {
+            with MemFs(slots());
+            let dir = root().expect("the tree in memory");
+            // The tree in memory holds no file of more than 16 MiB, and the log is one: what it may
+            // have before it is copied, and then every page in one transaction.
+            let small = Setup { log: 100, pages: 3900, ..setup };
+            script(&dir, b"memory", small, c.headers, &sql)
+        },
+    };
+    if well { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+//> outcome: exit 0
+//> trace:

@@ -7,7 +7,7 @@
 // `toml_edit` rewrites them (`\r\n`, a byte-order mark), which say so.
 use std::buf::{Buf};
 use std::string::{String, Utf8View, println};
-use std::test::{assert, assert_eq, assert_no_alloc};
+use std::test::{assert, assert_eq, assert_no_alloc, assert_lines, assert_text};
 use std::toml::{Array, Document, Table, TomlError, Value, parse, push_float, push_string_value, to_string_pretty};
 
 fn parsed(src: &[u8]) -> Table with Alloc, Panic {
@@ -67,174 +67,223 @@ fn main() -> usize with Alloc, Stdout {
 
 #[test]
 fn strings_take_the_form_the_writer_picks() with Alloc, Panic {
-    assert_eq(string_value(b"plain").as_bytes(), b"\"plain\"");
-    assert_eq(string_value(b"it's").as_bytes(), b"\"it's\"");
-    assert_eq(string_value(b"say \"hi\"").as_bytes(), b"'say \"hi\"'");
-    assert_eq(string_value(b"back\\slash").as_bytes(), b"'back\\slash'");
-    assert_eq(string_value(b"nl\nx").as_bytes(), b"\"\"\"\nnl\nx\"\"\"");
-    assert_eq(string_value(b"tab\tx").as_bytes(), b"\"tab\\tx\"");
-    assert_eq(string_value(b"esc\x1Bx").as_bytes(), b"\"esc\\u001Bx\"");
-    assert_eq(string_value(b"q'\"").as_bytes(), b"\"\"\"q'\"\"\"\"");
-    assert_eq(string_value(b"a'''b\"\"\"").as_bytes(), b"\"a'''b\\\"\\\"\\\"\"");
-    assert_eq(string_value("caf\u{E9}".as_bytes()).as_bytes(), "\"caf\u{E9}\"".as_bytes());
-    assert_eq(string_value(b"a.b/c:d e").as_bytes(), b"\"a.b/c:d e\"");
-    assert_eq(string_value(b"").as_bytes(), b"\"\"");
+    assert_text(&string_value(b"plain"), "\"plain\"");
+    assert_text(&string_value(b"it's"), "\"it's\"");
+    assert_text(&string_value(b"say \"hi\""), "'say \"hi\"'");
+    assert_text(&string_value(b"back\\slash"), "'back\\slash'");
+    assert_text(&string_value(b"nl\nx"), "\"\"\"\nnl\nx\"\"\"");
+    assert_text(&string_value(b"tab\tx"), "\"tab\\tx\"");
+    assert_text(&string_value(b"esc\x1Bx"), "\"esc\\u001Bx\"");
+    assert_text(&string_value(b"del\x7Fx"), "\"del\\u007Fx\"");
+    assert_text(&string_value(b"q'\""), "\"\"\"q'\"\"\"\"");
+    assert_text(&string_value(b"a'''b\"\"\""), "\"a'''b\\\"\\\"\\\"\"");
+    assert_text(&string_value("caf\u{E9}".as_bytes()), "\"caf\u{E9}\"");
+    assert_text(&string_value(b"a.b/c:d e"), "\"a.b/c:d e\"");
+    assert_text(&string_value(b""), "\"\"");
 }
 
 #[test]
 fn floats_are_written_as_rust_displays_them() with Alloc, Panic {
-    assert_eq(float_text(1.0).as_bytes(), b"1.0");
-    assert_eq(float_text(-0.0).as_bytes(), b"-0.0");
-    assert_eq(float_text(0.0).as_bytes(), b"0.0");
-    assert_eq(float_text(f64::from_bits(0x7FF8000000000000)).as_bytes(), b"nan");
-    assert_eq(float_text(f64::from_bits(0xFFF8000000000000)).as_bytes(), b"-nan");
-    assert_eq(float_text(f64::from_bits(0x7FF0000000000000)).as_bytes(), b"inf");
-    assert_eq(float_text(f64::from_bits(0xFFF0000000000000)).as_bytes(), b"-inf");
-    assert_eq(float_text(1.5e-7).as_bytes(), b"0.00000015");
-    assert_eq(float_text(0.1).as_bytes(), b"0.1");
-    assert_eq(float_text(123456789012345680000.0).as_bytes(), b"123456789012345680000.0");
-    assert_eq(float_text(0.00001).as_bytes(), b"0.00001");
-    assert_eq(float_text(100.0).as_bytes(), b"100.0");
-    assert_eq(float_text(0.30000000000000004).as_bytes(), b"0.30000000000000004");
+    assert_text(&float_text(1.0), "1.0");
+    assert_text(&float_text(-0.0), "-0.0");
+    assert_text(&float_text(0.0), "0.0");
+    assert_text(&float_text(f64::from_bits(0x7FF8000000000000)), "nan");
+    assert_text(&float_text(f64::from_bits(0xFFF8000000000000)), "-nan");
+    assert_text(&float_text(f64::from_bits(0x7FF0000000000000)), "inf");
+    assert_text(&float_text(f64::from_bits(0xFFF0000000000000)), "-inf");
+    assert_text(&float_text(1.5e-7), "0.00000015");
+    assert_text(&float_text(0.1), "0.1");
+    assert_text(&float_text(123456789012345680000.0), "123456789012345680000.0");
+    assert_text(&float_text(0.00001), "0.00001");
+    assert_text(&float_text(100.0), "100.0");
+    assert_text(&float_text(0.30000000000000004), "0.30000000000000004");
     // A tie between two shortest forms rounds up, as Rust's `Display` does (ryu takes `.2`).
-    assert_eq(float_text(631196540751334.25).as_bytes(), b"631196540751334.3");
+    assert_text(&float_text(631196540751334.25), "631196540751334.3");
     assert_eq(float_text(1e300).byte_len(), 303);
     assert_eq(float_text(5e-324).byte_len(), 326);
 }
 
 #[test]
 fn pretty_writes_as_the_crate_does() with Alloc, Panic {
-    assert_eq(pretty(b"b = 1\na = \"x\"").as_bytes(), b"a = \"x\"\nb = 1\n");
-    assert_eq(
-        pretty(b"a = [1, 2, 3]\nb = []\nc = [[1, 2], [\"x\"]]\nd = [{x = 1}, {y = 2}]").as_bytes(),
-        b"a = [\n    1,\n    2,\n    3,\n]\nb = []\nc = [\n    [\n    1,\n    2,\n],\n    [\"x\"],\n]\n\n[[d]]\nx = 1\n\n[[d]]\ny = 2\n",
+    assert_text(&pretty(b"b = 1\na = \"x\""), "a = \"x\"\nb = 1\n");
+    assert_lines(
+        &pretty(b"a = [1, 2, 3]\nb = []\nc = [[1, 2], [\"x\"]]\nd = [{x = 1}, {y = 2}]"),
+        "
+        a = [
+            1,
+            2,
+            3,
+        ]
+        b = []
+        c = [
+            [
+            1,
+            2,
+        ],
+            [\"x\"],
+        ]
+
+        [[d]]
+        x = 1
+
+        [[d]]
+        y = 2
+        ",
     );
-    assert_eq(
-        pretty(
+    assert_lines(
+        &pretty(
             b"z = 1\n[t]\nx = 1\n[t.u]\ny = 2\n[[arr]]\nk = 1\n[[arr]]\nk = 2\n[arr.sub]\nq = 1",
-        ).as_bytes(),
-        b"z = 1\n\n[[arr]]\nk = 1\n\n[[arr]]\nk = 2\n\n[arr.sub]\nq = 1\n\n[t]\nx = 1\n\n[t.u]\ny = 2\n",
+        ),
+        "
+        z = 1
+
+        [[arr]]
+        k = 1
+
+        [[arr]]
+        k = 2
+
+        [arr.sub]
+        q = 1
+
+        [t]
+        x = 1
+
+        [t.u]
+        y = 2
+        ",
     );
-    assert_eq(
-        pretty(b"t = {a = 1, b = {c = 2}}\ne = {}").as_bytes(),
-        b"[e]\n\n[t]\na = 1\n\n[t.b]\nc = 2\n",
+    assert_lines(
+        &pretty(b"t = {a = 1, b = {c = 2}}\ne = {}"),
+        "
+        [e]
+
+        [t]
+        a = 1
+
+        [t.b]
+        c = 2
+        ",
     );
-    assert_eq(pretty(b"[a.b.c]\nx = 1").as_bytes(), b"[a.b.c]\nx = 1\n");
-    assert_eq(pretty(b"[a]\n[b]\nx=1").as_bytes(), b"[a]\n\n[b]\nx = 1\n");
-    assert_eq(pretty(b"a = [{x = 1, y = [1]}]").as_bytes(), b"[[a]]\nx = 1\ny = [1]\n");
-    assert_eq(
-        pretty(b"m = 1979-05-27T07:32:00.500-07:00\nn = 07:32:00\no = true").as_bytes(),
-        b"m = 1979-05-27T07:32:00.5-07:00\nn = 07:32:00\no = true\n",
+    assert_text(&pretty(b"[a.b.c]\nx = 1"), "[a.b.c]\nx = 1\n");
+    assert_text(&pretty(b"[a]\n[b]\nx=1"), "[a]\n\n[b]\nx = 1\n");
+    assert_text(&pretty(b"a = [{x = 1, y = [1]}]"), "[[a]]\nx = 1\ny = [1]\n");
+    assert_text(
+        &pretty(b"m = 1979-05-27T07:32:00.500-07:00\nn = 07:32:00\no = true"),
+        "m = 1979-05-27T07:32:00.5-07:00\nn = 07:32:00\no = true\n",
     );
-    assert_eq(
-        pretty(b"x = [1, {a = 1, b = 'q'}]").as_bytes(),
-        b"x = [\n    1,\n    { a = 1, b = \"q\" },\n]\n",
+    assert_text(
+        &pretty(b"x = [1, {a = 1, b = 'q'}]"),
+        "x = [\n    1,\n    { a = 1, b = \"q\" },\n]\n",
     );
 }
 
 #[test]
 fn insert_appends_after_the_root_keys_and_keeps_the_rest() with Alloc, Panic {
-    assert_eq(
-        edited(b"# my note\n\"git status\" = \"v\"\n", b"cargo test").as_bytes(),
-        b"# my note\n\"git status\" = \"v\"\n\"cargo test\" = \"v\"\n",
+    assert_text(
+        &edited(b"# my note\n\"git status\" = \"v\"\n", b"cargo test"),
+        "# my note\n\"git status\" = \"v\"\n\"cargo test\" = \"v\"\n",
     );
-    assert_eq(edited(b"a = 1", b"cargo test").as_bytes(), b"a = 1\n\"cargo test\" = \"v\"\n");
-    assert_eq(
-        edited(b"a = 1\n\n[t]\nb = 2\n", b"cargo test").as_bytes(),
-        b"a = 1\n\"cargo test\" = \"v\"\n\n[t]\nb = 2\n",
+    assert_text(&edited(b"a = 1", b"cargo test"), "a = 1\n\"cargo test\" = \"v\"\n");
+    assert_lines(
+        &edited(b"a = 1\n\n[t]\nb = 2\n", b"cargo test"),
+        "
+        a = 1
+        \"cargo test\" = \"v\"
+
+        [t]
+        b = 2
+        ",
     );
-    assert_eq(
-        edited(b"[t]\nb = 2\n", b"cargo test").as_bytes(),
-        b"\"cargo test\" = \"v\"\n[t]\nb = 2\n",
+    assert_text(&edited(b"[t]\nb = 2\n", b"cargo test"), "\"cargo test\" = \"v\"\n[t]\nb = 2\n");
+    assert_text(
+        &edited(b"# old\n\"git status\" = { on = true }\n\"rm\" = { on = false }\n", b"cargo test"),
+        "# old\n\"git status\" = { on = true }\n\"rm\" = { on = false }\n\"cargo test\" = \"v\"\n",
     );
-    assert_eq(
-        edited(
-            b"# old\n\"git status\" = { on = true }\n\"rm\" = { on = false }\n",
-            b"cargo test",
-        ).as_bytes(),
-        b"# old\n\"git status\" = { on = true }\n\"rm\" = { on = false }\n\"cargo test\" = \"v\"\n",
+    assert_text(&edited(b"", b"cargo test"), "\"cargo test\" = \"v\"\n");
+    assert_text(
+        &edited(b"a = 1\n# trailing comment\n\n", b"cargo test"),
+        "a = 1\n\"cargo test\" = \"v\"\n# trailing comment\n\n",
     );
-    assert_eq(edited(b"", b"cargo test").as_bytes(), b"\"cargo test\" = \"v\"\n");
-    assert_eq(
-        edited(b"a = 1\n# trailing comment\n\n", b"cargo test").as_bytes(),
-        b"a = 1\n\"cargo test\" = \"v\"\n# trailing comment\n\n",
+    assert_text(&edited(b"a = 1\n# c1\n[t]\n", b"k"), "a = 1\nk = \"v\"\n# c1\n[t]\n");
+    assert_text(&edited(b"# head\n\n[t]\n", b"k"), "k = \"v\"\n# head\n\n[t]\n");
+    assert_text(&edited(b"[t.k]\nx = 1\n", b"k"), "k = \"v\"\n[t.k]\nx = 1\n");
+    assert_lines(
+        &edited(b"a = [\n  1, # one\n  2,\n]  # end\n", b"k"),
+        "
+        a = [
+          1, # one
+          2,
+        ]  # end
+        k = \"v\"
+        ",
     );
-    assert_eq(edited(b"a = 1\n# c1\n[t]\n", b"k").as_bytes(), b"a = 1\nk = \"v\"\n# c1\n[t]\n");
-    assert_eq(edited(b"# head\n\n[t]\n", b"k").as_bytes(), b"k = \"v\"\n# head\n\n[t]\n");
-    assert_eq(edited(b"[t.k]\nx = 1\n", b"k").as_bytes(), b"k = \"v\"\n[t.k]\nx = 1\n");
-    assert_eq(
-        edited(b"a = [\n  1, # one\n  2,\n]  # end\n", b"k").as_bytes(),
-        b"a = [\n  1, # one\n  2,\n]  # end\nk = \"v\"\n",
-    );
-    assert_eq(edited(b"a.b = 1\nc = 2\n", b"k").as_bytes(), b"a.b = 1\nc = 2\nk = \"v\"\n");
-    assert_eq(
-        edited(b"a = 1\nt.x = 2\n[u]\n", b"k").as_bytes(),
-        b"a = 1\nt.x = 2\nk = \"v\"\n[u]\n",
-    );
+    assert_text(&edited(b"a.b = 1\nc = 2\n", b"k"), "a.b = 1\nc = 2\nk = \"v\"\n");
+    assert_text(&edited(b"a = 1\nt.x = 2\n[u]\n", b"k"), "a = 1\nt.x = 2\nk = \"v\"\n[u]\n");
     // Unlike `toml_edit` (`a = 1\nb = 2\nx = "v"\n`, `x = "v"\n[t]\n`), line ends and a
     // byte-order mark stay as they were.
-    assert_eq(edited(b"a = 1\r\nb = 2\r\n", b"x").as_bytes(), b"a = 1\r\nb = 2\r\nx = \"v\"\n");
+    assert_text(&edited(b"a = 1\r\nb = 2\r\n", b"x"), "a = 1\r\nb = 2\r\nx = \"v\"\n");
     assert_eq(edited(b"\xEF\xBB\xBF[t]\n", b"x").as_bytes(), b"\xEF\xBB\xBFx = \"v\"\n[t]\n");
 }
 
 #[test]
 fn insert_replaces_an_existing_key_in_place() with Alloc, Panic {
     // The replaced line loses the comments above it and after it, as with `toml_edit`.
-    assert_eq(
-        edited(b"# my note\n\"git status\" = \"old\"\nls = \"w\"\n", b"git status").as_bytes(),
-        b"\"git status\" = \"v\"\nls = \"w\"\n",
+    assert_text(
+        &edited(b"# my note\n\"git status\" = \"old\"\nls = \"w\"\n", b"git status"),
+        "\"git status\" = \"v\"\nls = \"w\"\n",
     );
-    assert_eq(
-        edited(b"  \"git status\"   =   'old'   # comment\nx = 1\n", b"git status").as_bytes(),
-        b"\"git status\" = \"v\"\nx = 1\n",
+    assert_text(
+        &edited(b"  \"git status\"   =   'old'   # comment\nx = 1\n", b"git status"),
+        "\"git status\" = \"v\"\nx = 1\n",
     );
-    assert_eq(edited(b"cargo.test = \"x\"\n", b"cargo").as_bytes(), b"cargo = \"v\"\n");
-    assert_eq(edited(b"\"rm\" = { on = false }\n", b"rm").as_bytes(), b"rm = \"v\"\n");
-    assert_eq(
-        edited(b"git.status = 1\n\"git status\" = \"w\"\n", b"git status").as_bytes(),
-        b"git.status = 1\n\"git status\" = \"v\"\n",
+    assert_text(&edited(b"cargo.test = \"x\"\n", b"cargo"), "cargo = \"v\"\n");
+    assert_text(&edited(b"\"rm\" = { on = false }\n", b"rm"), "rm = \"v\"\n");
+    assert_text(
+        &edited(b"git.status = 1\n\"git status\" = \"w\"\n", b"git status"),
+        "git.status = 1\n\"git status\" = \"v\"\n",
     );
-    assert_eq(
-        edited(b"a = 1\nk.x = 1\nb = 2\nk.y = 3\n", b"k").as_bytes(),
-        b"a = 1\nk = \"v\"\nb = 2\n",
+    assert_text(&edited(b"a = 1\nk.x = 1\nb = 2\nk.y = 3\n", b"k"), "a = 1\nk = \"v\"\nb = 2\n");
+    assert_lines(
+        &edited(b"a = 1\n# about k\n[k]\nx = 1\n# tail\n[other]\ny = 2\n", b"k"),
+        "
+        a = 1
+        k = \"v\"
+        # tail
+        [other]
+        y = 2
+        ",
     );
-    assert_eq(
-        edited(b"a = 1\n# about k\n[k]\nx = 1\n# tail\n[other]\ny = 2\n", b"k").as_bytes(),
-        b"a = 1\nk = \"v\"\n# tail\n[other]\ny = 2\n",
+    assert_text(
+        &edited(b"[k]\nx = 1\n[k.sub]\nz = 1\n[[k.arr]]\nw = 1\n[m]\n", b"k"),
+        "k = \"v\"\n[m]\n",
     );
-    assert_eq(
-        edited(b"[k]\nx = 1\n[k.sub]\nz = 1\n[[k.arr]]\nw = 1\n[m]\n", b"k").as_bytes(),
-        b"k = \"v\"\n[m]\n",
+    assert_text(&edited(b"a = 1\n[[k]]\nx = 1\n[[k]]\nx = 2\n", b"k"), "a = 1\nk = \"v\"\n");
+    assert_text(
+        &edited(b"a = 1 # c\n# about k\nk = 'old' # trailing\nb = 2\n", b"k"),
+        "a = 1 # c\nk = \"v\"\nb = 2\n",
     );
-    assert_eq(
-        edited(b"a = 1\n[[k]]\nx = 1\n[[k]]\nx = 2\n", b"k").as_bytes(),
-        b"a = 1\nk = \"v\"\n",
-    );
-    assert_eq(
-        edited(b"a = 1 # c\n# about k\nk = 'old' # trailing\nb = 2\n", b"k").as_bytes(),
-        b"a = 1 # c\nk = \"v\"\nb = 2\n",
-    );
-    assert_eq(edited(b"k = 'old'", b"k").as_bytes(), b"k = \"v\"\n");
-    assert_eq(edited(b"\"k\\u0021\" = 1\nb = 2\n", b"k!").as_bytes(), b"\"k!\" = \"v\"\nb = 2\n");
+    assert_text(&edited(b"k = 'old'", b"k"), "k = \"v\"\n");
+    assert_text(&edited(b"\"k\\u0021\" = 1\nb = 2\n", b"k!"), "\"k!\" = \"v\"\nb = 2\n");
     // A second insert of the same key replaces the first.
     let got: Result<Document, TomlError> = Document::parse(b"x = 1\n");
     let Ok(doc) = got else { Panic.panic("parses") };
     doc.insert(b"cargo test", &Value::String(String::from_str("v")));
     doc.insert(b"cargo test", &Value::String(String::from_str("w")));
-    assert_eq(doc.as_bytes(), b"x = 1\n\"cargo test\" = \"w\"\n");
+    assert_text(&doc, "x = 1\n\"cargo test\" = \"w\"\n");
 }
 
 #[test]
 fn new_keys_and_values_are_written_as_toml_edit_writes_them() with Alloc, Panic {
-    assert_eq(line_for(b"git status").as_bytes(), b"\"git status\" = \"v\"\n");
-    assert_eq(line_for(b"cargo").as_bytes(), b"cargo = \"v\"\n");
-    assert_eq(line_for(b"it's").as_bytes(), b"\"it's\" = \"v\"\n");
-    assert_eq(line_for(b"say \"hi\"").as_bytes(), b"'say \"hi\"' = \"v\"\n");
-    assert_eq(line_for(b"").as_bytes(), b"\"\" = \"v\"\n");
-    assert_eq(line_for(b"a.b").as_bytes(), b"\"a.b\" = \"v\"\n");
-    assert_eq(line_for("\u{E9}".as_bytes()).as_bytes(), "\"\u{E9}\" = \"v\"\n".as_bytes());
-    assert_eq(line_for(b"back\\s").as_bytes(), b"'back\\s' = \"v\"\n");
-    assert_eq(line_for(b"t\tx").as_bytes(), b"\"t\\tx\" = \"v\"\n");
+    assert_text(&line_for(b"git status"), "\"git status\" = \"v\"\n");
+    assert_text(&line_for(b"cargo"), "cargo = \"v\"\n");
+    assert_text(&line_for(b"it's"), "\"it's\" = \"v\"\n");
+    assert_text(&line_for(b"say \"hi\""), "'say \"hi\"' = \"v\"\n");
+    assert_text(&line_for(b""), "\"\" = \"v\"\n");
+    assert_text(&line_for(b"a.b"), "\"a.b\" = \"v\"\n");
+    assert_text(&line_for("\u{E9}".as_bytes()), "\"\u{E9}\" = \"v\"\n");
+    assert_text(&line_for(b"back\\s"), "'back\\s' = \"v\"\n");
+    assert_text(&line_for(b"t\tx"), "\"t\\tx\" = \"v\"\n");
     let doc: Document = Document::new();
     let a = Array::new();
     a.push(Value::Integer(1));
@@ -247,10 +296,7 @@ fn new_keys_and_values_are_written_as_toml_edit_writes_them() with Alloc, Panic 
     doc.insert(b"t", &Value::Table(t));
     doc.insert(b"f", &Value::Float(f64::from_bits(0xFFF8000000000000)));
     doc.insert(b"g", &Value::Float(-0.0));
-    assert_eq(
-        doc.as_bytes(),
-        b"a = [1, \"a b\", 1.5]\nt = { z = 1, \"a b\" = true }\nf = -nan\ng = -0.0\n",
-    );
+    assert_text(&doc, "a = [1, \"a b\", 1.5]\nt = { z = 1, \"a b\" = true }\nf = -nan\ng = -0.0\n");
     let s: String = doc.to_string();
     assert_eq(s.byte_len(), doc.as_bytes().len());
 }
@@ -301,7 +347,7 @@ fn a_wide_table_keeps_its_order_behind_its_index() with Alloc, Panic {
     src.push_str("k17 = 0\n");
     let e: Result<Table, TomlError> = parse(src.as_bytes());
     let Err(e) = e else { Panic.panic("a duplicate key") };
-    assert_eq(e.message().as_bytes(), b"duplicate key");
+    assert_text(&e.message(), "duplicate key");
     assert_eq(e.span().expect("a span").start, src.byte_len() - 8);
 }
 
@@ -321,9 +367,9 @@ fn tables_compare_as_maps_clone_deeply_and_show_as_rust_does() with Alloc, Panic
     let s = parsed(b"x = [1, \"two\", 3.5, true, {k = 'v'}]\n");
     let shown: String = String::new();
     shown.push_fmt(f"{s:?}");
-    assert_eq(
-        shown.as_bytes(),
-        b"{\"x\": Array([Integer(1), String(\"two\"), Float(3.5), Boolean(true), Table({\"k\": String(\"v\")})])}",
+    assert_text(
+        &shown,
+        "{\"x\": Array([Integer(1), String(\"two\"), Float(3.5), Boolean(true), Table({\"k\": String(\"v\")})])}",
     );
 }
 

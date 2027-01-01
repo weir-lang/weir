@@ -1,13 +1,55 @@
 // Decisions 4231, 4232, 10484–10486.
-//! Assertions for `#[test]`s and for any code that checks itself. Each failure is a `Panic`
-//! (`raise`) through `panic_detail`, which fails the test: a handler of the `Panic` sees the
-//! message (`assert_eq failed`), and the root's halt reads it with the detail, the values
-//! formatted by their `std::debug::Debug` impls as Rust's `{:?}` writes them:
-//! `assert_eq failed: left "a b", right "a\n"`. The detail is formatted into a 4 KiB buffer on
-//! the stack, the most `panic_detail` keeps, so no assertion allocates. Two values whose texts do
-//! not fit in it together are shown from a little before the place where they part:
-//! `assert_eq failed: line 120, byte 5012: left …`, both counted in the `Debug` text. That place is
-//! looked for in the first 16 KiB of each; two that agree so far are shown by how they begin.
+//! Checks for tests: `assert_eq`, `assert_ok`, `expect_panic` and the rest. `weir test` runs each
+//! function marked `#[test]`, which fails by a panic, and shows both sides of what was not equal;
+//! there is no class to derive from, as in Python's `unittest`. Files for a test are
+//! [`std::memfs`]'s, a whole program's arguments, input and output [`std::program`]'s, time, tasks
+//! and a network [`std::sim`]'s: each a handler in the place of the real one, so there is no
+//! mocking of functions. Inputs drawn at random are [`std::prop`]'s. [`assert_lines`] compares a
+//! long text with one written in the test, a snapshot kept in the code.
+//!
+//! A test is a function with no parameters under `#[test]`, in the file of what it tests; its row
+//! has `Panic`, by which it fails, and `Alloc` where it makes a value that owns memory. `weir test
+//! file.weir` runs the tests of a file, each as a program of its own, and says of each whether it
+//! passed:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::string::{println};
+//! use std::test::{assert_eq, assert_items};
+//!
+//! fn evens(n: Int) -> Buf<Int> with Alloc {
+//!     (0..n).iter().filter(|&x| x % 2 == 0).collect()
+//! }
+//!
+//! fn main() with Alloc, Stdout {
+//!     println(f"{evens(5):?}")
+//! }
+//!
+//! #[test]
+//! fn the_even_numbers_below() with Alloc, Panic {
+//!     assert_eq(evens(5).len(), 3);
+//!     assert_items(&evens(5), &[0, 2, 4])
+//! }
+//!
+//! //> [0, 2, 4]
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Each failure is a `Panic` (`raise`) through [`std::panic::panic_with`], which fails the test: a
+//! handler of the `Panic` sees the message (`assert_eq failed`), and the root's halt, or
+//! [`std::panic::catch_detail`], the detail too, the values as their [`std::debug::Debug`] impls
+//! write them, which is as Rust's `{:?}` does: `assert_eq failed: left "a b", right "a\n"`. It is
+//! formatted into 4 KiB on the stack, so no assertion allocates. Of values too long to compare by
+//! eye the place where they part is shown, one above the other, where it is in the first 16 KiB of
+//! each.
+//!
+//! A test over many inputs is one function: [`each_row`] checks each row of a table and names those
+//! that fail; for values drawn at random it is [`std::prop`]'s. Lists are compared by
+//! [`assert_items`], a text, an error's or a report's, by [`assert_text`], and one of several
+//! lines, a golden text or snapshot, by [`assert_lines`], which shows a failure as a diff. A
+//! program that is run whole is [`std::program`]'s, and what one does when an operation fails
+//! [`std::sim::each_fault`]'s.
 //!
 //! Which form to call. `assert_eq(got, want)` takes the two values, as a call takes its
 //! arguments: a scalar, a `Str`, a byte view `&[u8]` or an `Option` or tuple of those is copied,
@@ -18,12 +60,12 @@
 //! the check, compare borrows with `assert_eq_ref(&got, &want)`, which drops nothing and needs no
 //! capability but `Panic`.
 //!
-//! `assert_some`, `assert_ok` and `assert_err` answer the payload they check for, so a test
-//! states the shape and goes on with the value: `let n = assert_ok(parse(b"42"));`.
-//! `assert_contains` checks that a byte view holds another and `assert_not_contains` that it
-//! does not, `assert_near` that two floats are within a stated tolerance (`==` on floats is
-//! exact). Rust's `#[should_panic]` is a test that calls `expect_panic`, and
-//! `assert_eq(expect_panic(f), "the message")` one that names the message.
+//! `assert_some`, `assert_ok` and `assert_err` answer the payload they check for, so a test states
+//! the shape and goes on with the value: `let n = assert_ok(parse(b"42"));`. `assert_contains`
+//! checks that a byte view holds another, `assert_near` that two floats are within a stated
+//! tolerance (`==` on floats is exact, and [`assert_eq`] takes none). Rust's `#[should_panic]` is a
+//! test that calls `expect_panic`, and `assert_eq(expect_panic(f), "the message")` one that names
+//! the message.
 //!
 //! What code does with its allocator is checked by running it: `assert_no_alloc(f)` runs `f` where
 //! every allocation is refused, and `each_alloc_refused(make, op, check)` runs `op` once for each
@@ -36,12 +78,12 @@
 //! the formatting of a failure's detail.
 use alloc::{FailAfter};
 use bytes::{contains};
-use cmp::{Eq};
-use debug::{Debug, debugged};
+use cmp::{Eq, max, min};
+use debug::{Debug, debug_str, debugged};
+use panic::{catch_panic, details, last_detail, panic_with};
 use string::{Display, Utf8View, render};
-use panic::{catch_panic};
 
-// The room for a failure's detail: what `panic_detail` copies at most.
+// The room for a failure's detail: what `panic_with` keeps at most.
 const DETAIL: usize = 4096;
 
 /// Panics with `m` unless `c`.
@@ -67,9 +109,29 @@ pub fn assert_eq_ref<T: Eq + Debug>(left: &T, right: &T) with Panic {panic: rais
     if left != right { fail_sides("assert_eq failed", left, right) }
 }
 
-/// [`assert_ne`] of two borrows: drops nothing.
-pub fn assert_ne_ref<T: Eq + Debug>(left: &T, right: &T) with Panic {panic: raise} {
-    if left == right { fail_sides("assert_ne failed", left, right) }
+/// Panics with `assert_items failed` unless two slices have equal elements, as many and in the same
+/// order: `assert_items(&v, &[1, 2])`, with no `Buf` made to compare with. [`assert_eq`] takes a
+/// slice of `u8`s alone, as no other has an `Eq` of its own.
+pub fn assert_items<T: Eq + Debug>(left: &[T], right: &[T]) with Panic {panic: raise} {
+    if left == right { return };
+    let i = 0usize;
+    while i < left.len() && i < right.len() && &left[i] == &right[i] { i += 1 };
+    let (w, x, y) = ([0u8; DETAIL], [0u8; ROW], [0u8; ROW]);
+    let at = put(&mut w, 0, f"item {i}: left ");
+    let m = item(left, i, &mut x);
+    at = put_part(&mut w, at, first(&x, m), 0, ROW, m);
+    at = put(&mut w, at, ", right ");
+    let n = item(right, i, &mut y);
+    at = put_part(&mut w, at, first(&y, n), 0, ROW, n);
+    if left.len() != right.len() {
+        at = put(&mut w, at, f"; {left.len()} items, {right.len()} wanted")
+    };
+    panic_with("assert_items failed", first(&w, at))
+}
+
+// Item `i`'s text into `w`, and how long it is.
+fn item<T: Debug>(of: &[T], i: usize, w: &mut [u8; ROW]) -> usize with Panic {panic: raise} {
+    if i < of.len() { render(&debugged(&of[i]), w, 0) } else { render("no more", w, 0) }
 }
 
 /// The value in `o`; `None` panics with `assert_some failed`.
@@ -114,19 +176,13 @@ pub fn assert_contains(haystack: &[u8], needle: &[u8]) with Panic {panic: raise}
     if !contains(haystack, needle) { fail_search("assert_contains failed", haystack, needle) }
 }
 
-/// Panics with `assert_not_contains failed` when `needle` occurs in `haystack` (the empty
-/// needle occurs in every view, so it always fails); the halt shows both as byte strings, as
-/// [`assert_contains`]'s. O(`haystack.len()` · `needle.len()`) byte compares at worst, no
-/// allocation.
-pub fn assert_not_contains(haystack: &[u8], needle: &[u8]) with Panic {panic: raise} {
-    if contains(haystack, needle) { fail_search("assert_not_contains failed", haystack, needle) }
-}
-
 /// Panics with `assert_near failed` unless `left` and `right` differ by at most `tolerance`
-/// (`|left - right| <= tolerance`); a NaN on either side fails. An `f32` widens exactly,
-/// `assert_near(f64::from(x), 0.1, 1e-6)`.
+/// (`|left - right| <= tolerance`, an infinity differing from itself by 0); a NaN fails. An `f32`
+/// widens exactly, `assert_near(f64::from(x), 0.1, 1e-6)`.
 pub fn assert_near(left: f64, right: f64, tolerance: f64) with Panic {panic: raise} {
-    if !((left - right).abs() <= tolerance) {
+    // Two equal infinities subtract to a NaN.
+    let apart = if left == right { 0.0 } else { (left - right).abs() };
+    if !(apart <= tolerance) {
         let w = [0u8; DETAIL];
         let at = put(&mut w, 0, "left ");
         at = put(&mut w, at, &debugged(&left));
@@ -134,12 +190,13 @@ pub fn assert_near(left: f64, right: f64, tolerance: f64) with Panic {panic: rai
         at = put(&mut w, at, &debugged(&right));
         at = put(&mut w, at, ", tolerance ");
         at = put(&mut w, at, &debugged(&tolerance));
-        panic_detail("assert_near failed", &w[..at])
+        panic_with("assert_near failed", &w[..at])
     }
 }
 
 /// Runs `f`, which must panic, and answers its panic message; `f` returning panics instead.
 /// `f`'s panic unwinds only to here (`std::panic::catch_panic`), running destructors and guards.
+/// Python's `assertRaises`, Rust's `#[should_panic]`.
 pub fn expect_panic<T>(f: fn() -> T with Panic) -> Str with Panic {panic: raise} {
     let Err(m) = catch_panic(f) else { Panic.panic("expected a panic, but the code returned") };
     m
@@ -210,6 +267,214 @@ pub fn each_alloc_refused<S: owned + drops {Alloc}>(
     }
 }
 
+/// Runs `check` on each of `rows`, on those after one that fails too, and panics with `each_row
+/// failed` if any did: a table test, whose rows are its subtests. The detail has a line for each row
+/// that failed, its number from 0, its [`Debug`] text and what `check` said of it, for as many as there
+/// is room, and how many more there are.
+///
+/// It is the test's own to call: its `Panic` is the root's, which nothing catches, so it is not called
+/// under [`expect_panic`] or in a row of another. Files are of a tree that all the rows share,
+/// `with MemFs(slots());` before the call and not in `check`, whose panic may not leave such a `with`.
+///
+/// ```weir
+/// use std::test::{assert_eq, each_row};
+///
+/// fn main() with Alloc, Panic {
+///     each_row(
+///         &[("1", Some(1)), ("-20", Some(-20)), ("", None), ("2x", None)],
+///         |&(text, want)| assert_eq(text.as_bytes().parse_int().ok(), want),
+///     )
+/// }
+///
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn each_row<R: Debug>(rows: &[R], check: fn(&R) with Panic any portable) with
+    Panic {panic: terminal},
+{
+    let (w, at, said) = ([0u8; DETAIL], 0usize, [0u8; ROW]);
+    let (failed, shown) = (0usize, 0usize);
+    for r in rows, i in 0usize.. {
+        // A `check` that leaves by another effect, a `throw`, takes no failed row with it.
+        let ended = with Caught { Ok(check(r)) } on_abort {
+            if failed != 0 { fail_rows(&mut w, at, failed - shown) }
+        };
+        let Err((m, k)) = ended else { continue };
+        failed += 1;
+        if REPORT < at { continue };
+        shown += 1;
+        // Not `detail_since`, which knows none of a row that caught a panic before it failed. One that
+        // the row's cleanup caught, with the same message, would be shown for it.
+        let n = if details() == k { last_detail(m, &mut said) } else { 0 };
+        let row = [0u8; 256];
+        let k = render(&debugged(r), &mut row, 0);
+        at = put(&mut w, at, f"{if at == 0 { "" } else { "\n  " }}row {i}, ");
+        at = put_part(&mut w, at, first(&row, k), 0, 256, k);
+        at = put(&mut w, at, f": {m}{if n == 0 { "" } else { ": " }}");
+        at = put_part(&mut w, at, first(&said, n), 0, ROW, if n == ROW { n + 1 } else { n })
+    }
+    if failed != 0 { fail_rows(&mut w, at, failed - shown) }
+}
+
+fn fail_rows(w: &mut [u8; DETAIL], at: usize, more: usize) -> ! with Panic {
+    if more != 0 { at = put(w, min(at, DETAIL - 64), f"\n  … and {more} more") };
+    panic_with("each_row failed", &w[..at])
+}
+
+// The most that is shown of what one row's failure said, or of an item, for others to have room.
+const ROW: usize = 800;
+
+// The message of a panic, and how many with a detail there had been by then. No field, so that code
+// under it may move between threads.
+handler Caught for Panic -> Result<Unit, (Str, u64)> {
+    raise fn panic(m: Str) {
+        Err((m, details()))
+    }
+}
+
+/// Panics with `assert_text failed` unless the text of `got`, as its [`Display`] writes it, is `want`,
+/// byte for byte; the detail shows the lines that differ, as [`assert_lines`]'s does. No `String` is
+/// made of `got`: `assert_text(f"{e}", "line 3: not a number")`. A `Buf<u8>` or a view is its text
+/// too, but of bytes that may be none it shows each as U+FFFD: compare those by [`assert_eq`].
+pub fn assert_text<T: Display>(got: &T, want: Str) with Panic {panic: raise} {
+    let exact = Wanted { rest: want.as_bytes() };
+    if same_text(got, exact) { return };
+    // A text laid out as the code is, by the wrong name.
+    let laid_out = want.starts_with("\n") && same_text(got, wanted(want.as_bytes()));
+    let what = if laid_out {
+        "assert_text failed where assert_lines would not"
+    } else {
+        "assert_text failed"
+    };
+    fail_text(what, got, exact)
+}
+
+/// Panics with `assert_lines failed` unless the text of `got`, as its [`Display`] writes it, is that
+/// of `want`, a literal laid out as the code around it (a dedent, or Rust's `indoc`). The newline that
+/// `want` begins with is not of the text, nor are the spaces that every line begins with, those before
+/// the closing quote among them. The text ends in a newline where that quote stands on a line of its
+/// own. A text whose every line is indented and that has no newline at its end is [`assert_text`]'s.
+/// The detail is a diff:
+///
+/// ```text
+/// assert_lines failed: line 120, `-` left, `+` right:
+///   total: 9
+/// - mean: 2.25
+/// + mean: 2.5
+///           ^^
+///   least: 1
+/// ```
+///
+/// ```weir
+/// use std::string::{Display, Fmt, put_str};
+/// use std::test::{assert_lines};
+///
+/// struct Menu {}
+///
+/// impl Display for Menu {
+///     fn fmt(&self) with Fmt {
+///         put_str("soup\n  of the day\nbread\n")
+///     }
+/// }
+///
+/// fn main() with Panic {
+///     assert_lines(&Menu {}, "
+///         soup
+///           of the day
+///         bread
+///         ")
+/// }
+///
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn assert_lines<T: Display>(got: &T, want: Str) with Panic {panic: raise} {
+    let want = wanted(want.as_bytes());
+    if !same_text(got, want) { fail_text("assert_lines failed", got, want) }
+}
+
+fn same_text<T: Display>(got: &T, rest: Wanted) -> Bool with Panic {panic: raise} {
+    let (seen, same) = (0usize, true);
+    loop {
+        // A text longer than this is formatted once a piece.
+        let w = [0u8; 1024];
+        let n = render(got, &mut w, seen);
+        let piece = first(&w, n - seen);
+        same = same && passes(&mut rest, piece);
+        seen += piece.len();
+        if !same || n <= seen { break }
+    }
+    same && rest.rest.is_empty()
+}
+
+fn fail_text<T: Display>(what: Str, got: &T, want: Wanted) -> ! with Panic {panic: raise} {
+    let (w, v, m) = ([0u8; WINDOW], [0u8; WINDOW], 0usize);
+    let n = render(got, &mut w, 0);
+    while !want.rest.is_empty() {
+        for &b in take(&mut want, WINDOW) {
+            if m < WINDOW { v[m] = b };
+            m += 1
+        }
+    }
+    fail_lines(what, first(&w, n), n, first(&v, m), m)
+}
+
+// What is left of the text a `want` stands for.
+struct Wanted: copy {
+    rest: &[u8],
+    // How many spaces at the start of each line are not of the text.
+    margin: usize = 0,
+    // Whether part of the line `rest` begins with was taken.
+    within: Bool = false,
+}
+
+fn wanted(want: &[u8]) -> Wanted with Panic {panic: raise} {
+    let [b'\n', text @ ..] = want else { return Wanted { rest: want } };
+    let (i, margin) = (0usize, NONE);
+    loop {
+        let line = i;
+        while i < text.len() && text[i] == b' ' { i += 1 };
+        if i == text.len() {
+            // What stands before the closing quote.
+            return Wanted { rest: &text[..line], margin: min(margin, i - line) }
+        };
+        if text[i] != b'\n' { margin = min(margin, i - line) };
+        while i < text.len() && text[i] != b'\n' { i += 1 };
+        if i == text.len() { return Wanted { rest: text, margin } };
+        i += 1
+    }
+}
+
+// Whether it begins with `b`, which it then takes.
+fn passes(t: &mut Wanted, b: &[u8]) -> Bool with Panic {panic: raise} {
+    while !b.is_empty() {
+        let line = take(t, b.len());
+        let n = line.len();
+        if n == 0 || &b[..n] != line { return false };
+        b = &b[n..]
+    }
+    true
+}
+
+// Takes the rest of its first line, its newline with it, or the first `most` bytes of that.
+fn take(of: &mut Wanted, most: usize) -> &[u8] {
+    let (t, n, ended) = (of.rest, 0usize, false);
+    if !of.within {
+        for _ in 0..of.margin {
+            let [b' ', rest @ ..] = t else { break };
+            t = rest
+        }
+    };
+    while n < t.len() && n < most && !ended {
+        ended = t[n] == b'\n';
+        n += 1
+    }
+    of.within = !ended;
+    if t.len() < n { return b"" };
+    of.rest = &t[n..];
+    &t[..n]
+}
+
 // Formats `x` into `w` from `at` and answers where its text ends there, `w`'s end when it
 // does not fit.
 fn put<T: Display>(w: &mut [u8; DETAIL], at: usize, x: &T) -> usize ensures result <= DETAIL {
@@ -217,6 +482,58 @@ fn put<T: Display>(w: &mut [u8; DETAIL], at: usize, x: &T) -> usize ensures resu
     let n = render(x, &mut w[at..], 0);
     let end = at +% n;
     if n < DETAIL - at && end <= DETAIL { end } else { DETAIL }
+}
+
+// The first of `len` bytes that `b` holds.
+fn first(b: &[u8], len: usize) -> &[u8] {
+    if len < b.len() { &b[..len] } else { b }
+}
+
+// How much of each side's text a failure holds.
+const WINDOW: usize = 16384;
+// Two texts of at most this many bytes together are shown whole, one after the other.
+const FEW: usize = 240;
+// What a failure shows of a longer line, and what of that comes before the difference.
+const SHOWN: usize = 120;
+const BEFORE: usize = 60;
+
+// Panics with `what`, its detail both values, each formatted once.
+fn fail_sides<T: Debug>(what: Str, left: &T, right: &T) -> ! with Panic {panic: raise} {
+    let (x, y) = ([0u8; WINDOW], [0u8; WINDOW]);
+    let m = render(&debugged(left), &mut x, 0);
+    let n = render(&debugged(right), &mut y, 0);
+    fail_texts(what, first(&x, m), m, first(&y, n), n)
+}
+
+// `fail_sides` of the texts of `m` and `n` bytes that `a` and `b` begin. Apart from it, as every
+// type compared has a copy of that one. Of long ones the place where they part is shown, one under
+// the other. It is part of the check of every program that calls `assert_eq`, so it does no more:
+// the lines that differ are `assert_text`'s to show.
+fn fail_texts(what: Str, a: &[u8], m: usize, b: &[u8], n: usize) -> ! with Panic {panic: raise} {
+    let w = [0u8; DETAIL];
+    let (at, from, most, between) = (0usize, 0usize, DETAIL / 2 - 64, ", right ");
+    if m +| n <= FEW || a == b {
+        at = put(&mut w, 0, "left ")
+    } else {
+        // A line's end is an escape in the text, `\n`, whose `\` is not itself escaped.
+        let (i, line, escaped) = (0usize, 1usize, false);
+        while i < a.len() && i < b.len() && a[i] == b[i] {
+            if escaped && a[i] == b'n' {
+                line += 1;
+                from = i + 1
+            };
+            escaped = a[i] == b'\\' && !escaped;
+            i += 1
+        };
+        at = put(&mut w, 0, f"line {line}, byte {i}:\n  left  ");
+        if from +| BEFORE < i { from = i - BEFORE };
+        most = SHOWN;
+        between = "\n  right "
+    };
+    at = put_part(&mut w, at, a, from, most, m);
+    at = put(&mut w, at, &between);
+    at = put_part(&mut w, at, b, from, most, n);
+    panic_with(what, &w[..at])
 }
 
 // Copies to `w` from `at` what the text of `len` bytes that `text` begins has from `from` on, at
@@ -229,7 +546,7 @@ fn put_part(
     from: usize,
     most: usize,
     len: usize,
-) -> usize with Panic {panic: raise} ensures result <= DETAIL {
+) -> usize with Panic {panic: raise} {
     let part = first(&text[from..], most);
     let after = from +% part.len() < len;
     while let [0x80..=0xbf, rest @ ..] = part { part = rest };
@@ -238,52 +555,282 @@ fn put_part(
     put(w, at, if after { "…" } else { "" })
 }
 
-// The first of `len` bytes that `b` holds.
-fn first(b: &[u8], len: usize) -> &[u8] {
-    if len < b.len() { &b[..len] } else { b }
-}
+// What follows is the report of `assert_text` and `assert_lines`.
 
-// How much of each side's text a failure holds, and what it shows of a longer one: `SHOWN` bytes,
-// from `BEFORE` bytes before the first difference.
-const WINDOW: usize = 16384;
-const SHOWN: usize = 320;
-const BEFORE: usize = 60;
+// The lines of each side that are compared, how many may stand between two that are alike, how many
+// are shown where more do, and how many around a change.
+const COMPARED: usize = 40;
+const APART: usize = 16;
+const FIRST: usize = 8;
+const AROUND: usize = 3;
+// Two texts of lines, of at most this many bytes together, are shown whole.
+const FEW_LINES: usize = 80;
+// A report past this many bytes ends at its line, which leaves the line room in `DETAIL`.
+const REPORT: usize = 3000;
 
-// Panics with `what`, its detail both values, each formatted once.
-fn fail_sides<T: Debug>(what: Str, left: &T, right: &T) -> ! with Panic {panic: raise} {
+// Panics with `what`, its detail the texts of `m` and `n` bytes that `a` and `b` begin, by the lines
+// that differ.
+fn fail_lines(what: Str, a: &[u8], m: usize, b: &[u8], n: usize) -> ! with Panic {panic: raise} {
     let (x, y) = ([0u8; WINDOW], [0u8; WINDOW]);
-    let m = render(&debugged(left), &mut x, 0);
-    let n = render(&debugged(right), &mut y, 0);
-    fail_texts(what, first(&x, m), m, first(&y, n), n)
+    // One that was cut has more than is here.
+    let i = render(&debugged(&debug_str(a)), &mut x, 0) + if a.len() < m { WINDOW } else { 0 };
+    let j = render(&debugged(&debug_str(b)), &mut y, 0) + if b.len() < n { WINDOW } else { 0 };
+    let (s, t) = (side(first(&x, i), i), side(first(&y, j), j));
+    if i +| j <= if has_lines(s) || has_lines(t) { FEW_LINES } else { FEW } || s.text == t.text {
+        fail_texts(what, first(&x, i), i, first(&y, j), j)
+    };
+    let r = Report { w: [0u8; DETAIL], at: 0 };
+    report(&mut r, s, t);
+    panic_with(what, &r.w[..r.at])
 }
 
-// `fail_sides` of the texts of `m` and `n` bytes that `a` and `b` begin. Apart from it, as every
-// type compared has a copy of that one.
-fn fail_texts(what: Str, a: &[u8], m: usize, b: &[u8], n: usize) -> ! with Panic {panic: raise} {
-    let w = [0u8; DETAIL];
-    let (at, from, most) = (0usize, 0usize, DETAIL);
-    // What stands between the two takes less than 32 bytes.
-    if m +| n > DETAIL -% 32 {
-        // A line's end is an escape in the text, `\n`, whose `\` is not itself escaped.
-        let (i, line, escaped) = (0usize, 1usize, false);
-        while i < a.len() && i < b.len() && a[i] == b[i] {
-            if escaped && a[i] == b'n' { line += 1 };
-            escaped = a[i] == b'\\' && !escaped;
-            i += 1
+// One side of a comparison, a text as `Debug` shows it.
+struct Side: copy {
+    // What stands between the quotes.
+    text: &[u8],
+    // Whether nothing of it was left out.
+    whole: Bool,
+}
+
+// No line starts here.
+const NONE: usize = 0xffff_ffff;
+
+fn side(text: &[u8], len: usize) -> Side {
+    let whole = text.len() == len;
+    let text = text.strip_prefix(b"\"") ?? text;
+    Side { text: if whole { text.strip_suffix(b"\"") ?? text } else { text }, whole }
+}
+
+// Where the line that starts at `from` ends, at an escaped `\n`, and where the next starts.
+fn line_end(s: Side, from: usize) -> (usize, usize) with Panic {
+    let (t, i) = (s.text, from);
+    while i < t.len() {
+        if t[i] != b'\\' || i + 1 == t.len() {
+            i += 1;
+            continue
         };
-        if i == a.len() && i == b.len() {
-            most = DETAIL / 2 - 64
-        } else {
-            at = put(&mut w, 0, f"line {line}, byte {i}: ");
-            from = i -| BEFORE;
-            most = SHOWN
+        if t[i + 1] == b'n' { return (i, i + 2) };
+        i += 2
+    }
+    (t.len(), NONE)
+}
+
+fn has_lines(s: Side) -> Bool with Panic {
+    line_end(s, 0).1 < s.text.len()
+}
+
+fn lines_of(of: Side, from: usize) -> Lines with Panic {
+    let l = Lines { of, at: [(0, 0); COMPARED], n: 0, all: false };
+    let s = from;
+    while l.n < COMPARED && s != NONE {
+        let (end, next) = line_end(of, s);
+        l.at[l.n] = (s, end);
+        l.n += 1;
+        s = next
+    }
+    l.all = of.whole && s == NONE;
+    l
+}
+
+// Some lines of a side, one after another.
+struct Lines {
+    of: Side,
+    // Where each starts and ends.
+    at: [(usize, usize); COMPARED],
+    n: usize,
+    // Whether the last of them is the last of the side.
+    all: Bool,
+}
+
+fn line_at(l: &Lines, i: usize) -> &[u8] with Panic {
+    let (lo, hi) = l.at[i];
+    &l.of.text[lo..hi]
+}
+
+// Whether line `i` is what is left after the newline that ends the text.
+fn is_end(l: &Lines, i: usize) -> Bool with Panic {
+    l.all && i + 1 == l.n && line_at(l, i).is_empty()
+}
+
+// How many bytes `a` and `b` begin with alike, no character and no escape among them cut.
+fn alike(a: &[u8], b: &[u8]) -> usize with Panic {
+    let i = 0usize;
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 };
+    uncut(a, i)
+}
+
+// The last place up to `i` where neither a character nor an escape of `t` is cut.
+fn uncut(t: &[u8], i: usize) -> usize with Panic {
+    while 0 < i && i < t.len() && t[i] is 0x80..=0xbf { i -= 1 };
+    let k = i;
+    while 0 < k && t[k - 1] == b'\\' { k -= 1 };
+    if (i - k) % 2 == 1 { i - 1 } else { i }
+}
+
+// How many lines both sides have from `i` and from `j` on.
+fn run(x: &Lines, i: usize, y: &Lines, j: usize) -> usize with Panic {
+    let n = 0usize;
+    while i + n < x.n && j + n < y.n && line_at(x, i + n) == line_at(y, j + n) { n += 1 };
+    n
+}
+
+// Where two sides that differ at lines `i` and `j` go on alike, or both end, with the fewest lines
+// between: none within `APART` lines. One line of a byte or two, as a `}` or none at all, is alike
+// by chance, so the next is to be too.
+fn met(x: &Lines, i: usize, y: &Lines, j: usize) -> Option<(usize, usize)> with Panic {
+    for d in 1..=APART {
+        for k in 0..=d {
+            let (p, q) = (i + k, j + d - k);
+            let n = run(x, p, y, q);
+            let ends = p + n == x.n && q + n == y.n;
+            let alike = 1 < n || n == 1 && (ends || 2 < line_at(x, p).len());
+            if alike || n == 0 && ends && x.all && y.all { return Some((p, q)) }
         }
-    };
-    at = put(&mut w, at, "left ");
-    at = put_part(&mut w, at, a, from, most, m);
-    at = put(&mut w, at, ", right ");
-    at = put_part(&mut w, at, b, from, most, n);
-    panic_detail(what, &w[..at])
+    }
+    None
+}
+
+// The detail of a failure as it is written.
+struct Report {
+    w: [u8; DETAIL],
+    at: usize,
+}
+
+const SPACES: &[u8] = b"                                                                                                                          ";
+
+const MARKS: &[u8] = b"^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^";
+
+fn say<T: Display>(r: &mut Report, x: &T) {
+    r.at = put(&mut r.w, r.at, x)
+}
+
+// Two sides that differ: the lines from the first that does, as a diff shows them, `-` before
+// one of the left alone and `+` before one of the right alone.
+fn report(r: &mut Report, a: Side, b: Side) with Panic {
+    let i = alike(a.text, b.text);
+    // Where the line that differs starts, and the three before it.
+    let (line, s, s1, s2, s3) = (1usize, 0usize, 0usize, 0usize, 0usize);
+    loop {
+        let (_, next) = line_end(a, s);
+        if i < next { break };
+        s3 = s2;
+        s2 = s1;
+        s1 = s;
+        s = next;
+        line += 1
+    }
+    if has_lines(a) || has_lines(b) { say(r, f"line {line}, ") };
+    say(r, "`-` left, `+` right:");
+    let (x, y) = (lines_of(a, s3), lines_of(b, s3));
+    let (i, j) = (0usize, 0usize);
+    while r.at < REPORT {
+        let n = run(&x, i, &y, j);
+        let ended = i + n == x.n || j + n == y.n;
+        put_both(r, &x, i, n, ended);
+        i += n;
+        j += n;
+        if ended && i == x.n && j == y.n || ended && !(x.all && y.all) { return };
+        let Some((p, q)) = met(&x, i, &y, j) else {
+            put_alone(r, "\n- ", &x, i, min(x.n, i + FIRST));
+            put_alone(r, "\n+ ", &y, j, min(y.n, j + FIRST));
+            break
+        };
+        if p == i + 1 && q == j + 1 && !is_end(&x, i) && !is_end(&y, j) {
+            put_pair(r, line_at(&x, i), line_at(&y, j))
+        } else {
+            put_alone(r, "\n- ", &x, i, p);
+            put_alone(r, "\n+ ", &y, j, q)
+        };
+        i = p;
+        j = q
+    }
+    say(r, "\n  …")
+}
+
+// The `n` lines from `i` on that both sides have, those near a change alone: there is one after
+// them unless they are the `last`.
+fn put_both(r: &mut Report, x: &Lines, i: usize, n: usize, last: Bool) with Panic {
+    for k in 0..n {
+        if 0 < i && k < AROUND || !last && n - k <= AROUND {
+            if !is_end(x, i + k) { put_line(r, "\n  ", line_at(x, i + k)) }
+        } else if k == AROUND && !last {
+            say(r, "\n  …")
+        }
+    }
+}
+
+// The lines `lo` to `hi` of one side alone.
+fn put_alone(r: &mut Report, mark: Str, l: &Lines, lo: usize, hi: usize) with Panic {
+    for k in lo..hi {
+        if REPORT <= r.at { return };
+        if l.of.text.is_empty() {
+            say(r, f"{mark}(empty)")
+        } else if is_end(l, k) {
+            say(r, f"{mark}(a newline at the end)")
+        } else {
+            put_line(r, mark, line_at(l, k))
+        }
+    }
+}
+
+fn put_line(r: &mut Report, mark: Str, line: &[u8]) with Panic {
+    put_marked(r, mark, line, 0, 0, 0);
+}
+
+// A line of either side in the place of the other's, and under them where they differ.
+fn put_pair(r: &mut Report, x: &[u8], y: &[u8]) with Panic {
+    let p = alike(x, y);
+    // How many bytes both end with.
+    let (e, most) = (0usize, min(x.len(), y.len()) - p);
+    while e < most && x[x.len() - 1 - e] == y[y.len() - 1 - e] { e += 1 };
+    let from = if max(x.len(), y.len()) <= SHOWN { 0 } else { uncut(x, p -| BEFORE) };
+    let (before, m) = put_marked(r, "\n- ", x, from, p, x.len() - e);
+    let (_, n) = put_marked(r, "\n+ ", y, from, p, y.len() - e);
+    if p + e == 0 { return };
+    say(r, "\n  ");
+    say(r, &Utf8View::prefix(first(SPACES, before)));
+    say(r, &Utf8View::prefix(first(MARKS, max(1, max(m, n)))))
+}
+
+// `line` from byte `from` on, as much as a report shows; how many characters of it come before
+// its byte `p`, and how many between that and byte `q`.
+fn put_marked(r: &mut Report, mark: Str, line: &[u8], from: usize, p: usize, q: usize) -> (
+    usize,
+    usize,
+) with Panic {
+    say(r, &mark);
+    let start = r.at;
+    if 0 < from { say(r, "…") };
+    let end = if line.len() - from <= SHOWN { line.len() } else { uncut(line, from + SHOWN) };
+    put_shown(r, &line[from..p]);
+    let at = r.at;
+    let q = max(p, min(q, end));
+    put_shown(r, &line[p..q]);
+    let to = r.at;
+    put_shown(r, &line[q..end]);
+    if end < line.len() { say(r, "…") };
+    (columns(r, start, at), columns(r, at, to))
+}
+
+// `part` of a line, without the `\` that a quote has before it.
+fn put_shown(r: &mut Report, part: &[u8]) with Panic {
+    let (i, lo) = (0usize, 0usize);
+    while i < part.len() {
+        let escape = part[i] == b'\\' && i + 1 < part.len();
+        if escape && part[i + 1] == b'"' {
+            say(r, &Utf8View::prefix(&part[lo..i]));
+            lo = i + 1
+        };
+        i += if escape { 2 } else { 1 }
+    }
+    say(r, &Utf8View::prefix(&part[lo..]))
+}
+
+// The characters written from `lo` to `hi`.
+fn columns(r: &Report, lo: usize, hi: usize) -> usize with Panic {
+    let n = 0usize;
+    for &b in &r.w[lo..hi] { if !(b is 0x80..=0xbf) { n += 1 } };
+    n
 }
 
 // Panics with `what`, its detail `needle <needle>, haystack <haystack>`: the long one last, which
@@ -294,7 +841,7 @@ fn fail_search(what: Str, haystack: &[u8], needle: &[u8]) -> ! with Panic {panic
     at = put(&mut w, at, &debugged(&needle));
     at = put(&mut w, at, ", haystack ");
     at = put(&mut w, at, &debugged(&haystack));
-    panic_detail(what, &w[..at])
+    panic_with(what, &w[..at])
 }
 
 // Panics with `what`, its detail `<open><x>)` (`Some(3)`, `Err("bad")`), `x` dropped first.
@@ -307,5 +854,5 @@ fn fail_value<T: Debug + drops {Free}>(what: Str, open: Str, x: T) -> ! with
     at = put(&mut w, at, &debugged(&x));
     at = put(&mut w, at, ")");
     destroy x;
-    panic_detail(what, &w[..at])
+    panic_with(what, &w[..at])
 }

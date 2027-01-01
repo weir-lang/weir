@@ -1,0 +1,459 @@
+// Writes a script of random statements, the same for the same seed, to compare `examples/sql` with
+// another database: https://sqlite.org's shell takes it as it is, and prints what `sql` prints.
+//
+//   weir build -O examples/sql/main.weir -o sql && weir build tests/sql/gen.weir -o gen
+//   for s in $(seq 1000); do
+//       ./gen $s > q.sql; ./sql < q.sql > ours 2>&-; sqlite3 < q.sql > theirs 2>&-
+//       cmp ours theirs || echo "seed $s"
+//   done
+//
+// It stays where the two agree on purpose. A row's order is settled by sorting on every column. A
+// column takes only values of its type, and a sum only numbers that add up without rounding, for
+// the rows may come in another order. No statement updates a key, whose clashes on the way depend
+// on that order too. A quotient is made whole, for the two print 1.0 / 3 with other last digits.
+use std::args::{parse_arg};
+use std::buf::{Buf};
+use std::bytes::{parse_u64};
+use std::io::{StdoutWrite, write_all};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below};
+use std::string::{Fmt, ToBuf, println, put_str};
+
+enum Kind: copy {
+    Whole,
+    Real,
+    Words,
+}
+
+// A table, and the columns it has.
+struct Shape: copy {
+    name: Str,
+    columns: [(Str, Kind); 4],
+}
+
+const SHAPES: [Shape; 3] = [
+    Shape { name: "t", columns: [("id", Whole), ("a", Whole), ("b", Real), ("c", Words)] },
+    Shape { name: "u", columns: [("n", Whole), ("m", Whole), ("r", Real), ("k", Words)] },
+    Shape { name: "v", columns: [("w", Whole), ("x", Whole), ("z", Real), ("y", Words)] },
+];
+
+impl Shape {
+    fn any(&self) -> Str with Panic, Random {
+        pick(&self.columns).0
+    }
+
+    fn whole(&self) -> Str with Panic, Random {
+        pick(&self.columns[..2]).0
+    }
+
+    fn real(&self) -> Str {
+        self.columns[2].0
+    }
+
+    fn words(&self) -> Str {
+        self.columns[3].0
+    }
+}
+
+const WORDS: [Str; 10] = ["", "a", "b", "ab", "AB", "ba", "abc", "it''s", "é", "a b"];
+const PATTERNS: [Str; 8] = ["%", "a%", "%b", "%b%", "_", "a_", "_b%", "%''%"];
+
+fn pick<T: copy>(xs: &[T]) -> T with Panic, Random {
+    xs[below(xs.len().wrap::<u64>().max(1)).wrap::<usize>()]
+}
+
+// Whether something that happens `n` times in 10 does.
+fn often(n: u64) -> Bool with Random {
+    below(10) < n
+}
+
+// The tables a statement reads, `t`, `u`, `v` by those names.
+struct From {
+    shapes: Buf<Shape>,
+}
+
+impl From {
+    fn column(&self, of: fn(&Shape) -> Str) with Fmt, Panic, Random {
+        let s = pick(&self.shapes);
+        f"{s.name}.{of(&s)}".fmt()
+    }
+
+    // An integer: small ones, so that no product of a few is too large.
+    fn integer(&self, depth: usize) with Fmt, Panic, Random {
+        if depth == 0 || often(4) {
+            if self.shapes.is_empty() || often(4) {
+                f"{Int::try_from(below(12)).unwrap() - 3}".fmt()
+            } else {
+                self.column(|s| s.whole())
+            };
+            return
+        };
+        match below(8) {
+            0 => self.call("abs", |d| self.integer(d), depth),
+            1 => self.call("length", |d| self.text(d), depth),
+            2 => {
+                put_str("coalesce(");
+                self.integer(depth - 1);
+                put_str(", ");
+                self.integer(depth - 1);
+                put_str(")")
+            },
+            3 => {
+                put_str("CASE WHEN ");
+                self.condition(depth - 1);
+                put_str(" THEN ");
+                self.integer(depth - 1);
+                put_str(" ELSE ");
+                self.integer(depth - 1);
+                put_str(" END")
+            },
+            4 => {
+                put_str("(");
+                self.condition(depth - 1);
+                put_str(")")
+            },
+            _ => {
+                put_str("(");
+                self.integer(depth - 1);
+                f" {pick(&["+", "-", "*", "/", "%"])} ".fmt();
+                self.integer(depth - 1);
+                put_str(")")
+            },
+        }
+    }
+
+    fn call(&self, name: Str, arg: fn(usize) with Fmt any, Panic, Random any, depth: usize) with
+        Fmt,
+        Panic,
+        Random,
+    {
+        f"{name}(".fmt();
+        arg(depth - 1);
+        put_str(")")
+    }
+
+    // A number, a multiple of a quarter where it is `exact`.
+    fn number(&self, depth: usize, exact: Bool) with Fmt, Panic, Random {
+        if often(4) { return self.integer(depth) };
+        if depth == 0 || often(4) {
+            if self.shapes.is_empty() || often(3) {
+                f"{pick(&["0.5", "1.25", "-2.0", "3.75", "1e2"])}".fmt()
+            } else {
+                self.column(|s| s.real())
+            };
+            return
+        };
+        if often(1) { return self.call("round", |d| self.number(d, true), depth) };
+        let divide = !exact && often(3);
+        put_str(if divide { "round(" } else { "(" });
+        self.number(depth - 1, exact);
+        f" {if exact { pick(&["+", "-"]) } else if divide { "/" } else { pick(&["+", "-", "*"]) }} ".fmt();
+        self.number(depth - 1, exact);
+        put_str(")")
+    }
+
+    fn text(&self, depth: usize) with Fmt, Panic, Random {
+        if depth == 0 || often(5) {
+            if self.shapes.is_empty() || often(3) {
+                f"'{pick(&WORDS)}'".fmt()
+            } else {
+                self.column(|s| s.words())
+            };
+            return
+        };
+        match below(5) {
+            0 => self.call("upper", |d| self.text(d), depth),
+            1 => self.call("lower", |d| self.text(d), depth),
+            2 => {
+                put_str("substr(");
+                self.text(depth - 1);
+                f", {Int::try_from(below(7)).unwrap() - 3}".fmt();
+                if often(6) { f", {Int::try_from(below(5)).unwrap() - 1}".fmt() };
+                put_str(")")
+            },
+            3 => {
+                put_str("(");
+                self.text(depth - 1);
+                put_str(" || ");
+                if often(3) { self.integer(depth - 1) } else { self.text(depth - 1) };
+                put_str(")")
+            },
+            _ => {
+                put_str("coalesce(");
+                self.text(depth - 1);
+                f", '{pick(&WORDS)}')".fmt()
+            },
+        }
+    }
+
+    // A value of either sort.
+    fn value(&self, depth: usize) with Fmt, Panic, Random {
+        if often(4) { self.text(depth) } else { self.number(depth, false) }
+    }
+
+    fn condition(&self, depth: usize) with Fmt, Panic, Random {
+        let test = pick(&["=", "<>", "<", "<=", ">", ">=", "IS", "IS NOT"]);
+        if depth == 0 {
+            self.integer(0);
+            f" {test} ".fmt();
+            self.integer(0);
+            return
+        };
+        let not = if often(3) { "NOT " } else { "" };
+        match below(9) {
+            0 | 1 => {
+                put_str("(");
+                self.condition(depth - 1);
+                put_str(if often(5) { " AND " } else { " OR " });
+                self.condition(depth - 1);
+                put_str(")")
+            },
+            2 => {
+                put_str("NOT (");
+                self.condition(depth - 1);
+                put_str(")")
+            },
+            3 => {
+                self.value(depth - 1);
+                put_str(if often(5) { " IS NULL" } else { " IS NOT NULL" })
+            },
+            4 => {
+                self.number(depth - 1, false);
+                f" {not}BETWEEN ".fmt();
+                self.number(depth - 1, false);
+                put_str(" AND ");
+                self.number(depth - 1, false)
+            },
+            5 => {
+                self.integer(depth - 1);
+                f" {not}IN (".fmt();
+                for i in 0..below(4) {
+                    if 0 < i { put_str(", ") };
+                    if often(1) { put_str("NULL") } else { self.integer(0) }
+                };
+                put_str(")")
+            },
+            6 => {
+                self.text(depth - 1);
+                f" {not}LIKE '{pick(&PATTERNS)}'".fmt()
+            },
+            7 => {
+                self.text(depth - 1);
+                f" {test} ".fmt();
+                self.text(depth - 1)
+            },
+            _ => {
+                self.number(depth - 1, false);
+                f" {test} ".fmt();
+                self.number(depth - 1, false)
+            },
+        }
+    }
+
+    // `FROM`, one to three tables, mostly joined where two integers are equal.
+    fn clause(&self) with Fmt, Panic, Random {
+        for s in &self.shapes, i in 0.. {
+            if i == 0 {
+                f" FROM {s.name}".fmt();
+                continue
+            };
+            if often(2) {
+                f", {s.name}".fmt();
+                continue
+            };
+            f" {pick(&["JOIN", "JOIN", "LEFT JOIN"])} {s.name} ON ".fmt();
+            let before = self.shapes[i - 1];
+            if often(8) {
+                f"{before.name}.{before.whole()} = {s.name}.{s.whole()}".fmt()
+            } else {
+                f"{before.name}.{before.words()} = {s.name}.{s.words()}".fmt()
+            };
+            if often(2) { f" AND {s.name}.{s.whole()} < {below(8)}".fmt() }
+        }
+    }
+}
+
+// Tables for a statement: any of the three, each once.
+fn some_tables() -> From with Alloc, Panic, Random {
+    let shapes: Buf<Shape> = Buf::new();
+    let first = below(3).wrap::<usize>();
+    for i in 0..pick(&[1usize, 1, 1, 2, 2, 3]) { shapes.push(SHAPES[(first + i) % 3]) };
+    From { shapes }
+}
+
+// `ORDER BY` every one of `n` columns, and sometimes a limit.
+fn settle(n: usize) with Fmt, Panic, Random {
+    let first = below(n.wrap::<u64>().max(1)).wrap::<usize>();
+    for i in 0..n {
+        put_str(if i == 0 { " ORDER BY " } else { ", " });
+        f"{(first + i) % n + 1}{if often(3) { " DESC" } else { "" }}".fmt()
+    };
+    if often(3) {
+        f" LIMIT {below(8)}".fmt();
+        if often(4) { f" OFFSET {below(5)}".fmt() }
+    }
+}
+
+fn select() with Alloc, Fmt, Panic, Random {
+    let from = some_tables();
+    let grouped = often(4);
+    let n = 1 + below(4).wrap::<usize>();
+    put_str(if !grouped && often(2) { "SELECT DISTINCT " } else { "SELECT " });
+    if !grouped {
+        for i in 0..n {
+            if 0 < i { put_str(", ") };
+            from.value(2)
+        };
+        from.clause();
+        if often(7) {
+            put_str(" WHERE ");
+            from.condition(2)
+        };
+        settle(n);
+        return put_str(";\n")
+    };
+    let by: Buf<u8> = Buf::new();
+    let keys = below(3).wrap::<usize>();
+    with ToBuf(&mut by) {
+        for i in 0..keys {
+            if 0 < i { put_str(", ") };
+            if often(7) { from.column(|s| s.any()) } else { from.integer(1) }
+        }
+    };
+    f"{&by[..]}".fmt();
+    for i in 0..n {
+        if 0 < i + keys { put_str(", ") };
+        let distinct = if often(2) { "DISTINCT " } else { "" };
+        match below(6) {
+            0 => put_str("count(*)"),
+            1 => {
+                f"count({distinct}".fmt();
+                from.value(1);
+                put_str(")")
+            },
+            2 | 3 => {
+                let average = often(5);
+                f"{if average { "round(avg" } else { "sum" }}({distinct}".fmt();
+                from.number(1, true);
+                put_str(if average { "), 3)" } else { ")" })
+            },
+            4 => {
+                f"{pick(&["min", "max"])}(".fmt();
+                from.value(1);
+                put_str(")")
+            },
+            _ => {
+                put_str("count(*) * 2 + sum(");
+                from.integer(1);
+                put_str(")")
+            },
+        }
+    };
+    from.clause();
+    if often(5) {
+        put_str(" WHERE ");
+        from.condition(1)
+    };
+    if 0 < keys { f" GROUP BY {&by[..]}".fmt() };
+    if 0 < keys && often(3) { f" HAVING count(*) > {below(3)}".fmt() };
+    settle(keys + n);
+    put_str(";\n")
+}
+
+// A literal for a column.
+fn literal(kind: Kind) with Fmt, Panic, Random {
+    if often(1) { return put_str("NULL") };
+    match kind {
+        Whole => f"{Int::try_from(below(20)).unwrap() - 5}".fmt(),
+        Real => f"{(below(80).nearest::<f64>() - 30.0) / 4.0}".fmt(),
+        Words => f"'{pick(&WORDS)}'".fmt(),
+    }
+}
+
+fn insert(s: &Shape) with Fmt, Panic, Random {
+    f"INSERT INTO {s.name} VALUES ".fmt();
+    for i in 0..1 + below(6) {
+        put_str(if 0 < i { ", (" } else { "(" });
+        for (_, kind) in &s.columns, j in 0.. {
+            if 0 < j { put_str(", ") };
+            literal(*kind)
+        };
+        put_str(")")
+    };
+    put_str(";\n")
+}
+
+// The whole of a table.
+fn show(s: &Shape) with Fmt {
+    f"SELECT * FROM {s.name} ORDER BY 1, 2, 3, 4;\n".fmt()
+}
+
+fn change() with Alloc, Fmt, Panic, Random {
+    let s = pick(&SHAPES);
+    let from = From { shapes: Buf::from_slice(&[s]) };
+    match below(8) {
+        0 => {
+            // The second column is a key of no table.
+            f"UPDATE {s.name} SET {s.columns[1].0} = ".fmt();
+            from.integer(1);
+            put_str(" WHERE ");
+            from.condition(1);
+            put_str(";\n")
+        },
+        1 => {
+            f"UPDATE {s.name} SET {s.real()} = ".fmt();
+            from.number(1, true);
+            f", {s.columns[1].0} = {s.columns[1].0} + 1;\n".fmt()
+        },
+        2 => {
+            f"DELETE FROM {s.name} WHERE ".fmt();
+            from.condition(1);
+            put_str(";\n")
+        },
+        3 => put_str("INSERT INTO v (x, y) SELECT a, c FROM t WHERE b > 2;\n"),
+        4 => {
+            let (c, unique) = (s.any(), if often(2) { "UNIQUE " } else { "" });
+            f"CREATE {unique}INDEX IF NOT EXISTS {s.name}_{c} ON {s.name} ({c}".fmt();
+            if often(3) { put_str(" DESC") };
+            if c != s.real() { f", {s.real()}".fmt() };
+            put_str(");\n")
+        },
+        _ => insert(&s),
+    };
+    show(&s)
+}
+
+fn script() with Alloc, Fmt, Panic, Random {
+    put_str("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b REAL, c TEXT);\n");
+    put_str("CREATE TABLE u (n INTEGER, m INTEGER, r REAL, k TEXT, UNIQUE (k, n));\n");
+    put_str("CREATE TABLE v (w INTEGER, x INTEGER, z REAL, y TEXT);\n");
+    if often(5) { put_str("CREATE INDEX t_a ON t (a);\nCREATE INDEX v_xy ON v (x, y DESC);\n") };
+    if often(5) { put_str("CREATE INDEX u_n ON u (n, r);\nCREATE INDEX t_c ON t (c, a);\n") };
+    for s in &SHAPES { for _ in 0..1 + below(4) { insert(s) } };
+    for _ in 0..12 {
+        for _ in 0..6 { select() };
+        let whole = often(3);
+        if whole { put_str("BEGIN;\n") };
+        change();
+        if whole {
+            change();
+            put_str(if often(5) { "COMMIT;\n" } else { "ROLLBACK;\n" });
+            for s in &SHAPES { show(s) }
+        }
+    };
+    put_str("PRAGMA integrity_check;\n")
+}
+
+fn main() with Alloc, Env, Panic, Stdout {
+    let Some(seed) = parse_arg(0, parse_u64) else {
+        println("usage: gen SEED");
+        return
+    };
+    let out: Buf<u8> = Buf::new();
+    with XoshiroRandom(Xoshiro::seed(seed)) { with ToBuf(&mut out) { script() } };
+    with StdoutWrite;
+    write_all(&out).expect("standard output")
+}
+
+//> usage: gen SEED
+//> outcome: value ()
+//> trace:

@@ -1,0 +1,148 @@
+// `std::term::printable` against the plain way to say it, a character at a time, and `cut_middle` against
+// its own promise at every width.
+use std::rand::{Xoshiro};
+use std::string::{String, println};
+use std::term::{Color, Style, cut_middle, printable};
+use std::test::{assert, assert_eq};
+use std::width::{str_width};
+
+// What stands for `c`.
+fn sign(c: char) -> char {
+    match c {
+        '\0'..='\x1f' => char::from_u32(0x2400 | u32::from(c)) ?? '?',
+        '\x7f' => '\u{2421}',
+        '\u{80}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+        _ => c,
+    }
+}
+
+fn shown(b: &[u8]) -> String with Alloc {
+    String::from_fmt(&printable(&b))
+}
+
+// The characters around every one that has a sign, alone and between two others.
+#[test]
+fn each_character_is_itself_or_its_sign() with Alloc, Panic {
+    let (all, want) = (String::new(), String::new());
+    for u in 0u32..0x2100 {
+        if !(u is 0..=0x17f | 0x2000..=0x207f) { continue };
+        let c = char::from_u32(u) ?? continue;
+        if u % 64 == 0 {
+            assert_eq(shown(all.as_bytes()).as_bytes(), want.as_bytes());
+            all.clear();
+            want.clear()
+        };
+        all.push(c);
+        want.push(sign(c));
+        if u % 3 == 0 {
+            all.push('a');
+            want.push('a')
+        }
+    };
+    assert_eq(shown(all.as_bytes()).as_bytes(), want.as_bytes())
+}
+
+// What of a sequence a terminal needs is gone, however it came to be a run of its own: alone, between
+// bytes that are no text, in a hole, after a cut, or from a style of the program's.
+#[test]
+fn no_sequence_is_left() with Alloc, Panic {
+    let red = Style::new().fg(Red);
+    for b in &[
+        &b"\x1b[2J"[..],
+        b"\x1b]0;title\x07",
+        b"\x1b[8m",
+        b"\x1b[0m",
+        b"\x1b[m",
+        b"a\xff\x1b[8m\xffsecret",
+        b"evil\x1b[8m.exe.exe.exe.exe",
+        b"\x1b[",
+        b"\x1b",
+        b"\xc2\x9b2J",
+        b"\r\n\t\x08",
+    ] {
+        for s in &[
+            shown(*b),
+            String::from_fmt(&printable(f"{*b} building")),
+            String::from_fmt(&printable(&red.paint(b))),
+            String::from_fmt(&cut_middle(b, 9)),
+            String::from_fmt(&cut_middle(f"{*b}{red.paint(b)}", 80)),
+        ] { for c in s.chars() { assert(!c.is_control(), "a control is left") } }
+    };
+    assert_eq(shown(b"\x1b[8m").as_bytes(), "\u{241b}[8m".as_bytes());
+    assert_eq(shown(b"a\xff\x9bb").as_bytes(), "a\u{fffd}\u{fffd}b".as_bytes());
+    // Printable first, then painted.
+    assert_eq(
+        String::from_fmt(&red.paint(&printable(&"a\n"))).as_bytes(),
+        "\x1b[31ma\u{240a}\x1b[0m".as_bytes(),
+    )
+}
+
+const PARTS: [Str; 9] = [
+    "a",
+    "/",
+    "\n",
+    "\u{65e5}",
+    "e\u{301}",
+    "\u{1f468}\u{200d}\u{1f680}",
+    "\u{202e}",
+    "\r\n",
+    "\u{e9}",
+];
+
+// A text cut is no wider than asked, is a start and an end of what is shown of the text, and is less
+// than two columns from as wide as asked on each side of its mark.
+#[test]
+fn a_cut_keeps_both_ends() with Alloc, Panic {
+    let rng = Xoshiro::seed(7);
+    for _ in 0..3 {
+        let s = String::new();
+        for _ in 0..rng.range(4usize, 7) ?? 0 {
+            s.push_str(PARTS[rng.range(0usize, PARTS.len()) ?? 0])
+        };
+        let plain = shown(s.as_bytes());
+        let whole = str_width(plain.as_bytes());
+        for columns in 0..whole + 2 {
+            let cut = String::from_fmt(&cut_middle(&s, columns));
+            if whole <= columns {
+                assert_eq(cut.as_bytes(), plain.as_bytes());
+                continue
+            };
+            let width = str_width(cut.as_bytes());
+            assert(width <= columns && columns <= width + 2, "the width");
+            if columns == 0 { continue };
+            let Some((start, end)) = cut.split_once("\u{2026}".as_bytes()) else {
+                panic("no mark")
+            };
+            assert(plain.starts_with(start) && plain.ends_with(end), "the ends")
+        }
+    }
+}
+
+#[test]
+fn cuts_by_hand() with Alloc, Panic {
+    for (text, columns, want) in &[
+        ("abcdef", 6usize, "abcdef"),
+        ("abcdef", 5, "ab\u{2026}ef"),
+        ("abcdef", 4, "ab\u{2026}f"),
+        ("abcdef", 2, "a\u{2026}"),
+        ("abcdef", 1, "\u{2026}"),
+        ("abcdef", 0, ""),
+        ("\u{65e5}\u{672c}\u{8a9e}", 5, "\u{65e5}\u{2026}\u{8a9e}"),
+        ("\u{65e5}\u{672c}\u{8a9e}", 4, "\u{65e5}\u{2026}"),
+        ("\u{65e5}\u{672c}\u{8a9e}", 3, "\u{2026}"),
+        ("\u{202e}\u{202e}\u{202e}ab\r\n", 4, "\u{fffd}\u{fffd}\u{2026}"),
+        // Nothing that takes no column, and no pile of accents.
+        ("a\u{200b}\u{feff}b", 2, "ab"),
+    ] { assert_eq(String::from_fmt(&cut_middle(text, *columns)).as_bytes(), want.as_bytes()) };
+    let pile = String::from_str("e");
+    for _ in 0..200 { pile.push('\u{301}') };
+    assert_eq(String::from_fmt(&cut_middle(&pile, 9)).as_bytes(), "\u{fffd}".as_bytes())
+}
+
+fn main() with Stdout {
+    println(&printable(&"ls \x1b]0;pwned\u{7}\r\nrm"))
+}
+
+//> ls ␛]0;pwned␇␍␊rm
+//> outcome: value ()
+//> trace:

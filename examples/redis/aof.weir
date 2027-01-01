@@ -1,0 +1,495 @@
+//! The append-only file: all that was done to the keys, on disk, as the commands that do it again.
+//!
+//! The log is several files, and a manifest that names them in their order: read one after the
+//! other they make the keys. To write it anew, shorter, the log goes on in a new file while those
+//! before it, which nothing writes any more, are read into a store of their own and written out
+//! as one. No client waits for that, and it takes the memory of a second copy of the keys. The
+//! manifest is replaced whole, so a crash at any moment leaves one that names what makes the keys.
+//!
+//! A file is pieces, each what was written at once: whole commands, after a line with their length
+//! and their checksum. What a crash leaves of a write that no `sync` followed may be a part of it,
+//! or zeros in its place, and the sum tells; what was done together, as a transaction is, is in one
+//! piece and so is there whole or not at all. The line begins with `#`, which Redis passes over, so
+//! it reads these files too.
+use std::buf::{Buf};
+use std::cmp::{min};
+use std::debug::{Debug, DeriveDebug};
+use std::error::{ErrorKind};
+use std::filelock::{Exclusive, FileLock, try_lock};
+use std::fs::{Dir, Fs, Reader, Writer};
+use std::hash::{crc32c};
+use std::string::{Display, Fmt, String, append_fmt};
+use args::{reply_float};
+use db;
+use db::{Db, Entry, Fields, List, NEVER, Sorted, Text};
+use engine::{Engine, Session};
+use key::{Key};
+use resp::{Decoder, Limits, Reply};
+
+const MANIFEST: &[u8] = b"appendonly.manifest";
+// Its first line, without which it is none: an empty file would say that there are no keys.
+const TITLE: &[u8] = b"append-only files, in order";
+// What a server holds locked while the directory is its own.
+const LOCK: &[u8] = b"appendonly.lock";
+
+/// Why the log could not be read.
+pub enum Unreadable {
+    /// A file, or the manifest where there is no number, could not be read.
+    Failed(Option<u64>, ErrorKind),
+    /// Another server has the directory.
+    InUse,
+    /// The manifest is not one.
+    Manifest,
+    /// This file is there, and no manifest.
+    NoManifest(u64),
+    /// What follows this byte of a file is damaged, and the log goes on in another.
+    Damaged { file: u64, at: usize },
+    /// The piece at this byte is as it was written, and no log of this server.
+    Strange { file: u64, at: usize },
+}
+
+impl Debug for Unreadable = DeriveDebug;
+
+impl Display for Unreadable {
+    fn fmt(&self) with Fmt {
+        match self {
+            Failed(None, e) => f"appendonly.manifest: {*e}".fmt(),
+            Failed(Some(n), e) => f"{Name(*n)}: {*e}".fmt(),
+            InUse => "another server has the directory".fmt(),
+            Manifest => "appendonly.manifest: not a manifest of this server".fmt(),
+            NoManifest(n) => f"{Name(*n)}: there is no appendonly.manifest to say what it is".fmt(),
+            Damaged { file, at } => f"{Name(*file)}: damaged from byte {*at} on".fmt(),
+            Strange { file, at } => f"{Name(*file)}: no log of this server from byte {*at} on".fmt(),
+        }
+    }
+}
+
+/// The end of a log that is left out: what follows a byte of the last file with anything in it.
+pub struct Damage: copy {
+    file: u64,
+    pub at: usize,
+    pub lost: usize,
+}
+
+// The file of a number.
+struct Name(u64): copy;
+
+impl Display for Name {
+    fn fmt(&self) with Fmt {
+        f"appendonly.{self.0}.aof".fmt()
+    }
+}
+
+fn name(n: u64) -> String with Alloc {
+    String::from_fmt(&Name(n))
+}
+
+/// The files of the log, in the order they are read, and the one that is written: the last.
+pub struct Files {
+    dir: Dir,
+    list: Buf<u64>,
+    // The number of the next file made.
+    next: u64,
+    part: usize,
+    // Held, and never asked for.
+    lock: FileLock,
+}
+
+impl Files {
+    /// The log that `dir` holds, one with nothing in it where there is none, to be read and written
+    /// `part` bytes at a time, more or less. The directory is this server's until it is dropped.
+    pub fn open(dir: Dir, part: usize) -> Result<Files, Unreadable> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        let lock = match try_lock(&dir, LOCK, Exclusive) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Err(InUse),
+            Err(e) => return Err(Failed(None, e)),
+        };
+        let list: Buf<u64> = Buf::new();
+        let known = match dir.read_all_within(MANIFEST, 1 << 20) {
+            Ok(text) => {
+                let lines = text.lines();
+                if lines.next() != Some(TITLE) { return Err(Manifest) };
+                for line in lines { list.push(number(line) ?? return Err(Manifest)) };
+                true
+            },
+            Err(NotFound) => false,
+            Err(e) => return Err(Failed(None, e)),
+        };
+        let names = match dir.names() {
+            Ok(names) => names,
+            Err(e) => return Err(Failed(None, e)),
+        };
+        let next = 1u64;
+        for file in &names {
+            let Some(n) = number(file) else { continue };
+            if next <= n { next = n + 1 };
+            // Made, and not in the manifest yet, or no more: a crash left it behind. With no manifest
+            // at all, only one that is empty is.
+            if !known && !(dir.metadata(file).map(|m| m.len()) is Ok(0)) {
+                return Err(NoManifest(n))
+            };
+            if !list.contains(&n) {
+                let _ = dir.remove(file);
+            }
+        };
+        Ok(Files { dir, list, next, part, lock })
+    }
+
+    /// Reads the log into `engine`, but for its end where a crash has damaged that: then it is not
+    /// to be added to, before a `repair`.
+    pub fn load(&self, engine: &mut Engine) -> Result<Option<Damage>, Unreadable> with
+        Alloc {alloc: tail} portable,
+        Fs,
+        Panic portable,
+    {
+        replay(&self.dir, &self.list, engine)
+    }
+
+    /// Cuts the damaged end off, and keeps it in a file of its own, since there may be something in
+    /// it still.
+    pub fn repair(&self, d: Damage) -> Result<Unit, ErrorKind> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        let file = self.dir.open_rw(name(d.file).as_bytes())?;
+        let aside = self.dir.create(String::from_fmt(f"damaged.{d.file}.{d.at}.aof").as_bytes())?;
+        let (at, end) = (d.at, d.at + d.lost);
+        while at < end {
+            let b: Buf<u8> = Buf::new();
+            file.read_exact_at(b.extend_zeroed(min(self.part, end - at)), at)?;
+            aside.write_all(&b)?;
+            at += b.len()
+        };
+        aside.sync()?;
+        aside.close()?;
+        self.dir.sync()?;
+        file.set_len(d.at)?;
+        file.sync()?;
+        file.close()
+    }
+
+    /// Makes an empty file, the last of the log, and answers it to be written. Those before it are
+    /// on disk whole, since only the last may be damaged.
+    pub fn extend(&mut self) -> Result<Writer, ErrorKind> with Alloc portable, Fs, Panic portable {
+        let n = self.next;
+        let w = self.dir.create_new(name(n).as_bytes())?;
+        self.next = n + 1;
+        self.list.push(n);
+        match self.save() {
+            Ok(_) => Ok(w),
+            // It stays there, empty: the manifest on disk may name it.
+            Err(e) => {
+                self.list.pop();
+                let _ = w.close();
+                Err(e)
+            },
+        }
+    }
+
+    // Replaces the manifest, once the files it names are in the directory for good. After an error
+    // the one on disk is the one before or this one.
+    fn save(&self) -> Result<Unit, ErrorKind> with Alloc portable, Fs {
+        let text = Buf::from_slice(TITLE);
+        text.push(b'\n');
+        for n in &self.list { append_fmt(&mut text, f"{Name(*n)}\n") };
+        self.dir.sync()?;
+        self.dir.write_atomic(MANIFEST, &text)
+    }
+
+    /// Has on disk what `load` read, before anything is built on it: a sync that failed for a server
+    /// before this one left bytes that can be read and are on no disk, and no later sync puts them
+    /// there. So the last file with anything in it is written again, over itself, and the manifest;
+    /// those before it were synced before they were named.
+    pub fn settle(&self) -> Result<Unit, ErrorKind> with Alloc portable, Fs, Panic portable {
+        for &n in self.list.iter().rev() {
+            let file = self.dir.open_rw(name(n).as_bytes())?;
+            let (at, size) = (0, file.size()?);
+            while at < size {
+                let b: Buf<u8> = Buf::new();
+                file.read_exact_at(b.extend_zeroed(min(self.part, size - at)), at)?;
+                file.write_all_at(&b, at)?;
+                at += b.len()
+            };
+            file.sync()?;
+            file.close()?;
+            if 0 < size { break }
+        };
+        if self.list.is_empty() { Ok(()) } else { self.save() }
+    }
+
+    /// Opens the last file to be added to, one made for it where there is none, and answers it and
+    /// where it ends.
+    pub fn resume(&mut self) -> Result<(Writer, usize), ErrorKind> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        let Some(&n) = self.list.last() else { return Ok((self.extend()?, 0)) };
+        let w = self.dir.open_rw(name(n).as_bytes())?;
+        let size = w.size()?;
+        Ok((w, size))
+    }
+
+    /// The files before the last, to be read, and the number of the one to be made of them.
+    pub fn start_rewrite(&mut self) -> Rewrite with Alloc, Panic {
+        let n = self.next;
+        self.next = n + 1;
+        let from: Buf<u64> = self.list.iter().take(self.list.len() - 1).copied().collect();
+        Rewrite { from, to: n, part: self.part }
+    }
+
+    /// Puts the file that was made in the place of those it was made of, and removes them.
+    pub fn finish_rewrite(&mut self, r: &Rewrite) -> Result<Unit, ErrorKind> with
+        Alloc portable,
+        Fs,
+    {
+        let kept: Buf<u64> = Buf::new();
+        kept.push(r.to);
+        for &n in &self.list { if !r.from.contains(&n) { kept.push(n) } };
+        let before = replace(&mut self.list, kept);
+        if let Err(e) = self.save() {
+            self.list = before;
+            return Err(e)
+        };
+        // One that stays is removed when the server starts next.
+        for n in &r.from {
+            let _ = self.dir.remove(name(*n).as_bytes());
+        };
+        Ok(())
+    }
+
+    /// The bytes that all the files but the last take.
+    pub fn settled(&self) -> usize with Alloc portable, Fs, Panic portable {
+        let size = 0usize;
+        for n in self.list.iter().take(self.list.len() -| 1) {
+            if let Ok(m) = self.dir.metadata(name(*n).as_bytes()) { size += m.len().sat::<usize>() }
+        };
+        size
+    }
+
+    /// Leaves the directory to another server.
+    pub fn close(self) with Alloc portable, Fs {
+        let Files { lock, .. } = self;
+        let _ = lock.close();
+    }
+
+    pub fn dir(&self) -> &Dir {
+        &self.dir
+    }
+
+    /// How many files there are.
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+}
+
+// The number of a file of the log, by its name.
+fn number(file: &[u8]) -> Option<u64> {
+    file.strip_prefix(b"appendonly.")?.strip_suffix(b".aof")?.parse_u64().ok()
+}
+
+/// A rewrite under way: the files read and the one made of them.
+pub struct Rewrite {
+    from: Buf<u64>,
+    to: u64,
+    part: usize,
+}
+
+impl Rewrite {
+    /// Reads the files and writes what they make: how many bytes that takes. Of one that fails
+    /// nothing is left, since what failed it may be that the disk is full.
+    pub fn run(&self, dir: &Dir, seed: u64) -> Result<usize, Unreadable> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        let engine = Engine::new(seed, 0, 0);
+        if let Some(d) = replay(dir, &self.from, &mut engine)? {
+            return Err(Damaged { file: d.file, at: d.at })
+        };
+        write_all(dir, self.to, &engine.db, self.part).map_err(|e| {
+            let _ = dir.remove(name(self.to).as_bytes());
+            Failed(Some(self.to), e)
+        })
+    }
+}
+
+// Writes the commands that make the keys of `db` to the new file `n`.
+fn write_all(dir: &Dir, n: u64, db: &Db, most: usize) -> Result<usize, ErrorKind> with
+    Alloc portable,
+    Fs,
+    Panic portable,
+{
+    let w = dir.create_new(name(n).as_bytes())?;
+    let commands = Reply::new();
+    let piece: Buf<u8> = Buf::new();
+    let size = 0usize;
+    for i in 0..db.len() {
+        if let Some((key, e)) = db.entry_at(i) { put_entry(&mut commands, key, e) };
+        if commands.bytes.len() < most && i + 1 < db.len() { continue };
+        put_piece(&mut piece, &commands.bytes);
+        w.write_all(&piece)?;
+        size += piece.len();
+        piece.clear();
+        commands.bytes.clear()
+    };
+    w.sync()?;
+    w.close()?;
+    Ok(size)
+}
+
+/// The bytes of a piece, more or less, in a file written anew: between two of them other tasks have
+/// their turn.
+pub const PART: usize = 256 << 10;
+
+// The line before a piece's commands: `#`, 16 digits of length, 8 of checksum, both base 16.
+const HEAD: usize = 28;
+
+/// Appends a piece that holds `commands`, which are whole.
+pub fn put_piece(out: &mut Buf<u8>, commands: &[u8]) with Alloc {
+    append_fmt(out, f"#{commands.len():016x} {crc32c(0, commands):08x}\r\n");
+    out.extend_from_slice(commands)
+}
+
+// The commands of the piece at byte `at` of a file of `size` bytes: `None` where it is damaged.
+fn piece(r: &Reader, at: usize, size: usize) -> Result<Option<Buf<u8>>, ErrorKind> with
+    Alloc portable,
+    Fs,
+    Panic portable,
+{
+    let head = [0u8; HEAD];
+    let left = size - at;
+    if left < HEAD { return Ok(None) };
+    r.read_exact_at(&mut head, at)?;
+    let [b'#', len @ ..[16], b' ', sum @ ..[8], b'\r', b'\n'] = &head[..] else { return Ok(None) };
+    let (Ok(len), Ok(sum)) = (len.parse_uint_radix(16), sum.parse_uint_radix(16)) else {
+        return Ok(None)
+    };
+    let len = len.sat::<usize>();
+    if left - HEAD < len { return Ok(None) };
+    let commands: Buf<u8> = Buf::new();
+    r.read_exact_at(commands.extend_zeroed(len), at + HEAD)?;
+    Ok(if u64::from(crc32c(0, &commands)) == sum { Some(commands) } else { None })
+}
+
+// Runs the commands of the files into `engine`, but for a damaged end of the last that has any.
+fn replay(dir: &Dir, files: &[u64], engine: &mut Engine) -> Result<Option<Damage>, Unreadable> with
+    Alloc portable,
+    Fs,
+    Panic portable,
+{
+    let session = Session::new(0);
+    // No time has come while it is read: that a key's did is in the log.
+    let now = replace(&mut engine.db.now, 0);
+    let damage: Option<Damage> = None;
+    for &n in files {
+        let failed = |e: ErrorKind| Failed(Some(n), e);
+        let r = dir.open(name(n).as_bytes()).map_err(failed)?;
+        let size = r.size().map_err(failed)?;
+        if 0 < size && let Some(d) = damage { return Err(Damaged { file: d.file, at: d.at }) };
+        let at = 0usize;
+        while at < size {
+            let Some(commands) = piece(&r, at, size).map_err(failed)? else {
+                damage = Some(Damage { file: n, at, lost: size - at });
+                break
+            };
+            let len = commands.len();
+            if !run(engine, &mut session, commands) { return Err(Strange { file: n, at }) };
+            at += HEAD + len
+        }
+    };
+    engine.db.now = now;
+    Ok(damage)
+}
+
+// Runs the commands of one piece: whether they are whole, and such as this server logs.
+fn run(engine: &mut Engine, session: &mut Session, commands: Buf<u8>) -> Bool with Alloc, Panic {
+    let d = Decoder::holding(Limits::none(), commands);
+    let out = Reply::new();
+    loop {
+        match d.next() {
+            Ok(Some(c)) => if !engine.replay(session, c, &mut out) { return false },
+            Ok(None) => return d.pending() == 0,
+            Err(_) => return false,
+        }
+    }
+}
+
+// The members written in one command: a client library's reader may not take a very long one.
+const TOGETHER: usize = 64;
+
+// The commands that make a key of many members, some of them in each.
+struct Members {
+    name: Str,
+    // How many strings a member is.
+    each: usize,
+    left: usize,
+    // Those still to come in the command begun.
+    here: usize,
+}
+
+impl Members {
+    fn new(name: Str, each: usize, left: usize) -> Members {
+        Members { name, each, left, here: 0 }
+    }
+
+    // Begins the next member, whose strings the caller writes.
+    fn next(&mut self, out: &mut Reply, key: &Key) with Alloc, Panic {
+        if self.here == 0 {
+            self.here = min(TOGETHER, self.left);
+            self.left -= self.here;
+            out.array(self.here * self.each + 2);
+            out.bulk(self.name.as_bytes());
+            out.bulk(key.bytes())
+        };
+        self.here -= 1
+    }
+}
+
+// Writes the commands that make the key as it is.
+fn put_entry(out: &mut Reply, key: &Key, e: &Entry) with Alloc, Panic {
+    match &e.value {
+        Text(b) => out.bulks(&[b"SET", key.bytes(), b.as_slice()]),
+        List(l) => {
+            let m = Members::new("RPUSH", 1, l.len());
+            for x in l.iter() {
+                m.next(out, key);
+                out.bulk(x)
+            }
+        },
+        Fields(h) => {
+            let m = Members::new("HSET", 2, h.len());
+            for (k, v) in h.iter() {
+                m.next(out, key);
+                out.bulk(k.bytes());
+                out.bulk(v)
+            }
+        },
+        db::Members(s) => {
+            let m = Members::new("SADD", 1, s.len());
+            for k in s.iter() {
+                m.next(out, key);
+                out.bulk(k.bytes())
+            }
+        },
+        Sorted(z) => {
+            let m = Members::new("ZADD", 2, z.len());
+            for p in z.range(0, z.len(), false) {
+                m.next(out, key);
+                reply_float(out, p.score);
+                out.bulk(p.member.bytes())
+            }
+        },
+    };
+    if e.until != NEVER {
+        out.array(3);
+        out.bulk(b"PEXPIREAT");
+        out.bulk(key.bytes());
+        out.text(&e.until)
+    }
+}

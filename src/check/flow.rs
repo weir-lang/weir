@@ -1819,6 +1819,9 @@ pub(super) struct NodeFacts {
     /// parameter's `canon` bound lends out of a value of a parameter's type (R-ShapeStable
     /// clause 12), with the note a loss of that shape gives (`Checker::check_fn_call`).
     pub(super) lent_ties: BTreeMap<usize, (Span, String)>,
+    /// Per `Loan` node of an operand that storage may hold after the call, the callee and its
+    /// parameter, as a message names them (`Checker::kept_operands`).
+    pub(super) kept_by: BTreeMap<usize, String>,
 }
 
 impl NodeFacts {
@@ -1835,6 +1838,7 @@ impl NodeFacts {
             shared,
             marks,
             lent_ties,
+            kept_by,
             // Set at the unit's entry, below every pass's nodes.
             inside_names: _,
             out_refs: _,
@@ -1858,6 +1862,7 @@ impl NodeFacts {
         *shared = shared.filter(|&s| s < n0);
         marks.get_mut().retain(|&x, _| x < n0);
         lent_ties.retain(|&v, _| v < n0);
+        kept_by.retain(|&l, _| l < n0);
     }
 
     /// Records a call's tie `note` (`lent_ties`) on each variant node of `shape`.
@@ -1888,6 +1893,7 @@ impl NodeFacts {
             retired_anyway: _,
             unseen,
             lent_ties,
+            kept_by,
         } = self;
         fn rekey<T: Clone>(
             m: &BTreeMap<usize, T>,
@@ -1913,6 +1919,7 @@ impl NodeFacts {
             retired_anyway: BTreeSet::new(),
             // A tie made outside is noted at a loss inside of the shape it took.
             lent_ties: rekey(lent_ties, get),
+            kept_by: rekey(kept_by, get),
             // A write inside retires the payload borrows taken outside (R-ShapeStable).
             variants: both(variants),
             // The enclosing function's names for what its `inside` bounds may name (R-Bound).

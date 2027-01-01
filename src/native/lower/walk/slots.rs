@@ -199,6 +199,8 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         let blocker = (self.clause_self.is_none()).then(|| "its handler".to_string());
         let threadable = blocker.is_none();
         let asks = body.begins_at_next();
+        let works = body.is_worker()
+            && !crate::check::any_expr(body, |e| matches!(&e.kind, ExprKind::Var(v) if v == var));
         self.cx.pars.push(ParVerdict { span, blocker });
         let unw = self.new_local(MirTy::Ptr);
         self.rt(
@@ -210,8 +212,12 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 env,
                 Operand::local(size, MirTy::Int),
                 Operand::local(align, MirTy::Int),
-                // Bit 0: on threads; bit 1: a branch begins at a `slot_next` (rt.c `PAR_ASKS`).
-                Operand::Fixed(IntTy::U8, i128::from(threadable) | i128::from(asks) << 1),
+                // Bit 0: on threads; bit 1: a branch begins at a `slot_next` (rt.c `PAR_ASKS`); bit 2:
+                // each is the same worker of one table (`PAR_WORKS`).
+                Operand::Fixed(
+                    IntTy::U8,
+                    i128::from(threadable) | i128::from(asks) << 1 | i128::from(works) << 2,
+                ),
             ],
         );
         // An abort no branch caught halts (R-Par clause 9), as in the interpreter.

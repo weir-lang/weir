@@ -1,9 +1,30 @@
-//! [`BinaryHeap`], a priority queue in any region: the greatest element by `Ord` (see
-//! `std::cmp`) is read in O(1) and removed in O(log n). `new`, `with_capacity`, `from_iter`,
-//! `push`, `append`, `reserve` and `shrink_to_fit` ask `with Alloc` in the heap's region; `clear`
-//! and `retain` ask `Free` there because they destroy elements. Rust's `peek_mut` guard is
-//! [`BinaryHeap::replace_top`] and [`BinaryHeap::update_top`] here: one call that changes the
-//! top and sifts it once.
+//! `BinaryHeap<T>`, a priority queue: the greatest element is always the next one out. It is
+//! Rust's, and Python's `heapq` with the order turned round. Reading the greatest is O(1), adding
+//! and removing O(log n). For the least first, the next deadline or the shortest path, hold
+//! [`std::cmp::Reverse`] of each. To have all of it in order at once, sort a [`std::buf`]; to take
+//! by key as well, use a [`std::btree::BTreeMap`].
+//!
+//! ```weir
+//! use std::heap::{BinaryHeap};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Stdout {
+//!     let jobs: BinaryHeap<(u8, Str)> = BinaryHeap::new();
+//!     for job in [(1, "tidy"), (9, "alarm"), (5, "report")] { jobs.push(job) };
+//!     while let Some((urgency, what)) = jobs.pop() { println(f"{urgency} {what}") }
+//! }
+//!
+//! //> 9 alarm
+//! //> 5 report
+//! //> 1 tidy
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! `new`, `with_capacity`, `from_iter`, `push`, `append`, `reserve` and `shrink_to_fit` ask `with
+//! Alloc` in the heap's region; `clear` and `retain` ask `Free` there because they destroy
+//! elements. Rust's `peek_mut` guard is [`BinaryHeap::replace_top`] and [`BinaryHeap::update_top`]
+//! here: one call that changes the top and sifts it once.
 
 // A binary max-heap in one `Buf`: element `i`'s children are `2i + 1` and `2i + 2`, and no
 // element orders after its parent. The sifts are `unsafe` code, so this module is listed in
@@ -27,6 +48,27 @@ use raw::{ptr_offset, ptr_read, ptr_write, slice_ptr};
 /// O(1) allocation (the buffer doubles); [`BinaryHeap::pop`] is O(log n);
 /// [`BinaryHeap::from_buf`] heapifies in O(n). Elements that compare `Equal` leave in no
 /// particular order. Dropping the heap destroys its elements.
+///
+/// The least first is a heap of `std::cmp`'s `Reverse`; pairs compare by their first, then by
+/// their second. Jobs by the time they are due:
+///
+/// ```weir
+/// use std::cmp::{Reverse};
+/// use std::heap::{BinaryHeap};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let due: BinaryHeap<Reverse<(Int, Str)>> = BinaryHeap::new();
+///     for job in [(30, "sync"), (10, "ping"), (20, "poll")] { due.push(Reverse(job)) };
+///     while let Some(Reverse((at, what))) = due.pop() { println(f"{at} {what}") }
+/// }
+///
+/// //> 10 ping
+/// //> 20 poll
+/// //> 30 sync
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct BinaryHeap<T> {
     items: Buf<T>,
 }
@@ -275,8 +317,9 @@ impl<T: Ord, r> BinaryHeap<T> in r {
 }
 
 impl<T: Ord + drops {Free}, r> BinaryHeap<T> in r {
-    /// Keeps the elements `keep` accepts and destroys the others (`with Free`), then restores
-    /// the heap: O(n). If `keep` aborts, the heap is restored first.
+    /// Keeps the elements `keep` accepts and destroys the others as it goes (`with Free`), then
+    /// restores the heap: O(n). If `keep` aborts, the elements it had refused are destroyed and
+    /// all others are still in the heap, which is restored first.
     pub fn retain(&mut self, keep: fn(&T) -> Bool) with Free in r {
         self.items.retain(keep) on_abort { heapify(&mut self.items) };
         heapify(&mut self.items);
@@ -289,17 +332,16 @@ impl<T: drops {Free}, r> BinaryHeap<T> in r {
         self.items.clear()
     }
 
-    /// Takes every element out into an iterator by value, in the buffer's order (no particular
-    /// order), leaving the heap empty with its memory. Elements an early `break` leaves are
-    /// destroyed when the iterator is dropped.
+    /// Takes every element out into an iterator by value, in no particular order, leaving the
+    /// heap empty with its memory. Elements an early `break` leaves are destroyed when the
+    /// iterator is dropped.
     pub fn drain(&mut self) -> HeapDrain<T> in r {
-        self.items.reverse();
         HeapDrain { items: &mut self.items }
     }
 }
 
-// The buffer reversed in place, so each pull is a `pop`; the drop block destroys what is left
-// with the heap's region's `Free`.
+// Each pull is a `pop` of the buffer; the drop block destroys what is left with the heap's
+// region's `Free`.
 /// The iterator `BinaryHeap::drain` returns: the elements by value, holding the emptied heap's
 /// loan.
 pub struct HeapDrain<T> {

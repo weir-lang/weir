@@ -1,8 +1,7 @@
 // `std::hash::crc32` and `crc32c` (decision 10511): the polynomial is the one source of truth.
-// Every entry of each of `crc32`'s eight slicing tables (tests/std/hash_crc32c.weir does
-// `crc32c`'s) is reached through the public functions (an
-// eight-byte input holding one byte `n` at position `p`, from a zero register, reads entry
-// `[7 - p][n]` alone) and compared with the bit-at-a-time definition (the byte step a bit at a
+// Every entry of each of `crc32`'s sixteen slicing tables (tests/std/hash_crc32c.weir does
+// `crc32c`'s) is reached through the public functions (a sixteen-byte input holding one byte `n` at
+// position `p`, from a zero register, reads entry `[15 - p][n]` alone) and compared with the bit-at-a-time definition (the byte step a bit at a
 // time, advanced over zero bytes); then the check values
 // (`123456789`), RFC 3720 B.4's CRC-32C vectors, and every split of a longer message folded in
 // two pieces against the bit-at-a-time CRC of the whole.
@@ -24,30 +23,42 @@ fn std_crc(poly: u32, crc: u32, b: &[u8]) -> u32 {
     if poly == CRC32_POLY { crc32(crc, b) } else { crc32c(crc, b) }
 }
 
-// Every table entry of `poly`'s CRC against the definition; the count of entries checked. The
-// entry std reads for `n` at `p` is the register after `n` and `7 - p` zero bytes, from zero:
-// the bit-at-a-time byte step of `n`, then `7 - p` byte steps of a zero, each a shift by eight
-// and the byte step of the low byte.
-fn tables(poly: u32) -> usize with Panic, Alloc {
+// The entries of the tables read for the bytes at `lo` to `hi - 1` of `poly`'s CRC against the
+// definition; the count of them. Half of the sixteen fit the interpreter's step budget. The
+// entry std reads for `n` at `p` is the register after `n` and `15 - p` zero bytes, from zero: the
+// bit-at-a-time byte step of `n`, then a byte step of a zero for each, a shift by eight and the
+// byte step of the low byte.
+fn tables(poly: u32, lo: usize, hi: usize) -> usize with Panic, Alloc {
     let byte = [0u32; 256];
     for n in 0..256 { byte[n] = bitwise(poly, n.wrap::<u32>(), b"\x00") };
+    let reg = byte;
     let checked: usize = 0;
-    for p in 0..8 {
+    for p in (0..16).iter().rev() {
         for n in 0..256usize {
-            let b = [0u8; 8];
-            b[p] = n.wrap::<u8>();
-            let want = byte[n];
-            for _k in 0..7 - p { want = (want >> 8) ^ byte[(want & 255).wrap::<usize>()] };
-            // From a zero register: `crc` is the register's complement.
-            assert_eq(std_crc(poly, 0xFFFFFFFF, &b), !want);
-            checked += 1;
+            if lo <= p < hi {
+                let b = [0u8; 16];
+                b[p] = n.wrap::<u8>();
+                // From a zero register: `crc` is the register's complement.
+                assert_eq(std_crc(poly, 0xFFFFFFFF, &b), !reg[n]);
+                checked += 1
+            };
+            reg[n] = (reg[n] >> 8) ^ byte[(reg[n] & 255).wrap::<usize>()]
         }
     }
     checked
 }
 
-fn main() -> usize with Panic, Alloc {
-    let n = tables(CRC32_POLY);
+#[test]
+fn entries_of_the_first_eight_bytes() with Panic, Alloc {
+    assert_eq(tables(CRC32_POLY, 0, 8), 2048)
+}
+
+#[test]
+fn entries_of_the_last_eight_bytes() with Panic, Alloc {
+    assert_eq(tables(CRC32_POLY, 8, 16), 2048)
+}
+
+fn main() with Panic, Alloc {
     assert_eq(crc32(0, b"123456789"), 0xCBF43926);
     assert_eq(crc32c(0, b"123456789"), 0xE3069283);
     assert_eq(crc32(0, b""), 0);
@@ -64,7 +75,8 @@ fn main() -> usize with Panic, Alloc {
     assert_eq(crc32c(0, &[0xFFu8; 32]), 0x62A8AB43);
     assert_eq(crc32c(0, &up), 0x46DD794E);
     assert_eq(crc32c(0, &down), 0x113FDB5C);
-    // Folded in two pieces at every split, over both paths and their boundary.
+    // Folded in two pieces at every split: every length to 41, so sixteen bytes at a time, eight and
+    // one, and each boundary between them.
     let m = [0u8; 41];
     let x: u32 = 12345;
     for i in 0..41 {
@@ -77,8 +89,7 @@ fn main() -> usize with Panic, Alloc {
         assert_eq(crc32(crc32(0, &m[..k]), &m[k..]), whole);
         assert_eq(crc32c(crc32c(0, &m[..k]), &m[k..]), whole_c);
     }
-    n
 }
 
-//> outcome: value 2048
+//> outcome: value ()
 //> trace:

@@ -30,17 +30,17 @@ syn region  weirString      start=+"+ skip=+\\\\\|\\"+ end=+"+ contains=@Spell
 " escapes, each hole's expression as code (nested braces balanced). The escapes are defined after
 " the hole so they win where both start, and `\u{…}` opens no hole.
 syn region  weirInterp      start=+\<f"+ skip=+\\\\\|\\"+ end=+"+ oneline contains=weirInterpHole,weirInterpBrace,weirInterpEscape,@Spell
-syn region  weirInterpHole  matchgroup=weirInterpDelim start=+{+ end=+}+ contained oneline contains=TOP,weirInterpNest,weirInterpSpec
-syn region  weirInterpNest  start=+{+ end=+}+ contained transparent oneline contains=TOP,weirInterpNest
+syn region  weirInterpHole  matchgroup=weirInterpDelim start=+{+ end=+}+ contained oneline contains=TOP
+syn region  weirInterpNest  start=+{+ end=+}+ contained containedin=weirInterpHole,weirInterpNest transparent oneline contains=TOP
 " A hole's format specification (surface.md §2): a `:` that is not `::`, then to the hole's `}`.
-syn match   weirInterpSpec  contained +:\@<!:\%([^:{}"][^{}"]*\)\=\ze}+
+syn match   weirInterpSpec  contained containedin=weirInterpHole +:\@<!:\%([^:{}"][^{}"]*\)\=\ze}+
 syn match   weirInterpBrace contained "{{\|}}"
 syn match   weirInterpEscape contained "\\u{\x\+}\|\\."
 syn match   weirNumber      "\<\d[0-9_]*\%(\.\d[0-9_]*\)\=\%([eE][+-]\=\d[0-9_]*\)\=\%(u8\|u16\|u32\|u64\|usize\|i8\|i16\|i32\|i64\|isize\|f32\|f64\)\=\>"
 syn match   weirNumber      "\<0\%(x[0-9A-Fa-f_]\+\|o[0-7_]\+\|b[01_]\+\)\%(u8\|u16\|u32\|u64\|usize\|i8\|i16\|i32\|i64\|isize\)\=\>"
 syn match   weirByte        "\<b'\%([^\\']\|\\[nrt0\\'\"]\|\\x\x\x\)'"
-" A byte string `b"…"` (surface.md §2): one line, the byte escapes skipped so `\"` stays inside.
-syn region  weirByteString  start=+\<b"+ skip=+\\\\\|\\"+ end=+"+ oneline
+" A byte string `b"…"` (surface.md §2) may span lines too; the escapes are skipped so `\"` stays inside.
+syn region  weirByteString  start=+\<b"+ skip=+\\\\\|\\"+ end=+"+
 syn keyword weirBoolean     true false
 syn match   weirLabel       "'\h\w*"
 " After `weirLabel`, so `'a'` is a character, not the label `'a` (the later match wins).
@@ -72,7 +72,7 @@ let s:builtins = [
       \ 'op_removeat', 'op_renameat', 'op_size', 'op_list', 'op_getrandom', 'op_sync', 'op_realtime',
       \ 'op_statat', 'op_fstat', 'op_readlinkat', 'op_symlinkat', 'op_shutdown', 'op_sockname', 'op_park_timeout',
       \ 'op_linkat', 'op_set_size', 'op_lock', 'op_bind', 'op_send_to', 'op_recv_from',
-      \ 'op_set_option', 'op_get_option', 'op_resolve', 'op_spawn', 'op_child_pipe', 'op_kill', 'op_search_path', 'op_find_program',
+      \ 'op_set_option', 'op_get_option', 'op_resolve', 'op_spawn', 'op_child_pipe', 'op_kill', 'op_search_path', 'op_find_program', 'op_signals',
       \ 'bytes_len', 'byte_at', 'byte_set', 'byte_get', 'byte_put', 'slice', 'slice_mut',
       \ 'str_len', 'str_byte', 'str_bytes', 'put_str', 'put_bytes', 'copy_bytes', 'load_be', 'load_le', 'store_be', 'store_le',
       \ 'str_load_be', 'str_load_le', 'bytes_align_offset', 'map_bytes',
@@ -117,7 +117,7 @@ syn keyword weirBuiltinType char i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f
 syn keyword weirConstant    Some None Ok Err Relaxed Acquire Release AcqRel SeqCst
 syn keyword weirBuiltin     alloc_raw resize_raw realloc_raw ptr_offset ptr_align_offset ptr_tag ptr_tag_of ptr_null ptr_is_null ptr_from_addr ptr_addr ptr_cast fn_addr ptr_read ptr_write ptr_ref ptr_mut ptr_slice ptr_slice_mut slice_ptr ptr_copy ptr_move free_raw destroy_raw bytes_storage mem_ptr mem_into_ptr mem_from_ptr layout_of layout_array layout_new char_from_u32_unchecked size_of align_of
 
-syn match   weirOperator    "[-+*]%\|->\|=>\|[=<>]=\|[<>!&*|^+=-]"
+syn match   weirOperator    "\.\.=\=\|??\|[-+*]%\|->\|=>\|[=<>]=\|[<>!&*|^+=-]"
 
 hi def link weirTodo        Todo
 hi def link weirRule        Special

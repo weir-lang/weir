@@ -1,0 +1,393 @@
+// Lua's library: the basic functions, and which function does what for the others. Those of
+// `string` are in strings.weir, those of `table` in lists.weir, those of `math` in maths.weir.
+//
+// A function of the library is given its arguments in the registers after its own, and leaves its
+// results from its own on. In between it works on Weir's values, so it holds an object only by its
+// row: one that calls back keeps what it still needs on the stack or in `Vm::pins`.
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{append_fmt, print};
+use std::time::{WallClock};
+use args::{Args};
+use clock;
+use code::{OPEN, Proto};
+use input;
+use lists;
+use maths;
+use native::{NATIVES, Native};
+use number::{put_number};
+use strings;
+use table::{Table};
+use value::{StrId, Value};
+use vm::{Catches, Runs, Vm};
+
+// How many errors of its own an error's handler is given.
+const MAX_HANDLED: usize = 200;
+
+// Puts the library's functions where Lua programs look for them.
+pub fn install(vm: &mut Vm) with Alloc, Panic {
+    let globals = vm.globals;
+    vm.heap.set_name(globals, b"_G", Value::Table(globals));
+    let version = vm.heap.string(b"Lua 5.4");
+    vm.heap.set_name(globals, b"_VERSION", String(version));
+    for e in &NATIVES {
+        if e.library == "" { continue };
+        let key = vm.heap.string(e.library.as_bytes());
+        let t = match vm.heap.table(globals).get_str(key) {
+            Value::Table(t) => t,
+            _ => {
+                let t = if e.library == "string" {
+                    vm.strings
+                } else {
+                    vm.heap.add_table(Table::new())
+                };
+                vm.heap.set(globals, String(key), Value::Table(t));
+                t
+            },
+        };
+        vm.heap.set_name(t, e.name.as_bytes(), Library(e.native))
+    };
+    // `s:upper()` looks in the table of the string functions, which is its own metatable.
+    let strings = vm.strings;
+    vm.heap.set_name(strings, b"__index", Value::Table(strings));
+    maths::install(vm)
+}
+
+// Runs a function of the library: how many results it left from `at` on.
+pub fn call_native(
+    vm: &mut Vm,
+    protos: &[Proto],
+    native: Native,
+    at: usize,
+    count: usize,
+) -> usize with Runs {
+    let a = Args { at, count, native };
+    match native {
+        Print => print_line(vm, protos, a),
+        Type => {
+            let name = a.any(vm, protos, 1).type_name();
+            let s = vm.heap.string(name.as_bytes());
+            a.give(vm, String(s))
+        },
+        ToString => {
+            let v = a.any(vm, protos, 1);
+            let s = tostring(vm, protos, v);
+            a.give(vm, String(s))
+        },
+        ToNumber => tonumber(vm, protos, a),
+        Next => {
+            let t = a.table(vm, protos, 1);
+            let key = vm.heap.key(a.get(vm, 2));
+            match vm.heap.table(t).next(key) {
+                Ok(Some((k, v))) => {
+                    vm.stack[at] = k;
+                    vm.stack[at + 1] = v;
+                    2
+                },
+                Ok(None) => a.give(vm, Nil),
+                Err(()) => vm.fail(protos, b"invalid key to 'next'"),
+            }
+        },
+        Pairs => {
+            let t = a.any(vm, protos, 1);
+            let h = vm.metamethod_named(t, b"__pairs");
+            if !(h is Nil) {
+                vm.stack[at] = h;
+                vm.call(protos, at, 1, 3);
+                return 3
+            };
+            if !(t is Value::Table(_)) { a.expected(vm, protos, 1, "table") };
+            vm.stack[at] = Library(Next);
+            vm.stack[at + 2] = Nil;
+            3
+        },
+        IPairs => {
+            a.any(vm, protos, 1);
+            vm.stack[at] = Library(IPairsNext);
+            vm.stack[at + 2] = Integer(0);
+            3
+        },
+        IPairsNext => {
+            let i = a.integer(vm, protos, 2) +% 1;
+            let t = a.get(vm, 1);
+            let v = vm.index(protos, t, Integer(i));
+            if v is Nil { return a.give(vm, Nil) };
+            vm.stack[at] = Integer(i);
+            vm.stack[at + 1] = v;
+            2
+        },
+        RawGet => {
+            let t = a.table(vm, protos, 1);
+            let key = vm.heap.key(a.any(vm, protos, 2));
+            let v = vm.heap.table(t).get(key);
+            a.give(vm, v)
+        },
+        RawSet => {
+            let t = a.table(vm, protos, 1);
+            let key = a.any(vm, protos, 2);
+            let v = a.any(vm, protos, 3);
+            match key {
+                Nil => vm.fail(protos, b"table index is nil"),
+                Float(x) if x.is_nan() => vm.fail(protos, b"table index is NaN"),
+                _ => {},
+            };
+            vm.heap.set(t, key, v);
+            a.give(vm, Value::Table(t))
+        },
+        RawEqual => {
+            let (x, y) = (a.any(vm, protos, 1), a.any(vm, protos, 2));
+            let same = vm.heap.equal(x, y);
+            a.give(vm, Boolean(same))
+        },
+        RawLen => {
+            let n = match a.any(vm, protos, 1) {
+                Value::Table(t) => vm.heap.table(t).list.len(),
+                String(s) => vm.heap.bytes(s).len(),
+                _ => a.expected(vm, protos, 1, "table or string"),
+            };
+            a.give(vm, Integer(n.wrap()))
+        },
+        SetMetatable => {
+            let t = a.table(vm, protos, 1);
+            let meta = match a.get(vm, 2) {
+                Nil if 2 <= count => None,
+                Value::Table(m) => Some(m),
+                _ => a.expected(vm, protos, 2, "nil or table"),
+            };
+            if !(vm.metamethod_named(Value::Table(t), b"__metatable") is Nil) {
+                vm.fail(protos, b"cannot change a protected metatable")
+            };
+            vm.heap.table_mut(t).meta = meta;
+            a.give(vm, Value::Table(t))
+        },
+        GetMetatable => {
+            let v = a.any(vm, protos, 1);
+            let shown = vm.metamethod_named(v, b"__metatable");
+            let meta = match vm.metatable(v) {
+                Some(m) if shown is Nil => Value::Table(m),
+                _ => shown,
+            };
+            a.give(vm, meta)
+        },
+        Assert => {
+            if a.any(vm, protos, 1).truthy() {
+                // All of its arguments, one register down.
+                vm.stack.as_mut_slice().copy_within(at + 1, at + 1 + count, at);
+                return count
+            };
+            if 2 <= count { throw(a.get(vm, 2)) };
+            vm.fail(protos, b"assertion failed!")
+        },
+        Error => {
+            let v = a.get(vm, 1);
+            let level = a.integer_or(vm, protos, 2, 1);
+            if let String(s) = v && 0 < level {
+                let out: Buf<u8> = Buf::new();
+                vm.put_place(protos, level.wrap(), &mut out);
+                out.extend_from_slice(vm.heap.bytes(s));
+                v = String(vm.heap.string_from(out))
+            };
+            throw(v)
+        },
+        PCall => {
+            a.any(vm, protos, 1);
+            protected(vm, protos, at + 1, count - 1, None)
+        },
+        XPCall => {
+            let handler = a.get(vm, 2);
+            if !(handler is Closure(_) | Library(_)) { a.expected(vm, protos, 2, "function") };
+            let f = a.get(vm, 1);
+            // The function takes the handler's place, before its arguments.
+            vm.pins.push(handler);
+            vm.stack[at + 2] = f;
+            let n = protected(vm, protos, at + 2, count - 2, Some(handler));
+            vm.pins.pop();
+            vm.stack.as_mut_slice().copy_within(at + 1, at + 1 + n, at);
+            n
+        },
+        Select => {
+            if let String(s) = a.get(vm, 1) && vm.heap.bytes(s) == b"#" {
+                return a.give(vm, Integer((count - 1).wrap()))
+            };
+            let n = a.integer(vm, protos, 1);
+            let skip = if n < 0 { count.wrap::<i64>() +% n } else { n };
+            if skip < 1 { a.fail(vm, protos, 1, b"index out of range") };
+            let skip = skip.wrap::<usize>();
+            if count <= skip { return 0 };
+            vm.stack.as_mut_slice().copy_within(at + 1 + skip, at + 1 + count, at);
+            count - skip
+        },
+        CollectGarbage => {
+            let what = if count == 0 {
+                vm.heap.string(b"collect")
+            } else {
+                a.string(vm, protos, 1)
+            };
+            match vm.heap.bytes(what) {
+                b"collect" => {
+                    vm.collect();
+                    a.give(vm, Integer(0))
+                },
+                b"count" => {
+                    let used = vm.heap.used.nearest::<f64>() / 1024.0;
+                    a.give(vm, Float(used))
+                },
+                // How and when it collects is this heap's own affair.
+                _ => a.give(vm, Integer(0)),
+            }
+        },
+        Len
+        | Sub
+        | Upper
+        | Lower
+        | Rep
+        | Reverse
+        | Byte
+        | Char
+        | Format
+        | Find
+        | Match
+        | GMatch
+        | GMatchNext
+        | GSub => { strings::call(vm, protos, a) },
+        Insert | Remove | Join | Unpack | Pack | Sort | MoveItems => lists::call(vm, protos, a),
+        Write => {
+            for i in 1..=count {
+                // Alone of all, it writes a float that is an integer without its `.0`.
+                if let Float(x) = a.get(vm, i) && let Some(n) = i64::try_from(x) && x.abs() < 1e14 {
+                    print(&n);
+                    continue
+                };
+                let s = a.string(vm, protos, i);
+                Stdout.write_bytes(vm.heap.bytes(s))
+            };
+            0
+        },
+        Read => input::read(vm, protos, a),
+        Clock => {
+            let since = WallClock.now() -% vm.started;
+            a.give(vm, Float(since.nearest::<f64>() / 1e9))
+        },
+        Time => clock::time(vm, protos, a),
+        _ => maths::call(vm, protos, a),
+    }
+}
+
+// Calls what is in `at` and puts whether it returned before its results or its error, for
+// `pcall`; the error goes through `handler` if there is one.
+fn protected(
+    vm: &mut Vm,
+    protos: &[Proto],
+    at: usize,
+    count: usize,
+    handler: Option<Value>,
+) -> usize with Catches {
+    let mark = vm.mark();
+    match catch(|| vm.call(protos, at, count, OPEN)) {
+        Ok(n) => {
+            vm.stack[at - 1] = Boolean(true);
+            n + 1
+        },
+        Err(e) => {
+            vm.unwind(mark);
+            vm.stack[at - 1] = Boolean(false);
+            vm.stack[at] = e;
+            if let Some(h) = handler {
+                vm.top = at + 1;
+                let told = handled(vm, protos, h, e);
+                vm.stack[at] = told
+            };
+            2
+        },
+    }
+}
+
+// What the handler `h` makes of the error `e`. An error of its own is given to it in turn, a number of
+// times.
+fn handled(vm: &mut Vm, protos: &[Proto], h: Value, e: Value) -> Value with Catches {
+    let mark = vm.mark();
+    for _ in 0..MAX_HANDLED {
+        match catch(|| vm.call_with(protos, h, &[e])) {
+            Ok(v) => return v,
+            Err(next) => {
+                vm.unwind(mark);
+                e = next
+            },
+        }
+    };
+    String(vm.heap.string(b"error in error handling"))
+}
+
+fn print_line(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Runs {
+    let line: Buf<u8> = Buf::new();
+    for i in 1..=a.count {
+        if 1 < i { line.push(b'\t') };
+        put_value(vm, protos, a.get(vm, i), &mut line)
+    };
+    line.push(b'\n');
+    Stdout.write_bytes(&line);
+    0
+}
+
+// The text of `v`, as `tostring` answers it.
+pub fn put_value(vm: &mut Vm, protos: &[Proto], v: Value, out: &mut Buf<u8>) with Runs {
+    match v {
+        String(s) => return out.extend_from_slice(vm.heap.bytes(s)),
+        Integer(_) | Float(_) => return put_number(out, v),
+        Nil => return out.extend_from_slice(b"nil"),
+        Boolean(b) => return append_fmt(out, &b),
+        _ => {},
+    };
+    let h = vm.metamethod_named(v, b"__tostring");
+    if !(h is Nil) {
+        let String(s) = vm.call_with(protos, h, &[v]) else {
+            vm.fail(protos, b"'__tostring' must return a string")
+        };
+        return out.extend_from_slice(vm.heap.bytes(s))
+    };
+    if let String(s) = vm.metamethod_named(v, b"__name") {
+        out.extend_from_slice(vm.heap.bytes(s))
+    } else {
+        append_fmt(out, v.type_name())
+    };
+    // Lua prints an address; an object here has a number.
+    let (kind, row) = match v {
+        Value::Table(t) => (1, t.0),
+        Closure(c) => (2, c.0),
+        Library(n) => return append_fmt(out, f": builtin: {n.name()}"),
+        _ => return,
+    };
+    append_fmt(out, f": 0x{kind:x}{row:08x}")
+}
+
+pub fn tostring(vm: &mut Vm, protos: &[Proto], v: Value) -> StrId with Runs {
+    if let String(s) = v { return s };
+    let out: Buf<u8> = Buf::new();
+    put_value(vm, protos, v, &mut out);
+    vm.heap.string_from(out)
+}
+
+fn tonumber(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Alloc, Panic, Throw<Value> {
+    if a.get(vm, 2) is Nil {
+        let v = a.any(vm, protos, 1);
+        let v = vm.to_number(v) ?? Nil;
+        return a.give(vm, v)
+    };
+    let String(s) = a.get(vm, 1) else { a.expected(vm, protos, 1, "string") };
+    let base = a.integer(vm, protos, 2);
+    if !(base in 2..=36) { a.fail(vm, protos, 2, b"base out of range") };
+    let (negative, digits) = match vm.heap.bytes(s).trim() {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        digits => (false, digits),
+    };
+    let v = if digits is [b'+', ..] {
+        Nil
+    } else if let Ok(n) = digits.parse_uint_radix(base.wrap()) {
+        let n = n.wrap::<i64>();
+        Integer(if negative { 0 -% n } else { n })
+    } else {
+        Nil
+    };
+    a.give(vm, v)
+}

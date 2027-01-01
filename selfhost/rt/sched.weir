@@ -12,16 +12,17 @@ use std::iter::{Iterator};
 use std::num::{};
 use rt::block::{block_giving, block_on, deadlock, device_turn, is_woken, may_be_chosen, pump_idle, pump_locked};
 use rt::block::{gives_way, is_turn_due, turn_beside};
+use rt::crew::{arrive};
 use rt::due::{keep_no_more, keep_on, note, take, tell};
 use rt::flight::{How, complete, each_loopback, each_timed, is_all_simulated, is_cancelled, is_faultable};
-use rt::flight::{list, reap_listed, submit_loose, take_loopback, until_of, wake_reapers};
+use rt::flight::{list, reap_listed, submit_loose, nth_until, take_loopback, wake_reapers};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::group::{};
-use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, SEND, TIMEOUT, WRITE_AT, Working, is_timer};
+use rt::host::{Host, PARK_TIMEOUT, POLL, READ_AT, RECV, RECV_FROM, SEND, SEND_TO, TIMEOUT, WRITE_AT, Working, is_timer};
 use rt::label::{is_killed, label_in, label_of, label_out};
 use rt::park::{cancel_named, group_of, plain, was_cancelled};
 use rt::shard::{AWAKE, Duty, OPEN, any, choose_self, look, free_slot, my_shard, naps, next, notify, notify_quiet, quiet};
-use rt::shard::{ready, ready_on, shards, take_held, tell_progress};
+use rt::shard::{ready, ready_next, ready_on, shards, take_held, tell_progress};
 use rt::slots::{Answer, CHUNKS, Completion, DONE, EMPTY, Frame, GROUP, INFLIGHT, JOINED, JOINING, MAPPED};
 use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Serial, Shard, Slot, Store, TABLE, TURN, Table};
 use rt::slots::{Ticket, alloc, chunk_bytes, free, members, mine, named, pend_at, shared, slot, table};
@@ -123,7 +124,7 @@ export "C" fn weir_rt_slot_push_ready(t: usize, k: usize) with Working {
     {
         return
     };
-    ready_on(t, me, k, 0)
+    if k.get().state == 0 { ready_on(t, me, k, 0) } else { ready_next(t, me, k) }
 }
 
 // What `slot_next` answers: none ready and none running; one, in hand; none ready while some run,
@@ -140,6 +141,7 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
     let s = me.get();
     if s.hand.load(Relaxed) != 0 { halt("`slot_next` with a continuation in hand") };
     s.none_inflight = -1;
+    if !mine().crew.is_none() { arrive(t, s) };
     let k = find(me);
     if k.is_none() { return found_none(t, me) };
     // As one that reaped last, before it looked for work.
@@ -904,7 +906,11 @@ export "C" fn weir_rt_slot_short_at(t: usize, n: i64, draw: i64) -> i64 with Wor
 export "C" fn weir_rt_slot_bytes_at(t: usize, n: i64) -> i64 with Futex, Host {
     of_loopback(t, n, |s| {
         let op = s.get().pend.op;
-        if !is_faultable(op) || op is READ_AT | WRITE_AT { return -1 };
+        // A datagram goes whole, and a world misplaces it instead (`weir_rt_slot_short_at`).
+        if op == SEND_TO { return -2 };
+        // Nothing but what a world held back is there.
+        if op is RECV_FROM | POLL && sim_only_held(pend_at(s)) { return -3 };
+        if !is_faultable(op) || op is READ_AT | WRITE_AT | RECV_FROM { return -1 };
         let full = if op is RECV | SEND { sim_full(pend_at(s)) } else { 0 };
         if full < 0 { 0 } else { full }
     })
@@ -924,14 +930,10 @@ export "C" fn weir_rt_slot_timed(t: usize) -> i64 with Futex {
 
 // The deadline of the `n`th of those, as its op was given it.
 export "C" fn weir_rt_slot_until_at(t: usize, n: i64) -> i64 with Futex {
-    let until = i64::MAX;
     enter();
-    each_timed(table(t), |i, p| {
-        if i == n { until = until_of(p) };
-        i < n
-    });
+    let until = nth_until(table(t), n);
     leave();
-    until
+    until ?? i64::MAX
 }
 
 // Ends it with error `e`, having moved nothing.

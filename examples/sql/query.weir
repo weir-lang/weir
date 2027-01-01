@@ -1,0 +1,352 @@
+// Runs a query: the rows of its tables, by groups where it has them, sorted, cut and handed on.
+use bind::{Sum, Total};
+use code::{real};
+use error::{Error, refuse};
+use pager::{Pager, Store};
+use plan::{Access, By, Groups, Query};
+use schema::{Schema};
+use std::buf::{Buf};
+use std::cmp::{Order};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use value::{Row, Value, compare, put_column, put_key};
+use walk::{Walk};
+
+// Who asked a query, and gets its rows as they come.
+pub effect Answer {
+    fn headings(names: &[String]);
+    fn row(row: &Row);
+}
+
+pub fn run(p: &mut Pager, schema: &Schema, q: &Query) with Store, Answer {
+    headings(&q.headings);
+    if q.limit == Some(0) { return };
+    let out = Output::new();
+    let w = Walk::new(q);
+    if let Some(g) = &q.groups {
+        let sums = Sums::new(g);
+        while w.next(p, schema, q) { sums.add(g, &w.rows) };
+        let rows: Buf<Row> = Buf::new();
+        rows.push(Row::new());
+        for i in 0..sums.len() {
+            sums.read(g, i, &mut rows[0]);
+            if let Some(code) = &g.having && !code.holds(&rows) { continue };
+            if !out.add(q, &rows) { break }
+        }
+    } else {
+        while w.next(p, schema, q) { if !out.add(q, &w.rows) { break } }
+    };
+    out.finish(q)
+}
+
+// The rows a query answers, kept only while they are to be sorted.
+struct Output {
+    row: Row,
+    // What `DISTINCT` has met.
+    seen: HashSet<Buf<u8>>,
+    key: Buf<u8>,
+    // How many rows were ready to go out, those that `OFFSET` passes over among them.
+    ready: usize,
+    // Of each row to sort, its key and then its record.
+    bytes: Buf<u8>,
+    sorted: Buf<Sorted>,
+}
+
+struct Sorted: copy {
+    // The first bytes of the key, which decide most comparisons.
+    head: u64,
+    at: usize,
+    record: usize,
+    end: usize,
+}
+
+impl Output {
+    fn new() -> Output with Alloc {
+        Output {
+            row: Row::new(),
+            seen: HashSet::new(),
+            key: Buf::new(),
+            ready: 0,
+            bytes: Buf::new(),
+            sorted: Buf::new(),
+        }
+    }
+
+    // Takes what the query makes of `rows`; `false` once no row more is wanted.
+    fn add(&mut self, q: &Query, rows: &[Row]) -> Bool with Alloc, Answer, Panic, Throw<Error> {
+        self.row.clear();
+        for code in &q.output { self.row.push(&code.value(rows)) };
+        if q.distinct {
+            self.key.clear();
+            for i in 0..self.row.len() { put_key(&mut self.key, &self.row.at(i), false) };
+            if self.seen.contains(&self.key) { return true };
+            self.seen.insert(self.key.clone());
+        };
+        if q.order.is_empty() { return self.send(q) };
+        let at = self.bytes.len();
+        for (by, down) in &q.order {
+            match by {
+                Output(i) => put_key(&mut self.bytes, &self.row.at(*i), *down),
+                Value(code) => put_key(&mut self.bytes, &code.value(rows), *down),
+            }
+        };
+        let record = self.bytes.len();
+        for i in 0..self.row.len() { put_column(&mut self.bytes, &self.row.at(i)) };
+        self.sorted.push(Sorted {
+            head: head(&self.bytes[at..record]),
+            at,
+            record,
+            end: self.bytes.len(),
+        });
+        // Of many rows, only the first few are wanted: the others go once they are as many again.
+        if let Some(limit) = q.limit {
+            let wanted = limit +| q.offset;
+            if wanted < 100_000 && 2 * wanted + 1000 <= self.sorted.len() { self.cut(wanted) }
+        };
+        true
+    }
+
+    // Hands the row on, unless `OFFSET` passes over it.
+    fn send(&mut self, q: &Query) -> Bool with Answer, Panic {
+        self.ready += 1;
+        if q.offset < self.ready { row(&self.row) };
+        let Some(limit) = q.limit else { return true };
+        self.ready < q.offset +| limit
+    }
+
+    // Keeps the first `n` rows of those to sort.
+    fn cut(&mut self, n: usize) with Alloc, Panic {
+        first(&mut self.sorted, &self.bytes, n);
+        let kept: Buf<u8> = Buf::new();
+        for s in &mut self.sorted {
+            let at = kept.len();
+            kept.extend_from_slice(&self.bytes[s.at..s.end]);
+            *s = Sorted { head: s.head, at, record: at + (s.record - s.at), end: kept.len() }
+        };
+        self.bytes = kept
+    }
+
+    fn finish(&mut self, q: &Query) with Alloc, Answer, Panic {
+        sort(&mut self.sorted, &self.bytes);
+        for i in 0..self.sorted.len() {
+            let s = self.sorted[i];
+            if !self.row.load(&self.bytes[s.record..s.end], q.output.len()) || !self.send(q) {
+                return
+            }
+        }
+    }
+}
+
+fn sort(rows: &mut Buf<Sorted>, bytes: &Buf<u8>) with Panic {
+    rows.sort_unstable_by(|a, b| before(bytes, a, b))
+}
+
+// Leaves the first `n` of `rows` alone, in any order.
+fn first(rows: &mut Buf<Sorted>, bytes: &Buf<u8>, n: usize) with Free, Panic {
+    if n < rows.len() {
+        rows.select_nth_unstable_by(n, |a, b| before(bytes, a, b));
+    };
+    rows.truncate(n)
+}
+
+fn head(key: &[u8]) -> u64 with Panic {
+    let first = [0u8; 8];
+    let n = key.len().min(8);
+    first[..n].copy_from_slice(&key[..n]);
+    load_be(&first, 0)
+}
+
+fn before(bytes: &Buf<u8>, a: &Sorted, b: &Sorted) -> Bool with Panic {
+    if a.head != b.head { return a.head < b.head };
+    let (x, y) = (&bytes[a.at..a.record], &bytes[b.at..b.record]);
+    match x.cmp(&y) {
+        Less => true,
+        // Equal rows keep the order they came in.
+        Equal => a.at < b.at,
+        Greater => false,
+    }
+}
+
+// The groups met, each its values of `GROUP BY` and its aggregates so far.
+struct Sums {
+    places: HashMap<Buf<u8>, usize>,
+    values: Buf<Row>,
+    // Those of group 0, then those of group 1, and so on.
+    totals: Buf<Running>,
+    key: Buf<u8>,
+}
+
+struct Running {
+    count: i64,
+    // The sum of the integers while no real is met, and the sum of all as reals, which the
+    // bits lost at each step are kept beside [Neumaier].
+    whole: i64,
+    fits: Bool,
+    exact: Bool,
+    sum: f64,
+    lost: f64,
+    // The least or the greatest so far, one column.
+    best: Row,
+    seen: HashSet<Buf<u8>>,
+}
+
+impl Sums {
+    fn new(g: &Groups) -> Sums with Alloc {
+        let s = Sums {
+            places: HashMap::new(),
+            values: Buf::new(),
+            totals: Buf::new(),
+            key: Buf::new(),
+        };
+        // Without `GROUP BY` all rows are one group, which is there if they are not.
+        if g.by.is_empty() { s.start(g, &Buf::new()) };
+        s
+    }
+
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn start(&mut self, g: &Groups, values: &Buf<Value>) with Alloc {
+        let row = Row::new();
+        for v in values { row.push(v) };
+        self.values.push(row);
+        for _ in &g.sums {
+            self.totals.push(Running {
+                count: 0,
+                whole: 0,
+                fits: true,
+                exact: true,
+                sum: 0.0,
+                lost: 0.0,
+                best: Row::new(),
+                seen: HashSet::new(),
+            })
+        }
+    }
+
+    fn add(&mut self, g: &Groups, rows: &[Row]) with Alloc, Panic, Throw<Error> {
+        let group: usize = 0;
+        if !g.by.is_empty() {
+            self.key.clear();
+            for code in &g.by { put_key(&mut self.key, &code.value(rows), false) };
+            group = match self.places.get(&self.key) {
+                Some(&i) => i,
+                None => {
+                    let i = self.values.len();
+                    self.places.insert(self.key.clone(), i);
+                    let values: Buf<Value> = Buf::new();
+                    for code in &g.by { values.push(code.value(rows)) };
+                    self.start(g, &values);
+                    i
+                },
+            }
+        };
+        let first = group * g.sums.len();
+        for s in &g.sums, i in 0.. { self.totals[first + i].add(s, rows) }
+    }
+
+    // Group `i` as a row: its values, then its aggregates.
+    fn read(&self, g: &Groups, i: usize, row: &mut Row) with Alloc, Panic, Throw<Error> {
+        row.clear();
+        for j in 0..g.by.len() { row.push(&self.values[i].at(j)) };
+        for s in &g.sums, j in 0.. { row.push(&self.totals[i * g.sums.len() + j].read(s)) }
+    }
+}
+
+impl Running {
+    fn add(&mut self, s: &Sum, rows: &[Row]) with Alloc, Panic, Throw<Error> {
+        if s.total is Total::Rows {
+            self.count += 1;
+            return
+        };
+        let v = s.of.value(rows);
+        if v.is_null() { return };
+        if s.distinct {
+            let key: Buf<u8> = Buf::new();
+            put_key(&mut key, &v, false);
+            if !self.seen.insert(key) { return }
+        };
+        self.count += 1;
+        match s.total {
+            Total::Rows | Count => (),
+            Total::Sum | Average => {
+                if let Value::Integer(n) = &v {
+                    match self.whole.checked_add(*n) {
+                        Some(sum) => self.whole = sum,
+                        None => self.fits = false,
+                    }
+                } else {
+                    self.exact = false
+                };
+                let x = real(&v) ?? 0.0;
+                let sum = self.sum + x;
+                self.lost += if x.abs() <= self.sum.abs() {
+                    self.sum - sum + x
+                } else {
+                    x - sum + self.sum
+                };
+                self.sum = sum
+            },
+            Total::Least | Total::Greatest => {
+                let better = if self.best.len() == 0 {
+                    true
+                } else {
+                    match compare(&v, &self.best.at(0)) {
+                        Some(o) => if s.total is Total::Least { o.is_lt() } else { o.is_gt() },
+                        None => false,
+                    }
+                };
+                if better {
+                    self.best.clear();
+                    self.best.push(&v)
+                }
+            },
+        }
+    }
+
+    fn read(&self, s: &Sum) -> Value with Alloc, Throw<Error> {
+        let sum = if self.sum.is_finite() { self.sum + self.lost } else { self.sum };
+        match s.total {
+            Total::Rows | Count => Value::Integer(self.count),
+            _ if self.count == 0 => Null,
+            Total::Sum if self.exact => {
+                if !self.fits { refuse("integer overflow") };
+                Value::Integer(self.whole)
+            },
+            Total::Sum => Value::Real(sum),
+            Average => Value::Real(sum / self.count.nearest::<f64>()),
+            Total::Least | Total::Greatest => self.best.at(0),
+        }
+    }
+}
+
+// The plan of `q`, a line a row.
+pub fn explain(schema: &Schema, q: &Query) with Alloc, Answer, Panic {
+    let line = |text: String| {
+        let r = Row::new();
+        r.push(&Value::Text(text.as_bytes()));
+        row(&r)
+    };
+    for step in &q.steps {
+        let t = &schema.tables[q.tables[step.table]];
+        let how = match &step.access {
+            Scan => String::from_fmt(f"scan {t.name}"),
+            One(_) => String::from_fmt(f"search {t.name} by its key"),
+            Range { .. } => String::from_fmt(f"search {t.name} by a range of its key"),
+            Index { index, equal, low, high } => {
+                let more = if low.is_some() || high.is_some() { " and a range" } else { "" };
+                String::from_fmt(
+                    f"search {t.name} by {t.indexes[*index].name}, {equal.len()} equal{more}",
+                )
+            },
+            Hash { .. } => String::from_fmt(f"search {t.name} by a hash table"),
+        };
+        if step.left { how.push_str(", left") };
+        line(how)
+    };
+    if let Some(g) = &q.groups { line(String::from_fmt(f"group by {g.by.len()}")) };
+    if q.distinct { line(String::from_str("distinct")) };
+    if !q.order.is_empty() { line(String::from_fmt(f"sort by {q.order.len()}")) }
+}

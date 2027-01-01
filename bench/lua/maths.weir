@@ -1,0 +1,148 @@
+// The functions of `math`.
+use args::{Args};
+use code::{Proto};
+use native::{Native};
+use number::{less};
+use value::{Value};
+use vm::{Vm};
+
+pub fn install(vm: &mut Vm) with Alloc, Panic {
+    let name = vm.heap.string(b"math");
+    let globals = vm.globals;
+    let Value::Table(t) = vm.heap.table(globals).get_str(name) else { return };
+    vm.heap.set_name(t, b"pi", Float(f64::PI));
+    vm.heap.set_name(t, b"huge", Float(f64::INFINITY));
+    vm.heap.set_name(t, b"maxinteger", Integer(i64::MAX));
+    vm.heap.set_name(t, b"mininteger", Integer(i64::MIN))
+}
+
+// A float that is an integer as one, as `math.floor` answers.
+fn whole(x: f64) -> Value {
+    match i64::try_from(x) {
+        Some(n) => Integer(n),
+        None => Float(x),
+    }
+}
+
+pub fn call(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Alloc, Panic, Throw<Value> {
+    let v = match a.native {
+        Floor | Ceil => match a.number(vm, protos, 1) {
+            Float(x) => whole(if a.native is Floor { x.floor() } else { x.ceil() }),
+            n => n,
+        },
+        Abs => match a.get(vm, 1) {
+            Integer(n) => Integer(if n < 0 { 0 -% n } else { n }),
+            _ => Float(a.float(vm, protos, 1).abs()),
+        },
+        Max | Min => {
+            a.any(vm, protos, 1);
+            let best = a.number(vm, protos, 1);
+            for i in 2..=a.count {
+                let x = a.number(vm, protos, i);
+                let better = if a.native is Max { less(best, x) } else { less(x, best) };
+                if better is Some(true) { best = x }
+            };
+            best
+        },
+        FMod => match (a.get(vm, 1), a.get(vm, 2)) {
+            (Integer(_), Integer(0)) => a.fail(vm, protos, 2, b"zero"),
+            (Integer(_), Integer(-1)) => Integer(0),
+            (Integer(x), Integer(y)) => Integer(x % y),
+            _ => Float(a.float(vm, protos, 1) % a.float(vm, protos, 2)),
+        },
+        ModF => {
+            let x = a.float(vm, protos, 1);
+            vm.stack[a.at] = whole(x.trunc());
+            vm.stack[a.at + 1] = Float(if x.is_infinite() { 0.0 } else { x - x.trunc() });
+            return 2
+        },
+        ToInteger => match a.any(vm, protos, 1) {
+            v @ (Integer(_) | Float(_) | String(_)) => match vm.to_number(v) {
+                Some(Integer(n)) => Integer(n),
+                Some(Float(x)) => match i64::try_from(x) {
+                    Some(n) => Integer(n),
+                    None => Nil,
+                },
+                _ => Nil,
+            },
+            _ => Nil,
+        },
+        MathType => {
+            let name: &[u8] = match a.any(vm, protos, 1) {
+                Integer(_) => b"integer",
+                Float(_) => b"float",
+                _ => return a.give(vm, Nil),
+            };
+            String(vm.heap.string(name))
+        },
+        Ult => {
+            let x = a.integer(vm, protos, 1).wrap::<u64>();
+            Boolean(x < a.integer(vm, protos, 2).wrap::<u64>())
+        },
+        ATan => {
+            let x = if a.get(vm, 2) is Nil { 1.0 } else { a.float(vm, protos, 2) };
+            Float(a.float(vm, protos, 1).atan2(x))
+        },
+        Log => {
+            let x = a.float(vm, protos, 1);
+            if a.get(vm, 2) is Nil { return a.give(vm, Float(x.ln())) };
+            let base = a.float(vm, protos, 2);
+            Float(
+                if base == 2.0 {
+                    x.log2()
+                } else if base == 10.0 {
+                    x.log10()
+                } else {
+                    x.ln() / base.ln()
+                },
+            )
+        },
+        Random => return random(vm, protos, a),
+        RandomSeed => {
+            let (x, y) = (a.integer_or(vm, protos, 1, 0), a.integer_or(vm, protos, 2, 0));
+            vm.reseed(x ^ y.rotate_left(32));
+            vm.stack[a.at] = Integer(x);
+            vm.stack[a.at + 1] = Integer(y);
+            return 2
+        },
+        native => {
+            let x = a.float(vm, protos, 1);
+            Float(match native {
+                Sqrt => x.sqrt(),
+                Sin => x.sin(),
+                Cos => x.cos(),
+                Tan => x.tan(),
+                ASin => x.asin(),
+                ACos => x.acos(),
+                Deg => x * (180.0 / f64::PI),
+                Rad => x * (f64::PI / 180.0),
+                _ => x.exp(),
+            })
+        },
+    };
+    a.give(vm, v)
+}
+
+fn random(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Alloc, Panic, Throw<Value> {
+    let (low, high) = match a.count {
+        0 => {
+            // 53 bits, the most a float in [0, 1) tells apart.
+            let bits = vm.random.next_u64() >> 11;
+            return a.give(vm, Float(bits.nearest::<f64>() / 9007199254740992.0))
+        },
+        1 => match a.integer(vm, protos, 1) {
+            // All the bits of an integer.
+            0 => return a.give(vm, Integer(vm.random.next_u64().wrap())),
+            n => (1, n),
+        },
+        2 => (a.integer(vm, protos, 1), a.integer(vm, protos, 2)),
+        _ => vm.fail(protos, b"wrong number of arguments"),
+    };
+    let n = vm.random.range_inclusive(low, high) ?? a.fail(
+        vm,
+        protos,
+        a.count,
+        b"interval is empty",
+    );
+    a.give(vm, Integer(n))
+}

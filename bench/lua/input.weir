@@ -1,0 +1,111 @@
+// `io.read`.
+use std::buf::{Buf};
+use std::error::{kinded};
+use args::{Args};
+use code::{Proto};
+use number::{parse};
+use value::{Value};
+use vm::{Vm};
+
+// The longest numeral it reads.
+const MAX_NUMERAL: usize = 200;
+
+pub fn read(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with
+    Alloc,
+    Panic,
+    Stdin,
+    Throw<Value>,
+{
+    if a.count == 0 {
+        let v = line(vm, false);
+        return a.give(vm, v)
+    };
+    // The results take the arguments' places, a register down.
+    for i in 1..=a.count {
+        let v = match a.get(vm, i) {
+            Integer(n) => bytes(vm, n.sat()),
+            String(s) => match vm.heap.bytes(s) {
+                b"n" | b"*n" => numeral(vm),
+                b"l" | b"*l" => line(vm, false),
+                b"L" | b"*L" => line(vm, true),
+                b"a" | b"*a" => rest(vm),
+                _ => a.fail(vm, protos, i, b"invalid format"),
+            },
+            _ => a.fail(vm, protos, i, b"invalid format"),
+        };
+        vm.stack[a.at + i - 1] = v;
+        if v is Nil { return i }
+    };
+    a.count
+}
+
+fn line(vm: &mut Vm, whole: Bool) -> Value with Alloc, Panic, Stdin {
+    let out: Buf<u8> = Buf::new();
+    let some = vm.input.read_line(&mut out, usize::MAX, |b| kinded(Stdin.read(b)));
+    if !(some is Ok(true)) { return Nil };
+    if !whole && out.last() is Some(&b'\n') {
+        out.pop();
+    };
+    String(vm.heap.string_from(out))
+}
+
+fn rest(vm: &mut Vm) -> Value with Alloc, Panic, Stdin {
+    let out: Buf<u8> = Buf::new();
+    while take(vm, usize::MAX, &mut out) {};
+    String(vm.heap.string_from(out))
+}
+
+// `n` bytes, or what there is of them.
+fn bytes(vm: &mut Vm, n: usize) -> Value with Alloc, Panic, Stdin {
+    let out: Buf<u8> = Buf::new();
+    if n == 0 { return if peek(vm) is None { Nil } else { String(vm.heap.string(b"")) } };
+    while out.len() < n && take(vm, n - out.len(), &mut out) {};
+    if out.is_empty() { Nil } else { String(vm.heap.string_from(out)) }
+}
+
+// Appends the next bytes there are, `most` of them; whether there were any.
+fn take(vm: &mut Vm, most: usize, out: &mut Buf<u8>) -> Bool with Alloc, Stdin {
+    let held = match vm.input.fill(|b| kinded(Stdin.read(b))) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let n = if held.len() < most { held.len() } else { most };
+    out.extend_from_slice(&held[..n]);
+    vm.input.consume(n);
+    0 < n
+}
+
+fn peek(vm: &mut Vm) -> Option<u8> with Stdin {
+    match vm.input.fill(|b| kinded(Stdin.read(b))) {
+        Ok(b) => b.first().copied(),
+        Err(_) => None,
+    }
+}
+
+// The longest start of a numeral after spaces: nil where it is none, and what it took is gone.
+fn numeral(vm: &mut Vm) -> Value with Alloc, Panic, Stdin {
+    while peek(vm) is Some(b' ' | b'\t'..=b'\r') { vm.input.consume(1) };
+    let out: Buf<u8> = Buf::new();
+    let one = |set: &[u8]| {
+        let c = peek(vm) ?? return false;
+        if !set.contains(&c) || MAX_NUMERAL <= out.len() { return false };
+        out.push(c);
+        vm.input.consume(1);
+        true
+    };
+    let digits = |hex: Bool| {
+        let n = 0usize;
+        while one(if hex { b"0123456789abcdefABCDEF" } else { b"0123456789" }) { n += 1 };
+        n
+    };
+    one(b"+-");
+    let (count, hex) = (0usize, false);
+    if one(b"0") { if one(b"xX") { hex = true } else { count = 1 } };
+    count += digits(hex);
+    if one(b".") { count += digits(hex) };
+    if 0 < count && one(if hex { b"pP" } else { b"eE" }) {
+        one(b"+-");
+        digits(false);
+    };
+    parse(&out) ?? Nil
+}

@@ -1,0 +1,36 @@
+// surface-only R-spawn-glue-writes-two-borrows-deep ❌ R-Spawn: drop glue writes past the first `&mut` that its value holds (decision 17364)
+//~ ERROR R-Spawn @30
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope};
+
+struct S: forget {
+    v: Int,
+}
+
+struct W {
+    t: &mut S,
+}
+
+struct C: destruct {
+    x: &mut W,
+} drop {
+    self.x.t.v = 1
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let x = S { v: 0 };
+    let w = W { t: &mut x };
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                let y = x.v;
+                event(if y == 0 { "zero" } else { "one" })
+            });
+            yield_now();
+            end(C { x: &mut w })
+        }
+    };
+    x.v
+}
+
+fn end(_c: C) {}

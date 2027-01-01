@@ -23,7 +23,7 @@ use view::Part;
 variants!(Part { 0 => Whole, 1 => Pools, 2 => Lends });
 
 /// The certificates' layout and what their keys hash; bumped when either changes.
-const FORMAT: u32 = 5;
+const FORMAT: u32 = 6;
 const MAGIC: &[u8] = b"weir-certificates\n";
 
 /// The clean checks of an accepted run (`Disk::finish`), by unit.

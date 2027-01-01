@@ -1,0 +1,66 @@
+// `std::json::Reader` over a stream: values with whitespace or nothing between them, its place
+// after each, and reading on after a fault, which still nests at most 128 levels: the levels a
+// fault was under are not counted against the values after it, nor for them.
+use std::buf::{Buf};
+use std::codec::{from_json};
+use std::json::{Json, Reader, from_slice};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_err};
+
+#[test]
+fn values_one_after_another() with Alloc, Panic {
+    let r = Reader::new(b" 1true null\n[1]2\"a\"\"b\"{} ");
+    let seen = String::new();
+    while !r.at_end() { seen.push_fmt(f"{r.value().expect("a value")}@{r.offset()} ") };
+    assert_eq(seen.as_bytes(), b"1@2 true@6 null@11 [1]@15 2@16 \"a\"@19 \"b\"@22 {}@24 ");
+    assert(r.end().is_ok(), "the end");
+    assert(assert_err(r.value()).is_eof(), "past the end")
+}
+
+fn brackets(n: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for _ in 0..n { b.push(b'[') };
+    for _ in 0..n { b.push(b']') };
+    b
+}
+
+#[test]
+fn levels() with Alloc, Panic {
+    let (most, more) = (brackets(128), brackets(129));
+    assert(from_slice(&most[..]).is_ok() && from_json::<Json>(&most[..]).is_ok(), "128 levels");
+    let e = assert_err(from_slice(&more[..]));
+    assert_eq(
+        String::from_fmt(f"{e}").as_bytes(),
+        b"recursion limit exceeded at line 1 column 129",
+    );
+    assert_eq(assert_err(from_json::<Json>(&more[..])).column, 129)
+}
+
+#[test]
+fn a_fault_does_not_lift_the_limit() with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    b.resize(400, b'[');
+    let r = Reader::new(&b[..]);
+    for k in 1..=3usize {
+        let e = assert_err(r.value());
+        assert(!e.is_eof(), "read past the limit");
+        assert_eq(r.offset(), 128 * k)
+    }
+}
+
+#[test]
+fn a_fault_does_not_lower_the_limit() with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    b.resize(100, b'[');
+    b.extend_from_slice(b"nux");
+    b.extend_from_slice(&brackets(128)[..]);
+    let r = Reader::new(&b[..]);
+    assert(r.value().is_err(), "no null");
+    assert_eq(r.offset(), 103);
+    assert(r.value().is_ok(), "128 levels")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

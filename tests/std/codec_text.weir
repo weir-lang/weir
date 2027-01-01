@@ -69,10 +69,10 @@ impl Decode for Raw {
     }
 }
 
-fn say(how: Str, p: &Probe) with Alloc, Stdout {
+fn say(how: Str, p: &Probe) with Alloc, Stdout, Panic {
     let s = String::from_str(how);
     s.push_str(if p.text { ": text " } else { ": copied " });
-    s.push_utf8_lossy(to_json(&p.s).as_bytes());
+    s.push_utf8_lossy(to_json(&p.s).expect("text").as_bytes());
     s.println()
 }
 
@@ -82,14 +82,14 @@ fn say_err(e: &DecodeError) with Alloc, Stdout {
     s.println()
 }
 
-fn say_probe(how: Str, r: Result<Probe, DecodeError>) with Alloc, Stdout {
+fn say_probe(how: Str, r: Result<Probe, DecodeError>) with Alloc, Stdout, Panic {
     match r {
         Ok(p) => say(how, &p),
         Err(e) => say_err(&e),
     }
 }
 
-fn say_probes(how: Str, r: Result<Buf<Probe>, DecodeError>) with Alloc, Stdout {
+fn say_probes(how: Str, r: Result<Buf<Probe>, DecodeError>) with Alloc, Stdout, Panic {
     match r {
         Ok(ps) => for p in &ps { say(how, p) },
         Err(e) => say_err(&e),
@@ -103,14 +103,14 @@ fn tight(r: Result<Tight, DecodeError>) -> Result<Probe, DecodeError> {
     }
 }
 
-fn say_string(r: Result<String, DecodeError>) with Alloc, Stdout {
+fn say_string(r: Result<String, DecodeError>) with Alloc, Stdout, Panic {
     match r {
-        Ok(s) => println(&to_json(&s)),
+        Ok(s) => println(&to_json(&s).expect("text")),
         Err(e) => say_err(&e),
     }
 }
 
-fn main() -> Int with Alloc, Stdout {
+fn main() -> Int with Alloc, Stdout, Panic {
     // JSON: an ASCII text (each string checked by the reader), then a text whose first byte past
     // ASCII is in its second string (the first checked, the rest from the index's view).
     say_probe("json ascii", from_json::<Probe>(b"\"hello\""));
@@ -126,7 +126,7 @@ fn main() -> Int with Alloc, Stdout {
     say_probe("json empty, no room", tight(from_json::<Tight>(b"\"\"")));
     // Past the text's UTF-8 prefix the reader cannot vouch: the string is read and checked.
     say_probes("json past utf-8", from_json::<Buf<Probe>>(b"[\"\xc3\xa9\", \"a\xffb\", \"c\"]"));
-    let bytes = to_json(&ByteBuf { bytes: to_bytes(7u8) });
+    let bytes = to_json(&ByteBuf { bytes: to_bytes(7u8) }).expect("text");
     match from_json::<Raw>(bytes.as_bytes()) {
         Ok(r) => println(&r.text),
         Err(e) => say_err(&e),
@@ -145,7 +145,7 @@ fn main() -> Int with Alloc, Stdout {
     match from_json::<Buf<String>>(
         b"[\"x\", \"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\", \"a\\u00e9\"]",
     ) {
-        Ok(v) => println(&to_json(&v)),
+        Ok(v) => println(&to_json(&v).expect("text")),
         Err(e) => say_err(&e),
     };
     say_string(from_json::<String>(b"\"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\""));

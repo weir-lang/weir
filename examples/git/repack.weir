@@ -1,0 +1,304 @@
+//! Writing a pack: every object of a store in one file, most of them as a delta of one like it, and
+//! its index.
+use delta::{Base};
+use error::{Error, Objects, at};
+use lock::{temporary};
+use object::{Id, Kind, Object, entries, hash};
+use pack::{Pack, Unpacker};
+use std::buf::{Buf};
+use std::compress::{Compressor, Level, Zlib};
+use std::deque::{Deque};
+use std::fs::{Dir};
+use std::hash::{Sha1, crc32, sha1};
+use std::map::{HashMap};
+use std::memfs::{MemFs, root};
+use std::string::{append_fmt};
+use std::test::{assert, assert_eq, assert_ok};
+use std::wire::{put_u32_be, put_u64_be};
+use store::{Store, put_plain};
+
+// The objects before one that a delta of it is tried of, and the deltas from any object to a whole
+// one: git's own bounds.
+const WINDOW: usize = 10;
+const DEPTH: usize = 50;
+
+// An object to write, and what puts it beside those like it.
+struct Item: copy {
+    id: Id,
+    kind: Kind,
+    // The end of the name a tree gives it: versions of one file have it alike.
+    hint: u32,
+    size: usize,
+}
+
+// An object written not long ago: a later one may be a delta of it.
+struct Recent {
+    at: usize,
+    kind: Kind,
+    data: Buf<u8>,
+    base: Base,
+    depth: usize,
+}
+
+// Where an object is in the pack, and the checksum of its bytes there.
+struct Placed: copy {
+    id: Id,
+    at: usize,
+    crc: u32,
+}
+
+/// What `write` made.
+pub struct Written {
+    /// The pack's name, `pack-…`, in `objects/pack`.
+    pub name: Buf<u8>,
+    pub objects: usize,
+    pub deltas: usize,
+}
+
+/// Writes every object of `store` to a new pack in the directory `packs`, compressed as `level` says,
+/// and reads the pack back.
+pub fn write(store: &Store, packs: &Dir, level: Level) -> Result<Written, Error> with
+    Objects,
+    Panic,
+{
+    let items = listed(store)?;
+    let (temporary, file) = temporary(packs, "tmp_pack_")?;
+    let file = file.buffered();
+    let sum = Sha1::new();
+    let head = Buf::from_slice(b"PACK");
+    put_u32_be(&mut head, 2);
+    put_u32_be(&mut head, items.len().wrap::<u32>());
+    sum.update(&head);
+    at(&temporary, file.write_all(&head))?;
+    // Where the next object goes.
+    let end = head.len();
+
+    let compressor = Compressor::new(Zlib, level);
+    let recent: Deque<Recent> = Deque::new();
+    let placed: Buf<Placed> = Buf::new();
+    let deltas = 0usize;
+    for item in &items {
+        let Object { kind, data } = store.read(item.id)?;
+        // The smallest delta, if one is worth it: not half the object's own size, and less the more
+        // there are to undo before it.
+        let best: Option<(usize, usize, Buf<u8>)> = None;
+        // Which of `recent` it is of.
+        let of = 0usize;
+        if 50 <= data.len() {
+            for r in recent.iter(), i in 0.. {
+                if r.kind != kind || DEPTH <= r.depth || r.data.len() / 32 > data.len() {
+                    continue
+                };
+                let (size, depth) = match &best {
+                    Some((_, depth, d)) => (d.len() -| 1, *depth),
+                    None => (data.len() / 2 -| 20, 1),
+                };
+                let most = size * (DEPTH - r.depth) / (DEPTH + 1 - depth);
+                if most <= data.len() -| r.data.len() { continue };
+                let delta: Buf<u8> = Buf::new();
+                if r.base.make(&r.data, &data, &mut delta, most) {
+                    best = Some((r.at, r.depth + 1, delta));
+                    of = i
+                }
+            }
+        };
+        // A base that was of use stays longer.
+        if best.is_some() && let Some(r) = recent.remove(of) { recent.push_front(r) };
+        let bytes: Buf<u8> = Buf::new();
+        let depth = match &best {
+            Some((of, depth, delta)) => {
+                put_head(&mut bytes, 6, delta.len());
+                put_back(&mut bytes, end - *of);
+                compressor.compress(delta, &mut bytes);
+                deltas += 1;
+                *depth
+            },
+            None => {
+                put_head(
+                    &mut bytes,
+                    match kind {
+                        Commit => 1,
+                        Tree => 2,
+                        Blob => 3,
+                        Tag => 4,
+                    },
+                    data.len(),
+                );
+                compressor.compress(&data, &mut bytes);
+                0
+            },
+        };
+        sum.update(&bytes);
+        at(&temporary, file.write_all(&bytes))?;
+        placed.push(Placed { id: item.id, at: end, crc: crc32(0, &bytes) });
+        if recent.len() == WINDOW {
+            recent.pop_back();
+        };
+        let base = Base::new(&data);
+        recent.push_front(Recent { at: end, kind, data, base, depth });
+        end += bytes.len()
+    };
+    let sum = sum.finish();
+    at(&temporary, file.write_all(&sum))?;
+    at(&temporary, file.close())?;
+
+    let in_place = placed.clone();
+    placed.sort_by(|a, b| a.id < b.id);
+    let index = index_of(&placed, &sum);
+    let names: Buf<u8> = Buf::new();
+    for p in &placed { p.id.put(&mut names) };
+    let name: Buf<u8> = Buf::new();
+    append_fmt(&mut name, f"pack-{Id::from_bytes(&sha1(&names)) ?? Id::ZERO}");
+    let (pack, idx) = (name.clone(), name.clone());
+    pack.extend_from_slice(b".pack");
+    idx.extend_from_slice(b".idx");
+    // The index last: a pack is there once its index is.
+    at(&pack, packs.rename(&temporary, &pack))?;
+    at(&idx, packs.write_atomic(&idx, &index))?;
+
+    // Nothing is removed on this word before each object has been read out of the new pack.
+    let (back, unpacker) = (Pack::open(packs, &idx, 0)?, Unpacker::new());
+    for p in &in_place {
+        let same = back.find(p.id) == Some(p.at)
+            && match back.read(p.at, &mut unpacker) {
+                Ok(o) => hash(o.kind, &o.data) == p.id,
+                Err(_) => false,
+            };
+        if !same { return Err(Damaged(pack, "it does not hold what was put in it")) }
+    };
+    Ok(Written { name, objects: items.len(), deltas })
+}
+
+// Every object of `store`, those like each other side by side: by kind, by the end of the name a tree
+// gives it, the largest first, since a delta that takes away is shorter than one that adds.
+fn listed(store: &Store) -> Result<Buf<Item>, Error> with Objects, Panic {
+    let items: Buf<Item> = Buf::new();
+    let hints: HashMap<Id, u32> = HashMap::new();
+    for &id in &store.names()? {
+        let o = store.read(id)?;
+        items.push(Item { id, kind: o.kind, hint: 0, size: o.data.len() });
+        if o.kind != Tree { continue };
+        for e in entries(&o.data) {
+            hints.insert(e.id, hint(e.name));
+        }
+    };
+    for i in &mut items { i.hint = hints.get(&i.id).copied() ?? 0 };
+    items.sort_by(
+        |a, b| (rank(a.kind), a.hint, b.size, a.id) < (rank(b.kind), b.hint, a.size, b.id),
+    );
+    Ok(items)
+}
+
+fn rank(kind: Kind) -> u8 {
+    match kind {
+        Commit => 0,
+        Tag => 1,
+        Tree => 2,
+        Blob => 3,
+    }
+}
+
+// The last bytes of a name, the very last weighing most, as git's `pack_name_hash`.
+fn hint(name: &[u8]) -> u32 {
+    let h: u32 = 0;
+    for &b in name {
+        if !(b is b' ' | b'\t' | b'\n' | b'\r') { h = (h >> 2) +% (u32::from(b) << 24) }
+    };
+    h
+}
+
+// An entry's head: its kind and size, four bits of it and then seven a byte.
+fn put_head(out: &mut Buf<u8>, kind: u8, size: usize) with Alloc {
+    let first = kind << 4 | (size & 15).wrap::<u8>();
+    let rest = size >> 4;
+    while rest != 0 {
+        out.push(first | 0x80);
+        first = (rest & 0x7f).wrap::<u8>();
+        rest >>= 7
+    };
+    out.push(first)
+}
+
+// How far back a delta's base is: seven bits a byte, the highest first, each longer number starting
+// where the shorter ones end.
+fn put_back(out: &mut Buf<u8>, back: usize) with Alloc {
+    let bytes = [0u8; 10];
+    let i: usize = 9;
+    bytes[9] = (back & 0x7f).wrap::<u8>();
+    let rest = back >> 7;
+    while rest != 0 && 0 < i < 10 {
+        rest -%= 1;
+        i -= 1;
+        bytes[i] = 0x80 | (rest & 0x7f).wrap::<u8>();
+        rest >>= 7
+    };
+    if i < 10 { out.extend_from_slice(&bytes[i..]) }
+}
+
+// The index of the objects `placed`, by the order of their names, in a pack whose checksum is `sum`.
+fn index_of(placed: &Buf<Placed>, sum: &[u8; 20]) -> Buf<u8> with Alloc {
+    let b = Buf::from_slice(b"\xfftOc\0\0\0\x02");
+    let counts = [0u32; 256];
+    for p in placed { counts[p.id.first()] +%= 1 };
+    let below: u32 = 0;
+    for n in &counts {
+        below +%= *n;
+        put_u32_be(&mut b, below)
+    };
+    for p in placed { p.id.put(&mut b) };
+    for p in placed { put_u32_be(&mut b, p.crc) };
+    // A place past 31 bits is in a table of its own.
+    let far: Buf<u8> = Buf::new();
+    for p in placed {
+        if p.at < 0x8000_0000 {
+            put_u32_be(&mut b, p.at.wrap::<u32>())
+        } else {
+            put_u32_be(&mut b, 0x8000_0000 | (far.len() / 8).wrap::<u32>());
+            put_u64_be(&mut far, p.at.wrap::<u64>())
+        }
+    };
+    b.extend_from_slice(&far);
+    b.extend_from_slice(sum);
+    let own = sha1(&b);
+    b.extend_from_slice(&own);
+    b
+}
+
+#[test]
+fn an_entrys_numbers_read_back() with Alloc, Panic {
+    // The heads of git's own packs: a blob of 20 bytes; a delta of 5 bytes whose base is 130 before.
+    let b: Buf<u8> = Buf::new();
+    put_head(&mut b, 3, 20);
+    assert_eq(&b[..], b"\xb4\x01");
+    b.clear();
+    put_head(&mut b, 6, 5);
+    put_back(&mut b, 130);
+    assert_eq(&b[..], b"\x65\x80\x02");
+    b.clear();
+    put_back(&mut b, 127);
+    put_back(&mut b, 128);
+    put_back(&mut b, 16511);
+    put_back(&mut b, 16512);
+    assert_eq(&b[..], b"\x7f\x80\x00\xff\x7f\x80\x80\x00")
+}
+
+#[test]
+fn a_store_packed_is_found_in_the_pack() with Alloc, Lock, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.create_dir_all(b"objects/pack").expect("made");
+    let store = assert_ok(Store::open(&dir));
+    let text = Buf::from_slice(b"a line that is in both of the files, long enough for a delta\n");
+    let one = put_plain(&dir, Blob, &text);
+    text.extend_from_slice(b"more\n");
+    let two = put_plain(&dir, Blob, &text);
+    let packs = dir.open_dir(b"objects/pack").expect("a directory");
+    let made = assert_ok(write(&store, &packs, Level::FAST));
+    assert_eq((made.objects, made.deltas), (2, 1));
+    made.name.extend_from_slice(b".idx");
+    let pack = assert_ok(Pack::open(&packs, &made.name, 0));
+    // The larger one is whole and goes first; the other is a delta of it. `write` has read both.
+    assert_eq(pack.find(two), Some(12));
+    assert(pack.find(one).is_some_and(|at| 12 < at), "after it");
+    assert_eq(pack.find(Id::ZERO), None)
+}
