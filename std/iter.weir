@@ -25,6 +25,34 @@
 //! //> outcome: value 255
 //! //> trace:
 //! ```
+//!
+//! A consumer that drops items (`count`, `find`, `last`, `nth`, `min`, `max` and their `_by`
+//! forms) takes items that free no memory: a number, a `Str`, a borrow. An adapter drops what it
+//! passes over by its source's row, and a closure what it is handed by its caller's, so over
+//! items that own memory, the `String`s of a `Buf`'s `into_iter()`, each has another spelling:
+//! `filter(p).next()` for `find(p)`, `skip(n).next()` for `nth(n)`, `map(|x| destroy x).count()`
+//! for `count()`, and `reduce` for the others:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::string::{String, println};
+//!
+//! fn names() -> Buf<String> with Alloc {
+//!     ["cleo", "ada", "bob"].iter().map(|s| String::from_str(*s)).collect()
+//! }
+//!
+//! fn main() with Alloc, Stdout {
+//!     println(&names().into_iter().filter(|s| s.byte_len() == 3).next());
+//!     println(&names().into_iter().reduce(|least, s| if s < *least { *least = s }));
+//!     println(&names().into_iter().reduce(|last, s| { *last = s }));
+//! }
+//!
+//! //> Some(ada)
+//! //> Some(ada)
+//! //> Some(bob)
+//! //> outcome: value ()
+//! //> trace:
+//! ```
 // One pull trait, its adapters and consumers, and range values (roadmap 6.3,
 // docs/research/iterators.md §2.2). `Iterator`'s `Item` is Core W's trailing effect argument,
 // determined by `Self` (decision 4065). Its row is associated (design decision 74): each impl
@@ -47,7 +75,7 @@
 use buf::{Buf};
 use clone::{Clone};
 use cmp::{Eq, Ord, Order, Less, Equal, Greater};
-use fun::{Fn1, Fn2};
+use fun::{Fn0, Fn1, Fn2};
 use tuple::{};
 
 /// A source of items pulled one at a time; `for x in it` loops until `next` returns `None`.
@@ -353,7 +381,8 @@ pub trait Iterator {
     }
 
     // Drops every item, so they are `forget` (G6).
-    /// The number of items left, each pulled and dropped.
+    /// The number of items left, each pulled and dropped. O(n), where an [`ExactSizeIterator`]'s
+    /// `len()` is O(1).
     fn count(&mut self) -> usize with Self::E where Self::Item: forget {
         let n = 0usize;
         loop {
@@ -721,6 +750,47 @@ pub trait Iterator {
         }
     }
 
+    /// Whether the two iterators end together and `same` holds of each two items in step (Rust's
+    /// `eq_by`), pulling no further than the first two it rejects. `zip(other).all(…)` alone is
+    /// also true where one is the start of the other.
+    ///
+    /// Two texts with the same lines, but for the blanks they end in:
+    ///
+    /// ```weir
+    /// fn alike(a: &[u8], b: &[u8]) -> Bool {
+    ///     a.lines().eq_by(b.lines(), |x, y| x.trim_end() == y.trim_end())
+    /// }
+    ///
+    /// fn main() {
+    ///     if alike(b"one \ntwo\n", b"one\ntwo\n") { event("alike") };
+    ///     if !alike(b"one\n", b"one\ntwo\n") { event("one is longer") };
+    /// }
+    ///
+    /// //> outcome: value ()
+    /// //> trace: alike, one is longer
+    /// ```
+    fn eq_by<J: Iterator, F: Fn(Self::Item, J::Item) -> Bool>(
+        &mut self,
+        other: J,
+        same: F,
+    ) -> Bool with Self::E, J::E, F::E where Self::Item: forget, J::Item: forget {
+        let o = other;
+        loop {
+            match self.next() {
+                Some(x) => match o.next() {
+                    Some(y) => { if !same(x, y) { return false } },
+                    None => { return false },
+                },
+                None => {
+                    return match o.next() {
+                        Some(_) => false,
+                        None => true,
+                    }
+                },
+            }
+        }
+    }
+
     /// How the items compare with `other`'s in order, lexicographically (Rust's `cmp`): at the
     /// first unequal pair, its order; else the shorter is `Less`.
     fn cmp<J: Iterator<Item = Self::Item>>(&mut self, other: J) -> Order with
@@ -857,9 +927,10 @@ pub trait DoubleEndedIterator {
 }
 
 /// An iterator that knows how many items are left (Rust's `ExactSizeIterator`): what
-/// `enumerate().rev()` and [`rposition`] need to number items from the back.
+/// `enumerate().rev()` and [`rposition`] need to number items from the back, and
+/// [`collect_exact`] to reserve once.
 pub trait ExactSizeIterator {
-    /// The number of items left. O(1).
+    /// The number of items left, or `usize::MAX` where there are more. O(1).
     fn len(&self) -> usize;
 }
 
@@ -881,6 +952,89 @@ pub fn rposition<I: DoubleEndedIterator + ExactSizeIterator, P: Fn(I::Item) -> B
             None => { return None },
         }
     }
+}
+
+/// The iterator `from_fn` returns: what the closure answers `Some` with.
+pub struct FromFn<F> {
+    f: F,
+}
+
+impl<F: Fn() -> Option<T>, T> Iterator for FromFn<F> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> with F::E {
+        (self.f)()
+    }
+}
+
+/// The values `f` answers `Some` with, `f` called at each pull and its `None` the end (Rust's
+/// `from_fn`): an iterator with no type of its own, its state what `f` captures. `f` may be
+/// called again after its `None`; [`Iterator::fuse`] stops that. `from_fn(|| Some(…))` never
+/// ends (Rust's `repeat_with`). An iterator another function returns is a type with a `next`
+/// instead ([`Iterator`]), since a closure's type has no name.
+///
+/// The requests of a queue taken until it is empty, and the first two printed:
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::iter::{from_fn};
+/// use std::string::{println};
+///
+/// fn main() -> usize with Alloc, Stdout {
+///     let queue: Buf<Str> = Buf::from_slice(&["low", "mid", "high"]);
+///     for job in from_fn(|| queue.pop()).take(2) { println(job) };
+///     queue.len()
+/// }
+///
+/// //> high
+/// //> mid
+/// //> outcome: value 1
+/// //> trace:
+/// ```
+pub fn from_fn<T, F: Fn() -> Option<T>>(f: F) -> FromFn<F> {
+    FromFn { f }
+}
+
+/// The iterator `successors` returns: a first value, then what the closure makes of each.
+pub struct Successors<T, F> {
+    next: Option<T>,
+    f: F,
+}
+
+impl<T: copy, F: Fn(T) -> Option<T>> Iterator for Successors<T, F> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> with F::E {
+        let x = replace(&mut self.next, None)?;
+        self.next = (self.f)(x);
+        Some(x)
+    }
+}
+
+/// `first`'s value, then what `f` makes of each value, until a `None` (Rust's `successors`):
+/// the links of a list or the parents of a node. `f` runs on a value as that value is pulled.
+/// Values are `copy`, an id or a borrow, so `f` takes them by value. Links that lead back to an
+/// earlier value never end.
+///
+/// The parents of node 3, up to the root, in a tree whose nodes hold their parent's place:
+///
+/// ```weir
+/// use std::iter::{successors};
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let parent = [None, Some(0), Some(0), Some(1)];
+///     for n in successors(Some(3), |n| parent.get(n).copied() ?? None) { println(&n) };
+/// }
+///
+/// //> 3
+/// //> 1
+/// //> 0
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn successors<T: copy, F: Fn(T) -> Option<T>>(first: Option<T>, f: F) -> Successors<T, F> {
+    Successors { next: first, f }
 }
 
 /// The iterator `rev` returns: the items from back to front.
@@ -924,6 +1078,12 @@ impl<I: Iterator<Item = &T>, T: Clone> Iterator for Cloned<I> {
     fn next(&mut self) -> Option<T> with I::E, Alloc {
         let x = self.inner.next()?;
         Some(x.clone())
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Cloned<I> {
+    fn len(&self) -> usize {
+        self.inner.len()
     }
 }
 
@@ -1012,11 +1172,10 @@ impl<I: Iterator<Item = A>, A> Iterator for Peekable<I, A> {
     }
 }
 
-// `peek` stores the source's next answer over the `None` in `peeked`: that destroys a value of
-// `Option<Option<A>>` (W-ExplicitDrop wants it written as `replace`), whose glue an inherent
-// method charges its caller at `A`, so the items peeked at are `forget`, as a consumer's are
-// (G6). Pulling a `Peekable` of owned items is `Iterator`'s, so it takes any.
-impl<I: Iterator<Item = A>, A: forget> Peekable<I, A> {
+// `peek` stores the source's next answer over the `None` in `peeked`. Written as an assignment
+// that would destroy an `Option<Option<A>>`, whose glue a method charges its caller at `A`; what
+// `replace` hands back holds no item, and the arm that says so loops.
+impl<I: Iterator<Item = A>, A> Peekable<I, A> {
     /// The next item, left in place for `next` to take, or `None` at the end: pulls the source
     /// at most once however often it is called.
     ///
@@ -1037,7 +1196,10 @@ impl<I: Iterator<Item = A>, A: forget> Peekable<I, A> {
     pub fn peek(&mut self) -> Option<&{self} A> with I::E {
         if let None = &self.peeked {
             let x = self.inner.next();
-            self.peeked = Some(x);
+            match replace(&mut self.peeked, Some(x)) {
+                None => (),
+                Some(_old) => loop {},
+            }
         };
         match &self.peeked {
             Some(Some(x)) => Some(x),
@@ -1221,6 +1383,50 @@ pub fn try_collect<r, I: Iterator<Item = Result<T, E>>, T: drops {Alloc}, E>(
         match it.next() {
             Some(x) => out.push(x?),
             None => { return Ok(out) },
+        }
+    }
+}
+
+// What `collect_exact` takes at first, in bytes: a length read from input, `(0..n).iter()`, is
+// then no larger an allocation than this before the items that fill it have come.
+const FIRST_ROOM: usize = 1 << 20;
+
+// A free function for `rposition`'s reason. `collect` cannot ask for the length itself: a
+// provided method is one body for every iterator, and a required one would be each program's
+// to write.
+/// The items in order in a new buffer in region `r`, as [`Iterator::collect`]'s, its storage
+/// taken once: the iterator knows how many are left ([`ExactSizeIterator`]), where `collect`
+/// grows as they come, moving what it holds at each step. For the `iter()` of a slice, a `Buf`,
+/// a `Deque`, a `HashMap` or a range `a..b` of `Int`, `usize`, `u32` or `u64`, and what `map`,
+/// `copied`, `cloned`, `inspect`, `enumerate`, `zip`, `take`, `skip`, `chain` and `rev` make of
+/// one. Any other iterator, a range `a..=b` or a `filter` among them, is refused (`R-Canon`:
+/// `ExactSizeIterator` is not its): use `collect`.
+///
+/// At most 1 MiB is reserved ahead of the items, and past that the buffer grows, so a length
+/// an input names allocates no more than its items come to.
+///
+/// ```weir
+/// use std::buf::{Buf};
+///
+/// fn main() -> usize with Alloc {
+///     let squares: Buf<Int> = (0..5).iter().map(|x| x *% x).collect_exact();
+///     squares.capacity()
+/// }
+///
+/// //> outcome: value 5
+/// //> trace:
+/// ```
+pub fn collect_exact<r, I: Iterator<Item = A> + ExactSizeIterator, A: drops {Alloc}>(
+    it: &mut I,
+) -> Buf<A> in r with I::E, Alloc in r {
+    let n = it.len();
+    let size = size_of::<A>();
+    let most = if size == 0 { n } else { FIRST_ROOM / size };
+    let out: Buf<A> in r = Buf::with_capacity(if n < most { n } else { most });
+    loop {
+        match it.next() {
+            Some(x) => out.push(x),
+            None => { return out },
         }
     }
 }
@@ -1555,6 +1761,13 @@ impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {
 impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {
     fn len(&self) -> usize {
         self.inner.len().saturating_sub(self.n)
+    }
+}
+
+impl<A: ExactSizeIterator, B: ExactSizeIterator> ExactSizeIterator for Chain<A, B> {
+    fn len(&self) -> usize {
+        let b = self.b.len();
+        if self.first { self.a.len() +| b } else { b }
     }
 }
 
@@ -2140,6 +2353,45 @@ impl<T: Step + copy> Iterator for RangeInclusiveIter<T> {
             if self.end.before(&x) { return None }
         };
         Some(x)
+    }
+}
+
+// Apart from `Step`, for the types ranges are mostly made over alone: every program reads this
+// module, and a method of `Step` would be eleven more bodies.
+/// Integer types whose ranges `a..b` know their length ([`ExactSizeIterator`]).
+pub trait Distance {
+    /// How many steps `end` is above `self`: 0 where it is not, `usize::MAX` where that is more.
+    fn distance(self, end: Self) -> usize;
+}
+
+impl Distance for Int {
+    fn distance(self, end: Int) -> usize {
+        if end <= self { return 0 };
+        usize::try_from(end.wrap::<u64>() -% self.wrap::<u64>()) ?? usize::MAX
+    }
+}
+
+impl Distance for usize {
+    fn distance(self, end: usize) -> usize {
+        end.saturating_sub(self)
+    }
+}
+
+impl Distance for u32 {
+    fn distance(self, end: u32) -> usize {
+        end.saturating_sub(self).wrap::<usize>()
+    }
+}
+
+impl Distance for u64 {
+    fn distance(self, end: u64) -> usize {
+        usize::try_from(end.saturating_sub(self)) ?? usize::MAX
+    }
+}
+
+impl<T: Distance + copy> ExactSizeIterator for RangeIter<T> {
+    fn len(&self) -> usize {
+        self.cur.distance(self.end)
     }
 }
 

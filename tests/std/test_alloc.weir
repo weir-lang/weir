@@ -1,0 +1,67 @@
+// `assert_no_alloc` answers what its closure does, refuses a first allocation and a growth in
+// place, and lets memory be freed. `each_alloc_refused` stops at each allocation in turn, the first
+// refused first, on a fresh value each time, and again on values that own memory.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_no_alloc, each_alloc_refused, expect_panic};
+
+#[test]
+fn a_push_within_capacity_allocates_nothing() with Alloc, Panic {
+    let b: Buf<u8> = Buf::with_capacity(4);
+    let n = assert_no_alloc(|| {
+        for i in 0..4u8 { b.push(i) };
+        b.len()
+    });
+    assert_eq(n, 4)
+}
+
+#[test]
+fn a_growth_is_an_allocation() with Alloc, Panic {
+    let b: Buf<u8> = Buf::with_capacity(4);
+    let m = expect_panic(|| assert_no_alloc(|| b.extend_from_slice(b"12345")));
+    assert_eq(m, "assert_no_alloc failed");
+    assert_eq(b.len(), 0)
+}
+
+#[test]
+fn memory_may_be_freed() with Alloc, Panic {
+    let s = String::from_str("a text on the heap");
+    assert_eq(assert_no_alloc(|| s.byte_len()), 18);
+    assert_no_alloc(|| {
+        let t = replace(&mut s, String::new());
+        destroy t
+    });
+    assert(s.is_empty(), "taken")
+}
+
+fn main() -> usize with Alloc, Panic {
+    let (made, seen) = (0, 0);
+    let refused = each_alloc_refused(
+        || {
+            made += 1;
+            let v: Buf<String> = Buf::new();
+            v.push(String::from_str("kept"));
+            v
+        },
+        |v| {
+            v.push(String::from_str("one"));
+            v.push(String::from_str("two"));
+            v.push(String::from_str("three"));
+            v.push(String::from_str("four"));
+            assert_eq(v.len(), 5)
+        },
+        |v| {
+            // The texts pushed before the refusal are there, and the next push works.
+            assert_eq(v[0].as_bytes(), b"kept");
+            assert(v.len() == seen || v.len() == seen + 1, "one more at each refusal, or none");
+            seen = v.len();
+            v.push(String::from_str("after"));
+            assert_eq(v[seen].as_bytes(), b"after")
+        },
+    );
+    assert_eq(made, refused + 1);
+    assert_eq(each_alloc_refused(|| 0, |n| { *n += 1 }, |_| assert(false, "refused what?")), 0);
+    refused
+}
+//> outcome: value 6
+//> trace:

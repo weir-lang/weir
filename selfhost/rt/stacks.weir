@@ -1,0 +1,114 @@
+// Where the threads run that the runtime starts, with C's library or none: a mapping for each, made and
+// given back here and never by who starts the thread. C's library keeps the stack of a thread that the
+// kernel refused for good (glibc 2.44's `pthread_create`), and a program goes on after one.
+//
+// A mapping is, from its lowest address on: a guard that no access is allowed to, the stack, the stack
+// of the thread's fault handlers, and as many bytes more as who starts the thread asks for.
+use std::raw::{ptr_addr};
+use std::num::{};
+use rt::sys::{At, zero};
+
+extern "C" fn c_mmap(
+    at: usize,
+    n: usize,
+    may: i32,
+    how: i32,
+    fd: i32,
+    from: i64,
+) -> usize link "mmap" {
+    at ^ n ^ (may ^ how ^ fd).wrap() ^ from.wrap()
+}
+
+extern "C" fn c_munmap(at: usize, n: usize) -> i32 link "munmap" {
+    (at ^ n).wrap()
+}
+
+extern "C" fn c_madvise(at: usize, n: usize, what: i32) -> i32 link "madvise" {
+    (at ^ n).wrap::<i32>() ^ what
+}
+
+extern "C" fn c_mprotect(at: usize, n: usize, may: i32) -> i32 link "mprotect" {
+    (at ^ n).wrap::<i32>() ^ may
+}
+
+const READ_WRITE: i32 = 1 | 2;
+
+// MAP_PRIVATE, _ANONYMOUS, _NORESERVE, and _STACK, by which the kernel gives none of it 2 MiB at once.
+const ANONYMOUS: i32 = 0x02 | 0x20 | 0x4000 | 0x2_0000;
+
+const GUARD_INSTALL: i32 = 102;
+
+const GUARD: usize = 4096;
+
+// A resumed task runs on its thread's own stack, and chains of them are deep.
+pub const STACK: usize = 8 << 20;
+
+pub const HANDLERS: usize = 65_536;
+
+// Mappings of threads that are over, or 0: to start one takes the kernel less. A program asks for one
+// count of bytes past the handlers' stack alone, so all are of one size.
+static SPARE: [Atomic<usize>; 8];
+
+fn spare() -> &[Atomic<usize>; 8] {
+    let s: At<[Atomic<usize>; 8]> = At(ptr_addr(SPARE));
+    s.get()
+}
+
+// The lowest address of a thread's stack, whose mapping has `above` bytes of zeros past the stack of
+// its handlers; or 0.
+pub fn room(above: usize) -> usize {
+    for s in spare() {
+        if s.load(Relaxed) == 0 { continue };
+        let lo = s.swap(0, Acquire);
+        if lo == 0 { continue };
+        zero(lo +% STACK +% HANDLERS, above);
+        return lo
+    };
+    let whole = GUARD +% STACK +% HANDLERS +% above;
+    let at = c_mmap(0, whole, READ_WRITE, ANONYMOUS, -1, 0);
+    if at +% 1 == 0 { return 0 };
+    // A guard that is no mapping of its own costs the kernel less, where it has them (Linux 6.13).
+    if c_madvise(at, GUARD, GUARD_INSTALL) != 0 && c_mprotect(at, GUARD, 0) != 0 {
+        let _ = c_munmap(at, whole);
+        return 0
+    };
+    at +% GUARD
+}
+
+// The mapping whose stack starts at `lo` is no thread's.
+pub fn give_back(lo: usize, above: usize) {
+    for s in spare() {
+        if s.load(Relaxed) == 0 && s.compare_exchange(0, lo, Release, Relaxed).is_ok() { return }
+    };
+    let _ = c_munmap(lo -% GUARD, GUARD +% STACK +% HANDLERS +% above);
+}
+
+extern "C" fn reserve() -> Bool link "weir_rt_pages_reserve" {
+    true
+}
+
+// Whether a thread about to start will have memory for its first block (`rt::pages`), which is then
+// kept for it. One without could not go on, and neither could the program, where one refused can.
+pub fn has_heap() -> Bool {
+    reserve()
+}
+
+extern "C" fn release() link "weir_rt_pages_release" {}
+
+// The thread did not start.
+pub fn needs_no_heap() {
+    release()
+}
+
+extern "C" fn begin() link "weir_rt_pages_begin" {}
+
+extern "C" fn over() link "weir_rt_pages_over" {}
+
+// What a thread runs first and last, that a heap was kept for.
+pub fn heap_begins() {
+    begin()
+}
+
+pub fn heap_ends() {
+    over()
+}

@@ -1519,7 +1519,21 @@ impl<'p> Index<'p> {
     }
     /// Whether storage of type `storage` may hold a value of type `t`, whole or as a part.
     pub(in crate::check) fn may_store(&self, storage: &Ty, t: &Ty) -> bool {
-        (self.parts_seen(storage)).is_none_or(|ps| ps.iter().any(|p| may_same(t, p, &[])))
+        self.stores(storage, t) != Some(false)
+    }
+    /// `may_store`; `None` where only a part no type says, a handle's target or a type
+    /// parameter's value, might.
+    pub(in crate::check) fn stores(&self, storage: &Ty, t: &Ty) -> Option<bool> {
+        if !self.expansive.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let seen = self.parts_in(storage, &mut parts, self.walk().top());
+        let says = |p: &&Ty| !matches!(p, Ty::Param(_) | Ty::Answer(_) | Ty::Error);
+        match parts.iter().filter(says).any(|p| may_same(t, p, &[])) {
+            true => Some(true),
+            false => seen.then_some(false),
+        }
     }
     /// Whether a value of type `t` may be the whole of storage of type `storage`, not a part.
     pub(in crate::check) fn may_be_whole(&self, t: &Ty, storage: &Ty) -> bool {

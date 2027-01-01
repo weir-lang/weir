@@ -1,0 +1,98 @@
+// The ASCII classes of a byte against `char`'s; `is_ascii` with the one byte that is not at every
+// place around the 64 it tests at once; `split_inclusive` against a walk a byte at a time; and
+// `Utf8View::split_whitespace` with each white-space character between the words.
+use std::buf::{Buf};
+use std::bytes::{is_ascii, is_ascii_control, is_ascii_graphic, is_ascii_hexdigit, is_ascii_punctuation, split_inclusive};
+use std::iter::{Iterator};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+#[test]
+fn classes() with Alloc, Panic {
+    for b in 0..=255u8 {
+        let c = char::from(b);
+        assert_eq(is_ascii_hexdigit(b), c.is_ascii_hexdigit());
+        assert_eq(is_ascii_punctuation(b), c.is_ascii_punctuation());
+        assert_eq(is_ascii_graphic(b), c.is_ascii_graphic());
+        assert_eq(is_ascii_control(b), c.is_ascii_control())
+    }
+}
+
+#[test]
+fn all_ascii() with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    for n in 0..140usize {
+        assert(is_ascii(&b), "bytes below 128");
+        b.push(0x80);
+        assert(!is_ascii(&b), "the last is not");
+        b[n] = 0x7f;
+        if 0 < n {
+            b[n / 2] = 0xff;
+            assert(!b.is_ascii(), "one inside is not");
+            b[n / 2] = b'a'
+        }
+    }
+}
+
+#[test]
+fn runs_with_their_ends() with Alloc, Panic {
+    for k in 0..64usize {
+        let b: Buf<u8> = Buf::new();
+        for i in 0..k % 7 { b.push(if k >> (i % 6) & 1 == 0 { b'\n' } else { b'x' }) };
+        let want: Buf<Buf<u8>> = Buf::new();
+        let run: Buf<u8> = Buf::new();
+        for &c in &b {
+            run.push(c);
+            if c == b'\n' {
+                want.push(run.clone());
+                run.clear()
+            }
+        };
+        if !run.is_empty() { want.push(run) };
+        let got: Buf<Buf<u8>> = split_inclusive(&b, b'\n').map(|l| l.to_buf()).collect();
+        assert_eq(got, want)
+    }
+}
+
+#[test]
+fn long_runs() with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    b.resize(200, b'x');
+    for at in [0usize, 63, 64, 65, 127, 199] {
+        b[at] = b';';
+        let ends: Buf<usize> = b.split_inclusive(b';').map(|l| l.len()).collect();
+        assert_eq(ends[0], at + 1);
+        assert_eq(ends.len, if at == 199 { 1 } else { 2 });
+        b[at] = b'x'
+    }
+}
+
+#[test]
+fn words() with Alloc, Panic {
+    let seen = 0;
+    // The blocks of code points that hold any.
+    for (lo, hi) in [(0u32, 0xA1u32), (0x1680, 0x1681), (0x2000, 0x2060), (0x3000, 0x3001)] {
+        for v in lo..hi {
+            let c = char::from_u32(v).expect("a scalar");
+            if !c.is_whitespace() { continue };
+            seen += 1;
+            let s = String::from_fmt(f"{c}é{c}{c}b😀{c}");
+            let words = s.as_view().split_whitespace();
+            assert_eq(words.next().expect("a word").bytes(), "é".as_bytes());
+            assert_eq(words.next().expect("another").bytes(), "b😀".as_bytes());
+            assert(words.next().is_none(), "two words")
+        }
+    };
+    assert_eq(seen, 25)
+}
+
+fn main() with Stdout {
+    for w in " a  zero\u{200B}width ".as_view().split_whitespace() { println(f"[{w}]") };
+    println(f"{"\u{3000} ".as_view().split_whitespace().next().is_none()}")
+}
+
+//> [a]
+//> [zero​width]
+//> true
+//> outcome: value ()
+//> trace:

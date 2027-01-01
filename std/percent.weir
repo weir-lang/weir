@@ -3,9 +3,12 @@
 //! the presets are [`UNRESERVED`] (§2.3), [`PATH_SEGMENT`] (§3.3's `pchar`), [`QUERY_COMPONENT`]
 //! (a key or value of a query, whose `&`, `=`, `+` and `;` are escaped) and [`FORM`]
 //! (`application/x-www-form-urlencoded`, WHATWG URL §5.2, a space written `+`). `set.encode(b,
-//! &mut out)` appends to a `Buf<u8>` in any region; [`decode`] and [`decode_form`] append the
-//! bytes back, strict about escapes: a `%` not followed by two hexadecimal digits is a
-//! [`DecodeError`] naming its index. Bytes from 0x80 up are always escaped. Nothing here panics.
+//! &mut out)` appends to a `Buf<u8>` in any region and `set.decode(t, &mut out)` appends the bytes
+//! back, strict about escapes: a `%` not followed by two hexadecimal digits is a [`DecodeError`]
+//! naming its index. `encode_slice`, `decode_slice` and `decode_in_place` need no `Alloc`, and a
+//! [`Decoder`] takes a text that comes in pieces; encoding needs no such state, since the encodings
+//! of two pieces are the encoding of both. Bytes from 0x80 up are always escaped. Nothing here
+//! panics.
 // Decision 10516. Rust's `percent-encoding` crate names the set of bytes *escaped*, which reads
 // backwards at every preset ("CONTROLS.add(b' ')"); this one names the bytes kept, as RFC 3986
 // does, and decoding rejects a malformed escape where the crate passes it through.
@@ -41,7 +44,8 @@ pub const PATH_SEGMENT: AsciiSet = UNRESERVED.add_all(b"!$&'()*+,;=:@");
 pub const QUERY_COMPONENT: AsciiSet = PATH_SEGMENT.add_all(b"/?").remove_all(b"&=+;");
 
 /// `application/x-www-form-urlencoded` (WHATWG URL §5.2): `A`–`Z`, `a`–`z`, `0`–`9`, `*`, `-`,
-/// `.`, `_` kept, a space written `+`, everything else escaped. Decode with [`decode_form`].
+/// `.`, `_` kept, a space written `+`, everything else escaped. It is the one preset whose
+/// `decode` reads a `+` as a space.
 pub const FORM: AsciiSet = AsciiSet { lo: 0, hi: 0, plus: true }.add_range(b'A', b'Z').add_range(
     b'a',
     b'z',
@@ -106,7 +110,140 @@ impl AsciiSet {
     /// length, then a byte or an escape per byte. O(n).
     pub fn encode<r>(self, src: &[u8], out: &mut Buf<u8> in r) with Alloc in r {
         let m = self.encoded_len(src) ?? usize::MAX;
-        let d = out.extend_zeroed(m);
+        self.escape(src, out.extend_zeroed(m))
+    }
+
+    /// Writes the encoding of `src` at the start of `dst`, answering how many bytes, or `None`,
+    /// writing nothing, when `dst` is shorter ([`AsciiSet::encoded_len`]). O(n), no allocation.
+    pub fn encode_slice(self, src: &[u8], dst: &mut [u8]) -> Option<usize> {
+        let m = self.encoded_len(src)?;
+        if dst.len() < m { return None };
+        self.escape(src, &mut dst[..m]);
+        Some(m)
+    }
+
+    /// Appends the bytes `src` encodes to `out`, in any region: each `%XY` (either case) the byte
+    /// `0xXY`, a `+` a space when the set writes one so ([`FORM`]), every other byte itself,
+    /// whether or not the set would have escaped it. A `%` not followed by two hexadecimal digits
+    /// is `Err(InvalidEscape(i))`, `out` then as it was. The result may be any bytes, UTF-8 or not.
+    /// O(n).
+    pub fn decode<r>(self, src: &[u8], out: &mut Buf<u8> in r) -> Result<Unit, DecodeError> with
+        Alloc in r,
+    {
+        let start = out.len();
+        out.reserve(src.len());
+        if 32 < src.len() {
+            // Handed over whole, not lent: `out`'s length and storage then stay in registers on the
+            // short way. The room is there, so nothing below allocates and `out` is always put back.
+            let (b, r) = self.decode_long(src, replace(&mut *out, Buf::new()));
+            *out = b;
+            return r
+        };
+        // A path's segment or a query's value has too few bytes for the zeros and the words of the
+        // long way. A loop for each kind of set, so that a byte costs no test of it.
+        let i: usize = 0;
+        if self.plus {
+            while i < src.len() {
+                let c = src[i];
+                if c == b'%' {
+                    let Some(x) = escape_at(src, i) else {
+                        out.truncate(start);
+                        return Err(InvalidEscape(i))
+                    };
+                    out.push(x);
+                    i +%= 3
+                } else {
+                    out.push(if c == b'+' { b' ' } else { c });
+                    i +%= 1
+                }
+            };
+            return Ok(())
+        };
+        while i < src.len() {
+            let c = src[i];
+            if c == b'%' {
+                let Some(x) = escape_at(src, i) else {
+                    out.truncate(start);
+                    return Err(InvalidEscape(i))
+                };
+                out.push(x);
+                i +%= 3
+            } else {
+                out.push(c);
+                i +%= 1
+            }
+        };
+        Ok(())
+    }
+
+    // `out`, whose spare capacity holds `src`, with the bytes `src` encodes appended, or as it was.
+    #[inline(never)]
+    fn decode_long<r>(self, src: &[u8], out: Buf<u8> in r) -> (
+        Buf<u8> in r,
+        Result<Unit, DecodeError>,
+    ) with Alloc in r {
+        let start = out.len();
+        match unescape(src, out.extend_zeroed(src.len()), self.plus) {
+            Ok(n) => {
+                out.truncate(start +% n);
+                (out, Ok(()))
+            },
+            Err(e) => {
+                out.truncate(start);
+                (out, Err(e))
+            },
+        }
+    }
+
+    /// Writes the bytes `src` encodes at the start of `dst`, answering how many, or why not:
+    /// `BufferTooShort` when `dst` cannot hold them, nothing written, else as
+    /// [`AsciiSet::decode`], bytes before the fault then written. O(n), no allocation.
+    pub fn decode_slice(self, src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError> {
+        let m = decoded_len(src);
+        if dst.len() < m { return Err(BufferTooShort(m)) };
+        unescape(src, &mut dst[..m], self.plus)
+    }
+
+    /// Decodes the text `b` over itself: the bytes it encodes are then the first of `b`, as many
+    /// as the answer says, with no second buffer. A failure is [`AsciiSet::decode`]'s, found before
+    /// anything is written. O(n).
+    pub fn decode_in_place(self, b: &mut [u8]) -> Result<usize, DecodeError> {
+        let n = b.len();
+        let first = n;
+        let i = n;
+        for k in 0..n {
+            if b[k] == b'%' {
+                if escape_at(b, k).is_none() { return Err(InvalidEscape(k)) };
+                if first == n { first = k }
+            }
+        };
+        // Up to the first escape every byte is where it goes: only a `+` changes.
+        if self.plus { for x in &mut b[..first] { if *x == b'+' { *x = b' ' } } };
+        i = first;
+        let j = first;
+        while i < n {
+            let c = b[i];
+            let x = if c == b'%' {
+                let v = escape_at(b, i) ?? 0;
+                i +%= 3;
+                v
+            } else {
+                i += 1;
+                if self.plus && c == b'+' { b' ' } else { c }
+            };
+            if j < n { b[j] = x };
+            j +%= 1
+        };
+        Ok(j)
+    }
+
+    /// A decoder, as [`AsciiSet::decode`], of a text that comes in pieces, before its first.
+    pub fn decoder(self) -> Decoder {
+        Decoder { plus: self.plus, n: 0, digit: 0, at: 0 }
+    }
+
+    // The encoding of `src` into `d`, which is its length.
+    fn escape(self, src: &[u8], d: &mut [u8]) {
         let j: usize = 0;
         for i in 0..src.len() {
             let c = src[i];
@@ -130,10 +267,13 @@ impl AsciiSet {
     }
 }
 
-/// Why a decode failed, and where: the index of the `%` that starts no escape.
+/// Why a decode failed.
 pub enum DecodeError: copy forget {
     /// The `%` at this index is not followed by two hexadecimal digits.
     InvalidEscape(usize),
+    /// The caller's bytes are fewer than this many, which the text decodes to (the forms that
+    /// write into a slice only).
+    BufferTooShort(usize),
 }
 
 impl Eq for DecodeError = DeriveEq;
@@ -164,49 +304,74 @@ impl Debug for AsciiSet {
 
 impl Display for DecodeError {
     fn fmt(&self) with Fmt {
-        let InvalidEscape(i) = *self;
-        put_str("invalid percent escape at ");
-        i.fmt()
-    }
-}
-
-/// Appends the bytes `src` encodes to `out`, in any region: each `%XY` (either case) the byte
-/// `0xXY`, every other byte itself (a `+` too). A `%` not followed by two hexadecimal digits is
-/// `Err(InvalidEscape(i))`, `out` then as it was. The result may be any bytes, UTF-8 or not.
-/// O(n).
-pub fn decode<r>(src: &[u8], out: &mut Buf<u8> in r) -> Result<Unit, DecodeError> with Alloc in r {
-    unescape(src, out, false)
-}
-
-/// [`decode`] for `application/x-www-form-urlencoded` text: a `+` is a space too.
-pub fn decode_form<r>(src: &[u8], out: &mut Buf<u8> in r) -> Result<Unit, DecodeError> with
-    Alloc in r,
-{
-    unescape(src, out, true)
-}
-
-fn unescape<r>(src: &[u8], out: &mut Buf<u8> in r, plus: Bool) -> Result<Unit, DecodeError> with
-    Alloc in r,
-{
-    let start = out.len();
-    out.reserve(src.len());
-    let n = src.len();
-    let i: usize = 0;
-    while i < n {
-        let c = src[i];
-        if c == b'%' {
-            let Some(b) = escape_at(src, i) else {
-                out.truncate(start);
-                return Err(InvalidEscape(i))
-            };
-            out.push(b);
-            i +%= 3;
-        } else {
-            out.push(if plus && c == b'+' { b' ' } else { c });
-            i +%= 1;
+        match *self {
+            InvalidEscape(i) => {
+                put_str("invalid percent escape at ");
+                i.fmt()
+            },
+            BufferTooShort(n) => {
+                put_str("percent-decoded output needs bytes: ");
+                n.fmt()
+            },
         }
     }
-    Ok(())
+}
+
+// How many bytes `src` decodes to, if every escape of it is whole.
+fn decoded_len(src: &[u8]) -> usize {
+    let escapes: usize = 0;
+    for &c in src { if c == b'%' { escapes +%= 1 } };
+    src.len() -| escapes.saturating_mul(2)
+}
+
+// The bytes `src` encodes into `d`, which holds them when each escape is whole: how many.
+fn unescape(src: &[u8], d: &mut [u8], plus: Bool) -> Result<usize, DecodeError> {
+    let n = src.len();
+    let i: usize = 0;
+    let j: usize = 0;
+    // The byte that stands for a space: a `%`, met before it is compared with, where none does.
+    let space = if plus { b'+' } else { b'%' };
+    while i < n && j < d.len() {
+        // A byte a step until eight in a row stand for themselves.
+        let stop = i +% 8;
+        while i < n && j < d.len() && i != stop {
+            let c = src[i];
+            if c == b'%' {
+                let Some(b) = escape_at(src, i) else { return Err(InvalidEscape(i)) };
+                d[j] = b;
+                i +%= 3;
+                stop = i +% 8
+            } else {
+                d[j] = if c == space { b' ' } else { c };
+                i += 1
+            };
+            j += 1
+        };
+        // Then eight a step while they do.
+        while 8 <= n && i <= n - 8 && 8 <= d.len() && j <= d.len() - 8 {
+            let w = load_le::<u64>(src, i);
+            if holds(w, b'%') || holds(w, space) { break };
+            store_le(d, j, w);
+            i += 8;
+            j += 8
+        }
+    };
+    // `d` ends first only where some escape is not whole: which one is the error.
+    while i < n {
+        if src[i] == b'%' {
+            if escape_at(src, i).is_none() { return Err(InvalidEscape(i)) };
+            i +%= 3
+        } else {
+            i +%= 1
+        }
+    }
+    Ok(j)
+}
+
+// Whether one of the eight bytes of `w` is `c`.
+fn holds(w: u64, c: u8) -> Bool {
+    let x = w ^ u64::from(c) *% 0x0101010101010101;
+    (x -% 0x0101010101010101) & !x & 0x8080808080808080 != 0
 }
 
 // The byte of the escape whose `%` is at `i`, if two digits follow it.
@@ -214,4 +379,137 @@ fn escape_at(src: &[u8], i: usize) -> Option<u8> {
     let n = src.len();
     if n < 3 || n - 3 < i { return None };
     Some(value(src[i + 1])? << 4 | value(src[i + 2])?)
+}
+
+/// The decoding of a text that comes in pieces ([`AsciiSet::decoder`]): `update` for each piece,
+/// then `finish`, whose `Ok` says the text did not end inside an escape. The bytes, and the error
+/// with its index in the whole text, are what [`AsciiSet::decode`] gives for the pieces together,
+/// however they are cut. It holds the start of one escape, and is `copy`.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::percent::{FORM};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let out: Buf<u8> = Buf::new();
+///     let d = FORM.decoder();
+///     for piece in [&b"a+b%"[..], b"2", b"Fc"] {
+///         if let Err(e) = d.update(piece, &mut out) { println(f"{e}") }
+///     };
+///     println(f"{d.finish():?} {out}");
+///     let d = FORM.decoder();
+///     println(f"{d.update(b"abc%4", &mut out):?} {d.finish():?}");
+/// }
+///
+/// //> Ok(()) a b/c
+/// //> Ok(()) Err(InvalidEscape(3))
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct Decoder: copy {
+    plus: Bool,
+    // The last `n` bytes taken, two at most, are the start of an escape: a `%`, and then its first
+    // digit, whose value is `digit`.
+    n: usize,
+    digit: u8,
+    // The bytes of the text taken.
+    at: usize,
+}
+
+impl Decoder {
+    /// Appends the bytes `src` completes to `out`, in any region. On an error `out` and the decoder
+    /// are as they were.
+    pub fn update<r>(
+        &mut self,
+        src: &[u8],
+        out: &mut Buf<u8> in r,
+    ) -> Result<Unit, DecodeError> with Alloc in r {
+        let start = out.len();
+        let r = self.fill(src, out.extend_zeroed(self.room(src)));
+        match r {
+            Ok(next) => {
+                *self = next;
+                Ok(())
+            },
+            Err(e) => {
+                out.truncate(start);
+                Err(e)
+            },
+        }
+    }
+
+    /// As [`Decoder::update`], at the start of `dst`, answering how many bytes; `BufferTooShort`
+    /// when `dst` cannot hold them. On an error the decoder is as it was, and bytes before the
+    /// fault may be written. No allocation.
+    pub fn update_slice(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError> {
+        let m = self.room(src);
+        if dst.len() < m { return Err(BufferTooShort(m)) };
+        *self = self.fill(src, &mut dst[..m])?;
+        Ok(m)
+    }
+
+    /// Whether the text may end here: `Err(InvalidEscape(i))` inside an escape. Every byte is
+    /// written already.
+    pub fn finish(&self) -> Result<Unit, DecodeError> {
+        if self.n == 0 { Ok(()) } else { Err(InvalidEscape(self.at -% self.n)) }
+    }
+
+    // `src` as the bytes that go on with the escape held, those that decode by themselves, and the
+    // start of an escape that `src` does not end.
+    fn parts(&self, src: &[u8]) -> (&{src} [u8], &[u8], &[u8]) {
+        let want = if self.n == 0 { 0 } else { 3 -% self.n };
+        let none = &src[..0];
+        if src.len() < want { return (src, none, none) };
+        let rest = &src[want..];
+        let open = match rest {
+            [.., b'%'] => 1usize,
+            [.., b'%', _] => 2,
+            _ => 0,
+        };
+        let whole = rest.len() -% open;
+        if rest.len() < whole { return (src, none, none) };
+        (&src[..want], &rest[..whole], &rest[whole..])
+    }
+
+    // How many bytes `src` completes, if every escape is well-formed.
+    fn room(&self, src: &[u8]) -> usize {
+        let (head, whole, _) = self.parts(src);
+        let ends = self.n != 0 && self.n +% head.len() == 3;
+        decoded_len(whole) +| (if ends { 1 } else { 0 })
+    }
+
+    // Decodes what `src` completes into `d`, which is its length: the decoder past `src`.
+    fn fill(&self, src: &[u8], d: &mut [u8]) -> Result<Decoder, DecodeError> {
+        let (head, whole, open) = self.parts(src);
+        let next = *self;
+        let j: usize = 0;
+        for &c in head {
+            let Some(v) = value(c) else { return Err(InvalidEscape(self.at -% self.n)) };
+            if next.n == 1 {
+                next.digit = v;
+                next.n = 2
+            } else {
+                if j < d.len() { d[j] = next.digit << 4 | v };
+                j = 1;
+                next.n = 0
+            }
+        };
+        let at = self.at +% head.len();
+        if j <= d.len() {
+            if let Err(e) = unescape(whole, &mut d[j..], self.plus) {
+                return Err(match e {
+                    InvalidEscape(i) => InvalidEscape(i +% at),
+                    BufferTooShort(_) => e,
+                })
+            }
+        };
+        if 0 < open.len() { next.n = open.len() };
+        if let [_, c] = open {
+            let Some(v) = value(*c) else { return Err(InvalidEscape(at +% whole.len())) };
+            next.digit = v
+        };
+        next.at +%= src.len();
+        Ok(next)
+    }
 }

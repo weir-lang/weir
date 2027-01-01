@@ -1,8 +1,7 @@
-// corpus.md §5.L.4 R-store-keep-generic-mutex-third-mut ❌ R-ShapeStable, R-Store, R-Loan: R-store-keep-generic-mutex-grow with a third op parameter `c: &mut Option<&Int>`, so the perform crosses its arguments through a writable one too
-// The crossing is made (`OpResult::args`), and still the store that matters lands behind `&T`, which `tie` now judges writable (R-Store clauses 5, 14): R-ShapeStable at its exit, and R-Store for `&mut o`, which the crossing hands every argument `tie` may write through. The read under `lk` is R-Loan, as in R-store-keep-generic-mutex-grow. Decision 12926's probe k04, decision 13030. Unchecked, `raw` fires at the read.
-//~ ERROR R-ShapeStable @12
-//~ ERROR R-Store @14
-//~ ERROR R-Loan @25
+// corpus.md §5.L.4 R-store-keep-generic-mutex-third-mut ❌ R-ShapeStable, R-Store: R-store-keep-generic-mutex-grow with a third op parameter `c: &mut Option<&Int>`, so the perform crosses its arguments through a writable one too
+// The crossing is made (`OpResult::args`), and still the store that matters lands behind `&T`, which `tie` now judges writable (R-Store clauses 5, 14): R-ShapeStable at its exit, and R-Store for `&mut o`, which the crossing hands every argument `tie` may write through. Decision 12926's probe k04, decision 13030. Unchecked, `raw` fires at the read.
+//~ ERROR R-ShapeStable @11
+//~ ERROR R-Store @13
 //~ UNCHECKED violation raw
 use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Option<&W>] }

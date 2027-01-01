@@ -1,0 +1,132 @@
+//! [`TempDir`], a directory for files that are to go when the work that needs them ends, however it
+//! ends. In a module of its own, so that a program which opens files does not load what removes a
+//! tree.
+// `Dir`'s methods over names wait for it (`std::fs` loads it only where a program names it).
+use bytes::{};
+use error::{ErrorKind};
+use fs::{Dir, Fs};
+
+// `.tmp-` and four digits.
+const TEMP_NAME: usize = 9;
+
+/// The names [`TempDir::new`] tries: every count of 4 hexadecimal digits.
+pub const TEMP_TRIES: u32 = 65536;
+
+// The low hexadecimal digit of `n`.
+fn digit(n: u32) -> u8 {
+    let d = (n & 15).wrap::<u8>();
+    if d < 10 { b'0' +% d } else { b'a' +% d -% 10 }
+}
+
+/// A directory that removes itself, with all that is in it, when it is dropped: at the end of its
+/// scope, by a `?` past it, or when its task is cancelled. Made by [`TempDir::new`] beneath a
+/// directory it borrows; [`TempDir::dir`] is where its files go. A single temporary file is a file in
+/// one. The removal waits for the file system even in a cancelled task, and its error is dropped:
+/// [`TempDir::close`] answers it. It allocates as [`std::fs::Dir::remove_dir_all`] does, where nothing may
+/// fail, so a function that holds one has an `Alloc {alloc: tail} portable` in its row, as the
+/// root's is. A process that is killed, or that halts
+/// on a panic nothing catches, leaves its directory behind, and others on the host may read it, as
+/// they may any new directory: std sets no mode.
+///
+/// A result made whole beside its place, then given its name; the scratch file goes on both paths:
+///
+/// ```weir
+/// use std::error::{ErrorKind};
+/// use std::fs::{Dir, Fs};
+/// use std::memfs::{MemFs, root};
+/// use std::string::{println};
+/// use std::tempdir::{TempDir};
+///
+/// fn build(dir: &Dir, broken: Bool) -> Result<Unit, ErrorKind> with Fs, Alloc {alloc: tail} portable {
+///     let t = TempDir::new(dir)?;
+///     t.dir().write_all(b"part", b"half")?;
+///     if broken { return Err(InvalidData) };
+///     t.persist(b"out")
+/// }
+///
+/// fn main() with Alloc, Loopback, Panic, Stdout {
+///     with MemFs(slots());
+///     let dir = root().expect("a root");
+///     println(f"{build(&dir, true):?} {dir.names().expect("names").len()}");
+///     println(f"{build(&dir, false):?} {dir.read_all(b"out/part").is_ok()}")
+/// }
+///
+/// //> Err(InvalidData) 0
+/// //> Ok(()) true
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct TempDir {
+    parent: &Dir,
+    name: [u8; TEMP_NAME],
+    dir: Dir,
+    // Whether `name` is still this directory's.
+    there: Bool,
+} drop with Fs portable, Alloc {alloc: tail} portable {
+    if self.there {
+        shield {
+            let _ = self.parent.remove_dir_all(&self.name);
+        }
+    }
+}
+
+impl TempDir {
+    /// Makes a directory of its own beneath `parent`. Its name is `.tmp-` and 4 hexadecimal digits, the
+    /// first not taken, so making one costs a call for each that stands there already; when all
+    /// [`TEMP_TRIES`] are, `AlreadyExists`.
+    pub fn new(parent: &Dir) -> Result<TempDir, ErrorKind> with Fs {
+        for n in 0..TEMP_TRIES {
+            let name = [
+                b'.',
+                b't',
+                b'm',
+                b'p',
+                b'-',
+                digit(n >> 12),
+                digit(n >> 8),
+                digit(n >> 4),
+                digit(n),
+            ];
+            match parent.mkdir(&name) {
+                Ok(()) => match parent.open_dir(&name) {
+                    Ok(dir) => return Ok(TempDir { parent, name, dir, there: true }),
+                    Err(e) => {
+                        let _ = parent.remove(&name);
+                        return Err(e)
+                    },
+                },
+                Err(AlreadyExists) => (),
+                Err(e) => return Err(e),
+            }
+        };
+        Err(AlreadyExists)
+    }
+
+    /// The directory.
+    pub fn dir(&self) -> &Dir {
+        &self.dir
+    }
+
+    /// Its name beneath the directory it was made in, for a program given a path.
+    pub fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    /// Renames it to `to`, beneath the directory it was made in, to stay: an empty directory at `to`
+    /// is replaced, one that is not is `DirectoryNotEmpty`. On an error it is still temporary, and
+    /// another name may be tried. The files in it and the new name are durable once each was synced
+    /// ([`std::fs::Writer::sync`], [`std::fs::Dir::sync`]).
+    pub fn persist(&mut self, to: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        if !self.there { return Err(NotFound) };
+        self.parent.rename(&self.name, to)?;
+        self.there = false;
+        Ok(())
+    }
+
+    /// Removes it, answering the first error, which the drop does not. One that was persisted stays.
+    pub fn close(self) -> Result<Unit, ErrorKind> with Fs, Alloc {alloc: tail} portable {
+        if !self.there { return Ok(()) };
+        self.there = false;
+        self.parent.remove_dir_all(&self.name)
+    }
+}

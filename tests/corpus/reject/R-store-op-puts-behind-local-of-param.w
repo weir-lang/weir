@@ -1,7 +1,6 @@
-// corpus.md §5.K.207 R-store-op-puts-behind-local-of-param ❌ R-Escape, R-Loan: `gc` copies the `&T` it is lent to a local and hands the op `&mut` of that; the clause, to which `T` is a mutex, stores there what outlives the `with`
+// corpus.md §5.K.207 R-store-op-puts-behind-local-of-param ❌ R-Loan: `gc` copies the `&T` it is lent to a local and hands the op `&mut` of that; the clause, to which `T` is a mutex, stores there what outlives the `with`
 // What the op puts through the local's `&mut` may land in what the parameter leads to, which only the caller sees is a mutex (R-Store clause 9, decision 16620).
-//~ ERROR R-Escape @13
-//~ ERROR R-Loan @15
+//~ ERROR R-Loan @14
 //~ UNCHECKED violation frozen-referent
 effect PutS<T> { tail op puts(x: &mut &T) -> Unit; }
 handler OwnS[l: Lock](b: &Int) for PutS<Mutex[Option<&Int>]> { tail puts(x: &mut &Mutex[Option<&Int>]) { let k = self.b; l.with_lock(*x, |o: &mut Option<&Int>| -> Unit { *o = Some<&Int>(k); }); () } }

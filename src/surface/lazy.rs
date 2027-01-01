@@ -980,7 +980,7 @@ mod tests {
             "buf", "clone", "cmp", "fun", "iter", "lend", "raw", "slice", "tuple",
         ];
         let main = |body: &str| format!("fn main() -> Int {{\n    {body}\n}}\n");
-        let cases: [(String, &[&str]); 44] = [
+        let cases: [(String, &[&str]); 45] = [
             (main("0"), &[]),
             // A name after `.` loads `std::bytes` only when it is one of its methods of a byte
             // view: `range` is none (`route::byte_method`).
@@ -1014,7 +1014,12 @@ mod tests {
             ),
             (main("let s = \"o.is_some() is_ascii\"; 0"), &[]),
             (main("let s = b\"is_alphabetic\"; 0"), &[]),
-            (main("if 'a'.is_ascii() { 1 } else { 0 }"), &["char"]),
+            (main("if 'a'.len_utf8() == 1 { 1 } else { 0 }"), &["char"]),
+            // `is_ascii` is `std::bytes`' too: a method's name is all that is read.
+            (
+                main("if 'a'.is_ascii() { 1 } else { 0 }"),
+                &["bytes", "char", "default", "option", "scan", "utf8"],
+            ),
             (
                 main("if 'a'.is_alphabetic() { 1 } else { 0 }"),
                 &["char", "unicode"],
@@ -1071,7 +1076,7 @@ mod tests {
             (
                 format!(
                     "use std::unicode::{{CaseMapping}};\n{}",
-                    main("if 'a'.is_ascii() { 1 } else { 0 }")
+                    main("if 'a'.len_utf8() == 1 { 1 } else { 0 }")
                 ),
                 &["char", "unicode"],
             ),

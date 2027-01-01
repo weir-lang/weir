@@ -1,0 +1,119 @@
+// The two JSON readers, `std::json::from_slice` and `std::codec::from_json::<Json>`, on every cut
+// and many one-byte changes of a text that has each kind of value: they take the same texts for
+// the same values, and ask their `Alloc` for no more than a constant times the text's length. A
+// number no float holds is refused by both, not read as an infinity.
+use std::buf::{Buf};
+use std::codec::{JsonIndex, from_json, from_json_in};
+use std::json::{Json, from_slice};
+use std::test::{assert, assert_eq};
+
+const STRINGS: &[u8] = b"[\"x\\n\\u00e9\\ud83d\\ude00\",\"\xc3\xa9\"]";
+const NUMBERS: &[u8] = b"[1,-2.5,3e2,0]";
+const NESTED: &[u8] = b"{\"a\":[[],{}],\"b\":null,\"a\":true}";
+
+// Counts the bytes asked for.
+handler Counting(mut n: &mut usize) for Alloc in up with up: Alloc {
+    fn alloc(l) {
+        *self.n +%= l.size;
+        up.alloc(l)
+    }
+    fn free(m) {
+        up.free(m)
+    }
+    fn resize(m, l) {
+        *self.n +%= l.size;
+        up.resize(m, l)
+    }
+}
+
+// Whether both take `b`.
+fn agree(ix: &mut JsonIndex, b: &[u8]) -> Bool with Alloc, Panic {
+    let asked = 0usize;
+    let taken = with Counting(&mut asked) {
+        let x = from_slice(b);
+        let y = from_json_in::<Json>(ix, b);
+        match (x, y) {
+            (Ok(x), Ok(y)) => {
+                assert(x == y, "two values of one text");
+                true
+            },
+            (Err(e), Err(_)) => {
+                assert(e.line() == 1 || e.line() == 2, "a line of the text");
+                false
+            },
+            _ => Panic.panic("one reader takes what the other refuses"),
+        }
+    };
+    assert(asked <= 400 * b.len() + 6000, "more memory than a constant times the text");
+    taken
+}
+
+fn cut(text: &[u8]) with Alloc, Panic {
+    let ix = JsonIndex::new();
+    assert(agree(&mut ix, text), "the whole");
+    for n in 0..text.len() { assert(!agree(&mut ix, &text[..n]), "a cut is a value") }
+}
+
+// Every byte of `text` in turn made each of `others`.
+fn changed(text: &[u8], others: &[u8]) with Alloc, Panic {
+    let ix = JsonIndex::new();
+    let b = Buf::from_slice(text);
+    for i in 0..text.len() {
+        let was = b[i];
+        for &x in others {
+            b[i] = x;
+            agree(&mut ix, &b[..])
+        };
+        b[i] = was
+    }
+}
+
+#[test]
+fn every_cut_of_strings() with Alloc, Panic {
+    cut(STRINGS)
+}
+
+#[test]
+fn every_cut_of_the_rest() with Alloc, Panic {
+    cut(NUMBERS);
+    cut(NESTED)
+}
+
+#[test]
+fn a_byte_changed_in_strings() with Alloc, Panic {
+    changed(STRINGS, b"\"\\\xff")
+}
+
+#[test]
+fn a_byte_changed_in_numbers() with Alloc, Panic {
+    changed(NUMBERS, b"0e-.,x")
+}
+
+#[test]
+fn a_byte_changed_in_containers() with Alloc, Panic {
+    changed(NESTED, b"[}")
+}
+
+#[test]
+fn numbers_past_their_type() with Alloc, Panic {
+    for t in [&b"1e999"[..], b"-1e309", b"1.8e308", b"99999999999999999999e290"] {
+        let e = from_json::<f64>(t).expect_err("no f64");
+        assert_eq((e.at, e.what), (0, "a number in range"));
+        assert(from_slice(t).is_err(), "no f64 for the other reader")
+    };
+    assert_eq(
+        from_json::<f64>(b"1.7976931348623157e308").expect("a number").to_bits(),
+        (f64::MAX).to_bits(),
+    );
+    assert_eq(from_json::<f64>(b"-1e300").expect("a number").to_bits(), (-1e300).to_bits());
+    assert_eq(from_json::<f64>(b"1e-999").expect("a number").to_bits(), (0.0).to_bits());
+    assert_eq(from_json::<f64>(b"0e999").expect("a number").to_bits(), (0.0).to_bits());
+    assert(from_json::<f32>(b"3.5e38").is_err() && from_json::<f32>(b"1e39").is_err(), "no f32");
+    assert_eq(from_json::<f32>(b"3.4028235e38").expect("a number").to_bits(), (f32::MAX).to_bits());
+    assert_eq(from_json::<f32>(b"1e20").expect("a number").to_bits(), (1e20f32).to_bits());
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

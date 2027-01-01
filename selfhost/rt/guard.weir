@@ -50,32 +50,9 @@ pub fn guard_first(environment: usize) with Signals {
 pub effect Stacks {
     // The most bytes the first thread's stack may take, where there is a most.
     fn most() -> Option<usize>;
-    // The lowest address of the thread's stack, and the size of the guard below it.
-    fn lowest() -> Option<(usize, usize)>;
 }
 
 extern "C" fn c_getrlimit(what: i32, to: &mut [usize; 2]) -> i32 with {block} link "getrlimit";
-
-extern "C" fn c_self() -> usize with {block} link "pthread_self";
-
-// C's `pthread_attr_t` is 56 bytes, 64 on AArch64.
-extern "C" fn c_attributes(
-    thread: usize,
-    to: &mut [u64; 8],
-) -> i32 with {block} link "pthread_getattr_np";
-
-extern "C" fn c_getstack(
-    of: &[u64; 8],
-    lo: &mut usize,
-    size: &mut usize,
-) -> i32 with {block} link "pthread_attr_getstack";
-
-extern "C" fn c_getguard(
-    of: &[u64; 8],
-    size: &mut usize,
-) -> i32 with {block} link "pthread_attr_getguardsize";
-
-extern "C" fn c_destroy(it: &mut [u64; 8]) -> i32 with {block} link "pthread_attr_destroy";
 
 const RLIMIT_STACK: i32 = 3;
 
@@ -85,21 +62,17 @@ handler CStacks: link shared for Stacks {
         // No limit is all ones.
         if c_getrlimit(RLIMIT_STACK, &mut l) != 0 || l[0] == usize::MAX { None } else { Some(l[0]) }
     }
-    fn lowest() {
-        let a = [0u64; 8];
-        if c_attributes(c_self(), &mut a) != 0 { return None };
-        let (lo, size, guard) = (0usize, 0usize, 0usize);
-        let known = c_getstack(&a, &mut lo, &mut size) == 0 && c_getguard(&a, &mut guard) == 0;
-        let _ = c_destroy(&mut a);
-        if known { Some((lo, guard)) } else { None }
-    }
 }
 
-// Guards a thread the runtime started, whose handlers run on the 64 KiB at `handlers`.
-export "C" fn weir_rt_guard_thread(handlers: usize) with Signals, Stacks {
+// The least a page is.
+const PAGE: usize = 4096;
+
+// Guards a thread the runtime started, whose stack starts at `lo`, above its guard, and whose handlers
+// run on the 64 KiB at `handlers`.
+export "C" fn weir_rt_guard_thread(handlers: usize, lo: usize) with Signals {
     if !is_guarded() { return };
     stack(handlers, HANDLER_STACK);
-    if let Some((lo, size)) = lowest() { guard().set(lo -% size, lo) }
+    guard().set(lo -% PAGE, lo)
 }
 
 // ── The first thread's ──

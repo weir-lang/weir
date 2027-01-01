@@ -4,15 +4,15 @@
 //   weir build -O raytrace.weir -o raytrace && ./raytrace 40      40 samples a pixel; image.ppm
 //
 // Every float operation is the twin's, in the twin's order, and each row draws its numbers from a
-// seed of its own, so the image is g++'s byte for byte whatever the threads do. A row is a task of
-// the pool, which answers its text. A ray meets the spheres four at a time, `Widest` picking the
-// instructions the CPU has.
+// seed of its own, so the image is g++'s byte for byte whatever the threads do. A row is an item of
+// a parallel loop, which answers its text. A ray meets the spheres four at a time, `Widest` picking
+// the instructions the CPU has.
 use std::buf::{Buf};
 use std::env::{args};
 use std::error::{ErrorKind};
 use std::fs::{Blocking, Fs, cwd};
+use std::parallel::{Threaded, map};
 use std::string::{append_fmt, eprint, eprintln};
-use std::task::{Join, Pool, join_all};
 
 const WIDTH: usize = 1024;
 const HEIGHT: usize = 768;
@@ -333,7 +333,7 @@ extern "C" fn get_nprocs() -> i32 link "get_nprocs" {
     1
 }
 
-fn main() -> ExitCode with Alloc, Env, Lock, Panic, Reactor, Stderr, Sys, Threads {
+fn main() -> ExitCode with Alloc, Env, Fatal, Panic, Stderr, Sys, Threads {
     // A pixel is four quarters, each of a fourth of its samples.
     let samples = match &args()[..] {
         [] => 1,
@@ -344,21 +344,17 @@ fn main() -> ExitCode with Alloc, Env, Lock, Panic, Reactor, Stderr, Sys, Thread
         eprintln("usage: raytrace [SAMPLES]\nSAMPLES a pixel, at least 4 (the default)");
         return ExitCode::from(2)
     };
-    let workers = usize::try_from(get_nprocs()) ?? 1;
-    let rows: Buf<Join<Buf<u8>>> = Buf::new();
-    rows.resize_with(HEIGHT, || Join::new());
-    let image = with Pool(slots(), workers, atomic(false)) {
+    let image = with Threaded(atomic(usize::try_from(get_nprocs()) ?? 1)) {
         // The image's first row is its topmost.
-        for row in &rows, above in 0.. {
+        map(HEIGHT, |above| {
+            // Not one that unwinds to the loop, for which every call would leave a way back.
+            with PanicIsFatal;
             let y = HEIGHT - 1 - above;
-            spawn(|| {
-                let percent = 100.0 * y.nearest::<f64>() / (HEIGHT - 1).nearest();
-                eprint(f"\rRendering ({samples * 4} spp) {percent:5.2}%");
-                with Drand48(u64::from((y * y * y).wrap::<u16>()) << 32);
-                row.set(with Widest { render_row(y, samples) })
-            })
-        };
-        join_all(&rows)
+            let percent = 100.0 * y.nearest::<f64>() / (HEIGHT - 1).nearest();
+            eprint(f"\rRendering ({samples * 4} spp) {percent:5.2}%");
+            with Drand48(u64::from((y * y * y).wrap::<u16>()) << 32);
+            with Widest { render_row(y, samples) }
+        })
     };
     with Blocking;
     if let Err(e) = write_image(&image) {

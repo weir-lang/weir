@@ -1,12 +1,16 @@
 // What joins the runtime's parts in a program linked with no C: the names each calls another by
 // (joins.weir), and C's library (libc.weir, process.weir).
+use std::raw::{fn_addr, ptr_addr};
+use std::num::{};
 use rt::joins::{};
 use rt::libc::{};
-use rt::process::{handlers};
+use rt::process::{own_stack, pthread_create, pthread_join};
+use rt::stacks::{STACK};
+use rt::sys::{At};
 use rt::tools::{};
 
-extern "C" fn guard(handlers: usize) link "weir_rt_guard_thread" {
-    let _ = handlers;
+extern "C" fn guard(handlers: usize, lo: usize) link "weir_rt_guard_thread" {
+    let _ = handlers ^ lo;
 }
 
 extern "C" fn branch(b: usize) link "weir_rt_branch" {
@@ -15,7 +19,22 @@ extern "C" fn branch(b: usize) link "weir_rt_branch" {
 
 // A branch on a thread of its own, whose fault handlers run on a stack of their own.
 export "C" fn weir_rt_guarded_branch(b: usize) -> usize {
-    guard(handlers());
+    let lo = own_stack();
+    guard(lo +% STACK, lo);
     branch(b);
     0
+}
+
+#[thread_local]
+static MADE: usize;
+
+// A thread that runs `weir_rt_branch(b)`, or below 0 the error for which there is none to have.
+export "C" fn rt_thread_start(b: usize) -> i64 {
+    let t: At<usize> = At::of(MADE);
+    let e = pthread_create(t.0, 0, ptr_addr(fn_addr(weir_rt_guarded_branch)), b);
+    if e == 0 { (*t.get()).wrap() } else { 0 -% i64::from(e) }
+}
+
+export "C" fn rt_thread_join(thread: usize) {
+    let _ = pthread_join(thread, 0);
 }

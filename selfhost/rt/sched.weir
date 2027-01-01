@@ -373,7 +373,10 @@ fn look_far(t: At<Table>, me: At<Shard>, duty: &Duty, grace: Bool) -> (At<Frame>
 
 fn may_nap(me: At<Shard>) -> Bool {
     let own = mine();
-    own.seat != 0 && me.get().index < MAPPED && own.serial.is_none()
+    own.seat != 0
+        && me.get().index < MAPPED
+        && own.serial.is_none()
+        && shared().missing.load(SeqCst) == 0
 }
 
 fn lie_down(t: At<Table>, me: At<Shard>) {
@@ -413,6 +416,12 @@ fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working 
                 Some(inflight) => Err(inflight),
                 None => Ok(k),
             }
+        };
+        // A branch has no thread: this one waits where the search for a deadlock sees it. Whoever says
+        // so then chooses each that naps, and one that lies down since reads it here.
+        if shared().missing.load(SeqCst) != 0 {
+            duty.and(get_up(t, me), t).and(watch.end(t), t).keep(s);
+            return lock_next(t, me)
         };
         duty = duty.and(watch.goes_on(t, left), t);
         let (kept, again) = duty.is_due(t);

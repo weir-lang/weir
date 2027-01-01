@@ -6,9 +6,8 @@
 use std::buf::{Buf};
 use std::cmp::{min};
 use std::iter::{Range};
-use std::wire::{put_u32_le, put_u64_le};
+use std::wire::{put_sleb128, put_u32_le, put_u64_le, put_varint};
 use native::mir::{Form, Mir, Rep, Shape, Text, bytes};
-use machine::lines::{sleb, uleb};
 use machine::object::{Kind, Living, Object, Reloc, Section};
 
 // The kinds of entry, numbered after those of `machine::lines`.
@@ -116,7 +115,7 @@ fn base(b: &mut Buf<u8>, name: &[u8], size: u64, how: u8) with Alloc {
     b.push(BASE);
     b.extend_from_slice(name);
     b.push(0);
-    uleb(b, size);
+    put_varint(b, size);
     b.push(how)
 }
 
@@ -128,7 +127,7 @@ fn shape(b: &mut Buf<u8>, m: &Mir, s: Shape, tags: &[(Rep, u32)], to: &mut Place
     let head = |b: &mut Buf<u8>, kind: u8| {
         b.push(kind);
         name(b, m, called);
-        uleb(b, size)
+        put_varint(b, size)
     };
     let simple = match form {
         Truth => Some(TRUTH),
@@ -157,7 +156,7 @@ fn shape(b: &mut Buf<u8>, m: &Mir, s: Shape, tags: &[(Rep, u32)], to: &mut Place
             b.push(ARRAY);
             to.ask(b, n);
             b.push(COUNT);
-            uleb(b, count);
+            put_varint(b, count);
             b.push(0)
         },
         Tail(n) => {
@@ -174,14 +173,14 @@ fn shape(b: &mut Buf<u8>, m: &Mir, s: Shape, tags: &[(Rep, u32)], to: &mut Place
             let tag = here(b);
             b.push(TAG);
             put_u32_le(b, tags.iter().find(|t| t.0 == r).map(|t| t.1) ?? 0);
-            uleb(b, 0);
+            put_varint(b, 0);
             b.push(CHOICE);
             put_u32_le(b, tag);
             for v in run.of(&m.told.variants) {
                 match v.number {
                     Some(n) => {
                         b.push(VARIANT);
-                        uleb(b, n)
+                        put_varint(b, n)
                     },
                     None => b.push(OTHERWISE),
                 };
@@ -202,7 +201,7 @@ fn member(b: &mut Buf<u8>, m: &Mir, called: Text, shape: u32, at: u64, to: &mut 
     b.push(MEMBER);
     name(b, m, called);
     to.ask(b, shape);
-    uleb(b, at)
+    put_varint(b, at)
 }
 
 // Appends the entries of the locals `rows` of `o`, all of one function's: its parameters, then the
@@ -252,14 +251,14 @@ fn place(b: &mut Buf<u8>, m: &Mir, shapes: &[u32], l: Living) with Alloc, Panic 
     put_u32_le(b, shapes[local.ty]);
     let at: Buf<u8> = Buf::new();
     at.push(PAST + l.reg);
-    sleb(&mut at, i64::from(l.disp));
+    put_sleb128(&mut at, i64::from(l.disp));
     if let Some(off) = l.through {
         at.push(DEREF);
         if off != 0 {
             at.push(PLUS);
-            uleb(&mut at, off)
+            put_varint(&mut at, off)
         }
     };
-    uleb(b, u64::from(at.len()));
+    put_varint(b, u64::from(at.len()));
     b.extend_from_slice(&at)
 }

@@ -1,0 +1,122 @@
+// `WriteCursor` against the appenders: one value of each kind written into every length of a
+// caller's bytes. Where it fits, the bytes are the appender's; where it does not, `Full`, no byte
+// changed and the position kept.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use std::wire::{Full, WriteCursor, WriteError};
+use std::wire;
+
+const KINDS: usize = 30;
+
+// The `k`th kind of write, by the cursor.
+fn write(k: usize, w: &mut WriteCursor) -> Result<Unit, WriteError> {
+    match k {
+        0 => w.put_u8(0xfe),
+        1 => w.put_i8(-3),
+        2 => w.put_u16_le(0x1234),
+        3 => w.put_u16_be(0x1234),
+        4 => w.put_i16_le(-2),
+        5 => w.put_i16_be(-2),
+        6 => w.put_u32_le(0x12345678),
+        7 => w.put_u32_be(0x12345678),
+        8 => w.put_i32_le(-9),
+        9 => w.put_i32_be(-9),
+        10 => w.put_u64_le(0x0102030405060708),
+        11 => w.put_u64_be(0x0102030405060708),
+        12 => w.put_i64_le(i64::MIN + 5),
+        13 => w.put_i64_be(i64::MIN + 5),
+        14 => w.put_f32_le(1.5f32),
+        15 => w.put_f32_be(1.5f32),
+        16 => w.put_f64_le(-0.1),
+        17 => w.put_f64_be(-0.1),
+        18 => w.put_uint_le(0xaabbcc, 3),
+        19 => w.put_uint_be(0xaabbcc, 3),
+        20 => w.put_varint(300),
+        21 => w.put_varint(u64::MAX),
+        22 => w.put_zigzag(-70),
+        23 => w.put_sleb128(-70),
+        24 => w.put_sleb128(i64::MAX),
+        25 => w.put_bytes(b"seven b"),
+        26 => w.put_bytes(b""),
+        27 => w.put_slice(b"raw"),
+        28 => w.put_slice(b""),
+        _ => w.put_varint(0),
+    }
+}
+
+// The same, by the appenders.
+fn append(k: usize, out: &mut Buf<u8>) with Alloc {
+    match k {
+        0 => wire::put_u8(out, 0xfe),
+        1 => wire::put_i8(out, -3),
+        2 => wire::put_u16_le(out, 0x1234),
+        3 => wire::put_u16_be(out, 0x1234),
+        4 => wire::put_i16_le(out, -2),
+        5 => wire::put_i16_be(out, -2),
+        6 => wire::put_u32_le(out, 0x12345678),
+        7 => wire::put_u32_be(out, 0x12345678),
+        8 => wire::put_i32_le(out, -9),
+        9 => wire::put_i32_be(out, -9),
+        10 => wire::put_u64_le(out, 0x0102030405060708),
+        11 => wire::put_u64_be(out, 0x0102030405060708),
+        12 => wire::put_i64_le(out, i64::MIN + 5),
+        13 => wire::put_i64_be(out, i64::MIN + 5),
+        14 => wire::put_f32_le(out, 1.5f32),
+        15 => wire::put_f32_be(out, 1.5f32),
+        16 => wire::put_f64_le(out, -0.1),
+        17 => wire::put_f64_be(out, -0.1),
+        18 => wire::put_uint_le(out, 0xaabbcc, 3),
+        19 => wire::put_uint_be(out, 0xaabbcc, 3),
+        20 => wire::put_varint(out, 300),
+        21 => wire::put_varint(out, u64::MAX),
+        22 => wire::put_zigzag(out, -70),
+        23 => wire::put_sleb128(out, -70),
+        24 => wire::put_sleb128(out, i64::MAX),
+        25 => wire::put_bytes(out, b"seven b"),
+        26 => wire::put_bytes(out, b""),
+        27 => out.extend_from_slice(b"raw"),
+        28 => {},
+        _ => wire::put_varint(out, 0),
+    }
+}
+
+#[test]
+fn writes_what_the_appenders_append() with Alloc, Panic {
+    for k in 0..KINDS {
+        let want: Buf<u8> = Buf::new();
+        want.push(9);
+        append(k, &mut want);
+        for n in 1..14usize {
+            let room = [0xeeu8; 14];
+            let w = WriteCursor::new(&mut room[..n]);
+            assert(w.put_u8(9).is_ok(), "a first byte");
+            let r = write(k, &mut w);
+            if want.len() <= n {
+                assert_eq(r, Ok(()));
+                assert_eq(w.written(), &want[..]);
+                assert_eq(w.position() + w.remaining(), n)
+            } else {
+                assert_eq(r, Err(Full));
+                assert_eq(w.written(), b"\x09")
+            }
+        }
+    }
+}
+
+#[test]
+fn a_full_cursor_takes_what_still_fits() with Alloc, Panic {
+    let room = [0u8; 3];
+    let w = WriteCursor::new(&mut room);
+    assert_eq(w.put_u16_be(1), Ok(()));
+    assert_eq(w.put_u16_be(2), Err(Full));
+    assert_eq(w.put_u8(3), Ok(()));
+    assert_eq(w.put_u8(4), Err(Full));
+    assert_eq(w.put_slice(b""), Ok(()));
+    assert_eq(w.remaining(), 0);
+    assert_eq(&room[..], b"\0\x01\x03")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

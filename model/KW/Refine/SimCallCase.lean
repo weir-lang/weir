@@ -39,7 +39,7 @@ theorem ctlK_call {p : Program} {n : Nat} (hA : CtlA p n) (hB : CtlB p n) :
     fun ok s1 ⟨hs1, hok, _, _⟩ _ _ => ?_)
   subst hs1 hok
   have hprog : Check.usesMut s1.prog = false := hw.prog ▸ hw.mutFree.prog
-  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callInst_free hprog,
+  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callStores_free hprog, Check.callInst_free hprog,
     Check.callResultOrigins_free hprog, Check.callOwners_free hprog, Check.callAfterArgs_free hprog,
     Check.callTypes_free hprog, Check.entryEnds_free hprog, List.append_nil, CTy.subst_nil, Bool.or_false, bind_assoc, pure_bind]
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono (hA _ args _ l s1 hin' hw

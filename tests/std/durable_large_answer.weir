@@ -1,0 +1,64 @@
+// An answer the op may give and a stranger's bytes may not hold is journaled and replayed: past the
+// nesting and the elements of no bytes that `std::codec::from_bytes` takes by default.
+use std::buf::{Buf};
+use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode, from_bytes, to_bytes};
+use std::durable::{Durable, JournalFile, Workflow, open_journal};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::test::{assert, assert_eq};
+
+struct Marks {
+    v: u8,
+    gone: Buf<Unit>,
+}
+
+impl Decode for Marks = DeriveDecode;
+
+impl Encode for Marks = DeriveEncode;
+
+effect Service {
+    once fn marks(n: usize) -> Marks;
+}
+
+handler Calls(n: &Atomic<Int>): shared for Service with Alloc portable {
+    tail fn marks(n) {
+        self.n.fetch_add(1, SeqCst);
+        let m = Marks { v: 7, gone: Buf::new() };
+        m.gone.resize(n, ());
+        m
+    }
+}
+
+fn run(d: &Dir, calls: &Atomic<Int>) -> usize with
+    Fs,
+    Alloc {alloc: tail} portable,
+    Panic portable,
+{
+    let Ok(f) = open_journal(d, Workflow { id: 1 }) else { return 0 };
+    let n = with JournalFile(&f) {
+        with Calls(calls);
+        with Durable::<Service>;
+        let m = marks(1500);
+        m.gone.len()
+    };
+    let _ = f.close();
+    n
+}
+
+#[test]
+fn a_large_answer_replays() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let d = root().expect("root");
+    let calls = atomic(0);
+    assert_eq(run(&d, &calls), 1500);
+    assert_eq(run(&d, &calls), 1500);
+    assert_eq(calls.load(SeqCst), 1);
+    let m = Marks { v: 7, gone: Buf::new() };
+    m.gone.resize(1500, ());
+    assert(from_bytes::<Marks>(&to_bytes(&m)[..]).is_err(), "a stranger's is refused")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

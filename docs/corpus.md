@@ -551,6 +551,8 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-loan-closures-own-capability-is-left-an-ended-borrow** ❌ R-Loan: the closure stores `&*p` where its own capability lends, then writes `*p`, and is called with `e`
 
+**R-loan-destroy-enters-an-allocator-of-a-reborrow** ❌ R-Loan: the innermost allocator holds `&mut *e`, `w` is taken through `e` beside it, and the bare `destroy` enters the allocator, whose `free` writes there: a shared borrow of `e` ended the allocator's, which still says whose `&mut` it refined (decision 17139)
+
 **A-loan-kept-operand** ✅ value 9: R-loan-kept-operand's neighbours: a result that holds no loan of the operand ends none, and one that does ends none of another field, nor what is read before (decision 16735)
 
 **R-loan-kept-operand** ❌ R-Loan: `ro(&mut a)`, whose result keeps the operand's loan, takes it as `&a` would, ending the `&mut a` held beside it: in a literal, in a store, in a `let` (clause 16; decision 16735)
@@ -7321,7 +7323,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-store-lock-callback-aborts-past-guard** ❌ R-Escape: a lock's callback stores a borrow of `x` in `p` and aborts through a guard to a `with` around, after which `p` is read
 
-**R-store-op-puts-behind-local-of-param** ❌ R-Escape, R-Loan: `gc` copies the `&T` it is lent to a local and hands the op `&mut` of that; the clause, to which `T` is a mutex, stores there what outlives the `with`
+**R-store-op-puts-behind-local-of-param** ❌ R-Loan: `gc` copies the `&T` it is lent to a local and hands the op `&mut` of that; the clause, to which `T` is a mutex, stores there what outlives the `with`
 
 **A-store-replace-whole-param** ✅ `replace` of a parameter whole, by a struct that holds an `&mut` the caller lent
 
@@ -7755,7 +7757,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-loan-of-a-result-that-is-one-of-two** ✅ R-Loan: `w` is one of two parameters lent `&mut`, one field of it is lent and the other written (value 1)
 
-**R-loan-op-handed-what-the-state-reserves** ❌ R-Loan, R-Escape: `viaop` is handed a borrow through `h.t` and one through `h.w` in one struct, and hands it to an op that may keep both
+**R-loan-op-handed-what-the-state-reserves** ❌ R-Loan: `viaop` is handed a borrow through `h.t` and one through `h.w` in one struct, and hands it to an op that may keep both
 
 **R-loan-op-stores-its-argument-in-another** ❌ R-Loan: an op's clause stores its second argument in its first, and what the second lent is written afterwards
 
@@ -8483,9 +8485,9 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-store-keep-drop-glue-generic-owned** ✅ R-store-keep-drop-glue-generic-mutex with `D<T: owned>` and the clause storing the element's value into a `Mutex[Int]`: nothing behind `&T` can be handed a borrow, so the glue leaves none in `*self.xs` (decision 13030)
 
-**R-store-keep-generic-mutex-grow** ❌ R-ShapeStable, R-Loan: a generic `tie<T>` handed `&Buf<T>` performs a `keep` op on two of its elements, whose clause stores one into the other's `Mutex`; the caller then grows the buffer and reads the stored borrow
+**R-store-keep-generic-mutex-grow** ❌ R-ShapeStable: a generic `tie<T>` handed `&Buf<T>` performs a `keep` op on two of its elements, whose clause stores one into the other's `Mutex`; the caller then grows the buffer and reads the stored borrow
 
-**R-store-keep-generic-mutex-third-mut** ❌ R-ShapeStable, R-Store, R-Loan: R-store-keep-generic-mutex-grow with a third op parameter `c: &mut Option<&Int>`, so the perform crosses its arguments through a writable one too
+**R-store-keep-generic-mutex-third-mut** ❌ R-ShapeStable, R-Store: R-store-keep-generic-mutex-grow with a third op parameter `c: &mut Option<&Int>`, so the perform crosses its arguments through a writable one too
 
 **A-store-keep-generic-owned** ✅ R-store-keep-generic-mutex-grow's `tie` with `T: owned`, the `keep` clause storing the element's value, not a borrow of it, into the other's `Mutex[Int]`: nothing behind `&T` can be handed a borrow, so `tie` leaves none in `*xs`
 
@@ -10195,11 +10197,13 @@ Every function is checked once, reachable or not, under bounds on its capability
 
 **R-bound-onabort-helper** ❌ R-Bound
 
-**R-bound-once-result-deps** ❌ R-Escape, R-Escape
+**R-bound-once-result-deps** ❌ R-Escape
 
 **R-bound-spawn-dispatch** ❌ R-Bound
 
 **A-bound-tail-result-local** ✅ One check of `get` serves `handler F(r: &Int) for Rd { tail peek() { self.r } }` and `handler T(n: Int) for Rd { tail peek() { &self.n } }`
+
+**R-escape-callee-stores-its-capabilitys-answer** ❌ R-Escape: a function stores through its `&mut` parameter what its capability answered, a borrow of the instance's state: the caller's `q` holds it past the `with`, by the call itself and by a call in between (R-HandOut clause 3)
 
 **R-escape-with-holder-at-store** ❌ R-Escape: `b` comes to borrow the state of `h` at line 13, inside the `with`; its exit reports `b` at that store, as a block end reports a holder, and `*b` after it reads the ended state
 
@@ -10208,6 +10212,8 @@ Every function is checked once, reachable or not, under bounds on its capability
 **R-finally-own-cap-private-helper** ❌ R-Conform
 
 **R-finally-own-cap-pub-helper** ❌ R-Conform
+
+**A-handout-call-takes-what-the-clauses-lend** ✅ R-HandOut: a function hands back what its capability answered; the caller supplies an instance whose clauses lend what its field borrows, never its state, so the answer outlives the `with` (clause 3, decision 17136; value 5)
 
 #### P.2 Handlers and drop glue checked once (decision 125, §8 WP1 bullets)
 
@@ -12996,6 +13002,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 #### S.3 Handing by place path (R-Loan clause 17; decisions 1310–1311)
 
 Borrows handed together whose place paths are apart meet only through what they reach beyond those places; the neighbours whose paths meet keep their R-Loan, each witnessed by the `shape` monitor.
+
+**A-footprint-field-a-let-names-only-read** ✅ R-Footprint: a function that names the `&mut` a field holds by a `let`, and lends the name to one that only reads, writes nothing: the caller's shared borrow of the value outlives the call (value 4)
+
+**R-footprint-field-a-let-names-written-past-it** ❌ R-Loan: `f` names the `&mut` a field holds by a `let` and lends the name to one that writes past it: `f` writes what its parameter reaches, so the caller's shared borrow of that ends at the call (R-Footprint clause 12)
 
 **A-loan-hand-box-fields** ✅ R-Loan: disjoint fields of a box's contents handed together, `bump(&mut (*bx).a, &(*bx).b)` (decision 1310; formerly R-Loan)
 

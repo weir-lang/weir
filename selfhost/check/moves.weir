@@ -450,6 +450,11 @@ struct Known {
     named: Buf<Buf<usize>>,
     // The locals that a row ends.
     ended: BitSet<u32>,
+    // By local, the rows that name it, and those that end it or its scope, in their order.
+    names: Buf<Buf<usize>>,
+    ends: Buf<Buf<usize>>,
+    // By value, `settling`.
+    settled: Buf<Option<InstId>>,
 }
 
 // `rows`: that of each of `wants`, by which it is found.
@@ -572,6 +577,7 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
             ended.insert(l.0);
         }
     };
+    let (names, ends) = by_local(cx);
     let known = Known {
         lives,
         frees,
@@ -583,6 +589,9 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
         runs: again(cx),
         named: named(cx, &caps),
         ended,
+        names,
+        ends,
+        settled: settling(cx),
         uses: caps,
     };
     let rows: Buf<(usize, usize)> = Buf::with_capacity(wants.len());
@@ -590,6 +599,27 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
     rows.sort_unstable();
     with Notes(f, &wants, &rows, &known, m);
     n.replay(cx)
+}
+
+// By local, the rows that name it, and those that end it or its scope.
+fn by_local(cx: &Cx) -> (Buf<Buf<usize>>, Buf<Buf<usize>>) with Alloc, Panic {
+    let (names, ends): (Buf<Buf<usize>>, Buf<Buf<usize>>) = (Buf::new(), Buf::new());
+    names.resize_with(cx.locals.len(), || Buf::new());
+    ends.resize_with(cx.locals.len(), || Buf::new());
+    let adds = |to: &mut Buf<Buf<usize>>, l: LocalId, k: usize| {
+        if let Some(ks) = to.as_mut_slice().get_mut(usize::from(l.0)) { ks.push(k) }
+    };
+    for r in &cx.here.trace.rows, k in 0usize.. {
+        match r.act {
+            Names(l) => adds(&mut names, l, k),
+            Reads(_, p) => adds(&mut names, p.root, k),
+            Takes(_, t) => adds(&mut names, t.place.root, k),
+            Ends(l, _) => adds(&mut ends, l, k),
+            Leaves(ls, _) => for &l in rows(&cx.here.trace.ended, ls) { adds(&mut ends, l, k) },
+            _ => (),
+        }
+    };
+    (names, ends)
 }
 
 // The rows that may use each instance: by naming it, or as they end or free what does. `uses` are the
@@ -956,12 +986,16 @@ fn raised(cx: &mut Cx, f: &Follow, k: u32, at: (usize, usize)) -> Buf<TyId> with
         _ => (Buf::from_slice(rows(&cx.here.trace.deps, c.caps)), None),
     };
     let caps = f.caps_of(cx, cx.here.row);
+    if given.is_empty() { return out };
+    let inside: BitSet<u32> = BitSet::new();
+    for r in &cx.here.trace.rows[at.0..at.1.max(at.0)] {
+        if let Act::Installs(j, _) = r.act {
+            inside.insert(j.0);
+        }
+    };
     for &i in &given {
         let of = cx.here.trace.insts[i.0].of ?? continue;
-        let inside = (at.0..at.1).iter().any(
-            |r| if let Act::Installs(j, _) = cx.here.trace.rows[r].act { i == j } else { false },
-        );
-        if inside { continue };
+        if inside.contains(i.0) { continue };
         let b = by_of(cx, i);
         let to = cx.prog.inst(&cx.types, cx.prog.effect(of.effect).tparams, of.args);
         for &e in &Buf::from_slice(rows(&cx.prog.effect_ids, cx.prog.effect(of.effect).includes)) {
@@ -1681,7 +1715,7 @@ fn state(
         let t = cx.local_of(of).ty;
         if owns(cx, t) && !known.holding[at].contains(i) { continue };
         // An owner that nothing names later is only released, which runs what is behind it.
-        let used = !owns(cx, t) || names_later(cx, known, of, row);
+        let used = !owns(cx, t) || names_later(known, of, row);
         // Code that ends `self` holds its fields as its own.
         if let Some(f) = cx.here.fields.iter().find(|f| f.1 == of) {
             out.now = Whose { part: f.0, ..Whose::blank(Keeper::State) };
@@ -1690,7 +1724,7 @@ fn state(
             continue
         };
         out.now.by = if used { Keeper::Local(of) } else { Keeper::Freed(of) };
-        if !used { out.now.used = released(cx, of, row) };
+        if !used { out.now.used = released(cx, known, of, row) };
         out.now.excl = cx.has_mut(t);
         // What one that stays borrows adds nothing.
         typed(cx, t, &mut out);
@@ -1717,7 +1751,7 @@ fn state(
         let t = cx.here.trace.val(v).0;
         if !cx.portable(t) && !live::is_made(cx, v, row) { continue };
         out.now = Whose { excl: cx.has_mut(t), ..Whose::blank(Keeper::Value(t)) };
-        if let Some(i) = settled(cx, v) {
+        if let Some(i) = known.settled[..].get(i).copied().flatten() {
             let of = cx.here.trace.insts[i.0];
             // That of a `with` around is not there yet.
             let around = known.withs.iter().any(|w| of.cap == Some(w.0) && w.1 < row && row < w.2);
@@ -1833,17 +1867,21 @@ fn state(
     out.done()
 }
 
-// The instance whose `with` body `v` leaves.
-fn settled(cx: &Cx, v: ValId) -> Option<InstId> with Panic {
+// By value, the instance whose `with` body it leaves.
+fn settling(cx: &Cx) -> Buf<Option<InstId>> with Alloc, Panic {
     let t = &cx.here.trace;
+    let out: Buf<Option<InstId>> = Buf::new();
     for r in &t.rows {
-        let Act::Leaves(ls, w) = r.act else { continue };
-        if w != v { continue };
-        for &l in rows(&t.ended, ls) {
-            if !origin::is_local(l) && l != SELF { return Some(origin::instance_of(l)) }
-        }
+        let Act::Leaves(ls, v) = r.act else { continue };
+        if v == NONE { continue };
+        let k = usize::from(v.0);
+        if out.len() <= k { out.resize(k + 1, None) };
+        if out[k].is_some() { continue };
+        out[k] = rows(&t.ended, ls).iter().find(|l| !origin::is_local(**l) && **l != SELF).map(
+            |l| origin::instance_of(*l),
+        )
     };
-    None
+    out
 }
 
 // Where the body of the `with` that installs `c` is.
@@ -1884,21 +1922,12 @@ fn glue_of(cx: &Cx, f: &Follow, known: &Known, of: LocalId, row: usize) -> Buf<B
 }
 
 // The same of local `l`.
-fn names_later(cx: &Cx, known: &Known, l: LocalId, row: usize) -> Bool with Panic {
-    for r in &cx.here.trace.rows, k in 0.. {
-        if k == row { continue };
-        if k < row && !known.bodies.iter().any(|b| b.0 <= k && k < b.1 && b.0 <= row && row < b.1) {
-            continue
-        };
-        let x = match r.act {
-            Names(x) => x,
-            Reads(_, p) => p.root,
-            Takes(_, t) => t.place.root,
-            _ => continue,
-        };
-        if x == l { return true }
-    };
-    false
+fn names_later(known: &Known, l: LocalId, row: usize) -> Bool with Panic {
+    known.names[l.0].iter().any(|&k| {
+        row < k
+            || k < row
+                && known.bodies.iter().any(|b| b.0 <= k && k < b.1 && b.0 <= row && row < b.1)
+    })
 }
 
 // What uses capability `c`, which is `b`, unnamed past `row`: the end of a local that lives there, or a
@@ -1965,18 +1994,10 @@ fn is_named(cx: &Cx, known: &Known, i: InstId, row: usize, before: Bool) -> Bool
 }
 
 // Where past `row` the owner `l` goes.
-fn released(cx: &Cx, l: LocalId, row: usize) -> Option<(u32, Usage)> with Panic {
-    let t = &cx.here.trace;
-    for r in &t.rows[row + 1..] {
-        match r.act {
-            Ends(x, _) if x == l => return Some((r.line, Usage::Destroy(l))),
-            Leaves(ls, _) if rows(&t.ended, ls).contains(&l) => {
-                return Some((r.line, Usage::Release(l)))
-            },
-            _ => (),
-        }
-    };
-    None
+fn released(cx: &Cx, known: &Known, l: LocalId, row: usize) -> Option<(u32, Usage)> with Panic {
+    let k = known.ends[l.0].iter().copied().find(|&k| row < k)?;
+    let r = cx.here.trace.rows[k];
+    Some((r.line, if r.act is Act::Ends(_, _) { Usage::Destroy(l) } else { Usage::Release(l) }))
 }
 
 // Where past `row` instance `i` is used, or in a closure made before, and how.
