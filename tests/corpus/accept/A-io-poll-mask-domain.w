@@ -4,12 +4,12 @@ fn code(r: Result<Int, Int>) -> Int {
     match r { Ok(m) => m, Err(e) => e }
 }
 fn main[sy: Sys]() -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
-        Ok(l) => match sys_run[sy](op_connect(0x7f000001u32, 8080u16)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)) {
+        Ok(l) => match sys_run[sy](op_connect(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 9223372036854775807)) {
             Ok(c) => {
-                let ok = code(sys_run[sy](op_poll(&c, 4)));
-                let none = code(sys_run[sy](op_poll(&c, 0)));
-                let oneshot = code(sys_run[sy](op_poll(&c, 1073741828)));
+                let ok = code(sys_run[sy](op_poll(&c, 4, 9223372036854775807)));
+                let none = code(sys_run[sy](op_poll(&c, 0, 9223372036854775807)));
+                let oneshot = code(sys_run[sy](op_poll(&c, 1073741828, 9223372036854775807)));
                 sys_run[sy](op_close(c));
                 sys_run[sy](op_close(l));
                 ok *% 10000 +% none *% 100 +% oneshot

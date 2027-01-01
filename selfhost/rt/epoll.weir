@@ -7,8 +7,8 @@
 use std::buf::{Buf};
 use rt::futex::{Futex};
 use rt::keyed::{Keyed, Place};
-use rt::net::{Bells, ERR, FileOps, HUP, IN, OUT, Sockets, answered, at_once, attempt};
-use rt::op::{Answer, ECANCELED, EEXIST, EINTR, EINVAL, Flight, Landed, Request};
+use rt::net::{Bells, ERR, FileOps, HUP, IN, OUT, Sockets, answered, at_once, attempt, last};
+use rt::op::{Answer, ECANCELED, EEXIST, EINTR, EINVAL, ETIMEDOUT, Flight, Landed, Request};
 use rt::sys::{halt};
 
 pub effect Epoll {
@@ -82,20 +82,28 @@ struct Watch: forget copy {
     closes: u32 = 0,
 }
 
-// An op on the list of `fd`, until one of `events`.
+// An op on the list of `fd`, until one of `events` or its alarm.
 struct Wait: forget copy {
     request: Request,
     fd: i32,
     events: u32,
+    alarm: Option<Place>,
     next: Option<Place>,
     back: Option<Place>,
 }
 
+// A deadline, of a timer or of a wait.
 struct Timer: forget copy {
     due: i64,
     // How many began before it: of two due at once the older ends first.
     after: u64,
     of: Place,
+}
+
+// Where in the heap a deadline is, and the wait it ends, `None` for a timer.
+struct Alarm: forget copy {
+    at: usize,
+    wait: Option<Place>,
 }
 
 impl Timer {
@@ -110,8 +118,8 @@ pub struct Poller {
     waits: Keyed<Wait>,
     // By descriptor.
     watches: Buf<Watch>,
-    // Where in `timers` each timer is.
-    alarms: Keyed<usize>,
+    // What each of `timers` is of, by its op's key.
+    alarms: Keyed<Alarm>,
     // A heap, the next due first. Timers are not the kernel's: a program that waits because it has
     // no descriptor left could make none.
     timers: Buf<Timer>,
@@ -206,15 +214,20 @@ impl Poller {
         r
     }
 
-    // Leaves `f` on the list of `fd` until one of `events`.
-    fn wait(&mut self, f: Flight, fd: i32, events: u32, landed: &mut Landed) with
+    // Leaves `f` on the list of `fd` until one of `events`, or until `until`.
+    fn wait(&mut self, f: Flight, fd: i32, events: u32, until: i64, landed: &mut Landed) with
         Alloc,
         Epoll,
         Sockets,
     {
         let next = self.watch(fd).first;
         let (key, request) = f.lend();
-        let p = self.waits.insert(key, Wait { request, fd, events, next, back: None });
+        let w = Wait { request, fd, events, alarm: None, next, back: None };
+        let p = self.waits.insert(key, w);
+        if until != i64::MAX {
+            let a = self.arm(key, until, Some(p));
+            self.waits.at(p).alarm = Some(a)
+        };
         if let Some(n) = next { self.waits.at(n).back = Some(p) };
         self.watch(fd).first = Some(p);
         let e = self.register(fd);
@@ -224,7 +237,9 @@ impl Poller {
     // Takes the op at `p` off its list, for its answer.
     fn retire(&mut self, p: Place) -> Flight {
         let key = self.waits.key(p);
-        let Wait { request, fd, next, back, .. } = self.waits.remove(p);
+        let Wait { request, fd, alarm, next, back, .. } = *self.waits.at(p);
+        let _ = self.waits.remove(p);
+        if let Some(a) = alarm { self.disarm(a) };
         if let Some(n) = next { self.waits.at(n).back = back };
         if let Some(b) = back {
             self.waits.at(b).next = next
@@ -251,7 +266,8 @@ impl Poller {
         self.watched(fd)?.first
     }
 
-    pub fn submit(&mut self, f: Flight, landed: &mut Landed) with
+    // Takes `f`, whose wait ends at `until`.
+    pub fn submit(&mut self, f: Flight, until: i64, landed: &mut Landed) with
         Alloc {alloc: tail},
         Epoll,
         FileOps,
@@ -276,51 +292,77 @@ impl Poller {
             },
         };
         if let Some((fd, events)) = needs && self.lacks(fd, events) {
-            return self.wait(f, fd, events, landed)
+            // Something may have come that no event told of yet.
+            if until != i64::MAX && until <= now() {
+                let a = last(f.request_mut());
+                return self.end(f, a, landed)
+            };
+            return self.wait(f, fd, events, until, landed)
         };
         match attempt(f.request_mut()) {
-            Ended(a) => {
-                self.learn(f.request(), a);
-                landed.end(f, a)
-            },
+            Ended(a) => self.end(f, a, landed),
             Waits { fd, events } => {
                 self.found_gone(fd, events);
-                self.wait(f, fd, events, landed)
+                if until == i64::MAX || now() < until {
+                    return self.wait(f, fd, events, until, landed)
+                };
+                // A connection to this host may be made by now.
+                let a = if f.request().owned().is_some() {
+                    last(f.request_mut())
+                } else {
+                    Answer::failed(ETIMEDOUT)
+                };
+                landed.end(f, a)
             },
         }
     }
 
-    // A read that filled less than its buffer left nothing: more is an event again.
-    fn learn(&mut self, r: &Request, a: Answer) {
-        if let Recv { fd, into } = *r && let Some(n) = a.value() {
-            if n.wrap::<usize>() < into.len { self.found_gone(fd, IN) }
+    // Ends `f`, which was tried, with `a`.
+    fn end(&mut self, f: Flight, a: Answer, landed: &mut Landed) with Alloc, FileOps {
+        self.learn(f.request(), a);
+        landed.end(f, a)
+    }
+
+    // A read that filled less than its buffer left nothing: more is an event again. One of a child
+    // answers what one pipe had.
+    fn learn(&mut self, r: &Request, a: Answer) with FileOps {
+        if let Recv { fd, into, .. } = *r && let Some(n) = a.value() {
+            if n.wrap::<usize>() < into.len && child(fd) == 0 { self.found_gone(fd, IN) }
         }
     }
 
     pub fn cancel(&mut self, key: u64, landed: &mut Landed) with Alloc, Sockets {
         let a = Answer::failed(ECANCELED);
         if let Some(p) = self.waits.find(key) { return self.fail(p, a, landed) };
-        if let Some(p) = self.alarms.find(key) { landed.end(self.stop(p), a) }
+        if let Some(p) = self.alarms.find(key) {
+            self.disarm(p);
+            landed.back(key, a)
+        }
     }
 
-    // ── Timers ──
+    // ── Timers and deadlines ──
 
     fn start(&mut self, f: Flight, ns: i64, landed: &mut Landed) with Alloc, Futex {
         if ns <= 0 { return landed.end(f, Answer::of(0)) };
         let (key, _) = f.lend();
-        let i = self.timers.len();
-        let t = Timer { due: now() +| ns, after: self.began, of: self.alarms.insert(key, i) };
-        self.began +%= 1;
-        self.timers.push(t);
-        self.settle(i, t)
+        self.arm(key, now() +| ns, None);
     }
 
-    // Takes the timer at `p` out of the heap, for its answer.
-    fn stop(&mut self, p: Place) -> Flight {
-        let key = self.alarms.key(p);
-        let i = self.alarms.remove(p);
-        if let Some(last) = self.timers.pop() && i < self.timers.len() { self.settle(i, last) };
-        Flight::new(key, Request::Timer(0))
+    // A deadline at `due` for the op under `key`, of `wait` or a timer.
+    fn arm(&mut self, key: u64, due: i64, wait: Option<Place>) -> Place with Alloc {
+        let at = self.timers.len();
+        let of = self.alarms.insert(key, Alarm { at, wait });
+        let t = Timer { due, after: self.began, of };
+        self.began +%= 1;
+        self.timers.push(t);
+        self.settle(at, t);
+        of
+    }
+
+    // Takes the deadline at `p` out of the heap.
+    fn disarm(&mut self, p: Place) {
+        let Alarm { at: i, .. } = self.alarms.remove(p);
+        if let Some(last) = self.timers.pop() && i < self.timers.len() { self.settle(i, last) }
     }
 
     // Puts `t` where place `i` of the heap is free, or where order has it from there.
@@ -332,7 +374,7 @@ impl Poller {
             let u = all[up];
             if !t.before(u) { break };
             all[i] = u;
-            *alarms.at(u.of) = i;
+            alarms.at(u.of).at = i;
             i = up
         }
         loop {
@@ -349,20 +391,35 @@ impl Poller {
             };
             if !d.before(t) { break };
             all[i] = d;
-            *alarms.at(d.of) = i;
+            alarms.at(d.of).at = i;
             i = c
         };
         if i < all.len() { all[i] = t };
-        *alarms.at(t.of) = i
+        alarms.at(t.of).at = i
     }
 
-    fn fire(&mut self, landed: &mut Landed) with Alloc, Futex {
+    // Ends each timer and each wait whose deadline is there, the first due first.
+    fn fire(&mut self, landed: &mut Landed) with Alloc, FileOps, Futex, Sockets {
         if self.timers.len() == 0 { return };
         let now = now();
         while let Some(&t) = self.timers.as_slice().get(0) {
             if now < t.due { return };
-            landed.end(self.stop(t.of), Answer::of(0))
+            if let Some(p) = self.alarms.at(t.of).wait {
+                self.expire(p, landed)
+            } else {
+                let key = self.alarms.key(t.of);
+                self.disarm(t.of);
+                landed.back(key, Answer::of(0))
+            }
         }
+    }
+
+    #[inline(never)]
+    fn expire(&mut self, p: Place, landed: &mut Landed) with Alloc, FileOps, Sockets {
+        let Wait { request, .. } = *self.waits.at(p);
+        let a = last(&mut request);
+        let f = self.retire(p);
+        self.end(f, a, landed)
     }
 
     // How long a wait until `until` may be, in milliseconds: until the next timer, for ever as -1.

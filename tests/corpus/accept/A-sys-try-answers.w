@@ -4,13 +4,13 @@
 fn main[sy: Sys]() -> Int {
     let out = array_repeat(0u8, 1);
     let inb = array_repeat(0u8, 1);
-    match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
-        Ok(l) => match sys_run[sy](op_connect(0x7f000001u32, 8080u16)) {
-            Ok(cl) => match sys_run[sy](op_accept(&l)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)) {
+        Ok(l) => match sys_run[sy](op_connect(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 9223372036854775807)) {
+            Ok(cl) => match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                 Ok(sv) => {
-                    let early = match sys_try[sy](op_recv(&sv, array_view_mut(&mut inb))) { Some(r) => 0, None => 100 };
-                    let sent = match sys_try[sy](op_send(&cl, array_view(&out))) { Some(r) => 10, None => 0 };
-                    let read = match sys_try[sy](op_recv(&sv, array_view_mut(&mut inb))) {
+                    let early = match sys_try[sy](op_recv(&sv, array_view_mut(&mut inb), 9223372036854775807)) { Some(r) => 0, None => 100 };
+                    let sent = match sys_try[sy](op_send(&cl, array_view(&out), 9223372036854775807)) { Some(r) => 10, None => 0 };
+                    let read = match sys_try[sy](op_recv(&sv, array_view_mut(&mut inb), 9223372036854775807)) {
                         Some(r) => match r { Ok(n) => { if n == 1usize { 1 } else { 0 } }, Err(e) => 0 },
                         None => 0
                     };

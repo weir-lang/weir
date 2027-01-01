@@ -9,14 +9,14 @@ use time::{Clock, Duration, WallClock};
 use calendar::{Timestamp};
 use rand::{Random, Draw};
 use task::{Tasks};
-use net::{Net, Addr, Shutdown};
+use net::{Net, Shutdown};
 use fs::{Fs, Dir};
 use memfs::{MemTree, MemFs, root};
 use error::{ErrorKind, InputOutputError, AlreadyExists, DirectoryNotEmpty};
 use buf::{Buf};
 // `clear`'s `Dir::names` needs `std::scan`, which `std::fs` loads only for a program naming it.
 use scan::{};
-use device::{disk_lose, disk_settle, disk_unsynced, op_accept, op_close, op_connect, op_fstat, op_list, op_listen, op_mkdirat, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_write_at};
+use device::{NO_DEADLINE, disk_lose, disk_settle, disk_unsynced, op_accept, op_close, op_connect, op_fstat, op_linkat, op_list, op_listen, op_lock, op_mkdirat, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_set_size, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_write_at};
 use sched::{slot_bytes_at, slot_cancel_all, slot_done, slot_drop, slot_enabled, slot_fail_at, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_kill, slot_killed, slot_label, slot_label_at, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_reap_at, slot_short_at, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
 
 /// A clock stopped at `t` that runs no tasks: `sleep` moves it forward and returns at once.
@@ -847,12 +847,12 @@ handler NetWorld(
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
-    once fn listen_errno(addr: Addr, backlog: Int) cont k {
+    once fn listen_errno(addr: &[u8], backlog: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_listen(addr.ip, addr.port, backlog))
+            slot_submit(self.s, w, k, op_listen(addr, backlog, 0))
         }
     }
     once fn accept_errno(l: &Fd) cont k {
@@ -860,15 +860,15 @@ handler NetWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_accept(l))
+            slot_submit(self.s, w, k, op_accept(l, NO_DEADLINE))
         }
     }
-    once fn connect_errno(addr: Addr) cont k {
+    once fn connect_errno(addr: &[u8]) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_connect(addr.ip, addr.port))
+            slot_submit(self.s, w, k, op_connect(addr, NO_DEADLINE))
         }
     }
     once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k {
@@ -876,7 +876,7 @@ handler NetWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_recv(fd, b))
+            slot_submit(self.s, w, k, op_recv(fd, b, NO_DEADLINE))
         }
     }
     once fn send_errno(fd: &Fd, b: &[u8]) cont k {
@@ -884,7 +884,7 @@ handler NetWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_send(fd, b))
+            slot_submit(self.s, w, k, op_send(fd, b, NO_DEADLINE))
         }
     }
     once fn shutdown_errno(s: &Fd, how: Shutdown) cont k {
@@ -911,12 +911,12 @@ handler NetWorld(
             slot_submit(self.s, w, k, op_sockname(s, 1, b))
         }
     }
-    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(dir, path, flags))
+            slot_submit(self.s, w, k, op_openat(dir, path, flags, mode))
         }
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
@@ -954,12 +954,12 @@ handler NetWorld(
             slot_submit(self.s, w, k, op_size(f))
         }
     }
-    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+    once fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_mkdirat(dir, path))
+            slot_submit(self.s, w, k, op_mkdirat(dir, path, mode))
         }
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
@@ -970,12 +970,28 @@ handler NetWorld(
             slot_submit(self.s, w, k, op_removeat(dir, path))
         }
     }
-    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_renameat(dir, from, to))
+            slot_submit(self.s, w, k, op_renameat(dir, from, to, how))
+        }
+    }
+    once fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_linkat(dir, from, to))
+        }
+    }
+    once fn set_len_errno(f: &Fd, len: usize, reserve: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_set_size(f, len, reserve))
         }
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
@@ -1025,6 +1041,11 @@ handler NetWorld(
             let w = slot_new(self.s);
             slot_submit(self.s, w, k, op_symlinkat(dir, original, link))
         }
+    }
+    linear fn lock_errno(f: &Fd, how: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_lock(f, how));
+        ()
     }
     linear fn close_errno(fd: Fd) cont k {
         let w = slot_new(self.s);
@@ -1407,14 +1428,14 @@ fn clear(d: &Dir) with MemTree any, Alloc portable {
 }
 
 /// How a simulated disk misbehaves, each from the world's draws (systems.md §21.14). Of a
-/// hundred `read_at`, `write_at`, `sync`, metadata reads, link reads and `symlink`s, `fail` fail
-/// with `EIO` (5): a failed read, write or `symlink` leaves the disk as it was (Linux's `statx`,
+/// hundred `read_at`, `write_at`, `sync`, `set_len`, metadata reads, link reads, `symlink`s and
+/// `hard_link`s, `fail` fail with `EIO` (5): a failed read, write or link leaves the disk as it was (Linux's `statx`,
 /// `readlink` and `symlink` meet a failing disk too), and a failed `sync` leaves what it was to
 /// make durable (a file's unsynced writes, a directory's unsynced names) readable but never
 /// durable: a later `sync` succeeds without making it so, and any crash takes it back, as
 /// Linux's has since 4.13 (its
-/// rare arm: taken back at once, as if evicted from the cache); of a hundred `write_at`, `full`
-/// fail with `ENOSPC` (28); of a hundred `read_at` and `write_at` of more than one byte, `short`
+/// rare arm: taken back at once, as if evicted from the cache); of a hundred `write_at` and
+/// `set_len_allocated`, `full` fail with `ENOSPC` (28); of a hundred `read_at` and `write_at` of more than one byte, `short`
 /// move fewer, a strictly short part (`Draw.part`); and right after an op that changed the disk
 /// the machine crashes `crash` times in a hundred (`disk_world`). All four 0: the disk never
 /// misbehaves.
@@ -1437,6 +1458,17 @@ fn byte_fault(disk: Disk, write: Bool, n: usize) -> Result<usize, Int> with Draw
         Ok(Draw.part(n.wrap::<Int>()).wrap::<usize>())
     } else {
         Ok(n)
+    }
+}
+
+// The errno a change of a file's length fails with, if it does: its room is taken as a write's is.
+fn len_fault(disk: Disk, reserve: Int) -> Option<Int> with Draw {
+    if eio(disk.fail) {
+        Some(5)
+    } else if reserve == 1 && enospc(disk.full) {
+        Some(28)
+    } else {
+        None
     }
 }
 
@@ -1553,6 +1585,15 @@ handler DiskFaults(disk: Disk): shared strict cross for Fs with
     fn symlink_errno(dir, original, link) {
         if eio(self.disk.fail) { Err(5) } else { symlink_errno(dir, original, link) }
     }
+    fn hard_link_errno(dir, from, to) {
+        if eio(self.disk.fail) { Err(5) } else { hard_link_errno(dir, from, to) }
+    }
+    fn set_len_errno(f, len, reserve) {
+        match len_fault(self.disk, reserve) {
+            Some(e) => Err(e),
+            None => set_len_errno(f, len, reserve),
+        }
+    }
     ..Fs
 }
 
@@ -1594,7 +1635,7 @@ const DIR: Int = 32;
 // `disk_world`'s machine (systems.md §21.14): `std::memfs::MemFs` over the root's `Loopback`,
 // whose simulated tree is the disk, its root the directory `home` beneath `top`, with the
 // disk's faults decided in each op's clause. An op that changes the disk (a `write_at`, `sync`,
-// `mkdir`, `remove` or `rename`, an `open` that creates or truncates) sets `after`, and the
+// `set_len`, `mkdir`, `remove`, `rename` or `hard_link`, an `open` that creates or truncates) sets `after`, and the
 // boot's next op but `close` is a crash point: a crash settles the disk, sets `down` and cancels
 // the boot there, before that op. From then on every op but `close` is cancelled in its clause;
 // a `close`, which `Fs` never cancels, meets a disk with nothing unsynced, so the dying boot
@@ -1614,16 +1655,16 @@ handler DiskWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(self.top, self.home, READ | DIR))
+            slot_submit(self.s, w, k, op_openat(self.top, self.home, READ | DIR, 0o644))
         }
     }
-    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) cont k {
         if stops(self.down, &self.after, self.disk.crash) {
             cancel k
         } else {
             self.after.store(flags & (CREATE | TRUNC) != 0, SeqCst);
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(dir, path, flags))
+            slot_submit(self.s, w, k, op_openat(dir, path, flags, mode))
         }
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
@@ -1681,13 +1722,13 @@ handler DiskWorld(
             slot_submit(self.s, w, k, op_size(f))
         }
     }
-    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+    once fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) cont k {
         if stops(self.down, &self.after, self.disk.crash) {
             cancel k
         } else {
             self.after.store(true, SeqCst);
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_mkdirat(dir, path))
+            slot_submit(self.s, w, k, op_mkdirat(dir, path, mode))
         }
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
@@ -1699,13 +1740,38 @@ handler DiskWorld(
             slot_submit(self.s, w, k, op_removeat(dir, path))
         }
     }
-    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) cont k {
         if stops(self.down, &self.after, self.disk.crash) {
             cancel k
         } else {
             self.after.store(true, SeqCst);
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_renameat(dir, from, to))
+            slot_submit(self.s, w, k, op_renameat(dir, from, to, how))
+        }
+    }
+    once fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        if stops(self.down, &self.after, self.disk.crash) {
+            cancel k
+        } else if eio(self.disk.fail) {
+            resume k(Err(5))
+        } else {
+            self.after.store(true, SeqCst);
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_linkat(dir, from, to))
+        }
+    }
+    once fn set_len_errno(f: &Fd, len: usize, reserve: Int) cont k {
+        if stops(self.down, &self.after, self.disk.crash) {
+            cancel k
+        } else {
+            match len_fault(self.disk, reserve) {
+                Some(e) => resume k(Err(e)),
+                None => {
+                    self.after.store(true, SeqCst);
+                    let w = slot_new(self.s);
+                    slot_submit(self.s, w, k, op_set_size(f, len, reserve))
+                },
+            }
         }
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
@@ -1766,6 +1832,11 @@ handler DiskWorld(
             let w = slot_new(self.s);
             slot_submit(self.s, w, k, op_symlinkat(dir, original, link))
         }
+    }
+    linear fn lock_errno(f: &Fd, how: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_lock(f, how));
+        ()
     }
     linear fn close_errno(fd: Fd) cont k {
         // A close brings what was written to the disk, so the machine may crash before it does.
@@ -2069,9 +2140,9 @@ handler Powered(left: &Atomic<Int>, how: Int, ways: &Atomic<Int>): shared cross 
     Loopback portable,
     Dead,
 {
-    fn open_errno(dir, path, flags) {
+    fn open_errno(dir, path, flags, mode) {
         on(self.left, self.how, self.ways);
-        open_errno(dir, path, flags)
+        open_errno(dir, path, flags, mode)
     }
     fn read_at_errno(f, b, off) {
         on(self.left, self.how, self.ways);
@@ -2089,17 +2160,25 @@ handler Powered(left: &Atomic<Int>, how: Int, ways: &Atomic<Int>): shared cross 
         on(self.left, self.how, self.ways);
         size_errno(f)
     }
-    fn mkdir_errno(dir, path) {
+    fn mkdir_errno(dir, path, mode) {
         on(self.left, self.how, self.ways);
-        mkdir_errno(dir, path)
+        mkdir_errno(dir, path, mode)
     }
     fn remove_errno(dir, path) {
         on(self.left, self.how, self.ways);
         remove_errno(dir, path)
     }
-    fn rename_errno(dir, from, to) {
+    fn rename_errno(dir, from, to, how) {
         on(self.left, self.how, self.ways);
-        rename_errno(dir, from, to)
+        rename_errno(dir, from, to, how)
+    }
+    fn hard_link_errno(dir, from, to) {
+        on(self.left, self.how, self.ways);
+        hard_link_errno(dir, from, to)
+    }
+    fn set_len_errno(f, len, reserve) {
+        on(self.left, self.how, self.ways);
+        set_len_errno(f, len, reserve)
     }
     fn list_errno(dir, b, at) {
         on(self.left, self.how, self.ways);
@@ -2124,6 +2203,11 @@ handler Powered(left: &Atomic<Int>, how: Int, ways: &Atomic<Int>): shared cross 
     fn symlink_errno(dir, original, link) {
         on(self.left, self.how, self.ways);
         symlink_errno(dir, original, link)
+    }
+    fn lock_errno(f, how) {
+        let off = is_off(self.left, self.how, self.ways);
+        let r = lock_errno(f, how);
+        if off { Err(5) } else { r }
     }
     fn close_errno(fd) {
         let off = is_off(self.left, self.how, self.ways);
@@ -2142,9 +2226,9 @@ handler Failing(left: &Atomic<Int>, errno: Int): shared cross for Fs with
     Fs portable,
     Alloc portable,
 {
-    fn open_errno(dir, path, flags) {
+    fn open_errno(dir, path, flags, mode) {
         fails(self.left, self.errno)?;
-        open_errno(dir, path, flags)
+        open_errno(dir, path, flags, mode)
     }
     fn read_at_errno(f, b, off) {
         fails(self.left, self.errno)?;
@@ -2162,17 +2246,25 @@ handler Failing(left: &Atomic<Int>, errno: Int): shared cross for Fs with
         fails(self.left, self.errno)?;
         size_errno(f)
     }
-    fn mkdir_errno(dir, path) {
+    fn mkdir_errno(dir, path, mode) {
         fails(self.left, self.errno)?;
-        mkdir_errno(dir, path)
+        mkdir_errno(dir, path, mode)
     }
     fn remove_errno(dir, path) {
         fails(self.left, self.errno)?;
         remove_errno(dir, path)
     }
-    fn rename_errno(dir, from, to) {
+    fn rename_errno(dir, from, to, how) {
         fails(self.left, self.errno)?;
-        rename_errno(dir, from, to)
+        rename_errno(dir, from, to, how)
+    }
+    fn hard_link_errno(dir, from, to) {
+        fails(self.left, self.errno)?;
+        hard_link_errno(dir, from, to)
+    }
+    fn set_len_errno(f, len, reserve) {
+        fails(self.left, self.errno)?;
+        set_len_errno(f, len, reserve)
     }
     fn list_errno(dir, b, at) {
         fails(self.left, self.errno)?;
@@ -2197,6 +2289,17 @@ handler Failing(left: &Atomic<Int>, errno: Int): shared cross for Fs with
     fn symlink_errno(dir, original, link) {
         fails(self.left, self.errno)?;
         symlink_errno(dir, original, link)
+    }
+    fn lock_errno(f, how) {
+        let failed = fails(self.left, self.errno);
+        // A lock given up is, whatever the answer; one that failed was not taken.
+        if how == 0 {
+            failed.and(lock_errno(f, how))
+        } else if failed.is_ok() {
+            lock_errno(f, how)
+        } else {
+            failed
+        }
     }
     fn close_errno(fd) {
         let failed = fails(self.left, self.errno);

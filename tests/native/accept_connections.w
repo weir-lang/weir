@@ -1,6 +1,6 @@
 effect Sock {
-    once op listen(port: u16, backlog: Int) -> Result<Fd, Int>;
-    once op connect(port: u16) -> Result<Fd, Int>;
+    once op listen(at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
+    once op connect(at: &Slice u8) -> Result<Fd, Int>;
     linear op close(fd: Fd) -> Result<Unit, Int>;
 }
 effect Net {
@@ -11,14 +11,14 @@ effect Net {
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
 handler Open[rx: Reactor](s: Slots[Unit, once]) for Sock shared strict cross {
-    once listen(port: u16, backlog: Int) cont k {
+    once listen(at: &Slice u8, backlog: Int) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_listen(0x7f000001u32, port, backlog));
+        slot_submit[rx](self.s, w, k, op_listen(at, backlog, 0));
         ()
     }
-    once connect(port: u16) cont k {
+    once connect(at: &Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_connect(0x7f000001u32, port));
+        slot_submit[rx](self.s, w, k, op_connect(at, 9223372036854775807));
         ()
     }
     linear close(fd: Fd) cont k {
@@ -45,13 +45,13 @@ handler Open[rx: Reactor](s: Slots[Unit, once]) for Sock shared strict cross {
 handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once], l: &Fd, n: Atomic[Int], max: Int) for Net shared strict cross {
     once accept() cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_accept(self.l));
+        slot_submit[rx](self.s, w, k, op_accept(self.l, 9223372036854775807));
         ()
     }
     tail take() { let i = fetch_add(&self.n, 1, SeqCst); i < self.max }
     linear recv(fd: &Fd, b: &mut Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_recv(fd, b));
+        slot_submit[rx](self.s, w, k, op_recv(fd, b, 9223372036854775807));
         ()
     }
     linear close(fd: Fd) cont k {
@@ -108,11 +108,11 @@ fn acceptor[ex: Net portable migrates cross]() -> Unit {
 }
 fn main[rx: Reactor, th: Threads, al: Alloc]() -> Int {
     with ex0 = Open[rx](slots[al]()) {
-        match ex0.listen(2, 2) {
+        match ex0.listen(b"\x04\x00\x02\x00\x7f\x00\x00\x01", 2) {
             Ok(l) => {
-                let r1 = ex0.connect(2) on_abort { ex0.close(l); () };
+                let r1 = ex0.connect(b"\x04\x00\x02\x00\x7f\x00\x00\x01") on_abort { ex0.close(l); () };
                 match r1 { Ok(c1) => { ex0.close(c1); () }, Err(_) => event("connect") };
-                let r2 = ex0.connect(2) on_abort { ex0.close(l); () };
+                let r2 = ex0.connect(b"\x04\x00\x02\x00\x7f\x00\x00\x01") on_abort { ex0.close(l); () };
                 match r2 { Ok(c2) => { ex0.close(c2); () }, Err(_) => event("connect") };
                 with ex = Pool[rx, th](slots[al](), &l, atomic(0), 2) {
                     ex.spawn(|| -> Unit { acceptor[ex]() })

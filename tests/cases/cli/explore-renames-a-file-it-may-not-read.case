@@ -1,0 +1,48 @@
+# Under the overlay a name is moved, linked or swapped without what it holds being read: a file the
+# host lets no one read moves as it does under `weir run`, and its size is the host's still.
+-- file main.weir
+use std::device::{op_close, op_cwd, op_linkat, op_renameat, op_statat, sys_run};
+
+fn code(r: Result<Unit, Int>) -> Int {
+    match r {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+fn size(d: &Fd, p: &[u8]) -> Int with Sys {
+    let b = [0u8; 128];
+    match sys_run(op_statat(d, p, 0, &mut b)) {
+        Ok(_) => Int::from(b[32]),
+        Err(_) => 90,
+    }
+}
+
+fn main() -> Int with Sys {
+    match sys_run(op_cwd()) {
+        Ok(d) => {
+            let e = code(sys_run(op_renameat(&d, b"locked", b"moved", 0)));
+            e = e *% 100 +% code(sys_run(op_linkat(&d, b"moved", b"again")));
+            e = e *% 100 +% code(sys_run(op_renameat(&d, b"moved", b"plain", 2)));
+            e = e *% 100 +% size(&d, b"plain");
+            e = e *% 100 +% size(&d, b"moved");
+            let _ = sys_run(op_close(d));
+            e
+        },
+        Err(e) => e,
+    }
+}
+-- file locked (no newline)
+hello
+-- file plain (no newline)
+abc
+-- run chmod 000 locked
+-- run weir explore main.weir
+-- out
+paths: 1 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 503: 1 paths
+-- run weir run main.weir
+-- out
+outcome: value 503
+trace: 

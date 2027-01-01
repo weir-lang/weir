@@ -1,0 +1,68 @@
+// `std::thread` on the simulated machine, which has CPUs 0 and 1: what a thread asks holds for itself
+// and for those it starts, and what the system cannot give is an error that changes nothing.
+use std::buf::{Buf};
+use std::string::{println};
+use std::thread::{cpu_count, cpus, pin, set_name};
+
+effect Crew {
+    // How many of `n` threads, each pinned to CPU `i % 2`, and of the two each starts, may run on that
+    // CPU alone.
+    fn kept(n: usize) -> usize;
+}
+
+handler Pinned(): shared cross for Crew with Alloc, th: Threads {
+    fn kept(n) {
+        let kept = atomic(0usize);
+        par[th] i in 0..n {
+            let cpu = i % 2;
+            if pin(&[cpu]).is_ok() {
+                with Beneath(cpu);
+                let _ = kept.fetch_add(Crew.kept(2), SeqCst);
+            }
+        };
+        kept.load(SeqCst)
+    }
+}
+
+handler Beneath(cpu: usize): shared cross for Crew with Alloc, th: Threads {
+    fn kept(n) {
+        let kept = atomic(0usize);
+        par[th] _i in 0..n {
+            if cpus() == Buf::from_slice(&[self.cpu]) {
+                let _ = kept.fetch_add(1, SeqCst);
+            }
+        };
+        kept.load(SeqCst)
+    }
+}
+
+fn main() with Alloc, Stdout, Threads {
+    println(f"{cpus():?} {cpu_count()}");
+    println(f"{pin(&[]):?} {pin(&[2, 64, 8191, 8192, 4_000_000_000]):?} {cpus():?}");
+    println(
+        f"{set_name(b"exactly-fifteen"):?} {set_name(b"sixteen-bytes-it"):?} {set_name(b"a\0b"):?} {set_name(b""):?}",
+    );
+    // The kernel's own rule of how long a mask is.
+    println(
+        f"{cpus_errno(&mut [0u8; 4]):?} {cpus_errno(&mut [0u8; 12]):?} {cpus_errno(&mut [1u8; 16]):?}",
+    );
+    println(f"{pin(&[9, 1]):?} {cpus():?} {cpu_count()}");
+    println(f"{pin(&[0, 1]):?} {cpus():?}");
+    stack_size(1);
+    stack_size(1 << 30);
+    with Pinned();
+    println(f"{kept(4)} {threads_refused()}");
+    // The first of them ran here.
+    println(f"{cpus():?}")
+}
+
+//> [0, 1] 2
+//> Err(InvalidInput) Err(InvalidInput) [0, 1]
+//> Ok(()) Err(InvalidInput) Err(InvalidInput) Ok(())
+//> Err(22) Err(22) Ok(8)
+//> Ok(()) [1] 1
+//> Ok(()) [0, 1]
+//> 8 0
+//> [0]
+//> outcome: value ()
+//> trace:

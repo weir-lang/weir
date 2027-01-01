@@ -4,15 +4,15 @@
 effect Net {
     tail op waker() -> Waker;
     once op nap(w: Waker, ns: Int) -> Unit;
-    once op listen(w: Waker, port: u16, backlog: Int) -> Result<Fd, Int>;
-    once op connect(w: Waker, port: u16) -> Result<Fd, Int>;
+    once op listen(w: Waker, at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
+    once op connect(w: Waker, at: &Slice u8) -> Result<Fd, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
 }
 handler Faulty[lb: Loopback](s: Slots[Unit, once], misses: &Atomic[Int]) for Net shared strict cross {
     tail waker() { slot_new(self.s) }
     once nap(w: Waker, ns: Int) cont k { slot_submit[lb](self.s, w, k, op_timeout(ns)) }
-    once listen(w: Waker, port: u16, backlog: Int) cont k { slot_submit[lb](self.s, w, k, op_listen(0x7f000001u32, port, backlog)) }
-    once connect(w: Waker, port: u16) cont k { slot_submit[lb](self.s, w, k, op_connect(0x7f000001u32, port)) }
+    once listen(w: Waker, at: &Slice u8, backlog: Int) cont k { slot_submit[lb](self.s, w, k, op_listen(at, backlog, 0)) }
+    once connect(w: Waker, at: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_connect(at, 9223372036854775807)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     finally {
         loop {
@@ -41,9 +41,9 @@ fn main[lb: Loopback, al: Alloc]() -> Int {
     let out = atomic(0);
     with ex = Faulty[lb](slots[al](), &misses) {
         ex.nap(ex.waker(), 5);
-        let v = match ex.listen(ex.waker(), 18461, 4) {
+        let v = match ex.listen(ex.waker(), b"\x04\x00\x1d\x48\x7f\x00\x00\x01", 4) {
             Ok(l) => {
-                let r = ex.connect(ex.waker(), 18461) on_abort { ex.close(ex.waker(), l); () };
+                let r = ex.connect(ex.waker(), b"\x04\x00\x1d\x48\x7f\x00\x00\x01") on_abort { ex.close(ex.waker(), l); () };
                 ex.close(ex.waker(), l);
                 match r {
                     Ok(c) => { ex.close(ex.waker(), c); 1 },

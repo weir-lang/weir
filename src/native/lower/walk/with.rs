@@ -258,7 +258,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             None
         };
 
-        self.note_par_handler(hdecl, &cap_ids, frame_sname);
+        self.note_par_handler(hdecl, frame_sname);
         let body_fn_sym = self.cx.fresh_sym(&format!(
             "with_body.{}",
             mangle_inst(&hdecl.name, &key_targs)
@@ -284,6 +284,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             site: suspends.then(|| body_fn_sym.clone()),
             shielded,
             in_shield: false,
+            covered: false,
             isa,
         });
         let user_cid = CapId::User(inst.clone());

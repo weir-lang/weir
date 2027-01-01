@@ -5,16 +5,20 @@ use std::bytes::{};
 use std::cmp::{Ord};
 use std::raw::{ptr_addr, ptr_offset, ptr_slice_mut, slice_ptr};
 use std::slice::{sort_unstable_by};
+use rt::children;
+use rt::children::{Kernel};
 use rt::confine::{};
 use rt::futex::{Futex, Word, lock, unlock};
+use rt::handed;
 use rt::handed::{preopen};
 use rt::maps::{Leases, Memory, hold, let_go};
-use rt::op::{CLOSE, CWD, FSTAT, LIST, MKDIRAT, OPENAT, Op, PREOPEN, READLINKAT, READ_AT, REMOVEAT};
-use rt::op::{RENAMEAT, SIZE, STATAT, SYMLINKAT, SYNC, WRITE_AT};
-use rt::paths::{CLOEXEC, CREAT, EXCL, Errno, FOLDER, Files, HERE, INTR, INVAL, ISDIR};
-use rt::paths::{Moment, NOCTTY, NOENT, NONBLOCK, Name, Opened, PATH, Path, RANGE, RDWR, REMOVEDIR};
-use rt::paths::{SOCKET, SPIPE, Stat, TRUNC, WRONLY, directory, failure, nofollow};
-use rt::sys::{At, bytes, bytes_mut, halt};
+use rt::op::{CHILD_PIPE, CLOSE, CWD, FIND_PROGRAM, FSTAT, KILL, LINKAT, LIST, LOCK, MKDIRAT, OPENAT, Op, PREOPEN};
+use rt::op::{READLINKAT, READ_AT, REMOVEAT, RENAMEAT, SEARCH_PATH, SPAWN, SET_SIZE, SIZE, STATAT, SYMLINKAT, SYNC, WRITE_AT};
+use rt::paths::{APPEND, BADF, CLOEXEC, CREAT, EXCL, Errno, FOLDER, Files, HERE, INTR, INVAL, ISDIR};
+use rt::paths::{KEEP_SIZE, LOCK_EXCLUSIVE, LOCK_SHARED, Moment, NOCTTY, NODEV, NOENT, NONBLOCK, Name, PERM};
+use rt::paths::{Opened, PATH, Path, RANGE, RDWR, REMOVEDIR, SOCKET, SPIPE, Stat, TRUNC, UNLOCK, WRONLY};
+use rt::paths::{XDEV, directory, failure, nofollow};
+use rt::sys::{At, Heap, bytes, bytes_mut, halt};
 
 // The device's own, which counts what it closes.
 pub effect Device {
@@ -53,22 +57,35 @@ const O_DIR: i64 = 32;
 
 const O_MAP: i64 = 64;
 
+const O_APPEND: i64 = 128;
+
+const O_NOFOLLOW: i64 = 256;
+
+// The permissions a creation may ask for.
+const MODES: i64 = 0o777;
+
 // `flags` as the kernel takes them, where they are in OPENAT's domain (R-Path clause 2).
 fn asked(flags: i64) -> Option<i32> {
     let has = |f: i64| flags & f != 0;
     let base = CLOEXEC | NOCTTY;
-    if flags & !127 != 0 { return None };
+    if flags & !511 != 0 { return None };
     if has(O_DIR) {
-        return if flags & !(O_DIR | O_READ) == 0 { Some(base | directory()) } else { None }
+        return if flags & !(O_DIR | O_READ | O_NOFOLLOW) == 0 {
+            Some(base | directory() | if has(O_NOFOLLOW) { nofollow() } else { 0 })
+        } else {
+            None
+        }
     };
     let writes = has(O_WRITE);
-    if !writes && (!has(O_READ) || has(O_CREATE | O_TRUNC)) { return None };
+    if !writes && (!has(O_READ) || has(O_CREATE | O_TRUNC | O_APPEND)) { return None };
     if writes && has(O_MAP) || has(O_EXCL) && !has(O_CREATE) { return None };
     let f = base;
     if writes { f |= if has(O_READ) { RDWR } else { WRONLY } };
     if has(O_CREATE) { f |= CREAT };
     if has(O_TRUNC) { f |= TRUNC };
     if has(O_EXCL) { f |= EXCL };
+    if has(O_APPEND) { f |= APPEND };
+    if has(O_NOFOLLOW) { f |= nofollow() };
     // A FIFO nobody writes would block the open; a file does not mind.
     if has(O_MAP) { f |= NONBLOCK };
     Some(f)
@@ -76,7 +93,8 @@ fn asked(flags: i64) -> Option<i32> {
 
 fn open(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Leases, Memory {
     let flags = asked(op.x).ok_or(INVAL)?;
-    let mode = if flags & CREAT != 0 { 0o644 } else { 0 };
+    if op.y & !MODES != 0 { return Err(INVAL) };
+    let mode = if flags & CREAT != 0 { op.y.wrap() } else { 0 };
     let fd = Path::of(op.buf, op.len)?.open(op.fd.wrap(), flags, mode)?;
     if op.x & O_MAP != 0 && let Err(e) = hold(fd) {
         let _ = Device.close(fd);
@@ -94,9 +112,10 @@ fn entry(at: usize, len: usize) -> Result<Path, Errno> {
 }
 
 fn make(op: &Op) -> Result<Unit, Errno> with Alloc, Files {
+    if op.x & !MODES != 0 { return Err(INVAL) };
     let p = entry(op.buf, op.len)?;
     let d = p.parent(op.fd.wrap())?;
-    mkdirat(d.fd, p.last(), 0o755)
+    mkdirat(d.fd, p.last(), op.x.wrap())
 }
 
 // Unlinks a file, and removes a directory, which is what `unlink` answers ISDIR of.
@@ -109,13 +128,41 @@ fn remove(op: &Op) -> Result<Unit, Errno> with Alloc, Files {
     }
 }
 
-fn rename(op: &Op) -> Result<Unit, Errno> with Alloc, Files {
+// The op's two paths, each of an entry.
+fn both(op: &Op) -> Result<(Path, Path), Errno> {
     let from_ = Path::of(op.buf, op.len)?;
     let to = Path::of(op.buf2, op.len2)?;
-    if from_.is_dots() || to.is_dots() { return Err(INVAL) };
+    if from_.is_dots() || to.is_dots() { Err(INVAL) } else { Ok((from_, to)) }
+}
+
+fn rename(op: &Op) -> Result<Unit, Errno> with Alloc, Files {
+    if !(0 <= op.x <= 2) { return Err(INVAL) };
+    let (from_, to) = both(op)?;
     let a = from_.parent(op.fd.wrap())?;
     let b = to.parent(op.fd.wrap())?;
-    renameat(a.fd, from_.last(), b.fd, to.last())
+    renameat(a.fd, from_.last(), b.fd, to.last(), op.x.wrap())
+}
+
+// A slash after the first path follows a last link, which stays beneath the directory as any does:
+// what it leads to is opened there and named by `.`, and can be given no name, being a directory.
+fn name_again(op: &Op) -> Result<Unit, Errno> with Alloc, Files {
+    let (from_, to) = both(op)?;
+    let (a, name) = if from_.is_slashed() {
+        (from_.folder(op.fd.wrap())?, Name::of(b".\0"))
+    } else {
+        (from_.parent(op.fd.wrap())?, from_.last())
+    };
+    let b = match to.parent(op.fd.wrap()) {
+        Ok(b) => b,
+        // A name that is not there is told before a second path that leads nowhere.
+        Err(e) => return Err(Stat::at(a.fd, name).err() ?? e),
+    };
+    match linkat(a.fd, name, b.fd, to.last()) {
+        // Landlock refuses a link between two directories so, before the file system says EPERM.
+        Err(XDEV) if from_.is_slashed()
+            && Stat::of(a.fd)?.device() == Stat::of(b.fd)?.device() => Err(PERM),
+        r => r,
+    }
 }
 
 // The target is judged as a path is, and never looked up.
@@ -134,6 +181,44 @@ fn size(fd: i32) -> Result<i64, Errno> with Files {
         FOLDER => Err(ISDIR),
         SOCKET => Err(SPIPE),
         _ => Ok(s.size().wrap()),
+    }
+}
+
+// Makes the file `len` bytes long, its blocks taken first where `reserve` is 1, so that a full disk
+// refuses it whole.
+fn set_size(fd: i32, len: i64, reserve: i64) -> Result<Unit, Errno> with Files {
+    if len < 0 || !(0 <= reserve <= 1) { return Err(INVAL) };
+    if reserve == 1 && len != 0 {
+        match whole(|| fallocate(fd, KEEP_SIZE, 0, len)) {
+            Ok(()) => (),
+            // What it says of a descriptor that `ftruncate` calls no file open for writing.
+            Err(BADF | ISDIR | SPIPE | NODEV) => return Err(INVAL),
+            Err(e) => return Err(e),
+        }
+    };
+    whole(|| ftruncate(fd, len))
+}
+
+// `call`'s answer once no signal cuts it short.
+fn whole<F: Fn() -> Result<Unit, Errno>>(call: F) -> Result<Unit, Errno> with F::E {
+    loop {
+        let r = call();
+        if r != Err(INTR) { return r }
+    }
+}
+
+// A lock is the open file's, so two descriptors of one process are held apart as two processes are.
+fn lock_file(fd: i32, how: i64) -> Result<Unit, Errno> with Files {
+    let how = match how {
+        0 => UNLOCK,
+        1 => LOCK_SHARED,
+        2 => LOCK_EXCLUSIVE,
+        _ => return Err(INVAL),
+    };
+    match Stat::of(fd)?.kind() {
+        FOLDER => Err(ISDIR),
+        SOCKET => Err(INVAL),
+        _ => flock(fd, how),
     }
 }
 
@@ -409,7 +494,16 @@ fn list(dir: i32, to: usize, len: usize, first: u64) -> Result<i64, Errno> with
 
 // Closes `fd`, whatever it is, its data brought to the device first where `sync`: the first of what
 // went wrong. A close a signal cut short has closed.
-fn closed(fd: i32, sync: Bool) -> Result<Unit, Errno> with Device, Files, Leases, Memory {
+fn closed(fd: i32, sync: Bool) -> Result<Unit, Errno> with
+    Device,
+    Files,
+    Futex,
+    Heap,
+    Kernel,
+    Leases,
+    Memory,
+{
+    children::closing(fd);
     let held = let_go(fd);
     let synced = if sync { fdatasync(fd) } else { Ok(()) };
     let r = match Device.close(fd) {
@@ -419,7 +513,15 @@ fn closed(fd: i32, sync: Bool) -> Result<Unit, Errno> with Device, Files, Leases
     held.and(synced).and(r)
 }
 
-export "C" fn weir_dev_fs_close(fd: i32, sync: i32) -> i32 with Device, Files, Leases, Memory {
+export "C" fn weir_dev_fs_close(fd: i32, sync: i32) -> i32 with
+    Device,
+    Files,
+    Futex,
+    Heap,
+    Kernel,
+    Leases,
+    Memory,
+{
     match closed(fd, sync != 0) {
         Ok(()) => 0,
         Err(e) => e.0,
@@ -444,7 +546,16 @@ export "C" fn weir_dev_fs_at(op: &Op) -> i64 with Files {
     }
 }
 
-fn run(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Futex, Leases, Memory {
+fn run(op: &Op) -> Result<i64, Errno> with
+    Alloc,
+    Device,
+    Files,
+    Futex,
+    Heap,
+    Kernel,
+    Leases,
+    Memory,
+{
     let fd: i32 = op.fd.wrap();
     let nothing = |r: Result<Unit, Errno>| r.map(|_| 0);
     match op.code {
@@ -455,6 +566,8 @@ fn run(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Futex, Leases, 
         REMOVEAT => nothing(remove(op)),
         RENAMEAT => nothing(rename(op)),
         SYMLINKAT => nothing(link(op)),
+        // The kernel refuses the others there itself.
+        SIZE | FSTAT if children::is_opaque(fd) => Err(BADF),
         SIZE => size(fd),
         LIST => list(fd, op.buf, op.len, op.x.wrap()),
         SYNC => nothing(fdatasync(fd)),
@@ -462,6 +575,15 @@ fn run(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Futex, Leases, 
         FSTAT => stat(fd, op.buf, op.len),
         READLINKAT => read_link(op),
         CLOSE => nothing(closed(fd, op.y != 0)),
+        LINKAT => nothing(name_again(op)),
+        SET_SIZE => nothing(set_size(fd, op.x, op.y)),
+        LOCK => nothing(lock_file(fd, op.x)),
+        // The directory it starts in is a number of its own.
+        SPAWN => of_child(children::spawn(fd, op.x.wrap(), bytes(op.buf, op.len))),
+        CHILD_PIPE => of_child(children::pipe(fd, op.x)),
+        KILL => of_child(children::kill(fd, op.x)),
+        SEARCH_PATH => of_child(children::search_path(handed::search_path())),
+        FIND_PROGRAM => of_child(children::find_program(fd, bytes(op.buf, op.len))),
         READ_AT | WRITE_AT => loop {
             let r = positioned(op);
             if r != Err(INTR) { return r }
@@ -470,18 +592,24 @@ fn run(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Futex, Leases, 
     }
 }
 
+fn of_child(r: Result<i64, i32>) -> Result<i64, Errno> {
+    r.map_err(|e| Errno(e))
+}
+
 // Runs `op`, its paths copied with a NUL behind them: 1 and its value in `*val`, or -1 and its errno.
 export "C" fn weir_dev_fs_run(op: &Op, val: &mut i64) -> i32 with
     Alloc,
     Device,
     Files,
     Futex,
+    Heap,
+    Kernel,
     Leases,
     Memory,
 {
     let r = run(op);
     // Past the op, so no listing read before its change passes for one read after.
-    if op.code is MKDIRAT | REMOVEAT | RENAMEAT | SYMLINKAT
+    if op.code is MKDIRAT | REMOVEAT | RENAMEAT | SYMLINKAT | LINKAT
         || op.code == OPENAT && op.x & O_CREATE != 0
     {
         listings().get().changes.fetch_add(1, AcqRel);

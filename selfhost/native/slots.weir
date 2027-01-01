@@ -36,11 +36,16 @@ pub fn grouped(idx: &Index) -> Bool {
     idx.calls.iter().any(|c| c.callee is Callee::Op(Op::Tasks(Tasks::TaskIn)))
 }
 
+// Whether the program writes a `shield`.
+pub fn shields(idx: &Index) -> Bool {
+    idx.exprs.iter().any(|e| e is Expr::Shield(_))
+}
+
 // Where a clause that takes continuation `k` keeps whether a `shield` covers the code that asked:
 // read as it starts, since once it parks `k` another thread may end it. `None` where the program
 // writes no `shield`.
 pub fn cover(idx: &Index, k: Val) -> Option<Val> with Code {
-    if !idx.exprs.iter().any(|e| e is Expr::Shield(_)) { return None };
+    if !shields(idx) { return None };
     let at = Val::Slot(slot(1, 1));
     let ask = load(Rep::Ptr, past(k, ASK), 8);
     put(Do::Store(Rep::I8, load(Rep::I8, past(ask, SHIELDED), 1), at, 1));
@@ -287,16 +292,25 @@ pub fn on_table(cx: &mut Cx, idx: &Index, s: Slot, c: Call, to: To) -> Option<Ou
         },
         Reap => count(cx, idx, Rt::SlotReap, &[t], to),
         Enabled => count(cx, idx, Rt::SlotEnabled, &[t], to),
+        Timed => count(cx, idx, Rt::SlotTimed, &[t], to),
         Inflight => count(cx, idx, Rt::SlotInflight, &[t], to),
-        ReapAt | BytesAt => {
+        ReapAt | BytesAt | UntilAt => {
             let i = arg(cx, idx, c, 1, Some(INT))?.val;
-            let f = if s is ReapAt { Rt::SlotReapAt } else { Rt::SlotBytesAt };
+            let f = match s {
+                ReapAt => Rt::SlotReapAt,
+                BytesAt => Rt::SlotBytesAt,
+                _ => Rt::SlotUntilAt,
+            };
             count(cx, idx, f, &[t, i], to)
         },
-        FailAt | ShortAt => {
+        FailAt | ShortAt | EndAt => {
             let i = arg(cx, idx, c, 1, Some(INT))?.val;
             let x = arg(cx, idx, c, 2, Some(INT))?.val;
-            let f = if s is FailAt { Rt::SlotFailAt } else { Rt::SlotShortAt };
+            let f = match s {
+                FailAt => Rt::SlotFailAt,
+                ShortAt => Rt::SlotShortAt,
+                _ => Rt::SlotEndAt,
+            };
             count(cx, idx, f, &[t, i, x], to)
         },
         Cancel => {

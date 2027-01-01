@@ -1,0 +1,184 @@
+// What a thread is like, as the ops of the root's `Threads` ask and tell (docs/core.md W-Root clause
+// 10): its name and its CPUs, which the kernel gives the threads it starts too, and the stack of
+// those to come. On the simulated device the machine is the interpreter's, which has two CPUs.
+use std::num::{};
+use rt::cpus::{keep_first};
+use rt::flags::{is_real, refused, stack_asked};
+use rt::linux::{GETAFFINITY, SETAFFINITY};
+use rt::slots::{Answer, mine};
+use rt::sys::{At};
+use rt::unix::{Files, O_CLOEXEC};
+
+// Of the calling thread.
+effect Looks {
+    fn name(name: &[u8; 16]) -> i64;
+    // Its CPUs are those of the mask. 0, or an errno below it, as `cpus`.
+    fn pin(cpus: &[u8]) -> i64;
+    // The mask of its CPUs: how many bytes it takes.
+    fn cpus(to: &mut [u8]) -> i64;
+}
+
+const SET_NAME: i32 = 15;
+
+extern "C" fn c_name(what: i32, name: &[u8; 16]) -> i32 with {block} link "prctl";
+
+// The kernel takes a length before the address, where a view crosses the other way round.
+extern "C" fn c_pin(
+    call: i64,
+    thread: i64,
+    len: usize,
+    cpus: Option<&u8>,
+) -> i64 with {block} link "syscall";
+
+extern "C" fn c_cpus(
+    call: i64,
+    thread: i64,
+    len: usize,
+    to: Option<&mut u8>,
+) -> i64 with {block} link "syscall";
+
+extern "C" fn c_errno() -> usize with {block} link "__errno_location";
+
+// What the call that answered `r` did, whose errno is at `errno`.
+fn answered(r: i64, errno: usize) -> i64 {
+    let e: At<i32> = At(errno);
+    if r < 0 { 0 -% i64::from(*e.get()) } else { r }
+}
+
+handler Linux: link shared for Looks {
+    fn name(name) {
+        answered(i64::from(c_name(SET_NAME, name)), c_errno())
+    }
+    fn pin(cpus) {
+        answered(c_pin(SETAFFINITY, 0, cpus.len(), cpus.first()), c_errno())
+    }
+    fn cpus(to) {
+        answered(c_cpus(GETAFFINITY, 0, to.len(), to.first_mut()), c_errno())
+    }
+}
+
+const EINVAL: i64 = 22;
+
+// Every CPU of the simulated machine.
+const CPUS: u8 = 0b11;
+
+const NAME: i8 = 0;
+
+const PIN: i8 = 1;
+
+export "C" fn weir_rt_thread_op(what: i8, b: &mut [u8], to: &mut Answer) with Looks {
+    let r = match what {
+        NAME => named(b),
+        PIN => pinned(b),
+        _ => told(b),
+    };
+    *to = if r < 0 { Answer { tag: 1, val: 0 -% r } } else { Answer { tag: 0, val: r } }
+}
+
+fn named(b: &[u8]) -> i64 with Looks {
+    let name = [0u8; 16];
+    if name.len() <= b.len() || b.contains(&0) { return -EINVAL };
+    name[..b.len()].copy_from_slice(b);
+    if is_real() { Looks.name(&name) } else { 0 }
+}
+
+fn pinned(b: &[u8]) -> i64 with Looks {
+    if is_real() {
+        keep_first();
+        return pin(b)
+    };
+    let on = (b.first().copied() ?? 0) & CPUS;
+    if on == 0 { return -EINVAL };
+    mine().kept_off = CPUS & !on;
+    0
+}
+
+fn told(b: &mut [u8]) -> i64 with Looks {
+    if is_real() { return cpus(b) };
+    if b.len() < 8 || b.len() % 8 != 0 { return -EINVAL };
+    b[..8].fill(0);
+    b[0] = CPUS & !mine().kept_off;
+    8
+}
+
+export "C" fn weir_rt_stack_size(bytes: usize) {
+    stack_asked().store(bytes, Relaxed)
+}
+
+export "C" fn weir_rt_threads_refused() -> i64 {
+    refused().load(Relaxed)
+}
+
+// ── What the control groups allow ──
+
+const PATH: usize = 4096;
+
+// How many CPUs' time the process's control group (version 2) and those above it allow, 0 for any.
+export "C" fn weir_rt_cpu_quota() -> i64 with Files {
+    if !is_real() { return 0 };
+    let line = [0u8; PATH];
+    let n = contents(b"/proc/self/cgroup\0", &mut line);
+    if line.len() < n { return 0 };
+    // The line of version 2 is `0::/its/path`.
+    let group = &line[..n];
+    loop {
+        let (first, rest) = group.split_once(b'\n') ?? (group, b"");
+        if let [b'0', b':', b':', path @ ..] = first {
+            group = path;
+            break
+        };
+        if rest.is_empty() { return 0 };
+        group = rest
+    };
+    let least = 0i64;
+    loop {
+        while let [up @ .., b'/'] = group { group = up };
+        let q = allowed(group);
+        if q != 0 && (least == 0 || q < least) { least = q };
+        if group.is_empty() { return least };
+        while let [up @ .., b] = group { if *b == b'/' { break } else { group = up } }
+    }
+}
+
+const GROUPS: &[u8] = b"/sys/fs/cgroup";
+
+const QUOTA: &[u8] = b"/cpu.max\0";
+
+// Of `group` alone, in whole CPUs and at least 1. Its file says `200000 100000`, so many parts of each
+// so many, or `max` for the first.
+fn allowed(group: &[u8]) -> i64 with Files {
+    let path = [0u8; PATH + 32];
+    let n = 0usize;
+    for part in [GROUPS, group, QUOTA] {
+        for &b in part {
+            if n < path.len() {
+                path[n] = b;
+                n +%= 1
+            }
+        }
+    };
+    let text = [0u8; 64];
+    let len = contents(&path, &mut text);
+    if text.len() < len { return 0 };
+    let (quota, period, second) = (0i64, 0i64, false);
+    for &b in &text[..len] {
+        match b {
+            b'0'..=b'9' if second => period = period *% 10 +% i64::from(b -% b'0'),
+            b'0'..=b'9' => quota = quota *% 10 +% i64::from(b -% b'0'),
+            b' ' => second = true,
+            b'\n' => break,
+            _ => return 0,
+        }
+    };
+    if quota <= 0 || period <= 0 { return 0 };
+    if quota < period { 1 } else { quota / period }
+}
+
+// What the file at `path`, which a NUL ends, starts with: how many bytes, 0 where it is not to be read.
+fn contents(path: &[u8], to: &mut [u8]) -> usize with Files {
+    let Some(first) = path.first() else { return 0 };
+    let Ok(fd) = open(first, O_CLOEXEC) else { return 0 };
+    let n = Files.read(fd, to).ok() ?? 0;
+    close(fd);
+    if n <= to.len() { n } else { 0 }
+}

@@ -1,0 +1,112 @@
+// What finds programs, and a program it found, answer no op but the one each is for: `EBADF` (9) to an op
+// on the descriptor itself, `ENOTDIR` (20) to one on a path beneath it, on the simulated device as on the
+// host, where tests/native/children.rs runs this too. The search path is the directory `bin` beneath the
+// working directory's, and 0 is `Ok`.
+use std::device::{LOCK_SHARED, OPEN_CREATE, OPEN_READ, OPEN_WRITE, op_accept, op_close, op_cwd, op_find_program, op_fstat, op_linkat, op_list, op_lock, op_mkdirat, op_openat, op_poll, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_search_path, op_send, op_set_size, op_shutdown, op_size, op_sockname, op_spawn, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
+use std::string::{println};
+
+fn said<T>(r: Result<T, Int>) -> Int {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+fn made(r: Result<Fd, Int>) -> Int with Sys {
+    match r {
+        Ok(fd) => {
+            let _ = sys_run(op_close(fd));
+            0
+        },
+        Err(e) => e,
+    }
+}
+
+fn asks(what: Str, fd: &Fd) with Stdout, Sys {
+    const SPEC: &[u8] = b"\x00\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00p\x00";
+    let b = [0u8; 256];
+    let read = said(sys_run(op_read_at(fd, &mut b, 0)));
+    let write = said(sys_run(op_write_at(fd, b"x", 0)));
+    println(f"{what}: read {read}, write {write}");
+    let size = said(sys_run(op_size(fd)));
+    let stat = said(sys_run(op_fstat(fd, &mut b)));
+    let resize = said(sys_run(op_set_size(fd, 1, 0)));
+    println(f"{what}: size {size}, stat {stat}, set size {resize}");
+    let lock = said(sys_run(op_lock(fd, LOCK_SHARED)));
+    let sync = said(sys_run(op_sync(fd)));
+    let list = said(sys_run(op_list(fd, &mut b, 0)));
+    println(f"{what}: lock {lock}, sync {sync}, list {list}");
+    let recv = said(sys_run(op_recv(fd, &mut b, 0)));
+    let send = said(sys_run(op_send(fd, b"x", 0)));
+    let poll = said(sys_run(op_poll(fd, 1, 0)));
+    println(f"{what}: receive {recv}, send {send}, poll {poll}");
+    let accept = made(sys_run(op_accept(fd, 0)));
+    let shutdown = said(sys_run(op_shutdown(fd, 2)));
+    let name = said(sys_run(op_sockname(fd, 0, &mut b)));
+    println(f"{what}: accept {accept}, shutdown {shutdown}, name {name}");
+    let open = made(sys_run(op_openat(fd, b"p", OPEN_READ, 0)));
+    let mkdir = said(sys_run(op_mkdirat(fd, b"d", 0o755)));
+    let remove = said(sys_run(op_removeat(fd, b"p")));
+    let rename = said(sys_run(op_renameat(fd, b"p", b"q", 0)));
+    let link = said(sys_run(op_linkat(fd, b"p", b"q")));
+    println(f"{what}: open {open}, make {mkdir}, remove {remove}, rename {rename}, link {link}");
+    let stat = said(sys_run(op_statat(fd, b"p", 1, &mut b)));
+    let readlink = said(sys_run(op_readlinkat(fd, b"p", &mut b)));
+    let symlink = said(sys_run(op_symlinkat(fd, b"p", b"q")));
+    let start = made(sys_run(op_spawn(fd, fd, SPEC)));
+    println(
+        f"{what}: stat {stat}, link's text {readlink}, new link {symlink}, start in it {start}",
+    );
+    let find = made(sys_run(op_find_program(fd, b"none")));
+    println(f"{what}: find in it {find}")
+}
+
+fn opened(r: Result<Fd, Int>, what: Str) -> Option<Fd> with Stdout {
+    match r {
+        Ok(fd) => Some(fd),
+        Err(e) => {
+            println(f"{what}: {e}");
+            None
+        },
+    }
+}
+
+fn main() with Stdout, Sys {
+    let Some(dir) = opened(sys_run(op_cwd()), "cwd") else { return };
+    let _ = sys_run(op_mkdirat(&dir, b"bin", 0o755));
+    if let Some(p) = opened(
+        sys_run(op_openat(&dir, b"bin/p", OPEN_WRITE | OPEN_CREATE, 0o755)),
+        "p",
+    ) {
+        let _ = sys_run(op_write_at(&p, b"#!sim\nexit 0\n", 0));
+        let _ = sys_run(op_close(p));
+    };
+    if let Some(path) = opened(sys_run(op_search_path()), "the search path") {
+        asks("path", &path);
+        if let Some(p) = opened(sys_run(op_find_program(&path, b"p")), "a program") {
+            asks("program", &p);
+            let _ = sys_run(op_close(p));
+        };
+        let _ = sys_run(op_close(path));
+    };
+    let _ = sys_run(op_close(dir));
+}
+
+//> path: read 9, write 9
+//> path: size 9, stat 9, set size 9
+//> path: lock 9, sync 9, list 9
+//> path: receive 9, send 9, poll 9
+//> path: accept 9, shutdown 9, name 9
+//> path: open 20, make 20, remove 20, rename 20, link 20
+//> path: stat 20, link's text 20, new link 20, start in it 20
+//> path: find in it 2
+//> program: read 9, write 9
+//> program: size 9, stat 9, set size 9
+//> program: lock 9, sync 9, list 9
+//> program: receive 9, send 9, poll 9
+//> program: accept 9, shutdown 9, name 9
+//> program: open 20, make 20, remove 20, rename 20, link 20
+//> program: stat 20, link's text 20, new link 20, start in it 20
+//> program: find in it 22
+//> outcome: value ()
+//> trace:

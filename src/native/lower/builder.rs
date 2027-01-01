@@ -55,6 +55,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             held_capture: None,
             in_clause: false,
             in_shield: false,
+            covered: None,
             clause_suspends: false,
             drive_site: None,
             par_branch: false,
@@ -1258,48 +1259,54 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         r.to_string()
     }
 
-    /// A `with` of a handler whose clauses or `finally` hold a `par`: its frame is shared-driven,
-    /// and a drive-capable handler its `par` branches can reach from outside it, other than
-    /// itself, keeps them on one thread (two branches could drive that frame at once).
-    pub(super) fn note_par_handler(
-        &mut self,
-        hdecl: &HandlerDecl,
-        cap_ids: &[CapId],
-        frame: LayoutId,
-    ) {
+    /// A `with` of a handler whose clauses or `finally` hold a `par`: several threads drive its
+    /// frame, so each has its own copy of the per-drive fields (`frame_field_place`).
+    ///
+    /// The frames of the handlers installed outside it need none, whatever the branches reach of
+    /// them. A per-drive field is written as the `with` drives its body, on the thread that has
+    /// the `with`, which waits below the `par`; or as a suspension or an abort of the body passes
+    /// to the `with`, and none leaves a branch through a capability bound outside it, that of a
+    /// continuation resumed there included (R-Par clauses 8 and 9). Where the checkers miss one (a
+    /// callback called in the `par` whose type admits it), the runtime halts as it would leave.
+    pub(super) fn note_par_handler(&mut self, hdecl: &HandlerDecl, frame: LayoutId) {
         let is_par = |e: &Expr| matches!(e.kind, ExprKind::Par { .. });
         let has_par = hdecl
             .clauses
             .iter()
             .any(|c| crate::check::any_expr(&c.body, is_par))
             || (hdecl.finally.as_ref()).is_some_and(|b| crate::check::any_expr(b, is_par));
-        if !has_par {
-            return;
+        if has_par {
+            let base = self.cx.hframes[&frame].base;
+            self.cx.shared_frames.insert(base);
         }
-        fn drives(cx: &LowerCtx<'_, '_>, c: &CapId, out: &mut Option<String>) {
-            if let CapId::User(i) = c {
-                if out.is_none()
-                    && cx
-                        .idx
-                        .handler(&i.handler)
-                        .is_some_and(|h| cx.handler_drives(h))
-                {
-                    *out = Some(i.handler.clone());
-                }
-                for c in &i.caps {
-                    drives(cx, c, out);
+    }
+
+    /// Where the capabilities `bind_frame_caps` marked for `inst.covered` alone are bound.
+    pub(super) fn covered_caps(&self, inst: &Inst) -> Vec<(usize, usize)> {
+        let own = |id: &CapId| {
+            let mut caps = inst.caps.iter().enumerate();
+            caps.any(|(i, c)| c == id && !inst.shielded.contains(&i))
+        };
+        let mut out = Vec::new();
+        for (i, scope) in self.cap_scopes.iter().enumerate() {
+            for (j, (_, b)) in scope.iter().enumerate() {
+                if b.shielded && own(&b.id) {
+                    out.push((i, j));
                 }
             }
         }
-        let mut blocker = None;
-        let outer = (self.cap_scopes.iter().flatten()).map(|(_, b)| &b.id);
-        for c in outer.chain(cap_ids) {
-            drives(self.cx, c, &mut blocker);
-        }
-        let base = self.cx.hframes[&frame].base;
-        let slot = self.cx.shared_frames.entry(base).or_default();
-        if slot.is_none() {
-            *slot = blocker;
+        out
+    }
+
+    /// A clause drives continuation `k` on and does more after: what a covered one suspends on
+    /// from here is its own (`HandlerInst::covered`).
+    pub(super) fn uncover(&mut self, k: &str) {
+        if self.shields.is_empty()
+            && let Some((_, caps)) = self.covered.take_if(|(own, _)| *own == k)
+        {
+            for (i, j) in caps {
+                self.cap_scopes[i][j].1.shielded = false;
+            }
         }
     }
 
@@ -1321,7 +1328,8 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let fplace = self.frame_field_place(self_lid, frame, HField::Cap(&cp.name))?;
             let tmp = self.temp_local(MirTy::Ptr, Rvalue::Use(Operand::Place(fplace)));
             let at = Operand::local(tmp, MirTy::Ptr);
-            self.bind_cap(&cp.name, cid.clone(), at, inst.shielded.contains(&i));
+            let shielded = inst.shielded.contains(&i) || inst.covered && self.cx.cap_suspends(cid);
+            self.bind_cap(&cp.name, cid.clone(), at, shielded);
         }
         self.bind_arena_regs(inst.arena_regs.iter().cloned());
         if !inst.pools.is_empty() {
@@ -1377,7 +1385,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         let idx = self.cx.hframe_index(frame, field)?;
         let mut place = self.struct_ptr_field(ptr_local, frame, idx);
         let base = self.cx.hframes[&frame].base;
-        if field.per_drive() && self.cx.shared_frames.contains_key(&base) {
+        if field.per_drive() && self.cx.shared_frames.contains(&base) {
             // A shared-driven frame's per-drive fields are per thread (`weir_rt_comm`), sized
             // and aligned for the `.exits` layout too, whichever reaches the copy first: one
             // word-aligned `s.exit` more. The copy is aligned as the frame is, so its fields'
