@@ -114,6 +114,15 @@ t:selfhost_run 36 1.4
 t:cli 34
 t:spec 4 1.4
 EOF
+# A suite that runs whole at this landing is planned by what it spent when it last did, and each of
+# its two costs stays by itself (decision 17886).
+costs=$(mktemp) && printf 't:a 100 7\nt:b 5 \n' >"$costs"
+for turn in "whole 900" "sample 120" "whole 950" "sample 130"; do
+    bash -c 'source "$1/land_dispatch.sh"; costs_read "$2"; [ "$3" = sample ] || whole t:a; facts t:a; spent[t:a]=$4; costs_write "$2"' - "$here/scripts" "$costs" $turn
+done >"$costs.said"
+[ "$(tr '\n' ' ' <"$costs.said")" = "100 7 100 7 900 7 120 7 " ] && grep -q '^t:a+ 950 ' "$costs" && grep -q '^t:b 5 ' "$costs" ||
+    { echo "land_test: a suite's two costs mix: $(cat "$costs.said" "$costs")" >&2; exit 1; }
+rm -f "$costs" "$costs.said"
 # A long suite waits for each short one to start, whatever order they were queued in.
 plan=$(printf '%s\n' 'mask 8 2' 'free 0,1 2,3 4,5 6,7' 'pending 0' 'queue t:native 13000 800' 'queue t:lib 600 -' 'queue t:std 3000 300' 'queue t:lsp 160 -' | python3 "$here/scripts/land_sched.py" plan)
 [ "$(cut -d' ' -f2 <<<"$plan" | head -2 | sort | tr '\n' ' ')" = "t:lib t:lsp " ] || { echo "land_test: a long suite starts before a short one: $plan" >&2; exit 1; }
