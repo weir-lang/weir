@@ -20,11 +20,12 @@ use lsp::loaded::{Ended, Every, Opened, Without};
 use lsp::locals::{Locals};
 use lsp::protocol;
 use lsp::semantics::{Outcome, Read, Stop};
-use lsp::source::{Source, path_to};
+use lsp::source::{Source, name_of, path_to};
 use lsp::text::{Position, Text};
+use lsp::typer::{parent};
 use many::{Alone};
 use place::{Place};
-use surface::tree::{Kind};
+use surface::tree::{Id, Kind, Tree};
 use word::{is_name};
 
 // Why there is no rename.
@@ -332,6 +333,11 @@ fn subject(p: &Program, doc: &Document, at: Position, word: &[u8]) -> Result<Sub
     };
     let Some(byte) = doc.text.offset(at) else { return Err(nothing()) };
     if word == b"self" { return Err(nothing()) };
+    let m = Module::of(doc);
+    let (_, t) = path_to(&m.source.tree, byte);
+    if t.is_some_and(|t| !states(&m.source.tree, m.text.as_bytes(), t).is_empty()) {
+        return local(p, doc, byte) ?? return Err(nothing())
+    };
     let Some(u) = p.cx.uses.at(p.file, byte) else {
         return local(p, doc, byte) ?? return Err(nothing())
     };
@@ -409,7 +415,8 @@ fn local(p: &Program, doc: &Document, byte: u32) -> Option<Result<Subject, Not>>
     let (_, t) = path_to(tree, byte);
     let t = t?;
     let names = Locals::read(tree, src);
-    let b = names.binder(t)?;
+    let state = states(tree, src, t);
+    let b = if state.is_empty() { names.binder(t)? } else { state[0] };
     // The quote of a label is no part of its name.
     let place = |t| {
         let quote = if tree.text(src, t).starts_with(b"'") { 1 } else { 0 };
@@ -417,9 +424,34 @@ fn local(p: &Program, doc: &Document, byte: u32) -> Option<Result<Subject, Not>>
     };
     let places: Buf<Place> = Buf::new();
     places.push(place(b));
-    for &u in &names.uses(b) { if u != b { places.push(place(u)) } };
+    let uses = if state.is_empty() { names.uses(b) } else { state };
+    for &u in &uses { if u != b { places.push(place(u)) } };
     let old = Buf::from_slice(p.cx.hir.sources.slice(place(b)));
     Some(Ok(Subject { at: place(t), old, places, of: None }))
+}
+
+// The tokens that name the field of a handler's state that token `t` does, the one that declares it
+// first; none where `t` names none. Only the handler reads its state, by `self.x`.
+fn states(tree: &Tree, src: &[u8], t: Id) -> Buf<Id> with Alloc, Panic {
+    let out: Buf<Id> = Buf::new();
+    let h = parent(tree, t) ?? return out;
+    while !tree.is(h, Kind::Handler) { h = parent(tree, h) ?? return out };
+    let name = tree.text(src, t);
+    for p in tree.nodes(h) {
+        if !tree.is(p, Kind::Param) { continue };
+        let n = name_of(tree, p) ?? continue;
+        if tree.text(src, n) == name { out.push(n) }
+    };
+    let own = out.first().copied() ?? return out;
+    for u in tree.leaves(h) {
+        if tree.text(src, u) != name || u == own { continue };
+        let of = parent(tree, u) ?? continue;
+        let by_self = tree.is(of, Kind::ExprField)
+            && tree.text(src, of).strip_prefix(b"self.").is_some_and(|f| f == name);
+        if by_self { out.push(u) }
+    };
+    if !out.contains(&t) { out.clear() };
+    out
 }
 
 // The places of `s` as they will be written, in the order of the text: a field written `{ x }` names

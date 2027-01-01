@@ -21,6 +21,7 @@ The first public release.
 - **Bounds.** Write `lo <= i < hi` or `i in lo..hi`. Use `..=` for an inclusive upper bound.
 - **Lockstep loops.** `for x in a, y in b` walks equal-length slices together. `for i in 0.., x in a` gives each element its index.
 - **Borrowed loop sources.** Write `for x in &mut buf[lo..hi]` directly, including in a lockstep header. A loop over `&rows[i]` selects its row once, even if the body changes `i`.
+- **`weir lsp` knows the newer forms.** Completion offers the fields a literal or pattern still lacks, the variants in a `match` or after `is`, limits after `within`, the operations of a named capability and the derives of a trait, in half-written code too. Hover explains attributes and imported modules, signature help covers `with H(` and tuple structs, and a handler's state and a block's `const` rename.
 - **Editor navigation.** Hover over a named capability to see its installation. Go to definition and rename work on both scoped and braced installs.
 - **Playground.** Run `websocket` to see a masked frame split into fields and unmasked in a single loop.
 

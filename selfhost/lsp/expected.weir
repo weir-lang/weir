@@ -1,0 +1,433 @@
+// What may be written at a place, by the tokens around it: a field of the literal whose braces it is
+// in, a variant of what is matched, a limit after `within`. A text that is being written seldom
+// parses there, so its tokens are read back from the place, over each bracket that is closed.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert_eq};
+use lsp::source::{Source};
+use surface::token::{Ident, Interp, Kw, Sym};
+use surface::tree;
+use surface::tree::{Tree};
+use surface::word::{Word};
+use lsp::world::{joined_path};
+
+pub enum Expected {
+    // Whatever has a name.
+    Name,
+    // A field, in the braces of a literal or a pattern: the path before them, and the fields that
+    // they name already.
+    Field { of: Buf<u8>, named: Buf<Buf<u8>> },
+    // A pattern: what it is matched with ends before this token.
+    Pattern(tree::Id),
+    // After `within`.
+    Limit,
+    // After the `:` of a `struct`, an `enum`, a `handler`, or, where a `Type`, a type parameter.
+    Attribute(Word),
+    // After the `=` of `impl Tr for T =`: the trait's name.
+    Impl(Buf<u8>),
+    // After the `..` that ends a handler: the capabilities its row names.
+    Rest(Buf<Buf<u8>>),
+    // In an `ensures`, where `result` has a meaning too.
+    Fact,
+}
+
+struct Around {
+    tree: &Tree,
+    src: &[u8],
+    // The tokens but white space and comments, and how many of them are before the place.
+    code: Buf<tree::Id>,
+    here: usize,
+}
+
+// Where a name starts at byte `at`.
+pub fn expected(tree: &Tree, src: &[u8], at: u32) -> Expected with Alloc {alloc: tail}, Panic {
+    let a = Around { tree, src, code: Buf::new(), here: 0 };
+    for t in tree.leaves(tree.root()) {
+        if tree.tok(t).is_none_or(|k| k.is_trivia() || k is Eof) { continue };
+        if tree.lo(t) < at { a.here += 1 };
+        a.code.push(t)
+    };
+    a.expected()
+}
+
+impl Around {
+    // The token before the `k`th.
+    fn before(&self, k: usize) -> Option<surface::token::Tok> with Panic {
+        if k == 0 || self.code.len() < k { None } else { self.tree.tok(self.code[k - 1]) }
+    }
+
+    // The word before the `k`th token, whether the parser came to read it as one of the grammar's.
+    fn word(&self, k: usize) -> Word with Panic {
+        match self.before(k) {
+            Some(Ident(w) | Kw(w)) => w,
+            _ => Word::Name,
+        }
+    }
+
+    fn is_name(&self, k: usize) -> Bool with Panic {
+        self.before(k) is Some(Ident(_) | Kw(_))
+    }
+
+    fn text(&self, k: usize) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+        Buf::from_slice(self.tree.text(self.src, self.code[k]))
+    }
+
+    // Where what ends before the `k`th token starts: a closed bracket and all it holds, or one
+    // token; `None` where that is a bracket still open, or nothing.
+    fn back(&self, k: usize) -> Option<usize> with Panic {
+        match self.before(k)? {
+            Sym(LBrace | LParen | LBracket) | Interp(Open | Mid) => None,
+            Sym(RBrace | RParen | RBracket) | Interp(Close) => {
+                let depth = 0;
+                while 0 < k {
+                    match self.before(k)? {
+                        Sym(RBrace | RParen | RBracket) | Interp(Close) => depth += 1,
+                        Sym(LBrace | LParen | LBracket) | Interp(Open) => {
+                            depth -= 1;
+                            if depth == 0 { return Some(k - 1) }
+                        },
+                        _ => (),
+                    };
+                    k -= 1
+                };
+                None
+            },
+            _ => Some(k - 1),
+        }
+    }
+
+    // Where the `{` is that the `k`th token is directly in.
+    fn brace(&self, k: usize) -> Option<usize> with Panic {
+        while let Some(j) = self.back(k) { k = j };
+        if self.before(k) is Some(Sym(LBrace)) { Some(k - 1) } else { None }
+    }
+
+    // Where the type arguments that end before the `k`th token start, `k` where there are none.
+    fn angle(&self, k: usize) -> usize with Panic {
+        if !(self.before(k) is Some(Sym(Gt))) { return k };
+        let (j, depth) = (k, 0);
+        while let Some(i) = self.back(j) {
+            match self.before(j) {
+                Some(Sym(Gt)) => depth += 1,
+                Some(Sym(Lt)) => {
+                    depth -= 1;
+                    if depth == 0 { return i }
+                },
+                Some(Sym(Semi)) => return k,
+                _ => (),
+            };
+            j = i
+        };
+        k
+    }
+
+    // Where the path that ends before the `k`th token starts, and the path.
+    fn path(&self, k: usize) -> (usize, Buf<u8>) with Alloc {alloc: tail}, Panic {
+        let j = self.angle(k);
+        // `P::<T>`, not a type's `P<T>`.
+        if j != k {
+            if !(self.before(j) is Some(Sym(ColonColon))) { return (k, Buf::new()) };
+            j -= 1
+        };
+        let out: Buf<u8> = Buf::new();
+        while self.is_name(j) {
+            out = joined_path(&self.text(j - 1), &out);
+            j -= 1;
+            if !(self.before(j) is Some(Sym(ColonColon))) { return (j, out) };
+            j -= 1
+        };
+        (k, Buf::new())
+    }
+
+    fn expected(&self) -> Expected with Alloc {alloc: tail}, Panic {
+        let k = self.here;
+        match self.before(k) {
+            Some(Sym(LBrace | Comma)) => {
+                if let Some(f) = self.field() { return f };
+                if let Some(m) = self.arm(k) { return Pattern(m) }
+            },
+            // An arm that is a block needs no comma after it.
+            Some(Sym(RBrace)) => if let Some(j) = self.back(k) {
+                if self.before(j) is Some(Sym(FatArrow)) && let Some(m) = self.arm(k) {
+                    return Pattern(m)
+                }
+            },
+            Some(Kw(Is) | Ident(Is)) => return Pattern(self.code[k - 1]),
+            Some(Sym(Pipe)) => if let Some(m) = self.alternative() { return Pattern(m) },
+            Some(Kw(Within) | Ident(Within)) => return Limit,
+            Some(Sym(Assign)) => if let Some(t) = self.derived() { return Impl(t) },
+            Some(Sym(DotDot)) => if let Some(all) = self.rest() { return Rest(all) },
+            _ => (),
+        };
+        if let Some(w) = self.attribute() { return Attribute(w) };
+        if self.is_fact() { Fact } else { Name }
+    }
+
+    // ---- fields
+
+    fn field(&self) -> Option<Expected> with Alloc {alloc: tail}, Panic {
+        let open = self.brace(self.here)?;
+        let (from, of) = self.path(open);
+        if of.is_empty() || !self.is_literal(from) { return None };
+        // Those named before the place and after it, up to the `}` that closes the braces.
+        let named: Buf<Buf<u8>> = Buf::new();
+        let depth = 0usize;
+        for k in open + 1..self.code.len() {
+            match self.tree.tok(self.code[k]) {
+                Some(Sym(LBrace | LParen | LBracket) | Interp(Open)) => depth += 1,
+                Some(Sym(RBrace | RParen | RBracket) | Interp(Close)) => {
+                    if depth == 0 { break };
+                    depth -= 1
+                },
+                Some(Ident(_) | Kw(_)) => {
+                    let starts = depth == 0 && self.before(k) is Some(Sym(LBrace | Comma));
+                    if starts && k != self.here { named.push(self.text(k)) }
+                },
+                _ => (),
+            }
+        };
+        Some(Field { of, named })
+    }
+
+    // Whether the `{` after the path that starts at token `k` opens a literal or a pattern: not the
+    // members of a declaration, nor a body after a result type or a condition.
+    fn is_literal(&self, k: usize) -> Bool with Panic {
+        while self.before(k) is Some(Sym(Amp)) || self.word(k) is Mut { k -= 1 };
+        if self.before(k) is Some(Sym(Arrow)) { return false };
+        if self.word(k) is Struct | Enum | Impl | Trait | Handler | Effect | For | With {
+            return false
+        };
+        // After the `=` of an `if let` there is what it matches, before it the pattern.
+        let past = false;
+        while let Some(j) = self.back(k) {
+            match self.before(k) {
+                Some(Sym(Semi | FatArrow | Comma)) => return true,
+                Some(Sym(Assign | AndAnd)) => past = true,
+                _ => match self.word(k) {
+                    Let => return !past
+                        || !(self.word(k - 1) is If | While)
+                            && !(self.before(k - 1) is Some(Sym(AndAnd))),
+                    If | While | Match | In => return false,
+                    _ => (),
+                },
+            };
+            k = j
+        };
+        true
+    }
+
+    // ---- patterns
+
+    // The `{` of the `match` that has an arm start at token `k`.
+    fn arm(&self, k: usize) -> Option<tree::Id> with Panic {
+        let open = self.brace(k)?;
+        let j = open;
+        while let Some(i) = self.back(j) {
+            if self.word(j) is Match { return Some(self.code[open]) };
+            if self.before(j) is Some(Sym(Semi | RBrace | FatArrow | Comma)) { return None };
+            if self.word(j) is Word::Fn { return None };
+            j = i
+        };
+        None
+    }
+
+    // Of a place after the `|` of a pattern: what the whole of it is matched with.
+    fn alternative(&self) -> Option<tree::Id> with Panic {
+        let k = self.here;
+        while let Some(j) = self.back(k) {
+            match self.before(k) {
+                Some(Kw(Is) | Ident(Is)) => return Some(self.code[k - 1]),
+                Some(Sym(Comma)) => return self.arm(k),
+                Some(Sym(Pipe | ColonColon | RParen | RBrace | RBracket | DotDot | DotDotEq)) => (),
+                Some(Ident(_) | Kw(_) | Int(_) | Char | Str | ByteStr) => (),
+                _ => return None,
+            };
+            k = j
+        };
+        self.arm(k)
+    }
+
+    // ---- declarations
+
+    fn attribute(&self) -> Option<Word> with Panic {
+        let k = self.here;
+        // The words before it, each with its parentheses: `align(8) copy`, `T: copy + owned`.
+        loop {
+            match self.before(k)? {
+                Sym(Colon) => break,
+                Sym(Plus) => k -= 1,
+                Sym(RParen | RBrace) => k = self.back(k)?,
+                Ident(_) | Kw(_) => k -= 1,
+                _ => return None,
+            }
+        };
+        k -= 1;
+        // A tuple struct's fields, and a handler's.
+        let j = if self.before(k) is Some(Sym(RParen)) { self.back(k)? } else { k };
+        j = self.angle(j);
+        if !self.is_name(j) { return None };
+        if self.word(j - 1) is Struct | Enum | Handler { return Some(self.word(j - 1)) };
+        // `<A: X, B:` after the name of what they are parameters of.
+        if j != k || !(self.before(j - 1) is Some(Sym(Lt | Comma))) { return None };
+        j -= 1;
+        while let Some(i) = self.back(j) {
+            match self.before(j) {
+                Some(Sym(Gt)) => i = self.angle(j),
+                Some(Sym(Lt)) => {
+                    let after = self.word(i) is Impl
+                        || self.is_name(i)
+                            && self.word(i - 1) is Word::Fn
+                                | Struct
+                                | Enum
+                                | Trait
+                                | Effect
+                                | Handler
+                                | Impl;
+                    return if after { Some(Word::Type) } else { None }
+                },
+                Some(Sym(Semi)) => return None,
+                _ => (),
+            };
+            if i == j { return None };
+            j = i
+        };
+        None
+    }
+
+    // The trait of the `impl` that the `=` before the place ends.
+    fn derived(&self) -> Option<Buf<u8>> with Alloc {alloc: tail}, Panic {
+        let k = self.here - 1;
+        let of: Option<Buf<u8>> = None;
+        while let Some(j) = self.back(k) {
+            match self.word(k) {
+                For => {
+                    let to = self.angle(j);
+                    if 0 < to && self.is_name(to) { of = Some(self.text(to - 1)) }
+                },
+                Impl => return of,
+                Word::Fn | Let => return None,
+                _ => if self.before(k) is Some(Sym(Semi | RBrace)) { return None },
+            };
+            k = j
+        };
+        None
+    }
+
+    // The capabilities in the row of the handler whose last item the place is in.
+    fn rest(&self) -> Option<Buf<Buf<u8>>> with Alloc {alloc: tail}, Panic {
+        let open = self.brace(self.here - 1)?;
+        let k = open;
+        while let Some(j) = self.back(k) {
+            if self.word(k) is Handler { break };
+            if self.word(k) is Word::Fn | Struct | Enum | Trait | Impl | Effect { return None };
+            if self.before(k) is Some(Sym(Semi)) { return None };
+            k = j
+        };
+        if !(self.word(k) is Handler) { return None };
+        let out: Buf<Buf<u8>> = Buf::new();
+        let (row, depth) = (false, 0usize);
+        for i in k..open {
+            match self.tree.tok(self.code[i]) {
+                Some(Sym(LBrace | LParen | LBracket | Lt)) => depth += 1,
+                Some(Sym(RBrace | RParen | RBracket | Gt)) => depth = depth -| 1,
+                Some(Ident(With) | Kw(With)) if depth == 0 => row = true,
+                // The first name of each: `outer` of `outer: Store`.
+                Some(Ident(_)) if row && depth == 0 => {
+                    let first = self.word(i) is With || self.before(i) is Some(Sym(Comma));
+                    if first { out.push(self.text(i)) }
+                },
+                _ => (),
+            }
+        };
+        Some(out)
+    }
+
+    fn is_fact(&self) -> Bool with Panic {
+        let k = self.here;
+        while let Some(j) = self.back(k) {
+            if self.word(k) is Ensures { return true };
+            if self.before(k) is Some(Sym(Semi | RBrace)) { return false };
+            if self.word(k) is Word::Fn | With { return false };
+            k = j
+        };
+        false
+    }
+}
+
+fn at(text: &[u8]) -> String with Alloc, Panic {
+    let at = text.find_byte(b'|').expect("a place");
+    let src: Buf<u8> = Buf::from_slice(&text[..at]);
+    src.extend_from_slice(&text[at + 1..]);
+    let s = Source::read(&src);
+    let shown = |all: &Buf<Buf<u8>>| {
+        let out = String::new();
+        for x in all { out.push_fmt(f" {x}") };
+        out
+    };
+    match expected(&s.tree, &src, u32::try_from(at) ?? 0) {
+        Name => String::from_str("name"),
+        Field { of, named } => String::from_fmt(f"{of}:{shown(&named)}"),
+        Pattern(t) => {
+            let before = src[..s.tree.lo(t)].trim_end();
+            String::from_fmt(f"pattern of {&before[before.len() - 1..]}")
+        },
+        Limit => String::from_str("limit"),
+        Attribute(w) => String::from_fmt(f"of a {w.text()}"),
+        Impl(t) => String::from_fmt(f"impl of {t}"),
+        Rest(all) => String::from_fmt(f"rest{shown(&all)}"),
+        Fact => String::from_str("fact"),
+    }
+}
+
+#[test]
+fn braces_of_a_literal_or_a_pattern_take_its_fields() with Alloc, Panic {
+    assert_eq(at(b"fn f() { P { x: 1, | } }").as_bytes(), b"P: x");
+    assert_eq(at(b"fn f() { a::P { x: g(1, y), |, ..b } }").as_bytes(), b"a::P: x");
+    assert_eq(at(b"fn f() { P { x, | y: 2 } }").as_bytes(), b"P: x");
+    assert_eq(at(b"fn f() { let p = P { |").as_bytes(), b"P:");
+    assert_eq(at(b"fn f() { let p = new P { |").as_bytes(), b"P:");
+    assert_eq(at(b"fn f() { P::<Buf<A>> { |").as_bytes(), b"P:");
+    assert_eq(at(b"fn f() { if let P { | } = p {} }").as_bytes(), b"P:");
+    assert_eq(at(b"fn f() { match p { P { |").as_bytes(), b"P:");
+    assert_eq(at(b"fn f() { match p { _ => P { | } } }").as_bytes(), b"P:")
+}
+
+#[test]
+fn braces_of_a_body_take_any_name() with Alloc, Panic {
+    assert_eq(at(b"fn f() -> P { | }").as_bytes(), b"name");
+    assert_eq(at(b"fn f() -> &mut P { | }").as_bytes(), b"name");
+    assert_eq(at(b"fn f() { if a == B { | } }").as_bytes(), b"name");
+    assert_eq(at(b"fn f() { if let Some(x) = P { | } }").as_bytes(), b"name");
+    assert_eq(at(b"impl T for P { | }").as_bytes(), b"name");
+    assert_eq(at(b"fn f() { for x in P { | } }").as_bytes(), b"name")
+}
+
+#[test]
+fn a_pattern_is_of_what_is_matched() with Alloc, Panic {
+    assert_eq(at(b"fn f() { match ab { | } }").as_bytes(), b"pattern of b");
+    assert_eq(at(b"fn f() { match a.b(1) { A => 1, | } }").as_bytes(), b"pattern of )");
+    assert_eq(at(b"fn f() { match c { A(x) => { x } |").as_bytes(), b"pattern of c");
+    assert_eq(at(b"fn f() { match c { A => g(1, |").as_bytes(), b"name");
+    assert_eq(at(b"fn f() { if d is | }").as_bytes(), b"pattern of d")
+}
+
+#[test]
+fn a_declaration_says_what_is_expected() with Alloc, Panic {
+    assert_eq(at(b"struct S: | { a: Int }").as_bytes(), b"of a struct");
+    assert_eq(at(b"struct S<T: X>(Int): copy |;").as_bytes(), b"of a struct");
+    assert_eq(at(b"handler H(n: Int): | for E {}").as_bytes(), b"of a handler");
+    assert_eq(at(b"fn f<A: copy, B: owned + |>(x: A) {}").as_bytes(), b"of a type");
+    assert_eq(at(b"fn f(a: A, b: |) {}").as_bytes(), b"name");
+    assert_eq(at(b"struct S { a: | }").as_bytes(), b"name");
+    assert_eq(at(b"fn f() within | {}").as_bytes(), b"limit");
+    assert_eq(at(b"impl<T> Eq for P<T> = |;").as_bytes(), b"impl of Eq");
+    assert_eq(at(b"fn f() { let x = |; }").as_bytes(), b"name");
+    assert_eq(at(b"fn f(n: Int) -> Int ensures | {}").as_bytes(), b"fact")
+}
+
+#[test]
+fn a_handler_ends_in_a_capability_of_its_row() with Alloc, Panic {
+    let h = b"handler H for E with outer: E, Alloc {alloc: tail}, m::F { fn a() { 1 } ..| }";
+    assert_eq(at(h).as_bytes(), b"rest outer Alloc m");
+    assert_eq(at(b"fn f() { P { a: 1, ..| } }").as_bytes(), b"name")
+}
