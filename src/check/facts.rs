@@ -3451,6 +3451,9 @@ impl<'p> Checker<'p> {
                 {
                     return true;
                 }
+                if !x.same_start(y) {
+                    return false;
+                }
                 let f = facts.get_or_insert_with(|| {
                     let bounds: Vec<Affine> = (ctx.nodes.elements.values())
                         .flat_map(|r| [r.lo, r.hi])
