@@ -46,6 +46,9 @@ pub(super) struct Loan {
     /// Taken by a method call of its receiver, which the text borrows without an `&`
     /// (`t.get(&k)`): its report names it by that call, at the call (`Receiver`).
     pub(super) recv: Option<Receiver>,
+    /// What holds it may start anywhere in the place lent, which nothing says: a call's result, or
+    /// a range whose bounds a loop's pass forgot (`ElementRange::starts`).
+    pub(super) unplaced: bool,
 }
 
 /// A method call `x.m(…)` and its receiver `x`, as written (`Checker::receivers`): the call
@@ -223,6 +226,7 @@ impl LoanPlace {
             holder: false,
             repoint: None,
             recv: None,
+            unplaced: false,
         }
     }
 }
@@ -411,6 +415,7 @@ impl Loan {
             holder: _,
             repoint: _,
             recv: _,
+            unplaced: _,
         } = &mut self;
         for nodes in [base, behind, via] {
             nodes.retain(|&x| x < n0);

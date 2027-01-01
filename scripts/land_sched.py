@@ -7,14 +7,14 @@ which running one takes freed ones, as a pure function over plain data.
     mask <cpus> <cpus per core>       the caller's affinity mask
     free <cpu,cpu> <cpu,cpu> ...      the free cpus, a core's together, in the mask's order
     pending <CPU-s>                   work recorded for jobs not queued yet (unbuilt binaries)
-    queue <id> <CPU-s|-> <longest case, s|-> grow|fixed     a queued job, in the order queued
-    run <id> <CPU-s|-> <longest|-> grow|fixed <cpus held> <workers> <CPU-s held so far>
+    queue <id> <CPU-s|-> <longest case, s|->     a queued job, in the order queued
+    run <id> <CPU-s|-> <longest|-> <cpus held> <workers> <CPU-s held so far>
 
     start <id> <cpu,cpu,...> <workers>
     grow <id> <cpu,cpu,...>
 
 What a job spent and its longest case are the last landing's (CPU-s `-` when unknown: taken as the
-costliest known). A `grow` job runs a case on each cpu it holds and takes freed ones, first up to
+costliest known). A job runs a case on each cpu it holds and takes freed ones, first up to
 the width it was started for (`workers`), then, once nothing is queued, past it. A longest case is
 known of a job whose cases go through `par_map` (tests/common/) or scripts/matrices.py, which look
 at their cpus between cases; what else a binary runs, it runs on `workers` threads.
@@ -41,7 +41,6 @@ class Job:
     id: str
     cost: float | None
     longest: float | None
-    grows: bool
 
     @property
     def short(self) -> bool:
@@ -98,7 +97,7 @@ def plan(s: State, widen: bool = True) -> list[tuple]:
             got += free.pop(0)
         return tuple(got)
 
-    short = [h for h in s.running if h.job.grows and h.cpus < h.workers]
+    short = [h for h in s.running if h.cpus < h.workers]
     for h in sorted(short, key=lambda h: -left[h.job.id] / h.cpus):
         if not free:
             break
@@ -126,17 +125,17 @@ def plan(s: State, widen: bool = True) -> list[tuple]:
             # A short one starts on what there is: it ends before a wait for its width would. So does
             # a long one as the short ones end, a few cpus at a time: it takes the next ones.
             half = s.per_core * math.ceil(width / 2 / s.per_core)
-            enough = s.per_core if jobs is first or ending and j.grows else width if blocked else half
+            enough = s.per_core if jobs is first or ending else width if blocked else half
             if sum(map(len, free)) < enough:
                 blocked = True
                 continue
             got = claim(width)
-            out.append(("start", j.id, got, width if j.grows else len(got)))
+            out.append(("start", j.id, got, width))
             started.add(j.id)
     if not widen or s.pending or len(started) < len(s.queued):
         return out
     # One whose cases follow its cpus before one that has not said so.
-    wide = [h for h in s.running if h.job.grows and h.job.longest is not None] or [h for h in s.running if h.job.grows]
+    wide = [h for h in s.running if h.job.longest is not None] or list(s.running)
     cpus = {h.job.id: h.cpus + sum(len(o[2]) for o in out if o[:2] == ("grow", h.job.id)) for h in wide}
     while wide and free:
         i = min(cpus, key=lambda i: (-left[i] / cpus[i], cpus[i]))
@@ -169,11 +168,11 @@ def parse(lines) -> State:
         elif kind == "pending":
             pending = float(args[0])
         elif kind in ("queue", "run"):
-            job = Job(args[0], *(None if a == "-" else float(a) for a in args[1:3]), args[3] == "grow")
+            job = Job(args[0], *(None if a == "-" else float(a) for a in args[1:3]))
             if kind == "queue":
                 queued.append(job)
             else:
-                running.append(Held(job, int(args[4]), int(args[5]), float(args[6])))
+                running.append(Held(job, int(args[3]), int(args[4]), float(args[5])))
         else:
             raise SystemExit(f"land_sched: unknown line {line!r}")
     return State(mask, per_core, free, pending, tuple(queued), tuple(running))
@@ -260,7 +259,7 @@ def replay(lines) -> int:
         f = line.split()
         if f:
             longest = None if f[2:3] in ([], ["-"]) else float(f[2])
-            jobs.append((Job(f[0], float(f[1]), longest, True), float(f[3] if len(f) > 3 else f[1])))
+            jobs.append((Job(f[0], float(f[1]), longest), float(f[3] if len(f) > 3 else f[1])))
     total = sum(c for _, c in jobs)
     longest = max(j.longest or 0.0 for j, _ in jobs)
     ok = True
