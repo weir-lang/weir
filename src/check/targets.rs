@@ -498,8 +498,13 @@ impl<'p> Checker<'p> {
 
     /// The way to all that the value in local `x` leads to by the `&mut`s it holds: some steps,
     /// unknown, past where that value was named from, or past what the one loan it holds lends.
-    /// `None` where it holds several that do not say the same, or one that says nothing.
+    /// `None` where it holds several that do not say the same, one that says nothing, or one it
+    /// may hold or not (`Loan::repoint`).
     pub(super) fn way_behind(&self, ctx: &Ctx, flow: &Flow, x: usize) -> Option<Route> {
+        // One that was given another `&mut`, or may have been, leads there too.
+        if flow.routes.is_empty() || flow.origins(x).iter().any(|l| ctx.may_hold_only(l)) {
+            return None;
+        }
         let mut r = match flow.routes.get(&x) {
             Some(part) => part.clone(),
             None => self.held_route(ctx, flow, x)?,

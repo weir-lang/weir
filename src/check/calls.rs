@@ -1557,7 +1557,7 @@ impl<'p> Checker<'p> {
                         "this writes, through the `&mut`s {i} holds, what a cross-thread child captures"
                     )
                 };
-                self.write_beside(ctx, flow, (&to, None), a.span, msg);
+                self.write_beside(ctx, flow, (&to, Some(&info.origins)), a.span, msg);
             }
             out.writers.push(writer);
             let at_literal = literal_value(a).then(|| {
@@ -3399,6 +3399,19 @@ impl<'p> Checker<'p> {
         iflow
             .facts
             .retain_terms(|t| matches!(t, factstate::Term::Ghost(_) | factstate::Term::Zero));
+        // The ways to what they lead to (R-Loan clause 30), where they were named from, captured or
+        // not: one that may lead elsewhere by the time the body runs has none (`way_behind`).
+        let named = |x: usize| cap.inner(x).unwrap_or(Route::outside(x));
+        iflow.routes = (flow.routes.iter())
+            .filter_map(|(&l, r)| {
+                let r = Route {
+                    of: named(r.of),
+                    at: r.at.clone(),
+                    by: r.by.iter().map(|&x| named(x)).collect(),
+                };
+                Some((cap.inner(l)?, r))
+            })
+            .collect();
         // Origins of captured locals, re-indexed into the closure.
         for (nid, &id) in cap.outers() {
             iflow.set_origins(
