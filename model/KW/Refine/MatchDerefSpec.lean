@@ -86,6 +86,7 @@ theorem qs_takeLoan_derefVar {p : Program} {x : String} {id l : Nat} {u : CTy} {
     simp [Check.loanPlace, hxs, localOf_of_binds hb, Check.Ctx.placeTyOf, hu']
   simp only [hlp]
   qs_bindc; exact asg_qs_newLocal fun _ _ => by
+    simp only [Check.noteRoute_free (hw.prog ▸ hw.mutFree.prog), pure_bind]
     qs_bindc; apply qs_modifyCtx; intro _ _
     simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
     exact qs_bind' (fr_sharedEndsExclusive _ _ _) (fun _ => fr_pure _)

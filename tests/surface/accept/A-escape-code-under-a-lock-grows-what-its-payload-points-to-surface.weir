@@ -1,0 +1,49 @@
+// surface-only A-escape-code-under-a-lock-grows-what-its-payload-points-to-surface ✅ R-Escape: a closure and a task lock a mutex over an `&mut`, and change under the lock the shape of what that points to: a buffer pushed to, a map, an option (value ())
+// What the mutex holds points at the whole, never into its shape (R-ShapeStable clauses 11 and 14, decision 17179).
+//~ OUTCOME value ()
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::task::{Pool, Scope, Tasks};
+struct Log { lines: &mut Buf<Int>, last: Int }
+fn logs() with Alloc, Lock, Tasks {
+    let b: Buf<Int> = Buf::new();
+    let seen: HashMap<Int, Int> = HashMap::new();
+    let m = mutex(Log { lines: &mut b, last: 0 });
+    let s = mutex(&mut seen);
+    with Scope(open()) {
+        fork(|| {
+            m.with_lock(|q| {
+                q.lines.push(1);
+                q.last = 1
+            });
+            s.with_lock(|q| {
+                q.insert(1, 1);
+            })
+        });
+        m.with_lock(|q| {
+            q.lines.push(2);
+            q.last = 2
+        })
+    };
+    let _n = b.len();
+}
+fn once() with Lock {
+    let o = Some(1);
+    let m = mutex(&mut o);
+    let g = || {
+        m.with_lock(|q| {
+            **q = None
+        })
+    };
+    g();
+    g()
+}
+fn body() with Alloc, Lock, Tasks {
+    logs();
+    once()
+}
+fn main() with Alloc, Lock, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| body())
+    }
+}

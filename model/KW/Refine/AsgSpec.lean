@@ -340,39 +340,22 @@ theorem qs_forIn_renew {γ : Type} {xs : List γ} {f : γ → PUnit → Check.M 
       | done => exact qs_pure h1
       | yield b => cases b; exact ih (fun a ha => hf a (List.mem_cons_of_mem _ ha)) s1 h1
 
-theorem qs_writeEndsLoans_renew {q : Place} {n : Nat} {s : St}
-    (hk : ∀ q ∈ s.ctx.loans, (s.ctx.locals.getD q.1 default).kind = .loan) :
-    QS (Check.writeEndsLoans q n) s fun _ s' => RenewSt s s' := by
-  unfold Check.writeEndsLoans
-  qs_bindc; apply qs_getCtx; intro _ _
-  qs_bindc; apply qs_prog; intro _ _
-  qs_bindc; apply qs_getFlow; intro _ _
-  split
-  · unfold Check.endLoans
-    qs_bindc; apply qs_getCtx; intro _ _
-    qs_bindc; apply qs_getFlow; intro _ _
-    refine qs_bind' (by fr_tac) (fun _ => fr_pure _) (qs_mono (qs_forIn_renew (RenewSt s)
-      (fun _ _ => by fr_tac) ?_ s (RenewSt.refl s)) fun _ s2 h2 _ _ => qs_pure h2)
-    rintro ⟨l, loan⟩ hmem s1 h1
-    dsimp only
-    split
-    · exact qs_pure h1
-    · qs_bindc; apply qs_getFlow; intro _ _
-      split
-      · exact qs_pure h1
-      · exact qs_bind' (fr_renewLoan l _) (fun _ => fr_pure _)
-          (qs_mono (qs_renewLoan h1 (hk _ hmem)) fun _ s2 h2 _ _ => qs_pure h2)
-  · exact qs_pure (RenewSt.refl s)
+/-- Routes are no part of what a renewal keeps (R-Loan clause 30). -/
+theorem RenewSt.routes (s : St) (R : List (Nat × Check.Route)) :
+    RenewSt s { s with flow := { s.flow with routes := R } } :=
+  ⟨⟨_, _, _, _, _, rfl⟩, ⟨Nat.le_refl _, fun _ _ h => h⟩, ⟨[], by simp, by simp⟩, fun _ _ => rfl,
+    fun _ _ _ _ h _ => h, rfl, id, fun _ h1 h2 => absurd h2 (Nat.not_lt.mpr h1)⟩
 
-/-- `endLoans` renews loans only (`qs_writeEndsLoans_renew`'s loop). -/
+/-- `endLoans` renews loans only (`renewLoan`), and may forget routes (`loseRoutes`). -/
 theorem qs_endLoans_renew {lp : Check.LoanPlace} {keep : List Nat} {n : Nat} {s : St}
     (hk : ∀ q ∈ s.ctx.loans, (s.ctx.locals.getD q.1 default).kind = .loan) :
     QS (Check.endLoans lp keep n) s fun _ s' => RenewSt s s' := by
-  unfold Check.endLoans
+  unfold Check.endLoans Check.loseRoutes
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_getFlow; intro _ _
+  qs_bindc; apply qs_modifyFlow; intro _ _
   refine qs_bind' (by fr_tac) (fun _ => fr_pure _) (qs_mono (qs_forIn_renew (RenewSt s)
-    (fun _ _ => by fr_tac) ?_ s (RenewSt.refl s)) fun _ s2 h2 _ _ => qs_pure h2)
+    (fun _ _ => by fr_tac) ?_ _ (RenewSt.routes s _)) fun _ s2 h2 _ _ => qs_pure h2)
   rintro ⟨l, loan⟩ hmem s1 h1
   dsimp only
   split
@@ -382,6 +365,17 @@ theorem qs_endLoans_renew {lp : Check.LoanPlace} {keep : List Nat} {n : Nat} {s 
     · exact qs_pure h1
     · exact qs_bind' (fr_renewLoan l _) (fun _ => fr_pure _)
         (qs_mono (qs_renewLoan h1 (hk _ hmem)) fun _ s2 h2 _ _ => qs_pure h2)
+
+theorem qs_writeEndsLoans_renew {q : Place} {n : Nat} {s : St}
+    (hk : ∀ q ∈ s.ctx.loans, (s.ctx.locals.getD q.1 default).kind = .loan) :
+    QS (Check.writeEndsLoans q n) s fun _ s' => RenewSt s s' := by
+  unfold Check.writeEndsLoans
+  qs_bindc; apply qs_getCtx; intro _ _
+  qs_bindc; apply qs_prog; intro _ _
+  qs_bindc; apply qs_getFlow; intro _ _
+  split
+  · exact qs_endLoans_renew hk
+  · exact qs_pure (RenewSt.refl s)
 
 /-! ## The write with its value held (decision 10791) -/
 
