@@ -181,6 +181,17 @@ impl BodyLowerer<'_> {
                 if self.peek(base, |bl, ty| bl.infer.has_unsolved(ty)) {
                     let msg = "the type of the indexed value must be known here: annotate it";
                     self.err(SRule::Type, span, msg);
+                } else {
+                    // What is wrong with the base was undone with the look at it. As the bytes a
+                    // range takes it for it is reported here, or by the check: `!` and a
+                    // capability are no view.
+                    let mark = self.env.report.mark();
+                    let view = Self::byte_view(base, view, false);
+                    let len = Self::bytes_ast(BytesOp::Len, vec![view], span);
+                    let out = self.lower_expr(&len, None);
+                    if self.env.report.clean_since(mark) {
+                        return out;
+                    }
                 }
                 self.error_node(span)
             }
@@ -452,7 +463,9 @@ impl BodyLowerer<'_> {
     }
 
     /// `v[i] = x` on a `Buf<T>`: `x` is bound first, in each form. For a `copy` `T` it is
-    /// `*(&mut v[i]) = x`: an element borrow, no drop. Otherwise the element it replaces is bound
+    /// `*(&mut v[i]) = x`: an element borrow, no drop. So is an `op=` of one, or a write to a slice's,
+    /// under `Panic`: nothing is lost where the index is out of bounds, so the `panic` may unwind,
+    /// where `replace_at_checked`'s may not. Otherwise the element it replaces is bound
     /// to a fresh local in a block, so the implicit drops destroy it (surface.md §9). An `op=`
     /// binds the index next and reads the old element, so `v` is borrowed one at a time.
     #[allow(clippy::too_many_arguments)]
@@ -468,7 +481,12 @@ impl BodyLowerer<'_> {
     ) -> (Expr, ITy) {
         let copy = matches!(view.shape, Shape::Buf { copy_elem: true });
         let bin = compound_op(op);
-        if bin.is_none() && copy || bin.is_some() && !is_place(base) {
+        let place = is_place(base);
+        let under_panic = place
+            && (bin.is_some() || !copy)
+            && self.caps.has(RootEffect::Panic)
+            && (self.elem_hint(base)).is_some_and(|t| self.ity_is_copy(&t));
+        if bin.is_none() && copy || bin.is_some() && !place || under_panic {
             // `v[i] = x` is `*(&mut v[i]) = x`. The value is bound first, then the element borrow
             // (bound to a local, so the store is through a place), so `v` is not borrowed while `x`
             // is evaluated. So is `v[i] op= x` where `v` holds an index or a call, run once; an
@@ -486,10 +504,14 @@ impl BodyLowerer<'_> {
             let mut stmts = vec![bind(bv.clone(), value.clone())];
             let (mut base, mut idx) = (base.clone(), idx.clone());
             if bin.is_some() && !path(&idx) {
-                let (ba, bi) = (format!("__ba{k}"), format!("__bi{k}"));
-                stmts.push(bind(ba.clone(), Self::byte_view(&base, view, true)));
+                let bi = format!("__bi{k}");
+                if !place {
+                    let ba = format!("__ba{k}");
+                    stmts.push(bind(ba.clone(), Self::byte_view(&base, view, true)));
+                    base = Self::name_ast(&ba, span);
+                }
                 stmts.push(bind(bi.clone(), idx));
-                (base, idx) = (Self::name_ast(&ba, span), Self::name_ast(&bi, span));
+                idx = Self::name_ast(&bi, span);
             }
             let elem = ast::Expr {
                 kind: ast::ExprKind::Index {

@@ -158,6 +158,8 @@ pub struct Judged {
     pub askings: Buf<Asking>,
     // The rows whose stores put nothing there (R-Loan clause 32).
     pub refused: BitSet<usize>,
+    // The first use of a borrow whose storage is no more, and what is told of it.
+    pub gone: Option<(u32, String)>,
 }
 
 // What gives a capability its handler.
@@ -393,6 +395,8 @@ pub struct Here {
     pub body: Body,
     pub depth: u32,
     pub unsafe_: Bool,
+    // Where the unit first makes a pointer of an address (`raw::reads_address`).
+    pub addressed: Option<u32>,
     // Whether the path ended: what comes next is not reached.
     pub dead: Bool,
     // What the locals hold on the path.
@@ -614,6 +618,8 @@ impl OfCaps {
 }
 
 pub struct Cx {
+    // The first use of a borrow whose storage is no more, of all units, and what is told of it.
+    pub gone: Option<(u32, String)>,
     pub names: Names,
     pub types: Types,
     pub prog: Prog,
@@ -809,6 +815,7 @@ pub struct Mark {
     installs: usize,
     row: Noted,
     trace: (usize, usize, usize),
+    terms: value::Met,
     paths: Followed,
     met: Option<(TyId, u32)>,
     at: u32,
@@ -897,6 +904,7 @@ impl Cx {
             holds: Holds::new(),
             past: Buf::new(),
             askings: Buf::new(),
+            gone: None,
             asked: Buf::new(),
             moved: Buf::new(),
             feet: self.feet.clone(),
@@ -1009,6 +1017,7 @@ impl Cx {
             holds: Holds::new(),
             past: Buf::new(),
             askings: Buf::new(),
+            gone: None,
             asked: Buf::new(),
             moved: Buf::new(),
             feet: Feet::new(),
@@ -1111,6 +1120,7 @@ impl Cx {
             installs: self.installs.met(),
             row: self.row.met(),
             trace: self.here.trace.met(),
+            terms: self.here.terms.met(),
             paths: edge::mark(self),
             met: self.met,
             at: self.at,
@@ -1120,6 +1130,7 @@ impl Cx {
     pub fn rewind(&mut self, m: Mark) with Free, Panic {
         self.row.leave(m.row);
         self.here.trace.forgets(m.trace);
+        self.here.terms.leave(m.terms);
         let calls = m.trace.1;
         self.here.handed.retain(|h| h.0 < calls);
         self.here.body.pending.truncate(m.pending);
@@ -1489,6 +1500,7 @@ fn nowhere(unit: Name) -> Here with Alloc {
         body: Body::new(UNIT),
         depth: 0,
         unsafe_: false,
+        addressed: None,
         dead: false,
         flow: Flow::new(),
         trace: Trace::new(),

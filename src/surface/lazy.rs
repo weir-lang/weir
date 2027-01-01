@@ -394,10 +394,13 @@ pub(crate) fn reaching(
     let mut parts: Vec<(Part, FxSet<&'static str>)> = Vec::new();
     let idents = |n: &Node| {
         let mut out = FxSet::default();
-        n.each_token(&mut |t| {
-            if t.kind == TokenKind::Ident {
-                out.insert(t.text(src));
-            }
+        let mut declared = false;
+        n.each_token(&mut |t| match t.kind {
+            // The name a `fn` declares, an impl's `next`, is no use of another item's.
+            TokenKind::Ident if !declared => _ = out.insert(t.text(src)),
+            TokenKind::Ident => declared = false,
+            TokenKind::Kw => declared = t.text(src) == "fn",
+            _ => {}
         });
         out
     };
@@ -626,12 +629,18 @@ mod tests {
             "use m::{f};\nfn a() -> Int { f() }\nimpl Tr for char {\n    fn b(self) -> Int { a() }\n}\n",
             // A named impl of a gated trait is no gated impl.
             "use debug::{f, Debug};\nimpl H Debug for char {\n    fn a(self) -> Int { f(self) }\n}\n",
+            // A method that calls what it is named like.
+            "use m::{f};\nfn a() -> Int { f() }\nimpl Tr for char {\n    fn a(self) -> Int { a() }\n}\n",
             // Nor is an impl of another module's trait of a gated trait's name.
             "use m::{f, Debug};\nimpl Debug for char {\n    fn a(self) -> Int { f(self) }\n}\n",
         ] {
             let imports = if src.contains("{T}") { ["T"] } else { ["f"] };
             assert_eq!(reach(src, "map", &imports), None, "{src}");
         }
+        // An impl's method named like an item that reaches the line does not reach it.
+        const LIKE: &str = "use m::{f};\nfn a() -> Int { f() }\nimpl Tr for char {\n    fn a(self) -> Int { 1 }\n}\n";
+        let got = reach(LIKE, "map", &["f"]).expect("the impl names nothing of the line");
+        assert_eq!(sorted(got.0.items), ["a"]);
         // `impl<E: T>`'s head reaches `T`, so each member does, and what names one of them.
         const HEAD: &str = "use m::{T};\nimpl<E: T> S<E> {\n    pub fn a(self) -> Int { 1 }\n    pub const K: Int = 1;\n}\n\
             impl S {\n    pub fn b(self) -> Int { 2 }\n}\nfn c() -> Int { a() }\n";

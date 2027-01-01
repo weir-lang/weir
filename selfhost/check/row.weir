@@ -29,7 +29,7 @@ use check::edge;
 use check::expr::{bare, line_of};
 use check::glued::{Glued};
 use check::kind::{MOST, parts};
-use check::known::{ground};
+use check::known::{asks_cpu, ground};
 use check::limits::{THREAD, bit};
 use check::numbers::{DeriveRenumber, Renumber, Same, Shifts, To, fields};
 use check::pool::{is_ended, is_spent};
@@ -1412,6 +1412,8 @@ pub fn installs(cx: &mut Cx, h: HandlerId, cs: &Buf<CapArg>, at: usize) with All
     let c = CapId(count(cx.caps.len()));
     let on = cx.row.values(at);
     cx.row.args.truncate(at);
+    // It halts where the CPU lacks the feature (R-GroundCharge).
+    if asks_cpu(cx, h) { cx.row.note(Did::Grounds(bit(GroundAtom::Halt)), line) };
     cx.row.note_on(Did::Install(h, c, caps), line, &on)
 }
 
@@ -2389,8 +2391,8 @@ impl Follow {
         &self.atoms[u][..]
     }
 
-    // Of each unit, what the externs it comes to declare, but for never ending: the threads of a `par`
-    // are the root's, and a handler it installs is told of whole.
+    // Of each unit, what the externs it comes to declare, but for never ending, and what it is charged
+    // for with no capability (R-GroundCharge).
     pub fn declared(&self, cx: &mut Cx) -> Buf<Buf<Atom>> with Alloc, Panic {
         let out: Buf<Buf<Atom>> = Buf::new();
         // The units that each is run by.
@@ -2402,6 +2404,12 @@ impl Follow {
         let left: Buf<usize> = Buf::new();
         for u in 0..self.units.len() {
             for &a in self.acts(u) {
+                if let Did::Grounds(bits) = a.did {
+                    for &g in &GROUNDS {
+                        let m = Atom::Ground(g);
+                        if bits & bit(g) != 0 && !out[u].contains(&m) { out[u].push(m) }
+                    }
+                };
                 if let Did::Call(f, _) = a.did {
                     for &m in &extern_atoms(cx, f) {
                         let itself = m is Atom::Ground(GroundAtom::Diverge);
@@ -2878,10 +2886,12 @@ impl Follow {
             if tasks.iter().any(|t| t.0 == a.within.0) { continue };
             let own = out.own;
             self.aborts_by(cx, u, a, but, &mut out);
-            if a.within.0 != of { out.own = own };
-            let Did::Runs(c) = a.did else { continue };
-            let run: Buf<Act> = self.acts_of(u, c).copied().collect();
-            for &b in &run { self.aborts_past(cx, u, b, &run, but, &mut out) }
+            if let Did::Runs(c) = a.did {
+                let run: Buf<Act> = self.acts_of(u, c).copied().collect();
+                for &b in &run { self.aborts_past(cx, u, b, &run, but, &mut out) }
+            };
+            // One that a closure runs is told of where the code the acts are of runs that.
+            if a.within.0 != of { out.own = own }
         };
         out
     }
@@ -3384,6 +3394,28 @@ impl Follow {
                 let is = c.ty ?? continue;
                 if !rows(&cx.prog.names, ns).contains(&c.name) { continue };
                 for &op in &waits_on(cx, caps, i, is.effect) { out.push((By::Param(i), op)) }
+            }
+        };
+        out
+    }
+
+    // The capability parameters that unit `u` itself ends values of a type parameter with.
+    pub fn ending(&self, cx: &Cx, u: usize) -> Buf<u32> with Alloc, Panic {
+        let out: Buf<u32> = Buf::new();
+        for &a in self.acts(u) {
+            for &i in &self.ended_by(cx, u, a) { if !out.contains(&i) { out.push(i) } }
+        };
+        out
+    }
+
+    // Those that act `a` of unit `u` does.
+    pub fn ended_by(&self, cx: &Cx, u: usize, a: Act) -> Buf<u32> with Alloc, Panic {
+        let out: Buf<u32> = Buf::new();
+        let Did::Ends(t, _) = a.did else { return out };
+        for &p in self.unseen.get(&t) ?? return out {
+            let ns = cx.prog.tparam(p).drops ?? continue;
+            for c in rows(&cx.prog.caps, self.caps_of(cx, u)), i in 0u32.. {
+                if rows(&cx.prog.names, ns).contains(&c.name) { out.push(i) }
             }
         };
         out

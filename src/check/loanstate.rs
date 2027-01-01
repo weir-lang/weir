@@ -70,11 +70,47 @@ impl Receiver {
     }
 }
 
+/// How a place is reached by name from the value a local holds (`Checker::route`): the local,
+/// and the fields, boxes and borrows on the way, those two a `Step::Deref`. While nothing writes
+/// where the borrows lie, two places are apart where their routes part: each `&mut` in one value
+/// is alone in leading where it does (R-Loan clause 30; `Flow::routes`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Route {
+    pub(super) of: usize,
+    pub(super) at: Vec<Step>,
+    /// The storage the borrows on the way lie in.
+    pub(super) by: BTreeSet<usize>,
+}
+
+impl Route {
+    /// To the value local `of` holds.
+    pub(super) fn to(of: usize) -> Route {
+        Route {
+            of,
+            at: Vec::new(),
+            by: BTreeSet::new(),
+        }
+    }
+
+    /// Whether it says more than the last borrow on the way does: that lies at a field.
+    pub(super) fn tells(&self) -> bool {
+        !self.by.is_empty() && (self.at.iter().rposition(|s| *s == Step::Deref)) > Some(0)
+    }
+
+    /// Whether a write of `written` may lead it elsewhere.
+    pub(super) fn is_lost(&self, written: &BTreeSet<usize>) -> bool {
+        written.contains(&self.of) || !written.is_disjoint(&self.by)
+    }
+
+    /// Whether two places these lead to share nothing.
+    pub(super) fn parts(&self, o: &Route) -> bool {
+        self.of == o.of && !paths_meet(&self.at, &o.at)
+    }
+}
+
 /// A place below what one borrow lends, wherever that is (`w.a` of `w = pick(&mut all)`): the
-/// loan the borrow holds, or the local cursor a loop re-pointed (`Checker::below_cursor`, of a
-/// `LoanPlace` alone, `Flow::below` saying which loans were taken below it), and how much of the
-/// place's path is that borrow's. Two places below one lie where their steps past it say
-/// (`Ctx::apart_below`, `Flow::apart_below`).
+/// loan the borrow holds, and how much of the place's path is that borrow's. Two places below
+/// one lie where their steps past it say (`Ctx::apart_below`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Below {
     pub(super) of: usize,
@@ -96,8 +132,10 @@ pub(super) struct LoanPlace {
     /// Where the borrow it was reached through may lend instead (`Loan::may`), each without the
     /// steps past `depth` (`spots`).
     pub(super) may: BTreeMap<Way, Spot>,
-    /// As `Loan::below`, and the local cursor the place is written below.
+    /// As `Loan::below`.
     pub(super) below: Vec<Below>,
+    /// How it is written, where that is asked.
+    pub(super) route: Option<Route>,
     /// Where the borrow it was reached through may lend one of several places, the loans it
     /// holds that lend them: a use may go by any one of these alone.
     pub(super) lent_by: Vec<usize>,
@@ -146,6 +184,14 @@ pub(super) fn spots_apart(a: &[Spot], b: &[Spot], at: Option<usize>) -> bool {
 }
 
 impl LoanPlace {
+    /// A place at steps no path says, of storage to be named: what is written below it is there
+    /// too.
+    pub(super) fn somewhere() -> LoanPlace {
+        LoanPlace {
+            path: vec![Step::Any],
+            ..LoanPlace::default()
+        }
+    }
     /// Whether no storage holds this place: it is reached through a borrow that has no origins,
     /// a static's (W-Const clause 7).
     pub(super) fn of_static(&self) -> bool {

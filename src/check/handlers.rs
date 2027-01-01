@@ -400,7 +400,7 @@ fn cancel_nests(idx: &Index, h: &HandlerDecl) -> Option<Span> {
 /// clause, whose op the device may end by `-ECANCELED` (R-Device clause 7). A clause's
 /// `resume` answers for one where `answers_with_resume` says so, or, in tail position too, where
 /// `h` holds a `table`: the `with` may drive a body a device cancelled. Syntactic.
-fn resumes_cancelled(h: &HandlerDecl, table: bool) -> Option<Span> {
+pub(super) fn resumes_cancelled(h: &HandlerDecl, table: bool) -> Option<Span> {
     let submits = |e: &Expr| {
         matches!(&e.kind, ExprKind::Call { callee, .. }
             if Builtin::from_name(callee) == Some(Builtin::SlotSubmit))
@@ -1055,6 +1055,7 @@ impl<'p> Checker<'p> {
             rparams: &rparams,
             wanted: &[],
             settle: false,
+            ensures: false,
             perform: None,
             apart: &[],
             lockless: false,
@@ -3916,6 +3917,8 @@ impl<'p> Checker<'p> {
                 "a `Group` op parameter is used only as `slot_group_close(self.s, g)`: that ends the group, and halts unless every task of it has ended",
             );
         }
+        let who = format!("clause `{}`", cl.op);
+        self.address_read(&who, (&op.ret, cl.span), &op.params, &cl.body);
         // The block `resize` lends is the caller's live allocation's (R-UnsafeScope clause 3).
         if let Some(m) = &clause.lent {
             for at in lent_misuses(&cl.body, m) {

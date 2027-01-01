@@ -7,7 +7,8 @@ use std::buf::{Buf};
 use std::id::{BitSet};
 use ast::{Kind, Recv};
 use builtin::{Op};
-use check::canon::{is_trait};
+use check::canon::{is_trait, row_of};
+use check::handled::{effect_lends};
 use check::cx::{Cx, LocalId, Source};
 use check::decl;
 use check::decl::{FnId};
@@ -32,7 +33,7 @@ use check::types::{EffectId, ParamId, Ty, TyId};
 use elab::name::{Name};
 use check::web::{Dep, End, How, What, inst, slot};
 use elab::name;
-use table::{rows};
+use table::{List, rows};
 
 // What some code may enter: instances in sight, and what the unit's caller alone can say.
 pub struct Entry {
@@ -852,7 +853,8 @@ pub fn supplied(
     own: &BitSet<Dep>,
     e: End,
 ) with Checking {
-    for m in &cx.meets.of(w) {
+    let ms = if let Whose::Trait(t) = w { of_bound(cx, t) } else { cx.meets.of(w) };
+    for m in &ms {
         let k = usize::from(m.of);
         if let By::Given(p, own) = m.by {
             let v = vs[..].get(usize::from(p)).copied() ?? continue;
@@ -891,9 +893,45 @@ pub fn supplied(
             } else {
                 false
             };
-            say_loan::clashes(cx, w, *m, backing, unseen)
+            let t = say_loan::clashes(cx, w, *m, backing, unseen);
+            // A closure passed for an `Fn` bound says nothing of what it holds (R-Canon clause 4).
+            let (Whose::Fn(f), Cap(j)) = (w, m.by) else { return t };
+            let p = say_loan::passed(cx, f, m.of, j) ?? return t;
+            t.note(e.line, &say_loan::holding(cx, f, p, m.of, j))
         })
     }
+}
+
+// What the clauses of a canonical handler of trait `t` may hold of each capability its row names where
+// they enter another (R-Canon clause 4): its receiver where an op of it runs code it is handed, and what
+// one lends. None performs an op that suspends.
+pub fn of_bound(cx: &mut Cx, t: EffectId) -> Buf<Meet> with Alloc, Panic {
+    let out: Buf<Meet> = Buf::new();
+    let row = row_of(cx, t);
+    if row.len() < 2 { return out };
+    for &e in &row, i in 0u32.. {
+        let holds: Buf<(Hold, Bool)> = Buf::new();
+        // `with_lock` runs its callback under the lock.
+        if cx.prog.effect(e).name == name::LOCK { holds.push((Hold::Receiver, true)) };
+        let args = cx.prog.filled(&mut cx.types, e, List(0));
+        let of = decl::EffectAt { effect: e, args };
+        for o in &ops(cx, of) {
+            if o.kind is Kind::Linear | Kind::Once { continue };
+            let runs = rows(&cx.prog.params, o.params).iter().any(
+                |p| cx.ty(p.ty) is Ty::Fn(_) && p.held is decl::Held::No,
+            );
+            let elsewhere = !(o.kind is Kind::Tail | Fallible);
+            if runs && !holds.contains(&(Hold::Receiver, elsewhere)) {
+                holds.push((Hold::Receiver, elsewhere))
+            }
+        };
+        if effect_lends(cx, of) { holds.push((Hold::Lent, true)) };
+        for j in 0u32..number(row.len()) {
+            if i == j { continue };
+            for &(how, excl) in &holds { out.push(Meet { of: i, by: By::Cap(j), excl, how }) }
+        }
+    };
+    out
 }
 
 // The callback parameters of the unit that `v` stands for.

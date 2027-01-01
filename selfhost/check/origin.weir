@@ -6,6 +6,7 @@
 // Every expression leaves one value on a stack (`made`), so its operands' are what lies above where
 // it began. A form whose value is not followed leaves `NONE`, which holds nothing: what it borrows is
 // not judged.
+use std::string::{String};
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
@@ -88,6 +89,8 @@ pub enum Act: forget copy {
     Leaves(Span<LocalId>, ValId),
     // Instance `.0` is made of the fields.
     Installs(InstId, Span<ValId>),
+    // The same of a canonical one, which has none.
+    Serves(InstId),
     // Its code may run, handed the values.
     Enters(InstId, Span<ValId>),
     // A `destroy` in a closure, which does not name it, gives storage back to it.
@@ -125,9 +128,8 @@ pub enum Act: forget copy {
     Raises(InstId, Name, Span<ValId>),
     // A built-in's check may fail there, which runs the clause of this `Panic` capability.
     Panics(InstId),
-    // A turn of a loop ends, whose locals are the `.0`th up to the `.1`th, and before which the unit had
-    // `.2` values.
-    Turns(u32, u32, u32),
+    // A turn of a loop ends, whose locals are the `.0`th up to the `.1`th.
+    Turns(u32, u32),
     // An abort ends the scope of these, on its way to a guard.
     Quits(Span<LocalId>),
     // An abort of one of some acts may take the path out of a `with` here: a row of `unwinds`.
@@ -432,9 +434,9 @@ pub fn instance_of(l: LocalId) -> InstId {
     InstId(l.0 & !STATES)
 }
 
-// A turn of a loop around which there are `n` locals and `vals` values ends, its body on line `end`.
-pub fn turns(cx: &mut Cx, n: usize, vals: u32, end: u32) with Alloc, Panic {
-    acts(cx, Act::Turns(number(n), number(cx.locals.len()), vals), end)
+// A turn of a loop around which there are `n` locals ends, its body on line `end`.
+pub fn turns(cx: &mut Cx, n: usize, end: u32) with Alloc, Panic {
+    acts(cx, Act::Turns(number(n), number(cx.locals.len())), end)
 }
 
 // An abort of acts `from..to` may take the path from here to the `with` of `cap`, around which
@@ -671,6 +673,10 @@ pub struct Trace {
     closed: Buf<u32>,
     // Whether a loan of the unit's was told of, or a closure that no loan follows since it lets one out.
     pub loaned: Bool,
+    // The first use that a loan of storage that is no more came to, which R-Escape may have lost sight of.
+    pub gone: Option<(u32, String)>,
+    // Whether a borrow into a shape was told of that the unit leaves behind.
+    pub shaped: Bool,
     // The rows whose stores put nothing there, as that was refused (R-Loan clause 32).
     pub refused: BitSet<usize>,
     // The locals declared before they are set.
@@ -820,6 +826,8 @@ impl Trace {
             lands: BitSet::new(),
             closed: Buf::new(),
             loaned: false,
+            gone: None,
+            shaped: false,
             refused: BitSet::new(),
             unset: Buf::new(),
             meets: Buf::new(),
@@ -1124,11 +1132,6 @@ impl Trace {
             }
         };
         out
-    }
-
-    // Whether a value of line `at` was made since the unit had `vals`.
-    pub fn is_made_since(&self, at: u32, vals: u32) -> Bool {
-        self.vals.iter().skip(usize::from(vals)).any(|v| v.line == at)
     }
 
     // How many instances, calls and closures the unit has, to go back to by `forgets`.
@@ -1834,7 +1837,8 @@ fn unseen(cx: &mut Cx, c: CapId, given: Span<InstId>) -> InstId with Alloc, Pani
 pub fn canonical(cx: &mut Cx, c: CapId, from: Mark) with Alloc, Panic {
     let given = handed(cx, from);
     let given = put(&mut cx.here.trace.deps, &given);
-    let _i = unseen(cx, c, given);
+    let i = unseen(cx, c, given);
+    if given.count() > 1 { acts(cx, Act::Serves(i), cx.at) }
 }
 
 // The unit's acts since `from` (check::row) are done here.

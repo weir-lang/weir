@@ -1458,6 +1458,8 @@ theorem mut_siteLoans (a g l) : PS p md (siteLoans a g l) fun _ => True := by
 mut_register mut_siteLoans
 theorem mut_renewLoan (l n) : PS p md (renewLoan l n) fun _ => True := by unfold renewLoan; mut_tac
 mut_register mut_renewLoan
+theorem mut_loseRoutes (w) : PS p md (loseRoutes w) fun _ => True := by unfold loseRoutes; mut_tac
+mut_register mut_loseRoutes
 theorem mut_endLoans (lp k n) : PS p md (endLoans lp k n) fun _ => True := by unfold endLoans; mut_tac
 mut_register mut_endLoans
 theorem mut_gainOrigins (q h w k n) : PS p md (gainOrigins q h w k n) fun _ => True := by
@@ -1481,14 +1483,14 @@ mut_register mut_heldMutEndsLoans
 theorem mut_heldMutStep (lp k l e n) : PS p md (heldMutStep lp k l e n) fun _ => True := by
   unfold heldMutStep; mut_tac
 mut_register mut_heldMutStep
-theorem mut_movedEndsReborrows (os n) : PS p md (movedEndsReborrows os n) fun _ => True := by
+theorem mut_movedEndsReborrows (os r n) : PS p md (movedEndsReborrows os r n) fun _ => True := by
   unfold movedEndsReborrows; mut_tac
 mut_register mut_movedEndsReborrows
 theorem mut_receivedEndsReborrows (q t os n) :
     PS p md (receivedEndsReborrows q t os n) fun _ => True := by
   unfold receivedEndsReborrows; mut_tac
 mut_register mut_receivedEndsReborrows
-theorem mut_useEndsReborrows (q t os n) : PS p md (useEndsReborrows q t os n) fun _ => True := by
+theorem mut_useEndsReborrows (q t pl os n) : PS p md (useEndsReborrows q t pl os n) fun _ => True := by
   unfold useEndsReborrows; mut_tac
 mut_register mut_useEndsReborrows
 theorem mut_placeWriter (r) : PS p md (placeWriter r) fun _ => True := by unfold placeWriter; mut_tac
@@ -1509,6 +1511,17 @@ mut_register mut_takeFooted
 theorem mut_takeReservedArg : PS p md takeReservedArg fun _ => True := by
   unfold takeReservedArg; mut_tac
 mut_register mut_takeReservedArg
+theorem mut_noteRoute (q l lp) : PS p md (noteRoute q l lp) fun _ => True := by
+  unfold noteRoute; mut_tac
+mut_register mut_noteRoute
+theorem mut_noteResultRoute (q l ss st) : PS p md (noteResultRoute q l ss st) fun _ => True := by
+  unfold noteResultRoute; mut_tac
+mut_register mut_noteResultRoute
+theorem mut_noteScrut (q x) : PS p md (noteScrut q x) fun _ => True := by unfold noteScrut; mut_tac
+mut_register mut_noteScrut
+theorem mut_noteParts (q v ids) : PS p md (noteParts q v ids) fun _ => True := by
+  unfold noteParts; mut_tac
+mut_register mut_noteParts
 theorem mut_takeLoan (q e l r b ps) : PS p md (takeLoan q e l r b ps) fun _ => True := by
   unfold takeLoan; mut_tac
 mut_register mut_takeLoan

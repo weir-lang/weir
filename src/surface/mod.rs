@@ -1063,6 +1063,9 @@ pub(crate) struct StdDeclarations {
     /// member before it through its last).
     at: Box<[(u32, std::ops::Range<usize>)]>,
     items: Box<[OnceLock<StdItem>]>,
+    /// Where each `const` of the file is lifted and its number, asked of the few files that have
+    /// one (`number`).
+    numbers: OnceLock<HashMap<u32, usize>>,
 }
 
 /// An item of an embedded std file, parsed whole (`parse::parse_item`): the tree a parse of
@@ -1114,6 +1117,7 @@ impl StdDeclarations {
             tree: Arc::new(tree),
             at: at.into_boxed_slice(),
             items,
+            numbers: OnceLock::new(),
         })
     }
 
@@ -1158,7 +1162,19 @@ impl StdDeclarations {
     /// (`parse::build_std_item`): what the declaration passes lower of an item the reach takes.
     pub(crate) fn build(&self, file: FileId, lo: u32) -> (ast::Item, Vec<ast::Item>) {
         let (index, item) = self.indexed_item(lo);
-        parse::build_std_item(file, self.text, &item.node, index)
+        parse::build_std_item(file, self.text, &item.node, index, &|at| self.number(at))
+    }
+
+    /// The number a build of the whole file gives the `const` lifted at `at`, which a committed
+    /// interface may name.
+    pub(crate) fn number(&self, at: u32) -> usize {
+        let read = || {
+            let toks = self.tokens.to_vec();
+            let (tree, _) =
+                parse::parse_tokens(FileId::OUTSIDE, self.text, toks, Vec::new(), Bodies::Parse);
+            parse::std_numbers(self.text, &tree).into_iter().collect()
+        };
+        self.numbers.get_or_init(read)[&at]
     }
 }
 

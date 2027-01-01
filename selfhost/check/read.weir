@@ -436,20 +436,31 @@ fn measure(cx: &mut Cx, p: &Program, own: Bool) -> Bool with Alloc, Panic {
             let v = cx.evaluated.values.get(&d.line).copied() ?? continue;
             let n = cx.names.of(d.name.as_bytes());
             let Some(Item::Const(c)) = cx.item(n) else { continue };
-            if cx.prog.constant(c).number.is_some() { continue };
+            // One without a number says nothing of a length that was found here: taken back, it would be
+            // found anew each time.
+            let row = cx.prog.constant(c);
+            if row.number.is_some() || row.bytes.is_some() { continue };
             cx.prog.consts[c.0].number = v;
             cx.prog.consts[c.0].bytes = cx.evaluated.lengths.get(&d.line).copied()
         }
     };
+    // Those without one yet. A pass goes the other way than the last, so a chain of them written in either
+    // order is two passes, not one for each of its links.
+    let left: Buf<(usize, ConstId)> = Buf::new();
+    for i in &p.items, k in 0usize.. {
+        let ast::Item::Const(d) = i else { continue };
+        if !d.body.stmts.is_empty() || d.body.tail.is_none() { continue };
+        let n = cx.names.of(d.name.as_bytes());
+        let Some(Item::Const(c)) = cx.item(n) else { continue };
+        let row = cx.prog.constant(c);
+        if row.number.is_none() && row.bytes.is_none() { left.push((k, c)) }
+    };
     let more = true;
     while more {
         more = false;
-        for i in &p.items {
-            let ast::Item::Const(d) = i else { continue };
-            let n = cx.names.of(d.name.as_bytes());
-            let Some(Item::Const(c)) = cx.item(n) else { continue };
-            let row = cx.prog.constant(c);
-            if !d.body.stmts.is_empty() || row.number.is_some() || row.bytes.is_some() { continue };
+        let still: Buf<(usize, ConstId)> = Buf::new();
+        for &(k, c) in left.iter().rev() {
+            let ast::Item::Const(d) = &p.items[k] else { continue };
             let Some(e) = &d.body.tail else { continue };
             let of = match &d.ty {
                 // One that a target does not hold is left to a run, as one that traps is.
@@ -473,8 +484,11 @@ fn measure(cx: &mut Cx, p: &Program, own: Bool) -> Bool with Alloc, Panic {
                 cx.prog.consts[c.0].bytes = Some(v);
                 more = true;
                 found = true
+            } else {
+                still.push((k, c))
             }
-        }
+        };
+        left = still
     };
     found
 }
@@ -987,7 +1001,8 @@ fn origins(t: &ast::Ty) -> Option<&Buf<ast::OriginPath>> with Panic {
 fn lends(cx: &mut Cx, t: &ast::Ty, ps: &Buf<ast::Param>) -> Lends with Alloc, Panic {
     let Some(os) = origins(t) else { return ALL };
     if ps.len() > 64 { return ALL };
-    let l = Lends { whole: 0, inner: 0, ranged: false, range: None, of: None };
+    let l = Lends { whole: 0, ..ALL };
+    let fields: Buf<(u32, Name)> = Buf::new();
     if let [o] = &os[..] {
         l.range = match &o.range {
             None => None,
@@ -1009,9 +1024,15 @@ fn lends(cx: &mut Cx, t: &ast::Ty, ps: &Buf<ast::Param>) -> Lends with Alloc, Pa
             if o.path.len() == 2 && o.range.is_some() && os.len() == 1 {
                 l.of = Some((i, cx.names.of(o.path[1].as_bytes())))
             };
-            if o.path.len() == 1 { l.whole |= bit } else { l.inner |= bit }
+            if o.path.len() == 1 {
+                l.whole |= bit
+            } else {
+                l.inner |= bit;
+                fields.push((i, cx.names.of(o.path[1].as_bytes())))
+            }
         }
     };
+    l.fields = put(&mut cx.prog.lent_fields, &fields);
     l
 }
 

@@ -200,6 +200,9 @@ fn clauses_store(
 ) with Alloc, Panic {
     for &i in &all_reached(cx, caps) {
         if !takes_lock(cx, i) { continue };
+        // A canonical handler has no field, and borrows no more than it was given.
+        let by = cx.here.trace.insts[i.0];
+        if by.from is Source::Canonical && by.given.count() == 0 { continue };
         let from = s.of(Node::Inst(i));
         for &j in &reached(cx, i) {
             if j == i || !lends_any(cx, j) { continue };
@@ -394,7 +397,13 @@ fn performed(
             out.push(Gain { to: Node::Tasks(i), ty: ERROR, of, line, handle: None });
             if let Some(k) = call { deferred::strayed(cx, s, i, k, v, out) }
         } else if at.from is Source::Installed(_) {
-            spread(cx, s, v, &fields, false, line, out)
+            // Its clause may put there what an op of a capability it was given lends.
+            let of = Buf::from_slice(&fields);
+            for &j in &Buf::from_slice(rows(&cx.here.trace.deps, at.given)) {
+                if is_installed(cx, j) || !lends_any(cx, j) { continue };
+                of.push(Origin { own: true, exclusive: true, ..whole(Node::State(j), ERROR, line) })
+            };
+            spread(cx, s, v, &of, false, line, out)
         } else if !is_trait(cx, of.effect) || names_lender(cx, o) {
             // It may lend its state there.
             let state = Origin { own: true, exclusive: true, ..whole(Node::State(i), ERROR, line) };
@@ -587,7 +596,7 @@ impl Gain {
         if o.node is Node::Inst(_) && carries(cx, self.ty).held { return true };
         if !cx.borrows(self.ty) { return false };
         // What an `&mut` in a lock's payload leads to is lent while that is (W-ClosureBorrow clause 4).
-        let payload = o.node is Behind(_) && !o.exclusive && !o.deep;
+        let payload = o.node is Behind(_) && !o.deep;
         cx.types.has_error(o.ty)
             || may_borrow(cx, self.ty, o.ty)
             || payload && may_borrow_lent(cx, self.ty, o.ty)
@@ -707,17 +716,20 @@ fn between(cx: &mut Cx, s: &Nodes, v: ValId, parts: Parts, line: u32, out: &mut 
     if let Ty::Borrow(_, u) = cx.ty(cx.here.trace.val(v).0) {
         // The borrow itself is not stored where it leads.
         for x in &s.of(Node::Val(v)) {
-            let is_it = x.own && !(x.node is Node::Local(_))
-                || match x.node {
-                    // What an answer leads to besides may lie there too.
-                    Local(l) => {
-                        let t = cx.local_of(l).ty;
-                        x.own && in_place(cx, u, t) || is_past(cx, u, t)
-                    },
-                    // What a parameter's own parts bring its callers are told.
-                    Behind(_) => true,
-                    _ => false,
-                };
+            let is_it = match x.node {
+                // What an answer leads to besides may lie there too.
+                Local(l) => {
+                    let t = cx.local_of(l).ty;
+                    x.own && in_place(cx, u, t) || is_past(cx, u, t)
+                },
+                // What a parameter's own parts bring its callers are told; of what is lent beside, and of what it
+                // leads to that the operand cannot be, they are not.
+                Behind(l) if origin::is_local(l) => {
+                    let t = into::referent(cx, cx.local_of(l).ty);
+                    x.own && t.is_none_or(|t| in_place(cx, u, t) || is_past(cx, u, t))
+                },
+                _ => x.own,
+            };
             if is_it { own.retain(|o| o.node != x.node) }
         }
     };
@@ -908,10 +920,13 @@ fn put_by(
     for &(j, k) in &puts {
         let v = rows(&cx.here.trace.lists, c.args).get(usize::from(j)).copied() ?? continue;
         let i = rows(&cx.here.trace.deps, c.caps).get(usize::from(k)).copied() ?? continue;
-        if v == NONE || !(cx.here.trace.insts[usize::from(i.0)].from is Source::Installed(_)) {
-            continue
+        if v == NONE { continue };
+        // What the fields of one that was handed over borrow no code here sees.
+        let from = if cx.here.trace.insts[usize::from(i.0)].from is Source::Installed(_) {
+            s.of(Node::Inst(i))
+        } else {
+            Buf::new()
         };
-        let from = s.of(Node::Inst(i));
         from.push(Origin { own: true, exclusive: true, ..whole(Node::State(i), ERROR, line) });
         spread(cx, s, v, &from, may_lock(cx, i), line, out)
     }
@@ -990,6 +1005,8 @@ fn stores_in(
         if skips || !may { continue };
         for &o in &found {
             if o.ended.is_some() || !is_storage(o.node) { continue };
+            // Storage whose type holds no borrow gains none, whatever led there.
+            if let Node::Local(l) = o.node && !cx.borrows(cx.local_of(l).ty) { continue };
             // A payload behind a handle is in the handle's region.
             if p.kind is Lock && p.handle.is_some() {
                 if let Node::Local(l) = o.node {

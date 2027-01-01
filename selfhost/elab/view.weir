@@ -703,7 +703,14 @@ fn index(cx: &mut Cx, m: Mutability, x: ExprId, i: Index, want: Option<TyId>) ->
         // Of no type yet, or told of already.
         Index::At(_) => {
             let open = look(cx, x, |cx: &mut Cx, t| cx.infer.open(&mut cx.types, t, true));
-            if !open { return cx.nothing() };
+            if !open {
+                // What is wrong with `x` was undone with the look at it. As the bytes a range takes it
+                // for it is told of here, or by Core W: `!` and a capability are no view.
+                let told = cx.faults.len();
+                let b = handed(cx, x, v, Mutability::Shared);
+                let n = expr(cx, op_call(cx, Op::View(builtin::View::Len), &[b]), None);
+                return if told < cx.faults.len() { cx.nothing() } else { n }
+            };
             return cx.wrong(
                 Rule::Type,
                 f"the type of the indexed value must be known here: annotate it",
@@ -893,17 +900,24 @@ fn view_assign(
     v: ExprId,
     k: u32,
 ) -> ExprId with Refusing {
-    if o.is_some() && !is_place(cx, x) || o.is_none() && of.copy && of.shape is Shape::Buf {
+    let place = is_place(cx, x);
+    // Where the index is out of bounds nothing of a `copy` element is lost, so the `panic` may unwind,
+    // where that of `replace_at_checked` may not.
+    let in_place = of.copy
+        && (o.is_none() && of.shape is Shape::Buf || place && panic_cap(cx).is_some());
+    if o.is_some() && !place || in_place {
         let parts: Buf<Stmt> = Buf::new();
         let (x, i) = (x, i);
         // An index that may run code is a statement of its own after its holder's, so that each
         // may bind temporaries.
         if o.is_some() && !runs_nothing(cx, i) {
-            let ba = cx.names.fresh(Fresh::Holder, k);
+            if !place {
+                let ba = cx.names.fresh(Fresh::Holder, k);
+                parts.push(bind(ba, handed(cx, x, of, Mutability::Mut)));
+                x = row(cx, Expr::Name(ba))
+            };
             let bi = cx.names.fresh(Fresh::Index, k);
-            parts.push(bind(ba, handed(cx, x, of, Mutability::Mut)));
             parts.push(bind(bi, i));
-            x = row(cx, Expr::Name(ba));
             i = row(cx, Expr::Name(bi))
         };
         let p = row(cx, Expr::Index(x, Index::At(i)));

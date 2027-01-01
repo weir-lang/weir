@@ -883,8 +883,11 @@ fn handed(
                 {
                     continue
                 };
-                // Nothing holds the task to one that no parameter brings the owner of (R-Escape).
-                if let (By::Param(_), Region(r)) = (b, a.node) && !brings(cx, f, r) { continue };
+                // Nothing holds the task to one that no parameter brings the owner of (R-Escape). A write goes by
+                // any handle that it was lent.
+                if let (By::Param(_), Region(r)) = (b, a.node) {
+                    if (!a.write || r is Region::Ambient) && !brings(cx, f, r) { continue }
+                };
                 // What it writes behind a type parameter it writes by what it captured, where a value
                 // around it that was not moved into it is of that type.
                 let shared = if let Some(p) = a.past {
@@ -1297,7 +1300,11 @@ fn learns(cx: &mut Cx, f: &Follow, does: &Buf<Access>, tasks: &Buf<Task>, b: &mu
     for t in tasks {
         let Source::Param(cap) = cx.here.trace.insts[t.on.0].from else { continue };
         for &a in t.does.iter().chain(t.ambient.iter()) {
-            if let Node::Region(r) = a.node && !brings(cx, f, r) { continue };
+            // What it reads there it was handed behind the parameter; a write goes by any handle, however that
+            // was lent.
+            if let Node::Region(r) = a.node && (!a.write || r is Region::Ambient) {
+                if !brings(cx, f, r) { continue }
+            };
             for &param in &behind(cx, a.node) {
                 let l = Left { cap, param, write: a.write };
                 if !p.tasks.contains(&l) { p.tasks.push(l) }
@@ -2475,6 +2482,7 @@ impl Walk {
             let cap = cx.here.trace.insts[i.0].cap ?? return;
             let by = Doing::Clause(cx.cap_of(cap).name);
             let of = self.s.of(Node::State(i));
+            self.further(&mut of);
             for &o in &of {
                 if !o.exclusive || o.ended.is_some() { continue };
                 // A shared borrow that it holds too ended this one as it was made (R-Loan).
@@ -2529,6 +2537,7 @@ impl Walk {
         if let Ty::Owner(_, Some(r), _) = cx.ty(t) {
             held.extend_from_slice(&self.s.of(Node::Region(r)))
         };
+        self.further(&mut held);
         for &o in &held {
             if o.exclusive && o.ended.is_none() {
                 out.push(access(o.node, o.first, true, Doing::Ends))
@@ -2647,6 +2656,16 @@ impl Walk {
         }
     }
 
+    // Adds to `to` the `&mut`s that its own lead to, one after another.
+    fn further(&self, to: &mut Buf<Origin>) with Alloc, Panic {
+        let n = 0usize;
+        while n < to.len() {
+            let o = to[n];
+            n += 1;
+            if leads(o) { self.follows(o, &mut *to) }
+        }
+    }
+
     // Adds to `to` the `&mut`s in the storage that `o` is of.
     fn follows(&self, o: Origin, to: &mut Buf<Origin>) with Alloc {
         for &b in &self.s.of(o.node) {
@@ -2664,8 +2683,11 @@ impl Walk {
             if v == NONE { continue };
             self.wielded(cx, Callee::Fn(g), i, v, out);
             let Ty::Borrow(Mutability::Mut, u) = cx.ty(cx.here.trace.val(v).0) else { continue };
-            if cx.has_mut(u) {
-                self.led(self.s.of(Node::Val(v)), false, cx.here.trace.val(v).1, out)
+            // One that is a type parameter's value goes there itself: no reborrow of it says that it is written.
+            let ps = rows(&cx.prog.params, cx.prog.fun(g).params);
+            let own = ps.get(i).is_some_and(|p| cx.ty(p.ty) is Ty::Param(_));
+            if own || cx.has_mut(u) {
+                self.led(self.s.of(Node::Val(v)), own, cx.here.trace.val(v).1, out)
             }
         }
     }
@@ -2717,6 +2739,14 @@ impl Walk {
                 let met: Buf<(InstId, u32)> = Buf::new();
                 for &d in &given { self.clauses(cx, d, HOPS, &mut met, out) };
                 let boxed = cx.types.stripped(cx.local_of(l).ty);
+                // One that is `mut` writes what it captured, which is in the box.
+                if cx.ty(boxed) is Ty::Dyn(_, Mutability::Mut, _, _) {
+                    if cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) {
+                        self.led(self.s.of(Node::Local(l)), true, NOWHERE, out)
+                    } else {
+                        out.push(access(Node::Local(l), None, true, Doing::Names(l)))
+                    }
+                };
                 let to = if cx.ty(boxed) is Ty::Dyn(_, _, _, _) { To::Boxed(l) } else { To::Other };
                 let f = if let Ty::Fn(f) | Ty::Dyn(_, _, _, f) = cx.ty(boxed) { f } else { return };
                 self.together(cx, taken(cx, f), &args, &given, to, out)

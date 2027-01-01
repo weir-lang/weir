@@ -10,6 +10,7 @@ use std::string::{String};
 use ast::{Edges, GroundAtom};
 use check::cx::{CapId, Cx};
 use check::decl::{Admits, CapParam, EffectAt, FnId};
+use check::extent;
 use check::frames::{gives_back};
 use check::limits;
 use check::limits::{WHOLE, admits_all, bit, is_within, owners, row_of};
@@ -75,6 +76,8 @@ struct Leaving: forget copy {
     // Whether the act itself is to blame, not the code it is in (clause 4).
     event: Bool,
     what: What,
+    // Whether the code is charged for it where it is written (R-GroundCharge clause 2).
+    charged: Bool = false,
 }
 
 enum What: forget copy {
@@ -165,14 +168,16 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
     let out: Buf<Leaving> = Buf::new();
     let met: Buf<Atom> = Buf::new();
     for &a in &x.acts {
-        // Where the limit is written around it, one is R-GroundCharge's (check::limits `charges`).
-        if a.did is Did::Grounds(_) && !x.alone { continue };
+        // One in a block is judged where that is written (check::limits `charges`).
+        let charged_here = a.did is Did::Grounds(_);
+        if charged_here && x.open && !x.alone { continue };
         let atoms = f.atoms_of(cx, a, Some(&x.inside));
         let runs_on = f.may_run_on(cx, a, Some(&x.inside))
             || f.entered(cx, x.unit, a).iter().any(|e| {
                 let By::Installed(h, _, _) = e.0 else { return false };
                 f.clause_of(cx, h, e.1).is_some_and(|u| f.is_unending(u))
-            });
+            })
+            || runs_on_own(cx, f, x.unit, a);
         if runs_on { atoms.push(Atom::Ground(GroundAtom::Diverge)) };
         let given = charged(cx, f, x, a);
         for &e in &given { atoms.push(Atom::Effect(e)) };
@@ -197,12 +202,29 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
             if fits || met.contains(&m) { continue };
             met.push(m);
             let itself = m is Atom::Ground(GroundAtom::Diverge);
-            out.push(Leaving { line: a.line, event: itself, what: What::Does(m) })
+            out.push(Leaving {
+                line: a.line,
+                event: itself,
+                what: What::Does(m),
+                charged: charged_here,
+            })
         }
     };
     if !l.suspends { if let Some(w) = first(cx, f, x, l, Breaks::Pauses) { out.push(w) } };
     if !l.aborts { if let Some(w) = first(cx, f, x, l, Breaks::Aborts) { out.push(w) } };
     out
+}
+
+// Whether act `a` of unit `u` enters a closure's own capability, which may not end for what the closure's
+// type says of it: whoever runs the closure gives it that.
+fn runs_on_own(cx: &mut Cx, f: &Follow, u: usize, a: Act) -> Bool with Alloc, Panic {
+    for &(b, _) in &f.entered(cx, u, a) {
+        let By::Closure(k) = b else { continue };
+        let t = f.owned_ty(cx, k) ?? continue;
+        let l = extent::does(cx, t) ?? return true;
+        if admits(cx, l, Atom::Ground(GroundAtom::Diverge)) { return true }
+    };
+    false
 }
 
 // The residual row of unit `u`, which takes `caps`: the ground atoms in their order, then the effects by
@@ -288,7 +310,8 @@ pub fn limited(cx: &mut Cx, f: &Follow, u: usize) with Checking {
             let x = Extent::new(f, u, f.acts(u).copied().collect(), caps, false, false);
             for &w in &leaves(cx, f, &x, l) {
                 let line = f.from_call(u, w.line);
-                left(cx, f, &x, l, w, Site::Body(g), Rule::Residual, line)
+                let r = if w.charged { Rule::GroundCharge } else { Rule::Residual };
+                left(cx, f, &x, l, w, Site::Body(g), r, line)
             }
         }
     };
