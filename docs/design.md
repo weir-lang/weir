@@ -210,7 +210,7 @@ Each connection is a task of the `Pool`, forked in a `Scope` (§6.6), and instal
 
 ```weir tests/taste/simulation.weir
 use std::time::{Clock};
-use std::rand::{Random};
+use std::rand::{Random, range};
 use std::sim::{world, Draws};
 
 // Library code: retries with jittered backoff; it reaches time and randomness only through its row.
@@ -218,16 +218,16 @@ fn backoff(tries: Int) -> Int with Clock, Random, Panic {
     let waited = 0;
     let i = 0;
     while i < tries {
-        waited += Random.next() % 4;
+        waited += range(0, 4) ?? 0;
         event("retry");
         i += 1;
     };
     Clock.now() + waited
 }
 
-// The test: a simulated world, its clock at 1000 and its generator seeded with 42.
+// The test: a simulated world, its clock at 1000 and its generator seeded with 7.
 fn main() -> Int with Alloc, Panic {
-    world(1000, Draws::Seed(42), || backoff(3))
+    world(1000, Draws::Seed(7), || backoff(3))
 }
 ```
 

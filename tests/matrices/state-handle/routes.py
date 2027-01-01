@@ -16,7 +16,7 @@ Program `<handle>-<pay>-<unit>-<pair>-<obs>`:
           is state storage); `deep` `Rc[heap] Rc[heap] P` (two handles deep); `fld` a struct
           field `HS { c: Rc[heap] P }` holding the handle; `lock` a `Mutex` payload `P`, the
           pair inside `with_lock`'s callback on `&self.m`; `buf` a `Buf<P>[heap]` element, the
-          pair through `get_mut`/`get_ref` results under `bm = &mut X` (exclusive state only:
+          pair through `index_mut`/`index_ref` results under `bm = &mut X` (exclusive state only:
           a `shared` one's is R-ShapeStable).
   pay     what the payload `P` is: `int` `&mut Int`; `st` `S2 { r: &mut Int }`; `two`
           `&mut &mut Int` (the `&mut` two levels down).
@@ -46,7 +46,7 @@ fn mzs1(h: &mut Int, x: Int) -> Unit { *h = x }
 fn rd(h: &mut Int) -> Int { *h }
 """
 BUF = "use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, " \
-      "Buf::get_mut as buf_get_mut, Buf::get_ref as buf_get_ref};\n"
+      "Buf::index_mut as buf_get_mut, Buf::index_ref as buf_get_ref};\n"
 
 # payload: (type P, the statements making value `V` from `x`, `V`, the `&mut Int` place `E` over
 #           payload place `{pl}`, a read of the `Int` through `p: &P` (`{p}`))
@@ -198,7 +198,7 @@ def lock_program(pay, unit, pair, obs):
 
 def buf_program(pay, unit, pair, obs):
     """A `Buf<P>[heap]` in state; `bm = &mut X`, then the pair through element results `e`
-    (`get_mut`, `&mut P`) and `p` (`get_ref`, `&P`) under `0 < (*bm).len`: `w = &mut *E(*e)`."""
+    (`index_mut`, `&mut P`) and `p` (`index_ref`, `&P`) under `0 < (*bm).len`: `w = &mut *E(*e)`."""
     if unit not in ("clause", "shared", "fnref") or pair in ("copy", "ww"):
         return None
     P, _, V, eplace, readp = PAY[pay]

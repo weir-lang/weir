@@ -11,12 +11,12 @@ use std::id::{BitSet, IdMap};
 use std::io::{Write};
 use std::path::{Path};
 use std::set::{HashSet};
+use std::signal::{Interrupts, SignalKind, Signals};
 use std::string::{String};
 use std::sync::{Channel};
 use std::task::{Scope, Tasks};
-use std::time::{Duration};
+use std::time::{Duration, Instant};
 use depfile::{needs};
-use interrupts::{Interrupts};
 use manifest::{CONSOLE, EdgeId, Key, Manifest, NodeId};
 use plan::{Plan};
 use record::{Record};
@@ -40,8 +40,7 @@ pub enum End: forget copy {
     Built,
     // How many commands failed.
     Failed(usize),
-    // The signal.
-    Interrupted(u8),
+    Interrupted(SignalKind),
 }
 
 // How often the task that waits for a command looks for a signal.
@@ -51,7 +50,7 @@ const TICK: Duration = Duration::from_millis(50);
 pub row Work =
     Alloc {alloc: tail} portable,
     Fs,
-    Interrupts portable,
+    Interrupts portable migrates,
     Lock portable,
     Panic portable,
     Write portable;
@@ -78,9 +77,9 @@ struct Build {
     failed: usize,
 }
 
-// Runs `p`, whose commands `run` runs, each in a task, and ends with every one of them ended. A
-// signal, or an error that leaves no point in going on, is put in `stop` for `run` to see. The `Err`
-// is a text for the user.
+// Runs `p`, whose commands `run` runs, each in a task, and ends with every one of them ended. One of
+// the signals `asked` for, or an error that leaves no point in going on, is put in `stop` for `run` to
+// see. The `Err` is a text for the user.
 pub fn build(
     m: Manifest,
     r: Record,
@@ -88,6 +87,7 @@ pub fn build(
     how: How,
     f: Files,
     screen: &mut Screen,
+    asked: &Signals,
     stop: &Atomic<u8>,
     run: fn(&Job) -> Ran portable,
 ) -> Result<End, String> with Work, Tasks portable migrates cross inside(Alloc) {
@@ -114,7 +114,7 @@ pub fn build(
                 },
             )
         };
-        end = b.drive(workers, f, screen, stop, &todo, &done);
+        end = b.drive(workers, f, screen, asked, stop, &todo, &done);
         if end.is_err() { stop.store(SIGTERM, Release) };
         todo.close()
     };
@@ -165,12 +165,19 @@ impl Build {
         workers: usize,
         f: Files,
         screen: &mut Screen,
+        asked: &Signals,
         stop: &Atomic<u8>,
         todo: &Channel<Job>,
         done: &Channel<Ran>,
     ) -> Result<End, String> with Work, Tasks {
+        let signal = None;
         loop {
-            let going = stop.load(Relaxed) == 0
+            // Whether one has come, without a wait: what is waited for is the end of a command.
+            if signal is None && let Ok(kind) = asked.next(Some(Instant::now())) {
+                signal = Some(kind);
+                stop.store(kind.number(), Release)
+            };
+            let going = signal is None
                 && screen.broken.is_none()
                 && (self.how.failures == 0 || self.failed < self.how.failures);
             while going && self.running.len() < workers && let Some(e) = self.p.next() {
@@ -179,10 +186,8 @@ impl Build {
             }
             if self.running.is_empty() { break };
             if let Ok(ran) = done.recv_timeout(TICK) {
-                self.finish(ran, f, screen, stop.load(Relaxed) != 0)?
-            };
-            let signal = raised();
-            if signal != 0 && stop.load(Relaxed) == 0 { stop.store(signal, Release) }
+                self.finish(ran, f, screen, signal is Some(_))?
+            }
         }
         if let Some(e) = screen.broken { return Err(String::from_fmt(f"standard output: {e}")) };
         if let n = self.unseen.len() && 0 < n {
@@ -193,10 +198,9 @@ impl Build {
                 ).as_bytes(),
             )
         };
-        let signal = stop.load(Relaxed);
         Ok(
-            if signal != 0 {
-                Interrupted(signal)
+            if let Some(kind) = signal {
+                Interrupted(kind)
             } else if 0 < self.failed {
                 Failed(self.failed)
             } else {

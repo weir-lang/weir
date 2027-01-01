@@ -98,7 +98,7 @@ def routes():
         '        if i < t.b.len { Some(&t.b[i]) } else { None }',
         'copy-field': idx('&bb[i]', 'bb.len', pre='        let bb = self.b;\n'),
         'reborrow-field': idx('&bb[i]', 'bb.len', pre='        let bb = &*self.b;\n'),
-        'get-ref': idx('self.b.get_ref(i)'),
+        'get-ref': idx('self.b.index_ref(i)'),
         'call-field': idx('at(self.b, i)'),
         'call-self': idx('at2(&*self, i)'),
         'match-call': PULL + '''        match at_opt(self.b, i) {

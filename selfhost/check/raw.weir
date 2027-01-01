@@ -2,13 +2,15 @@
 // signatures and by the regions no operand names.
 use std::buf::{Buf};
 use std::string::{String};
-use ast::{Call, Expr, Lane, Mutability};
+use ast::{Call, Expr, Kind, Lane, Mutability};
 use builtin::{Raw};
 use check::builtin::{Length, Typed, backing, effect_of, length, plain, served, typed};
 use check::cx::{Cx, faulty};
+use check::decl::{ALL};
 use check::droprow;
 use check::expr::{bare, line_of};
 use check::fix::{given, place_of};
+use check::into;
 use check::kind::{parts};
 use check::origin;
 use check::owner;
@@ -26,6 +28,7 @@ use check::written::{targ};
 use elab::name;
 use place::{either};
 use refuse::{Refuse};
+use table::{rows};
 use token::{FloatTy, IntTy};
 
 // Whether `r` may break memory safety or a type's validity (R-UnsafeScope).
@@ -171,10 +174,51 @@ pub fn call(cx: &mut Cx, r: Raw, s: Sig, c: &Call, want: Option<TyId>) -> TyId w
             };
             plain(cx, s, c, None)
         },
-        PtrFromAddr | LayoutOf | LayoutArray | LayoutNew | SizeOf | AlignOf | CharFromU32 => {
+        PtrFromAddr => {
+            if cx.here.addressed is None { cx.here.addressed = Some(cx.at) };
+            plain(cx, s, c, None)
+        },
+        LayoutOf | LayoutArray | LayoutNew | SizeOf | AlignOf | CharFromU32 => {
             plain(cx, s, c, None)
         },
     }
+}
+
+// The unit makes a pointer of an address, at `at`, which says nothing of what lends the storage there: it
+// declares the origins of a result that holds a borrow (R-Escape clause 2).
+pub fn reads_address(cx: &mut Cx, at: u32) with Checking {
+    let (who, ret, lends, params, line) = match cx.here.is {
+        Fn(f) => {
+            let f = cx.prog.fun(f);
+            (String::from_fmt(f"`{show::text(cx, f.name)}`"), f.ret, f.lends, f.params, f.ret_at)
+        },
+        Clause(h, k) => {
+            let h = cx.prog.handler(h);
+            let c = rows(&cx.prog.clauses, h.clauses)[k];
+            let e = h.effect ?? return;
+            let o = cx.prog.op(e.effect, c.op) ?? return;
+            // A trait's result says what its parameters stand for where the clause answers it.
+            let ret = if c.kind is Kind::Tail { cx.here.body.ret } else { o.ret };
+            (String::from_fmt(f"clause `{show::text(cx, c.op)}`"), ret, o.lends, o.params, c.line)
+        },
+        _ => return,
+    };
+    if lends.whole != ALL.whole { return };
+    let held: Buf<TyId> = Buf::new();
+    into::positions(cx, ret, &mut held);
+    if !held.iter().any(|t| cx.ty(*t) is Ty::Borrow(_, _)) { return };
+    let lender = rows(&cx.prog.params, params).iter().find(|p| cx.ty(p.ty) is Ty::Borrow(_, _));
+    let lender = match lender {
+        Some(p) => show::text(cx, p.name),
+        None => String::new(),
+    };
+    tells(
+        Rule::Escape,
+        line,
+        || told(
+            f"{who} makes a pointer of an address, which names no lender, and its result holds a borrow: declare what that borrows (`-> &{{{lender}}} T`)",
+        ).note(at, "the pointer is made here"),
+    )
 }
 
 // The region of a pointer that nothing the built-in is given names: the one it is wanted in, else

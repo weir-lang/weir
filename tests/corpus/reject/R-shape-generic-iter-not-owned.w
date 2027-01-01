@@ -2,7 +2,7 @@
 // `T` may hold a borrow, so the handler judges it as any type: a `T` may lie in the `Option<usize>` `__self.at`, the write retires `v`, and returning it is R-Escape, its payload borrow R-ShapeStable (clauses 6, 11); A-shape-generic-iter-position-write is the `owned` form (decision 10061).
 //~ ERROR R-Escape @21
 //~ ERROR R-ShapeStable @21
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 use std::iter::{Iterator};
 struct Link: forget { next: Option<usize> }
 struct List<T>: destruct { vals: Buf<T>, links: Buf<Link> }

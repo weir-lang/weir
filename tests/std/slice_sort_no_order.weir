@@ -1,9 +1,10 @@
 // The sorts given a comparison that is no order: one that answers at random, one that is mostly
-// an order, always `true`, always `false`, `<=` for `<`; and one that panics, at each of its
-// calls. Each sort ends, in a bounded number of calls, with every element still there once (they
-// own storage, so a lost or doubled one ends the run too). The unstable sorts once ran on for
+// an order, always `Less`, never `Less`, `Less` for equal elements; and one that panics, at each
+// of its calls. Each sort ends, in a bounded number of calls, with every element still there once
+// (they own storage, so a lost or doubled one ends the run too). The unstable sorts once ran on for
 // 2^63 steps here, where a partition's last element was answered both ways.
 use std::buf::{Buf};
+use std::cmp::{Order};
 use std::panic::{catch_panic};
 use std::string::{println};
 use std::test::{assert};
@@ -44,24 +45,25 @@ fn disorderly(which: Int, n: usize, seeds: u64) -> usize with Alloc, Panic {
             let g = Lcg { s: seed };
             let v = places(n);
             let calls = 0usize;
-            let less = |a: &Box<usize>, b: &Box<usize>| {
+            let cmp = |a: &Box<usize>, b: &Box<usize>| {
                 calls +%= 1;
-                match kind {
+                let less = match kind {
                     0 => g.next(2) == 0,
                     1 => g.next(10) == 0,
                     2 => g.next(10) != 0,
                     3 => if g.next(20) == 0 { **a >= **b } else { **a < **b },
                     4 => **a <= **b,
                     _ => seed % 2 == 0,
-                }
+                };
+                if less { Less } else if **a == **b { Equal } else { Greater }
             };
             match which {
-                0 => v.sort_by(less),
-                1 => v.sort_unstable_by(less),
-                2 => v.sort_by_with_scratch(&mut Buf::with_capacity(n / 2), less),
-                3 => v.sort_by_with_scratch(&mut Buf::with_capacity(3), less),
+                0 => v.sort_by(cmp),
+                1 => v.sort_unstable_by(cmp),
+                2 => v.sort_by_with_scratch(&mut Buf::with_capacity(n / 2), cmp),
+                3 => v.sort_by_with_scratch(&mut Buf::with_capacity(3), cmp),
                 _ => if n / 3 < v.len() {
-                    v.select_nth_unstable_by(n / 3, less);
+                    v.select_nth_unstable_by(n / 3, cmp);
                 },
             };
             all_there(&v);
@@ -79,16 +81,16 @@ fn stopped(which: Int, n: usize) -> usize with Alloc, Panic {
         let calls = 0usize;
         let r = catch_panic(|| {
             // Made here, so that its `panic` is the one caught.
-            let less = |a: &Box<usize>, b: &Box<usize>| {
+            let cmp = |a: &Box<usize>, b: &Box<usize>| {
                 calls += 1;
                 if calls == at { panic("enough") };
-                **a < **b
+                a.cmp(b)
             };
             match which {
-                0 => v.sort_by(less),
-                1 => v.sort_unstable_by(less),
+                0 => v.sort_by(cmp),
+                1 => v.sort_unstable_by(cmp),
                 _ => if n / 3 < v.len() {
-                    v.select_nth_unstable_by(n / 3, less);
+                    v.select_nth_unstable_by(n / 3, cmp);
                 },
             }
         });

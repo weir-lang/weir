@@ -53,6 +53,30 @@ pub fn meet(a: &[At], b: &[At]) -> Bool with Panic {
     true
 }
 
+// The same of two places there. One of some elements may leave out the step into them before a field of
+// theirs, as where an `&mut` leads to the element: a field there is none of what holds them.
+pub fn meet_at(a: &Spot, b: &Spot) -> Bool with Panic {
+    leads_in((&a.path[..], a.part.is_some()), (&b.path[..], b.part.is_some()))
+}
+
+fn leads_in((a, of_a): (&[At], Bool), (b, of_b): (&[At], Bool)) -> Bool with Panic {
+    let (n, m) = (known(a), known(b));
+    let (i, j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1
+        } else if a[i] is At::Elements && b[j] is At::Field(_) && of_b {
+            i += 1
+        } else if b[j] is At::Elements && a[i] is At::Field(_) && of_a {
+            j += 1
+        } else {
+            return false
+        }
+    };
+    true
+}
+
 // Where a place may be instead: below where loan `of` lends, as `by`, that loan or one taken through the
 // pointer on the way there, has it.
 pub struct Else {
@@ -1101,7 +1125,8 @@ impl Lending {
         a.below.iter().any(|x| {
             let (d, n) = *x;
             if !b.below.contains(x) || n > a.path.len() || n > b.path.len() { return false };
-            if meet(&a.path[n..], &b.path[n..]) { return false };
+            let (p, q) = (&a.path[n..], &b.path[n..]);
+            if leads_in((p, a.part.is_some()), (q, b.part.is_some())) { return false };
             let above = self.above(&only(d));
             !above.iter().any(
                 |y| y == d || self.loan(y).is_some_and(|l| l.at.below.iter().any(|z| z.0 == d)),
@@ -1520,7 +1545,7 @@ impl Lending {
     pub fn overlaps(&self, a: &Spot, b: &Spot) -> Bool with Alloc, Panic {
         // Where two `&mut` fields of the state lead is apart.
         if let (Some(f), Some(g)) = (a.of, b.of) && f != g { return false };
-        if !meets(&a.base, &b.base) || !meet(&a.path, &b.path) { return false };
+        if !meets(&a.base, &b.base) || !meet_at(a, b) { return false };
         !self.apart(a, b) && !self.apart_below(a, b)
     }
 
@@ -2550,7 +2575,7 @@ fn apart_at(a: &[Spot], b: &[Spot], d: Dep) -> Bool with Panic {
         if !x.base.contains(d) { continue };
         for y in b {
             if !y.base.contains(d) { continue };
-            if meet(&x.path, &y.path) { return false };
+            if meet_at(x, y) { return false };
             some = true
         }
     };
@@ -2560,7 +2585,8 @@ fn apart_at(a: &[Spot], b: &[Spot], d: Dep) -> Bool with Panic {
 // The loan of the first of the places `also` that is `s` or lies along the way there, and whether it is
 // one that may only be held still.
 fn met_at(s: &Spot, also: &Buf<Else>) -> Option<(Dep, Bool)> with Panic {
-    also.iter().find(|x| meet(&s.path, &x.path) && meets(&s.base, &x.base)).map(|x| (x.of, x.still))
+    let there = |x: &Else| leads_in((&s.path[..], s.part.is_some()), (&x.path[..], true));
+    also.iter().find(|x| there(*x) && meets(&s.base, &x.base)).map(|x| (x.of, x.still))
 }
 
 // Whether `a` says of a place all that `b` does.

@@ -127,7 +127,7 @@ fn main() with Alloc, Panic, Stdout {
     println(f"{s:?} {len:>3}|{1.5:.2}");
     println(f"{Pair(Box::new(Leaf(3)), Box::new(Leaf(-4)))}");
     let xs: Buf<Int> = Buf::from_slice(&[30, 10, 20]);
-    xs.sort_by(|a, b| b < a);
+    xs.sort_by(|a, b| b.cmp(a));
     for x in &mut xs { *x += 1 }
     for &x in &xs, i in 0.. { if i is 0 | 2 { println(f"{i}: {x}") } }
     let big: Int = xs.iter().filter(|x| **x > 11).map(|x| twice(|y| y + 1, *x)).sum();
@@ -150,7 +150,7 @@ Also: `const LIMITS: [u32; 2] = [2, 3];`, `while let Some(x) = it.next()`, `let 
 
 In a pattern `&` stands before a name or a variant, `Some(&x)`, `&Some(x)`: `for &x in &xs` and `|&x|` copy once. `is Some(2)` and `{:?}` want `.copied()` on an `Option<&Int>`. `for x in &c` is for std's collections; else `for x in c.iter()`.
 
-`v[i]` copies a `copy` element, `&v[i]` borrows any; `v.as_slice().get(i)` answers an `Option<&T>` (of one element, no range), where a `Buf`'s own `get` wants a proof. A value leaves a box by `Box::into_inner(b)`, an `Option` field by `.take()`. A container is `impl<T: owned + drops {Alloc}> Stack<T> { … }`.
+`v[i]` copies a `copy` element, `&v[i]` borrows any; `v.get(i)` answers an `Option<&T>` (of one element, no range). A value leaves a box by `Box::into_inner(b)`, an `Option` field by `.take()`. A container is `impl<T: owned + drops {Alloc}> Stack<T> { … }`.
 
 Conversions: `u64::from(x)` where every value fits, `u8::try_from(x)` an `Option`, `x.wrap::<Int>()` the low bits, `n.nearest::<f64>()`. `Int` is 64 bits, signed; `len()` is a `usize`.
 

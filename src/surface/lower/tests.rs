@@ -1935,11 +1935,11 @@ fn buf_view_reborrows_a_shared_buffer_only_to_write() {
     let an = crate::Analysis::new_surface("main.weir", src, &MapLoader::new(&[]));
     let core = print::program(an.program().expect("elaborated"));
     assert!(
-        core.contains("get_mut_checked<Int>[Panic](&mut *b, 0usize)"),
+        core.contains("index_mut_checked<Int>[Panic](&mut *b, 0usize)"),
         "{core}"
     );
     assert!(
-        core.contains("get_checked<Int>[Panic](b, 0usize)"),
+        core.contains("index_checked<Int>[Panic](b, 0usize)"),
         "{core}"
     );
 }
@@ -1958,10 +1958,10 @@ fn each_name_position_reaches_its_std_item() {
             "READ_BUFFER__std__io",
         ),
         (
-            "use std::bytes::{is_ascii_digit};\n\
-             extern \"C\" fn digit(c: u8) -> Bool { is_ascii_digit(c) }\n\
-             fn main() -> Int { if digit(55u8) { 1 } else { 0 } }\n",
-            "is_ascii_digit__std__bytes",
+            "use std::path::{is_separator};\n\
+             extern \"C\" fn slash(c: u8) -> Bool { is_separator(c) }\n\
+             fn main() -> Int { if slash(47u8) { 1 } else { 0 } }\n",
+            "is_separator__std__path",
         ),
         (
             "use std::rand::{Random};\n\

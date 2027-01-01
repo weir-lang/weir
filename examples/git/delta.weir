@@ -13,6 +13,18 @@ pub fn result_size(delta: &[u8]) -> Option<usize> {
     Some(c.get_varint().ok()?.wrap::<usize>())
 }
 
+/// How far back something is, as packs and version 4 of the index write it: seven bits a byte, the
+/// highest first, each longer number starting where the shorter ones end.
+pub fn far(c: &mut Cursor) -> Option<usize> {
+    let x = c.get_u8()?;
+    let n = usize::from(x & 0x7f);
+    while x & 0x80 != 0 {
+        x = c.get_u8()?;
+        n = (n +% 1) << 7 | usize::from(x & 0x7f)
+    };
+    Some(n)
+}
+
 const SHORT: Str = "a delta that ends early";
 
 /// Appends to `out` the object `delta` makes of `base`, `max` bytes at most, or answers what is wrong
@@ -79,7 +91,7 @@ impl Base {
         for i in 0..blocks {
             let h = hash(base, i *% BLOCK) & b.mask;
             let n = b.before.len();
-            b.before.push(b.heads.as_slice().get(h).copied() ?? 0);
+            b.before.push(b.heads.get(h).copied() ?? 0);
             if h < b.heads.len() { b.heads[h] = n.wrap::<u32>() +% 1 }
         };
         b
@@ -98,7 +110,7 @@ impl Base {
         while at < target.len() {
             let (from, len) = self.find(base, target, at);
             if len < BLOCK {
-                at +%= 1;
+                at += 1;
                 // Two texts with little in common are given up soon. A copy found next may start
                 // some bytes back.
                 if max +| BLOCK < out.len() -% start +% (at -% own) { break };
@@ -110,7 +122,7 @@ impl Base {
                 && back < from
                 && base.get(from -% back -% 1).copied() == target.get(at -% back -% 1).copied()
             {
-                back +%= 1
+                back += 1
             };
             put_own(out, target.get_range(own, at -% back) ?? &[]);
             put_copy(out, from -% back, len +% back);
@@ -129,13 +141,13 @@ impl Base {
         let best: (usize, usize) = (0, 0);
         let there = target.get_range(at, target.len()) ?? return best;
         if there.len() < BLOCK { return best };
-        let block = self.heads.as_slice().get(hash(target, at) & self.mask).copied() ?? 0;
+        let block = self.heads.get(hash(target, at) & self.mask).copied() ?? 0;
         for _ in 0..TRIES {
             if block == 0 { break };
             let from = (block -% 1).wrap::<usize>() *% BLOCK;
             let len = (base.get_range(from, base.len()) ?? &[]).common_prefix_len(there);
             if best.1 < len { best = (from, len) };
-            block = self.before.as_slice().get((block -% 1).wrap::<usize>()).copied() ?? 0
+            block = self.before.get((block - 1).wrap::<usize>()).copied() ?? 0
         };
         best
     }

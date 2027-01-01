@@ -2,7 +2,7 @@
 // `s` is slots `0..1`, `t` slots `0..2`, whose cover computes what slot 1 holds in place too (`Na::covers`); a stretch holds only the records of its own slots (`Na::holds`). Unchecked, `g` reads the record of slot 1 through `s`'s pointer and `f()` writes its `x`: no location of `s`'s referent, so no `noalias` on `s`, and `t` took no part in either access.
 //~ ERROR R-Loan @22
 //~ UNCHECKED outcome
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut_checked as buf_mut, Buf::slice_checked as buf_slice, Buf::slice_mut_checked as buf_slice_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_mut_checked as buf_mut, Buf::slice_checked as buf_slice, Buf::slice_mut_checked as buf_slice_mut};
 struct P: forget copy { x: Int, y: Int }
 fn wr(q: &mut P) -> Unit { q.x = 2 }
 fn g(t: &Slice P, s: &mut Slice P, f: fn() -> Unit) -> Int {

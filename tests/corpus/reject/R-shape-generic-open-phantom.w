@@ -6,7 +6,7 @@
 //~ ERROR R-ShapeStable @32
 //~ ERROR R-Escape @40
 //~ ERROR R-ShapeStable @42
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tag<T>: forget { k: Int }
 struct List<T>: destruct { vals: Buf<T> }
 struct Iter<T, U: forget copy>: forget { list: &List<T>, at: Option<Tag<U>>, w: W<U>, i: usize }

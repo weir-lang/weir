@@ -1,7 +1,7 @@
 // corpus.md §5.K.59 R-canonical-run-writes-as-call ❌ R-Loan: a canonical consumer handed a value holding `&mut s.n` writes through it as the call `undo(tx)` does
 // The canonical guard is the call `undo[…](tx)` checked where the abort runs it (decision 720), so `g`'s footprint through `s` is what that call gives it: a by-value argument holding an `&mut` writes all it reaches, as the same `g` calling `undo(tx)` directly does. The element borrow `x` of `s.v` holds a loan the call of `g` ends.
 //~ ERROR R-Loan @21
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref_checked as buf_ref_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref_checked as buf_ref_checked};
 struct S: destruct { v: Buf<Int>, n: Int }
 handler Catch for Throw { raise throw(m: Str) { () } }
 #[on_abort = undo]

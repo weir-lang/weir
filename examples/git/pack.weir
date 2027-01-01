@@ -1,6 +1,6 @@
 //! Packfiles: many objects in one file, most of them kept as a delta of another, and the index
 //! beside it that says where each one is (git's Documentation/gitformat-pack).
-use delta::{apply};
+use delta::{apply, far};
 use error::{Error, Files, at};
 use object::{Blob, Commit, Id, Kind, Object, Tag, Tree};
 use std::buf::{Buf};
@@ -77,7 +77,7 @@ impl Unpacker {
 
     // The object at the place `at` of the pack, where it is kept: it is taken out.
     fn take(&mut self, pack: usize, at: usize) -> Option<(Kind, Buf<u8>)> with Alloc {
-        let k = self.kept.as_mut_slice().get_mut(slot(pack, at))?;
+        let k = self.kept.get_mut(slot(pack, at))?;
         if k.pack != pack || k.at != at { return None };
         k.at = 0;
         Some((k.kind, replace(&mut k.data, Buf::new())))
@@ -89,7 +89,7 @@ impl Unpacker {
         while self.kept.len() <= i {
             self.kept.push(Kept { pack: 0, at: 0, kind: Blob, data: Buf::new() })
         };
-        if let Some(k) = self.kept.as_mut_slice().get_mut(i) { *k = Kept { pack, at, kind, data } }
+        if let Some(k) = self.kept.get_mut(i) { *k = Kept { pack, at, kind, data } }
     }
 }
 
@@ -186,7 +186,7 @@ impl Pack {
             Some(other) if i < self.count => id.alike(other),
             _ => 0,
         };
-        max(digits(next), if i == 0 { 0 } else { digits(i -% 1) })
+        max(digits(next), if i == 0 { 0 } else { digits(i - 1) })
     }
 
     /// Adds to `found` the names from `low` to `high`.
@@ -194,7 +194,7 @@ impl Pack {
         let i = self.rank(low);
         while let Some(id) = self.id(i) && i < self.count && id <= high {
             found.push(id);
-            i +%= 1
+            i += 1
         }
     }
 
@@ -211,7 +211,7 @@ impl Pack {
                 Whole(kind) => break (kind, u.unpack(self.from(e.data), e.size)?),
                 From(back) => {
                     if back == 0 || at < back { return Err("a delta of nothing") };
-                    at -% back
+                    at - back
                 },
                 Named(id) => self.find(id) ?? return Err("a delta of an object not in its pack"),
             };
@@ -253,20 +253,15 @@ struct Entry: copy {
 
 impl Entry {
     fn read(b: &[u8], at: usize) -> Option<Entry> {
-        let i = at;
-        let next = || {
-            let x = b.get(i).copied();
-            i +%= 1;
-            x
-        };
-        let c = next()?;
-        let kind = c >> 4 & 7;
-        let size = u64::from(c & 15);
+        let c = Cursor::new(b.get_range(at, b.len())?);
+        let x = c.get_u8()?;
+        let kind = x >> 4 & 7;
+        let size = u64::from(x & 15);
         let shift: u32 = 4;
-        while c & 0x80 != 0 {
-            c = next()?;
+        while x & 0x80 != 0 {
+            x = c.get_u8()?;
             if 60 < shift { return None };
-            size |= u64::from(c & 0x7f) << shift;
+            size |= u64::from(x & 0x7f) << shift;
             shift += 7
         };
         let what = match kind {
@@ -274,23 +269,10 @@ impl Entry {
             2 => Whole(Tree),
             3 => Whole(Blob),
             4 => Whole(Tag),
-            6 => {
-                let c = next()?;
-                let back = usize::from(c & 0x7f);
-                while c & 0x80 != 0 {
-                    c = next()?;
-                    // A longer number starts where the shorter ones end.
-                    back = (back +% 1) << 7 | usize::from(c & 0x7f)
-                };
-                From(back)
-            },
-            7 => {
-                let id = Id::from_bytes(b.get_range(i, i +% 20)?)?;
-                i +%= 20;
-                Named(id)
-            },
+            6 => From(far(&mut c)?),
+            7 => Named(Id::from_bytes(c.take(20)?)?),
             _ => return None,
         };
-        Some(Entry { what, size: usize::try_from(size)?, data: i })
+        Some(Entry { what, size: usize::try_from(size)?, data: at +% c.position() })
     }
 }

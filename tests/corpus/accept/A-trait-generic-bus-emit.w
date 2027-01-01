@@ -2,7 +2,7 @@
 // `emit<S>[Subscriber: Subscriber<S>]` performs `Subscriber.on(s, e)` with `s` an element borrow of `b.subs` on every iteration. `on` declares no `keep` parameter and returns `Unit`, so the perform lends nothing and stores no argument: the next iteration meets no loan (R-HandOut clause 4; formerly R-Spawn and R-Loan, decision 647). The `for s in &b.subs` form still reports R-EntryFact (a `for` over a `Buf` gives no fact). Value 0.
 //~ OUTCOME value 0
 //~ TRACE log, over
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 effect Subscriber<Self_> {
     tail op on(__self: &Self_, e: Int) -> Unit;
 }

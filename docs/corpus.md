@@ -8119,7 +8119,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-loop-origin-backedge** ❌ R-Escape
 
-**R-loop-reborrow-own-loan** ❌ R-Loan, R-Escape: `s = &mut *q` in a loop takes its loan through the previous iteration's, the same loan node; the write `*q` still ends `w`'s loan `&y` whether the loop settles in two passes, three, or from a warm start
+**R-loop-reborrow-own-loan** ❌ R-Loan: `s = &mut *q` in a loop takes its loan through the previous iteration's, the same loan node; the write `*q` still ends `w`'s loan `&y` whether the loop settles in two passes, three, or from a warm start
 
 **R-loop-reinit-abort** ❌ W-ExplicitDrop
 
@@ -12493,7 +12493,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-op-clause-puts-its-fields** ❌ R-Loan: what a clause may put through an `&mut` its op is handed is what its handler's fields borrow, whether or not it does
 
-**R-loan-param-mut-buf-elem-write** ❌ R-Loan: R-loan-param-mut-elem-write over a `Buf`, the element lent by `Buf::get_mut_checked` (hole 9090)
+**R-loan-param-mut-buf-elem-write** ❌ R-Loan: R-loan-param-mut-elem-write over a `Buf`, the element lent by `Buf::index_mut_checked` (hole 9090)
 
 **A-loan-param-mut-elem-borrow-after** ✅ value 22: R-loan-param-mut-elem-write's neighbour, `v = &r` taken after the write through the element range
 
@@ -12521,7 +12521,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-param-mut-elem-write-replace** ❌ R-Loan: R-loan-param-mut-elem-write with the write made by `replace(e, 22)` (hole 9090)
 
-**R-loan-param-mut-elem-write-subrange** ❌ R-Loan: R-loan-param-mut-elem-write with the element lent from a range of the view, `get_mut_checked(range_mut(h, 0, 1), 0)` (hole 9090)
+**R-loan-param-mut-elem-write-subrange** ❌ R-Loan: R-loan-param-mut-elem-write with the element lent from a range of the view, `index_mut_checked(range_mut(h, 0, 1), 0)` (hole 9090)
 
 **A-loan-param-mut-mut-read-before** ✅ value 0: R-loan-param-mut-mut-reborrow-write's neighbour, `**v` read before the write through `**x`
 
@@ -13105,6 +13105,12 @@ Borrows handed together whose place paths are apart meet only through what they 
 
 **R-loan-store-over-ended-elsewhere** ❌ R-Loan clause 28: `r` may point at `h` or `k`, so a store through it replaces neither's borrow for certain: `h.m` may still be the borrow of `h.n` the write ended
 
+**A-loan-two-muts-of-one-value** ✅ R-Loan clause 30: the two `&mut`s of one value are used in turn: read by field, behind an `&mut`, handed on together, moved out, joined from two branches and bound by a pattern (value 31)
+
+**R-loan-two-muts-of-one-value-that-may-be-one** ❌ R-Loan: one field twice; the other field once the first `&mut` was put there; a value of its own given to the name between; a branch that went by the other field (R-Loan clause 30)
+
+**A-loan-value-by-value-beside-a-shared-loan** ✅ R-Loan: a value made from the `&mut` of `s` is handed on by value: what only the shared borrow `s` holds beside it lends is not written, so that borrow lives on (value 9)
+
 #### S.4 Two-way exclusivity (R-Loan clause 14; decisions 7180-7196, 7200)
 
 Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes (classes H1-H6), accepted at `bd8dc47bf` with frozen-referent firing and now R-Loan: a shared borrow of a place ends a live `&mut` of an overlapping place (T1), or, for H4, the write past two handles ends the shared loan it goes through. Each `R-loan-use-ends-reborrow-*` is its reborrow form, `w = &*m` held across a use of `m` (T3). Each has an accepted neighbour differing in one thing: the shared borrow taken after the `&mut`'s last use, a reborrow read before the write, the place read directly, a distinct field or local, a two-phase operand, storage past a handle.
@@ -13547,7 +13553,7 @@ A shared borrow into an `Rc` or `Arc` payload lends, shared, the place holding t
 
 **A-noalias-param-range-elem-callee** ✅ value 22: an element of a subview `range_mut` makes of a marked `&mut` array's view is written by a callee, and the array is then read through the parameter (decision 9130)
 
-**A-noalias-param-slice-elem-then-replace-at** ✅ value 22: a marked `&mut` slice's element is written through the `&mut` `get_mut_checked` makes, then replaced by `replace_at_checked`, whose `ptr_write` goes through a raw pointer (decision 9130)
+**A-noalias-param-slice-elem-then-replace-at** ✅ value 22: a marked `&mut` slice's element is written through the `&mut` `index_mut_checked` makes, then replaced by `replace_at_checked`, whose `ptr_write` goes through a raw pointer (decision 9130)
 
 **R-noalias-raw-byte-view** ❌ R-Loan: an `&mut Slice` of `Buf` bytes 1 to 3 handed beside a closure writing byte 2 through another view (decision 7973)
 
@@ -16153,7 +16159,7 @@ A `const`'s initialiser is checked as a body under the compile-time root (`Alloc
 
 **A-const-in-const** ✅ W-Const: one `const`'s initialiser reads another
 
-**A-const-mark-std** ✅ R-Comptime: a `const` runs a function of another package that its interface declares `const fn`, std's `is_ascii_alphanumeric` and `is_ascii_digit` here, directly and through the file's own functions; within the file's package nothing needs the mark (R-Comptime clause 8, decision 92)
+**A-const-mark-std** ✅ R-Comptime: a `const` runs a function of another package that its interface declares `const fn`, std's `Ipv4Addr::from_bits`, `is_loopback` and `is_private` here, directly and through the file's own functions; within the file's package nothing needs the mark (R-Comptime clause 8, decision 92)
 
 **R-const-mark-std-unmarked** ❌ R-Comptime
 

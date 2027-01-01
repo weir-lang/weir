@@ -1,5 +1,5 @@
 // corpus.md §5.W.6 R-disjoint-same-element-spawn ❌ R-Loan, R-Spawn: two forked tasks each write element 0
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut as buf_mut};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut as buf_mut};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;

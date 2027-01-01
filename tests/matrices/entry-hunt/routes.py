@@ -75,7 +75,7 @@ UNIT_CAPS = {"dyn": ("al: Alloc",),
              "par": ("th: Threads",), "terminal": ("pr: Process",), "lock": ("l: Lock",),
              "elem": ("al: Alloc", "fr: Free")}
 BUF = ("use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, "
-       "Buf::get_mut as buf_mut};")
+       "Buf::index_mut as buf_mut};")
 
 
 def payload(sh):

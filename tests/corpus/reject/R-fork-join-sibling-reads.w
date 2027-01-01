@@ -1,5 +1,5 @@
 // corpus.md §5.W.10 R-fork-join-sibling-reads ❌ R-Spawn: a forked task reads the `Buf` a sibling task writes through a sub-view
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::slice_mut as buf_slice_mut};
 use std::slice::{replace_at as slice_replace, range_mut as slice_sub_mut};
 // --- shared setup ---
 effect Tasks {

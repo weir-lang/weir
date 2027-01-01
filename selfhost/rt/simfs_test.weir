@@ -1,7 +1,7 @@
 // The simulated disk against a list of paths and what each has: every operation answers as the list
 // says Linux does, what was synced a crash leaves, and what was not it may take back.
 use std::buf::{Buf};
-use std::rand::{Random, Xoshiro, XoshiroRandom, below, choose, coin, next_u64};
+use std::prop::{Case, any, any_in, any_of, check_n};
 use std::string::{String};
 use std::test::{assert, assert_eq};
 use rt::simfs::{Access, NodeId, Opened, Refused, Rename, Tree};
@@ -179,30 +179,33 @@ fn walked(t: &mut Tree, d: NodeId, path: &[u8], out: &mut Buf<Item>, nodes: &mut
     }
 }
 
+// All that is there: each file in as many places as its record says it has names.
 fn there(t: &mut Tree) -> (String, Buf<NodeId>) with Alloc, Panic {
     let (all, nodes, e): (Buf<Item>, Buf<NodeId>, i64) = (Buf::new(), Buf::new(), 0);
     {
         with Told(&mut e);
         let root = t.root();
-        walked(t, root, b"", &mut all, &mut nodes)
+        walked(t, root, b"", &mut all, &mut nodes);
+        for &n in &nodes {
+            let b = [0; 128];
+            t.stat(n, &mut b);
+            let places = nodes.iter().filter(|m| **m == n).count();
+            assert_eq(places, if t.is_dir(n) { 1 } else { usize::from(load_le::<u32>(&b, NLINK)) })
+        }
     };
     assert_eq(e, 0);
     (said(&all), nodes)
 }
 
-fn path() -> Buf<u8> with Alloc, Panic, Random {
-    let out: Buf<u8> = Buf::new();
-    for k in 0..below(3) + 1 {
-        if 0 < k { out.push(b'/') };
-        out.extend_from_str(*choose(&["a", "b", "c"]).expect("a name"))
-    };
-    out
+// So few that an operation often finds what an earlier one left.
+fn path() -> Buf<u8> with Alloc, Case {
+    any_of(&["a", "b", "c", "a/a", "a/b", "c/a", "c/b", "a/b/a", "a/b/b"]).as_bytes().to_buf()
 }
 
 // Does one operation on both, and holds the one's answer to the other's.
-fn step(t: &mut Tree, all: &mut Buf<Item>) with Alloc, Panic, Random {
+fn step(t: &mut Tree, all: &mut Buf<Item>) with Alloc, Case, Panic {
     let (root, p, got) = (Some(t.root()), path(), 0i64);
-    let want = match below(11) {
+    let want = match any_in(0..11) {
         0 | 1 => {
             {
                 with Told(&mut got);
@@ -245,7 +248,7 @@ fn step(t: &mut Tree, all: &mut Buf<Item>) with Alloc, Panic, Random {
             exchanged(all, &p, &to)
         },
         8 => {
-            let len = below(6).wrap::<usize>();
+            let len = any_in(0usize..6);
             {
                 with Told(&mut got);
                 if let Opened::File(f) = t.open(root, &p, Access::of(2).expect("a write"), 0) {
@@ -256,8 +259,8 @@ fn step(t: &mut Tree, all: &mut Buf<Item>) with Alloc, Panic, Random {
             resized(all, &p, len)
         },
         _ => {
-            let b = [next_u64().wrap::<u8>(); 3];
-            let off = below(6).wrap::<usize>();
+            let b = [any::<u8>(); 3];
+            let off = any_in(0usize..6);
             {
                 with Told(&mut got);
                 if let Opened::File(f) = t.open(root, &p, Access::of(7).expect("a write"), 0o644) {
@@ -289,35 +292,145 @@ fn step(t: &mut Tree, all: &mut Buf<Item>) with Alloc, Panic, Random {
     assert_eq(got, want)
 }
 
+fn synced_and_crashed() with Alloc, Case, Panic {
+    let (t, all) = (Tree::new(0), Buf::new());
+    for _ in 0..any_in(1..5) {
+        while more() { step(&mut t, &mut all) };
+        let (now, nodes) = there(&mut t);
+        assert_eq(now.clone(), said(&all));
+        // Durable, all of it.
+        for &n in &nodes { t.sync(n) };
+        assert_eq(t.unsynced(-1), 0);
+        while more() { step(&mut t, &mut all) };
+        let kept = any::<Bool>();
+        let turns = 0;
+        while t.unsynced(-1) != 0 {
+            t.settle(-1, if kept { 1 } else { 0 });
+            turns += 1;
+            assert(turns < 100, "each item is settled once")
+        };
+        let (after, _) = there(&mut t);
+        if !kept { return assert_eq(after, now) };
+        assert_eq(after, said(&all))
+    }
+}
+
 #[test]
 fn it_answers_as_linux_does_and_a_crash_leaves_what_was_synced() with Alloc, Panic {
-    with XoshiroRandom(Xoshiro::seed(1));
-    for _ in 0..300 {
-        let (t, all) = (Tree::new(0), Buf::new());
-        for _ in 0..below(4) + 1 {
-            for _ in 0..below(20) { step(&mut t, &mut all) };
-            let (now, nodes) = there(&mut t);
-            assert_eq(now.clone(), said(&all));
-            // Durable, all of it.
-            for &n in &nodes { t.sync(n) };
-            assert_eq(t.unsynced(-1), 0);
-            for _ in 0..below(20) { step(&mut t, &mut all) };
-            let kept = coin();
-            let turns = 0;
-            while t.unsynced(-1) != 0 {
-                t.settle(-1, if kept { 1 } else { 0 });
-                turns += 1;
-                assert(turns < 100, "each item is settled once")
-            };
-            let (after, _) = there(&mut t);
-            if kept {
-                assert_eq(after, said(&all))
-            } else {
-                assert_eq(after, now);
-                break
+    check_n(1_000, || synced_and_crashed())
+}
+
+// A file `b`, and in directory `a` one more name of it, all durable.
+fn two_names() -> Tree with Alloc, Panic {
+    let (t, e) = (Tree::new(0), 0);
+    made(&mut t, b"b", b"b", 0o644);
+    {
+        with Told(&mut e);
+        t.mkdir(Some(t.root()), b"a", 0o755);
+        t.link(Some(t.root()), b"b", b"a/a")
+    };
+    while t.unsynced(-1) != 0 {
+        t.settle(-1, 1);
+    };
+    assert_eq(e, 0);
+    t
+}
+
+// Process 1 loses what it did, and with it goes what 2 did in the directory that 1 made, synced or not,
+// and what stands on it: a directory was removed once it was empty.
+#[test]
+fn what_was_done_in_a_directory_goes_with_it() with Alloc, Panic {
+    let runs: [&[(i64, u8, Str)]; 4] = [
+        &[(1, b'r', "a/a"), (2, b'r', "a")],
+        &[(1, b'd', "c"), (2, b'l', "c/a")],
+        &[(1, b'd', "c"), (2, b'l', "c/a"), (2, b's', "c")],
+        &[
+            (1, b'd', "c"),
+            (2, b'd', "c/b"),
+            (2, b'l', "c/b/a"),
+            (2, b'r', "c/b/a"),
+            (2, b'r', "c/b"),
+        ],
+    ];
+    for run in runs {
+        let t = two_names();
+        let (root, e) = (Some(t.root()), 0);
+        let (before, _) = there(&mut t);
+        for (by, what, path) in run {
+            t.by = *by;
+            with Told(&mut e);
+            let path = path.as_bytes();
+            match *what {
+                b'd' => t.mkdir(root, path, 0o755),
+                b'l' => t.link(root, b"b", path),
+                b'r' => t.remove(root, path),
+                _ => if let Opened::Dir(d) = t.open(root, path, Access::of(1).expect("a read"), 0) {
+                    t.sync(d)
+                },
             }
-        }
+        };
+        assert_eq(e, 0);
+        t.settle(1, 0);
+        assert_eq(t.unsynced(-1), 0);
+        let (after, _) = there(&mut t);
+        assert_eq(after, before)
     }
+}
+
+// Two processes change that tree, and each syncs one node, fails to or crashes when it will.
+fn shared_and_crashed() with Alloc, Case, Panic {
+    let (t, failed) = (two_names(), false);
+    let root = Some(t.root());
+    while more() {
+        t.by = any_in(0i64..2);
+        let (p, e) = (path(), 0);
+        with Told(&mut e);
+        match any_in(0..11) {
+            0 | 1 => t.mkdir(root, &p, 0o755),
+            2 | 3 => t.remove(root, &p),
+            4 | 5 => t.rename(root, &p, &path(), Rename::of(any_in(0i64..3)).expect("a way")),
+            6 => t.link(root, &p, &path()),
+            7 => if let Opened::File(f) = t.open(root, &p, Access::of(6).expect("a write"), 0o644) {
+                t.write(f, 0, b"x");
+                t.closed(f)
+            },
+            8 => {
+                t.settle(t.by, any_in(0i64..4));
+                there(&mut t);
+            },
+            how => {
+                let n = if any() {
+                    t.root()
+                } else {
+                    match t.open(root, &p, Access::of(1).expect("a read"), 0) {
+                        Opened::Dir(d) => d,
+                        Opened::File(f) => {
+                            t.closed(f);
+                            f
+                        },
+                    }
+                };
+                if how == 9 {
+                    t.sync(n)
+                } else {
+                    failed = true;
+                    t.lose(n, any());
+                }
+            },
+        }
+    };
+    let (_, nodes) = there(&mut t);
+    for &n in &nodes { t.sync(n) };
+    if !failed { assert_eq(t.unsynced(-1), 0) };
+    while t.unsynced(-1) != 0 {
+        t.settle(-1, any_in(0i64..3));
+        there(&mut t);
+    }
+}
+
+#[test]
+fn what_a_crash_leaves_is_a_tree_and_all_of_it_can_be_synced() with Alloc, Panic {
+    check_n(1_000, || shared_and_crashed())
 }
 
 const EPERM: i64 = 1;

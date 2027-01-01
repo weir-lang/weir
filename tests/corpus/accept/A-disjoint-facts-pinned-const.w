@@ -1,7 +1,7 @@
 // corpus.md §5.W.6 A-disjoint-facts-pinned-const ✅ R-Disjoint: `i == 5` makes `i` equal to `5`, and `j != 5` keeps element `j` apart from it
 // Where `i`'s bounds against `0` meet, `i` is equal to the constant, so the disequality `j ≠ 5` keeps the two one-element ranges apart (R-Disjoint clause 3). Run, `noalias` sees two distinct elements.
 //~ OUTCOME value 6
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut_checked as buf_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut_checked as buf_mut};
 fn both(x: &mut Int, y: &mut Int) -> Unit { *x = *x +% *y; *y = 2 }
 fn pair[p: Panic](v: &mut Buf<Int>, i: usize, j: usize) -> Unit {
     if j == 5usize { return () } else { () };

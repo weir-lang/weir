@@ -1,6 +1,6 @@
 // corpus.md §5.K.30 A-slice-two-buffers-spawn ✅ R-Disjoint: two `&mut` views of two different buffers, one handed to each task
 
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::slice_mut as buf_slice_mut};
 use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {

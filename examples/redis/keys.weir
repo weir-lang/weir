@@ -21,10 +21,7 @@ pub fn exists(db: &Db, r: Request, out: &mut Reply) with Alloc {
 }
 
 pub fn kind(db: &Db, r: Request, out: &mut Reply) with Alloc {
-    out.simple(match db.entry(r.arg(1)) {
-        Some(e) => e.value.kind(),
-        None => "none",
-    })
+    out.simple(db.entry(r.arg(1)).map_or("none", |e| e.value.kind()))
 }
 
 /// `EXPIRE`, `PEXPIRE`, `EXPIREAT` and `PEXPIREAT`: `key time [NX | XX | GT | LT]`.
@@ -90,10 +87,7 @@ pub fn ttl(db: &Db, r: Request, out: &mut Reply, unit: TimeUnit) with Alloc, Pan
 }
 
 pub fn persist(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic {
-    let timed = match db.entry(r.arg(1)) {
-        Some(e) => e.until != NEVER,
-        None => false,
-    };
+    let timed = db.entry(r.arg(1)).is_some_and(|e| e.until != NEVER);
     if timed {
         keep_until(db, r.arg(1), NEVER);
     };
@@ -180,10 +174,7 @@ impl Scan {
 
     /// Whether the name of an entry is one that is asked for.
     pub fn wants(&self, name: &[u8]) -> Bool {
-        match self.pattern {
-            Some(p) => matches(p, name),
-            None => true,
-        }
+        self.pattern.is_none_or(|p| matches(p, name))
     }
 
     /// Replies with the next step of the walk: `show` replies with what it wants of the `n`th
@@ -211,11 +202,10 @@ impl Scan {
 pub fn scan(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
     Scan::new(r, 1, db.len()).reply(out, |s, i, out| {
         let Some((key, e)) = db.live_at(i) else { return 0 };
-        let kind = match s.kind {
-            Some(k) => k.eq_ignore_ascii_case(e.value.kind().as_bytes()),
-            None => true,
+        let kind = e.value.kind().as_bytes();
+        if s.kind.is_some_and(|k| !k.eq_ignore_ascii_case(kind)) || !s.wants(key.bytes()) {
+            return 0
         };
-        if !kind || !s.wants(key.bytes()) { return 0 };
         out.bulk(key.bytes());
         1
     })

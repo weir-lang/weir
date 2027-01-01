@@ -24,7 +24,7 @@ struct P<T>: destruct {
     xs: &Buf__std__buf<T>[home],
 }
 
-fn ff<T>[Link: Link<T> shared, Panic: Panic](p: P<T>) -> Unit { Link.link(Buf__std__buf__get_ref_checked<T>[Panic](p.xs, 0usize), Buf__std__buf__get_ref_checked<T>[Panic](p.xs, 1usize)); destroy p }
+fn ff<T>[Link: Link<T> shared, Panic: Panic](p: P<T>) -> Unit { Link.link(Buf__std__buf__index_ref_checked<T>[Panic](p.xs, 0usize), Buf__std__buf__index_ref_checked<T>[Panic](p.xs, 1usize)); destroy p }
 
 struct Outer<T>: destruct {
     p: P<T>[home],
@@ -44,7 +44,7 @@ fn main[Alloc: Alloc, Panic: Panic, Lock: Lock]() -> Int {
             k = add[Panic](k, 1);
         } else { break }
     };
-    let __b1 = Buf__std__buf__get_ref_checked<W>[Panic](&xs, 1usize);
+    let __b1 = Buf__std__buf__index_ref_checked<W>[Panic](&xs, 1usize);
     let __t1 = Lock.with_lock(&(*__b1).m, |p: &mut Option<&W>| -> Int {
         match *p {
             Some(r) => r.i,
@@ -80,10 +80,10 @@ pub fn Buf__std__buf__with_capacity<T: linear, r: region>[Alloc: Alloc[r]](cap: 
 
 pub fn Buf__std__buf__new<T: linear, r: region>[Alloc: Alloc[r]]() -> Buf__std__buf<T>[r] { Buf__std__buf__with_capacity<T>[Alloc](0usize) }
 
-pub fn Buf__std__buf__get_ref<T: linear, r: region>(__self: &Buf__std__buf<T>[r], i: usize) -> &{__self[i]} T requires i < __self.len { unsafe { ptr_ref(ptr_offset(__self.data, i)) } }
+pub fn Buf__std__buf__index_ref<T: linear, r: region>(__self: &Buf__std__buf<T>[r], i: usize) -> &{__self[i]} T requires i < __self.len { unsafe { ptr_ref(ptr_offset(__self.data, i)) } }
 
-pub fn Buf__std__buf__get_ref_checked<T: linear, r: region>[Panic: Panic {panic: raise}](__self: &Buf__std__buf<T>[r], i: usize) -> &{__self[i]} T {
-    if i < __self.len { Buf__std__buf__get_ref<T>(__self, i) } else { panic_bounds[Panic](i, __self.len) }
+pub fn Buf__std__buf__index_ref_checked<T: linear, r: region>[Panic: Panic {panic: raise}](__self: &Buf__std__buf<T>[r], i: usize) -> &{__self[i]} T {
+    if i < __self.len { Buf__std__buf__index_ref<T>(__self, i) } else { panic_bounds[Panic](i, __self.len) }
 }
 
 pub fn Buf__std__buf__push<T: drops {Alloc}, r: region>[Alloc: Alloc[r]](__self: &mut Buf__std__buf<T>[r], x: T) -> Unit {

@@ -2,7 +2,7 @@
 // `tie` cannot see a `Mutex` in `T`, but `link`'s clause, for `T = W`, can: an `&T` handed to an op declaring a `keep` parameter may be stored into (R-Store clauses 5, 14), so `tie`'s exit finds a borrow into a shape of `*xs` left in it (R-ShapeStable clause 6). The caller knows `h`'s clauses, which lend nothing of `lk`, so the read under it is no R-Loan (R-HandOut clause 3, decision 17136). Hole 12778, decision 13030. Unchecked, `raw` fires at the read.
 //~ ERROR R-ShapeStable @10
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Option<&W>] }
 fn link_w[lk: Lock](a: &W, b: &W) -> Unit { lk.with_lock(&b.m, |p: &mut Option<&W>| -> Unit { *p = Some<&W>(a) }) }
 effect Link<T> { tail op link(a: keep &T, b: keep &T) -> Unit; }
