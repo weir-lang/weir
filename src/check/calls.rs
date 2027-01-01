@@ -1961,6 +1961,7 @@ impl<'p> Checker<'p> {
             };
             // What an operand lends past a range of elements it reaches as that range alone
             // (`reach_atoms`), which keeps two ranges apart (R-Disjoint). Through one range, or two
+<<<<<<< HEAD
             // that may share an element, both get to what the one writes there; so they do where the
             // one writes it through no range: by its name, as a closure may (decision 17376).
             let past_ranges = || {
@@ -2002,6 +2003,30 @@ impl<'p> Checker<'p> {
                 };
                 shared.iter().any(|&x| by_name(x) || !past(x))
                     || self.atoms_meet(ctx, flow, &to, &from)
+||||||| 5df92fc01f
+=======
+            // that may share an element, both get to what the one writes there.
+            let past_ranges = || {
+                let ranges = |f: &Foot| -> BTreeSet<usize> {
+                    (f.reach.iter().copied())
+                        .filter(|&x| ctx.is_element(x))
+                        .collect()
+                };
+                let (from, to) = (ranges(w), ranges(g));
+                if from.is_empty() || to.is_empty() {
+                    return false;
+                }
+                let lent = match pj {
+                    Some(p) => p.base.clone(),
+                    None => ctx.contents(flow, &to),
+                };
+                (lent.iter()).any(|x| {
+                    w.writes.contains(x)
+                        && !apart.contains(x)
+                        && !ctx.loan_marker(*x)
+                        && !ctx.is_element(*x)
+                }) && self.atoms_meet(ctx, flow, &to, &from)
+>>>>>>> 35e7af24b0
             };
             if past_ranges() {
                 return true;

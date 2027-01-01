@@ -466,7 +466,11 @@ holes! { |o, d|
     element_leads_on 30 [Loan] (o);
     lock_payload_mut 30 [Loan] (o);
     handed_past_range 30 [Loan] (o);
+<<<<<<< HEAD
     closure_beside_view 30 [Loan] (o);
+||||||| 5df92fc01f
+=======
+>>>>>>> 35e7af24b0
     told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
@@ -18326,6 +18330,7 @@ impl<S: Source> Gen<S> {
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
+<<<<<<< HEAD
     /// Decision 17376 (R-Loan *Handing*): a borrow of what an element's `&mut` points to, reached
     /// through a view, a struct or a box, is handed on beside a closure that writes that by its
     /// name, itself or by a callee: R-Loan; unchecked, frozen-referent. The twin, one draw in
@@ -18365,6 +18370,9 @@ impl<S: Source> Gen<S> {
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
+||||||| 5df92fc01f
+=======
+>>>>>>> 35e7af24b0
     /// Decision 17374 (R-Loan *Handing*): what an element's `&mut` points to is handed to one call
     /// twice, or written beside a read of it, the borrow of that element held in a struct, in two
     /// or in a box: R-Loan; unchecked, noalias.
