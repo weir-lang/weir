@@ -22,7 +22,7 @@
 
 // ── 1. Wire protocol: typed errors, fixed-width integers, panic sites ──────
 use std::buf::Buf;
-use std::device::{op_accept, op_close, op_connect, op_listen, op_recv, op_send, sys_run};
+use std::device::{NO_DEADLINE, op_accept, op_close, op_connect, op_listen, op_recv, op_send, sys_run};
 use std::sched::{slot_done, slot_drop, slot_next, slot_push_ready, slot_take, task};
 
 enum Reject: copy {
@@ -390,8 +390,8 @@ impl Outcome {
 // bare `Exec` atom is `Exec portable migrates cross` (`default`, surface.md §3): what `serve`
 // needs to run under `Blocking`, which is `shared strict cross`.
 effect Exec default portable migrates cross {
-    once fn listen(port: u16, backlog: Int) -> Result<Fd, Int>;
-    once fn connect(port: u16) -> Result<Fd, Int>;
+    once fn listen(at: &[u8], backlog: Int) -> Result<Fd, Int>;
+    once fn connect(at: &[u8]) -> Result<Fd, Int>;
     once fn accept(l: &Fd) -> Result<Fd, Int>;
     // recv/send are once: a connection's I/O is cancellable, and an abort out of one unwinds
     // through the guard that closes its `Fd` through this executor (close is linear)
@@ -405,20 +405,20 @@ effect Exec default portable migrates cross {
 // no state machine. `serve` and `serve_one` are unchanged; only this handler and `main`'s
 // capability differ.
 handler Blocking(s: Slots<Unit, once>): shared strict cross for Exec with Sys {
-    tail fn listen(port, backlog) {
-        sys_run(op_listen(0x7f000001, port, backlog))
+    tail fn listen(at, backlog) {
+        sys_run(op_listen(at, backlog, 0))
     }
-    tail fn connect(port) {
-        sys_run(op_connect(0x7f000001, port))
+    tail fn connect(at) {
+        sys_run(op_connect(at, NO_DEADLINE))
     }
     tail fn accept(l) {
-        sys_run(op_accept(l))
+        sys_run(op_accept(l, NO_DEADLINE))
     }
     tail fn recv(fd, b) {
-        sys_run(op_recv(fd, b))
+        sys_run(op_recv(fd, b, NO_DEADLINE))
     }
     tail fn send(fd, b) {
-        sys_run(op_send(fd, b))
+        sys_run(op_send(fd, b, NO_DEADLINE))
     }
     tail fn close(fd) {
         sys_run(op_close(fd))
@@ -520,6 +520,12 @@ pub fn serve(fd: Fd, apply: fn(Cmd, u32) -> Outcome within edges {A} portable) w
 const PORT_1: u16 = 17381;
 const PORT_2: u16 = 17382;
 
+// The address record (std::device) of `127.0.0.1:port`: the family, a zero, the port's two bytes,
+// the lower first, the four octets.
+fn address(port: u16) -> [u8; 8] {
+    [4, 0, port.wrap(), (port >> 8).wrap(), 127, 0, 0, 1]
+}
+
 // One worker, one connection: the SO_REUSEPORT per-worker-accept pattern. Each worker
 // owns its listener and accepts its own client, so no accept queue is shared.
 pub fn serve_one(port: u16, apply: fn(Cmd, u32) -> Outcome within edges {A} portable) with
@@ -529,13 +535,14 @@ pub fn serve_one(port: u16, apply: fn(Cmd, u32) -> Outcome within edges {A} port
     Encode<Outcome> portable,
     Alloc {alloc: tail} portable,
 {
-    let Ok(l) = listen(port, 1) else {
+    let at = address(port);
+    let Ok(l) = listen(&at, 1) else {
         event("listen failed");
         return
     };
     // This worker's client connects to its own listener, sends its frames and hangs up, so its
     // server half waits in the accept queue with the bytes already received.
-    let rc = connect(port) on_abort {
+    let rc = connect(&at) on_abort {
         close(l);
     };
     let Ok(cli) = rc else {

@@ -21,19 +21,19 @@ fn main[sy: Sys, p: Panic]() -> Int {
     let back: Array[4] u8 = array_repeat(0u8, 4);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            match sys_run[sy](op_openat(&d, array_view(&f), 6)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 6, 0o644)) {
                 Ok(w) => { sys_run[sy](op_write_at(&w, array_view(&old), 0usize)); sys_run[sy](op_close(w)); () },
                 Err(e) => event("wrong")
             };
-            match sys_run[sy](op_openat(&d, array_view(&f), 65)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 65, 0o644)) {
                 Ok(m) => {
                     event("map");
                     let v = map_bytes(&m);
-                    match sys_run[sy](op_openat(&d, array_view(&f), 10)) {
+                    match sys_run[sy](op_openat(&d, array_view(&f), 10, 0o644)) {
                         Ok(w) => { sys_run[sy](op_write_at(&w, array_view(&x), 0usize)); sys_run[sy](op_close(w)); event("rewrite") },
                         Err(e) => event("wrong")
                     };
-                    match sys_run[sy](op_openat(&d, array_view(&f), 1)) {
+                    match sys_run[sy](op_openat(&d, array_view(&f), 1, 0o644)) {
                         Ok(r) => {
                             check(count(sys_run[sy](op_size(&r))), 1, "size 1");
                             check(count(sys_run[sy](op_read_at(&r, array_view_mut(&mut back), 0usize))), 1, "read X");
@@ -48,25 +48,25 @@ fn main[sy: Sys, p: Panic]() -> Int {
                 },
                 Err(e) => event("wrong")
             };
-            match sys_run[sy](op_openat(&d, array_view(&f), 66)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 66, 0o644)) {
                 Ok(m) => { sys_run[sy](op_close(m)); event("wrong") },
                 Err(e) => check(e, 22, "map with write: EINVAL")
             };
-            match sys_run[sy](op_openat(&d, array_view(&f), 64)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 64, 0o644)) {
                 Ok(m) => { sys_run[sy](op_close(m)); event("wrong") },
                 Err(e) => check(e, 22, "map without read: EINVAL")
             };
-            match sys_run[sy](op_openat(&d, array_view(&f), 96)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 96, 0o644)) {
                 Ok(m) => { sys_run[sy](op_close(m)); event("wrong") },
                 Err(e) => check(e, 22, "map a directory open: EINVAL")
             };
             let dot: Array[1] u8 = array_repeat(0u8, 1);
             put_str[p](array_view_mut(&mut dot), 0, ".");
-            match sys_run[sy](op_openat(&d, array_view(&dot), 65)) {
+            match sys_run[sy](op_openat(&d, array_view(&dot), 65, 0o644)) {
                 Ok(m) => { sys_run[sy](op_close(m)); event("wrong") },
                 Err(e) => check(e, 21, "map a directory: EISDIR")
             };
-            match sys_run[sy](op_openat(&d, array_view(&f), 1)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 1, 0o644)) {
                 Ok(r) => {
                     if bytes_len(map_bytes(&r)) == 0usize { event("plain view empty") } else { event("wrong") };
                     sys_run[sy](op_close(r));

@@ -19,10 +19,10 @@ effect Fs {
 }
 handler Files[rx: Reactor](s: Slots[Unit, once]) for Fs shared cross {
     once cwd() cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_cwd()); () }
-    once open(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags)); () }
-    once mkdir(d: &Fd, path: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_mkdirat(d, path)); () }
+    once open(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_openat(d, path, flags, 0o644)); () }
+    once mkdir(d: &Fd, path: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_mkdirat(d, path, 0o755)); () }
     once remove(d: &Fd, path: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_removeat(d, path)); () }
-    once rename(d: &Fd, from: &Slice u8, to: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_renameat(d, from, to)); () }
+    once rename(d: &Fd, from: &Slice u8, to: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_renameat(d, from, to, 0)); () }
     once size(f: &Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_size(f)); () }
     once list(d: &Fd, b: &mut Slice u8, at: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_list(d, b, at)); () }
     once read_at(f: &Fd, b: &mut Slice u8, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_read_at(f, b, off)); () }
@@ -47,10 +47,10 @@ handler Files[rx: Reactor](s: Slots[Unit, once]) for Fs shared cross {
 // The same ops on the root's `Loopback`: the simulated tree whatever the device.
 handler MemFiles[lb: Loopback](s: Slots[Unit, once]) for Fs shared cross {
     once cwd() cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_cwd()); () }
-    once open(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_openat(d, path, flags)); () }
-    once mkdir(d: &Fd, path: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_mkdirat(d, path)); () }
+    once open(d: &Fd, path: &Slice u8, flags: Int) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_openat(d, path, flags, 0o644)); () }
+    once mkdir(d: &Fd, path: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_mkdirat(d, path, 0o755)); () }
     once remove(d: &Fd, path: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_removeat(d, path)); () }
-    once rename(d: &Fd, from: &Slice u8, to: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_renameat(d, from, to)); () }
+    once rename(d: &Fd, from: &Slice u8, to: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_renameat(d, from, to, 0)); () }
     once size(f: &Fd) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_size(f)); () }
     once list(d: &Fd, b: &mut Slice u8, at: usize) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_list(d, b, at)); () }
     once read_at(f: &Fd, b: &mut Slice u8, off: usize) cont k { let w = slot_new(self.s); slot_submit[lb](self.s, w, k, op_read_at(f, b, off)); () }
@@ -200,7 +200,7 @@ fn tree[fs: Fs, sy: Sys, p: Panic](d: &Fd) -> Int {
             // Blocking calls, with two path operands.
             let sn = put[p](&mut pb, "g") on_abort { fs.close(f); () };
             let tn = put[p](&mut qb, "t") on_abort { fs.close(f); () };
-            check("sys_run rename g t", unit_code(sys_run[sy](op_renameat(d, slice[p](array_view(&pb), 0usize, sn), slice[p](array_view(&qb), 0usize, tn)))), 0);
+            check("sys_run rename g t", unit_code(sys_run[sy](op_renameat(d, slice[p](array_view(&pb), 0usize, sn), slice[p](array_view(&qb), 0usize, tn), 0))), 0);
             check("sys_run remove t", unit_code(sys_run[sy](op_removeat(d, slice[p](array_view(&qb), 0usize, tn)))), 0);
             check("sys_run remove t again", unit_code(sys_run[sy](op_removeat(d, slice[p](array_view(&qb), 0usize, tn)))), 2);
             // A removed file stays readable through a descriptor opened before.

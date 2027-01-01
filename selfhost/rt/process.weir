@@ -11,7 +11,7 @@ use std::num::{};
 use rt::libc::{wide};
 use rt::linux::{CLOCK_GETTIME, EXIT_GROUP, FUTEX, MMAP, MPROTECT, MUNMAP, READS_CLOCK};
 use rt::linux::{IS_ABOVE, SET_TID_ADDRESS, call, set_thread};
-use rt::stacks::{HANDLERS, STACK, give_back, has_heap, heap_begins, heap_ends, needs_no_heap, room};
+use rt::stacks::{HANDLERS, give_back, has_heap, heap_begins, heap_ends, needs_no_heap, room, sized};
 use rt::sys::{At, copy};
 
 // ── The program's storage of each thread ──
@@ -53,8 +53,10 @@ struct Block: forget {
     // Not 0 while the thread is.
     number: Atomic<u32>,
     detached: Bool,
-    // Where its stack starts, for one that this file started, and the bytes past its handlers' stack.
+    // Where its stack starts and its size, for one that this file started, and the bytes past its
+    // handlers' stack.
     stack: usize,
+    stacked: usize,
     above: usize,
     run: usize,
     with_: usize,
@@ -404,7 +406,8 @@ pub export "C" fn exit_at_once(status: i32) link "_exit" {
 
 // ── Threads ──
 
-// Of a thread to be: word 3 is whether nobody waits for its end.
+// Of a thread to be: word 1 is the least size of its stack, or 0, and word 3 whether nobody waits for
+// its end.
 export "C" fn pthread_attr_init(how: usize) -> i32 {
     let w: At<usize> = At(how);
     for i in 0..7 { *w.nth(i).get() = 0 };
@@ -435,9 +438,10 @@ pub extern "C" fn c_clone(
 // CLONE_VM, _FS, _FILES, _SIGHAND, _THREAD, _SYSVSEM, _SETTLS, _PARENT_SETTID, _CHILD_CLEARTID.
 const FLAGS: usize = 0x003D_0F00;
 
-// Where the stack of this thread starts, a thread that this file started.
-pub fn own_stack() -> usize {
-    own_block().get().stack
+// Where the stack of this thread starts and its size, a thread that this file started.
+pub fn own_stack() -> (usize, usize) {
+    let b = own_block().get();
+    (b.stack, b.stacked)
 }
 
 // Where in a block its number is.
@@ -447,19 +451,26 @@ const EAGAIN: i32 = 11;
 
 const ENOMEM: i32 = 12;
 
+// The bytes past the stack of a thread's handlers.
+pub fn above() -> usize {
+    up(beside() +% size_of::<Block>() +% 128, PAGE)
+}
+
 pub export "C" fn pthread_create(thread: usize, how: usize, run: usize, with_: usize) -> i32 {
-    let above = up(beside() +% size_of::<Block>() +% 128, PAGE);
-    let stack = room(above);
+    let above = above();
+    let asks: At<usize> = At(how);
+    let stacked = sized(if how == 0 { 0 } else { *asks.nth(1).get() });
+    let stack = room(stacked, above);
     if stack == 0 { return ENOMEM };
     if !has_heap() {
-        give_back(stack, above);
+        give_back(stack, stacked, above);
         return ENOMEM
     };
-    let b = lay_out(stack +% STACK +% HANDLERS +% above);
+    let b = lay_out(stack +% stacked +% HANDLERS +% above);
     let t = b.get();
-    let asks: At<usize> = At(how);
     t.detached = how != 0 && *asks.nth(3).get() != 0;
     t.stack = stack;
+    t.stacked = stacked;
     t.above = above;
     t.run = run;
     t.with_ = with_;
@@ -468,7 +479,7 @@ pub export "C" fn pthread_create(thread: usize, how: usize, run: usize, with_: u
     *to.get() = b.0;
     let r = c_clone(
         FLAGS,
-        stack +% STACK,
+        stack +% stacked,
         held(b),
         b.0 +% NUMBER,
         ptr_addr(fn_addr(weir_rt_thread)),
@@ -476,7 +487,7 @@ pub export "C" fn pthread_create(thread: usize, how: usize, run: usize, with_: u
     );
     if r < 0 {
         needs_no_heap();
-        give_back(stack, above);
+        give_back(stack, stacked, above);
         return (0 -% r).wrap()
     };
     0
@@ -501,7 +512,7 @@ pub export "C" fn pthread_join(thread: usize, _result: usize) -> i32 {
         // The kernel wakes it as a word that processes share.
         let _ = call(FUTEX, b.0 +% NUMBER, 0, n.wrap(), 0, 0, 0);
     };
-    give_back(b.get().stack, b.get().above);
+    give_back(b.get().stack, b.get().stacked, b.get().above);
     0
 }
 

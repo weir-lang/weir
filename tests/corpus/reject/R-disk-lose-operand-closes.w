@@ -12,7 +12,7 @@ effect Disk {
 handler Tree[lb: Loopback](s: Slots[Unit, once]) for Disk shared strict cross {
     tail waker() { slot_new(self.s) }
     once cwd(w: Waker) cont k { slot_submit[lb](self.s, w, k, op_cwd()) }
-    once open(w: Waker, dir: &Fd, path: &Slice u8, flags: Int) cont k { slot_submit[lb](self.s, w, k, op_openat(dir, path, flags)) }
+    once open(w: Waker, dir: &Fd, path: &Slice u8, flags: Int) cont k { slot_submit[lb](self.s, w, k, op_openat(dir, path, flags, 0o644)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     finally {
         loop {

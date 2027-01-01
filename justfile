@@ -23,7 +23,7 @@ selfhost_suites := "selfhost selfhost_fmt selfhost_elab selfhost_native selfhost
 # `TMPDIR` (scripts/weir_mutants_test.sh, a second), the hand-off gate's
 # (scripts/handoff_test.sh, a second), the records fold's (scripts/records_test.sh, seconds) and
 # rule 30's refusal of an incremental optimized build (build.rs; scripts/rule30_test.sh, seconds), the benches'
-# `perf stat` reading on a hybrid CPU's output (scripts/perf_counted_test.sh, a second), in the `gate` profile
+# `perf stat` reading on a hybrid CPU's output (scripts/perf_counted_test.sh, a second), the bootstrap's choice of a first `weir` (scripts/bootstrap_test.sh, a second), in the `gate` profile
 # `check` uses (optimized,
 # assertions and overflow checks on, not incremental; decision 6901), whose build `check` then
 # reuses. Measured at ae8ecb27c on 4 cpus of a loaded host: a one-line edit's rebuild is ~860
@@ -92,6 +92,7 @@ quick *pats:
         scripts/records_test.sh
         scripts/rule30_test.sh
         scripts/perf_counted_test.sh
+        scripts/bootstrap_test.sh
         # A format error refuses the branch's `just land`; the branch sees it here first.
         cargo fmt --check
         exit $status
@@ -162,7 +163,7 @@ handoff base="":
 
 # Tier 2, before every commit (docs/process.md): no merge markers, the harness lint and its line
 # budget's test, the guarantees check's test, the landing recipe's and the background job's tests, scripts/metrics.py's and `weir-mutants`' tmpfs
-# refusal's, rule 30's build refusal's (scripts/rule30_test.sh), the benches' `perf stat` reading's (scripts/perf_counted_test.sh), rules 19's and 33's checks at the call (`rule19-test`), the playground's page-state tests (node), format, lints, every
+# refusal's, rule 30's build refusal's (scripts/rule30_test.sh), the benches' `perf stat` reading's (scripts/perf_counted_test.sh), the bootstrap's choice of a first `weir` (scripts/bootstrap_test.sh), rules 19's and 33's checks at the call (`rule19-test`), the playground's page-state tests (node), format, lints, every
 # suite, the stable build, the release
 # generator sweep, the route matrices' samples (`matrices --gate`: 281 CPU-s at the base, decision
 # 7665) and their driver's selftest (an unparsed program fails it, decision 8220), the mutation
@@ -184,6 +185,7 @@ check:
     scripts/records_test.sh
     scripts/rule30_test.sh
     scripts/perf_counted_test.sh
+    scripts/bootstrap_test.sh
     just rule19-test
     just playground-test
     cargo fmt --check

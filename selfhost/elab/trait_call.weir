@@ -2,6 +2,7 @@
 // `T::m(…)` through a trait, whose capability is the scope's or a canonical impl's, installed
 // around the call (`with canon`). A trait's provided method is a function over `Self_`.
 use std::buf::{Buf};
+use std::iter::{successors};
 use std::string::{String};
 use ast::{Kind};
 use diag::{Diagnostic, FixClass};
@@ -111,8 +112,7 @@ fn of_effect(cx: &mut Cx, x: Name, op: Name) -> Option<Bound> with Alloc, Panic 
     let Some(Item::Effect(e)) = cx.scopes.item(&cx.names, cx.here.file, x) else { return None };
     let row = cx.prog.effect(e);
     if row.of_trait.is_some() || cx.prog.op(e, op).is_none() { return None };
-    let args: Buf<TyId> = Buf::new();
-    for _ in 0..arity(cx, row.tparams) { args.push(cx.fresh_ty()) };
+    let args: Buf<TyId> = (0..arity(cx, row.tparams)).iter().map(|_| cx.fresh_ty()).collect_exact();
     let args = cx.types.list(&args);
     uses::item(cx, x, uses::starts(cx, x, cx.hir.site), Item::Effect(e));
     let c = cap::find(cx, e, args, cx.ambient())?;
@@ -322,12 +322,10 @@ fn pick(cx: &mut Cx, name: Name, this: TyId, method: Bool, at: Written) -> Optio
     EffectId,
     Option<FnId>,
 )> with Refusing {
-    let all: Buf<Declaring> = Buf::new();
-    let next = cx.prog.traits_with(name);
-    while let Some(d) = next {
-        all.push(d);
-        next = cx.prog.next_with(d)
-    };
+    let all: Buf<Declaring> = successors(
+        cx.prog.traits_with(name),
+        |d| cx.prog.next_with(d),
+    ).collect();
     let unwritten = None;
     for required in [true, false] {
         let found: Buf<(EffectId, Option<FnId>)> = Buf::new();
@@ -374,10 +372,8 @@ fn pick(cx: &mut Cx, name: Name, this: TyId, method: Bool, at: Written) -> Optio
 // requires it, else the first that provides it.
 fn first_with(cx: &Cx, name: Name) -> Option<(EffectId, Option<FnId>)> with Panic {
     let (requires, provides) = (None, None);
-    let next = cx.prog.traits_with(name);
     // The last declared comes first.
-    while let Some(d) = next {
-        next = cx.prog.next_with(d);
+    for d in successors(cx.prog.traits_with(name), |d| cx.prog.next_with(d)) {
         if let Some(f) = provided(cx, d.of, name) {
             provides = Some((d.of, Some(f)))
         } else if cx.prog.own_op(d.of, name).is_some() {

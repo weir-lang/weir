@@ -1,0 +1,151 @@
+// `std::fs`'s newer operations with the power cut at each file operation, every way the disk may be
+// left (`std::sim::every_cut`): an append, whole, cut or lost, never touches what was synced before
+// it; a length set is set or not, never in between; an exchange has both names or neither, a hard
+// link is there or not, and each is durable once a sync of the directory has answered.
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::sim::{Disk, Draws, disk_world, every_cut};
+use std::test::{assert, assert_eq};
+
+fn put(dir: &Dir, path: &[u8], data: &[u8]) with Fs, Panic {
+    dir.write_all(path, data).expect("written");
+}
+
+fn append(dir: &Dir, told: &Atomic<Int>) -> Result<Unit, ErrorKind> with Fs {
+    let log = dir.append(b"log")?;
+    log.write_all(b"two\n")?;
+    log.sync()?;
+    told.store(1, SeqCst);
+    log.write_all(b"three\n")?;
+    log.close()
+}
+
+#[test]
+fn an_append_leaves_what_was_there() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let told = atomic(0);
+    every_cut(
+        |d| {
+            told.store(0, SeqCst);
+            put(d, b"log", b"one\n")
+        },
+        |d| {
+            let _ = append(d, &told);
+        },
+        |d, ended| {
+            let b = d.read_all(b"log").expect("the log");
+            assert(b.starts_with(b"one\n"), "what was synced before");
+            assert(b.len() <= 14, "nothing twice");
+            if told.load(SeqCst) == 1 {
+                assert(b.starts_with(b"one\ntwo\n"), "what was told durable")
+            };
+            if ended { assert(&b[..] == b"one\ntwo\nthree\n", "all of it") }
+        },
+    )
+}
+
+fn cut(dir: &Dir, told: &Atomic<Int>) -> Result<Unit, ErrorKind> with Fs {
+    let w = dir.open_rw(b"f")?;
+    w.set_len(4)?;
+    w.sync()?;
+    told.store(1, SeqCst);
+    w.set_len_allocated(6)?;
+    w.close()
+}
+
+#[test]
+fn a_length_is_set_or_not() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let told = atomic(0);
+    every_cut(
+        |d| {
+            told.store(0, SeqCst);
+            put(d, b"f", b"abcdefgh")
+        },
+        |d| {
+            let _ = cut(d, &told);
+        },
+        |d, ended| {
+            let b = d.read_all(b"f").expect("the file");
+            let (old, short, long) = (&b[..] == b"abcdefgh", &b[..] == b"abcd", &b[..] == b"abcd\0\0");
+            assert(old || short || long, "one of the three lengths");
+            if told.load(SeqCst) == 1 { assert(!old, "what was told durable") };
+            if ended { assert(long, "the last") }
+        },
+    )
+}
+
+fn names(dir: &Dir, told: &Atomic<Int>) -> Result<Unit, ErrorKind> with Fs {
+    dir.exchange(b"a", b"b")?;
+    dir.sync()?;
+    told.store(1, SeqCst);
+    dir.hard_link(b"a", b"c")?;
+    dir.sync()?;
+    told.store(2, SeqCst);
+    Ok(())
+}
+
+#[test]
+fn an_exchange_is_whole_and_a_link_is_there_or_not() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let told = atomic(0);
+    every_cut(
+        |d| {
+            told.store(0, SeqCst);
+            put(d, b"a", b"A");
+            put(d, b"b", b"B")
+        },
+        |d| {
+            let _ = names(d, &told);
+        },
+        |d, ended| {
+            let a = d.read_all(b"a").expect("a");
+            let b = d.read_all(b"b").expect("b");
+            let swapped = &a[..] == b"B" && &b[..] == b"A";
+            assert(swapped || &a[..] == b"A" && &b[..] == b"B", "both or neither");
+            let at = told.load(SeqCst);
+            if 1 <= at { assert(swapped, "the exchange was told durable") };
+            let linked = d.try_exists(b"c").expect("c or none");
+            if 2 <= at { assert(linked, "the link was told durable") };
+            if linked { assert(d.read_all(b"c").expect("c") == a, "one file") };
+            if ended { assert_eq(at, 2) }
+        },
+    )
+}
+
+// What the simulated disk refuses: every change where it fails, room where it is full, and then the
+// file is as it was.
+fn refused(disk: Disk, want: ErrorKind) with Alloc, Loopback, Panic {
+    disk_world(Draws::Seed(1), disk, || {
+        let dir = root().expect("a root");
+        let r = taken(&dir, want);
+        assert_eq(r, Ok(()))
+    })
+}
+
+fn taken(dir: &Dir, want: ErrorKind) -> Result<Unit, ErrorKind> with Fs, Free, Panic {
+    let w = dir.create(b"f")?;
+    assert_eq(w.set_len_allocated(4), Err(want));
+    assert_eq(w.size(), Ok(0));
+    if want == InputOutputError {
+        assert_eq(w.set_len(4), Err(want));
+        assert_eq(dir.hard_link(b"f", b"g"), Err(want))
+    } else {
+        assert_eq(w.set_len(4), Ok(()));
+        assert_eq(dir.hard_link(b"f", b"g"), Ok(()))
+    };
+    let _ = w.close();
+    Ok(())
+}
+
+#[test]
+fn a_failing_disk_and_a_full_one() with Alloc, Loopback, Panic {
+    refused(Disk { fail: 100, short: 0, full: 0, crash: 0 }, InputOutputError);
+    refused(Disk { fail: 0, short: 0, full: 100, crash: 0 }, StorageFull)
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

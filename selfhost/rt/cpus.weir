@@ -1,0 +1,47 @@
+// The CPUs the process started with, kept before a thread is first pinned, when each still has them: what
+// the device's own threads run on, as they work for every thread of the program.
+use std::raw::{ptr_addr};
+use rt::linux::{GETAFFINITY, SETAFFINITY};
+use rt::sys::{At};
+
+// Bit `i % 64` of word `i / 64` is CPU `i`'s.
+extern static FIRST: [u64; 128] link "rt_first_cpus";
+
+extern static KEPT: Atomic<u32> link "rt_first_cpus_kept";
+
+const BYTES: usize = 1024;
+
+const KEEPING: u32 = 1;
+
+const IS_KEPT: u32 = 2;
+
+const UNKNOWN: u32 = 3;
+
+extern "C" fn c_affinity(call: i64, thread: i64, len: usize, mask: usize) -> i64 link "syscall" {
+    call ^ thread ^ (len ^ mask).wrap()
+}
+
+extern "C" fn c_yield() -> i32 link "sched_yield" {
+    0
+}
+
+// Called before a thread's CPUs are set.
+pub fn keep_first() {
+    let kept: At<Atomic<u32>> = At::of(KEPT);
+    let kept = kept.get();
+    if kept.compare_exchange(0, KEEPING, Acquire, Acquire).is_ok() {
+        let n = c_affinity(GETAFFINITY, 0, BYTES, ptr_addr(FIRST));
+        kept.store(if 0 < n { IS_KEPT } else { UNKNOWN }, Release)
+    };
+    while kept.load(Acquire) == KEEPING {
+        let _ = c_yield();
+    }
+}
+
+// Has the calling thread run on them, where one was pinned since.
+pub fn take_first() {
+    let kept: At<Atomic<u32>> = At::of(KEPT);
+    if kept.get().load(Acquire) == IS_KEPT {
+        let _ = c_affinity(SETAFFINITY, 0, BYTES, ptr_addr(FIRST));
+    }
+}

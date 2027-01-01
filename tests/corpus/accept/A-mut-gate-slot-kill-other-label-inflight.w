@@ -7,8 +7,8 @@ effect Net {
     tail op wake(w: Waker) -> Unit;
     tail op enter(l: Int) -> Int;
     tail op end(back: Int, l: Int) -> Unit;
-    once op listen(w: Waker, port: u16, backlog: Int) -> Result<Fd, Int>;
-    once op connect(w: Waker, port: u16) -> Result<Fd, Int>;
+    once op listen(w: Waker, at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
+    once op connect(w: Waker, at: &Slice u8) -> Result<Fd, Int>;
     once op accept(w: Waker, l: &Fd) -> Result<Fd, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
@@ -22,9 +22,9 @@ handler Sim[lb: Loopback](s: Slots[Unit, once]) for Net shared strict cross {
         let mine = slot_label(self.s, back);
         slot_kill[lb](self.s, l)
     }
-    once listen(w: Waker, port: u16, backlog: Int) cont k { slot_submit[lb](self.s, w, k, op_listen(0x7f000001u32, port, backlog)) }
-    once connect(w: Waker, port: u16) cont k { slot_submit[lb](self.s, w, k, op_connect(0x7f000001u32, port)) }
-    once accept(w: Waker, l: &Fd) cont k { slot_submit[lb](self.s, w, k, op_accept(l)) }
+    once listen(w: Waker, at: &Slice u8, backlog: Int) cont k { slot_submit[lb](self.s, w, k, op_listen(at, backlog, 0)) }
+    once connect(w: Waker, at: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_connect(at, 9223372036854775807)) }
+    once accept(w: Waker, l: &Fd) cont k { slot_submit[lb](self.s, w, k, op_accept(l, 9223372036854775807)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
     finally {
@@ -50,7 +50,7 @@ fn main[lb: Loopback, al: Alloc]() -> Int {
     with ex = Sim[lb](slots[al]()) {
         let w = ex.waker();
         ex.spawn(|| -> Unit {
-            match ex.listen(ex.waker(), 18493, 4) {
+            match ex.listen(ex.waker(), b"\x04\x00\x3d\x48\x7f\x00\x00\x01", 4) {
                 Ok(l) => {
                     ex.wake(w);
                     let r = ex.accept(ex.waker(), &l) on_abort {
@@ -69,7 +69,7 @@ fn main[lb: Loopback, al: Alloc]() -> Int {
         ex.park(w);
         let old = ex.enter(7);
         ex.end(old, 7);
-        match ex.connect(ex.waker(), 18493) {
+        match ex.connect(ex.waker(), b"\x04\x00\x3d\x48\x7f\x00\x00\x01") {
             Ok(cl) => { ex.close(ex.waker(), cl); () },
             Err(e) => ()
         }

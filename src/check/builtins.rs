@@ -1027,8 +1027,10 @@ impl<'p> Checker<'p> {
             SlotOp::Park => &[&waker, &cont],
             SlotOp::PushReady => &[&cont],
             SlotOp::Wake | SlotOp::Cancel => &[&waker],
-            SlotOp::ReapAt | SlotOp::BytesAt | SlotOp::Label | SlotOp::Kill => &[&int],
-            SlotOp::FailAt | SlotOp::ShortAt => &[&int, &int],
+            SlotOp::ReapAt | SlotOp::BytesAt | SlotOp::UntilAt | SlotOp::Label | SlotOp::Kill => {
+                &[&int]
+            }
+            SlotOp::FailAt | SlotOp::ShortAt | SlotOp::EndAt => &[&int, &int],
             SlotOp::LabelAt => &[&int, &bool],
             SlotOp::GroupJoin => &[&group_ref, &join_cont],
             SlotOp::GroupClose => &[&group],
@@ -1073,8 +1075,10 @@ impl<'p> Checker<'p> {
             | SlotOp::Enabled
             | SlotOp::ReapAt
             | SlotOp::BytesAt
+            | SlotOp::Timed
+            | SlotOp::UntilAt
             | SlotOp::LabelAt => Ty::Int,
-            SlotOp::FailAt | SlotOp::ShortAt => Ty::Int,
+            SlotOp::FailAt | SlotOp::ShortAt | SlotOp::EndAt => Ty::Int,
             SlotOp::Drop => {
                 if ctx.self_fields.is_some() {
                     self.take_self_field(ctx, flow, f, &st, span);

@@ -4,12 +4,12 @@
 // --- shared setup ---
 effect Net {
     tail op waker() -> Waker;
-    once op socket(w: Waker, dom: u16, ty: Int) -> Result<Fd, Int>;
+    once op socket(w: Waker, at: &Slice u8, ty: Int) -> Result<Fd, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
 }
 handler Pool2[rx: Reactor](s: Slots[Unit, once], t: Slots[Unit, once]) for Net shared strict cross {
     tail waker() { slot_new(self.s) }
-    once socket(w: Waker, dom: u16, ty: Int) cont k { slot_submit[rx](self.t, w, k, op_listen(0x7f000001u32, dom, ty)) }
+    once socket(w: Waker, at: &Slice u8, ty: Int) cont k { slot_submit[rx](self.t, w, k, op_listen(at, ty, 0)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[rx](self.s, w, k, op_close(fd)) }
     finally {
         slot_drop(self.s);
@@ -21,7 +21,7 @@ handler Pool2[rx: Reactor](s: Slots[Unit, once], t: Slots[Unit, once]) for Net s
 //~ ERROR R-Device @13
 fn main[rx: Reactor, al: Alloc]() -> Unit {
     with ex = Pool2[rx](slots[al](), slots[al]()) {
-        match ex.socket(ex.waker(), 2, 1) {
+        match ex.socket(ex.waker(), b"\x04\x00\x02\x00\x7f\x00\x00\x01", 1) {
             Ok(l) => { ex.close(ex.waker(), l); () },
             Err(e) => ()
         }

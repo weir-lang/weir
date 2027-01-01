@@ -180,7 +180,7 @@ fn read(text: &[u8], shown: &[u8], at: &Placement) -> Loaded with
 {
     let l = match load(&at.entry, Buf::from_slice(text), Reads::Program) {
         Ok(l) => l,
-        Err(why) => throw(Lacking(Buf::from_slice(why.as_bytes()))),
+        Err(why) => throw(Lacking(why.into_bytes())),
     };
     let (dir, _) = at.entry.as_bytes().rsplit_once(b'/') ?? (b"", b"");
     if shown == b"main.weir" && !dir.is_empty() { show_from(&mut l.sources, dir) };
@@ -248,10 +248,10 @@ fn unchecked(t: &DocTest, at: &Placement, l: Loaded, layout: Layout) -> Judged w
     Throw<Lacking>,
 {
     let there = read(&t.placed, &at.file, at);
-    let same = l.found.len() == there.found.len()
-        && l.found.iter().zip(there.found.iter()).all(
-            |(a, b)| a.code == b.code && a.text == b.text,
-        );
+    let same = l.found.iter().eq_by(
+        there.found.iter(),
+        |a, b| a.code == b.code && a.text == b.text,
+    );
     let report = String::new();
     if same {
         report = parted(there, layout)
@@ -269,9 +269,8 @@ fn of_block(d: &Diagnostic) -> Bool {
 
 // The block's own diagnostics, then those of the files it imports.
 fn parted(l: Loaded, layout: Layout) -> String with Alloc, Panic {
-    let (own, others): (Buf<Diagnostic>, Buf<Diagnostic>) = (Buf::new(), Buf::new());
     let Loaded { found, sources, .. } = l;
-    for d in found.into_iter() { if of_block(&d) { own.push(d) } else { others.push(d) } };
+    let (own, others) = found.into_iter().partition(|d| of_block(d));
     let out = shown(&own, layout, &sources);
     if refuses(&others) { out.push_str("a file it imports has errors:\n") };
     out.push_string(&shown(&others, layout, &sources));

@@ -1,0 +1,750 @@
+//! Other programs: [`Command`] says what a program is given, [`Command::output`] runs it to its end
+//! and keeps what it wrote, [`Command::spawn`] starts it and hands back the [`Child`] to talk to.
+//!
+//! What git says of the working directory:
+//!
+//! ```weir no_run
+//! use std::command::{Blocking, Command, search_path};
+//! use std::fs;
+//! use std::fs::{cwd};
+//! use std::string::{print};
+//!
+//! fn main() with Alloc, Env, Panic, Stdout, Sys {
+//!     with fs::Blocking;
+//!     with Blocking;
+//!     let git = search_path().expect("a search path").find(b"git").expect("git on PATH");
+//!     let c = Command::new(b"git").args(&[b"status", b"--short"]).inherit_vars(&[]);
+//!     let ran = c.output(&git, &cwd().expect("a directory"), 1 << 20, None).expect("git runs");
+//!     print(&ran.stdout)
+//! }
+//! ```
+//!
+//! There is no shell, so no argument is ever read as syntax. A child has what its `Command` says and
+//! nothing else: no open file of this program's, no signal it ignores, and no variable that was not
+//! asked for, which is where this parts from Rust's `std::process::Command`, whose child has the
+//! whole environment until told otherwise.
+//!
+//! A child belongs to its handle: dropping a [`Child`], by a `?` past it or by a cancel of its task
+//! too, kills the program and waits for its end, so none is left running and none is a zombie. Rust's
+//! leaves it running.
+//!
+//! # Which programs
+//!
+//! `main`, or code with `Sys` or `Reactor` in its row, asks for the [`SearchPath`] and hands it to
+//! the code that is to find programs: those of the directories that `PATH` named as the program
+//! started. It finds a [`Program`], which can be run and not read, and nothing on either lists a
+//! directory or opens a file of one. A program beneath a [`Dir`] the code has is
+//! [`Program::open`]'s, and one the command line names is [`std::fs::named`]'s and then that.
+//!
+//! **A child has all the rights of the user who runs this program**, whatever the row of the function
+//! that starts it says: it reads and writes any file the user may and uses the network. A row with
+//! [`Processes`] is as wide as that. And who can write to a directory on `PATH`, this program among
+//! them, can put a program there that this one then runs by its name.
+//!
+//! A script (`#!/bin/sh`) is run by its interpreter from the open file, so its `$0` is `/dev/fd/N`,
+//! not the path it was found at: one that looks for files beside itself by `$(dirname "$0")` does
+//! not find them. Start its interpreter and hand over the script's path as an argument instead.
+//!
+//! A child starts with no signal ignored, `SIGHUP` neither: under `nohup` this program outlives its
+//! terminal, and a child does not unless it ignores the signal itself.
+//!
+//! Every wait takes the instant it ends at, last: `None` waits as long as it takes. In a program
+//! with no executor of tasks [`std::time::BlockingClock`] has the clock those are of.
+//!
+//! In the simulated world the search path is the directory `bin` at the root of its tree, and a
+//! program is a script the device plays ([`std::device::op_spawn`]):
+//!
+//! ```weir
+//! use std::command::{Command, Evented, Processes, SearchPath, search_path};
+//! use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+//! use std::error::{ErrorKind};
+//! use std::fs::{Blocking, Dir, Fs, cwd};
+//! use std::string::{println};
+//!
+//! fn version(path: &SearchPath, dir: &Dir) -> Result<Unit, ErrorKind> with
+//!     Alloc,
+//!     Fs,
+//!     Processes,
+//!     Stdout,
+//! {
+//!     let cc = path.find(b"cc")?;
+//!     let ran = Command::new(b"cc").arg(b"--version").output(&cc, dir, 64, None)?;
+//!     println(f"{ran.status}, {ran.stdout.len()} bytes");
+//!     Ok(())
+//! }
+//!
+//! fn make(dir: &Dir) with Sys {
+//!     if let Ok(f) = sys_run(op_openat(dir.fd(), b"bin/cc", OPEN_WRITE | OPEN_CREATE, 0o755)) {
+//!         let _ = sys_run(op_write_at(&f, b"#!sim\nout cc 1.0\nexit 3\n", 0));
+//!         let _ = sys_run(op_close(f));
+//!     }
+//! }
+//!
+//! fn main() with Alloc, Panic, Reactor, Stdout, Sys {
+//!     with Blocking;
+//!     let dir = cwd().expect("a directory");
+//!     dir.mkdir(b"bin").expect("a directory of programs");
+//!     make(&dir);
+//!     with Evented(slots());
+//!     version(&search_path().expect("a search path"), &dir).expect("a program")
+//! }
+//!
+//! //> exit status 3, 7 bytes
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+use buf::{Buf};
+use cmp::{DeriveEq, Eq};
+use debug::{Debug, DeriveDebug};
+use env::{vars};
+use error::{ErrorKind, InputOutputError, InvalidInput, NotFound, PermissionDenied, WriteZero, kinded, kinded_count};
+use fs::{Dir, Fs};
+use result::{};
+use string::{Display, Fmt};
+use time::{Instant};
+use device::{NO_DEADLINE, SPAWN_GROUP, STREAM_BYTES, STREAM_INHERIT, STREAM_NULL, STREAM_PIPE, op_child_pipe, op_find_program, op_kill, op_recv, op_search_path, op_send, op_spawn, sys_run};
+use sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
+
+/// The operations on processes a handler implements, each over raw descriptors and answering the
+/// kernel's errno on failure (the methods of [`Command`], [`Child`] and [`ChildPipe`] answer an
+/// [`ErrorKind`]). `until` is nanoseconds of the handler's own clock, `Int::MAX` for no deadline,
+/// past which an op answers 110 (`TimedOut`). A descriptor is closed by [`std::fs::Fs`].
+pub effect Processes default portable migrates cross {
+    /// [`Command::spawn`]: runs `prog` in `dir` with what `spec` records, as
+    /// [`std::device::op_spawn`] says.
+    once fn spawn_errno(prog: &Fd, dir: &Fd, spec: &[u8]) -> Result<Fd, Int>;
+    /// [`SearchPath::find`]: the program `name` of the search path `path`, open to be run.
+    once fn find_program_errno(path: &Fd, name: &[u8]) -> Result<Fd, Int>;
+    /// [`Child::take_stdin`] (0), [`Child::take_stdout`] (1), [`Child::take_stderr`] (2).
+    once fn child_pipe_errno(child: &Fd, stream: Int) -> Result<Fd, Int>;
+    /// [`Child::signal`].
+    once fn kill_errno(child: &Fd, signal: Int) -> Result<Unit, Int>;
+    /// [`Child::next`], the record [`std::device::op_recv`] answers, and [`ChildPipe::read`].
+    once fn child_recv_errno(fd: &Fd, b: &mut [u8], until: Int) -> Result<usize, Int>;
+    /// [`ChildPipe::write`].
+    once fn child_send_errno(fd: &Fd, b: &[u8], until: Int) -> Result<usize, Int>;
+}
+
+// What `until` says to an op of `Processes`.
+fn instant(until: Option<Instant>) -> Int {
+    match until {
+        Some(t) => t.since_origin().as_nanos(),
+        None => NO_DEADLINE,
+    }
+}
+
+/// How a program ended (Rust's `std::process::ExitStatus`, whose two cases are two `Option`s).
+pub enum ExitStatus: copy forget {
+    /// It exited with this code; 0 is success.
+    Code(u8),
+    /// A signal killed it, and whether it left a core.
+    Signal { signal: u8, core: Bool },
+}
+
+impl Eq for ExitStatus = DeriveEq;
+
+impl Debug for ExitStatus = DeriveDebug;
+
+/// `exit status 3`, `signal 9`, `signal 11, core dumped`.
+impl Display for ExitStatus {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Code(n) => f"exit status {n}".fmt(),
+            Signal { signal, core: false } => f"signal {signal}".fmt(),
+            Signal { signal, core: true } => f"signal {signal}, core dumped".fmt(),
+        }
+    }
+}
+
+impl ExitStatus {
+    /// Whether it exited with 0.
+    pub fn success(self) -> Bool {
+        self is Code(0)
+    }
+
+    // Of the status a child's last record holds.
+    fn of(n: u16) -> ExitStatus {
+        let low = n.wrap::<u8>();
+        if n < 256 {
+            Code(low)
+        } else {
+            ExitStatus::Signal { signal: low & 127, core: low & 128 != 0 }
+        }
+    }
+}
+
+/// What a stream of a child is.
+pub enum Stdio: copy {
+    /// This program's own.
+    Inherit,
+    /// Empty to read, dropped when written.
+    Null,
+    /// A pipe to this program: [`Child::next`], [`Child::take_stdin`].
+    Piped,
+}
+
+/// What a program is given. The program itself, and the directory it works in, are named as it is
+/// started, so one `Command` runs any number of times, anywhere.
+pub struct Command {
+    // The strings of the device's record, each with its NUL.
+    args: Buf<u8>,
+    vars: Buf<u8>,
+    nargs: u32,
+    nvars: u32,
+    input: Buf<u8>,
+    // `None`: this program's own, or empty for `output`.
+    stdin: Option<u8>,
+    stdout: u8,
+    stderr: u8,
+    group: Bool,
+    // Whether an argument or a variable cannot be told.
+    refused: Bool,
+}
+
+// A record is no longer than this, far above what the kernel passes a program.
+const MOST: usize = 1 << 30;
+
+impl Command {
+    /// A program called `name`, its `argv[0]`, with no other argument, no variable, and this
+    /// program's three streams.
+    pub fn new(name: &[u8]) -> Command with Alloc {
+        let c = Command {
+            args: Buf::new(),
+            vars: Buf::new(),
+            nargs: 0,
+            nvars: 0,
+            input: Buf::new(),
+            stdin: None,
+            stdout: STREAM_INHERIT,
+            stderr: STREAM_INHERIT,
+            group: false,
+            refused: false,
+        };
+        c.arg(name)
+    }
+
+    /// With one more argument, handed over as it is. One with a NUL byte cannot be, and the start is
+    /// then refused, `InvalidInput`.
+    pub fn arg(self, a: &[u8]) -> Command with Alloc {
+        self.refused |= !add(&mut self.args, a);
+        self.nargs +|= 1;
+        self
+    }
+
+    /// With each of `all` as [`Command::arg`] adds it.
+    pub fn args(self, all: &[&[u8]]) -> Command with Alloc {
+        for a in all {
+            self.refused |= !add(&mut self.args, *a);
+            self.nargs +|= 1
+        };
+        self
+    }
+
+    /// With variable `name` as `value`, in place of what it was given before. A NUL byte in either, an
+    /// empty `name` or an `=` past its first byte has the start refused, `InvalidInput`.
+    pub fn var(self, name: &[u8], value: &[u8]) -> Command with Alloc {
+        let known = match name {
+            [_, rest @ ..] => !rest.contains(&b'='),
+            [] => false,
+        };
+        if self.has_var(name) {
+            let rest: Buf<u8> = Buf::with_capacity(self.vars.len());
+            for entry in self.vars.split(0) {
+                if !entry.is_empty() && !is_of(entry, name) {
+                    add(&mut rest, entry);
+                }
+            };
+            self.vars = rest;
+            self.nvars -|= 1
+        };
+        self.refused |= !known || !self.gives(name, value);
+        self
+    }
+
+    /// With every variable of this program's as it is now, but those `but` names and those
+    /// [`Command::var`] set, before this or after: what Rust's `Command` does by itself.
+    pub fn inherit_vars(self, but: &[&[u8]]) -> Command with Alloc, Env {
+        let all: Buf<(Buf<u8>, Buf<u8>)> = vars();
+        for (name, value) in &all {
+            let left = self.has_var(name);
+            for b in but { left |= *b == name.as_bytes() };
+            if !left { self.refused |= !self.gives(name, value) }
+        };
+        self
+    }
+
+    // Adds the entry of variable `name`; whether it has no NUL.
+    fn gives(&mut self, name: &[u8], value: &[u8]) -> Bool with Alloc {
+        let entry: Buf<u8> = Buf::with_capacity(name.len() +| value.len() +| 1);
+        entry.extend_from_slice(name);
+        entry.push(b'=');
+        entry.extend_from_slice(value);
+        self.nvars +|= 1;
+        add(&mut self.vars, &entry)
+    }
+
+    fn has_var(&self, name: &[u8]) -> Bool {
+        for entry in self.vars.split(0) { if is_of(entry, name) { return true } };
+        false
+    }
+
+    /// With `bytes` to read, as a file read from its start: nobody has to feed it while its output is
+    /// read, so there is no deadlock to avoid.
+    pub fn input(self, bytes: &[u8]) -> Command with Alloc {
+        self.input.clear();
+        self.input.extend_from_slice(bytes);
+        self.stdin = Some(STREAM_BYTES);
+        self
+    }
+
+    /// With this standard input, by default this program's own, and empty for [`Command::output`].
+    pub fn stdin(self, s: Stdio) -> Command {
+        self.stdin = Some(stream(s));
+        self
+    }
+
+    /// With this standard output, by default this program's own.
+    pub fn stdout(self, s: Stdio) -> Command {
+        self.stdout = stream(s);
+        self
+    }
+
+    /// With this standard error, by default this program's own.
+    pub fn stderr(self, s: Stdio) -> Command {
+        self.stderr = stream(s);
+        self
+    }
+
+    /// Has the program lead a process group of its own (Rust's `process_group(0)`): a signal, and the
+    /// end of the [`Child`], then reach the programs it started too, but one that left the group. A
+    /// terminal's Ctrl-C no longer does, so a program killed by one leaves such a child behind.
+    pub fn own_group(self) -> Command {
+        self.group = true;
+        self
+    }
+
+    /// Starts `prog` in directory `dir`: `Ok` once it runs. `PermissionDenied` for a file that may
+    /// not be executed, `ExecFormatError` for one that is no program, `ArgumentListTooLong` for more
+    /// arguments and variables than the kernel hands over, `ExecutableFileBusy` for one that is open
+    /// for writing, `WouldBlock` where the user has as many processes as it may, `Unsupported` on a
+    /// system this starts none on.
+    pub fn spawn(&self, prog: &Program, dir: &Dir) -> Result<Child, ErrorKind> with
+        Alloc portable,
+        Processes,
+    {
+        self.start(prog, dir, [self.stdin ?? STREAM_INHERIT, self.stdout, self.stderr])
+    }
+
+    fn start(&self, prog: &Program, dir: &Dir, streams: [u8; 3]) -> Result<Child, ErrorKind> with
+        Alloc portable,
+        Processes,
+    {
+        let len = self.args.len() +| self.vars.len() +| self.input.len();
+        if self.refused || len > MOST { return Err(InvalidInput) };
+        let spec: Buf<u8> = Buf::with_capacity(len +% 12);
+        spec.push(if self.group { SPAWN_GROUP } else { 0 });
+        spec.extend_from_slice(&streams);
+        let counts = [0u8; 8];
+        store_le(&mut counts, 0, self.nargs);
+        store_le(&mut counts, 4, self.nvars);
+        spec.extend_from_slice(&counts);
+        spec.extend_from_slice(&self.args);
+        spec.extend_from_slice(&self.vars);
+        if streams[0] == STREAM_BYTES { spec.extend_from_slice(&self.input) };
+        let fd = kinded(spawn_errno(&prog.fd, dir.fd(), &spec))?;
+        Ok(Child { fd, piped: streams[0] == STREAM_PIPE })
+    }
+
+    /// Runs `prog` in `dir` to its end, which it has until `until` for: past it the program is killed
+    /// and the answer is `TimedOut`. A pipe nobody could take is no use here: an input is at its end,
+    /// and what goes to an output is dropped.
+    pub fn status(
+        &self,
+        prog: &Program,
+        dir: &Dir,
+        until: Option<Instant>,
+    ) -> Result<ExitStatus, ErrorKind> with Alloc portable, Fs, Processes {
+        let c = self.spawn(prog, dir)?;
+        c.wait(until)
+    }
+
+    /// Runs `prog` in `dir` to its end and keeps the first `limit` bytes of its output and of its
+    /// errors, whatever [`Command::stdout`] and [`Command::stderr`] said. More is read and dropped,
+    /// so the program never waits for a reader, and [`Output`] says that there was more.
+    ///
+    /// Both are read as they come, whichever has some, so neither can fill up while the other is
+    /// waited for. The end is the program's own: another that it left behind with the pipes open
+    /// does not hold the answer back, as it does Rust's. Past `until` the program is killed, and the
+    /// answer is `TimedOut`, with nothing of what it wrote: for that, use [`Child::next`].
+    pub fn output(
+        &self,
+        prog: &Program,
+        dir: &Dir,
+        limit: usize,
+        until: Option<Instant>,
+    ) -> Result<Output, ErrorKind> with Alloc portable, Fs, Processes {
+        let c = self.start(prog, dir, [self.stdin ?? STREAM_NULL, STREAM_PIPE, STREAM_PIPE])?;
+        c.end_input();
+        let (stdout, stderr): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+        let cut = false;
+        let room = [0u8; 8193];
+        loop {
+            match c.next(&mut room, until)? {
+                Stdout(b) => cut |= keep(&mut stdout, b, limit),
+                Stderr(b) => cut |= keep(&mut stderr, b, limit),
+                Ended(status) => return Ok(Output { status, stdout, stderr, cut }),
+            }
+        }
+    }
+}
+
+// Adds what of `b` leaves `to` within `limit`; whether that is not all.
+fn keep(to: &mut Buf<u8>, b: &[u8], limit: usize) -> Bool with Alloc {
+    let left = limit -| to.len();
+    let kept = if left < b.len() { &b[..left] } else { b };
+    to.extend_from_slice(kept);
+    kept.len() < b.len()
+}
+
+// Whether `entry` is of variable `name`.
+fn is_of(entry: &[u8], name: &[u8]) -> Bool {
+    entry.strip_prefix(name).is_some_and(|rest| rest.starts_with(b"="))
+}
+
+// Adds `s` with its NUL; whether it has none within.
+fn add(to: &mut Buf<u8>, s: &[u8]) -> Bool with Alloc {
+    to.extend_from_slice(s);
+    to.push(0);
+    !s.contains(&0)
+}
+
+fn stream(s: Stdio) -> u8 {
+    match s {
+        Inherit => STREAM_INHERIT,
+        Null => STREAM_NULL,
+        Piped => STREAM_PIPE,
+    }
+}
+
+/// What [`Command::output`] kept of a program.
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: Buf<u8>,
+    pub stderr: Buf<u8>,
+    /// Whether it wrote more to either than was kept.
+    pub cut: Bool,
+}
+
+/// What comes next of a [`Child`].
+pub enum Event {
+    /// Bytes of its output, one at least.
+    Stdout(&[u8]),
+    /// Bytes of its errors, one at least.
+    Stderr(&[u8]),
+    /// It ended.
+    Ended(ExitStatus),
+}
+
+/// A program that runs, or ended. Dropping it kills the program if it still runs, and with
+/// [`Command::own_group`] what it started, and waits for its end; it needs an [`Fs`] in scope, as a
+/// file does.
+///
+/// A program that became another user's (`sudo`) may not be killed: it runs on after its `Child`, which
+/// does not wait for it. This program's end, by `main`, `exit` or a halt, kills those that run; a
+/// signal that kills this program does not, own group or not, and they run on.
+pub struct Child {
+    fd: Fd,
+    // Whether its input was asked to be a pipe.
+    piped: Bool,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
+impl Child {
+    /// What comes next: bytes of its output or of its errors, whichever has some, in the front of
+    /// `b`, or how it ended, once all that it wrote was read. After its end every call answers the
+    /// end. `TimedOut` when nothing has come by `until`, and from `until` on while it runs, whatever
+    /// it wrote, so that one that writes on and on has a deadline too; nothing is lost by that.
+    ///
+    /// `b` has three bytes at least (`InvalidInput`) and gives one of them up, so a pipe is emptied
+    /// in one call by 65537. Only what [`Stdio::Piped`] sends here, and nobody took by
+    /// [`Child::take_stdout`], comes.
+    pub fn next(&self, b: &mut [u8], until: Option<Instant>) -> Result<Event, ErrorKind> with
+        Processes,
+    {
+        let n = kinded_count(child_recv_errno(&self.fd, b, instant(until)), b.len())?;
+        if n > b.len() { return Err(InputOutputError) };
+        match &b[..n] {
+            [1, out @ ..] => Ok(Event::Stdout(out)),
+            [2, err @ ..] => Ok(Event::Stderr(err)),
+            [0, low, high] => {
+                Ok(Ended(ExitStatus::of(u16::from(*low) | u16::from(*high) << 8)))
+            },
+            _ => Err(InputOutputError),
+        }
+    }
+
+    /// Waits for its end: how it ended, or `TimedOut` once the clock is at `until`, the program
+    /// running on. What it writes to a pipe nobody took is read and dropped meanwhile, so it never
+    /// waits for this program while this one waits for it. A pipe to its input that nobody took is
+    /// closed first, as Rust does. One that was taken is still open: drop it first, or a program that
+    /// reads to its end has none.
+    pub fn wait(&self, until: Option<Instant>) -> Result<ExitStatus, ErrorKind> with Fs, Processes {
+        self.end_input();
+        let b = [0u8; 4096];
+        loop { if let Ended(status) = self.next(&mut b, until)? { return Ok(status) } }
+    }
+
+    // Ends its input where that is a pipe that nobody took, and now nobody will.
+    fn end_input(&self) with Fs, Processes {
+        if self.piped {
+            let _ = self.take_stdin();
+        }
+    }
+
+    /// Sends it signal `n` ([`SIGTERM`], [`SIGKILL`]), and to the whole group where it leads one
+    /// ([`Command::own_group`]): `NotFound` once it ended. A signal never reaches another program:
+    /// this one's number is its own until the `Child` is dropped.
+    pub fn signal(&self, n: u8) -> Result<Unit, ErrorKind> with Processes {
+        match kinded(kill_errno(&self.fd, Int::from(n))) {
+            Err(Uncategorized(3)) => Err(NotFound),
+            r => r,
+        }
+    }
+
+    /// The pipe to its input, to write: once, where that is [`Stdio::Piped`]; else `InvalidInput`.
+    /// Dropping it ends the program's input.
+    pub fn take_stdin(&self) -> Result<ChildPipe, ErrorKind> with Processes {
+        Ok(ChildPipe { fd: kinded(child_pipe_errno(&self.fd, 0))? })
+    }
+
+    /// The pipe of its output, to read apart from its errors, by another task say; it comes no more
+    /// by [`Child::next`]. Once, where it is [`Stdio::Piped`]; else `InvalidInput`.
+    pub fn take_stdout(&self) -> Result<ChildPipe, ErrorKind> with Processes {
+        Ok(ChildPipe { fd: kinded(child_pipe_errno(&self.fd, 1))? })
+    }
+
+    /// The pipe of its errors, as [`Child::take_stdout`].
+    pub fn take_stderr(&self) -> Result<ChildPipe, ErrorKind> with Processes {
+        Ok(ChildPipe { fd: kinded(child_pipe_errno(&self.fd, 2))? })
+    }
+
+    /// The descriptor, lent to a device op.
+    pub fn fd(&self) -> &Fd {
+        &self.fd
+    }
+}
+
+/// Asks a program to end, which it may do in its own time or not at all.
+pub const SIGTERM: u8 = 15;
+/// Ends a program at once.
+pub const SIGKILL: u8 = 9;
+
+/// This side's end of a pipe to a child or from one, closed when it is dropped.
+pub struct ChildPipe {
+    fd: Fd,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
+impl ChildPipe {
+    /// Reads into `b`: how many bytes, 0 once every program that had the other end closed it, one
+    /// that the child left behind too; `TimedOut` when none has come by `until`.
+    pub fn read(&self, b: &mut [u8], until: Option<Instant>) -> Result<usize, ErrorKind> with
+        Processes ensures Ok(n) => n <= b.len {
+        let r = child_recv_errno(&self.fd, b, instant(until));
+        kinded_count(r, b.len())
+    }
+
+    /// Writes from `b`: how many bytes, which may be short; `BrokenPipe` once nobody reads it,
+    /// `TimedOut` when there was no room by `until`.
+    pub fn write(&self, b: &[u8], until: Option<Instant>) -> Result<usize, ErrorKind> with
+        Processes ensures Ok(n) => n <= b.len {
+        let r = child_send_errno(&self.fd, b, instant(until));
+        kinded_count(r, b.len())
+    }
+
+    /// Writes all of `b` by `until`; after an error some of it was, how much is not said. A child
+    /// that writes meanwhile and is not read may be waiting for that: give it a large input by
+    /// [`Command::input`].
+    pub fn write_all(&self, b: &[u8], until: Option<Instant>) -> Result<Unit, ErrorKind> with
+        Processes,
+    {
+        // Each round writes one byte at least.
+        let at = 0usize;
+        for _ in 0..b.len() {
+            if at >= b.len() { break };
+            let n = self.write(&b[at..], until)?;
+            if n == 0 { return Err(WriteZero) };
+            at +%= n
+        };
+        Ok(())
+    }
+}
+
+/// A program to run: a file, open. What is opened is what runs, whatever becomes of its name. It is
+/// run and nothing else: nothing here reads it.
+pub struct Program {
+    fd: Fd,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
+impl Program {
+    /// The program that `path` names beneath `dir`, as [`Dir::open`] opens a file, which must be one
+    /// this program may read; whether it may be executed is told as it starts.
+    pub fn open(dir: &Dir, path: &[u8]) -> Result<Program, ErrorKind> with Fs {
+        Ok(Program { fd: dir.open(path)?.into_fd() })
+    }
+}
+
+/// Where programs are looked up by name: the directories that `PATH` named as this program started
+/// ([`search_path`]), or some the caller has ([`SearchPath::of`]). It finds programs to run, and gives
+/// neither the directories nor any other file of them.
+pub struct SearchPath {
+    of: Places,
+} drop with Fs portable {
+    match self.of {
+        Path(fd) => {
+            let _ = close_errno(fd);
+        },
+        Dirs(_) => (),
+    }
+}
+
+enum Places: linear {
+    Path(Fd),
+    Dirs(&[&Dir]),
+}
+
+/// The search path of the process, for `main` to hand to the code that finds programs: `PATH` as it
+/// was when the program started. The first call opens its directories, each once, and they stay open.
+/// An entry that is empty, `.` or any other relative path is left out, and so is one that cannot be
+/// opened; `/proc/self/cwd`, which is an absolute path, is the working directory, as its writer
+/// meant. `TooManyOpenFiles` where the process cannot open them all, and a later call tries again;
+/// `NotPermitted` in a confined program; `Unsupported` on a system that starts no child.
+///
+/// A row with `Sys` can ask for one, and so can one with `Reactor`, which submits
+/// [`std::device::op_search_path`] itself.
+pub fn search_path() -> Result<SearchPath, ErrorKind> with Sys {
+    Ok(SearchPath { of: Places::Path(kinded(sys_run(op_search_path()))?) })
+}
+
+impl SearchPath {
+    /// A search path of the directories `dirs`, in order. A link that leads out of its directory is
+    /// `LeavesDirectory` there, and a program that this one may run and not read `PermissionDenied`:
+    /// a [`Dir`] reaches neither, where the system's own path does.
+    pub fn of(dirs: &[&Dir]) -> SearchPath {
+        SearchPath { of: Dirs(dirs) }
+    }
+
+    /// The program `name` of the first directory that has one, a file this program may execute.
+    /// `NotFound` when none has the name, `PermissionDenied` when what has it is no program, by which
+    /// whoever has the search path learns that there is such a file; `TooManyOpenFiles` where that
+    /// cannot be told for want of a descriptor. A `name`
+    /// with a `/` in it is a path, not a name to look up: `InvalidInput`, as an empty one is.
+    pub fn find(&self, name: &[u8]) -> Result<Program, ErrorKind> with Fs, Processes {
+        let dirs = match &self.of {
+            Path(fd) => return Ok(Program { fd: kinded(find_program_errno(fd, name))? }),
+            Dirs(dirs) => *dirs,
+        };
+        if name is b"" | b"." | b".." || name.contains(&b'/') { return Err(InvalidInput) };
+        let found = NotFound;
+        for d in dirs {
+            let m = match d.metadata(name) {
+                Ok(m) => m,
+                Err(NotFound) => continue,
+                Err(e) if is_shortage(&e) => return Err(e),
+                Err(e) => {
+                    found = e;
+                    continue
+                },
+            };
+            found = PermissionDenied;
+            if m.is_file() && m.permissions().mode() & 0o111 != 0 {
+                match Program::open(*d, name) {
+                    Ok(prog) => return Ok(prog),
+                    Err(e) if is_shortage(&e) => return Err(e),
+                    Err(e) => found = e,
+                }
+            }
+        };
+        Err(found)
+    }
+}
+
+// Whether `e` says that the system or the process is short of something (23 is `ENFILE`), not what a file
+// is.
+fn is_shortage(e: &ErrorKind) -> Bool {
+    *e is TooManyOpenFiles | OutOfMemory | Uncategorized(23)
+}
+
+/// The blocking executor: each op is one system call on the calling thread, which waits in it.
+/// Install it as `with Blocking { … }` where the root's `Sys` is in scope, beside an executor of
+/// [`Fs`], and outside one of tasks: a task that waits for a child then holds a thread meanwhile,
+/// which its deadline ends and a cancel does not.
+pub handler Blocking: shared strict cross for Processes with Sys {
+    tail fn spawn_errno(prog: &Fd, dir: &Fd, spec: &[u8]) {
+        sys_run(op_spawn(prog, dir, spec))
+    }
+    tail fn find_program_errno(path: &Fd, name: &[u8]) {
+        sys_run(op_find_program(path, name))
+    }
+    tail fn child_pipe_errno(child: &Fd, stream: Int) {
+        sys_run(op_child_pipe(child, stream))
+    }
+    tail fn kill_errno(child: &Fd, signal: Int) {
+        sys_run(op_kill(child, signal))
+    }
+    tail fn child_recv_errno(fd: &Fd, b: &mut [u8], until: Int) {
+        sys_run(op_recv(fd, b, until))
+    }
+    tail fn child_send_errno(fd: &Fd, b: &[u8], until: Int) {
+        sys_run(op_send(fd, b, until))
+    }
+}
+
+/// The completion executor: each op is submitted to the root's reactor and the body parks until it
+/// completes. Install it as `with Evented(slots()) { … }` (needs `Reactor`), as
+/// [`std::fs::Evented`], beside an executor of [`Fs`]; the body is its one strand.
+pub handler Evented(s: Slots<Unit, once>): shared strict cross for Processes with Reactor {
+    once fn spawn_errno(prog: &Fd, dir: &Fd, spec: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_spawn(prog, dir, spec))
+    }
+    once fn find_program_errno(path: &Fd, name: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_find_program(path, name))
+    }
+    once fn child_pipe_errno(child: &Fd, stream: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_child_pipe(child, stream))
+    }
+    once fn kill_errno(child: &Fd, signal: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_kill(child, signal))
+    }
+    once fn child_recv_errno(fd: &Fd, b: &mut [u8], until: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_recv(fd, b, until))
+    }
+    once fn child_send_errno(fd: &Fd, b: &[u8], until: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_send(fd, b, until))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else if slot_inflight(self.s) > 0 {
+                let _n = slot_reap(self.s);
+                ()
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}

@@ -38,16 +38,22 @@ const NET: i64 = 1;
 const FILES: i64 = 2;
 
 impl Authority {
-    /// Adds the class `op` needs; an op of neither class (`op_close`, `op_poll`, `op_timeout`,
-    /// `op_park_timeout`, `op_now`, `op_realtime`, `op_getrandom`) adds nothing.
+    /// Adds the class `op` needs; an op of neither class adds nothing: a clock or entropy read, an
+    /// op on a descriptor whatever made it (`op_close`, `op_poll`, `op_recv`, `op_send`: a socket
+    /// is made only by an op that needs the network), and a child's, whose start is refused
+    /// (`EPERM`) in a confined program whatever it holds.
     pub fn add(&mut self, op: DeviceOp) {
         match op {
             DeviceOp::Listen
             | DeviceOp::Connect
             | DeviceOp::Accept
-            | DeviceOp::Recv
-            | DeviceOp::Send
             | DeviceOp::Shutdown
+            | DeviceOp::Bind
+            | DeviceOp::SendTo
+            | DeviceOp::RecvFrom
+            | DeviceOp::SetOption
+            | DeviceOp::GetOption
+            | DeviceOp::Resolve
             | DeviceOp::Sockname => self.net = true,
             DeviceOp::Cwd
             | DeviceOp::Preopen
@@ -63,9 +69,19 @@ impl Authority {
             | DeviceOp::Statat
             | DeviceOp::Fstat
             | DeviceOp::Readlinkat
-            | DeviceOp::Symlinkat => self.files = true,
+            | DeviceOp::Symlinkat
+            | DeviceOp::Linkat
+            | DeviceOp::SetSize
+            | DeviceOp::Lock => self.files = true,
             DeviceOp::Close
             | DeviceOp::Poll
+            | DeviceOp::Recv
+            | DeviceOp::Send
+            | DeviceOp::Spawn
+            | DeviceOp::ChildPipe
+            | DeviceOp::Kill
+            | DeviceOp::SearchPath
+            | DeviceOp::FindProgram
             | DeviceOp::Timeout
             | DeviceOp::ParkTimeout
             | DeviceOp::Now

@@ -7,15 +7,15 @@ fn code[sy: Sys](r: Result<Fd, Int>) -> Int {
     }
 }
 fn main[sy: Sys]() -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)) {
         Ok(l) => {
-            let same = code[sy](sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)));
-            let any = code[sy](sys_run[sy](op_listen(0u32, 8080u16, 4)));
-            let other = code[sy](sys_run[sy](op_listen(0x7f000002u32, 8080u16, 4)));
+            let same = code[sy](sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)));
+            let any = code[sy](sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x00\x00\x00\x00", 4, 0)));
+            let other = code[sy](sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x02", 4, 0)));
             sys_run[sy](op_close(l));
-            let under = match sys_run[sy](op_listen(0u32, 8080u16, 4)) {
+            let under = match sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x00\x00\x00\x00", 4, 0)) {
                 Ok(a) => {
-                    let r = code[sy](sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)));
+                    let r = code[sy](sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)));
                     sys_run[sy](op_close(a));
                     r
                 },

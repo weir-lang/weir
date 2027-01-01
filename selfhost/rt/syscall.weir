@@ -8,10 +8,10 @@
 use rt::flags::{in_par, is_real};
 use std::num::{};
 use rt::block::{block_on, deadlock, give_turn, pump_locked, regain_turn};
-use rt::flight::{fire_timer, is_cancelled, run_blocking, wake_all};
+use rt::flight::{ends, fire_timer, is_cancelled, run_blocking, until_of, wake_all};
 use rt::futex::{Futex};
-use rt::host::{ECANCELED, GETRANDOM, Host, NOW, REALTIME, TIMEOUT, Working};
-use rt::slots::{Answer, DEVICE, Pending, RUN_IN, Ran, RunIn, SLEEP, Sleep, Table};
+use rt::host::{ECANCELED, ETIMEDOUT, GETRANDOM, Host, NOW, REALTIME, RECV, TIMEOUT, Working};
+use rt::slots::{Answer, Pending, RUN_IN, Ran, RunIn, SLEEP, Sleep, Table};
 use rt::slots::{mine, own_asked, own_completion, own_ran, own_run_in, own_sleep, own_val};
 use rt::slots::{table};
 use rt::sys::{At, halt};
@@ -51,25 +51,46 @@ fn cancel_wins(t: At<Table>) -> Bool with Host {
     is_cancelled(t) && toss()
 }
 
-// Waits for its turn where `p` is a sleep. Whether it slept out, and no cancel of `t`, if any, was
-// first.
-fn slept(p: &Pending, t: At<Table>) -> Bool with Working {
-    if p.op != TIMEOUT || p.x <= 0 { return true };
-    let until = sim_deadline(p.x);
+// Waits until op `p` can complete, or until its deadline, a sleep until that alone, which falls due
+// once no thread but those that wait for theirs can run. Whether the deadline ended it; `None` where a
+// cancel of `t`, if any, was first. Where no `par` runs nothing can let the op go on.
+fn waited(p: At<Pending>, t: At<Table>) -> Option<Bool> with Working {
+    let op = p.get();
+    let sleeps = op.op == TIMEOUT && 0 < op.x;
+    if !sleeps && sim_enabled(p.0) { return Some(false) };
+    let until = if sleeps { sim_deadline(op.x) } else { until_of(op) };
+    // One that had passed as the op was tried.
+    if !sleeps && until <= sim_clock() { return Some(true) };
     let due = true;
+    let z = own_sleep();
+    *z.get() = Sleep { p: if sleeps { 0 } else { p.0 }, until, table: t, due: false };
     if *in_par() != 0 {
-        let z = own_sleep();
-        *z.get() = Sleep { until, table: t, due: false };
         block_on(SLEEP, z.0, 0);
         due = z.get().due;
         // A timer that its deadline kept back may complete now.
         wake_all()
     } else {
-        while fire_timer(until) {}
+        if !sleeps && ends(z.get()) == i64::MAX { deadlock() };
+        while fire_timer(ends(z.get())) {}
     };
-    if due && !t.is_none() && cancel_wins(t) { return false };
-    if due { sim_clock_to(until) };
-    due
+    let goes_on = !sleeps && sim_enabled(p.0);
+    if !goes_on && !due || !t.is_none() && cancel_wins(t) { return None };
+    if !goes_on {
+        sim_clock_to(ends(z.get()));
+        // The child it waits for may have done something there.
+        goes_on = !sleeps && sim_enabled(p.0)
+    };
+    Some(!goes_on)
+}
+
+// Runs `p` once it can go on; `None` where a cancel of `t`, if any, was first.
+fn simulated(p: At<Pending>, t: At<Table>) -> Option<Answer> with Working {
+    let late = waited(p, t)?;
+    if late && p.get().op != TIMEOUT {
+        wake_all();
+        return Some(result(false, ETIMEDOUT))
+    };
+    Some(simulate(p))
 }
 
 // ── `sys_run` ──
@@ -95,14 +116,9 @@ export "C" fn weir_rt_sys_run(
     let p = asked(Pending { op, a, b, len, b2, len2, x, y, seen: 0 });
     if is_real() { return give(out, run_real(p.get())) };
     enter();
-    if !sim_enabled(p.0) {
-        if *in_par() == 0 { deadlock() };
-        block_on(DEVICE, p.0, 0)
-    };
-    let _ = slept(p.get(), At(0));
-    let r = simulate(p);
+    let r = simulated(p, At(0));
     leave();
-    give(out, r)
+    if let Some(r) = r { give(out, r) }
 }
 
 fn read_clock(op: i64) -> i64 with Futex, Host {
@@ -182,7 +198,7 @@ fn submit_here(p: &Pending) -> (usize, At<Ran>) with Working {
 
 // ── `sys_try` ──
 
-// One attempt that never waits: whether the op completed.
+// One attempt that never waits, whatever its deadline: whether the op completed.
 export "C" fn weir_rt_sys_try(
     op: i64,
     a: usize,
@@ -194,6 +210,8 @@ export "C" fn weir_rt_sys_try(
     y: i64,
     out: usize,
 ) -> Bool with Alloc, Futex, Host {
+    // A child's receive reads its deadline, which one attempt does not have.
+    let x = if op == RECV { i64::MAX } else { x };
     let p = asked(Pending { op, a, b, len, b2, len2, x, y, seen: 0 });
     if is_real() {
         let val = own_val();
@@ -240,21 +258,9 @@ export "C" fn weir_rt_sys_run_in(
 
 fn simulated_until(p: At<Pending>, t: At<Table>) -> Option<Answer> with Working {
     enter();
-    let runs = !is_cancelled(t);
-    if runs && !sim_enabled(p.0) {
-        if *in_par() == 0 { deadlock() };
-        wait_run(RunIn { p: p.0, ran: At(0), table: t });
-        runs = sim_enabled(p.0) && !cancel_wins(t)
-    };
-    let r = if runs && slept(p.get(), t) { Some(simulate(p)) } else { None };
+    let r = if is_cancelled(t) { None } else { simulated(p, t) };
     leave();
     r
-}
-
-fn wait_run(w: RunIn) with Working {
-    let at = own_run_in();
-    *at.get() = w;
-    block_on(RUN_IN, at.0, 0)
 }
 
 fn real_until(p: At<Pending>, t: At<Table>) -> Option<Answer> with Working {
@@ -303,7 +309,9 @@ fn until_seated(p: At<Pending>, t: At<Table>, by: i32) -> Option<(Bool, i64)> wi
     enter();
     let r = if sit() == 0 {
         let (key, ran) = submit_here(p.get());
-        wait_run(RunIn { p: p.0, ran, table: t });
+        let at = own_run_in();
+        *at.get() = RunIn { ran, table: t };
+        block_on(RUN_IN, at.0, 0);
         let ran = ran.get();
         let asks = !ran.done;
         if asks {

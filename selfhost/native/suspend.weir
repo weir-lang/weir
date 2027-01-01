@@ -22,11 +22,11 @@ use native::task::{over};
 use native::value::{arg, store, unit, room_for};
 use native::with::{caught, clause_of, ended_by, enter, laid_from, run_finally};
 use native::pool::{begin_unit, hand_cells, moved, take_cells};
-use native::slots::{completed, holds, holds_table, ran_in, running, task_of};
+use native::slots::{completed, holds, holds_table, ran_in, running, shields, task_of};
 use native::mir::{Build, Case, Code, Delim, Label, Lowering, Mir, Rep, Rt, Slot, Test, Val};
 use native::mir::{FunId, Inst as Do};
 use native::mir::{LINK, ASK, EXIT, VALUE, HEADER, ASKED, SHIELDED, ANSWER};
-use native::mir::{RESUME, CANCEL, ask_of, is_ask, load, past, select, test};
+use native::mir::{COVERED, RESUME, CANCEL, ask_of, is_ask, load, past, select, test};
 use refuse::{Refuse, Refusing};
 use ast::{suspends};
 
@@ -43,7 +43,7 @@ pub fn answer_of(cx: &Cx, h: HandlerAt) -> TyId with Panic, Refuse {
 
 // Where an ask holds the value of type `t` it is resumed with.
 fn answer_at(cx: &mut Cx, idx: &Index, t: TyId) -> u64 with Refusing {
-    ANSWER.next_multiple_of(cx.layout(idx, t).align)
+    ANSWER.align_up(cx.layout(idx, t).align)
 }
 
 // Where an ask of op `n` of `h`, answered with a `ret`, holds its arguments, and its extent and
@@ -508,6 +508,7 @@ fn asked_of(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val) with Lowering {
     switch(Rep::I64, load(Rep::I64, past(a, ASKED), 8), &cases[..], none);
     put(Do::Label(none));
     put(Do::Unreachable);
+    let covered = shields(idx);
     for c in &cases, x in &asks {
         put(Do::Label(c.to));
         let n = x.n;
@@ -545,7 +546,14 @@ fn asked_of(cx: &mut Cx, idx: &Index, d: Driver, k: Val, a: Val) with Lowering {
         let i = Inst { what: What::Clause(d.h, n), env: ROOT, caps: NO_CAPS, fns: x.fns };
         let f = cx.insts.want(i);
         if let (Clause, Some(c)) = (d.by, d.decl.frames) { mark(cx, cx.cap(c)) };
+        // Until the clause drives `k` on, what it waits for is waited for by what `k` is of: under its
+        // `shield`, if one covers that.
+        if covered {
+            put(Do::Store(Rep::I8, load(Rep::I8, past(a, SHIELDED), 1), past(d.next, COVERED), 1));
+            covers(d.next)
+        };
         let o = invoke(cx, idx, f, &args[..], d.ty, To::Value);
+        if covered { covers(Val::Null) };
         moved_on(cx, idx, d);
         let (on, ends) = (label(), label());
         let to = load(Rep::Ptr, d.next, 8);
@@ -618,17 +626,29 @@ fn go_on(
     }
 }
 
+// The clause here drives continuation `k` on and then does more: where `k` is the one it answers, what
+// it waits for from now on is its own.
+fn uncovered(cx: &Cx, idx: &Index, k: VarId, then: Then) with Code {
+    if let (Some(next), Some(own)) = (cx.here.next, cx.here.answers)
+        && own == k
+        && !(then is Ends)
+    {
+        if shields(idx) { put(Do::Store(Rep::I8, Val::Bits(0), past(next, COVERED), 1)) }
+    }
+}
+
 // `resume k(v)`.
-pub fn resume_with(cx: &mut Cx, idx: &Index, k: VarId, v: ExprId, then: Then, to: To) -> Out with
+pub fn resume_with(cx: &mut Cx, idx: &Index, id: VarId, v: ExprId, then: Then, to: To) -> Out with
     Lowering,
 {
     let what = "`resume` of a continuation a non-suspending handler holds";
     let Some((h, word)) = driver(cx, idx, what) else { return DEAD };
-    let l = cx.local(k);
+    let l = cx.local(id);
     let Ty::Cont(t) = cx.types.get(l.ty) else { Panic.panic("a `resume` of no continuation") };
     let o = expr(cx, idx, v, Some(t), To::Value);
     if o.ty == NEVER || !live() { return DEAD };
     let k = load(Rep::Ptr, l.at, 8);
+    uncovered(cx, idx, id, then);
     if t != UNIT {
         let at = past(load(Rep::Ptr, past(k, ASK), 8), answer_at(cx, idx, t));
         store(cx, idx, t, o.val, at)
@@ -639,10 +659,11 @@ pub fn resume_with(cx: &mut Cx, idx: &Index, k: VarId, v: ExprId, then: Then, to
 }
 
 // `cancel k`.
-pub fn cancel_it(cx: &mut Cx, idx: &Index, k: VarId, then: Then, to: To) -> Out with Lowering {
+pub fn cancel_it(cx: &mut Cx, idx: &Index, id: VarId, then: Then, to: To) -> Out with Lowering {
     let what = "`cancel` of a continuation a non-suspending handler holds";
     let Some((h, word)) = driver(cx, idx, what) else { return DEAD };
-    let k = load(Rep::Ptr, cx.local(k).at, 8);
+    let k = load(Rep::Ptr, cx.local(id).at, 8);
+    uncovered(cx, idx, id, then);
     if holds_table(cx, idx, h) {
         let (held, on) = (label(), label());
         put(Do::Branch(holds(k), held, on));
