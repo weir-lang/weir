@@ -1,0 +1,74 @@
+# Two files a package apart: what an impl's own provided method does is held to the committed
+# entry of the trait's, which is what every caller of it reads (R-Override clause 5). One that
+# never ends and one that calls itself through the trait are refused where the entry says neither.
+-- file sizes/lib.weir
+// Things of a size.
+pub trait Size {
+    fn size(&self) -> Int;
+    fn zero(&self) -> Int { 0 }
+    fn twice(&self) -> Int { self.size() *% 2 }
+}
+-- file sizes/weir.pkg
+package sizes
+-- run cd sizes; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- file shop/main.weir
+use sizes::lib::{Size};
+
+struct Case {
+    n: Int,
+}
+
+impl Size for Case {
+    fn size(&self) -> Int { self.n }
+    fn twice(&self) -> Int { self.n +% self.n +% 1 }
+}
+
+fn main() -> Int {
+    (Case { n: 3 }).twice()
+}
+-- file shop/weir.pkg
+package shop
+dep sizes path ../sizes
+-- run cd shop; weir interface --bless main.weir
+-- out
+wrote main.iface
+-- run cd shop; weir run main.weir
+-- out
+outcome: value 7
+trace: 
+-- file shop/ends.weir
+use sizes::lib::{Size};
+
+struct Slow {
+    n: Int,
+}
+
+impl Size for Slow {
+    fn size(&self) -> Int { self.n }
+    fn zero(&self) -> Int {
+        let n = self.n;
+        while n > 0 { n -%= 1 };
+        n
+    }
+}
+
+struct Round {
+    n: Int,
+}
+
+impl Size for Round {
+    fn size(&self) -> Int { self.n }
+    fn zero(&self) -> Int { self.zero() }
+}
+
+fn main() -> Int {
+    (Slow { n: 3 }).zero() +% (Round { n: 1 }).twice()
+}
+-- run cd shop; weir check --format short ends.weir
+-- exit 1
+-- err
+ends.weir:9:27: error[R-Override]: `Slow::zero` does more than `Size::zero`, which it runs for, tells its callers: `may diverge`; they read its committed entry, which its author may widen
+ends.weir:22:27: error[R-Override]: `Round::zero` does more than `Size::zero`, which it runs for, tells its callers: `scheduling point: Size not quiet`, `may diverge`; they read its committed entry, which its author may widen
+ends.weir:1:1: error[R-Interface]: 2 differences from committed `.iface` files in 2 modules, the first here: each is reported once no other error is

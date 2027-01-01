@@ -688,11 +688,16 @@ impl BodyLowerer<'_> {
         if !unwritten {
             return false;
         }
+        !self.trait_in_scope(tr, base_ty, span)
+    }
+
+    /// Whether a capability in scope serves `tr`, a trait of no arguments, at `Self = base_ty`.
+    pub(super) fn trait_in_scope(&mut self, tr: &str, base_ty: &ITy, span: Span) -> bool {
         let snap = self.infer.snapshot();
         let want = self.env.decls.effect_iargs(tr, vec![base_ty.clone()]);
         let in_scope = self.cap_in_scope(tr, &want, span);
         self.infer.rollback_to(snap);
-        !in_scope
+        in_scope
     }
 
     /// Of the traits that resolve for a call in `file`, the ones `file` declares or imports, if

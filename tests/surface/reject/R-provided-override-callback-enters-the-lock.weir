@@ -1,0 +1,40 @@
+// surface-only R-provided-override-callback-enters-the-lock ❌ R-NoReentry: a caller's closure locks where the trait's method runs it under a lock: which lock an impl's own takes is not told, so it may be that one
+//~ ERROR R-NoReentry @33
+//~ ERROR R-Spawn @33
+trait Each {
+    fn cell(&self) -> &Mutex<Int>;
+    fn set(&self, n: Int) with Lock;
+    fn each(&self, k: fn(&Int)) with Lock {
+        self.cell().with_lock(|p| { k(&*p); })
+    }
+}
+
+struct Two {
+    a: Mutex<Int>,
+    b: Mutex<Int>,
+}
+
+impl Each for Two {
+    fn cell(&self) -> &Mutex<Int> {
+        &self.a
+    }
+    fn set(&self, n: Int) with Lock {
+        self.b.with_lock(|p| { *p = n; })
+    }
+    fn each(&self, k: fn(&Int)) with Lock {
+        self.b.with_lock(|p| { k(&*p); })
+    }
+}
+
+// `each` of `Two` holds `b`, which `set` waits for.
+fn twice<T: Each>(x: &T) with
+    Lock,
+{
+    x.each(|v| { x.set(*v); })
+}
+
+fn main() -> Int with Lock {
+    let s = Two { a: mutex(7), b: mutex(8) };
+    twice(&s);
+    s.a.with_lock(|p| *p)
+}

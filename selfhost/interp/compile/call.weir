@@ -13,7 +13,8 @@ use check::sig;
 use check::types::{ERROR, Region, Ty, TyId, U8};
 use elab::name;
 use elab::name::{Name};
-use interp::code::{Builtin, Invoke, Op, OwnerCap, Perform, ProcId, RESULT, Reg, What};
+use interp::code::{Builtin, Invoke, Op, OwnerCap, Pc, Perform, ProcId, RESULT, Reg, What};
+use interp::compile::canon::{overridden};
 use interp::compile::cx::{Bind, Cx, FnKey, Job, count};
 use interp::compile::device;
 use interp::compile::expr::{expr, fit, known, operand, operands, parts};
@@ -57,8 +58,26 @@ pub fn call(cc: &mut Cx, c: &ast::Call, want: Option<TyId>, to: Reg) -> TyId wit
             let from = caps(cc, &c.caps);
             let (wants, ret) = signature(cc, f, args);
             operands(cc, &c.args, &wants);
+            let goes = |p: ProcId| if c.framed {
+                Op::Framed(p, to, from)
+            } else {
+                Op::Call(p, to, from)
+            };
+            let over = None;
+            if let Some(o) = overridden(cc, f, args) {
+                let own = o.cap.map(|(i, h)| cc.emit(Op::Unserved(from.after(i), h, Pc(0))));
+                let p = instance(cc, o.by, o.args);
+                cc.emit(goes(p));
+                let Some(own) = own else {
+                    cc.free(from);
+                    return ret
+                };
+                over = Some(cc.emit(Op::Jump(Pc(0))));
+                cc.land(own)
+            };
             identity::given(cc, &c.targs, args);
-            cc.emit(if c.framed { Op::Framed(p, to, from) } else { Op::Call(p, to, from) });
+            cc.emit(goes(p));
+            if let Some(over) = over { cc.land(over) };
             cc.free(from);
             ret
         },

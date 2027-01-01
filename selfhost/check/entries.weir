@@ -49,6 +49,7 @@ use check::limits;
 use check::limits::{ALL, bit};
 use check::migrate::{Cause, Cut, Cuts, Mover};
 use check::moves::{Hold};
+use check::over::{Runs};
 use check::nature::{Nature};
 use check::pool::{destroyed};
 use check::portable;
@@ -124,6 +125,9 @@ pub effect Entries {
     // A canonical handler of trait `of` is `by`, whether or not its clauses need not end; `at` as of an
     // entry.
     fn canonical(of: &[u8], by: &[u8], unending: Bool, at: u32);
+    // A function that a `canon` of the program names runs for a `pub` one of it, which it is to be held to
+    // the committed entry of.
+    fn runs_for(r: &Runs);
     // Part of the entry of `name` that is not found.
     fallible fn lacking(what: Str, name: &[u8]);
 }
@@ -221,6 +225,7 @@ handler Kept(to: &mut Buf<Entry>, residuals: Bool) for Entries with Alloc {
     fallible fn asks_types(_to) {}
     fallible fn typed(_at, _ty, _calls) {}
     fn canonical(_of, _by, _unending, _at) {}
+    fn runs_for(_r) {}
     fallible fn lacking(what, name) {
         self.to.push(Entry::Lacking(what, Buf::from_slice(name)))
     }
@@ -1146,8 +1151,12 @@ fn paused(cx: &Cx, f: &Follow, u: usize, caps: Span<decl::CapParam>) -> Buf<(u32
 
 // What the code of `b` does.
 fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
-    if by.f.diverges_at(b.u) { out.extend_from_str("may diverge\n") };
-    ambient(cx, by, &[b.u], out);
+    // Its callers run what is in its place too.
+    let units: Buf<usize> = Buf::new();
+    units.push(b.u);
+    if let Some((g, _)) = b.of { units.extend_from_slice(by.f.others(g)) };
+    if units.iter().any(|u| by.f.diverges_at(*u)) { out.extend_from_str("may diverge\n") };
+    ambient(cx, by, &units, out);
     let sum = &by.s.units[b.u];
     let asks = &sum.aborts;
     for &(of, op) in asks, i in 0.. {

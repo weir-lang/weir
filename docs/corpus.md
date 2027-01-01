@@ -16631,6 +16631,48 @@ A trait effect's `canon` table names the one handler serving it at a type, and `
 
 **R-lend-bytes-clause-item-two-loans** ❌ R-Spawn: A-lend-bytes-clause-item with the item pulled from `__self.inner` or `__self.spare` by turns, so the view holds two loans, neither taken through the other: it lends no one place, and reaches the regions of all of `*__self`, `type F` included (R-Loan clause 20, R-Spawn clause 15; decision 5360; a precision limit this case pins, formerly R-Loan too)
 
+**R-override-answers-a-borrow** ❌ R-Override: a function that answers its trait's `Self` may, at a type that holds a borrow, answer one of another argument
+
+**A-override-answers-self** ✅ R-Override: a function answers its trait's `Self` at a type that holds a borrow in a value of the declaration's parameter alone
+
+**R-override-bounds-more** ❌ R-Override: a function that runs for another asks `copy` of a parameter that the declaration serves at any type
+
+**R-override-calls-itself** ❌ R-Residual × R-NoAmbient: a function that runs for another calls it at its own type, which runs it again, so the other may diverge
+
+**A-override-cells-in-tasks** ✅ R-Override: a function counts in an `Atomic` and under a `Mutex` of the type it runs at, through a shared borrow, in two tasks at once
+
+**A-override-copies-where-it-may** ✅ R-Override: a function that runs for one bounded `copy`, at a struct that is `copy` where its argument is, asks what the declaration does
+
+**R-override-destroys-what-writes** ❌ R-Override: a function that runs for another destroys what the other hands back, whose glue writes the storage of a region
+
+**R-override-fixed-region** ❌ R-Override: a function that runs for another fixes the region of `Self`, where a caller's is any
+
+**A-override-generic-impl** ✅ R-Override: a function that runs for another is generic in the declaration's parameters and in the regions of `Self`, and asks for the parameters' traits by `canon` bounds
+
+**R-override-keeps-a-capability-s-borrow** ❌ R-Override: a function that runs at a type that holds a borrow stores in it what an op of another capability lends
+
+**R-override-knows-what-no-op-meets** ❌ R-Override: a function that runs for one bounded by a trait knows an argument of the trait's that none of its ops takes, and lends out of it
+
+**R-override-less-ensures** ❌ R-Override: a function that runs for another does not ensure what the other tells its callers
+
+**R-override-more-requires** ❌ R-Override: a function that runs for another requires what the other does not ask of a caller
+
+**R-override-of-no-trait** ❌ R-Override: a declaration names, for a function generic in no canonical trait, one to run for it
+
+**R-override-other-origin** ❌ R-Override: a function that runs for another hands out a borrow of another argument than the other declares
+
+**A-override-runs-everywhere** ✅ R-Override: what a `canon` declaration's braces name runs in a direct call, through a generic caller, from another function of the trait's and at a nested type; a type with none runs the trait's
+
+**R-override-stores-a-borrow** ❌ R-Override: a type that holds a borrow may keep in itself another argument's, which the declaration of what it runs for does not say
+
+**R-override-stores-in-a-cell** ❌ R-Override: a type whose mutex holds a borrow may keep in it another argument's, through a shared borrow, which no interface says
+
+**R-override-wider-row** ❌ R-Override: a function that runs for another takes a capability it does not: a caller supplies what the other declares
+
+**A-override-writes-an-enum** ✅ R-Override: a function that writes the whole of what an `&mut` points to runs for one that says it writes everything there, at a type whose shape that changes
+
+**R-override-writes-more** ❌ R-Override: a function that runs for another writes through a parameter the other's interface says is only read
+
 **R-reflect-abstract-not-copy** ❌ W-Move, R-Forget
 
 **A-reflect-field-binder-drops** ✅ W-FieldLoop, R-TypeBound: R-reflect-field-binder-shadows-tparam-assign's loop without the assignment and with the binder named `g`, shadowing nothing

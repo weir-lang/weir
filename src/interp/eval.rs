@@ -743,6 +743,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Callee::Fn(f) => {
                 let targs = self.inst_targs(callee, &f.tparams, targs, &env)?;
                 let ids = self.cap_args(&env, caps)?;
+                let canon = |i: usize, h: &str| matches!(self.insts[ids[i]].kind, InstKind::User { decl, .. } if decl.name == h);
+                let (f, targs) = (self.idx.overridden_by(f, &targs, canon)).unwrap_or((f, targs));
                 self.args(
                     e,
                     Operands::Exprs(args),

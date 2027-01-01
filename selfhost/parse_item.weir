@@ -4,6 +4,7 @@ use std::map::{HashMap};
 use std::string::{String, joined};
 use ast::{Program, Item, Use, UseItem, Destr, Abi, Block, StructDecl, DropDecl, EnumDecl};
 use ast::{VariantDecl, HandlerDecl, HandlerAttrs, Clause, EffectDecl, OpDecl, CanonDecl, LimitItem};
+use ast::{Override};
 use ast::{BoundExpr};
 use ast::{FnDecl, ExternDecl, ConstDecl, Require, last_fn, Recv, Policy, Dispatch, Foreign};
 use ast::{ExternLink, InlineHint, Evaluable, Store, Ty};
@@ -725,7 +726,7 @@ fn find_earlier(earlier: &Buf<Earlier>, name: &String) -> Option<Bool> {
     earlier.iter().find(|e| e.name == *name).map(|e| e.generic)
 }
 
-// `<σ̄> E<τ̄> = H<ā>;` after `canon`.
+// `<σ̄> E<τ̄> = H<ā> { f = g, … };` after `canon`.
 fn canon_decl(p: &mut Parser) -> CanonDecl with Reading {
     let line = p.last_place();
     let tparams = type_params(p, false);
@@ -736,6 +737,17 @@ fn canon_decl(p: &mut Parser) -> CanonDecl with Reading {
     let handler_line = p.place();
     let handler = p.ident();
     let (targs, targs_line) = placed_type_args(p);
+    let overrides: Buf<Override> = Buf::new();
+    if p.eat_sym(Sym::LBrace) {
+        while !p.is_sym(Sym::RBrace) {
+            let line = p.place();
+            let provided = p.ident();
+            p.expect_sym(Sym::Assign);
+            overrides.push(Override { provided, by: p.ident(), line });
+            if !p.eat_sym(Sym::Comma) { break }
+        };
+        p.expect_sym(Sym::RBrace)
+    };
     p.expect_sym(Sym::Semi);
     CanonDecl {
         tparams,
@@ -743,6 +755,7 @@ fn canon_decl(p: &mut Parser) -> CanonDecl with Reading {
         effect_args,
         handler,
         targs,
+        overrides,
         line,
         effect_line,
         handler_line,
