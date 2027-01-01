@@ -6216,7 +6216,10 @@ impl<'p> Checker<'p> {
                             _ => ao.clone(),
                         };
                         // Of several it may be, they lie where one of their type can.
-                        if let Some((_, Ty::Slice(t), _)) = ret_sub.declared_borrow() {
+                        let several = of.iter().filter(|x| ctx.stood_ty(**x).is_some()).nth(1);
+                        if several.is_some()
+                            && let Some((_, Ty::Slice(t), _)) = ret_sub.declared_borrow()
+                        {
                             let stores =
                                 |x: &usize| (ctx.stood_ty(*x)).map(|s| self.idx.may_store(s, t));
                             if of.iter().any(|x| stores(x) == Some(true)) {
