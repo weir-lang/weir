@@ -93,6 +93,7 @@ quick *pats:
         scripts/rule30_test.sh
         scripts/perf_counted_test.sh
         scripts/bootstrap_test.sh
+        scripts/selfhost_tool_test.sh
         scripts/landed_test.sh
         # A format error refuses the branch's `just land`; the branch sees it here first.
         cargo fmt --check
@@ -187,6 +188,7 @@ check:
     scripts/rule30_test.sh
     scripts/perf_counted_test.sh
     scripts/bootstrap_test.sh
+    scripts/selfhost_tool_test.sh
     scripts/landed_test.sh
     just rule19-test
     just playground-test
@@ -387,7 +389,16 @@ land branch: _host-room
     # landing tree plans with the old one's; the binaries' share is planned before they are built.
     costs=$common/weir-land-costs
     costs_read "$costs"
-    suites_cost() { local k; tcost=0; for k in "${!cost[@]}"; do [ "${k#t:}" = "$k" ] || [ -n "${kept[$k]:-}" ] || tcost=$((tcost + cost[$k])); done; }
+    # What tests/native.rs runs whole for (`RUNS_ON`).
+    ! changed src/native src/layout.rs 'src/interp*' 'src/prelude*' std || whole t:native
+    suites_cost() {
+        local k; tcost=0
+        for k in "${!cost[@]}"; do
+            case $k in *+) continue ;; t:selfhost*) [ -n "$selfhost" ] || continue ;; t:*) ;; *) continue ;; esac
+            case $later in *" ${k#t:} "*) continue ;; esac
+            [ -n "${kept[$k]:-}" ] || tcost=$((tcost + ${cost[$k]:-0}))
+        done
+    }
     suites_cost
 
     # `start <id> <cpus>`: step <id>, or test binary `t:<name>`, in the landing tree on those cpus,
@@ -642,6 +653,7 @@ _deep-steps logs base seed jobs="" *flags:
     step "gen 100000 6600" just gen 100000 6600
     step "mutate 300 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate 300)" env WEIR_MUT_SEED=$seed just mutate 300
     step "mutate-carriers 300 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate-carriers)" env WEIR_MUT_SEED=$seed just mutate-carriers 300
+    step "broken-loans" just broken-loans --seed "$((seed % 1000000007))"
     step "self-fuzz 300" just self-fuzz 300 --first $((seed % 1000000007 * 4096))
     step "fuzz-smoke" just fuzz-smoke
     step "playground-smoke" just playground-smoke
@@ -883,6 +895,17 @@ self-fuzz secs="3600" *flags:
     mkdir -p target/self-fuzz
     WEIR_BACKEND=own $weir build --unchecked -O selfhost/fuzz.weir -o target/self-fuzz/fuzz
     exec target/self-fuzz/fuzz --surface --carry --seconds {{secs}} {{flags}}
+
+# A read of a borrow that a write ended, put into every function of std/ and selfhost/: both checkers tell
+# each, or the function is one they do not judge. `flags` are scripts/broken_loans.py's: `--files` for some,
+# `--alone <n>` for how many of a file are asked one at a time too.
+broken-loans *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    weir=target/selfhost/weir
+    if [ ! -x $weir ] || [ -n "$(find selfhost std -name '*.weir' -newer $weir -print -quit)" ]; then just bootstrap; fi
+    cargo build -q --release
+    exec python3 scripts/broken_loans.py target/release/weir $weir {{flags}}
 
 # The commit gate's fixed mutant set: mutants 0..n of `seed` in release, about 2 min here. Mutant
 # `i` depends only on (seed, i), so every run judges the same mutants whatever the machine's

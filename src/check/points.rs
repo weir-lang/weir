@@ -3,7 +3,7 @@
 //! so it is walk code; the judgements it applies are `edges`'.
 
 use super::*;
-use edges::{Borrower, Entrant, TokenHold, Unwound};
+use edges::{Borrower, By, Entrant, TokenHold, Unwound};
 
 impl<'p> Checker<'p> {
     /// R-Edge(A) at one program point, for the abort edges that point itself takes. Each abort
@@ -483,7 +483,7 @@ impl<'p> Checker<'p> {
                 }
                 let ty = ctx.locals[id].ty();
                 if let Some(dep) =
-                    self.lost_dep(ctx, &state, (ty, true), state.origins(id), Some(id))
+                    self.lost_dep(ctx, &state, (ty, By::Use), state.origins(id), Some(id))
                 {
                     return Err(Unwound::Dep(id, dep));
                 }
@@ -573,7 +573,7 @@ impl<'p> Checker<'p> {
             .collect();
         let mut gone = Vec::with_capacity(released.len());
         for id in released.into_iter().rev() {
-            let held = (ctx.locals[id].ty(), true);
+            let held = (ctx.locals[id].ty(), By::Use);
             if let Some(dep) = self.lost_dep(ctx, state, held, state.origins(id), Some(id)) {
                 return Err(Unwound::Release(id, dep));
             }

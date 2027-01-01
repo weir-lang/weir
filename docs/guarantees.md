@@ -43,7 +43,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.24 | `noalias` | 86 | 17 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 77 | 9 | no | none |
 
-Corpus: 8371 cases, 5327 of them reject cases; 3604 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1760 cases, 1171 of them reject cases, 846 with an `UNCHECKED violation` line; 354 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 8371 cases, 5327 of them reject cases; 3604 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1760 cases, 1171 of them reject cases, 846 with an `UNCHECKED violation` line; 355 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 

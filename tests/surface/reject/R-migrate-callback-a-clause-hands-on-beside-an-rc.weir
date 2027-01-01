@@ -1,0 +1,52 @@
+// surface-only R-migrate-callback-a-clause-hands-on-beside-an-rc ❌ R-Migrate: a clause hands its callback to an op whose clause holds an `Rc` while it runs it, and the callback moves the task (decision 17842)
+//~ ERROR R-NoReentry @39
+//~ ERROR R-Migrate @48
+//~ UNCHECKED violation migration
+use std::sched::{migrate};
+
+effect Ys {
+    linear fn ys();
+}
+
+handler Hop: shared strict for Ys {
+    linear fn ys() cont k {
+        migrate();
+        resume k(())
+    }
+}
+
+effect Run {
+    linear fn run(f: fn() -> Int within edges {S}) -> Int;
+}
+
+// It holds an `Rc` while `f` runs.
+handler Holds: shared for Run with Alloc {
+    linear fn run(f) cont k {
+        let r = rc(1);
+        let n = f();
+        let m = *r;
+        destroy r;
+        resume k(n +% m)
+    }
+}
+
+effect Again {
+    linear fn again(g: fn() -> Int within edges {S}) -> Int;
+}
+
+handler Hands: shared for Again with Run shared {
+    linear fn again(g) cont k {
+        let n = run(g);
+        resume k(n)
+    }
+}
+
+fn main() -> Int with Alloc {
+    with Hop;
+    with Holds;
+    with Hands;
+    again(|| {
+        ys();
+        1
+    })
+}

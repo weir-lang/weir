@@ -13937,7 +13937,7 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 
 **R-shape-canon-other-param-borrow** ❌ R-Escape: R-ShapeStable clause 12, R-shape-canon-other-param with `T` not `owned` and instantiated at a struct holding a borrow: `T` is open by its own bound, so the result stays tied
 
-**R-shape-canon-other-param-in-unit** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, `K: canon(KRef2<U>)` lending its `&U` argument opens `U`, so `next`'s write of `it.at: Option<U>` may move what an `&T` item borrows inside a `U`; the cost of decision 13050's rule, noted at the loss naming `K`'s bound
+**R-shape-canon-other-param-in-unit** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, `K: canon(KRef2<U>)` lending its `&U` argument opens `U`, so `next`'s write of `it.at: Option<U>` may move what an `&T` item borrows inside a `U`, the list's cell keeping its `&` from freezing it (clause 4); the cost of decision 13050's rule, noted at the loss naming `K`'s bound
 
 **R-shape-canon-other-param-loop** ❌ R-Escape: R-ShapeStable clause 12, R-shape-canon-other-param with the pushes in a `loop`: the tie the call took before the loop holds through its passes, and its note with it
 
@@ -13977,11 +13977,11 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 
 **A-shape-generic-cursor-receiver** ✅ R-ShapeStable clause 12: a cursor holding an `&mut List<T>`, returned by a method generic over a closed `T: owned`, depends on no shape of the list, so a push through it keeps it
 
-**R-shape-generic-iter-not-owned** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, a type parameter not `owned` is not closed in the code that names it, so an iterator's position write still retires the item it borrowed behind its `&List<T>` field
+**R-shape-generic-iter-not-owned** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, a type parameter not `owned` is not closed in the code that names it, so an iterator's position write still retires the item it borrowed behind its `&List<T>` field, which a cell in the list keeps from being frozen (clause 4)
 
 **A-shape-generic-iter-position-write** ✅ R-ShapeStable clause 12: an iterator generic over a closed `T: owned` writes its own `Option` position while its item borrows an element behind its `&List<T>` field
 
-**R-shape-generic-open-phantom** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, a type parameter not closed may be any type even where no field stores it, so a `Tag<U>` may be a `Tag<T>` or a `Tag<Int>`
+**R-shape-generic-open-phantom** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, a type parameter not closed may be any type even where no field stores it, so a `Tag<U>` may be a `Tag<T>` or a `Tag<Int>`; the list's cell keeps its `&` from freezing it (clause 4)
 
 **A-shape-generic-two-closed-params** ✅ R-ShapeStable clause 12: two closed type parameters are two types, so a function writing its `Option<U>` position keeps its item `&T`
 

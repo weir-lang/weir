@@ -1845,6 +1845,18 @@ impl<'p> Index<'p> {
         !self.expansive.is_empty()
             || self.meets_shape(result, self.parts_of(storage, &[], true), &[])
     }
+    /// Whether a shared borrow of a `t` freezes every shape there (R-ShapeStable clause 6): it
+    /// holds no cell and no handle on the way to them. A type parameter is a part of its own,
+    /// since nothing borrows past a lock that one of its values holds.
+    pub(in crate::check) fn freezes(&self, t: &Ty) -> bool {
+        let mut params = Vec::new();
+        super::tywalk::ty_params(t, &mut params);
+        let closed: Vec<&str> = params.iter().map(|p| p.as_ref()).collect();
+        (self.parts_of(t, &closed, false)).is_some_and(|ps| {
+            !ps.iter()
+                .any(|(t, _)| matches!(t, Ty::Mutex(_) | Ty::Atomic(_)))
+        })
+    }
     /// `may_borrow_into_shape`, walked.
     fn borrows_into_shape(&self, result: &Ty, storage: &Ty, closed: &[&str]) -> bool {
         self.meets_shape(result, self.stored_parts(storage, closed), closed)

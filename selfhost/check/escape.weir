@@ -196,6 +196,16 @@ fn is_named_by(cx: &Cx, all: &Buf<Origin>, r: Region) -> Bool with Alloc, Panic 
     )
 }
 
+// Whether `n` is storage of the code around a closure of `depth`.
+fn is_outside(cx: &Cx, n: Node, depth: u32) -> Bool with Panic {
+    match n {
+        Local(m) => cx.local_of(m).depth < depth,
+        Behind(m) => cx.here.trace.lock_of(m).is_none(),
+        Own | Fields => true,
+        _ => false,
+    }
+}
+
 // A closure that keeps a borrow of a region's storage outside it, or answers with one, is checked where it is
 // called by name alone (W-ClosureBorrow clause 5): no loan is of that storage, so check::stray has none.
 fn lets_out(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Checking {
@@ -235,13 +245,7 @@ fn lets_out(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Checking {
                 let l = out.literals[b];
                 if at < l.lo || l.hi <= at { continue };
                 for a in &lands(cx, s, p).0 {
-                    let is_outside = match a.node {
-                        Local(m) => cx.local_of(m).depth < l.depth,
-                        Behind(m) => cx.here.trace.lock_of(m).is_none(),
-                        Own | Fields => true,
-                        _ => false,
-                    };
-                    if !is_outside { continue };
+                    if !is_outside(cx, a.node, l.depth) { continue };
                     if whole {
                         return tells(Rule::ClosureBorrow, row.line, || {
                             told(
@@ -276,6 +280,20 @@ fn lets_out(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Checking {
             if owner && lent {
                 if let Some(b) = out.literals.position(|l| l.lo <= at && at < l.hi) {
                     out.by.insert(b);
+                }
+            };
+            // What it stores of a region where the closure was lent, as a store there does.
+            if let Some(b) = out.literals.position(|l| l.lo <= at && at < l.hi)
+                && !out.by.contains(b)
+            {
+                let depth = out.literals[b].depth;
+                for g in &gaining(cx, s, row.act, row.line) {
+                    if !is_outside(cx, g.to, depth) { continue };
+                    for &o in &g.of {
+                        if o.node is Node::Region(_) && o.own && g.takes(cx, o) {
+                            out.by.insert(b);
+                        }
+                    }
                 }
             };
             if out.by.is_empty() || !(c.what is Callee::Fn(_) | Op(_, _) | Unseen(_)) { return };
@@ -387,7 +405,22 @@ handler Answering(mut fields: &mut Bool, mut of: &mut OfCaps, of_with: Bool) for
         };
         let exits = cx.here.trace.rows[act].act is Act::Exits(_, _);
         if v != NONE {
-            for o in &s.reach(cx, Node::Val(v)) {
+            let all = s.reach(cx, Node::Val(v));
+            // A state leads to its instance: that is no owner's backing, and the caller knows what is lent of it.
+            let states: Buf<Node> = Buf::new();
+            for o in &all { if o.node is State(_) { states.push(o.node) } };
+            let apart = if states.is_empty() {
+                Buf::new()
+            } else {
+                s.reach_but(cx, Node::Val(v), &states)
+            };
+            for o in &all {
+                if o.node is Inst(_)
+                    && !states.is_empty()
+                    && !apart.iter().any(|a| a.node == o.node)
+                {
+                    continue
+                };
                 match o.node {
                     Fields => *self.fields = true,
                     State(i) | Inst(i) => {
