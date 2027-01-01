@@ -461,6 +461,8 @@ impl Captures {
             ensures: super::factstate::Ensured::default(),
             subjects: BTreeMap::new(),
             subject_lets: BTreeMap::new(),
+            literals: BTreeMap::new(),
+            literal_lets: BTreeMap::new(),
             destroyed_tparams: BTreeSet::new(),
             stored_tparams: BTreeMap::new(),
             destroy_pools: RefCell::default(),
