@@ -150,9 +150,10 @@ theorem winv_restSt {p : Program} {s s1 : St} {g : GuardFrame} {o : List GuardFr
 
 /-! ## `unwind` across one guard -/
 
-/-- The flow `unwind` starts from: the ownership, origins, stores and owners of `f`, live. -/
+/-- The flow `unwind` starts from: the ownership, origins, stores, owners and routes of `f`, live. -/
 def unwBase (f : Flow) : Flow :=
-  { owned := f.owned, origins := f.origins, stores := f.stores, owners := f.owners }
+  { owned := f.owned, origins := f.origins, stores := f.stores, owners := f.owners,
+    routes := f.routes }
 
 /-- The guarded expression's operands pending at a point inside it: those above the frame's count,
 which the guard, run at its site, cannot see. -/

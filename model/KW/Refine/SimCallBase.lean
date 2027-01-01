@@ -388,14 +388,16 @@ theorem ofx_sharedEndsExclusive (lp : Check.LoanPlace) (l n : Nat) :
   refine ofx_getCtx_bind fun s => ?_
   split
   · exact ofc_of (ofx_pure _)
-  · dsimp only
+  · refine ofc_bind (ofc_of (ofx_inert inert_getFlow)) fun _ => ?_
+    dsimp only
     refine ofc_forIn fun ⟨x, ln⟩ hm _ => ?_
     have hx : x ∈ s.ctx.loans.map (·.1) := List.mem_map_of_mem (f := (·.1)) hm
     ofc_tac
 atom_register ofx ofx_sharedEndsExclusive
 
 /-- A use ending reborrows (decision 7221): renews only loans the state has. -/
-theorem ofx_movedEndsReborrows (os : List Nat) (n : Nat) : OF (Check.movedEndsReborrows os n) := by
+theorem ofx_movedEndsReborrows (os : List Nat) (r : Option Check.Route) (n : Nat) :
+    OF (Check.movedEndsReborrows os r n) := by
   unfold Check.movedEndsReborrows
   refine ofx_getCtx_bind fun s => ?_
   ofc_tac
@@ -405,11 +407,19 @@ theorem ofx_movedEndsReborrows (os : List Nat) (n : Nat) : OF (Check.movedEndsRe
     ofc_tac
 atom_register ofx ofx_movedEndsReborrows
 
+/-- What a write or a borrow says of routes changes no origin. -/
+theorem ofx_loseRoutes (w : List Nat) : OF (Check.loseRoutes w) := ofx_modifyFlow _ fun _ _ => rfl
+atom_register ofx ofx_loseRoutes
+theorem ofx_noteRoute (p : Program) (l : Nat) (lp : Check.LoanPlace) : OF (Check.noteRoute p l lp) := by
+  unfold Check.noteRoute; ofx_tac
+atom_register ofx ofx_noteRoute
+
 /-- An exclusive loan's or a write's ends (`endLoans`): renews only loans the state has. -/
 theorem ofx_endLoans (lp : Check.LoanPlace) (k : List Nat) (n : Nat) : OF (Check.endLoans lp k n) := by
   unfold Check.endLoans
   refine ofx_getCtx_bind fun s => ?_
   refine ofc_bind (ofc_of (ofx_inert inert_getFlow)) fun _ => ?_
+  refine ofc_bind (ofc_of (ofx_loseRoutes _)) fun _ => ?_
   dsimp only
   refine ofc_forIn fun ⟨x, ln⟩ hm _ => ?_
   have hx : x ∈ s.ctx.loans.map (·.1) := List.mem_map_of_mem (f := (·.1)) hm
@@ -421,8 +431,8 @@ theorem ofx_receivedEndsReborrows (p : Program) (t : CTy) (os : List Nat) (n : N
   unfold Check.receivedEndsReborrows; ofx_tac
 atom_register ofx ofx_receivedEndsReborrows
 
-theorem ofx_useEndsReborrows (p : Program) (t : CTy) (os : List Nat) (n : Nat) :
-    OF (Check.useEndsReborrows p t os n) := by
+theorem ofx_useEndsReborrows (p : Program) (t : CTy) (q : Option Place) (os : List Nat) (n : Nat) :
+    OF (Check.useEndsReborrows p t q os n) := by
   unfold Check.useEndsReborrows; ofx_tac
 atom_register ofx ofx_useEndsReborrows
 
@@ -510,6 +520,27 @@ theorem ofx_heldMutStep (lp : Check.LoanPlace) (k : List Nat) (l : Nat) (e : Boo
   unfold Check.heldMutStep; ofx_tac
 atom_register ofx ofx_heldMutStep
 
+/-- `ofx_newLoan` where the route is noted between the local and the loan (`noteRoute`). -/
+theorem ofx_newLoanRoute {β} {lc : Local} {L : Nat → Check.Loan} {p : Program} {lp : Check.LoanPlace}
+    {f : Nat → Unit → Check.M β} (hf : ∀ l u, OF (f l u)) :
+    OF (Check.newLocal lc false [] >>= fun l => Check.noteRoute p l lp >>= fun _ =>
+      Check.modifyCtx (fun c => { c with loans := c.loans ++ [(l, L l)] }) >>= f l) := fun s => by
+  have h := (ofx_newLocal lc false [] s).trans
+    (ofx_noteRoute p s.ctx.locals.size lp ((Check.newLocal lc false []).run s).2)
+  let s2 := ((Check.noteRoute p s.ctx.locals.size lp).run ((Check.newLocal lc false []).run s).2).2
+  let s3 : St :=
+    { s2 with ctx := { s2.ctx with loans := s2.ctx.loans ++ [(s.ctx.locals.size, L s.ctx.locals.size)] } }
+  change ORen s s2 at h
+  obtain ⟨new, e, hn⟩ := h.loans
+  refine ORen.trans (b := s3) ⟨⟨h.ext.size, h.ext.same⟩,
+    ⟨new ++ [(s.ctx.locals.size, L s.ctx.locals.size)], ?_, ?_⟩, h.orig⟩ (hf s.ctx.locals.size () s3)
+  · show s2.ctx.loans ++ _ = _
+    rw [e, List.append_assoc]
+  · intro q hq
+    rcases List.mem_append.mp hq with hq | hq
+    · exact hn q hq
+    · rw [List.mem_singleton] at hq; subst hq; exact Nat.le_refl _
+
 /-- `takeLoan` (S1b): a fresh loan local, then the renewal of loans the state has, by an exclusive
 loan's ends or T1 (decision 7220), and clause 14's step through held `&mut`s, which `ORen` admits:
 only loans are renamed. -/
@@ -520,7 +551,8 @@ theorem ofx_takeLoan (q : Place) (e : Bool) (l : Nat) (r b : Bool) (ps : List Ch
   refine ofx_bind (ofx_inert inert_prog) fun _ => ?_
   refine ofx_bind (ofx_inert inert_getFlow) fun _ => ?_
   split
-  · refine ofx_newLoan fun _ _ => ?_
+  · dsimp only
+    refine ofx_newLoanRoute fun _ _ => ?_
     ofx_tac
   · exact ofx_pure _
 atom_register ofx ofx_takeLoan

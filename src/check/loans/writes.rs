@@ -19,7 +19,9 @@ impl Checker<'_> {
             return;
         }
         if let Some(mut lp) = self.loan_place(ctx, flow, place) {
-            lp.below.extend(self.below_cursor(ctx, flow, place, &lp));
+            if !flow.routes.is_empty() {
+                lp.route = self.route(ctx, flow, place);
+            }
             let cause = format!("the write to `{}`", print::expr(place));
             let keep = ctx.gone_through(&lp.through);
             self.end_loans(ctx, flow, &lp, &keep, (cause, span));
@@ -133,7 +135,8 @@ impl Checker<'_> {
     ) {
         let keep: BTreeSet<usize> = keep.union(&excl).copied().collect();
         let given = ctx.given_whole(&keep);
-        let place = |l: &Loan| {
+        let place = |x: &usize| {
+            let l = &ctx.nodes.loans[x];
             let mut may = given.clone();
             for (&way, s) in &l.may {
                 join_spot(&mut may, way, s.clone());
@@ -146,10 +149,11 @@ impl Checker<'_> {
                 through: keep.clone(),
                 may,
                 below: l.below.clone(),
+                route: flow.routes.get(x).cloned(),
                 lent_by: Vec::new(),
             }
         };
-        let places: Vec<LoanPlace> = excl.iter().map(|l| place(&ctx.nodes.loans[l])).collect();
+        let places: Vec<LoanPlace> = excl.iter().map(place).collect();
         let lent: BTreeSet<usize> = (places.iter())
             .flat_map(|p| p.base.iter().chain(p.may.values().flat_map(|s| &s.base)))
             .copied()
@@ -456,6 +460,7 @@ impl Checker<'_> {
                 through,
                 may: loan.may.clone(),
                 below: loan.below.clone(),
+                route: flow.routes.get(&l).cloned(),
                 lent_by: self.lending(ctx, loan, Some(ty)),
             });
         }
