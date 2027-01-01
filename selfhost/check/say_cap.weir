@@ -13,7 +13,7 @@ use check::limits;
 use check::limits::{TERMINATES, WHOLE, admits_all, bit, is_within, row_of};
 use check::row::{By, Follow, Unit_, cap_at, may_diverge, supplies_of};
 use check::show;
-use check::types::{EffectId, RowAtom, TyId};
+use check::types::{CapTy, EffectId, RowAtom, TyId};
 use elab::name;
 use print_ty::{In};
 use table::{List, count, rows};
@@ -235,17 +235,14 @@ fn clauses(cx: &mut Cx, f: &Follow, u: usize, b: By, met: &mut Buf<CapId>, out: 
             if f.units[u].is is Unit_::Other { return rooted(cx, f, EffectId(i), out) };
             let t = cap_at(cx, f.caps_of(cx, u), i) ?? return;
             if f.is_root(cx, u) { return rooted(cx, f, t.effect, out) };
-            let bound = cx.types.bound_of(t.bound);
-            if let Some(row) = bound.row { return declared(cx, row, out) };
-            let ends = cx.types.attrs.at(bound.attrs).iter().any(|a| *a is BoundAttr::Terminates);
-            let l = if ends { TERMINATES } else { WHOLE };
             let public = if let Unit_::Fn(g) = f.units[u].is {
                 cx.prog.fun(g).public
             } else {
                 false
             };
-            out.open.push((opened(cx, RowAtom::Rest(None, spec(l.ground))), l, !public))
+            bounded(cx, t, !public, out)
         },
+        Closure(k) => bounded(cx, f.owned_ty(cx, k) ?? return, false, out),
         Installed(h, c, _) => {
             if met.contains(&c) { return };
             met.push(c);
@@ -266,8 +263,17 @@ fn clauses(cx: &mut Cx, f: &Follow, u: usize, b: By, met: &mut Buf<CapId>, out: 
             }
         },
         Token(n, _) => backs(cx, f, u, n, met, out),
-        Frees(_) | Own | Closure(_) | Other => (),
+        Frees(_) | Own | Other => (),
     }
+}
+
+// Adds what the bound of `t` lets one that is given for it do, which is `inferred` where it says nothing.
+fn bounded(cx: &mut Cx, t: CapTy, inferred: Bool, out: &mut Row) with Alloc, Panic {
+    let bound = cx.types.bound_of(t.bound);
+    if let Some(row) = bound.row { return declared(cx, row, out) };
+    let ends = cx.types.attrs.at(bound.attrs).iter().any(|a| *a is BoundAttr::Terminates);
+    let l = if ends { TERMINATES } else { WHOLE };
+    out.open.push((opened(cx, RowAtom::Rest(None, spec(l.ground))), l, inferred))
 }
 
 // Adds what stands behind the owners that value `n` holds.

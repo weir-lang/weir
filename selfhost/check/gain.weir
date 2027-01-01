@@ -394,7 +394,13 @@ fn performed(
             out.push(Gain { to: Node::Tasks(i), ty: ERROR, of, line, handle: None });
             if let Some(k) = call { deferred::strayed(cx, s, i, k, v, out) }
         } else if at.from is Source::Installed(_) {
-            spread(cx, s, v, &fields, false, line, out)
+            // Its clause may put there what an op of a capability it was given lends.
+            let of = Buf::from_slice(&fields);
+            for &j in &Buf::from_slice(rows(&cx.here.trace.deps, at.given)) {
+                if is_installed(cx, j) || !lends_any(cx, j) { continue };
+                of.push(Origin { own: true, exclusive: true, ..whole(Node::State(j), ERROR, line) })
+            };
+            spread(cx, s, v, &of, false, line, out)
         } else if !is_trait(cx, of.effect) || names_lender(cx, o) {
             // It may lend its state there.
             let state = Origin { own: true, exclusive: true, ..whole(Node::State(i), ERROR, line) };
@@ -714,8 +720,9 @@ fn between(cx: &mut Cx, s: &Nodes, v: ValId, parts: Parts, line: u32, out: &mut 
                         let t = cx.local_of(l).ty;
                         x.own && in_place(cx, u, t) || is_past(cx, u, t)
                     },
-                    // What a parameter's own parts bring its callers are told.
-                    Behind(_) => true,
+                    // What a parameter's own parts bring its callers are told, of what is lent beside they are
+                    // not.
+                    Behind(_) => x.own,
                     _ => false,
                 };
             if is_it { own.retain(|o| o.node != x.node) }
@@ -908,10 +915,13 @@ fn put_by(
     for &(j, k) in &puts {
         let v = rows(&cx.here.trace.lists, c.args).get(usize::from(j)).copied() ?? continue;
         let i = rows(&cx.here.trace.deps, c.caps).get(usize::from(k)).copied() ?? continue;
-        if v == NONE || !(cx.here.trace.insts[usize::from(i.0)].from is Source::Installed(_)) {
-            continue
+        if v == NONE { continue };
+        // What the fields of one that was handed over borrow no code here sees.
+        let from = if cx.here.trace.insts[usize::from(i.0)].from is Source::Installed(_) {
+            s.of(Node::Inst(i))
+        } else {
+            Buf::new()
         };
-        let from = s.of(Node::Inst(i));
         from.push(Origin { own: true, exclusive: true, ..whole(Node::State(i), ERROR, line) });
         spread(cx, s, v, &from, may_lock(cx, i), line, out)
     }
