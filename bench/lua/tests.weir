@@ -1,0 +1,883 @@
+// Lua scripts and what they print. Each expected text is what the reference interpreter, Lua 5.4.9,
+// printed for the same script.
+use std::buf::{Buf};
+use std::program::{SimStdin};
+use std::test::{assert_eq};
+use std::time::{SystemClock};
+use heap::{Heap};
+use script::{run};
+
+// Keeps what a script prints.
+handler Kept(out: &mut Buf<u8>) for Stdout with Alloc {
+    fn write(s) {
+        self.out.extend_from_slice(s.as_bytes())
+    }
+    fn write_bytes(b) {
+        self.out.extend_from_slice(b)
+    }
+    fn try_write(b) {
+        self.out.extend_from_slice(b);
+        Ok(())
+    }
+}
+
+// Runs a script, `input` its standard input, and compares what it prints, then the message it ends in
+// if it fails, with `want`.
+fn prints_from(input: &[u8], heap: Heap, source: Str, want: Str) with Alloc, Panic, Sys {
+    let out: Buf<u8> = Buf::new();
+    let end = with Kept(&mut out) {
+        with SystemClock;
+        with SimStdin(input, atomic(0));
+        run(source.as_bytes(), b"test", &[], heap)
+    };
+    if let Err(m) = end { out.extend_from_slice(&m) };
+    assert_eq(out.as_slice(), want.as_bytes())
+}
+
+fn prints_in(heap: Heap, source: Str, want: Str) with Alloc, Panic, Sys {
+    prints_from(b"a line\nthe last", heap, source, want)
+}
+
+fn prints(source: Str, want: Str) with Alloc, Panic, Sys {
+    prints_in(Heap::new(), source, want)
+}
+
+// Literals, conversions and the text of numbers.
+#[test]
+fn values() with Alloc, Panic, Sys {
+    prints(
+        "print(1, -2, 0x10, 1e3, 3.0, .5, 1 // 0.0, -1 / 0)
+print(10 / 2, 7 // 2, -7 // 2, 7 % -3, -7 % 3, 7.5 // 2, -7.5 % 2)
+print(2 ^ 10, 2 ^ 0.5, 1 << 62, 1 << 63, 1 << 64, -1 >> 60, 5 & 3, 5 | 3, 5 ~ 3, ~5)
+print('10' + 5, '3' * '4', 10 .. 20, '0x10' + 0, ' 5 ' * 2)
+print(1 == 1.0, '1' == 1, 0.1 + 0.2 == 0.3, math.type(1), math.type(1.0), math.type('1'))
+print(9223372036854775807 + 1, math.mininteger, math.maxinteger // -1, 5 // -1)
+print(tostring(nil), tostring(true), tonumber('  12  '), tonumber('1e1'), tonumber('x'), tonumber('ff', 16), tonumber('zz', 36), tonumber('8', 8))
+print(1 < 1.5, 'a' < 'b', 'Z' < 'a', 'a' < 'ab', 2^53 == 2^53 + 1)
+print(#'abc', -'2', - -3, not nil, not 0)",
+        "1\t-2\t16\t1000.0\t3.0\t0.5\tinf\t-inf
+5.0\t3\t-4\t-2\t2\t3.0\t0.5
+1024.0\t1.4142135623731\t4611686018427387904\t-9223372036854775808\t0\t15\t1\t7\t6\t-6
+15\t12\t1020\t16\t10
+true\tfalse\tfalse\tinteger\tfloat\tnil
+-9223372036854775808\t-9223372036854775808\t-9223372036854775807\t-5
+nil\ttrue\t12\t10.0\tnil\t255\t1295\tnil
+true\ttrue\ttrue\ttrue\ttrue
+3\t-2\t3\ttrue\tfalse
+",
+    )
+}
+
+// Every loop and branch, `goto` and `break` among them.
+#[test]
+fn control() with Alloc, Panic, Sys {
+    prints(
+        "for i = 1, 3 do io.write(i, ' ') end
+for i = 10, 1, -4 do io.write(i, ' ') end
+for i = 1.0, 2, 0.5 do io.write(i, ' ') end
+for i = 1, 0 do io.write('never') end
+for i = math.maxinteger - 1, math.maxinteger do io.write('m ') end
+print()
+local n = 0
+while true do n = n + 1; if n == 5 then break end end
+repeat local k = n; n = n - 1 until k < 3
+print(n)
+for i = 1, 5 do
+  if i % 2 == 0 then goto continue end
+  io.write(i, ' ')
+  ::continue::
+end
+print()
+do
+  local i = 1
+  ::top::
+  if i <= 3 then io.write(i, ','); i = i + 1; goto top end
+end
+print()
+local function grade(x)
+  if x > 90 then return 'A' elseif x > 80 then return 'B' else return 'C' end
+end
+print(grade(95), grade(85), grade(10))
+print(nil and 1, false or 'd', 1 and 2, nil or false, 1 == 2 and 'x' or 'y', not (1 > 2) and 3)
+local x = 5
+x = x > 3 and x or 0
+print(x, x == 5, x ~= 5, not (x == 5))",
+        "1 2 3 10 6 2 1 1.5 2 m m 
+1
+1 3 5 
+1,2,3,
+A\tB\tC
+nil\td\t2\tfalse\ty\t3
+5\ttrue\tfalse\tfalse
+",
+    )
+}
+
+// Upvalues shared, copied, and new in each round of a loop.
+#[test]
+fn closures() with Alloc, Panic, Sys {
+    prints(
+        "local function counter()
+  local n = 0
+  return function() n = n + 1; return n end, function() return n end
+end
+local up, get = counter()
+up(); up()
+print(get(), counter()())
+local fs = {}
+for i = 1, 3 do fs[i] = function() i = i + 10; return i end end
+print(fs[1](), fs[1](), fs[2](), fs[3]())
+local gs = {}
+for i = 1, 3 do local j = i * i; gs[i] = function() return j end end
+print(gs[1](), gs[2](), gs[3]())
+local function fact(n) if n < 2 then return 1 end return n * fact(n - 1) end
+print(fact(20))
+local a = {}
+do
+  local x = 1
+  function a.set(v) x = v end
+  function a.get() return function() return x end end
+end
+a.set(7)
+print(a.get()())
+local function outer(p) return function(q) return function() return p + q end end end
+print(outer(1)(2)())
+local even, odd
+function even(n) if n == 0 then return true end return odd(n - 1) end
+function odd(n) if n == 0 then return false end return even(n - 1) end
+print(even(101), odd(101))",
+        "2\t1
+11\t21\t12\t13
+1\t4\t9
+2432902008176640000
+7
+3
+false\ttrue
+",
+    )
+}
+
+// Arguments and results in every number.
+#[test]
+fn calls() with Alloc, Panic, Sys {
+    prints(
+        "local function f(...) return ... end
+local function n(...) return select('#', ...) end
+print(n(), n(nil), n(f()), n(f(1, nil, nil)), (f(1, 2, 3)))
+print(f(1, 2), f(3, 4))
+local a, b, c = f(1, 2)
+print(a, b, c)
+local t = { f(1, 2, 3), f(4, 5) }
+print(#t, t[1], t[2], t[3])
+print(select(2, 'a', 'b', 'c'), select(-1, 'a', 'b'))
+local function v(a, b, ...) local x, y = ...; return a, b, x, y, select('#', ...) end
+print(v(1), v(1, 2, 3, 4, 5))
+local s = 'text'
+print(s:len(), ('%d'):format(7), #s:rep(3))
+local o = { k = 2 }
+function o:mul(x) return self.k * x end
+
+print(o:mul(21), o.mul({ k = 3 }, 5))
+local i = 1
+i, o[i] = i + 1, 20
+print(i, o[1], o[2])
+local p, q = 1, 2
+p, q = q, p
+print(p, q)
+local function loop(n, acc) if n == 0 then return acc end return loop(n - 1, acc + 1) end
+print(loop(300, 0))
+print(table.unpack({ 1, 2, 3 }, 2), table.pack(1, nil).n)",
+        "0\t1\t0\t3\t1
+1\t3\t4
+1\t2\tnil
+3\t1\t4\t5
+b\tb
+1\t1\t2\t3\t4\t3
+4\t7\t12
+42\t15
+2\t20\tnil
+2\t1
+300
+2\t2
+",
+    )
+}
+
+// The list, the fields, and what moves between them.
+#[test]
+fn tables() with Alloc, Panic, Sys {
+    prints(
+        "local t = {}
+for i = 10, 1, -1 do t[i] = i end
+print(#t)
+t[#t + 1] = 11
+t[#t] = nil
+t[#t] = nil
+print(#t, t[9], t[10])
+local h = { [1.0] = 'one', [2] = 'two', x = 1, ['y z'] = 2, [true] = 3, 'first' }
+print(h[1], h[2], h.x, h['y z'], h[true], #h)
+local count, sum = 0, 0
+for k, v in pairs({ 1, 2, 3, a = 4, b = 5 }) do count = count + 1; sum = sum + v end
+print(count, sum)",
+        "10
+9\t9\tnil
+first\ttwo\t1\t2\t3\t2
+5\t15
+",
+    )
+}
+
+// Fields set to nil while they are visited.
+#[test]
+fn traversals() with Alloc, Panic, Sys {
+    prints(
+        "local big = {}
+for i = 1, 40 do big['k' .. i] = i end
+for k, v in pairs(big) do if v % 2 == 0 then big[k] = nil end end
+local left = 0
+for _ in pairs(big) do left = left + 1 end
+print(left, big.k1, big.k2, next({}))",
+        "20\t1\tnil\tnil
+",
+    )
+}
+
+// The functions of `table`.
+#[test]
+fn lists() with Alloc, Panic, Sys {
+    prints(
+        "local l = { 3, 1, 2 }
+table.insert(l, 4); table.insert(l, 1, 0)
+print(table.concat(l, ','), table.remove(l), table.remove(l, 1), table.concat(l, '-'), table.remove({}))
+table.sort(l); print(table.concat(l, ' '))
+table.sort(l, function(a, b) return a > b end); print(table.concat(l, ' '))
+print(table.concat(table.move({ 1, 2, 3 }, 1, 3, 2), ','), #table.pack(), rawlen({ 1, 2 }))
+print(table.concat({}, 'x'), table.concat({ 1, 2.5, 'z' }, '/', 2, 3))
+local w = { 5, 4, 'x' }
+print(pcall(table.sort, w))",
+        "0,3,1,2,4\t4\t0\t3-1-2\tnil
+1 2 3
+3 2 1
+1,1,2,3\t0\t2
+\t2.5/z
+false\tattempt to compare string with number
+",
+    )
+}
+
+// Each metamethod.
+#[test]
+fn metatables() with Alloc, Panic, Sys {
+    prints(
+        "local V = {}
+V.__index = V
+V.__add = function(a, b) return setmetatable({ x = a.x + b.x }, V) end
+V.__eq = function(a, b) return a.x == b.x end
+V.__lt = function(a, b) return a.x < b.x end
+V.__le = function(a, b) return a.x <= b.x end
+V.__call = function(self, y) return self.x * y end
+V.__tostring = function(v) return 'V(' .. v.x .. ')' end
+V.__len = function() return 42 end
+V.__concat = function(a, b) return tostring(a) .. '|' .. tostring(b) end
+V.__unm = function(a) return setmetatable({ x = -a.x }, V) end
+V.__close = nil
+function V:double() return self.x * 2 end
+local function new(x) return setmetatable({ x = x }, V) end
+local a, b = new(1), new(2)
+print(tostring(a + b), a == new(1), a ~= b, a < b, a <= b, a > b, a >= b, a(5), #a, a .. b, a .. 'z', 1 .. a, tostring(-a), a:double())",
+        "V(3)\ttrue\ttrue\ttrue\ttrue\tfalse\tfalse\t5\t42\tV(1)|V(2)\tV(1)|z\t1|V(1)\tV(-1)\t2
+",
+    )
+}
+
+// `__index` and `__newindex`, as functions and as tables.
+#[test]
+fn indexing() with Alloc, Panic, Sys {
+    prints(
+        "local p = setmetatable({}, {
+  __index = function(_, k) return k .. '!' end,
+  __newindex = function(t, k, v) rawset(t, k, v * 2) end,
+})
+p.z = 5
+print(p.hello, p.z, rawget(p, 'nope'))
+local base = { greet = function() return 'hi' end }
+local derived = setmetatable({}, { __index = setmetatable({}, { __index = base }) })
+print(derived.greet(), getmetatable('').__index == string, getmetatable(setmetatable({}, { __metatable = 'locked' })))
+print(pcall(setmetatable, setmetatable({}, { __metatable = 1 }), {}))
+for k, v in pairs(setmetatable({}, { __pairs = function() return function(_, k) if not k then return 1, 2 end end, nil, nil end })) do print(k, v) end
+local prox = setmetatable({}, { __index = { 10, 20, 30 } })
+for i, v in ipairs(prox) do io.write(i, '=', v, ' ') end
+print()",
+        "hello!\t10\tnil
+hi\ttrue\tlocked
+false\tcannot change a protected metatable
+1\t2
+1=10 2=20 3=30 
+",
+    )
+}
+
+// The functions of `string`.
+#[test]
+fn strings_and_patterns() with Alloc, Panic, Sys {
+    prints(
+        "local s = 'hello world'
+print(s:sub(2, 4), s:sub(-5), s:sub(0), s:sub(5, 2), s:sub(-100, 3), s:upper(), s:reverse(), s:byte(1, 3), string.char(72, 105))
+print(s:find('o'), s:find('o', 6), s:find('l+'), s:find('xyz'), s:find(''), s:find('', 20), s:find('.', 1, true))
+print(s:match('(%w+) (%w+)'), s:match('%d'), s:match('()ll()'))
+for k, v in ('a=1, b=2'):gmatch('(%w+)=(%w+)') do io.write(k, v, ';') end
+print()
+print(('abc'):gsub('', '-'), ('hello'):gsub('l', { l = 'L' }), ('hello'):gsub('l', string.upper), ('abc'):gsub('%w', '%0%0', 2))
+print(('  trim  '):gsub('^%s*(.-)%s*$', '%1'), ('x y'):gsub('(%w) (%w)', '%2 %1'))",
+        "ell\tworld\thello world\t\thel\tHELLO WORLD\tdlrow olleh\t104\tHi
+5\t8\t3\tnil\t1\tnil\tnil
+hello\tnil\t3\t5
+a1;b2;
+-a-b-c-\theLLo\theLLo\taabbc\t2
+trim\ty x\t1
+",
+    )
+}
+
+// `format`, `gmatch`, `gsub`, and literals with escapes.
+#[test]
+fn formats_and_patterns() with Alloc, Panic, Sys {
+    prints(
+        "print(string.format('%5d|%-5d|%05d|%+d|% d|%x|%X|%#x|%o', 42, 42, 42, 42, 42, 255, 255, 255, 8))
+print(string.format('%.3f|%10.2f|%-10.1f|%e|%g|%g|%g|%.3g', 1 / 3, 2.5, 2.5, 12345.678, 0.0001, 1e20, 100000, 2 / 3))
+print(string.format('%s|%10s|%-10s|%.2s|%c|%%|%i', 'x', 'right', 'left', 'cut', 65, 7))
+print(string.format('%q %q %q %q', 2.5, -1 / 0, math.mininteger, true), math.abs('-3'))
+print(string.format('%q', 'a\\n\"b\"\\0c\\\\'), ('x'):rep(3, ','), ('x'):rep(0), ('x'):rep(-1) == '')
+print(#[[
+long]], [==[a]]b]==], '\\65\\x42\\u{43}\\z
+   D', \"tab\\tq'\")
+print(tostring(12):len(), ('%s'):rep(2):format(1, 2), ('a,b,,c'):find(',', 1, true))
+for a in ('^a^'):gmatch('^a') do io.write(a, ';') end
+print(('key = value'):match('^(%w+)%s*=%s*(%w+)$'), ('f(a(b)c)'):match('%b()'), ('THE (quick) fox'):find('%((%a+)%)'))",
+        "   42|42   |00042|+42| 42|ff|FF|0xff|10
+0.333|      2.50|2.5       |1.234568e+04|0.0001|1e+20|100000|0.667
+x|     right|left      |cu|A|%|7
+0x1.4p+1 -1e9999 0x8000000000000000 true\t3.0
+\"a\\
+\\\"b\\\"\\0c\\\\\"\tx,x,x\t\ttrue
+4\ta]]b\tABCD\ttab\tq'
+2\t12\t2\t2
+^a;key\t(a(b)c)\t5\t11\tquick
+",
+    )
+}
+
+// What a failure says, and what is left after it.
+#[test]
+fn errors() with Alloc, Panic, Sys {
+    prints(
+        "print(pcall(error, 'plain', 0))
+print(pcall(error, 'here'))
+print(pcall(error))
+print(pcall(error, { code = 1 }) == false, select(2, pcall(error, { code = 1 })).code)
+print(select(2, pcall(function() error('at a line') end)))
+local function thrower() error('caller', 2) end
+print(select(2, pcall(function() thrower() end)))
+print(select(2, pcall(function() local x; x.y = 1 end)))
+print(select(2, pcall(function() local x = {}; x.y.z = 1 end)))
+print(select(2, pcall(function() return undefined.field end)))
+print(select(2, pcall(function() undefined_function() end)))
+print(select(2, pcall(function() local t = {}; t:nope() end)))
+print(select(2, pcall(function() return 1 + nil end)))
+print(select(2, pcall(function() local t = {}; return t + 1 end)))
+print(select(2, pcall(function() return 'x' .. {} end)))
+print(select(2, pcall(function() return 1 < 'x' end)))
+print(select(2, pcall(function() return {} < {} end)))
+print(select(2, pcall(function() return #5 end)))",
+        "false\tplain
+false\there
+false\tnil
+true\t1
+test:5: at a line
+test:7: caller
+test:8: attempt to index a nil value (local 'x')
+test:9: attempt to index a nil value (field 'y')
+test:10: attempt to index a nil value (global 'undefined')
+test:11: attempt to call a nil value (global 'undefined_function')
+test:12: attempt to call a nil value (method 'nope')
+test:13: attempt to perform arithmetic on a nil value
+test:14: attempt to perform arithmetic on a table value (local 't')
+test:15: attempt to concatenate a table value
+test:16: attempt to compare number with string
+test:17: attempt to compare two table values
+test:18: attempt to get length of a number value
+",
+    )
+}
+
+// Those of numbers, loops and arguments.
+#[test]
+fn more_errors() with Alloc, Panic, Sys {
+    prints(
+        "print(select(2, pcall(function() return 1 // 0 end)))
+print(select(2, pcall(function() return 1 % 0 end)))
+print(select(2, pcall(function() return 1.5 | 1 end)))
+print(select(2, pcall(function() return 'a' | 1 end)))
+print(select(2, pcall(function() return 1.5 | true end)))
+print(select(2, pcall(function() return 'x' + 1 end)))
+print(select(2, pcall(function() return -'x' end)))
+print(select(2, pcall(function() return (nil and 'b') + 1 end)))
+print(select(2, pcall(function() return math.huge | 1 end)))
+print(select(2, pcall(function() for i = 1, 10, 0 do end end)))
+print(select(2, pcall(function() for i = 'x', 10 do end end)))",
+        "test:1: attempt to divide by zero
+test:2: attempt to perform 'n%0'
+test:3: number has no integer representation
+test:4: attempt to perform bitwise operation on a string value (constant 'a')
+test:5: attempt to perform bitwise operation on a boolean value
+test:6: attempt to add a 'string' with a 'number'
+test:7: attempt to unm a 'string' with a 'string'
+test:8: attempt to perform arithmetic on a nil value
+test:9: number (field 'huge') has no integer representation
+test:10: 'for' step is zero
+test:11: bad 'for' initial value (number expected, got string)
+",
+    )
+}
+
+// Which argument of which function.
+#[test]
+fn argument_errors() with Alloc, Panic, Sys {
+    prints(
+        "print(select(2, pcall(function() string.rep() end)))
+print(select(2, pcall(function() for _ in ('x'):gmatch('[a') do end end)))
+print(select(2, pcall(function() ('x'):rep({}) end)))
+print(select(2, pcall(function() setmetatable(1, {}) end)))
+print(select(2, pcall(function() local t = {}; t[nil] = 1 end)))
+print(select(2, pcall(function() local t = {}; t[0 / 0] = 1 end)))",
+        "test:1: bad argument #1 to 'rep' (string expected, got no value)
+test:2: malformed pattern (missing ']')
+test:3: bad argument #1 to 'rep' (number expected, got table)
+test:4: bad argument #1 to 'setmetatable' (table expected, got number)
+test:5: table index is nil
+test:6: table index is NaN
+",
+    )
+}
+
+// `pcall`, `xpcall` and `assert`.
+#[test]
+fn handlers() with Alloc, Panic, Sys {
+    prints(
+        "print(xpcall(function() error('deep', 0) end, function(m) return 'handled ' .. m end))
+print(xpcall(function(a, b) return a + b end, print, 3, 4))
+print(pcall(pcall, error, 'nested'))
+print(assert(1, 'unused'), pcall(assert, false), pcall(assert, nil, 'why'))
+print(pcall(function() string.format('%d', 1.5) end))
+local loop = setmetatable({}, {})
+getmetatable(loop).__index = function(t, k) return t[k] end
+local ok, m = pcall(function() return loop.x end)
+print(ok, m:match('stack overflow'))
+local depth = 0
+print(pcall(function() for i = 1, 3 do depth = i; if i == 2 then error('two', 0) end end end), depth)",
+        "false\thandled deep
+true\t7
+true\tfalse\tnested
+1\tfalse\tfalse\twhy
+false\ttest:5: bad argument #2 to 'format' (number has no integer representation)
+false\tstack overflow
+false\t2
+",
+    )
+}
+
+// Garbage made faster than it is dropped, cycles in it, with live objects among it.
+#[test]
+fn collection() with Alloc, Panic, Sys {
+    prints(
+        "local keep = {}
+for i = 1, 6 do
+  local a, b = {}, {}
+  a.other, b.other = b, a
+  if i % 3 == 0 then keep[#keep + 1] = { name = 'kept' .. i, get = function() return a.other.other == a end } end
+  collectgarbage()
+end
+for _, k in ipairs(keep) do io.write(k.name, tostring(k.get()), ' ') end
+print()
+local long = ('long '):rep(20)
+local t = { [long] = 'by a long key' }
+collectgarbage()
+print(t[('long '):rep(20)], #long)
+local before = collectgarbage('count')
+do local junk = {}; for i = 1, 30 do junk[i] = { i } end end
+collectgarbage()
+print(collectgarbage('count') < before + 1)",
+        "kept3true kept6true 
+by a long key\t100
+true
+",
+    )
+}
+
+// A comparison and a replacement that collect while the library holds values.
+#[test]
+fn collection_in_callbacks() with Alloc, Panic, Sys {
+    prints(
+        "local sorted = {}
+for i = 1, 4 do sorted[i] = { v = (i * 3) % 5 } end
+table.sort(sorted, function(a, b) collectgarbage(); return a.v < b.v end)
+for i = 2, 4 do assert(sorted[i - 1].v < sorted[i].v) end
+print(sorted[1].v, sorted[4].v)
+print((('abc'):gsub('%w', function(c) collectgarbage(); return c .. c end)))",
+        "1\t4
+aabbcc
+",
+    )
+}
+
+// A collection at every instruction that allocates: what the machine does not show to it is lost.
+#[test]
+fn eager_collection() with Alloc, Panic, Sys {
+    prints_in(
+        Heap::eager(),
+        "local t = { 'a' .. 1, { 'b' .. 2, k = 'c' .. 3 }, function() return 'd' .. 4 end }
+local n = 0
+local function bump() n = n + 1; return 'e' .. n end
+bump()
+print(t[1] .. t[2][1] .. t[2].k .. t[3]() .. bump())",
+        "a1b2c3d4e2
+",
+    )
+}
+
+// The same of what the library and a call hold.
+#[test]
+fn eager_collection_in_calls() with Alloc, Panic, Sys {
+    prints_in(
+        Heap::eager(),
+        "print((('a b'):gsub('%w', function(c) return ({ c = c .. c }).c end)))
+print(pcall(function(...) return select('#', ...), ({ ... })[2] end, {}, 'y' .. 1))
+for k, v in ('p=1'):gmatch('(%w)=(%w)') do print(k .. v) end",
+        "aa bb
+true\t2\ty1
+p1
+",
+    )
+}
+
+// Found by the tests of Lua itself.
+#[test]
+fn what_the_official_tests_told() with Alloc, Panic, Sys {
+    prints(
+        "local s = 'allb'; local function up() return s:rep(1):gsub('l', 'x') end; print((up())); s = 'b'
+local sum = 0; for k in ('10 20 30'):gmatch('%d+', 3) do sum = sum + k end; print(sum)
+for k in ('11 21'):gmatch('%d+', -2) do io.write(k, ' ') end; for k in ('ab'):gmatch('%w*', 4) do io.write('never') end; print()
+print(select('#', #setmetatable({}, {__len = function(...) return ... end})), #setmetatable({}, {__len = function(...) return select('#', ...) end}))
+print(tonumber('  +1Z  ', 36), tonumber('+-1', 10), math.deg(math.pi), math.rad(180) == math.pi)
+local n = 0; for i = '10', '1', '-2' do n = n + 1 end; print(n)
+print(pcall(function() return '1' // 0 end)); print(pcall(function() return 1 // 0 end))",
+        "axxb
+50
+21 
+1\t2
+71\tnil\t180.0\ttrue
+5
+false\tattempt to divide by zero
+false\ttest:7: attempt to divide by zero
+",
+    )
+}
+
+#[test]
+fn formats_refused() with Alloc, Panic, Sys {
+    prints(
+        "for _, f in ipairs{'% 1s', '%123d', '%+c', '%#d', '% x', '%5q', '%y', '%5', '%#o', '%.0d', '%05.1d', '%012.0a', '%+#08.0f', '%012345678901234567890d'} do
+  print(f, pcall(string.format, f, 65))
+end
+print(pcall(string.format, '%5s', 'a\\0b')); print(pcall(string.format, '% x', {}))
+print(pcall(string.find, 'abc', '%0'), pcall(string.find, 'abc', '(a%1)'))",
+        "% 1s\tfalse\tinvalid conversion specification: '% 1s'
+%123d\tfalse\tinvalid conversion specification: '%123d'
+%+c\tfalse\tinvalid conversion specification: '%+c'
+%#d\tfalse\tinvalid conversion specification: '%#d'
+% x\tfalse\tinvalid conversion specification: '% x'
+%5q\tfalse\tspecifier '%q' cannot have modifiers
+%y\tfalse\tinvalid conversion '%y' to 'format'
+%5\tfalse\tinvalid conversion '%5' to 'format'
+%#o\ttrue\t0101
+%.0d\ttrue\t65
+%05.1d\ttrue\t   65
+%012.0a\ttrue\t0x0000001p+6
+%+#08.0f\ttrue\t+000065.
+%012345678901234567890d\tfalse\tinvalid format (too long)
+false\tbad argument #2 to 'string.format' (string contains zeros)
+false\tbad argument #2 to 'string.format' (number expected, got table)
+false\tfalse\tinvalid capture index %1
+",
+    )
+}
+
+// A call whose result goes to a variable it reads, the newest one and others.
+#[test]
+fn assigned_from_itself() with Alloc, Panic, Sys {
+    prints(
+        "local function f(x) return x + 1, x end
+local x = 5; x = f(x); print(x)
+local s = 'ab'; s = s:upper(); print(s)
+local t = {1, 2}; local m = 0; m = #t; m = math.max(m, 7); print(m)
+local y = 7; y = (f(y)); print(y)
+local z = 3; z = z * 2 + z; print(z)
+local a = {n = 1}; a = {a, a.n, z = a}; print(a[1].n, a[2], a.z.n)
+local b = {c = {d = {e = 4}}}; b = b.c.d.e + #a; print(b)
+local g = 2; g = g and f(g) or g; print(g)",
+        "6
+AB
+7
+8
+9
+1\t1\t1
+6
+3
+",
+    )
+}
+
+// Items over fields given by their keys, nil among them, and more than two bytes count.
+#[test]
+fn constructors() with Alloc, Panic, Sys {
+    prints(
+        "local n = 0
+for k, v in pairs({[2] = 'x', 10, 20, 30}) do n = n + 1; io.write(k, '=', v, ' ') end
+local u = {[1] = 'a', [3] = 'c', [5] = 'e', 1, 2, 3}
+local c = 0; for k in pairs(u) do c = c + 1 end; print(n, c, #u, u[5])
+local gap = {nil, nil, [3] = 'c', nil}; print(gap[3])
+local s = {}; for i = 1, 60 do s[i] = i % 7 end
+print(#s, next({}), pcall(next, {}, 5), pcall(next, {1, 2}, 3))",
+        "1=10 2=20 3=30 3\t4\t3\te
+nil
+60\tnil\tfalse\tfalse\tinvalid key to 'next'
+",
+    )
+}
+
+// `xpcall` without a handler, with one that fails, and with one that gives up failing.
+#[test]
+fn handlers_of_errors() with Alloc, Panic, Sys {
+    prints(
+        "print(pcall(xpcall))
+print(pcall(xpcall, print))
+print(xpcall(error, function(m) error('again') end, 'x'))
+local n = 0
+print(xpcall(error, function(m) n = n + 1; if n < 3 then error('again' .. n) end return 'done' .. n end, 'x'))
+print(xpcall(error, function(m) return m, 2 end, 'x'))
+print(xpcall(function(...) return 1, ... end, print, 2, 3))",
+        "false\tbad argument #2 to 'xpcall' (function expected, got no value)
+false\tbad argument #2 to 'xpcall' (function expected, got no value)
+false\terror in error handling
+false\tdone3
+false\tx
+true\t1\t2\t3
+",
+    )
+}
+
+// `table.sort` of items that nothing but the sort holds.
+#[test]
+fn sorting_what_is_made_afresh() with Alloc, Panic, Sys {
+    prints(
+        "local store = {}
+for i = 1, 5 do store[i] = {v = (i * 7) % 11} end
+local p = setmetatable({}, {
+  __len = function() return #store end,
+  __index = function(_, i) collectgarbage(); return {v = store[i].v, tag = 't' .. i} end,
+  __newindex = function(_, i, x) local junk = {'junk' .. i, {}}; collectgarbage(); store[i] = {v = x.v, tag = x.tag} end})
+table.sort(p, function(a, b) return a.v < b.v end)
+for i = 1, 5 do io.write(tostring(store[i].v), ' ') end
+print()
+print(pcall(table.sort, setmetatable({}, {__len = function() return math.maxinteger end})))",
+        "2 3 6 7 10 
+false\tbad argument #1 to 'table.sort' (array too big)
+",
+    )
+}
+
+// A long string in the row of a short one that was a key.
+#[test]
+fn keys_whose_string_is_gone() with Alloc, Panic, Sys {
+    prints(
+        "local t = {}
+for i = 1, 5 do t['key' .. i] = i end
+for i = 1, 5 do t['key' .. i] = nil end
+collectgarbage()
+for i = 1, 5 do t[('x'):rep(50 + i)] = i end
+local wrong = 0
+for k, v in pairs(t) do if k ~= ('x'):rep(50 + v) then wrong = wrong + 1 end end
+print(wrong)",
+        "0
+",
+    )
+}
+
+// A tail call to the library makes objects as any call does: this heap is as it was, whatever the
+// reference counts.
+#[test]
+fn collection_after_a_tail_call() with Alloc, Panic, Sys {
+    prints_in(
+        Heap::eager(),
+        "local function f() return ('x'):rep(300) end
+f()
+local before = collectgarbage('count')
+for i = 1, 4 do f() end
+print(collectgarbage('count') - before < 1)",
+        "true
+",
+    )
+}
+
+// What would take all memory or all time.
+#[test]
+fn limits_an_error_tells() with Alloc, Panic, Sys {
+    prints(
+        "print(pcall(string.rep, 'x', 1 << 40))
+print(pcall(table.move, {}, 1, math.maxinteger, 2))
+print(pcall(table.move, {}, -1, math.maxinteger, 2))
+print(pcall(table.move, {1, 2, 3}, 1, 3, math.maxinteger))
+print(#table.move({1, 2, 3}, 1, 3, 3))",
+        "false\tresulting string too large
+false\tbad argument #4 to 'table.move' (destination wrap around)
+false\tbad argument #3 to 'table.move' (too many elements to move)
+false\tbad argument #4 to 'table.move' (destination wrap around)
+5
+",
+    )
+}
+
+#[test]
+fn numbers_of_the_library() with Alloc, Panic, Sys {
+    prints(
+        "for _, x in ipairs{3, 3.7, -3.7, 1e300, 0.5, -0.3} do print(math.modf(x)) end
+print(-1e-200 % 3e-200, 1e-200 % -3e-200, 5.0 % -math.huge, -5.0 % math.huge, 5.5 % 0.5)
+print(math.type(math.random(0)), pcall(math.random, 1, 2, 3))
+print(string.format('%.3a|%.0a|%.1a|%.15a|%a|%.2a|%12.1a', 1/3, 1.5, 0x1.f8p0, 0.1, 5e-324, 5e-324, 255.5))
+print(#'\\u{7FFFFFFF}', #'\\u{3FFFFFF}', '\\u{20AC}' == '\\xE2\\x82\\xAC', ('a\\0b'):find('%z'))
+print(5 & 3.0, 1 << 63, 1 << 64, -1 >> 1, ~5.0, 3 << -1)",
+        "3\t0.0
+3\t0.7
+-3\t-0.7
+1e+300\t0.0
+0\t0.5
+0\t-0.3
+2e-200\t-2e-200\t-inf\tinf\t0.0
+integer\tfalse\twrong number of arguments
+0x1.555p-2|0x2p+0|0x2.0p+0|0x1.999999999999a00p-4|0x0.0000000000001p-1022|0x0.00p-1022|    0x2.0p+7
+6\t5\ttrue\t2\t2
+1\t-9223372036854775808\t0\t9223372036854775807\t-6\t1
+",
+    )
+}
+
+// `__name`, the library's names, and the line of a loop's iterator.
+#[test]
+fn names_in_messages() with Alloc, Panic, Sys {
+    prints(
+        "local t = setmetatable({}, {__name = 'My'})
+print(pcall(function() return t + 1 end))
+print(pcall(function() return t < 1 end))
+print(pcall(function() return t < t end))
+print(pcall(function() return #t .. t end))
+print(pcall(string.rep, t))
+print(pcall(function() string.rep(t) end))
+print(pcall(function()
+  for x in 5 do
+    print(x)
+  end
+end))",
+        "false\ttest:2: attempt to perform arithmetic on a My value (upvalue 't')
+false\ttest:3: attempt to compare My with number
+false\ttest:4: attempt to compare two My values
+false\ttest:5: attempt to concatenate a My value (upvalue 't')
+false\tbad argument #1 to 'string.rep' (string expected, got My)
+false\ttest:7: bad argument #1 to 'rep' (string expected, got My)
+false\ttest:9: attempt to call a number value (for iterator 'for iterator')
+",
+    )
+}
+
+// `os.time` of a table, in UTC, which has its fields put in order.
+#[test]
+fn times() with Alloc, Panic, Sys {
+    prints(
+        "print(os.time{year = 2020, month = 1, day = 1})
+print(os.time{year = 2020, month = 14, day = -3, hour = 1, min = 70, sec = 5})
+print(pcall(os.time, {year = 2020}))
+print(pcall(os.time, {year = 2020, month = 'x', day = 1}))
+local d = {year = 2021, month = 2, day = 31}; os.time(d)
+for _, k in ipairs{'year', 'month', 'day', 'hour', 'min', 'sec', 'wday', 'yday', 'isdst'} do io.write(tostring(d[k]), ' ') end
+print()",
+        "1577880000
+1611799805
+false\tfield 'month' missing in date table
+false\tfield 'month' is not an integer
+2021 3 3 12 0 0 4 62 false 
+",
+    )
+}
+
+// Every format of `io.read`.
+#[test]
+fn reading() with Alloc, Panic, Sys {
+    prints_from(
+        b"12 0x1Fp1rest
+second line
+abcdef
+x y
+ -.5e2z
+more
+end",
+        Heap::new(),
+        "print(io.read('n', 'n', 'l')); print(io.read('L')); print(io.read(3, 0)); print(io.read('l', 'l'))
+print(io.read('n')); print(io.read('a')); print(io.read('a') == '', io.read('l'), io.read(0))
+print(pcall(io.read, 'x'))",
+        "12\t62.0\trest
+second line
+
+abc\t
+def\tx y
+-50.0
+z
+more
+end
+true\tnil\tnil
+false\tbad argument #1 to 'io.read' (invalid format)
+",
+    )
+}
+
+// A syntax error names the line and the word.
+#[test]
+fn syntax_errors() with Alloc, Panic, Sys {
+    for (source, message) in [
+        ("x = = 1", "test:1: unexpected symbol near '='"),
+        ("for i = 1 do end", "test:1: ',' expected near 'do'"),
+        ("if x then", "test:1: 'end' expected near <eof>"),
+        ("local t = {1, 2", "test:1: '}' expected near <eof>"),
+        ("x = 'abc", "test:1: unfinished string near <eof>"),
+        ("return return", "test:1: unexpected symbol near 'return'"),
+        ("goto nowhere", "test:1: no visible label 'nowhere' for <goto> at line 1"),
+        ("break", "test:1: break outside loop at line 1"),
+        ("::a:: ::a::", "test:1: label 'a' already defined on line 1"),
+        ("local x <const> = 1; x = 2", "test:1: attempt to assign to const variable 'x'"),
+        ("f(", "test:1: unexpected symbol near <eof>"),
+        ("x = 1 1", "test:1: unexpected symbol near '1'"),
+        ("goto l; local a; ::l:: print(a)", "test:1: <goto l> at line 1 jumps into the scope of local 'a'"),
+        ("a.b:c = 1", "test:1: function arguments expected near '='"),
+        ("x = }", "test:1: unexpected symbol near '}'"),
+        ("--[[ open", "test:1: unfinished long comment (starting at line 1) near <eof>"),
+        ("local _ENV = {}", "test:1: '_ENV' is not supported near '='"),
+        ("x = 0x", "test:1: malformed number near '0x'"),
+        ("x = '\\q'", "test:1: invalid escape sequence near ''\\q'"),
+        ("function f() return ... end", "test:1: cannot use '...' outside a vararg function near '...'"),
+        ("if x then
+
+
+end end", "test:4: <eof> expected near 'end'"),
+        ("while true do
+
+", "test:3: 'end' expected (to close 'while' at line 1) near <eof>"),
+    ] { prints(source, message) }
+}

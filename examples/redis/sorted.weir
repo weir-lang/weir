@@ -1,0 +1,280 @@
+//! The commands of a sorted set.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use args::{count, float, int, is, number, places, reply_float};
+use db::{Db, Refusal, SYNTAX, Say};
+use key::{Key};
+use keys::{Scan};
+use ranked::{Ranked};
+use resp::{Reply, Request};
+
+const NOT_NUMBER: Refusal = Say("ERR resulting score is not a number (NaN)");
+
+/// `ZADD key [NX | XX] [GT | LT] [CH] [INCR] score member [score member ...]`.
+pub fn zadd(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let (fresh, there, higher, lower, changed, by) = (false, false, false, false, false, false);
+    let i = 2;
+    while i < r.len() {
+        if is(r, i, "NX") {
+            fresh = true
+        } else if is(r, i, "XX") {
+            there = true
+        } else if is(r, i, "GT") {
+            higher = true
+        } else if is(r, i, "LT") {
+            lower = true
+        } else if is(r, i, "CH") {
+            changed = true
+        } else if is(r, i, "INCR") {
+            by = true
+        } else {
+            break
+        };
+        i += 1
+    };
+    let pairs = r.len() - i;
+    if pairs == 0 || pairs % 2 != 0 { throw(SYNTAX) };
+    if fresh && there { throw(Say("ERR XX and NX options at the same time are not compatible")) };
+    if (higher && lower) || (fresh && (higher || lower)) {
+        throw(Say("ERR GT, LT, and/or NX options at the same time are not compatible"))
+    };
+    if by && pairs != 2 { throw(Say("ERR INCR option supports a single increment-element pair")) };
+    // Every score is judged before the first is taken.
+    let scores: Buf<f64> = Buf::new();
+    for k in 0..pairs / 2 { scores.push(float(r, i + 2 * k)) };
+    if there && db.sorted(r.arg(1)).is_none() { return if by { out.nil() } else { out.count(0) } };
+    let z = db.sorted_or_new(r.arg(1));
+    let (added, moved) = (0, 0);
+    let last: Option<f64> = None;
+    for &score in &scores, k in 0.. {
+        let member = r.arg(i + 2 * k + 1);
+        let had = z.score(member);
+        if (fresh && had is Some(_)) || (there && had is None) { continue };
+        if by && let Some(old) = had { score += old };
+        if score.is_nan() { throw(NOT_NUMBER) };
+        if let Some(old) = had && ((higher && score <= old) || (lower && old <= score)) {
+            continue
+        };
+        match z.set(member, score) {
+            None => added += 1,
+            Some(old) => if old != score { moved += 1 },
+        };
+        last = Some(score)
+    };
+    if 0 < added + moved { db.touch(r.arg(1)) } else { db.tidy(r.arg(1)) };
+    if by {
+        match last {
+            Some(x) => reply_float(out, x),
+            None => out.nil(),
+        }
+    } else {
+        out.int(if changed { added + moved } else { added })
+    }
+}
+
+/// `ZINCRBY key by member`.
+pub fn zincrby(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let by = float(r, 2);
+    let old = match db.sorted(r.arg(1)) {
+        Some(z) => z.score(r.arg(3)) ?? 0.0,
+        None => 0.0,
+    };
+    let score = old + by;
+    if score.is_nan() { throw(NOT_NUMBER) };
+    db.sorted_or_new(r.arg(1)).set(r.arg(3), score);
+    db.touch(r.arg(1));
+    reply_float(out, score)
+}
+
+pub fn zrem(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    if db.sorted(r.arg(1)).is_none() { return out.count(0) };
+    let z = db.sorted_or_new(r.arg(1));
+    let n = 0;
+    for i in 2..r.len() { if z.remove(r.arg(i)) is Some(_) { n += 1 } };
+    if 0 < n { db.shrunk(r.arg(1)) };
+    out.int(n)
+}
+
+pub fn zcard(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    out.count(len(db.sorted(r.arg(1))))
+}
+
+fn len(z: Option<&Ranked>) -> usize {
+    match z {
+        Some(z) => z.len(),
+        None => 0,
+    }
+}
+
+pub fn zscore(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    if let Some(z) = db.sorted(r.arg(1)) && let Some(x) = z.score(r.arg(2)) {
+        reply_float(out, x)
+    } else {
+        out.nil()
+    }
+}
+
+/// `ZRANK` and `ZREVRANK`: `key member [WITHSCORE]`.
+pub fn zrank(db: &Db, r: Request, out: &mut Reply, back: Bool) with Alloc, Panic, Throw<Refusal> {
+    let scored = 3 < r.len();
+    if scored && !is(r, 3, "WITHSCORE") { throw(SYNTAX) };
+    let z = db.sorted(r.arg(1));
+    if let Some(z) = z && let (Some(at), Some(score)) = (z.rank(r.arg(2)), z.score(r.arg(2))) {
+        if scored { out.array(2) };
+        out.count(if back { z.len() - 1 - at } else { at });
+        if scored { reply_float(out, score) }
+    } else if scored {
+        out.nil_array()
+    } else {
+        out.nil()
+    }
+}
+
+/// What the two ends of a range are.
+pub enum By: copy {
+    Rank,
+    Score,
+}
+
+// An end of a range of scores, and whether it is itself outside.
+fn limit(b: &[u8]) -> (f64, Bool) with Throw<Refusal> {
+    let (b, open) = match b {
+        [b'(', b @ ..] => (b, true),
+        _ => (b, false),
+    };
+    (number(b) ?? throw(Say("ERR min or max is not a float")), open)
+}
+
+// The ranks between the ends that arguments `min` and `max` are.
+fn between(z: Option<&Ranked>, r: Request, by: By, min: usize, max: usize) -> (usize, usize) with
+    Panic,
+    Throw<Refusal>,
+{
+    match by {
+        Rank => places(int(r, min), int(r, max), len(z)),
+        Score => {
+            let ((lo, above), (hi, below)) = (limit(r.arg(min)), limit(r.arg(max)));
+            let Some(z) = z else { return (0, 0) };
+            (z.count_first(|p| p.score < lo || (above && p.score == lo)), z.count_first(
+                |p| p.score < hi || (!below && p.score == hi),
+            ))
+        },
+    }
+}
+
+/// `ZCOUNT key min max`.
+pub fn zcount(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let (lo, hi) = between(db.sorted(r.arg(1)), r, Score, 2, 3);
+    // None where the ends are the wrong way round.
+    out.count(hi -| lo)
+}
+
+/// `ZRANGE key min max [BYSCORE] [REV] [LIMIT offset count] [WITHSCORES]`, and the older
+/// commands, each one kind `by` of it, `back` where it goes down.
+pub fn zrange(db: &Db, r: Request, out: &mut Reply, by: Option<By>, back: Bool) with
+    Alloc,
+    Panic,
+    Throw<Refusal>,
+{
+    let any = by is None;
+    let by = by ?? Rank;
+    let scored = false;
+    let part: Option<(Int, Int)> = None;
+    let i = 4;
+    while i < r.len() {
+        if any && is(r, i, "BYSCORE") {
+            by = Score
+        } else if any && is(r, i, "REV") {
+            back = true
+        } else if is(r, i, "WITHSCORES") {
+            scored = true
+        } else if is(r, i, "LIMIT") && i + 2 < r.len() {
+            part = Some((int(r, i + 1), int(r, i + 2)));
+            i += 2
+        } else {
+            throw(SYNTAX)
+        };
+        i += 1
+    };
+    if by is Rank && part is Some(_) {
+        throw(
+            Say(
+                "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+            ),
+        )
+    };
+    let z = db.sorted(r.arg(1));
+    let (lo, hi) = if !back {
+        between(z, r, by, 2, 3)
+    } else if by is Rank {
+        // Ranks from the end.
+        let (a, b) = between(z, r, by, 2, 3);
+        (len(z) - b, len(z) - a)
+    } else {
+        between(z, r, by, 3, 2)
+    };
+    // None where the ends are the wrong way round.
+    let n = hi -| lo;
+    if let Some((skip, most)) = part {
+        // None are before the first, and a count below 0 is all.
+        let skip = min(usize::try_from(skip) ?? n, n);
+        n = min(usize::try_from(most) ?? n, n - skip);
+        if back { hi -= skip } else { lo += skip }
+    };
+    if back { lo = max(hi, n) - n } else { hi = lo + n };
+    out.array(if scored { n * 2 } else { n });
+    let Some(z) = z else { return };
+    for p in z.range(lo, hi, back) {
+        out.bulk(p.member.bytes());
+        if scored { reply_float(out, p.score) }
+    }
+}
+
+/// `ZREMRANGEBYSCORE key min max`.
+pub fn zremrange(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let (lo, hi) = between(db.sorted(r.arg(1)), r, Score, 2, 3);
+    if hi <= lo { return out.count(0) };
+    let z = db.sorted_or_new(r.arg(1));
+    let gone: Buf<Key> = Buf::new();
+    for p in z.range(lo, hi, false) { gone.push(Key::new(p.member.bytes())) };
+    for k in &gone {
+        z.remove(k.bytes());
+    };
+    db.shrunk(r.arg(1));
+    out.count(gone.len())
+}
+
+/// `ZPOPMIN` and `ZPOPMAX`: `key [count]`.
+pub fn zpop(db: &mut Db, r: Request, out: &mut Reply, most: Bool) with
+    Alloc,
+    Panic,
+    Throw<Refusal>,
+{
+    let len = len(db.sorted(r.arg(1)));
+    let n = min(if 2 < r.len() { count(r, 2) } else { 1 }, len);
+    out.array(n * 2);
+    if n == 0 { return };
+    let z = db.sorted_or_new(r.arg(1));
+    let gone: Buf<Key> = Buf::new();
+    for p in (if most { z.range(len - n, len, true) } else { z.range(0, n, false) }) {
+        out.bulk(p.member.bytes());
+        reply_float(out, p.score);
+        gone.push(Key::new(p.member.bytes()))
+    };
+    for k in &gone {
+        z.remove(k.bytes());
+    };
+    db.shrunk(r.arg(1))
+}
+
+pub fn zscan(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let z = db.sorted(r.arg(1));
+    Scan::new(r, 2, len(z)).reply(out, |s, i, out| {
+        let Some(z) = z else { return 0 };
+        let Some((k, score)) = z.entry_at(i) else { return 0 };
+        if !s.wants(k.bytes()) { return 0 };
+        out.bulk(k.bytes());
+        reply_float(out, score);
+        2
+    })
+}

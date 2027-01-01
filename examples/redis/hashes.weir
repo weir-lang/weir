@@ -1,0 +1,125 @@
+//! The commands of a hash.
+use std::buf::{Buf};
+use std::bytes::{put_int};
+use args::{int, integer};
+use db::{Db, Refusal, Say};
+use key::{Key};
+use keys::{Scan};
+use resp::{Reply, Request};
+
+// Sets a field: whether it is a new one.
+fn put(db: &mut Db, key: &[u8], field: &[u8], value: &[u8]) -> Bool with Alloc, Throw<Refusal> {
+    let fresh = false;
+    let slot = db.fields_or_new(key).get_or_insert_view(field, |f| {
+        fresh = true;
+        (Key::new(f), Buf::new())
+    });
+    slot.clear();
+    slot.extend_from_slice(value);
+    fresh
+}
+
+/// `HSET` and `HMSET`: `key field value [field value ...]`.
+pub fn hset(db: &mut Db, r: Request, out: &mut Reply, says_ok: Bool) with
+    Alloc,
+    Panic,
+    Throw<Refusal>,
+{
+    let fresh = 0;
+    for i in (2..r.len()).iter().step_by(2) {
+        if put(db, r.arg(1), r.arg(i), r.arg(i + 1)) { fresh += 1 }
+    };
+    db.touch(r.arg(1));
+    if says_ok { out.ok() } else { out.int(fresh) }
+}
+
+pub fn hsetnx(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    if value(db, r, 2) is Some(_) { return out.flag(false) };
+    put(db, r.arg(1), r.arg(2), r.arg(3));
+    db.touch(r.arg(1));
+    out.flag(true)
+}
+
+// The value of the field that argument `i` names.
+fn value(db: &Db, r: Request, i: usize) -> Option<&{db} [u8]> with Throw<Refusal> {
+    Some(db.fields(r.arg(1))?.get_view(r.arg(i))?.as_bytes())
+}
+
+pub fn hget(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    out.maybe(value(db, r, 2))
+}
+
+pub fn hmget(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    // Judged before the reply begins.
+    db.fields(r.arg(1));
+    out.array(r.len() - 2);
+    for i in 2..r.len() { out.maybe(value(db, r, i)) }
+}
+
+/// `HGETALL`, `HKEYS` and `HVALS`.
+pub fn hgetall(db: &Db, r: Request, out: &mut Reply, names: Bool, values: Bool) with
+    Alloc,
+    Panic,
+    Throw<Refusal>,
+{
+    let Some(h) = db.fields(r.arg(1)) else { return out.array(0) };
+    out.array(if names && values { h.len() * 2 } else { h.len() });
+    for (k, v) in h.iter() {
+        if names { out.bulk(k.bytes()) };
+        if values { out.bulk(v) }
+    }
+}
+
+pub fn hlen(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    out.count(match db.fields(r.arg(1)) {
+        Some(h) => h.len(),
+        None => 0,
+    })
+}
+
+pub fn hexists(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    out.flag(value(db, r, 2) is Some(_))
+}
+
+pub fn hstrlen(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    out.count((value(db, r, 2) ?? b"").len())
+}
+
+pub fn hdel(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    if db.fields(r.arg(1)).is_none() { return out.count(0) };
+    let h = db.fields_or_new(r.arg(1));
+    let n = 0;
+    for i in 2..r.len() { if h.remove_view(r.arg(i)).is_some() { n += 1 } };
+    if 0 < n { db.shrunk(r.arg(1)) };
+    out.int(n)
+}
+
+pub fn hincrby(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    let by = int(r, 3);
+    let old = match value(db, r, 2) {
+        Some(b) => integer(b) ?? throw(Say("ERR hash value is not an integer")),
+        None => 0,
+    };
+    let sum = old.checked_add(by) ?? throw(Say("ERR increment or decrement would overflow"));
+    let text: Buf<u8> = Buf::new();
+    put_int(&mut text, sum);
+    put(db, r.arg(1), r.arg(2), &text);
+    db.touch(r.arg(1));
+    out.int(sum)
+}
+
+pub fn hscan(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let h = db.fields(r.arg(1));
+    let len = match h {
+        Some(h) => h.len(),
+        None => 0,
+    };
+    Scan::new(r, 2, len).reply(out, |s, i, out| {
+        let Some(h) = h else { return 0 };
+        let Some((k, v)) = h.entry_at(i) else { return 0 };
+        if !s.wants(k.bytes()) { return 0 };
+        out.bulk(k.bytes());
+        out.bulk(v);
+        2
+    })
+}

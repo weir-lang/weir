@@ -248,6 +248,8 @@ pub fn example_files(ext: &str) -> Vec<PathBuf> {
             "examples/markdown",
             "examples/raft",
             "examples/ffi/sqlite",
+            "examples/sql",
+            "tests/sql",
             "playground/landing",
             "tests/examples-extra",
         ],

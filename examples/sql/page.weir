@@ -1,0 +1,330 @@
+// A page of a tree: entries in the order of their keys, found by a list of places.
+//
+//   [kind u8][0][entries u16][heap u16][holes u16][right u32]  the places, u16 each  …  the cells
+//
+// The places grow up from byte 12 and the cells down from the end, the last at `heap`; `holes`
+// counts the bytes that removed cells left among them. A leaf's cell is an entry, a branch's leads
+// to the page of the keys below its own, and `right` to that of the keys from the last on:
+//
+//   leaf    [key's length u16][value's length u16][the key][the value]
+//   branch  [key's length u16][page u32][the key]
+//
+// A value too long for the page is kept in pages of its own: its length has `SPILLED` set and the
+// cell has `[whole length u32][first page u32]` in its place. Such a page is `[3][0; 3][the next
+// u32]` and then bytes; one that nothing uses is `[0; 4][the next u32]`. Integers are
+// little-endian.
+//
+// The last 4 bytes of every page are a checksum of the rest and of the page's place: `seal` puts
+// it there, and a page from the disk is asked `sealed`, then `sound`, before it is read. What
+// `sound` does not tell is which kind of page belongs where, nor that keys are in order.
+use std::buf::{Buf};
+use std::cmp::{Order};
+use std::hash::{crc32c};
+use std::test::{assert, assert_eq};
+
+pub const PAGE: usize = 4096;
+
+pub struct Page(pub [u8; PAGE]): forget copy;
+
+pub const FREE: u8 = 0;
+pub const LEAF: u8 = 1;
+pub const BRANCH: u8 = 2;
+pub const SPILL: u8 = 3;
+
+const HEAD: usize = 12;
+// Where the checksum is, and the cells end.
+pub const END: usize = PAGE - 4;
+pub const ROOM: usize = END - HEAD;
+const LEAF_HEAD: usize = 4;
+const BRANCH_HEAD: usize = 6;
+
+// At least four entries fit a page, so a page that is split leaves two that hold their halves.
+pub const MAX_CELL: usize = ROOM / 4 - 2;
+pub const MAX_KEY: usize = MAX_CELL - LEAF_HEAD - 8;
+
+pub const SPILLED: u16 = 0x8000;
+
+impl Page {
+    pub fn new(kind: u8) -> Page {
+        let p = Page([0; PAGE]);
+        p.0[0] = kind;
+        store_le(&mut p.0, 4, END.wrap::<u16>());
+        p
+    }
+
+    pub fn seal(&mut self, id: u32) with Panic {
+        store_le(&mut self.0, END, sum(&self.0, id))
+    }
+
+    pub fn sealed(&self, id: u32) -> Bool with Panic {
+        is_sealed(&self.0, id)
+    }
+
+    // Whether it is a tree's: a leaf or a branch.
+    pub fn is_node(&self) -> Bool {
+        self.kind() is LEAF | BRANCH
+    }
+
+    fn u16_at(&self, at: usize) -> usize with Panic {
+        usize::from(load_le::<u16>(&self.0, at))
+    }
+
+    pub fn kind(&self) -> u8 {
+        self.0[0]
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(load_le::<u16>(&self.0, 2))
+    }
+
+    fn heap(&self) -> usize {
+        usize::from(load_le::<u16>(&self.0, 4))
+    }
+
+    fn holes(&self) -> usize {
+        usize::from(load_le::<u16>(&self.0, 6))
+    }
+
+    // The page after this one among the free or the spilled.
+    pub fn next(&self) -> u32 {
+        load_le(&self.0, 4)
+    }
+
+    pub fn set_next(&mut self, to: u32) {
+        store_le(&mut self.0, 4, to)
+    }
+
+    // The bytes that entries and their places take.
+    pub fn used(&self) -> usize with Panic {
+        END - self.heap() - self.holes() + 2 * self.len()
+    }
+
+    fn cell_at(&self, i: usize) -> usize with Panic {
+        self.u16_at(HEAD + 2 * i)
+    }
+
+    // The whole cell of entry `i`, as `push_cell` and `insert_cell` take it.
+    pub fn cell(&self, i: usize) -> &[u8] with Panic {
+        let at = self.cell_at(i);
+        &self.0[at..at + self.cell_len(at)]
+    }
+
+    fn cell_len(&self, at: usize) -> usize with Panic {
+        let key = self.u16_at(at);
+        if self.kind() == BRANCH { return BRANCH_HEAD + key };
+        LEAF_HEAD + key + value_len(load_le(&self.0, at + 2))
+    }
+
+    pub fn key(&self, i: usize) -> &[u8] with Panic {
+        let at = self.cell_at(i);
+        let start = at + if self.kind() == BRANCH { BRANCH_HEAD } else { LEAF_HEAD };
+        &self.0[start..start + self.u16_at(at)]
+    }
+
+    // What a leaf keeps for entry `i`: its value, or where it is spilled, and which.
+    pub fn value(&self, i: usize) -> (&[u8], Bool) with Panic {
+        let at = self.cell_at(i);
+        let len = load_le::<u16>(&self.0, at + 2);
+        let start = at + LEAF_HEAD + self.u16_at(at);
+        (&self.0[start..start + value_len(len)], len & SPILLED != 0)
+    }
+
+    // The page a branch leads to for the keys below key `i`, or for those from the last on.
+    pub fn child(&self, i: usize) -> u32 with Panic {
+        if i == self.len() { load_le(&self.0, 8) } else { load_le(&self.0, self.cell_at(i) + 2) }
+    }
+
+    pub fn set_child(&mut self, i: usize, to: u32) with Panic {
+        let at = if i == self.len() { 8 } else { self.cell_at(i) + 2 };
+        store_le(&mut self.0, at, to)
+    }
+
+    // How many entries are below `key`, and whether the next is `key`.
+    pub fn find(&self, key: &[u8]) -> (usize, Bool) with Panic {
+        let (lo, hi) = (0, self.len());
+        // A table's keys are all of 8 bytes, and one word tells two of them apart.
+        let word = if key.len() == 8 { Some(load_be::<u64>(key, 0)) } else { None };
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let other = self.key(mid);
+            let o = match word {
+                Some(w) if other.len() == 8 => load_be::<u64>(other, 0).cmp(&w),
+                _ => other.cmp(&key),
+            };
+            match o {
+                Less => lo = mid + 1,
+                Equal => return (mid, true),
+                Greater => hi = mid,
+            }
+        }
+        (lo, false)
+    }
+
+    // Which child of a branch has `key`.
+    pub fn route(&self, key: &[u8]) -> usize with Panic {
+        let (i, found) = self.find(key);
+        if found { i + 1 } else { i }
+    }
+
+    pub fn has_room(&self, cell: usize) -> Bool with Panic {
+        self.used() + cell + 2 <= ROOM
+    }
+
+    // Puts `cell` before entry `i`; there is room for it.
+    pub fn insert_cell(&mut self, i: usize, cell: &[u8]) with Panic {
+        let n = self.len();
+        if self.heap() < HEAD + 2 * (n + 1) + cell.len() { self.compact() };
+        let at = self.heap() - cell.len();
+        self.0[at..at + cell.len()].copy_from_slice(cell);
+        let place = HEAD + 2 * i;
+        self.0.copy_within(place, HEAD + 2 * n, place + 2);
+        store_le(&mut self.0, place, at.wrap::<u16>());
+        store_le(&mut self.0, 2, (n + 1).wrap::<u16>());
+        store_le(&mut self.0, 4, at.wrap::<u16>())
+    }
+
+    pub fn push_cell(&mut self, cell: &[u8]) with Panic {
+        self.insert_cell(self.len(), cell)
+    }
+
+    pub fn remove(&mut self, i: usize) with Panic {
+        let n = self.len();
+        let at = self.cell_at(i);
+        let len = self.cell_len(at);
+        if at == self.heap() {
+            store_le(&mut self.0, 4, (at + len).wrap::<u16>())
+        } else {
+            store_le(&mut self.0, 6, (self.holes() + len).wrap::<u16>())
+        };
+        let place = HEAD + 2 * i;
+        self.0.copy_within(place + 2, HEAD + 2 * n, place);
+        store_le(&mut self.0, 2, (n - 1).wrap::<u16>())
+    }
+
+    // Puts `cell` in the place of entry `i`, or answers `false` where it is longer.
+    pub fn overwrite(&mut self, i: usize, cell: &[u8]) -> Bool with Panic {
+        let at = self.cell_at(i);
+        let len = self.cell_len(at);
+        if len < cell.len() { return false };
+        self.0[at..at + cell.len()].copy_from_slice(cell);
+        store_le(&mut self.0, 6, (self.holes() + (len - cell.len())).wrap::<u16>());
+        true
+    }
+
+    // Moves the cells together at the end of the page.
+    fn compact(&mut self) with Panic {
+        let old = *self;
+        *self = Page::new(old.kind());
+        self.set_child(0, old.child(old.len()));
+        for i in 0..old.len() { self.push_cell(old.cell(i)) }
+    }
+
+    // Whether the page, read from a disk, is one this program wrote as far as reading it asks: a
+    // tree's entries lie within it.
+    pub fn sound(&self) -> Bool {
+        let kind = self.kind();
+        if !self.is_node() { return kind is FREE | SPILL };
+        let head = if kind == BRANCH { BRANCH_HEAD } else { LEAF_HEAD };
+        let (n, heap) = (self.len(), self.heap());
+        if END < heap || heap < HEAD +| n *| 2 { return false };
+        let total: usize = 0;
+        for i in 0..n {
+            let place = HEAD +| i *| 2;
+            if END - 2 < place { return false };
+            let at = usize::from(load_le::<u16>(&self.0, place));
+            if at < heap || END - BRANCH_HEAD < at { return false };
+            let value = if kind == BRANCH { 0 } else { value_len(load_le(&self.0, at + 2)) };
+            let len = head +| usize::from(load_le::<u16>(&self.0, at)) +| value;
+            if END - at < len || MAX_CELL < len { return false };
+            total = total +| len
+        };
+        // The cells and the holes fill the heap, so no two cells share a byte unnoticed.
+        total +| self.holes() == END - heap
+    }
+}
+
+// The checksum of a page's bytes as page `id`: a page in another's place is as wrong as a damaged one.
+fn sum(page: &[u8], id: u32) -> u32 with Panic {
+    crc32c(id, &page[..END])
+}
+
+pub fn is_sealed(page: &[u8], id: u32) -> Bool with Panic {
+    load_le::<u32>(page, END) == sum(page, id)
+}
+
+// The bytes a leaf's cell has for a value of this length.
+fn value_len(len: u16) -> usize {
+    if len & SPILLED != 0 { 8 } else { usize::from(len) }
+}
+
+// A leaf's cell in `out`: `value` as it is kept there.
+pub fn leaf_cell(out: &mut Buf<u8>, key: &[u8], value: &[u8], spilled: Bool) with Alloc, Panic {
+    let len = if spilled { SPILLED } else { value.len().wrap::<u16>() };
+    out.clear();
+    out.extend_zeroed(LEAF_HEAD);
+    store_le(&mut out[..], 0, key.len().wrap::<u16>());
+    store_le(&mut out[..], 2, len);
+    out.extend_from_slice(key);
+    out.extend_from_slice(value)
+}
+
+// The key and the page of a branch's cell.
+pub fn branch_entry(cell: &[u8]) -> (&[u8], u32) with Panic {
+    (&cell[BRANCH_HEAD..], load_le(cell, 2))
+}
+
+pub fn branch_cell(out: &mut Buf<u8>, key: &[u8], child: u32) with Alloc, Panic {
+    out.clear();
+    out.extend_zeroed(BRANCH_HEAD);
+    store_le(&mut out[..], 0, key.len().wrap::<u16>());
+    store_le(&mut out[..], 2, child);
+    out.extend_from_slice(key)
+}
+
+#[test]
+fn entries_stay_in_order_and_fill_the_page() with Alloc, Panic {
+    let p = Page::new(LEAF);
+    let cell: Buf<u8> = Buf::new();
+    // 7 is prime to 64, so the keys come in a mixed order.
+    for i in 0..64u8 {
+        let key = [i *% 7 % 64];
+        leaf_cell(&mut cell, &key, &[key[0]; 40], false);
+        assert(p.has_room(cell.len()), "room for 64");
+        p.insert_cell(p.find(&key).0, &cell)
+    };
+    for i in 0..64u8 {
+        assert_eq(p.find(&[i]), (usize::from(i), true));
+        assert_eq(p.value(usize::from(i)), (&[i; 40][..], false))
+    };
+    // Every other one goes, and the holes they leave are room again.
+    for i in 0..32 { p.remove(i) };
+    leaf_cell(&mut cell, b"\xff", &[9; 1000], false);
+    assert(p.has_room(cell.len()), "room in the holes");
+    p.push_cell(&cell);
+    assert_eq(p.len(), 33);
+    assert_eq(p.key(31), b"\x3f");
+    assert_eq(p.value(32).0.len(), 1000);
+    assert(p.sound(), "sound")
+}
+
+// Whatever one byte of a page is changed to, the page is refused or read without a panic.
+#[test]
+fn a_damaged_page_is_refused_or_read() with Alloc, Panic {
+    let p = Page::new(BRANCH);
+    let cell: Buf<u8> = Buf::new();
+    for i in 0..4u8 {
+        branch_cell(&mut cell, &[i; 3], 7);
+        p.push_cell(&cell)
+    };
+    for at in 0..HEAD + 8 {
+        for flip in [1u8, 8, 128, 255] {
+            let q = p;
+            q.0[at] ^= flip;
+            if q.sound() && q.is_node() {
+                for i in 0..q.len() {
+                    let _ = (q.key(i), q.cell(i));
+                }
+            }
+        }
+    }
+}

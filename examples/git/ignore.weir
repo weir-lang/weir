@@ -1,0 +1,255 @@
+//! `.gitignore` files: which files that are in no index are of no interest either (git's
+//! Documentation/gitignore).
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+
+struct Rule {
+    // The directory whose `.gitignore` has it, with a `/` after it, or nothing for the top.
+    base: Buf<u8>,
+    pattern: Buf<u8>,
+    // `!`: what it matches is of interest after all.
+    keep: Bool,
+    // A `/` at its end: it is for directories alone.
+    dirs: Bool,
+    // No other `/` in it: it is matched against the name alone, at any depth.
+    name: Bool,
+}
+
+/// The rules in force, the later ones over the earlier.
+pub struct Ignore {
+    rules: Buf<Rule>,
+}
+
+impl Ignore {
+    pub fn new() -> Ignore with Alloc {
+        Ignore { rules: Buf::new() }
+    }
+
+    /// How many rules there are, for `truncate` to come back to.
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Drops the rules past the first `n`: those of a directory that a walk leaves.
+    pub fn truncate(&mut self, n: usize) with Free {
+        self.rules.truncate(n)
+    }
+
+    /// Adds the rules of `text`, the `.gitignore` of the directory `base`, which is empty or ends in
+    /// `/`.
+    pub fn add(&mut self, base: &[u8], text: &[u8]) with Alloc {
+        for line in text.lines() {
+            // Spaces at the end count only after a `\`.
+            let line = {
+                let end = line.trim_end_with(|b| b == b' ');
+                if end.ends_with(b"\\") && end.len() < line.len() {
+                    &line[..end.len() + 1]
+                } else {
+                    end
+                }
+            };
+            if line.is_empty() || line.starts_with(b"#") { continue };
+            let (line, keep) = match line {
+                [b'!', rest @ ..] => (rest, true),
+                _ => (line, false),
+            };
+            let (line, dirs) = match line {
+                [rest @ .., b'/'] => (rest, true),
+                _ => (line, false),
+            };
+            let name = line.find_byte(b'/').is_none();
+            let line = line.strip_prefix(b"/") ?? line;
+            if line.is_empty() { continue };
+            self.rules.push(Rule {
+                base: Buf::from_slice(base),
+                pattern: Buf::from_slice(line),
+                keep,
+                dirs,
+                name,
+            })
+        }
+    }
+
+    /// Whether the file or directory `path` is ignored. The directories above it are not asked: a
+    /// walk does not enter one that is ignored.
+    pub fn is_ignored(&self, path: &[u8], dir: Bool) -> Bool {
+        let name = match path.rsplit_once(b'/') {
+            Some((_, name)) => name,
+            None => path,
+        };
+        for r in self.rules.iter().rev() {
+            if r.dirs && !dir { continue };
+            let Some(beneath) = path.strip_prefix(&r.base) else { continue };
+            if matches(&r.pattern, if r.name { name } else { beneath }) { return !r.keep }
+        };
+        false
+    }
+}
+
+// Whether `pattern` is all of `text`, as git's `wildmatch` has it: `*` and `?` stop at a `/`, and
+// `**` between two of them, or at an end, stands for any directories.
+fn matches(pattern: &[u8], text: &[u8]) -> Bool {
+    matched(pattern, text) is Whole
+}
+
+// How a pattern stands to a text. The last two say that a `*` before the pattern need not try to
+// stand for more: without them `a*a*a*a*b` would take years to match no `aaaa…`.
+enum Fit: copy {
+    Whole,
+    Not,
+    // The text ended before the pattern.
+    Short,
+    // A `*` would have to stand for a `/`.
+    AtSlash,
+}
+
+fn matched(pattern: &[u8], text: &[u8]) -> Fit {
+    let (p, t) = (pattern, text);
+    loop {
+        match p {
+            [] => return if t.is_empty() { Whole } else { Not },
+            [b'*', ..] => {
+                let after = p.trim_start_with(|b| b == b'*');
+                let starts = pattern.len() == p.len()
+                    || {
+                        let before = pattern.len() -% p.len();
+                        pattern.get(before -% 1).copied() == Some(b'/')
+                    };
+                if 2 <= p.len() -% after.len() && starts {
+                    match after {
+                        // `a/**`: all that is inside.
+                        [] => return Whole,
+                        // `**/a`: at any depth, none included.
+                        [b'/', rest @ ..] => {
+                            let t = t;
+                            loop {
+                                match matched(rest, t) {
+                                    Not | AtSlash => (),
+                                    fit => return fit,
+                                };
+                                t = match t.split_once(b'/') {
+                                    Some((_, below)) => below,
+                                    None => return Short,
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                };
+                let t = t;
+                loop {
+                    match matched(after, t) {
+                        Not => (),
+                        fit => return fit,
+                    };
+                    match t {
+                        [] => return Short,
+                        [b'/', ..] => return AtSlash,
+                        [_, rest @ ..] => t = rest,
+                    }
+                }
+            },
+            _ => {
+                let [c, rest_t @ ..] = t else { return Short };
+                let rest = one(p, *c) ?? return Not;
+                p = rest;
+                t = rest_t
+            },
+        }
+    }
+}
+
+// The pattern after its first part, where that part matches the byte `c`.
+fn one(p: &[u8], c: u8) -> Option<&[u8]> {
+    match p {
+        [b'?', rest @ ..] => if c == b'/' { None } else { Some(rest) },
+        [b'\\', x, rest @ ..] => if *x == c { Some(rest) } else { None },
+        [b'[', rest @ ..] => {
+            let (rest, not) = match rest {
+                [b'!' | b'^', rest @ ..] => (rest, true),
+                _ => (rest, false),
+            };
+            let in_set = false;
+            let first = true;
+            loop {
+                let (low, after) = member(rest)?;
+                if rest.starts_with(b"]") && !first { break };
+                first = false;
+                rest = after;
+                let high = low;
+                if let [b'-', end @ ..] = rest && !end.starts_with(b"]") {
+                    let (x, after) = member(end)?;
+                    high = x;
+                    rest = after
+                };
+                if low <= c <= high { in_set = true }
+            };
+            if in_set == not || c == b'/' { None } else { rest.strip_prefix(b"]") }
+        },
+        [x, rest @ ..] => if *x == c { Some(rest) } else { None },
+        [] => None,
+    }
+}
+
+// A byte of a `[…]`, and what follows it.
+fn member(p: &[u8]) -> Option<(u8, &[u8])> {
+    match p {
+        [b'\\', x, rest @ ..] => Some((*x, rest)),
+        [x, rest @ ..] => Some((*x, rest)),
+        [] => None,
+    }
+}
+
+// The answers are those of `git check-ignore`.
+#[test]
+fn matches_as_git_does() with Panic {
+    for (pattern, yes, no) in &[
+        (b"*.o", b"a.o", b"a.oo"),
+        (b"a?c", b"abc", b"a/c"),
+        (b"a*c", b"ac", b"a/c"),
+        (b"a*b*c", b"axbbxc", b"axbbx"),
+        (b"a*a*a*a*a*a*a*a*b", b"aaaaaaaaaaaab", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        (b"**/a*/b*c", b"x/ab/ab/bxc", b"x/ab/ab/bx"),
+        (b"**/foo", b"foo", b"a/foo/b"),
+        (b"**/foo", b"a/b/foo", b"xfoo"),
+        (b"a/**", b"a/b/c", b"a"),
+        (b"a/**/b", b"a/b", b"a/xb"),
+        (b"a/**/b", b"a/x/y/b", b"a/x/y"),
+        (b"foo**bar", b"fooxbar", b"foo/bar"),
+        (b"[a-c]x", b"bx", b"dx"),
+        (b"[!a-c]x", b"dx", b"bx"),
+        (b"[]-]", b"]", b"a"),
+        (b"[a-]", b"-", b"b"),
+        (b"\\*", b"*", b"a"),
+        (b"[", b"none", b"["),
+    ] {
+        assert(!matches(*pattern, *no), "it matches too much");
+        if *pattern != b"[" { assert(matches(*pattern, *yes), "it matches") }
+    }
+}
+
+#[test]
+fn the_last_rule_that_matches_counts() with Alloc, Panic {
+    let rules = Ignore::new();
+    rules.add(b"", b"# made\n*.o\n!keep.o\n/top\nout/\ndoc/*.txt\nspace\\ \nplain  \n");
+    rules.add(b"sub/", b"/here\n*.c\n");
+    for (path, dir, want) in &[
+        (b"a.o", false, true),
+        (b"x/a.o", false, true),
+        (b"x/keep.o", false, false),
+        (b"top", false, true),
+        (b"x/top", false, false),
+        (b"x/out", true, true),
+        (b"out", false, false),
+        (b"doc/a.txt", false, true),
+        (b"doc/b/a.txt", false, false),
+        (b"space ", false, true),
+        (b"plain", false, true),
+        (b"sub/here", false, true),
+        (b"sub/x/here", false, false),
+        (b"sub/x/a.c", false, true),
+        (b"a.c", false, false),
+    ] { assert_eq(rules.is_ignored(*path, *dir), *want) };
+    rules.truncate(rules.len() - 2);
+    assert(!rules.is_ignored(b"sub/here", false), "the walk has left it")
+}

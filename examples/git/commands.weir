@@ -1,0 +1,734 @@
+//! The commands: each takes a repository and what the user asked, and appends what it has to say to
+//! `out`, or to standard output as it goes where that may be long.
+use checkout::{Move, clear, move_files};
+use config::{Config};
+use error::{Error, Files, Objects, at, if_there};
+use index::{Index};
+use lock::{release, take};
+use object::{Commit, Id, Kind, MODE_COMMIT, MODE_FILE, Object, Person, Short, Tree, canonical, entries, hash, parse_when, put_entry};
+use refs::{Branch, Detached, head, head_commit, in_way, is_safe, lookup, peel, resolve, set_head, update};
+use repack::{write};
+use show::{put_change, put_commit, put_oneline, put_path, put_summary};
+use store::{Store, put_plain};
+use std::buf::{Buf};
+use std::calendar::{Offset, OffsetDateTime, Timestamp};
+use std::cmp::{Eq, Ord, Reverse};
+use std::compress::{Level};
+use std::env::{GivenEnv, var};
+use std::error::{ErrorKind};
+use std::fs::{Dir};
+use std::heap::{BinaryHeap};
+use std::io::{Write, write_all};
+use std::memfs::{MemFs, root};
+use std::set::{HashSet};
+use std::sim::{SimClock, SimWallClock};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_eq, assert_ok, assert_some};
+use std::time::{WallClock};
+use std::zone::{TimeZone};
+use worktree::{Change, Repo, between_trees, index_to_work, is_same, tree_to_index, untracked, write_tree};
+
+fn refused(why: String) -> Error {
+    Refused(why)
+}
+
+/// Sends `out` on, and empties it.
+fn send(out: &mut Buf<u8>) -> Result<Unit, Error> with Alloc, Write {
+    let sent = at(b"standard output", write_all(out));
+    out.clear();
+    sent
+}
+
+/// Makes an empty repository in `work`, on the branch `main`; one that is there is left as it is.
+pub fn init(work: &Dir, out: &mut Buf<u8>) -> Result<Unit, Error> with Files {
+    let there = at(b".git", work.try_exists(b".git/HEAD"))?;
+    for dir in &[
+        b".git/objects/info",
+        b".git/objects/pack",
+        b".git/refs/heads",
+        b".git/refs/tags",
+    ] { at(*dir, work.create_dir_all(*dir))? };
+    if there {
+        out.extend_from_slice(b"Reinitialized existing Git repository in .git/\n");
+        return Ok(())
+    };
+    let config = b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n";
+    at(b".git/config", work.write_all(b".git/config", config))?;
+    // Last: a directory is a repository once it has it.
+    at(b".git/HEAD", work.write_all(b".git/HEAD", b"ref: refs/heads/main\n"))?;
+    out.extend_from_slice(b"Initialized empty Git repository in .git/\n");
+    Ok(())
+}
+
+/// Shows the name `data` has as an object of kind `kind`, and keeps it where there is a `repo`.
+pub fn hash_object(
+    repo: Option<&mut Repo>,
+    kind: Kind,
+    data: &[u8],
+    out: &mut Buf<u8>,
+) -> Result<Unit, Error> with Files {
+    let ok = match kind {
+        Tree => entries(data).is_whole(),
+        Commit => Commit::parse(data).is_some(),
+        _ => true,
+    };
+    if !ok { return Err(refused(String::from_fmt(f"this is no {kind}"))) };
+    let id = match repo {
+        Some(repo) => repo.store.write(kind, data)?,
+        None => hash(kind, data),
+    };
+    append_fmt(out, f"{id}\n");
+    Ok(())
+}
+
+/// What `cat-file` shows of an object.
+pub enum Aspect: copy {
+    Type,
+    Size,
+    Pretty,
+}
+
+/// Shows the object `name` names.
+pub fn cat_file(
+    repo: &Repo,
+    aspect: Aspect,
+    name: &[u8],
+    out: &mut Buf<u8>,
+) -> Result<Unit, Error> with Objects {
+    let id = resolve(&repo.git, &repo.store, name)?;
+    let Object { kind, data } = repo.store.read(id)?;
+    match aspect {
+        Type => append_fmt(out, f"{kind}\n"),
+        Size => append_fmt(out, f"{data.len()}\n"),
+        Pretty => {
+            if kind != Tree {
+                out.extend_from_slice(&data);
+                return Ok(())
+            };
+            if !entries(&data).is_whole() { return Err(Unusable(id, "damaged")) };
+            for e in entries(&data) {
+                let what = match e.mode {
+                    0o40000 => Kind::Tree,
+                    MODE_COMMIT => Kind::Commit,
+                    _ => Kind::Blob,
+                };
+                append_fmt(out, f"{canonical(e.mode):06o} {what} {e.id}\t");
+                put_path(out, "", e.name);
+                out.push(b'\n')
+            }
+        },
+    };
+    Ok(())
+}
+
+/// Adds the files at and beneath `paths` to the index.
+pub fn add(repo: &mut Repo, paths: &[Buf<u8>]) -> Result<Unit, Error> with Objects {
+    // The lock first: what another git adds after the index is read would be lost.
+    take(&repo.git, b"index")?;
+    let ready = Index::read(&repo.git).and_then(|index| {
+        worktree::add(repo, &mut index, paths)?;
+        Ok(index)
+    });
+    match ready {
+        Ok(index) => index.write(&repo.git),
+        Err(why) => {
+            release(&repo.git, b"index");
+            Err(why)
+        },
+    }
+}
+
+fn tree_of(repo: &Repo, commit: Option<Id>) -> Result<Option<Id>, Error> with Objects {
+    let id = commit ?? return Ok(None);
+    Ok(Some(peel(&repo.store, id, Some(Tree))?))
+}
+
+// Git's two letters for a file by the sides it has: the base 1, ours 2, theirs 4.
+const LETTERS: [Str; 8] = ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"];
+
+// The files a merge or the like left with more than one side, and git's letters for each.
+fn conflicts(index: &Index) -> Buf<(&[u8], Str)> with Alloc {
+    let all: Buf<(&[u8], Str)> = Buf::new();
+    let files = index.entries();
+    // The sides of one path stand side by side.
+    let sides: usize = 0;
+    for e in files, i in 1.. {
+        if 0 < e.stage <= 3 { sides |= 1usize << (e.stage -% 1 & 3) };
+        if files.get(i).is_some_and(|next| next.path == e.path) { continue };
+        if sides != 0 { all.push((&e.path[..], LETTERS[sides & 7])) };
+        sides = 0
+    };
+    all
+}
+
+/// Shows what differs between the last commit, the index and the work tree.
+pub fn status(repo: &Repo, short: Bool, out: &mut Buf<u8>) -> Result<Unit, Error> with
+    Objects,
+    Panic,
+{
+    let index = Index::read(&repo.git)?;
+    let last = head_commit(&repo.git)?;
+    let staged = tree_to_index(&repo.store, tree_of(repo, last)?, &index)?;
+    let refreshed = 0usize;
+    let changed = index_to_work(repo, &mut index, &mut refreshed)?;
+    // What was read to be sure need not be read the next time.
+    if 0 < refreshed { index.write_if_same(&repo.git) };
+    let others = untracked(repo, &index, true)?;
+    let unmerged = conflicts(&index);
+    let staged: Buf<&Change> = staged.iter().filter(
+        |c| !unmerged.iter().any(|u| u.0 == &c.path[..]),
+    ).collect();
+    if short {
+        let rows: Buf<(&[u8], u8, u8)> = Buf::new();
+        for c in &staged { rows.push((&c.path[..], c.letter(), b' ')) };
+        for c in &changed {
+            match rows.position(|r| r.0 == &c.path[..]) {
+                Some(i) => rows[i].2 = c.letter(),
+                None => rows.push((&c.path[..], b' ', c.letter())),
+            }
+        };
+        for (path, how) in &unmerged { rows.push((*path, how.byte(0), how.byte(1))) };
+        rows.sort_by(|a, b| a.0 < b.0);
+        for &(path, x, y) in &rows {
+            out.extend_from_slice(&[x, y, b' ']);
+            put_short_path(out, path)
+        };
+        for path in &others {
+            out.extend_from_slice(b"?? ");
+            put_short_path(out, path)
+        };
+        return Ok(())
+    };
+    match head(&repo.git)? {
+        Branch(name) => {
+            out.extend_from_slice(b"On branch ");
+            out.extend_from_slice(name.strip_prefix(b"refs/heads/") ?? &name)
+        },
+        Detached(id) => append_fmt(out, f"HEAD detached at {repo.store.short(id)?}"),
+    };
+    out.push(b'\n');
+    if last.is_none() { out.extend_from_slice(b"\nNo commits yet\n\n") };
+    let list = |out: &mut Buf<u8>, title: Str, all: &[&Change]| {
+        if all.is_empty() { return };
+        append_fmt(out, f"{title}:\n");
+        for c in all {
+            out.extend_from_str(match c.letter() {
+                b'A' => "\tnew file:   ",
+                b'D' => "\tdeleted:    ",
+                b'M' => "\tmodified:   ",
+                _ => "\ttypechange: ",
+            });
+            put_path(out, "", &c.path);
+            out.push(b'\n')
+        };
+        out.push(b'\n')
+    };
+    list(out, "Changes to be committed", &staged);
+    if !unmerged.is_empty() {
+        out.extend_from_slice(b"Unmerged paths:\n");
+        for (path, how) in &unmerged {
+            const WAYS: [(Str, Str); 7] = [
+                ("DD", "both deleted:    "),
+                ("AU", "added by us:     "),
+                ("UD", "deleted by them: "),
+                ("UA", "added by them:   "),
+                ("DU", "deleted by us:   "),
+                ("AA", "both added:      "),
+                ("UU", "both modified:   "),
+            ];
+            let way = WAYS.iter().find(|w| w.0 == *how).map(|w| w.1) ?? "";
+            append_fmt(out, f"\t{way}");
+            put_path(out, "", *path);
+            out.push(b'\n')
+        };
+        out.push(b'\n')
+    };
+    let changed: Buf<&Change> = changed.iter().collect();
+    list(out, "Changes not staged for commit", &changed);
+    if !others.is_empty() {
+        out.extend_from_slice(b"Untracked files:\n");
+        for path in &others {
+            out.push(b'\t');
+            put_path(out, "", path);
+            out.push(b'\n')
+        };
+        out.push(b'\n')
+    };
+    if !staged.is_empty() { return Ok(()) };
+    out.extend_from_str(
+        if !changed.is_empty() || !unmerged.is_empty() {
+            "no changes added to commit\n"
+        } else if !others.is_empty() {
+            "nothing added to commit but untracked files present\n"
+        } else if last.is_none() {
+            "nothing to commit\n"
+        } else {
+            "nothing to commit, working tree clean\n"
+        },
+    );
+    Ok(())
+}
+
+// The short form quotes a path with a space too.
+fn put_short_path(out: &mut Buf<u8>, path: &[u8]) with Alloc {
+    let start = out.len();
+    put_path(out, "", path);
+    if path.contains(&b' ') && out.as_slice().get(start).copied() != Some(b'"') {
+        out.truncate(start);
+        out.push(b'"');
+        out.extend_from_slice(path);
+        out.push(b'"')
+    };
+    out.push(b'\n')
+}
+
+/// Who makes a commit, and when: the environment's `GIT_<ROLE>_NAME`, `_EMAIL` and `_DATE` first,
+/// then the repository's `user.name` and `user.email`, and the clock in the user's `zone`.
+struct Signature {
+    who: Buf<u8>,
+    when: OffsetDateTime,
+}
+
+impl Signature {
+    fn of(role: Str, config: &Config, zone: &TimeZone) -> Result<Signature, Error> with
+        Alloc,
+        Env,
+        WallClock,
+    {
+        let get = |part: Str, setting: &[u8]| -> Result<Buf<u8>, Error> {
+            let name = String::from_fmt(f"GIT_{role}_{part}");
+            // What would end the line or the name is left out, as git leaves it out.
+            let clean = |b: &[u8]| -> Buf<u8> {
+                let kept: Buf<u8> = b.iter().copied().filter(
+                    |c| !(*c is b'<' | b'>' | b'\n' | 0),
+                ).collect();
+                Buf::from_slice(kept.trim())
+            };
+            if let Some(v) = var(name.as_bytes()) && !v.trim().is_empty() { return Ok(clean(&v)) };
+            if let Some(v) = config.get(setting) { return Ok(clean(v)) };
+            Err(
+                Refused(
+                    String::from_fmt(
+                        f"who are you? set {name}, or {setting} in .git/config (your home's is out of this program's reach)",
+                    ),
+                ),
+            )
+        };
+        let who = get("NAME", b"user.name")?;
+        let mail = get("EMAIL", b"user.email")?;
+        who.extend_from_slice(b" <");
+        who.extend_from_slice(&mail);
+        who.push(b'>');
+        let name = String::from_fmt(f"GIT_{role}_DATE");
+        let Some(date) = var(name.as_bytes()) else {
+            return Ok(Signature { who, when: zone.at(Timestamp::now()) })
+        };
+        let when = read_date(date.trim()) ?? return Err(
+            Refused(
+                String::from_fmt(
+                    f"{name} is not of the form 1112911993 -0700, or 2005-04-07T22:13:13Z",
+                ),
+            ),
+        );
+        Ok(Signature { who, when })
+    }
+
+    fn person(&self) -> Person {
+        Person { who: &self.who, when: self.when }
+    }
+}
+
+fn read_date(date: &[u8]) -> Option<OffsetDateTime> {
+    match date.split_once(b' ') {
+        Some((at, zone)) => parse_when(at.strip_prefix(b"@") ?? at, zone),
+        None => OffsetDateTime::parse_rfc3339(date).ok(),
+    }
+}
+
+// The message without spaces at its lines' ends, blank lines around it or more than one in a row.
+fn clean_message(text: &[u8]) -> Buf<u8> with Alloc {
+    let clean: Buf<u8> = Buf::new();
+    let blank = false;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            blank = !clean.is_empty();
+            continue
+        };
+        if blank { clean.push(b'\n') };
+        blank = false;
+        clean.extend_from_slice(line);
+        clean.push(b'\n')
+    };
+    clean
+}
+
+/// Keeps the index as a commit after the last one, and moves the branch to it.
+pub fn commit(
+    repo: &mut Repo,
+    message: &[u8],
+    empty: Bool,
+    zone: &TimeZone,
+    out: &mut Buf<u8>,
+) -> Result<Unit, Error> with Objects, Env, Panic, WallClock {
+    // No other git changes the index meanwhile. This one does not.
+    take(&repo.git, b"index")?;
+    let done = commit_index(repo, message, empty, zone, out);
+    release(&repo.git, b"index");
+    done
+}
+
+fn commit_index(
+    repo: &mut Repo,
+    message: &[u8],
+    empty: Bool,
+    zone: &TimeZone,
+    out: &mut Buf<u8>,
+) -> Result<Unit, Error> with Objects, Env, Panic, WallClock {
+    let message = clean_message(message);
+    if message.is_empty() { return Err(refused(String::from_str("a commit needs a message"))) };
+    if at(b"MERGE_HEAD", repo.git.try_exists(b"MERGE_HEAD"))? {
+        return Err(refused(String::from_str("a merge is under way, which this program cannot end")))
+    };
+    let index = Index::read(&repo.git)?;
+    let tree = write_tree(&mut repo.store, &index)?;
+    let last = head_commit(&repo.git)?;
+    let before = tree_of(repo, last)?;
+    let changes = between_trees(&repo.store, before, Some(tree))?;
+    if changes.is_empty() && !empty {
+        return Err(refused(String::from_str("nothing to commit: the index is as the last commit")))
+    };
+    let author = Signature::of("AUTHOR", &repo.config, zone)?;
+    let committer = Signature::of("COMMITTER", &repo.config, zone)?;
+    let text: Buf<u8> = Buf::new();
+    append_fmt(&mut text, f"tree {tree}\n");
+    if let Some(up) = last { append_fmt(&mut text, f"parent {up}\n") };
+    text.extend_from_slice(b"author ");
+    author.person().put(&mut text);
+    text.extend_from_slice(b"\ncommitter ");
+    committer.person().put(&mut text);
+    text.extend_from_slice(b"\n\n");
+    text.extend_from_slice(&message);
+    let id = repo.store.write(Commit, &text)?;
+
+    let subject = message.lines().next() ?? b"";
+    let first = if last.is_none() { " (initial)" } else { "" };
+    let what: Buf<u8> = Buf::new();
+    append_fmt(&mut what, f"commit{first}: ");
+    what.extend_from_slice(subject);
+    let on = head(&repo.git)?;
+    match &on {
+        Branch(name) => {
+            update(&repo.git, name, last, id, committer.person(), &what)?;
+            refs::log(&repo.git, b"HEAD", last, id, committer.person(), &what)?
+        },
+        Detached(_) => set_head(&repo.git, &Detached(id), last, id, committer.person(), &what)?,
+    };
+    out.push(b'[');
+    match &on {
+        Branch(name) => out.extend_from_slice(name.strip_prefix(b"refs/heads/") ?? name),
+        Detached(_) => out.extend_from_slice(b"detached HEAD"),
+    };
+    append_fmt(
+        out,
+        f"{if last.is_none() { " (root-commit)" } else { "" }} {repo.store.short(id)?}] ",
+    );
+    out.extend_from_slice(subject);
+    out.push(b'\n');
+    if changes.is_empty() { return Ok(()) };
+    put_summary(out, repo, &changes)
+}
+
+// A commit the history has reached: the newest is shown first, and of two of one second the one
+// reached first.
+struct Reached {
+    at: Int,
+    order: usize,
+    id: Id,
+    data: Buf<u8>,
+}
+
+impl Eq for Reached {
+    fn eq(&self, o: &Reached) -> Bool {
+        self.order == o.order
+    }
+}
+
+impl Ord for Reached {
+    fn cmp(&self, o: &Reached) -> Order {
+        (self.at, Reverse(self.order)).cmp(&(o.at, Reverse(o.order)))
+    }
+}
+
+/// Shows `most` commits at most of the history of `name`, the newest first.
+pub fn log(repo: &Repo, name: &[u8], most: usize, oneline: Bool) -> Result<Unit, Error> with
+    Objects,
+    Panic,
+    Write,
+{
+    let start = peel(&repo.store, resolve(&repo.git, &repo.store, name)?, Some(Commit))?;
+    let out: Buf<u8> = Buf::new();
+    let seen: HashSet<Id> = HashSet::new();
+    let next: BinaryHeap<Reached> = BinaryHeap::new();
+    seen.insert(start);
+    next.push(Reached { at: 0, order: 0, id: start, data: repo.store.read_as(start, Commit)? });
+    let shown = 0usize;
+    while shown < most && let Some(r) = next.pop() {
+        let c = Commit::parse(&r.data) ?? return Err(Unusable(r.id, "damaged"));
+        if repo.store.is_end(r.id) { c.parents.clear() };
+        if oneline {
+            put_oneline(&mut out, repo.store.short(r.id)?, &c)
+        } else {
+            if 0 < shown { out.push(b'\n') };
+            let up: Buf<Short> = Buf::new();
+            // A merge's parents alone are shown.
+            if 1 < c.parents.len() { for &p in &c.parents { up.push(repo.store.short(p)?) } };
+            put_commit(&mut out, r.id, &c, &up)
+        };
+        shown += 1;
+        if 1 << 16 <= out.len() { send(&mut out)? };
+        for &up in &c.parents {
+            if !seen.insert(up) { continue };
+            let data = repo.store.read_as(up, Commit)?;
+            let at = {
+                let c = Commit::parse(&data) ?? return Err(Unusable(up, "damaged"));
+                c.committer.when.timestamp().as_secs()
+            };
+            next.push(Reached { at, order: seen.len(), id: up, data })
+        }
+    };
+    send(&mut out)
+}
+
+/// What `diff` compares.
+pub enum Between {
+    /// The index and the work tree.
+    Work,
+    /// The last commit and the index.
+    Staged,
+    /// A commit's tree and the work tree.
+    Since(Buf<u8>),
+    /// Two commits' trees.
+    Two(Buf<u8>, Buf<u8>),
+}
+
+/// Shows what differs between two sides, as a patch.
+pub fn diff(repo: &Repo, between: &Between) -> Result<Unit, Error> with Objects, Panic, Write {
+    let tree = |name: &[u8]| peel(&repo.store, resolve(&repo.git, &repo.store, name)?, Some(Tree));
+    let known = 0usize;
+    let (changes, in_work) = match between {
+        Work => (index_to_work(repo, &mut Index::read(&repo.git)?, &mut known)?, true),
+        Staged => {
+            let last = tree_of(repo, head_commit(&repo.git)?)?;
+            (tree_to_index(&repo.store, last, &Index::read(&repo.git)?)?, false)
+        },
+        Since(name) => (tree_to_work(repo, tree(name)?)?, true),
+        Two(from, to) => (between_trees(&repo.store, Some(tree(from)?), Some(tree(to)?))?, false),
+    };
+    let out: Buf<u8> = Buf::new();
+    for c in &changes {
+        put_change(&mut out, repo, c, in_work)?;
+        if 1 << 16 <= out.len() { send(&mut out)? }
+    };
+    send(&mut out)
+}
+
+// The files of the index that are in the work tree not as they are in `tree`.
+fn tree_to_work(repo: &Repo, tree: Id) -> Result<Buf<Change>, Error> with Objects {
+    let index = Index::read(&repo.git)?;
+    let known = 0usize;
+    let staged = tree_to_index(&repo.store, Some(tree), &index)?;
+    let changed = index_to_work(repo, &mut index, &mut known)?;
+    let changes: Buf<Change> = Buf::new();
+    let rest = changed.into_iter().peekable();
+    for s in staged.into_iter() {
+        while let Some(w) = rest.next_if(|w| w.path < s.path) { changes.push(w) };
+        let after = match rest.next_if(|w| w.path == s.path) {
+            Some(w) => w.after,
+            None => s.after,
+        };
+        if !is_same(s.before, after) {
+            changes.push(Change { path: s.path.clone(), before: s.before, after })
+        }
+    };
+    for w in rest { changes.push(w) };
+    Ok(changes)
+}
+
+/// Makes the index and the work tree what the commit `name` holds, and `HEAD` that branch, or that
+/// commit where `name` is no branch's. With `branch`, makes a branch of that name there first. A
+/// file with changes that are in no commit is kept, and refused where the commit has another; with
+/// `force` it is overwritten, and a merge under way is given up.
+pub fn checkout(
+    repo: &Repo,
+    name: &[u8],
+    branch: Option<Buf<u8>>,
+    force: Bool,
+    zone: &TimeZone,
+    out: &mut Buf<u8>,
+) -> Result<Unit, Error> with Objects, Env, Panic, WallClock {
+    let full = |name: &[u8]| -> Buf<u8> {
+        let b = Buf::from_slice(b"refs/heads/");
+        b.extend_from_slice(name);
+        b
+    };
+    let last = head_commit(&repo.git)?;
+    // A branch goes before a tag of its name here, though not where a commit is asked for.
+    let known = match lookup(&repo.git, &full(name))? {
+        Some(id) => id,
+        None => resolve(&repo.git, &repo.store, name)?,
+    };
+    let id = peel(&repo.store, known, Some(Commit))?;
+    let target = match &branch {
+        Some(b) => {
+            if !is_safe(b) || b.starts_with(b"-") || &b[..] == b"HEAD" {
+                return Err(Refused(String::from_fmt(f"'{b}' cannot be a branch's name")))
+            };
+            if lookup(&repo.git, &full(b))?.is_some() {
+                return Err(Refused(String::from_fmt(f"a branch '{b}' is there")))
+            };
+            if let Some(other) = in_way(&repo.git, &full(b))? {
+                return Err(Refused(String::from_fmt(f"'{b}' cannot be beside {other}")))
+            };
+            Branch(full(b))
+        },
+        None => {
+            if name == b"HEAD" {
+                head(&repo.git)?
+            } else if lookup(&repo.git, &full(name))?.is_some() {
+                Branch(full(name))
+            } else {
+                Detached(id)
+            }
+        },
+    };
+    let who = Signature::of("COMMITTER", &repo.config, zone)?;
+    let to = Move { from: tree_of(repo, last)?, to: tree_of(repo, Some(id))?, force };
+    // Before the index is read, and until it is written.
+    take(&repo.git, b"index")?;
+    if let Err(why) = move_files(repo, to) {
+        release(&repo.git, b"index");
+        return Err(why)
+    };
+    if force { clear(&repo.git)? };
+
+    let what: Buf<u8> = Buf::new();
+    what.extend_from_slice(b"checkout: moving from ");
+    match head(&repo.git)? {
+        Branch(b) => what.extend_from_slice(b.strip_prefix(b"refs/heads/") ?? &b),
+        Detached(id) => append_fmt(&mut what, f"{id}"),
+    };
+    what.extend_from_slice(b" to ");
+    what.extend_from_slice(match &branch {
+        Some(b) => &b[..],
+        None => name,
+    });
+    if let (Some(_), Branch(b)) = (&branch, &target) {
+        update(&repo.git, b, None, id, who.person(), b"branch: Created from HEAD")?
+    };
+    set_head(&repo.git, &target, last, id, who.person(), &what)?;
+    match &target {
+        Branch(b) => append_fmt(
+            out,
+            f"{if branch.is_some() { "Switched to a new branch" } else { "Switched to branch" }} '{b.strip_prefix(b"refs/heads/") ?? b}'\n",
+        ),
+        Detached(id) => append_fmt(out, f"HEAD is now at {repo.store.short(*id)?}\n"),
+    };
+    Ok(())
+}
+
+/// Puts every object of the repository in one pack, and removes the files they were in.
+pub fn repack(repo: &Repo, out: &mut Buf<u8>) -> Result<Unit, Error> with Objects, Panic {
+    let packs = at(b"objects/pack", repo.git.open_dir(b"objects/pack"))?;
+    let made = write(&repo.store, &packs, Level::DEFAULT)?;
+    // An index of many packs would name some that go.
+    for name in &at(b"objects/pack", packs.names())? {
+        if !name.starts_with(b"multi-pack-index") { continue };
+        let gone = match packs.remove(name) {
+            Err(DirectoryNotEmpty) => packs.remove_dir_all(name),
+            gone => gone,
+        };
+        if_there(name, gone)?;
+    };
+    // The packs that were read, and no other: one may have come since, by a fetch.
+    for name in &repo.store.packs() {
+        let file = |end: Str| -> Buf<u8> {
+            let path = name.clone();
+            path.extend_from_str(end);
+            path
+        };
+        if *name == made.name || at(name, packs.try_exists(&file(".keep")))? { continue };
+        // The index first: a pack without one is none.
+        for end in [".idx", ".pack", ".rev", ".bitmap", ".mtimes"] {
+            let path = file(end);
+            if_there(&path, packs.remove(&path))?;
+        }
+    };
+    let loose = Store::open(&repo.git)?.prune_loose()?;
+    append_fmt(
+        out,
+        f"{made.name}: {made.objects} objects, {made.deltas} of them deltas; {loose} loose files removed\n",
+    );
+    Ok(())
+}
+
+#[test]
+fn a_message_is_cleaned_as_git_cleans_it() with Alloc, Panic {
+    assert_eq(&clean_message(b"\n\n one \t\n\n\n two\n\n")[..], b" one\n\n two\n");
+    assert(clean_message(b" \n\n").is_empty(), "nothing is said")
+}
+
+#[test]
+fn dates_read_as_git_takes_them() with Free, Panic {
+    let read = |date: &[u8]| {
+        read_date(date).map(|t| (t.timestamp().as_secs(), t.offset().as_secs()))
+    };
+    assert_eq(read(b"1112911993 -0730"), Some((1112911993, -27000)));
+    assert_eq(read(b"@0 +0100"), Some((0, 3600)));
+    assert_eq(read(b"2005-04-07T15:13:13-07:00"), Some((1112911993, -25200)));
+    assert_eq(read(b"yesterday"), None)
+}
+
+// A repository in memory: files are added, kept and changed, and the commands say so.
+#[test]
+fn a_file_goes_from_new_to_kept_to_changed() with Alloc, Lock, Loopback, Panic {
+    with MemFs(slots());
+    with SimClock(0);
+    with SimWallClock(Timestamp::from_secs(1112911993).expect("a time"));
+    with GivenEnv(
+        b"wgit",
+        &[],
+        &[
+            b"GIT_AUTHOR_NAME=A",
+            b"GIT_AUTHOR_EMAIL=a@b",
+            b"GIT_COMMITTER_NAME=C",
+            b"GIT_COMMITTER_EMAIL=c@d",
+        ],
+    );
+    let out: Buf<u8> = Buf::new();
+    let zone = TimeZone::fixed(assert_some(Offset::from_secs(7200)));
+    let top = root().expect("a root");
+    assert_ok(init(&top, &mut out));
+    top.write_all(b"a", b"one\n").expect("written");
+    let repo = assert_ok(Repo::open(top));
+    let blob = put_plain(&repo.git, Blob, b"one\n");
+    let tree: Buf<u8> = Buf::new();
+    put_entry(&mut tree, MODE_FILE, b"a", blob);
+    put_plain(&repo.git, Tree, &tree);
+    out.clear();
+    assert_ok(status(&repo, true, &mut out));
+    assert_ok(add(&mut repo, &[Buf::from_slice(b".")]));
+    assert_ok(status(&repo, true, &mut out));
+    assert_eq(&out[..], b"?? a\nA  a\n");
+    assert_ok(commit(&mut repo, b"first\n", false, &zone, &mut out));
+    let id = assert_some(assert_ok(head_commit(&repo.git)));
+    let text = assert_ok(repo.store.read_as(id, Commit));
+    let want = b"\nauthor A <a@b> 1112911993 +0200\ncommitter C <c@d> 1112911993 +0200\n\nfirst\n";
+    assert(text.ends_with(want), "who, when and what");
+    let again = commit(&mut repo, b"again", false, &zone, &mut out);
+    assert(again is Err(Refused(_)), "nothing to commit");
+    repo.work.write_all(b"a", b"three\n").expect("written");
+    out.clear();
+    assert_ok(status(&repo, true, &mut out));
+    assert_eq(&out[..], b" M a\n")
+}
