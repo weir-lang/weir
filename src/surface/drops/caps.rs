@@ -184,8 +184,8 @@ impl<'a, 'p> BodyElab<'a, 'p> {
     }
 
     /// The targets of the callbacks among `args`, which the callee may call (rule 6: a call of
-    /// a callback is an abort point): a closure literal's (`outer_targets`) and a `let`-bound
-    /// closure's, added to `out` once each.
+    /// a callback is an abort point): a closure literal's (`outer_targets`), a `let`-bound
+    /// closure's and a callback parameter's own, added to `out` once each.
     pub(super) fn callback_arg_targets(&self, args: &[Expr], out: &mut Vec<Target>) {
         for a in args {
             let mut found = Vec::new();
@@ -193,13 +193,7 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                 ExprKind::Closure { .. } => {
                     self.outer_targets(Child::Expr(a), &mut Vec::new(), &mut found)
                 }
-                ExprKind::Var(x) => {
-                    if let Some(ts) =
-                        (self.lookup_slot(x)).and_then(|id| self.closure_targets.get(&id))
-                    {
-                        found.extend(ts);
-                    }
-                }
+                ExprKind::Var(x) => found = self.call_abort_targets(x, &[]),
                 _ => {}
             }
             for t in found {
@@ -248,10 +242,18 @@ impl<'a, 'p> BodyElab<'a, 'p> {
                         out.extend(self.perform_abort_target(cap, op));
                     }
                 }
-                ExprKind::Call { callee, caps, .. } => {
+                ExprKind::Call {
+                    callee, caps, args, ..
+                } => {
                     self.outer_cap_targets(caps, inner, out);
-                    if !inner.contains(&callee.as_str()) {
-                        out.extend(self.call_abort_targets(callee, &[]));
+                    let passed = args.iter().filter_map(|a| match &a.kind {
+                        ExprKind::Var(x) => Some(x),
+                        _ => None,
+                    });
+                    for f in passed.chain([callee]) {
+                        if !inner.contains(&f.as_str()) {
+                            out.extend(self.call_abort_targets(f, &[]));
+                        }
                     }
                 }
                 ExprKind::Dyn { cap, .. } | ExprKind::New { cap, .. } => {

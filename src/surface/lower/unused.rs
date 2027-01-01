@@ -229,8 +229,8 @@ impl Uses {
         }
     }
 
-    /// `const` `core` is named where its value alone is in the lowered body: in a pattern, or as
-    /// a variant that holds nothing.
+    /// `const` `core` is named where its value alone, or its length, is in the lowered body: in a
+    /// pattern, as a variant that holds nothing, or in `XS.len()`.
     pub fn match_const(&mut self, core: &str) {
         self.matched.push(core.to_string());
     }
