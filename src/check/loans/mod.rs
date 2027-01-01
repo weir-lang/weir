@@ -1175,8 +1175,8 @@ impl Checker<'_> {
     /// `copy_reborrow` of a value read out of place `e` that holds `&mut`s without being one (a
     /// `copy` struct, an enum, an array): an exclusive loan of the storage they point to
     /// (`copied_storage`), taken through the exclusive loans `e`'s storage holds, which a later
-    /// write through `e` ends. Each `&mut` of the copy leads somewhere there, at no path that the
-    /// one loan of them all says.
+    /// write through `e` ends. Each `&mut` of the copy leads somewhere below what those loans share
+    /// (`shared_path`), at no path that the one loan of them all says.
     fn holder_copy(&mut self, ctx: &mut Ctx, flow: &mut Flow, e: &Expr) -> Option<usize> {
         let lp = self.loan_place(ctx, flow, e)?;
         let behind = self.copied_storage(ctx, flow, &lp.base);
@@ -1196,12 +1196,13 @@ impl Checker<'_> {
         );
         let site = LoanSite::Copy(true, e);
         let l = ctx.loan_node(LoanAt::Borrow(e.id), || site.name());
+        let path = ctx.shared_path(through.iter().filter(|&&x| x != l), &behind);
         let reserved = ctx.copy_reserved(e);
         let loan = ctx.nodes.loans.entry(l).or_insert_with(|| Loan {
             excl: true,
             base: BTreeSet::new(),
             behind: BTreeSet::new(),
-            path: vec![Step::Any],
+            path: path.clone(),
             via: BTreeSet::new(),
             past: Vec::new(),
             may: BTreeMap::new(),
@@ -1213,6 +1214,7 @@ impl Checker<'_> {
             repoint: None,
             recv: None,
         });
+        join_into(&mut loan.path, &path);
         loan.base.extend(behind.iter().copied());
         loan.via.extend(through.iter().copied().filter(|&x| x != l));
         if !loan.past.contains(&from) {
@@ -1222,7 +1224,8 @@ impl Checker<'_> {
             base: behind,
             may: ctx.given_whole(&through),
             through,
-            ..LoanPlace::somewhere()
+            path,
+            ..LoanPlace::default()
         };
         (ctx.nodes.loans.get_mut(&l).expect("a loan just taken")).lend_instead(&lp);
         if !reserved {
@@ -3186,6 +3189,36 @@ impl Ctx {
         (self.top_loans(&own(flow, origins)))
             .filter(|l| theirs.iter().any(|o| loans[o].via.contains(l)))
             .collect()
+    }
+
+    /// Where in `storage` the `&mut`s that the exclusive `loans` lent may lead: the steps that all
+    /// of these have in common, and some unknown ones; unknown from the first where some of it is
+    /// lent by none, or by one that lends another place instead.
+    fn shared_path<'a>(
+        &self,
+        loans: impl Iterator<Item = &'a usize>,
+        storage: &BTreeSet<usize>,
+    ) -> Vec<Step> {
+        let mut path: Option<Vec<Step>> = None;
+        let mut left = storage.clone();
+        for loan in loans.filter_map(|l| self.nodes.loans.get(l)) {
+            if loan.base.is_disjoint(storage) {
+                continue;
+            }
+            if loan.holder || loan.repoint.is_some() || !loan.may.is_empty() {
+                return vec![Step::Any];
+            }
+            left.retain(|x| !loan.base.contains(x) || loan.behind.contains(x));
+            match &mut path {
+                Some(p) => _ = join_into(p, &loan.path),
+                None => path = Some(loan.path.clone()),
+            }
+        }
+        let mut path = path.filter(|_| left.is_empty()).unwrap_or_default();
+        if path.last() != Some(&Step::Any) {
+            path.push(Step::Any);
+        }
+        path
     }
 
     /// The node a pointer that may still hold exclusive loan `l` holds (`Repoint::Past`), made
