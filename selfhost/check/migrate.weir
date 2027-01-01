@@ -352,14 +352,17 @@ impl Judge {
             }
         };
         // What a handler of its own borrows of its callers' goes where that handler's token does.
-        if let Runs::Fn(g, _) = p.runs {
-            for &(i, h, _) in rows(&self.m.lent, p.lent) {
-                let held = (Mover::Itself, h);
-                if !(h is Behind(_) | Hold::Callback(_) | Hold::Fields) { continue };
-                if self.sums[u].holds.contains(&held) || !takes_portable(cx, g, i) { continue };
-                self.sums[u].holds.push(held);
-                news = true
-            }
+        for &(i, h, _) in rows(&self.m.lent, p.lent) {
+            let held = (Mover::Itself, h);
+            if !(h is Behind(_) | Hold::Callback(_) | Hold::Fields) { continue };
+            // Of code that is not seen those alone are there whose type says it (check::moves `goes`).
+            let goes = if let Runs::Fn(g, _) = p.runs { takes_portable(cx, g, i) } else { true };
+            if !goes || self.sums[u].holds.contains(&held) { continue };
+            self.sums[u].holds.push(held);
+            if let Some(k) = kept(h) {
+                self.sums[u].whys.push((Mover::Itself, k, Cause::Elsewhere))
+            };
+            news = true
         };
         for &(h, _, _, fixed) in &self.lent(cx, u, p) {
             if h is Behind(_) | Hold::Callback(_) | Hold::Fields
@@ -1144,19 +1147,26 @@ impl Judge {
     fn portables(&self, cx: &mut Cx, u: usize, p: Point, sent: &HashSet<(usize, u32)>) with
         Checking,
     {
-        let Runs::Fn(g, _) = p.runs else { return };
-        let v = self.f.known(g);
         let told: Buf<u32> = Buf::new();
         for &(i, is, w) in rows(&self.m.lent, p.lent) {
             if is != Hold::Stays { continue };
-            let goes = takes_portable(cx, g, i)
-                || match v {
-                    Some(v) => sent.contains(&(v, i)),
-                    None => asks_portable(cx, g, i),
-                };
+            let goes = if let Runs::Fn(g, _) = p.runs {
+                takes_portable(cx, g, i)
+                    || match self.f.known(g) {
+                        Some(v) => sent.contains(&(v, i)),
+                        None => asks_portable(cx, g, i),
+                    }
+            } else {
+                true
+            };
             if !goes || told.contains(&i) { continue };
             told.push(i);
-            tells(Rule::Bound, p.line, || say_move::borrows(cx, &self.f, u, p, i, w))
+            let caps = match p.runs {
+                Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps) => caps,
+                _ => continue,
+            };
+            let b = rows(&self.m.by, caps).get(usize::from(i)).copied() ?? continue;
+            tells(Rule::Bound, p.line, || say_move::borrows(cx, &self.f, u, p, (i, b), w))
         }
     }
 
@@ -1992,6 +2002,20 @@ impl Judge {
                                 let own = k == 0 && is is Hold::Stays && of.at.is_none();
                                 if own && cx.ty(of.ty) is Ty::Borrow(_, _) { continue };
                                 out.push(Kept { by, is, of, how: Route::Arg(i) })
+                            };
+                            // A closure holds the tokens it enters by too, whose bounds alone say that they
+                            // may go; of one that is to be `portable` each is asked where it is supplied.
+                            let holds = a.code.is_some() && !(a.to is Taken::Shares);
+                            if holds && by is Mover::Callback(_) {
+                                let stays = rows(&self.m.by, a.enters).iter().any(
+                                    |b| !(self.stays(cx, u, *b) is Stays::Never),
+                                );
+                                if stays {
+                                    out.push(Kept {
+                                        how: Route::Arg(i),
+                                        ..Kept::plain(by, Hold::Stays)
+                                    })
+                                }
                             }
                         },
                         Fields => for &(is, of) in fields {

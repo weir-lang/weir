@@ -1444,9 +1444,12 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
         if from < w.row && w.row < to && over != Some(c) { withs.push(row::whose(cx, c)) }
     };
     let lent: Buf<(u32, Hold, Whose)> = Buf::new();
-    if let (Wanted::Call(k), Runs::Fn(_, _)) = (w.what, runs) {
-        let caps = Buf::from_slice(rows(&cx.here.trace.deps, cx.here.trace.calls[k].caps));
+    if let (Wanted::Call(k), Runs::Fn(_, _) | Runs::Callback(_, _) | Runs::Boxed(_)) = (w.what, runs) {
+        let c = cx.here.trace.calls[k];
+        let caps = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
         for &i in &caps, k in 0u32.. {
+            // Of code that no name is of, the type says which goes to another thread.
+            if let Unseen(l) = c.what && !goes(cx, l, k) { continue };
             // The tokens it was given go with it.
             let all: Buf<InstId> = Buf::new();
             all.push(i);
@@ -1552,6 +1555,16 @@ fn borrowed(cx: &mut Cx, s: &Nodes, runs: Runs, row: usize) -> Buf<(Hold, Whose)
     // It is gone by then.
     storages(cx, s, Node::Was(l), &mut out);
     out.done()
+}
+
+// Whether the type of `l`, a closure whose body is not seen, says that the `i`th capability it takes may go to
+// another thread.
+fn goes(cx: &Cx, l: LocalId, i: u32) -> Bool with Panic {
+    let t = cx.types.stripped(cx.local_of(l).ty);
+    if let Ty::Boxed(_, u) = cx.ty(t) { t = u };
+    let Ty::Fn(f) | Ty::Dyn(_, _, _, f) = cx.ty(t) else { return false };
+    let c = cx.types.caps.at(cx.types.fn_of(f).caps).get(usize::from(i)).copied() ?? return false;
+    cx.types.attrs.at(cx.types.bound_of(c.bound).attrs).iter().any(|x| *x is BoundAttr::Portable)
 }
 
 fn views(cx: &mut Cx, f: &Follow, runs: Runs) -> Buf<By> with Alloc, Panic {
