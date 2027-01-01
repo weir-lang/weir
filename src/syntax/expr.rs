@@ -145,7 +145,58 @@ impl Block {
     }
 }
 
+impl Block {
+    /// Whether it is an executor's worker and no more: `loop { if slot_next(self.s) { … } else if
+    /// slot_inflight(self.s) > 0 { … } else { break } }`, on one table of the handler's. Begun where
+    /// that has nothing ready, running or in flight it does nothing, so a `par` of such branches that
+    /// do not read which they are may start one once there is work for it (rt.c `WeirCrew`).
+    pub fn is_worker(&self) -> bool {
+        let Some(ExprKind::Loop(None, b)) = self.only() else {
+            return false;
+        };
+        let Some(ExprKind::If(ready, _, rest)) = b.only() else {
+            return false;
+        };
+        let Some(ExprKind::If(flying, _, none)) = rest.only() else {
+            return false;
+        };
+        let ExprKind::Binary(BinOp::Gt, n, zero) = &flying.kind else {
+            return false;
+        };
+        let table = ready.table_of(SlotOp::Next);
+        table.is_some()
+            && table == n.table_of(SlotOp::Inflight)
+            && matches!(zero.kind, ExprKind::Int(0) | ExprKind::IntLit(0, _))
+            && matches!(none.only(), Some(ExprKind::Break(None, None)))
+    }
+
+    /// Its one expression, if that is all it has.
+    fn only(&self) -> Option<&ExprKind> {
+        match (&self.stmts[..], &self.tail) {
+            ([], Some(e)) => Some(&e.kind),
+            ([Stmt::Expr(e)], None) => Some(&e.kind),
+            _ => None,
+        }
+    }
+}
+
 impl Expr {
+    /// The field `s` where it is `op(self.s)`.
+    fn table_of(&self, op: SlotOp) -> Option<&str> {
+        let ExprKind::Call { callee, args, .. } = &self.kind else {
+            return None;
+        };
+        match &args[..] {
+            [e] if Builtin::from_name(callee) == Some(Builtin::Slot(op)) => match &e.kind {
+                ExprKind::Field(of, s) => {
+                    matches!(&of.kind, ExprKind::Var(v) if v == "self").then_some(s.as_str())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn begins_at_next(&self) -> bool {
         match &self.kind {
             ExprKind::Loop(_, b)

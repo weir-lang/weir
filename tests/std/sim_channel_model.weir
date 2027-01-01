@@ -1,0 +1,138 @@
+// `std::sync::Channel` in one task against a plain queue: every sequence of seven tries to send and
+// to receive on a ring of 1, 2 and 3 slots, through several laps of the smallest, then the close at
+// each place among them. Then values that count their destructions, left in the ring at each of its
+// places when it goes; and values of no size.
+use std::buf::{Buf};
+use std::deque::{Deque};
+use std::sim::{Draws, world};
+use std::string::{println};
+use std::sync::{Channel, RecvTimeoutError, TryRecvError, TrySendError};
+use std::task::{Tasks};
+use std::test::{assert, assert_eq};
+use std::time::{Duration};
+
+// Sends where a bit of `code` is 0, receives where it is 1, and closes before step `close`.
+fn agrees(cap: usize, code: usize, steps: usize, close: usize) with Alloc, Lock, Panic, Tasks {
+    let c: Channel<usize> = Channel::new(cap.max(1));
+    let want: Deque<usize> = Deque::new();
+    for step in 0..steps {
+        if step == close { c.close() };
+        let closed = close <= step;
+        if code >> step & 1 == 0 {
+            let r = c.try_send(step);
+            if closed {
+                assert_eq(r, Err(TrySendError::Closed(step)))
+            } else if want.len() == cap {
+                assert_eq(r, Err(TrySendError::Full(step)))
+            } else {
+                assert_eq(r, Ok(()));
+                want.push_back(step)
+            }
+        } else {
+            let none = if closed { TryRecvError::Closed } else { TryRecvError::Empty };
+            assert_eq(c.try_recv(), want.pop_front().ok_or(none))
+        };
+        assert_eq(c.len(), want.len());
+        assert_eq(c.is_empty(), want.is_empty());
+        assert_eq(c.is_closed(), closed)
+    }
+}
+
+fn in_a_world(f: fn() portable with Tasks) with Alloc, Panic {
+    world(0, Draws::Seed(1), || f())
+}
+
+#[test]
+fn every_sequence_on_a_ring_of_one() with Alloc, Lock, Panic {
+    in_a_world(|| { for code in 0..128 { agrees(1, code, 7, 7) } })
+}
+
+#[test]
+fn every_sequence_on_a_ring_of_two() with Alloc, Lock, Panic {
+    in_a_world(|| { for code in 0..128 { agrees(2, code, 7, 7) } })
+}
+
+#[test]
+fn every_sequence_on_a_ring_of_three() with Alloc, Lock, Panic {
+    in_a_world(|| { for code in 0..128 { agrees(3, code, 7, 7) } })
+}
+
+#[test]
+fn a_close_at_every_place() with Alloc, Lock, Panic {
+    in_a_world(|| { for close in 0..5 { for code in 0..32 { agrees(2, code, 5, close) } } })
+}
+
+struct Counted {
+    gone: Arc<Atomic<usize>>,
+} drop {
+    let _ = self.gone.fetch_add(1, Relaxed);
+}
+
+// Channels of three, `skip` values gone through each before `kept` stay in it.
+#[test]
+fn what_is_left_goes_with_the_channel() with Alloc, Lock, Panic {
+    let gone = arc(atomic(0));
+    in_a_world(|| {
+        for skip in 0..4usize {
+            for kept in 0..4usize {
+                gone.store(0, Relaxed);
+                {
+                    let c: Channel<Counted> = Channel::new(3);
+                    for _ in 0..skip {
+                        assert(c.send(Counted { gone: arc_clone(&gone) }).is_ok(), "room");
+                        assert(c.recv().is_some(), "a value")
+                    };
+                    for _ in 0..kept {
+                        let _ = c.send(Counted { gone: arc_clone(&gone) });
+                    };
+                    if kept == 3 {
+                        // Handed back, and destroyed here.
+                        assert(c.try_send(Counted { gone: arc_clone(&gone) }).is_err(), "full")
+                    };
+                    assert_eq(gone.load(Relaxed), skip + kept / 3)
+                };
+                assert_eq(gone.load(Relaxed), skip + kept + kept / 3)
+            }
+        }
+    })
+}
+
+// Values that own memory go through the tries too, the one refused handed back whole.
+#[test]
+fn tries_of_owners() with Alloc, Lock, Panic {
+    in_a_world(|| {
+        let c: Channel<Buf<u8>> = Channel::new(1);
+        assert_eq(c.try_send(Buf::from_slice(b"one")), Ok(()));
+        assert_eq(
+            c.try_send(Buf::from_slice(b"two")),
+            Err(TrySendError::Full(Buf::from_slice(b"two"))),
+        );
+        assert_eq(c.try_recv(), Ok(Buf::from_slice(b"one")));
+        assert_eq(c.try_recv(), Err(TryRecvError::Empty))
+    })
+}
+
+// Rust's `recv_timeout` with nothing to wait for: a value that is there is taken, however short the
+// time; none is a timeout, and none after a close is the close.
+#[test]
+fn no_time_to_wait() with Alloc, Lock, Panic {
+    in_a_world(|| {
+        let c: Channel<Unit> = Channel::new(2);
+        let none = Duration::from_nanos(0);
+        assert_eq(c.recv_timeout(none), Err(RecvTimeoutError::Timeout));
+        assert_eq(c.send(()), Ok(()));
+        c.close();
+        assert_eq(c.recv_timeout(Duration::from_nanos(-5)), Ok(()));
+        assert_eq(c.recv_timeout(Duration::MAX), Err(RecvTimeoutError::Closed));
+        assert_eq(c.send(()), Err(()))
+    })
+}
+
+fn main() with Alloc, Lock, Panic, Stdout {
+    in_a_world(|| agrees(2, 0b0110100, 7, 6));
+    println("agrees")
+}
+
+//> agrees
+//> outcome: value ()
+//> trace:

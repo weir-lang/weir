@@ -1,0 +1,61 @@
+//! Why a command failed, in the words its user reads, and the row of what reads files.
+use object::{Id};
+use std::buf::{Buf};
+use std::debug::{Debug, DeriveDebug};
+use std::error::{ErrorKind};
+use std::fs::{Fs};
+use std::string::{Display, Fmt, String};
+
+/// What a function that reads or writes the repository needs. Nothing here runs in tasks (`local`),
+/// and a directory is walked by recursion, whose frames want an allocator that does not fail (`tail`).
+pub row Files = Alloc {alloc: tail} portable, Fs local portable;
+
+/// What a function that reads objects needs: `Files`, and the lock of the one `Unpacker` that all who
+/// read share.
+pub row Objects = Alloc {alloc: tail} portable, Fs local portable, Lock;
+
+pub enum Error {
+    /// The file system refused the file or directory of this path.
+    File(Buf<u8>, ErrorKind),
+    /// The repository's file of this path does not hold what it should: what is wrong with it.
+    Damaged(Buf<u8>, Str),
+    /// An object that something names is not in the repository.
+    NoObject(Id),
+    /// An object is not what is asked of it: `not a tree`, `damaged`.
+    Unusable(Id, Str),
+    /// What was asked cannot be done.
+    Refused(String),
+}
+
+impl Debug for Error = DeriveDebug;
+
+impl Display for Error {
+    fn fmt(&self) with Fmt {
+        match self {
+            File(path, why) => f"{path}: {why}".fmt(),
+            Damaged(path, why) => f"{path}: {why}".fmt(),
+            NoObject(id) => f"object {id} is missing".fmt(),
+            Unusable(id, why) => f"object {id} is {why}".fmt(),
+            Refused(why) => why.fmt(),
+        }
+    }
+}
+
+/// `r` with the path the file system was asked about.
+pub fn at<T: linear>(path: &[u8], r: Result<T, ErrorKind>) -> Result<T, Error> with Alloc {
+    match r {
+        Ok(x) => Ok(x),
+        Err(why) => Err(File(Buf::from_slice(path), why)),
+    }
+}
+
+/// `Ok(None)` for a file that is not there.
+pub fn if_there<T: linear>(path: &[u8], r: Result<T, ErrorKind>) -> Result<Option<T>, Error> with
+    Alloc,
+{
+    match r {
+        Ok(x) => Ok(Some(x)),
+        Err(NotFound | NotADirectory) => Ok(None),
+        Err(why) => Err(File(Buf::from_slice(path), why)),
+    }
+}

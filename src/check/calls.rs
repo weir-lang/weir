@@ -1945,6 +1945,33 @@ impl<'p> Checker<'p> {
                 let writes = w.writes.difference(apart).copied().collect();
                 self.atoms_meet(ctx, flow, &reach, &writes)
             };
+            // What an operand lends past a range of elements it reaches as that range alone
+            // (`reach_atoms`), which keeps two ranges apart (R-Disjoint). Through one range, or two
+            // that may share an element, both get to what the one writes there.
+            let past_ranges = || {
+                let ranges = |f: &Foot| -> BTreeSet<usize> {
+                    (f.reach.iter().copied())
+                        .filter(|&x| ctx.is_element(x))
+                        .collect()
+                };
+                let (from, to) = (ranges(w), ranges(g));
+                if from.is_empty() || to.is_empty() {
+                    return false;
+                }
+                let lent = match pj {
+                    Some(p) => p.base.clone(),
+                    None => ctx.contents(flow, &to),
+                };
+                (lent.iter()).any(|x| {
+                    w.writes.contains(x)
+                        && !apart.contains(x)
+                        && !ctx.loan_marker(*x)
+                        && !ctx.is_element(*x)
+                }) && self.atoms_meet(ctx, flow, &to, &from)
+            };
+            if past_ranges() {
+                return true;
+            }
             // What holds no `&mut` reaches storage written here by the loans it holds alone.
             let frozen = |j: usize| match (a.tys.get(j), a.closures.get(j)) {
                 (Some(t), Some(None)) => !matches!(t, Ty::Fn(..)) && !self.has_mut_borrow(t),
@@ -2299,6 +2326,23 @@ impl<'p> Checker<'p> {
                 msg,
                 "; {h} may hold a borrow of {x} only in {f}, whose boxed closures' type is marked `+ &` and so may capture `&` copies, so a call handed both may have left one there: drop the `+ &` if they capture no borrow, hand {h} and a borrow of {x} to separate calls, or keep the boxed closures in storage of their own"
             );
+        } else {
+            // What an earlier call may have kept of it, as no signature says that it does not.
+            let lends = |l: &&usize| {
+                (ctx.nodes.loans.get(l)).is_some_and(|l| common.iter().any(|x| l.base.contains(x)))
+            };
+            let kept = (g.reach.iter())
+                .flat_map(|&h| flow.origins(h))
+                .filter(lends)
+                .find_map(|l| ctx.nodes.kept_by.get(l));
+            if let Some(by) = kept {
+                let them = if common.len() == 1 { "it" } else { "them" };
+                let _ = write!(
+                    msg,
+                    "; {} reaches {them} by an earlier call of {by}",
+                    who(j)
+                );
+            }
         }
         (msg, owned)
     }
@@ -2821,14 +2865,15 @@ impl<'p> Checker<'p> {
                     }
                     (_, t) => held_tys.push(t.clone()),
                 }
-                // Storage with no type of its own (handler or capability state) is typed by the
+                // Storage with no type of its own (handler or capability state, `*self`) is typed by the
                 // argument's positions as the call instantiates them: an op, or a trait method
                 // of a type parameter's bound, may have handed out its mutex (decision 14888).
                 // A type parameter's value keeps its opaque type: no position inside it.
-                let untyped = matches!(
-                    ctx.locals[h].kind,
-                    LocalKind::State | LocalKind::SelfState | LocalKind::Frame
-                );
+                let untyped = ctx.self_deps == Some(h)
+                    || matches!(
+                        ctx.locals[h].kind,
+                        LocalKind::State | LocalKind::SelfState | LocalKind::Frame
+                    );
                 let positions: Vec<Ty> = match untyped {
                     true => (self.holder_positions(t).list.iter())
                         .filter(|p| p.kind == PosKind::Lock)
@@ -2929,6 +2974,11 @@ impl<'p> Checker<'p> {
                         self.err_owned((Rule::Store, span), msg, blame, owned);
                     }
                 }
+                // A capability's state may stand for storage `self` borrows: glue stores none there
+                // whatever that has.
+                if elided.is_empty() {
+                    self.glue_store(ctx, flow, h, &kept, span);
+                }
                 // What the payload already reaches it gains nothing from (decision 724). Storage
                 // that only gains is judged by what is stored there, on every pass of a loop: the
                 // last, which reports, finds there what the one before stored.
@@ -2991,14 +3041,22 @@ impl<'p> Checker<'p> {
                 // Where a store through what it hands lands, as through a local holding it, at
                 // each of its `&mut` positions however deep (`&mut &mut Option<&mut &Int>`).
                 let deps = ctx.op_deps(flow, c, r);
-                let mut through = vec![ty.clone()];
-                through.extend(
-                    (self.holder_positions(&ty).list.iter())
-                        .filter(|p| p.kind == PosKind::Mut && self.carries_borrow(&p.ty))
-                        .map(|p| Ty::Borrow(Mutability::Mut, Box::new(p.ty.clone()), None)),
-                );
+                let mut through = vec![(ty.clone(), Taken::Stored)];
+                // A mutex it lends is written where only a shared loan lends it, too.
+                through.extend((self.holder_positions(&ty).list.iter()).filter_map(|p| {
+                    let (lent, to, taken) = match p.kind {
+                        PosKind::Mut => (Mutability::Mut, p.ty.clone(), Taken::Stored),
+                        PosKind::Lock if p.lent => {
+                            let cell = Ty::Mutex(Box::new(p.ty.clone()));
+                            (Mutability::Shared, cell, Taken::Cell)
+                        }
+                        _ => return None,
+                    };
+                    (self.carries_borrow(&p.ty))
+                        .then(|| (Ty::Borrow(lent, Box::new(to), None), taken))
+                }));
                 let nodes: BTreeSet<usize> = (through.iter())
-                    .flat_map(|t| self.frontier(ctx, flow, (Some(t), Taken::Stored), &deps))
+                    .flat_map(|(t, taken)| self.frontier(ctx, flow, (Some(t), *taken), &deps))
                     .filter(|&x| !ctx.loan_marker(x))
                     .collect();
                 if !nodes.is_empty() {
@@ -3029,10 +3087,13 @@ impl<'p> Checker<'p> {
                 true => {
                     let deps = c.node.map(|n| flow.origins(n).iter().copied());
                     reached.extend(deps.into_iter().flatten());
-                    (
-                        c.node.into_iter().chain(c.state).collect(),
-                        self.lent_referents(c),
-                    )
+                    // Of an instance whose clauses are known here, only where one lends it.
+                    let own: BTreeSet<usize> = c.node.into_iter().chain(c.state).collect();
+                    let refs = match self.instance_lends(ctx, flow, c).is_disjoint(&own) {
+                        true => Some(Vec::new()),
+                        false => self.lent_referents(c),
+                    };
+                    (own, refs)
                 }
                 false => (BTreeSet::new(), Some(Vec::new())),
             })
@@ -3074,6 +3135,12 @@ impl<'p> Checker<'p> {
                     .filter(|o| !mine.contains(o))
                     .collect();
                 if !nodes.is_empty() && !kept.is_empty() {
+                    if ctx.self_ty.is_some() {
+                        let at = self.store_reach(ctx, flow, &nodes);
+                        for (h, kept) in self.gains(ctx, flow, &at, &kept, None) {
+                            self.glue_store(ctx, flow, h, &kept, span);
+                        }
+                    }
                     self.add_origins(ctx, flow, &nodes, &kept, None, span);
                 }
             }
@@ -4979,6 +5046,7 @@ impl<'p> Checker<'p> {
             let kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
+            self.glue_store(ctx, flow, x, &kept, *span);
             self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
         }
         // What it stored behind the payload's own `&mut`s lies where those point (clause 9).
@@ -6010,6 +6078,11 @@ impl<'p> Checker<'p> {
             .iter()
             .any(|c| RootEffect::from_name(&c.sig.effect).is_none_or(|r| r == RootEffect::Lock));
         a.gains.clone_from(&summary.gains);
+        if ctx.self_ty.is_some() {
+            for i in &summary.unstored {
+                a.gains.entry(*i).and_modify(|from| _ = from.remove(i));
+            }
+        }
         // It stores there none of the borrows its parameters are, where it can only move values;
         // one it is handed as a type parameter's value (`v: V`, `V = &Int`) moves whole.
         let marked =
@@ -6200,12 +6273,23 @@ impl<'p> Checker<'p> {
                     let lent = lends.then_some(path).and_then(|path| {
                         // They lie in the storage the argument points to, not in what that
                         // holds borrows of, at the place its own loans say.
-                        let of = match arg_lent.get(i) {
+                        let mut of: BTreeSet<usize> = match arg_lent.get(i) {
                             Some(Some(own)) => (own.iter().copied())
                                 .chain(ctx.own_loans(flow, ao))
                                 .collect(),
                             _ => ao.clone(),
                         };
+                        // Of several it may be, they lie where one of their type can.
+                        let several = of.iter().filter(|x| ctx.stood_ty(**x).is_some()).nth(1);
+                        if several.is_some()
+                            && let Some((_, Ty::Slice(t), _)) = ret_sub.declared_borrow()
+                        {
+                            let stores =
+                                |x: &usize| (ctx.stood_ty(*x)).map(|s| self.idx.may_store(s, t));
+                            if of.iter().any(|x| stores(x) == Some(true)) {
+                                of.retain(|x| stores(x) != Some(false));
+                            }
+                        }
                         // The marks of the borrow go with the result, below: code that only moves
                         // values out of the elements leaves them (`past_borrow`).
                         let mut held = deps.clone();

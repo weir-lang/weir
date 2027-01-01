@@ -1,7 +1,7 @@
-// corpus.md §5.R.8 A-fs-preopen-sim ✅ R-Path clause 3: `op_preopen(name)` opens a directory the root was handed by name; the simulated world is handed none, so every name answers `ENOENT`, under `Sys` and under `Loopback`, and `op_cwd` stays the one directory there
-// Under `weir run --dir <path>:data` the same program opens `data` (tests/cli.rs `preopened_directories`); here, in the simulated world, `data` is `ENOENT` (2) whichever root device runs the op, and the working directory still opens.
+// corpus.md §5.R.8 A-fs-preopen-sim ✅ R-Path clause 3: `op_preopen(name)` opens a directory the root was handed by name; the simulated world is handed none, so every name answers `EACCES`, under `Sys` and under `Loopback`, and `op_cwd` stays the one directory there
+// Under `weir run --dir <path>:data` the same program opens `data` (tests/cli.rs `preopened_directories`); here, in the simulated world, `data` is `EACCES` (13) whichever root device runs the op, and the working directory still opens.
 //~ OUTCOME value 0
-//~ TRACE sys: ENOENT, loopback: ENOENT, cwd
+//~ TRACE sys: EACCES, loopback: EACCES, cwd
 effect Pre {
     once op preopen(name: &Slice u8) -> Result<Fd, Int>;
 }
@@ -35,13 +35,13 @@ fn check(got: Int, want: Int, ok: Str) -> Unit {
 fn main[sy: Sys, lb: Loopback, al: Alloc, p: Panic]() -> Int {
     let name: Array[4] u8 = array_repeat(0u8, 4);
     put_str[p](array_view_mut(&mut name), 0, "data");
-    check(opened[sy](sys_run[sy](op_preopen(array_view(&name)))), 2, "sys: ENOENT");
-    with ex = Lb[lb](slots[al]()) { check(opened[sy](ex.preopen(array_view(&name))), 2, "loopback: ENOENT") };
+    check(opened[sy](sys_run[sy](op_preopen(array_view(&name)))), 13, "sys: EACCES");
+    with ex = Lb[lb](slots[al]()) { check(opened[sy](ex.preopen(array_view(&name))), 13, "loopback: EACCES") };
     check(opened[sy](sys_run[sy](op_cwd())), 0, "cwd");
     0
 }
 //| // surface A-fs-preopen-sim
-//| // A directory handed by name opens with `op_preopen`; the simulated world is handed none, so `data` is `ENOENT` (2) under `Sys` and under `Loopback`, and the working directory still opens.
+//| // A directory handed by name opens with `op_preopen`; the simulated world is handed none, so `data` is `EACCES` (13) under `Sys` and under `Loopback`, and the working directory still opens.
 //| effect Pre {
 //|     once fn preopen(name: &[u8]) -> Result<Fd, Int>;
 //| }
@@ -85,8 +85,8 @@ fn main[sy: Sys, lb: Loopback, al: Alloc, p: Panic]() -> Int {
 //| fn main() -> Int with Sys, Loopback, Alloc, Panic {
 //|     let name = [0u8; 4];
 //|     name.put_str(0, "data");
-//|     check(opened(sys_run(op_preopen(&name))), 2, "sys: ENOENT");
-//|     with ex = Lb(slots()) { check(opened(ex.preopen(&name)), 2, "loopback: ENOENT") };
+//|     check(opened(sys_run(op_preopen(&name))), 13, "sys: EACCES");
+//|     with ex = Lb(slots()) { check(opened(ex.preopen(&name)), 13, "loopback: EACCES") };
 //|     check(opened(sys_run(op_cwd())), 0, "cwd");
 //|     0
 //| }

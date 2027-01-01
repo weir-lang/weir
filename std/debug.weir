@@ -1,13 +1,35 @@
-//! Showing values as a programmer reads them: [`Debug`], the trait `std::test`'s assertions print
-//! their operands by, with impls for every scalar, `Bool`, `char`, `Str`, `Unit`, `String`,
-//! `&[u8]`, slices, `Buf`, `Box`, `Option`, `Result`, the tuples, the ranges, `std::cmp`'s
-//! `Order` and `Reverse` and the error types of `std::bytes` and `std::string` (every other std
-//! type's is in its own module, behind a `use debug` line a program follows only when it can
-//! show a value: surface.md §11), and the derive [`DeriveDebug`] for your own types (`impl Debug
-//! for Point = DeriveDebug;`). A value's text is Rust's `{:?}`: integers and floats as `Display`
-//! writes them, `'a'` and `"a\tb"` quoted with Rust's escapes (`\u{301}` for a combining mark,
-//! `\u{7}` for a control character), `()`, `Some(3)`, `Err("bad")`, `(1, "a")`, `[1, 2, 3]`,
-//! `Point { x: 1, y: 2 }`, `Circle(2)` (a variant without its enum, as Rust prints it).
+//! Values as a programmer reads them: `f"{x:?}"`, and the trait `Debug` behind it. It shows a value
+//! to print while looking for a fault, and is what [`std::test`]'s assertions show their two sides
+//! by. A type of yours gets it by a derive. Text for a user is [`std::string::Display`]'s,
+//! `f"{x}"`.
+//!
+//! ```weir
+//! use std::debug::{Debug, DeriveDebug};
+//! use std::string::{println};
+//!
+//! enum Shape {
+//!     Circle(f64),
+//!     Rect { w: Int, h: Int },
+//! }
+//!
+//! impl Debug for Shape = DeriveDebug;
+//!
+//! fn main() with Stdout {
+//!     println(f"{Circle(1.5):?} {Rect { w: 1, h: 2 }:?}");
+//!     println(f"{Some("a\tb"):?} {b"GET /\r\n":?} {&[1, 2][..]:?}")
+//! }
+//!
+//! //> Circle(1.5) Rect { w: 1, h: 2 }
+//! //> Some("a\tb") b"GET /\r\n" [1, 2]
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! A value's text is Rust's `{:?}`: integers and floats as `Display` writes them, `'a'` and
+//! `"a\tb"` quoted with Rust's escapes (`\u{301}` for a combining mark, `\u{7}` for a control
+//! character), `()`, `Some(3)`, `Err("bad")`, `(1, "a")`, `[1, 2, 3]`, `Point { x: 1, y: 2 }`,
+//! `Circle(2)` (a variant without its enum, as Rust prints it). Every type of std that can be shown
+//! has an impl, here or in its own module.
 //!
 //! One deliberate difference from Rust: a byte view `&[u8]` and a `Buf<u8>` print as a byte
 //! string literal, `b"GET /\r\n"`, each byte as Rust's `escape_ascii` writes it, where Rust
@@ -48,7 +70,7 @@ pub trait Debug {
 }
 
 /// A borrowed value shown by its [`Debug`] impl wherever a `Display` value goes:
-/// `println(&debugged(&v))`; what an `f"…"` hole `{v:?}` makes (decision 10600).
+/// `println(&debugged(&v))`; what an `f"…"` hole `{v:?}` makes.
 pub struct Debugged<T> {
     x: &T,
 }
@@ -240,20 +262,53 @@ fn put_byte(x: u8) with Fmt {
     }
 }
 
-// `x`'s value when `T` is `u8`: its `Debug` text is its decimal digits, which this sink reads
-// back. A generic `Buf<T>` or slice at `T = u8` prints as a byte string through it (an impl for
-// `Buf<u8>` beside the one for `Buf<T>` would be two impls for one type, S-Coherence).
-handler Digits(mut v: &mut u32) for Fmt {
+// The bytes of a byte string literal, gathered from the `Debug` texts of its `u8`s, their decimal
+// digits, one `put` each. A generic `Buf<T>` or slice at `T = u8` prints as a byte string through it
+// (an impl for `Buf<u8>` beside the one for `Buf<T>` would be two impls for one type, S-Coherence).
+// It performs no `Fmt` of its own: `put_bytes` is also part of the code for every other `T`, and for
+// one that holds a `Buf` of itself, a tree, a handler over the `Fmt` outside would be one over
+// itself, and over that, without end.
+handler Bytes(mut run: &mut [u8; 64], mut n: &mut usize) for Fmt {
     tail fn put(s) {
-        let b = s.bytes();
-        for i in 0..b.len() { *self.v = *self.v *% 10 +% u32::from(b[i] -% b'0') }
+        let x = match s.bytes() {
+            [a] => *a -% b'0',
+            [a, b] => (*a -% b'0') *% 10 +% (*b -% b'0'),
+            [a, b, c] => ((*a -% b'0') *% 10 +% (*b -% b'0')) *% 10 +% (*c -% b'0'),
+            _ => 0,
+        };
+        let n = *self.n;
+        if n < 64 {
+            self.run[n] = x;
+            *self.n = n + 1
+        }
     }
 }
 
-fn byte_of<T: Debug>(x: &T) -> u8 {
-    let v = 0u32;
-    with Digits(&mut v) { x.debug() };
-    v.wrap::<u8>()
+// The `u8`s of `xs` as a byte string literal, 64 at a time.
+fn put_bytes<T: Debug>(xs: &[T]) with Fmt {
+    put_str("b\"");
+    while !xs.is_empty() {
+        let k = if xs.len() < 64 { xs.len() } else { 64 };
+        let (run, n) = ([0u8; 64], 0usize);
+        with Bytes(&mut run, &mut n) { for x in &xs[..k] { x.debug() } };
+        let n = n;
+        if n <= 64 { put_run(&run[..n]) };
+        xs = &xs[k..]
+    };
+    put_str("\"")
+}
+
+// Bytes inside a byte string literal, those that stand for themselves written together.
+fn put_run(b: &[u8]) with Fmt {
+    let lo = 0usize;
+    for i in 0..b.len() {
+        let x = b[i];
+        if x in 0x20..0x7f && x != b'"' && x != b'\\' && x != b'\'' { continue };
+        if lo < i { put_utf8_lossy(&b[lo..i]) };
+        put_byte(x);
+        lo = i + 1
+    };
+    if lo < b.len() { put_utf8_lossy(&b[lo..]) }
 }
 
 // What comes before element `i` of a list: `[` before the first, `, ` before the others.
@@ -393,11 +448,7 @@ impl Debug for Utf8View {
 impl<T: Debug> Debug for &[T] {
     fn debug(&self) with Fmt {
         let s = *self;
-        if type_name::<T>() == "u8" {
-            put_str("b\"");
-            for i in 0..s.len() { put_byte_in_string(byte_of(&s[i])) };
-            return put_str("\"")
-        };
+        if type_name::<T>() == "u8" { return put_bytes(s) };
         for i in 0.., x in s {
             put_list_open(i);
             x.debug()
@@ -408,25 +459,12 @@ impl<T: Debug> Debug for &[T] {
 
 impl<T: Debug> Debug for Buf<T> {
     fn debug(&self) with Fmt {
-        if type_name::<T>() == "u8" {
-            put_str("b\"");
-            for x in self { put_byte_in_string(byte_of(x)) };
-            return put_str("\"")
-        };
+        if type_name::<T>() == "u8" { return put_bytes(self.as_slice()) };
         for i in 0.., x in self {
             put_list_open(i);
             x.debug()
         };
         put_str(if self.len() == 0 { "[]" } else { "]" })
-    }
-}
-
-// Byte `x` inside a byte string literal: itself when printable ASCII other than a quote or `\`.
-fn put_byte_in_string(x: u8) with Fmt {
-    if x in 0x20..0x7f && x != b'"' && x != b'\\' && x != b'\'' {
-        put_char(char::from(x))
-    } else {
-        put_byte(x)
     }
 }
 

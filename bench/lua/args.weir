@@ -1,0 +1,140 @@
+// The arguments of a function of the library, checked as Lua checks them: a number given as text
+// is a number, and what is wrong is told by its place, `bad argument #2 to 'rep' (number expected,
+// got no value)`.
+use std::buf::{Buf};
+use std::string::{append_fmt};
+use code::{Proto};
+use native::{Native};
+use number::{put_number, to_float, to_integer};
+use value::{StrId, TableId, Value};
+use vm::{Vm};
+
+pub struct Args: copy {
+    // The function's own register; its arguments are after it.
+    pub at: usize,
+    pub count: usize,
+    pub native: Native,
+}
+
+impl Args {
+    // The argument `i`, from 1; nil past the last.
+    #[inline]
+    pub fn get(self, vm: &Vm, i: usize) -> Value with Panic {
+        if i <= self.count { vm.stack[self.at + i] } else { Nil }
+    }
+
+    pub fn fail(self, vm: &mut Vm, protos: &[Proto], i: usize, why: &[u8]) -> ! with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        let out: Buf<u8> = Buf::new();
+        // One that no Lua function called has no name there, and goes by the library's.
+        let library = if vm.is_inner() { self.native.library() } else { "" };
+        let name = f"{library}{if library == "" { "" } else { "." }}{self.native.name()}";
+        // The object of `s:rep(n)` is not counted.
+        let i = if vm.is_method_call(protos) { i - 1 } else { i };
+        if i == 0 {
+            append_fmt(&mut out, f"calling '{name}' on bad self ({why})")
+        } else {
+            append_fmt(&mut out, f"bad argument #{i} to '{name}' ({why})")
+        };
+        vm.fail(protos, &out)
+    }
+
+    pub fn expected(self, vm: &mut Vm, protos: &[Proto], i: usize, what: Str) -> ! with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        let out: Buf<u8> = Buf::new();
+        let got = if i <= self.count { vm.type_name(self.get(vm, i)) } else { b"no value" };
+        append_fmt(&mut out, f"{what} expected, got {got}");
+        self.fail(vm, protos, i, &out)
+    }
+
+    pub fn any(self, vm: &mut Vm, protos: &[Proto], i: usize) -> Value with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        if self.count < i { self.fail(vm, protos, i, b"value expected") };
+        self.get(vm, i)
+    }
+
+    pub fn number(self, vm: &mut Vm, protos: &[Proto], i: usize) -> Value with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        vm.to_number(self.get(vm, i)) ?? self.expected(vm, protos, i, "number")
+    }
+
+    pub fn float(self, vm: &mut Vm, protos: &[Proto], i: usize) -> f64 with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        to_float(self.number(vm, protos, i)) ?? 0.0
+    }
+
+    pub fn integer(self, vm: &mut Vm, protos: &[Proto], i: usize) -> i64 with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        to_integer(self.number(vm, protos, i)) ?? self.fail(
+            vm,
+            protos,
+            i,
+            b"number has no integer representation",
+        )
+    }
+
+    // `default` for an argument that is nil or left out.
+    pub fn integer_or(self, vm: &mut Vm, protos: &[Proto], i: usize, default: i64) -> i64 with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        if self.get(vm, i) is Nil { default } else { self.integer(vm, protos, i) }
+    }
+
+    // A string, or a number's text. That is made a string, and kept in the argument's register so
+    // that a collection finds it.
+    pub fn string(self, vm: &mut Vm, protos: &[Proto], i: usize) -> StrId with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        match self.get(vm, i) {
+            String(s) => s,
+            v @ (Integer(_) | Float(_)) => {
+                let out: Buf<u8> = Buf::new();
+                put_number(&mut out, v);
+                let s = vm.heap.string_from(out);
+                vm.stack[self.at + i] = String(s);
+                s
+            },
+            _ => self.expected(vm, protos, i, "string"),
+        }
+    }
+
+    pub fn table(self, vm: &mut Vm, protos: &[Proto], i: usize) -> TableId with
+        Alloc,
+        Panic,
+        Throw<Value>,
+    {
+        match self.get(vm, i) {
+            Table(t) => t,
+            _ => self.expected(vm, protos, i, "table"),
+        }
+    }
+
+    // The function's one result.
+    #[inline]
+    pub fn give(self, vm: &mut Vm, v: Value) -> usize with Panic {
+        vm.stack[self.at] = v;
+        1
+    }
+}

@@ -219,6 +219,24 @@ impl Meta {
 /// The first inode number a node the run makes takes: the simulated root has 1.
 pub(in crate::interp) const FIRST_INO: u64 = 2;
 
+/// The metadata of `s` beneath host directory `root`, a last link's target where `follow`. One name
+/// that is no link takes one lookup.
+fn host_metadata(root: &Path, s: &Split<'_>, follow: bool) -> Result<std::fs::Metadata, i64> {
+    if let Some(name) = s.name() {
+        let m = std::fs::symlink_metadata(root.join(os_path(name))).map_err(|e| errno(&e))?;
+        if !(follow && m.is_symlink()) {
+            return Ok(m);
+        }
+    }
+    let p = beneath(root, &s.walk(), follow, false)?;
+    let m = if follow {
+        std::fs::metadata(&p)
+    } else {
+        std::fs::symlink_metadata(&p)
+    };
+    m.map_err(|e| errno(&e))
+}
+
 impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// A fresh inode number for a node the run makes now with permissions `mode`, and the wall
     /// clock now.
@@ -361,14 +379,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 Ok(Walked::Absent(..) | Walked::AbsentDir) => Err(ENOENT),
                 Err(e) => Err(e),
             },
-            Ok(DirRef::Host(root)) => beneath(&root, &all, follow, false).and_then(|p| {
-                let m = if follow {
-                    std::fs::metadata(&p)
-                } else {
-                    std::fs::symlink_metadata(&p)
-                };
-                m.map(|m| host_stat(&m)).map_err(|e| errno(&e))
-            }),
+            Ok(DirRef::Host(root)) => host_metadata(&root, &s, follow).map(|m| host_stat(&m)),
         };
         match found {
             Ok(st) => self.put_record(&args[3], &st),
@@ -390,12 +401,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 ..
             }) => h.metadata().map(|m| host_stat(&m)).map_err(|e| errno(&e)),
             Desc::HostDir(d) => d.metadata().map(|m| host_stat(&m)),
-            Desc::Listener(_) | Desc::Conn(_) => Ok(Stat::socket()),
+            Desc::Listener(_) | Desc::Conn(_) | Desc::Udp(_) => Ok(Stat::socket()),
             Desc::Child(..)
             | Desc::Proc(_)
             | Desc::HostChild(_)
             | Desc::HostPipe(_)
-            | Desc::Search(_) => Ok(Stat::socket()),
+            | Desc::Search(_)
+            | Desc::Signals(_) => Ok(Stat::socket()),
             Desc::Closed => return ill("a stat of a closed descriptor"),
         };
         match found {
@@ -425,9 +437,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     },
                     Walked::Absent(..) | Walked::AbsentDir => Err(ENOENT),
                 },
-                DirRef::Host(root) => std::fs::read_link(beneath(&root, &all, false, false)?)
-                    .map(|t| os_bytes(t.as_os_str()))
-                    .map_err(|e| errno(&e)),
+                DirRef::Host(root) => {
+                    let p = match s.name() {
+                        Some(name) => root.join(os_path(name)),
+                        None => beneath(&root, &all, false, false)?,
+                    };
+                    std::fs::read_link(p)
+                        .map(|t| os_bytes(t.as_os_str()))
+                        .map_err(|e| errno(&e))
+                }
             }
         })();
         let target = match found {

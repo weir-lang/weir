@@ -1,0 +1,446 @@
+// The heap: every string, table, closure and shared variable of a run, and their collector.
+//
+// Weir has no collector, and Lua programs make cycles, so counted handles (`Rc`) would leak them.
+// Here the heap owns each object by value, in one table of rows a kind, and the program's values
+// name rows. An object is freed as anything in Weir is, by dropping its value from the row, whose
+// number is then given out again. What is left to decide is when, and that is mark and sweep: from
+// the roots the interpreter shows it, everything a value reaches is marked, and the rows with no
+// mark are emptied.
+//
+// A mistake here is a wrong number, never a wild pointer: a row freed too soon reads as an empty
+// object or as its next tenant. What keeps it from happening is one rule, kept in vm.weir: a
+// collection starts only at an instruction that allocates, when every value the program can still
+// use is on the stack, in a table or pinned.
+use std::buf::{Buf};
+use table::{Table};
+use value::{CellId, ClosureId, StrId, TableId, Value};
+
+// Strings of at most this many bytes exist once: comparing two and looking one up in a table is a
+// comparison of their rows. A longer one is hashed only when it becomes a key.
+pub const SHORT: usize = 40;
+
+// The first collection waits for this many bytes.
+const FIRST: usize = 1 << 20;
+
+struct Text {
+    bytes: Buf<u8>,
+    hash: u32,
+    // Whether `names` has it: every short string, and a long one that stands for its equals.
+    named: Bool,
+    // Of a long string that is a key: the row that stands for all its equals.
+    key: Option<u32>,
+}
+
+pub struct Closure {
+    pub proto: u32,
+    // The value of a variable nobody assigns, else its `Cell`.
+    pub ups: Buf<Value>,
+}
+
+// Rows that are given out and taken back.
+struct Rows<T> {
+    all: Buf<T>,
+    free: Buf<u32>,
+}
+
+impl<T: owned + drops {Alloc}> Rows<T> {
+    fn new() -> Rows<T> with Alloc {
+        Rows { all: Buf::new(), free: Buf::new() }
+    }
+
+    fn add(&mut self, x: T) -> u32 with Alloc, Panic {
+        if let Some(row) = self.free.pop() {
+            self.all[row] = x;
+            return row
+        };
+        let row = u32::try_from(self.all.len()).expect("too many objects");
+        self.all.push(x);
+        row
+    }
+
+    // How many are in use.
+    fn count(&self) -> usize with Panic {
+        self.all.len() - self.free.len()
+    }
+
+    // Marks for a collection to start from: a row that is free counts as reached.
+    fn unmarked(&self, marks: &mut Buf<Bool>) with Alloc, Panic {
+        marks.clear();
+        marks.resize(self.all.len(), false);
+        for &row in &self.free { marks[row] = true }
+    }
+
+    // Empties the rows with no mark, the last first, so that the first is the next given out.
+    fn sweep(&mut self, marks: &Buf<Bool>, empty: fn() -> T with Alloc) with Alloc, Panic {
+        let row = self.all.len();
+        while 0 < row {
+            row -= 1;
+            if !marks[row] {
+                self.all[row] = empty();
+                self.free.push(row.wrap())
+            }
+        }
+    }
+}
+
+// What a collection has reached, and the objects among it whose values are still to be followed.
+struct Marks {
+    strings: Buf<Bool>,
+    tables: Buf<Bool>,
+    closures: Buf<Bool>,
+    cells: Buf<Bool>,
+    pending: Buf<Value>,
+}
+
+impl Marks {
+    fn reach(&mut self, v: Value) with Alloc, Panic {
+        let mark = match v {
+            String(s) => {
+                self.strings[s.row] = true;
+                return
+            },
+            Table(t) => &mut self.tables[t.0],
+            Closure(c) => &mut self.closures[c.0],
+            Cell(c) => &mut self.cells[c.0],
+            Nil | Boolean(_) | Integer(_) | Float(_) | Library(_) => return,
+        };
+        if !*mark {
+            *mark = true;
+            self.pending.push(v)
+        }
+    }
+}
+
+pub struct Heap {
+    strings: Rows<Text>,
+    tables: Rows<Table>,
+    closures: Rows<Closure>,
+    cells: Rows<Value>,
+    // Open addressing over a power of two: a string's row plus one, 0 where there is none.
+    names: Buf<u32>,
+    named: usize,
+    marks: Marks,
+    // The bytes the objects take, and how many start the next collection.
+    pub used: usize,
+    limit: usize,
+    // A test's: collect at every chance, so that a value the machine forgot to show is missed.
+    eager: Bool,
+}
+
+fn hash(b: &[u8]) -> u32 {
+    let h: u64 = 0x9E3779B97F4A7C15;
+    let rest = b;
+    while 8 <= rest.len() {
+        h = (h ^ load_le::<u64>(rest, 0)) *% 0xD6E8FEB86659FD93;
+        h ^= h >> 32;
+        rest = &rest[8..]
+    }
+    for &c in rest { h = (h ^ u64::from(c)) *% 0x100000001B3 };
+    h ^= u64::from(b.len().wrap::<u32>());
+    (h *% 0xD6E8FEB86659FD93 >> 32).wrap()
+}
+
+impl Heap {
+    pub fn new() -> Heap with Alloc {
+        let marks = Marks {
+            strings: Buf::new(),
+            tables: Buf::new(),
+            closures: Buf::new(),
+            cells: Buf::new(),
+            pending: Buf::new(),
+        };
+        let names: Buf<u32> = Buf::new();
+        names.resize(256, 0);
+        Heap {
+            strings: Rows::new(),
+            tables: Rows::new(),
+            closures: Rows::new(),
+            cells: Rows::new(),
+            names,
+            named: 0,
+            marks,
+            used: 0,
+            limit: FIRST,
+            eager: false,
+        }
+    }
+
+    // A heap that collects at every instruction that may.
+    pub fn eager() -> Heap with Alloc {
+        let h = Heap::new();
+        h.eager = true;
+        h.limit = 0;
+        h
+    }
+
+    // Strings.
+
+    #[inline]
+    pub fn bytes(&self, s: StrId) -> &[u8] with Panic {
+        self.strings.all[s.row].bytes.as_slice()
+    }
+
+    pub fn string(&mut self, b: &[u8]) -> StrId with Alloc, Panic {
+        if SHORT < b.len() { return self.add_string(Buf::from_slice(b), 0) };
+        let h = hash(b);
+        if let Some(row) = self.find_name(b, h) { return StrId { row, long: false } };
+        let s = self.add_string(Buf::from_slice(b), h);
+        self.add_name(s.row, h);
+        s
+    }
+
+    // `string` of bytes the caller is done with: a long one keeps the buffer.
+    pub fn string_from(&mut self, b: Buf<u8>) -> StrId with Alloc, Panic {
+        if SHORT < b.len() { self.add_string(b, 0) } else { self.string(&b) }
+    }
+
+    // `string` of the bytes `from..to` of `s`.
+    pub fn substring(&mut self, s: StrId, from: usize, to: usize) -> StrId with Alloc, Panic {
+        let part = &self.bytes(s)[from..to];
+        if SHORT < part.len() { return self.add_string(Buf::from_slice(part), 0) };
+        // A short one may exist: it is looked for without a buffer of its own.
+        let copy = [0u8; SHORT];
+        for &c in part, i in 0.. { copy[i] = c };
+        self.string(&copy[..to - from])
+    }
+
+    fn add_string(&mut self, bytes: Buf<u8>, hash: u32) -> StrId with Alloc, Panic {
+        let long = SHORT < bytes.len();
+        self.used += bytes.capacity() + size_of::<Text>();
+        StrId { row: self.strings.add(Text { bytes, hash, named: !long, key: None }), long }
+    }
+
+    // Two strings' equality: by their rows, but for two long ones.
+    pub fn equal(&self, a: Value, b: Value) -> Bool with Panic {
+        if a.same(b) { return true };
+        match (a, b) {
+            (String(x), String(y)) => x.long && y.long && self.bytes(x) == self.bytes(y),
+            _ => false,
+        }
+    }
+
+    // The normal form of a key, in which equal keys are the same number: a float that is an
+    // integer is that integer, and of equal long strings one stands for all.
+    #[inline]
+    pub fn key(&mut self, k: Value) -> Value with Alloc, Panic {
+        match k {
+            Float(x) => match i64::try_from(x) {
+                Some(n) => Integer(n),
+                None => k,
+            },
+            String(s) if s.long => String(self.long_key(s)),
+            _ => k,
+        }
+    }
+
+    pub fn long_key(&mut self, s: StrId) -> StrId with Alloc, Panic {
+        let text = &self.strings.all[s.row];
+        if let Some(row) = text.key { return StrId { row, long: true } };
+        let h = hash(&text.bytes);
+        let row = self.find_name(&text.bytes, h) ?? s.row;
+        let text = &mut self.strings.all[s.row];
+        text.hash = h;
+        text.key = Some(row);
+        text.named = row == s.row;
+        if row == s.row { self.add_name(row, h) };
+        StrId { row, long: true }
+    }
+
+    fn find_name(&self, b: &[u8], h: u32) -> Option<u32> with Panic {
+        let mask = self.names.len() - 1;
+        let i = usize::from(h) & mask;
+        loop {
+            let row = self.names[i].checked_sub(1)?;
+            let text = &self.strings.all[row];
+            if text.hash == h && &text.bytes[..] == b { return Some(row) };
+            i = (i + 1) & mask
+        }
+    }
+
+    fn add_name(&mut self, row: u32, h: u32) with Alloc, Panic {
+        self.named += 1;
+        if self.named * 2 > self.names.len() {
+            let bigger = self.names.len() * 2;
+            let old = replace(&mut self.names, Buf::new());
+            self.names.resize(bigger, 0);
+            for &n in &old { if 0 < n { self.place_name(n - 1, self.strings.all[n - 1].hash) } }
+        };
+        self.place_name(row, h)
+    }
+
+    fn place_name(&mut self, row: u32, h: u32) with Panic {
+        let mask = self.names.len() - 1;
+        let i = usize::from(h) & mask;
+        while self.names[i] != 0 { i = (i + 1) & mask };
+        self.names[i] = row + 1
+    }
+
+    // Tables.
+
+    #[inline]
+    pub fn table(&self, t: TableId) -> &Table with Panic {
+        &self.tables.all[t.0]
+    }
+
+    #[inline]
+    pub fn table_mut(&mut self, t: TableId) -> &mut Table with Panic {
+        &mut self.tables.all[t.0]
+    }
+
+    pub fn add_table(&mut self, t: Table) -> TableId with Alloc, Panic {
+        self.used += t.memory() + size_of::<Table>();
+        TableId(self.tables.add(t))
+    }
+
+    // `t[key] = v` with no metamethod, the key neither nil nor NaN.
+    pub fn set(&mut self, t: TableId, key: Value, v: Value) with Alloc, Panic {
+        let key = self.key(key);
+        let t = &mut self.tables.all[t.0];
+        let before = t.memory();
+        t.set(key, v);
+        self.used += t.memory() -| before
+    }
+
+    // `t[#t + 1] = v`, `v` not nil.
+    #[inline]
+    pub fn append(&mut self, t: TableId, v: Value) with Alloc, Panic {
+        let t = &mut self.tables.all[t.0];
+        let before = t.memory();
+        t.push(v);
+        self.used += t.memory() -| before
+    }
+
+    // A constructor's items, the first of them `t[first + 1]`.
+    pub fn set_items(&mut self, t: TableId, first: usize, items: &[Value]) with Alloc, Panic {
+        let t = &mut self.tables.all[t.0];
+        let before = t.memory();
+        t.set_items(first, items);
+        self.used += t.memory() -| before
+    }
+
+    // `v` before the item `i` of the list, counted from 0.
+    pub fn insert(&mut self, t: TableId, i: usize, v: Value) with Alloc, Panic {
+        let t = &mut self.tables.all[t.0];
+        let before = t.memory();
+        t.insert(i, v);
+        self.used += t.memory() -| before
+    }
+
+    // A field named by the library.
+    pub fn set_name(&mut self, t: TableId, name: &[u8], v: Value) with Alloc, Panic {
+        let name = self.string(name);
+        self.set(t, String(name), v)
+    }
+
+    // Closures and shared variables.
+
+    #[inline]
+    pub fn closure(&self, c: ClosureId) -> &Closure with Panic {
+        &self.closures.all[c.0]
+    }
+
+    pub fn add_closure(&mut self, c: Closure) -> ClosureId with Alloc, Panic {
+        self.used += c.ups.capacity() * size_of::<Value>() + size_of::<Closure>();
+        ClosureId(self.closures.add(c))
+    }
+
+    // One more upvalue of a closure being made.
+    #[inline]
+    pub fn add_upvalue(&mut self, c: ClosureId, v: Value) with Alloc, Panic {
+        self.closures.all[c.0].ups.push(v)
+    }
+
+    #[inline]
+    pub fn cell(&self, c: CellId) -> Value with Panic {
+        self.cells.all[c.0]
+    }
+
+    #[inline]
+    pub fn set_cell(&mut self, c: CellId, v: Value) with Panic {
+        self.cells.all[c.0] = v
+    }
+
+    pub fn add_cell(&mut self, v: Value) -> CellId with Alloc, Panic {
+        self.used += size_of::<Value>();
+        CellId(self.cells.add(v))
+    }
+
+    // Collection: `begin`, `reach` for each root, `finish`.
+
+    #[inline]
+    pub fn is_due(&self) -> Bool {
+        self.limit < self.used
+    }
+
+    pub fn begin(&mut self) with Alloc, Panic {
+        self.strings.unmarked(&mut self.marks.strings);
+        self.tables.unmarked(&mut self.marks.tables);
+        self.closures.unmarked(&mut self.marks.closures);
+        self.cells.unmarked(&mut self.marks.cells)
+    }
+
+    pub fn reach(&mut self, v: Value) with Alloc, Panic {
+        self.marks.reach(v)
+    }
+
+    pub fn finish(&mut self) with Alloc, Panic {
+        while let Some(v) = self.marks.pending.pop() {
+            match v {
+                Table(t) => {
+                    let t = &self.tables.all[t.0];
+                    if let Some(m) = t.meta { self.marks.reach(Value::Table(m)) };
+                    for &v in &t.list { self.marks.reach(v) };
+                    for n in t.nodes() {
+                        if !(n.value is Nil) {
+                            self.marks.reach(n.key);
+                            self.marks.reach(n.value)
+                        }
+                    }
+                },
+                Closure(c) => { for &v in &self.closures.all[c.0].ups { self.marks.reach(v) } },
+                Cell(c) => self.marks.reach(self.cells.all[c.0]),
+                _ => {},
+            }
+        };
+        self.strings.sweep(
+            &self.marks.strings,
+            || Text { bytes: Buf::new(), hash: 0, named: false, key: None },
+        );
+        self.tables.sweep(&self.marks.tables, || Table::new());
+        self.closures.sweep(&self.marks.closures, || Closure { proto: 0, ups: Buf::new() });
+        self.cells.sweep(&self.marks.cells, || Nil);
+        self.name_again();
+        self.used = self.weigh();
+        self.limit = if self.eager {
+            0
+        } else if self.used < FIRST / 2 {
+            FIRST
+        } else {
+            self.used * 2
+        }
+    }
+
+    // The table of names over the strings that are left. A long string that stood for its equals
+    // goes on doing so, since tables have it as their key; one whose stand-in is gone has none.
+    fn name_again(&mut self) with Panic {
+        self.names.fill(0);
+        self.named = 0;
+        for row in 0..self.strings.all.len() {
+            let text = &mut self.strings.all[row];
+            if let Some(k) = text.key && !self.marks.strings[k] { text.key = None };
+            if text.named {
+                let h = text.hash;
+                self.named += 1;
+                self.place_name(row.wrap(), h)
+            }
+        }
+    }
+
+    fn weigh(&self) -> usize with Panic {
+        let sum = self.strings.count() * size_of::<Text>() + self.tables.count() * size_of::<Table>() + self.closures.count() * size_of::<Closure>() + self.cells.count() * size_of::<Value>();
+        for s in &self.strings.all { sum += s.bytes.capacity() };
+        for t in &self.tables.all { sum += t.memory() };
+        for c in &self.closures.all { sum += c.ups.capacity() * size_of::<Value>() };
+        sum
+    }
+}

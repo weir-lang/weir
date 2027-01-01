@@ -1,0 +1,226 @@
+// The csv-spectrum files, the texts of the Rust crate's `csv-core` reader tests and those of
+// Python's test_csv.py, each with the records those read, or as a note says where this reader differs
+// on purpose.
+use std::buf::{Buf};
+use std::csv::{CsvError, CsvReadOptions, CsvReader};
+use std::io::{read_slice};
+use std::string::{append_fmt};
+use std::test::{assert_eq};
+
+// `show` of a text between commas whose quote is `quote`.
+fn quoted(text: &[u8], quote: u8) -> Buf<u8> with Alloc {
+    if quote == 10 || quote == 13 || quote == b',' { return Buf::new() };
+    show_from(text, CsvReader::with_quote(b',', quote, CsvReadOptions {}))
+}
+
+// The records of `text` between `d`s, a `|` between fields and a `;` after each, and where a fault is.
+fn show(text: &[u8], d: u8, options: CsvReadOptions) -> Buf<u8> with Alloc {
+    if d == 34 || d == 10 || d == 13 { return Buf::new() };
+    show_from(text, CsvReader::with_options(d, options))
+}
+
+fn show_from(text: &[u8], r: CsvReader) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let at = 0usize;
+    loop {
+        match r.next(|b| read_slice(text, &mut at, b)) {
+            Ok(Some(rec)) => {
+                for x in rec.iter(), i in 0.. {
+                    if 0 < i { out.push(b'|') };
+                    out.extend_from_slice(x)
+                };
+                out.push(b';')
+            },
+            Ok(None) => return out,
+            Err(Malformed(e)) => {
+                append_fmt(&mut out, f"!{e.line}:{e.column}");
+                return out
+            },
+            Err(e) => {
+                append_fmt(&mut out, f"{e};");
+                if e is Unread(_) { return out }
+            },
+        }
+    }
+}
+
+#[test]
+fn spectrum() with Alloc, Panic {
+    assert_eq(
+        show(
+            b"first,last,address,city,zip\nJohn,Doe,120 any st.,\"Anytown, WW\",08123\n",
+            b',',
+            CsvReadOptions {},
+        ),
+        Buf::from_slice(b"first|last|address|city|zip;John|Doe|120 any st.|Anytown, WW|08123;"),
+    );
+    assert_eq(
+        show(b"a,b,c\n1,\"\",\"\"\n2,3,4\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;1||;2|3|4;"),
+    );
+    assert_eq(
+        show(b"a,b,c\r\n1,\"\",\"\"\r\n2,3,4\r\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;1||;2|3|4;"),
+    );
+    assert_eq(
+        show(b"a,b\n1,\"ha \"\"ha\"\" ha\"\n3,4\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b;1|ha \"ha\" ha;3|4;"),
+    );
+    assert_eq(
+        show(
+            b"key,val\n1,\"{\"\"type\"\": \"\"Point\"\", \"\"coordinates\"\": [102.0, 0.5]}\"\n",
+            b',',
+            CsvReadOptions {},
+        ),
+        Buf::from_slice(b"key|val;1|{\"type\": \"Point\", \"coordinates\": [102.0, 0.5]};"),
+    );
+    assert_eq(
+        show(b"a,b,c\n1,2,3\n\"Once upon \na time\",5,6\n7,8,9\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;1|2|3;Once upon \na time|5|6;7|8|9;"),
+    );
+    assert_eq(
+        show(
+            b"a,b,c\r\n1,2,3\r\n\"Once upon \r\na time\",5,6\r\n7,8,9\r\n",
+            b',',
+            CsvReadOptions {},
+        ),
+        Buf::from_slice(b"a|b|c;1|2|3;Once upon \r\na time|5|6;7|8|9;"),
+    );
+    assert_eq(
+        show(b"a,b\n1,\"ha \n\"\"ha\"\" \nha\"\n3,4\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b;1|ha \n\"ha\" \nha;3|4;"),
+    );
+    assert_eq(show(b"a,b,c\n1,2,3", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|c;1|2|3;"));
+    assert_eq(
+        show(b"a,b,c\r\n1,2,3\r\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;1|2|3;"),
+    );
+    assert_eq(
+        show(b"a,b,c\n1,2,3\n4,5,\xca\xa4\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;1|2|3;4|5|\xca\xa4;"),
+    );
+}
+
+#[test]
+fn crate_rows() with Alloc, Panic {
+    assert_eq(show(b"", b',', CsvReadOptions {}), Buf::from_slice(b""));
+    assert_eq(show(b"a", b',', CsvReadOptions {}), Buf::from_slice(b"a;"));
+    assert_eq(show(b"a,b,c", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|c;"));
+    assert_eq(show(b"a,b,", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|;"));
+    assert_eq(show(b"a\n", b',', CsvReadOptions {}), Buf::from_slice(b"a;"));
+    assert_eq(show(b"a,b,\n", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|;"));
+    assert_eq(show(b"a\r\n", b',', CsvReadOptions {}), Buf::from_slice(b"a;"));
+    assert_eq(show(b"a,b,\r\n", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|;"));
+    assert_eq(show(b"a\r", b',', CsvReadOptions {}), Buf::from_slice(b"a;"));
+    assert_eq(show(b"a,b,c\r", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|c;"));
+    assert_eq(show(b"a,b,\r", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|;"));
+    assert_eq(show(b"a\nb", b',', CsvReadOptions {}), Buf::from_slice(b"a;b;"));
+    assert_eq(show(b"a,b,c\nx,y,z", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|c;x|y|z;"));
+    assert_eq(show(b"a,b,\nx,y,", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|;x|y|;"));
+    assert_eq(
+        show(b"a,b,c\r\nx,y,z\r\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;x|y|z;"),
+    );
+    assert_eq(show(b"a\rb\r", b',', CsvReadOptions {}), Buf::from_slice(b"a;b;"));
+    assert_eq(show(b"a,b,\rx,y,\r", b',', CsvReadOptions {}), Buf::from_slice(b"a|b|;x|y|;"));
+    assert_eq(
+        show(b"\n\n\na,b,c\nx,y,z\n\n\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;x|y|z;"),
+    );
+    assert_eq(
+        show(b"\r\r\ra,b,c\rx,y,z\r\r\r", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;x|y|z;"),
+    );
+    assert_eq(
+        show(b"\r\n\r\na,b,c\r\nx,y,z\r\n\r\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b|c;x|y|z;"),
+    );
+    assert_eq(show(b"\n\n\n\n", b',', CsvReadOptions {}), Buf::from_slice(b""));
+    assert_eq(
+        show(b"\n\na,b\n\n\nx,y\n\n\nm,n\n", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b;x|y;m|n;"),
+    );
+    assert_eq(
+        show(b"\n\na,b\r\n\n\r\nx,y\r\r\nm,n\r", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|b;x|y;m|n;"),
+    );
+}
+
+#[test]
+fn crate_quotes() with Alloc, Panic {
+    assert_eq(show(b"\"\"", b',', CsvReadOptions {}), Buf::from_slice(b";"));
+    assert_eq(show(b"\"\"\n", b',', CsvReadOptions {}), Buf::from_slice(b";"));
+    assert_eq(show(b"\" \"", b',', CsvReadOptions {}), Buf::from_slice(b" ;"));
+    assert_eq(show(b"\" a \"", b',', CsvReadOptions {}), Buf::from_slice(b" a ;"));
+    assert_eq(show(b"\"a,b\"", b',', CsvReadOptions {}), Buf::from_slice(b"a,b;"));
+    assert_eq(show(b"\"a\"\"b\"", b',', CsvReadOptions {}), Buf::from_slice(b"a\"b;"));
+    assert_eq(quoted(b"zaz", b'z'), Buf::from_slice(b"a;"));
+    assert_eq(show(b"\"a\"", b',', CsvReadOptions { quotes: false }), Buf::from_slice(b"\"a\";"));
+    assert_eq(
+        show(b"\"a,b\"\n", b',', CsvReadOptions { quotes: false }),
+        Buf::from_slice(b"\"a|b\";"),
+    );
+    // Rust and Python keep the quotes in this field; the default here is an error.
+    assert_eq(show(b"  \"a\"  ", b',', CsvReadOptions { trim: true }), Buf::from_slice(b"a;"));
+    assert_eq(show(b"  \"a\"  ", b',', CsvReadOptions {}), Buf::from_slice(b"!1:3"));
+    assert_eq(show(b"a\tb", b'\t', CsvReadOptions {}), Buf::from_slice(b"a|b;"));
+    assert_eq(show(b"azb", b'z', CsvReadOptions {}), Buf::from_slice(b"a|b;"));
+    assert_eq(show(b"a\x1fb", 31, CsvReadOptions {}), Buf::from_slice(b"a|b;"));
+    assert_eq(show(b"\xef\xbb\xbfa,b", b',', CsvReadOptions {}), Buf::from_slice(b"a|b;"));
+    assert_eq(show(b"\xef\xbb\xbf\"a\",b", b',', CsvReadOptions {}), Buf::from_slice(b"a|b;"));
+    assert_eq(show(b"\xef\xbb\xbf", b',', CsvReadOptions {}), Buf::from_slice(b""));
+    assert_eq(
+        show(b"a,\xef\xbb\xbfb", b',', CsvReadOptions {}),
+        Buf::from_slice(b"a|\xef\xbb\xbfb;"),
+    );
+    assert_eq(show(b"\xef\xbba,b", b',', CsvReadOptions {}), Buf::from_slice(b"\xef\xbba|b;"));
+    assert_eq(
+        show(b"\xef\xbb\xbf\n\xef\xbb\xbfa", b',', CsvReadOptions {}),
+        Buf::from_slice(b"\xef\xbb\xbfa;"),
+    );
+}
+
+#[test]
+fn python() with Alloc, Panic {
+    assert_eq(show(b"a,b\rc,d", b',', CsvReadOptions {}), Buf::from_slice(b"a|b;c|d;"));
+    assert_eq(show(b"a,b\nc,d", b',', CsvReadOptions {}), Buf::from_slice(b"a|b;c|d;"));
+    assert_eq(show(b"a,b\r\nc,d", b',', CsvReadOptions {}), Buf::from_slice(b"a|b;c|d;"));
+    assert_eq(
+        show(b"12\"3", b',', CsvReadOptions { bare_quotes: true }),
+        Buf::from_slice(b"12\"3;"),
+    );
+    assert_eq(show(b"12\"3", b',', CsvReadOptions {}), Buf::from_slice(b"!1:3"));
+    assert_eq(show(b"\"ab\"c", b',', CsvReadOptions {}), Buf::from_slice(b"!1:5"));
+    assert_eq(
+        show(b"\"ab\"c", b',', CsvReadOptions { bare_quotes: true }),
+        Buf::from_slice(b"!1:5"),
+    );
+    assert_eq(show(b"a,\"", b',', CsvReadOptions {}), Buf::from_slice(b"!1:3"));
+    assert_eq(show(b"\"a", b',', CsvReadOptions {}), Buf::from_slice(b"!1:1"));
+    assert_eq(show(b"ab\x00c", b',', CsvReadOptions {}), Buf::from_slice(b"ab\x00c;"));
+    assert_eq(show(b"'1','2'", b',', CsvReadOptions {}), Buf::from_slice(b"'1'|'2';"));
+    assert_eq(quoted(b"'1''2',3", b'\''), Buf::from_slice(b"1'2|3;"));
+    assert_eq(quoted(b"'a,b','''',''", b'\''), Buf::from_slice(b"a,b|'|;"));
+    assert_eq(show(b"1,\",3,\",5", b',', CsvReadOptions {}), Buf::from_slice(b"1|,3,|5;"));
+    assert_eq(
+        show(b"1,\",3,\",5", b',', CsvReadOptions { quotes: false }),
+        Buf::from_slice(b"1|\"|3|\"|5;"),
+    );
+    assert_eq(
+        show(b"no space, space,  spaces,\ttab", b',', CsvReadOptions { trim: true }),
+        Buf::from_slice(b"no space|space|spaces|tab;"),
+    );
+    assert_eq(show(b"a   b", b' ', CsvReadOptions {}), Buf::from_slice(b"a|||b;"));
+    assert_eq(show(b"  a  ", b' ', CsvReadOptions {}), Buf::from_slice(b"||a||;"));
+    assert_eq(show(b"a   b", b',', CsvReadOptions { trim: true }), Buf::from_slice(b"a   b;"));
+    // Python has records of one empty field for the blank lines.
+    assert_eq(
+        show(b" \t \n\ta\t\n \t", b',', CsvReadOptions { trim: true }),
+        Buf::from_slice(b"a;"),
+    );
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

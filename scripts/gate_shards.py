@@ -13,6 +13,7 @@ The binaries are those `just land` runs: cargo's, but for the sweeps scripts/lan
 """
 
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -25,6 +26,9 @@ COSTS = ROOT / "scripts/gate_costs.txt"
 SHORT = 60.0
 # The suites longer than a runner's share, cut by case.
 CUT = {"native": 5, "selfhost_programs": 2}
+# Of these a landing judges every twentieth case (tests/common/selfhost.rs `sample`); this judges every
+# tenth, which holds the landing's and as many again.
+SAMPLED = {"selfhost_native", "selfhost_run", "selfhost_tool"}
 CARGO = ["cargo", "test", "--locked", "--profile", "gate"]
 
 
@@ -87,7 +91,8 @@ def run(args: list[str]) -> int:
             command += ["--", "--exact", *cases(suite, i, n)]
         print(f"::group::{arg}", flush=True)
         began = time.monotonic()
-        status = subprocess.run(command, cwd=ROOT).returncode
+        env = os.environ | ({"WEIR_SELFHOST_STEP": "10"} if suite in SAMPLED else {})
+        status = subprocess.run(command, cwd=ROOT, env=env).returncode
         print("::endgroup::", flush=True)
         print(f"{arg}: exit {status}, {time.monotonic() - began:.0f} s", flush=True)
         if status != 0:

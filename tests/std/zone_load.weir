@@ -1,0 +1,176 @@
+// `TimeZone::load` and `TimeZone::system` over a simulated tree: a zone by its name, a name that is
+// missing, leaves the directory or is one, a file that is none and one too large; then each way a
+// machine says its zone, `TZ` first (a rule, a name, a whole path, empty, misspelt) and `localtime`
+// after it (a file, a link into the database, none).
+use std::buf::{Buf};
+use std::calendar::{Timestamp};
+use std::env::{GivenEnv};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::string::{String};
+use std::test::{assert_eq};
+use std::zone::{Invalid, TimeZone, ZoneError};
+
+// A file of one rule.
+fn file(rule: &[u8]) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for _ in 0..2 {
+        b.extend_from_slice(
+            b"TZif2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x04",
+        );
+        b.extend_from_slice(b"\0\0\0\0\0\0UTC\0")
+    };
+    b.push(b'\n');
+    b.extend_from_slice(rule);
+    b.push(b'\n');
+    b
+}
+
+// Summer time at noon on 1 July 2026 in the zone, or why there is none.
+fn noon(zone: Result<TimeZone, ZoneError>) -> Buf<u8> with Alloc, Panic {
+    let t = Timestamp::parse_rfc3339(b"2026-07-01T12:00:00Z").expect("a moment");
+    let out = match &zone {
+        Ok(zone) => String::from_fmt(f"{zone.at(t)} {zone.period(t).name}"),
+        Err(e) => String::from_fmt(f"{*e}"),
+    };
+    Buf::from_slice(out.as_bytes())
+}
+
+fn write(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Fs {
+    dir.create_dir_all(b"usr/share/zoneinfo/Asia")?;
+    dir.create_dir_all(b"usr/share/zoneinfo/America")?;
+    dir.create_dir_all(b"etc")?;
+    dir.write_all(b"usr/share/zoneinfo/Asia/Tokyo", &file(b"JST-9"))?;
+    dir.write_all(b"usr/share/zoneinfo/America/New_York", &file(b"EST5EDT,M3.2.0,M11.1.0"))?;
+    dir.write_all(b"usr/share/zoneinfo/EST5EDT", &file(b"EST5EDT,M3.2.0,M11.1.0"))?;
+    dir.write_all(b"usr/share/zoneinfo/zone.tab", b"# a table of names\n")
+}
+
+fn main() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let top = root().expect("a root");
+    write(&top).expect("a tree");
+    let zones = top.open_dir(b"usr/share/zoneinfo").expect("zones");
+    assert_eq(
+        noon(TimeZone::load(&zones, b"Asia/Tokyo")).as_slice(),
+        b"2026-07-01T21:00:00+09:00 JST",
+    );
+    assert_eq(
+        noon(TimeZone::load(&zones, b"Asia/Kyoto")).as_slice(),
+        b"the time zone's file: No such file or directory",
+    );
+    let refused = |name: &[u8]| match TimeZone::load(&zones, name) {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    };
+    assert_eq(refused(b"Asia"), Some(Unread(IsADirectory)));
+    assert_eq(refused(b"../../../etc/passwd"), Some(Unread(LeavesDirectory)));
+    assert_eq(refused(b"/etc/localtime"), Some(Unread(LeavesDirectory)));
+    assert_eq(refused(b"zone.tab"), Some(Invalid(0)));
+    let large: Buf<u8> = Buf::new();
+    large.resize(65537, b'x');
+    zones.write_all(b"large", &large).expect("a file");
+    assert_eq(refused(b"large"), Some(Unread(TooLong)))
+}
+
+const NEW_YORK: &[u8] = b"2026-07-01T08:00:00-04:00 EDT";
+
+const TOKYO: &[u8] = b"2026-07-01T21:00:00+09:00 JST";
+
+const UTC: &[u8] = b"2026-07-01T12:00:00+00:00 UTC";
+
+const OUTSIDE: &[u8] = b"TZ is \"/home/me/zoneinfo/Asia/Tokyo\": a path outside the time zone database";
+
+const NONE: &[u8] = b"the time zone's file: No such file or directory";
+
+// What `system` finds with these variables.
+fn system(top: &Dir, vars: &[&[u8]]) -> Buf<u8> with Alloc, Fs local, Panic {
+    let etc = top.open_dir(b"etc").expect("etc");
+    let zones = top.open_dir(b"usr/share/zoneinfo").expect("zones");
+    with GivenEnv(b"", &[], vars) { noon(TimeZone::system(&etc, &zones)) }
+}
+
+#[test]
+fn the_variable() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let top = root().expect("a root");
+    write(&top).expect("a tree");
+    top.symlink(b"../usr/share/zoneinfo/America/New_York", b"etc/localtime").expect("a link");
+    let cases: [(&[u8], &[u8]); 18] = [
+        (b"TZ=Asia/Tokyo", TOKYO),
+        (b"TZ=:Asia/Tokyo", TOKYO),
+        (b"TZ=/usr/share/zoneinfo/Asia/Tokyo", TOKYO),
+        (b"TZ=JST-9", TOKYO),
+        // A file's name and, without dates, no rule.
+        (b"TZ=EST5EDT", NEW_YORK),
+        (b"TZ=", UTC),
+        (b"TZ=:", UTC),
+        (b"TZ=:/etc/localtime", NEW_YORK),
+        (b"TZ=/etc/localtime", NEW_YORK),
+        (b"TZ=/usr/share/zoneinfo//Asia/Tokyo", TOKYO),
+        (b"TZ=/usr/lib/zoneinfo/Asia/Tokyo", TOKYO),
+        (b"TZ=Asia/Tokio", b"TZ is \"Asia/Tokio\": no such time zone"),
+        (b"TZ=CET-1CEST", b"TZ is \"CET-1CEST\": no such time zone, and not a rule, at byte 9"),
+        (b"TZ=EST5EDT,M3.2.0", b"TZ is \"EST5EDT,M3.2.0\": no such time zone, and not a rule, at byte 14"),
+        (b"TZ=GMT+25", b"TZ is \"GMT+25\": no such time zone, and not a rule, at byte 4"),
+        (b"TZ=zone.tab", b"TZ is \"zone.tab\": its file is no time zone's, or counts leap seconds"),
+        (b"TZ=\x1B[31m", b"TZ is \"?[31m\": no such time zone"),
+        // A database of someone's own is not the one that was handed.
+        (b"TZ=/home/me/zoneinfo/Asia/Tokyo", OUTSIDE),
+    ];
+    for (tz, want) in &cases { assert_eq(system(&top, &[*tz]).as_slice(), *want) };
+    assert_eq(system(&top, &[b"TZDIR=/tmp"]).as_slice(), NEW_YORK)
+}
+
+#[test]
+fn localtime() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let top = root().expect("a root");
+    write(&top).expect("a tree");
+    assert_eq(system(&top, &[]).as_slice(), UTC);
+    let place = b"etc/localtime";
+    top.write_all(place, &file(b"JST-9")).expect("a file");
+    assert_eq(system(&top, &[]).as_slice(), TOKYO);
+    top.write_all(place, b"TZif").expect("a file");
+    assert_eq(system(&top, &[]).as_slice(), b"not a time zone file, at byte 4");
+    top.remove(place).expect("removed");
+    // Into a database that has no such zone.
+    top.symlink(b"../usr/share/zoneinfo/Asia/Kyoto", place).expect("a link");
+    assert_eq(system(&top, &[]).as_slice(), NONE)
+}
+
+// A machine with no database: UTC by each of its names, and by a link to its file.
+#[test]
+fn nothing_but_utc() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let top = root().expect("a root");
+    top.create_dir_all(b"usr/share/zoneinfo").expect("a directory");
+    top.create_dir_all(b"etc").expect("a directory");
+    for tz in [b"TZ=UTC", b"TZ=:UTC", b"TZ=UTC0", b"TZ=Etc/UTC", b"TZ=/usr/share/zoneinfo/UTC"] {
+        assert_eq(system(&top, &[tz]).as_slice(), UTC)
+    };
+    top.symlink(b"../usr/share/zoneinfo/Etc/UTC", b"etc/localtime").expect("a link");
+    assert_eq(system(&top, &[]).as_slice(), UTC)
+}
+
+// An error owns nothing, so it holds the first 64 bytes of a long value.
+#[test]
+fn a_long_variable() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let top = root().expect("a root");
+    write(&top).expect("a tree");
+    let long: Buf<u8> = Buf::from_slice(b"TZ=");
+    long.resize(3 + 64, b'x');
+    let shown = system(&top, &[long.as_slice()]);
+    assert_eq(
+        &shown[7..73],
+        b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\":",
+    );
+    long.push(b'x');
+    let shown = system(&top, &[long.as_slice()]);
+    assert_eq(&shown[71..76], b"...\":")
+}
+
+//> outcome: value ()
+//> trace:

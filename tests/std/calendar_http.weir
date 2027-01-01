@@ -4,7 +4,7 @@
 // error at its byte.
 use std::string::{String};
 use std::buf::{Buf};
-use std::test::{assert_eq, assert_none, assert_ok, assert_some};
+use std::test::{assert, assert_eq, assert_none, assert_ok, assert_some};
 use std::calendar::{Timestamp};
 use std::time::{Duration, Malformed, OutOfRange, ParseError};
 
@@ -39,12 +39,35 @@ fn main() -> usize with Panic, Alloc {
     reads("Saturday, 01-Jan-77 00:00:00 GMT", "1977-01-01T00:00:00Z");
     reads("Thursday, 26-Nov-26 00:00:00 GMT", "2026-11-26T00:00:00Z");
     reads("Saturday, 01-Jan-00 00:00:00 GMT", "2000-01-01T00:00:00Z");
+    // In the fiftieth year to the second: a moment later is the century before.
+    reads("Thursday, 26-Nov-76 19:20:41 GMT", "2076-11-26T19:20:41Z");
+    reads("Friday, 26-Nov-76 19:20:42 GMT", "1976-11-26T19:20:42Z");
+    reads("Friday, 31-Dec-76 00:00:00 GMT", "1976-12-31T00:00:00Z");
     let then = Timestamp::parse_rfc3339(b"1950-06-01T00:00:00Z").expect("a moment");
     let old = Timestamp::parse_http_date(b"Thursday, 01-Jan-70 00:00:00 GMT", then);
     assert_eq(String::from_fmt(f"{assert_ok(old)}").as_bytes(), b"1970-01-01T00:00:00Z");
     let old = Timestamp::parse_http_date(b"Tuesday, 01-Jan-01 00:00:00 GMT", then);
     assert_eq(String::from_fmt(f"{assert_ok(old)}").as_bytes(), b"1901-01-01T00:00:00Z");
-    // What it refuses.
+    // A `now` at either end of the range puts no year outside it.
+    for t in [Timestamp::MIN, Timestamp::MAX] {
+        for yy in [b"00", b"43", b"57", b"58", b"96", b"97"] {
+            let b = Buf::from_slice(b"Sunday, 31-Dec-00 00:00:00 GMT");
+            b[15] = yy[0];
+            b[16] = yy[1];
+            if let Ok(got) = Timestamp::parse_http_date(&b, t) {
+                assert(Timestamp::MIN <= got <= Timestamp::MAX, "in range")
+            }
+        }
+    };
+    // What it refuses: a name at the first byte that none has there, a text cut inside one at
+    // its end.
+    refuses("Su", Malformed(2));
+    refuses("Sun", Malformed(3));
+    refuses("Sunda, 06-Nov-94 08:49:37 GMT", Malformed(5));
+    refuses("Sux, 06 Nov 1994 08:49:37 GMT", Malformed(2));
+    refuses("Sun, 06 No", Malformed(10));
+    refuses("Sun, 06 Mai 1994 08:49:37 GMT", Malformed(10));
+    refuses("Sunday, 06-Juk-94 08:49:37 GMT", Malformed(13));
     refuses("", Malformed(0));
     refuses("Mon, 06 Nov 1994 08:49:37 GMT", OutOfRange(0));
     refuses("Monday, 06-Nov-94 08:49:37 GMT", OutOfRange(0));

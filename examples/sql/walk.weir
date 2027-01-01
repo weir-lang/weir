@@ -1,0 +1,280 @@
+// The rows of a query's tables, joined: `Walk::next` goes to the next one that meets every
+// condition, as nested loops do, each table a level that starts anew for each row above it.
+use btree::{Cursor};
+use code::{Code};
+use error::{Error};
+use pager::{Pager, Store};
+use plan::{Access, Query, Step, put_known, put_range};
+use schema::{Schema, Table, rowid_key, rowid_of};
+use std::buf::{Buf};
+use std::map::{HashMap};
+use value::{Row, Value};
+
+pub struct Walk {
+    // One a step of the plan.
+    levels: Buf<Level>,
+    // The row of each table that `next` came to, in the order `FROM` has them.
+    pub rows: Buf<Row>,
+    // The level that goes on next; `None` once there is no row more.
+    at: Option<usize>,
+}
+
+struct Level {
+    cursor: Cursor,
+    // The least key of the entries wanted, and what those past the last begin with or follow.
+    start: Buf<u8>,
+    end: Buf<u8>,
+    // The one row wanted, and the greatest row's key.
+    one: Option<i64>,
+    last: i64,
+    // The key of the row it is at.
+    rowid: i64,
+    hash: Option<Hash>,
+    // The row of `hash` to go on with.
+    link: Option<usize>,
+    // Whether a row met `ON`.
+    met: Bool,
+    record: Buf<u8>,
+}
+
+// A whole table by the values it is joined by.
+struct Hash {
+    // The first and the last row with each key.
+    heads: HashMap<Buf<u8>, (usize, usize)>,
+    rows: Buf<Kept>,
+    records: Buf<u8>,
+}
+
+struct Kept: copy {
+    rowid: i64,
+    at: usize,
+    end: usize,
+    next: Option<usize>,
+}
+
+impl Walk {
+    pub fn new(q: &Query) -> Walk with Alloc, Throw<Error> {
+        let (levels, rows): (Buf<Level>, Buf<Row>) = (Buf::new(), Buf::new());
+        for _ in &q.steps {
+            levels.push(Level {
+                cursor: Cursor::new(),
+                start: Buf::new(),
+                end: Buf::new(),
+                one: None,
+                last: i64::MAX,
+                rowid: 0,
+                hash: None,
+                link: None,
+                met: false,
+                record: Buf::new(),
+            });
+            rows.push(Row::new())
+        };
+        let none: Buf<Row> = Buf::new();
+        Walk { levels, rows, at: if all(&q.when, &none) { Some(0) } else { None } }
+    }
+
+    // The key of the first table's row, for a query of one.
+    pub fn rowid(&self) -> i64 with Panic {
+        self.levels[0].rowid
+    }
+
+    // Goes to the next row, or answers `false` where there is none.
+    pub fn next(&mut self, p: &mut Pager, schema: &Schema, q: &Query) -> Bool with Store {
+        let Some(at) = self.at else { return false };
+        // A query of no table has one row.
+        if q.steps.is_empty() {
+            self.at = None;
+            return true
+        };
+        if at == 0 { self.open(p, schema, q, 0) };
+        // The levels are entered as `at` 1, 2, …: 0 is before the first row.
+        let d = if at == 0 { 0 } else { at - 1 };
+        loop {
+            if !self.advance(p, schema, q, d) {
+                if d == 0 {
+                    self.at = None;
+                    return false
+                };
+                d -= 1
+            } else if d + 1 == q.steps.len() {
+                self.at = Some(d + 1);
+                return true
+            } else {
+                d += 1;
+                self.open(p, schema, q, d)
+            }
+        }
+    }
+
+    // Starts level `d` for the rows above it.
+    fn open(&mut self, p: &mut Pager, schema: &Schema, q: &Query, d: usize) with Store {
+        let step = &q.steps[d];
+        self.levels[d].open(p, &schema.tables[q.tables[step.table]], step, q, &self.rows)
+    }
+
+    // Goes to the next row of level `d` that its conditions keep.
+    fn advance(&mut self, p: &mut Pager, schema: &Schema, q: &Query, d: usize) -> Bool with Store {
+        let step = &q.steps[d];
+        let t = &schema.tables[q.tables[step.table]];
+        let width = q.widths[step.table];
+        while self.levels[d].fetch(p, t, step, width, &mut self.rows[step.table]) {
+            if !all(&step.on, &self.rows) { continue };
+            self.levels[d].met = true;
+            if all(&step.keep, &self.rows) { return true }
+        };
+        if !step.left || self.levels[d].met { return false };
+        self.levels[d].met = true;
+        self.rows[step.table].clear();
+        all(&step.keep, &self.rows)
+    }
+}
+
+impl Level {
+    fn open(&mut self, p: &mut Pager, t: &Table, step: &Step, q: &Query, rows: &Buf<Row>) with
+        Store,
+    {
+        self.met = false;
+        match &step.access {
+            Scan => self.cursor.seek(p, t.tree, b""),
+            One(code) => self.one = match code.value(rows) {
+                Integer(n) => Some(n),
+                Real(x) => i64::try_from(x),
+                _ => None,
+            },
+            Range { low, high } => {
+                let from = if let Some(code) = low {
+                    floor(&code.value(rows))
+                } else {
+                    Some(i64::MIN)
+                };
+                let to = if let Some(code) = high {
+                    floor(&code.value(rows))
+                } else {
+                    Some(i64::MAX)
+                };
+                // No row's key is past a `NULL`: the range is empty.
+                let (from, to) = if let (Some(a), Some(b)) = (from, to) { (a, b) } else { (1, 0) };
+                self.last = to;
+                self.cursor.seek(p, t.tree, &rowid_key(from))
+            },
+            Index { index, equal, low, high } => {
+                let x = &t.indexes[*index];
+                let picked = (equal, low, high);
+                // No key starts with 255.
+                if !put_range(x, picked, rows, &mut self.start, &mut self.end) {
+                    self.start.clear();
+                    self.start.push(255)
+                };
+                self.cursor.seek(p, x.tree, &self.start)
+            },
+            Hash { mine, theirs } => {
+                if self.hash is None {
+                    self.hash = Some(gather(p, t, step, mine, q, &mut self.record))
+                };
+                self.start.clear();
+                self.link = if join_key(&mut self.start, theirs, rows) && let Some(h) = &self.hash {
+                    h.heads.get(&self.start).map(|(first, _)| *first)
+                } else {
+                    None
+                }
+            },
+        }
+    }
+
+    // Reads the next row of the way that was opened, or answers `false` at its end.
+    fn fetch(
+        &mut self,
+        p: &mut Pager,
+        t: &Table,
+        step: &Step,
+        width: usize,
+        row: &mut Row,
+    ) -> Bool with Store {
+        let rowid = match &step.access {
+            Scan | Range { .. } => {
+                let (key, record) = self.cursor.next(p) ?? return false;
+                let rowid = rowid_of(key);
+                if self.last < rowid { return false };
+                t.load(row, record, rowid, width);
+                self.rowid = rowid;
+                return true
+            },
+            Hash { .. } => {
+                let (Some(i), Some(h)) = (self.link, &self.hash) else { return false };
+                let kept = h.rows[i];
+                self.link = kept.next;
+                t.load(row, &h.records[kept.at..kept.end], kept.rowid, width);
+                return true
+            },
+            One(_) => self.one.take() ?? return false,
+            Index { .. } => {
+                let (key, _) = self.cursor.next(p) ?? return false;
+                if key > self.end.as_slice() && !key.starts_with(&self.end) { return false };
+                rowid_of(key)
+            },
+        };
+        self.rowid = rowid;
+        // What a query asks of the row's key alone, its index knows.
+        self.record.clear();
+        if (0 < width || step.access is One(_))
+            && !t.tree.get(p, &rowid_key(rowid), &mut self.record)
+        {
+            if step.access is One(_) { return false };
+            throw(Corrupt("an index leads to no row"))
+        };
+        t.load(row, &self.record, rowid, width);
+        true
+    }
+}
+
+// Whether `rows` meet every condition of the list.
+fn all(list: &Buf<Code>, rows: &Buf<Row>) -> Bool with Alloc, Throw<Error> {
+    for code in list { if !code.holds(rows) { return false } };
+    true
+}
+
+// The greatest integer not above a number, `None` for a `NULL`.
+fn floor(v: &Value) -> Option<i64> {
+    match v {
+        Integer(n) => Some(*n),
+        Real(x) => Some(x.floor().sat::<i64>()),
+        _ => None,
+    }
+}
+
+// Appends the values of `list` as a key, or answers `false` at the first `NULL`.
+fn join_key(key: &mut Buf<u8>, list: &Buf<Code>, rows: &Buf<Row>) -> Bool with Alloc, Throw<Error> {
+    for code in list { if !put_known(key, code, rows, false) { return false } };
+    true
+}
+
+// Reads the whole table of a step into a hash table by the values of `mine`.
+fn gather(
+    p: &mut Pager,
+    t: &Table,
+    step: &Step,
+    mine: &Buf<Code>,
+    q: &Query,
+    key: &mut Buf<u8>,
+) -> Hash with Store {
+    let hash = Hash { heads: HashMap::new(), rows: Buf::new(), records: Buf::new() };
+    // The expressions read their own table alone, at its place among the query's.
+    let rows: Buf<Row> = Buf::new();
+    for _ in &q.tables { rows.push(Row::new()) };
+    let c = Cursor::new();
+    c.seek(p, t.tree, b"");
+    while let Some((k, record)) = c.next(p) {
+        let rowid = rowid_of(k);
+        t.load(&mut rows[step.table], record, rowid, q.widths[step.table]);
+        key.clear();
+        if !join_key(key, mine, &rows) { continue };
+        let (i, at) = (hash.rows.len(), hash.records.len());
+        hash.records.extend_from_slice(record);
+        hash.rows.push(Kept { rowid, at, end: hash.records.len(), next: None });
+        let (_, last) = hash.heads.get_or_insert_from(key, |k| (k.clone(), (i, i)));
+        if *last != i { hash.rows[*last].next = Some(i) };
+        *last = i
+    };
+    hash
+}

@@ -1,0 +1,543 @@
+// A query's plan: in what order its tables are read, by what way each, and what is made of a row
+// of them all.
+use ast::{Expr, Item, Name, Node, Select, Source};
+use bind::{Binder, Grouping, Sort, Sum};
+use code::{Code, Test};
+use error::{Error, wrong};
+use pager::{Pager, Store};
+use schema::{Index, Schema, Table};
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::string::{String};
+use value::{Row, Value, put_key};
+
+pub struct Query {
+    // The tables, each a place in the schema, in the order `FROM` has them.
+    pub tables: Buf<usize>,
+    // How many of each one's columns are read.
+    pub widths: Buf<usize>,
+    pub steps: Buf<Step>,
+    // Conditions on no table.
+    pub when: Buf<Code>,
+    pub groups: Option<Groups>,
+    pub output: Buf<Code>,
+    pub headings: Buf<String>,
+    pub distinct: Bool,
+    // What to sort by, and whether downwards; empty where the rows come in that order.
+    pub order: Buf<(By, Bool)>,
+    pub limit: Option<usize>,
+    pub offset: usize,
+}
+
+pub struct Groups {
+    pub by: Buf<Code>,
+    pub sums: Buf<Sum>,
+    pub having: Option<Code>,
+}
+
+pub enum By {
+    Output(usize),
+    Value(Code),
+}
+
+// One table, read once for each row of those before it.
+pub struct Step {
+    pub table: usize,
+    // `LEFT JOIN`: where no row meets `on`, one of `NULL`s stands in.
+    pub left: Bool,
+    pub access: Access,
+    pub on: Buf<Code>,
+    // What a row must meet, the one of `NULL`s too.
+    pub keep: Buf<Code>,
+}
+
+// The way to a table's rows. It may find some that the conditions refuse, and misses none.
+pub enum Access {
+    Scan,
+    // The row whose key this is.
+    One(Code),
+    Range { low: Option<Code>, high: Option<Code> },
+    // Of the table's index `index`, the entries with these values, and bounds for the next column.
+    Index { index: usize, equal: Buf<Code>, low: Option<Code>, high: Option<Code> },
+    // A hash table of the whole table, made once: the rows whose `mine` are what `theirs` are.
+    Hash { mine: Buf<Code>, theirs: Buf<Code> },
+}
+
+// The entries of the index `x` that a step's values pick for `rows`, as the least key, in `start`,
+// and what the greatest begins with or follows, in `end`. `false` where one is `NULL`, which
+// nothing equals or passes: then there are none.
+pub fn put_range(
+    x: &Index,
+    (equal, low, high): (&Buf<Code>, &Option<Code>, &Option<Code>),
+    rows: &[Row],
+    start: &mut Buf<u8>,
+    end: &mut Buf<u8>,
+) -> Bool with Alloc, Panic, Throw<Error> {
+    start.clear();
+    let known = true;
+    for code in equal, i in 0.. { known &= put_known(start, code, rows, x.columns[i].1) };
+    end.clear();
+    end.extend_from_slice(start);
+    // Downwards, the greatest comes first.
+    let down = equal.len() < x.columns.len() && x.columns[equal.len()].1;
+    let (first, last) = if down { (high, low) } else { (low, high) };
+    if let Some(code) = first { known &= put_known(start, code, rows, down) };
+    if let Some(code) = last { known &= put_known(end, code, rows, down) };
+    known
+}
+
+// Appends the value of `code` to a key: whether it is no `NULL`, which equals and passes nothing.
+pub fn put_known(key: &mut Buf<u8>, code: &Code, rows: &[Row], down: Bool) -> Bool with
+    Alloc,
+    Throw<Error>,
+{
+    let v = code.value(rows);
+    put_key(key, &v, down);
+    !v.is_null()
+}
+
+// A condition that every row must meet, and the tables it reads, a bit each.
+struct Condition {
+    code: Code,
+    needs: u64,
+    // The table of the `LEFT JOIN` whose `ON` it stands in.
+    left: Option<usize>,
+}
+
+// The most tables a query joins.
+const TABLES: usize = 60;
+
+fn needs(code: &Code) -> u64 {
+    let set: u64 = 0;
+    code.columns(|table, _| { set |= bit(table) });
+    set
+}
+
+fn bit(table: usize) -> u64 {
+    1u64.unbounded_shl(table.wrap::<u64>())
+}
+
+// The conditions that `code` joins by `AND`.
+fn split(code: Code, left: Option<usize>, out: &mut Buf<Condition>) with Alloc {
+    match code {
+        Code::And(a, b) => {
+            split(Box::into_inner(a), left, out);
+            split(Box::into_inner(b), left, out)
+        },
+        code => {
+            let needs = needs(&code);
+            out.push(Condition { code, needs, left })
+        },
+    }
+}
+
+pub fn plan(p: &mut Pager, q: &Select, text: &[u8], schema: &Schema) -> Query with Store {
+    if TABLES < q.from.len() { wrong(q.at, f"a query joins at most {TABLES} tables") };
+    let b = Binder::new(text, schema);
+    for s in &q.from { b.add_table(s.table, s.alias) };
+    let g = Grouping::new();
+    let conditions: Buf<Condition> = Buf::new();
+    let straight = false;
+    for s in &q.from, i in 0.. {
+        straight |= s.left;
+        let Some(on) = &s.on else { continue };
+        let first = conditions.len();
+        b.near = i + 1;
+        split(b.number(&mut g, on), if s.left { Some(i) } else { None }, &mut conditions);
+        for c in &conditions[first..] {
+            if s.left && bit(i + 1) <= c.needs {
+                wrong(on.place.at, "ON names a table that comes later")
+            }
+        }
+    };
+    b.near = usize::MAX;
+    if let Some(e) = &q.filter { split(b.number(&mut g, e), None, &mut conditions) };
+    let widths: Buf<usize> = Buf::new();
+    widths.resize(q.from.len(), 0);
+    for c in &conditions { widen(&mut widths, &b, schema, &c.code) };
+
+    let by: Buf<(Code, Sort)> = Buf::new();
+    for e in &q.group {
+        let bound = b.bind(&mut g, named_item(e, q, text, |n| b.has_column(n)) ?? e);
+        widen(&mut widths, &b, schema, &bound.0);
+        by.push(bound)
+    };
+    let summed = q.items.iter().any(|x| if let One(e, _) = x { b.is_aggregate(e) } else { false })
+        || q.order.iter().any(|(e, _)| b.is_aggregate(e));
+    let grouped = summed || !q.group.is_empty() || q.having.is_some();
+    if grouped { g.start(by) };
+
+    let (output, headings): (Buf<Code>, Buf<String>) = (Buf::new(), Buf::new());
+    for item in &q.items {
+        match item {
+            All(of) => {
+                if grouped { wrong(q.at, "* may not stand beside GROUP BY or an aggregate") };
+                let only = if let Some(t) = of { Some(b.table_named(*t)) } else { None };
+                if q.from.is_empty() { wrong(q.at, "* of no table") };
+                for i in 0..q.from.len() {
+                    if (only ?? i) != i { continue };
+                    for c in &schema.tables[b.schema_place(i)].columns, j in 0.. {
+                        output.push(Code::Column { table: i, column: j });
+                        headings.push(c.name.clone())
+                    }
+                }
+            },
+            One(e, alias) => {
+                output.push(b.any(&mut g, e));
+                headings.push(String::from_utf8_lossy((*alias ?? e.place).of(text)))
+            },
+        }
+    };
+    let having = if let Some(e) = &q.having { Some(b.number(&mut g, e)) } else { None };
+    let order: Buf<(By, Bool)> = Buf::new();
+    for (e, down) in &q.order { order.push((order_term(e, q, text, &b, &mut g, &output), *down)) };
+    let limit = if let Some(e) = &q.limit { count_of(e, text, schema) } else { None };
+    let offset = if let Some(e) = &q.offset { count_of(e, text, schema) ?? 0 } else { 0 };
+    if !grouped {
+        for code in &output { widen(&mut widths, &b, schema, code) };
+        for (by, _) in &order { if let Value(code) = by { widen(&mut widths, &b, schema, code) } }
+    };
+    let tables: Buf<usize> = Buf::new();
+    for i in 0..q.from.len() { tables.push(b.schema_place(i)) };
+    let groups = if grouped {
+        let Grouping { groups: values, sums, .. } = g;
+        for s in &sums { widen(&mut widths, &b, schema, &s.of) };
+        let by: Buf<Code> = Buf::new();
+        for (code, _) in values.into_iter() { by.push(code) };
+        Some(Groups { by, sums, having })
+    } else {
+        None
+    };
+    let (steps, when) = join(schema, &tables, &q.from, conditions, straight);
+    let query = Query {
+        tables,
+        widths,
+        steps,
+        when,
+        groups,
+        output,
+        headings,
+        distinct: q.distinct,
+        order,
+        limit,
+        offset,
+    };
+    query.weigh(p, schema);
+    query.avoid_sort(schema);
+    query
+}
+
+// Counts the columns that `code` reads; a row's key is known without its record.
+fn widen(widths: &mut Buf<usize>, b: &Binder, schema: &Schema, code: &Code) with Panic {
+    code.columns(|t, c| {
+        if schema.tables[b.schema_place(t)].rowid != Some(c) {
+            widths[t] = usize::max(widths[t], c + 1)
+        }
+    })
+}
+
+// The item that `e` stands for in `GROUP BY` or `ORDER BY`: a number is an item's place, and a name
+// for which `taken` is false may be its heading.
+fn item_place(e: &Expr, q: &Select, text: &[u8], taken: fn(Name) -> Bool) -> Option<usize> with
+    Alloc,
+    Throw<Error>,
+{
+    match &e.node {
+        Node::Integer(n) => {
+            let i = usize::try_from(*n -| 1) ?? wrong(e.place.at, "no such column");
+            if q.items.len() <= i { wrong(e.place.at, "no such column") };
+            Some(i)
+        },
+        Node::Column { table: None, name } if !taken(*name) => {
+            let n = name.of(text);
+            q.items.position(
+                |x| match x {
+                    One(_, Some(alias)) => alias.of(text).eq_ignore_ascii_case(n),
+                    _ => false,
+                },
+            )
+        },
+        _ => None,
+    }
+}
+
+fn named_item(e: &Expr, q: &Select, text: &[u8], taken: fn(Name) -> Bool) -> Option<&{q} Expr> with
+    Alloc,
+    Throw<Error>,
+{
+    match q.items.as_slice().get(item_place(e, q, text, taken)?)? {
+        One(item, _) => Some(item),
+        All(_) => None,
+    }
+}
+
+fn order_term(
+    e: &Expr,
+    q: &Select,
+    text: &[u8],
+    b: &Binder,
+    g: &mut Grouping,
+    output: &Buf<Code>,
+) -> By with Alloc, Throw<Error> {
+    if let Node::Integer(n) = &e.node {
+        let i = usize::try_from(*n -| 1) ?? wrong(e.place.at, "no such column");
+        if output.len() <= i { wrong(e.place.at, "no such column") };
+        return Output(i)
+    };
+    let code = b.any(g, named_item(e, q, text, |_| false) ?? e);
+    if let Some(i) = output.position(|o| o.same(&code)) { return Output(i) };
+    if q.distinct { wrong(e.place.at, "DISTINCT is sorted by what it selects") };
+    By::Value(code)
+}
+
+// `LIMIT` or `OFFSET`: `None` for a negative one, which is none.
+fn count_of(e: &Expr, text: &[u8], schema: &Schema) -> Option<usize> with Alloc, Throw<Error> {
+    match Binder::new(text, schema).number(&mut Grouping::new(), e).value(&[]) {
+        Value::Integer(n) => usize::try_from(n),
+        _ => wrong(e.place.at, "a count of rows is an integer"),
+    }
+}
+
+// The steps, and the conditions that read no table.
+fn join(
+    schema: &Schema,
+    tables: &Buf<usize>,
+    from: &Buf<Source>,
+    conditions: Buf<Condition>,
+    straight: Bool,
+) -> (Buf<Step>, Buf<Code>) with Alloc, Panic {
+    let steps: Buf<Step> = Buf::new();
+    let done: u64 = 0;
+    while steps.len() < tables.len() {
+        // A `LEFT JOIN` is of what stands before it, so the order is kept where there is one.
+        let next = if straight {
+            steps.len()
+        } else {
+            best_next(schema, tables, &conditions, done)
+        };
+        let left = from[next].left;
+        let t = &schema.tables[tables[next]];
+        let (_, access) = access(t, next, &conditions, done, left);
+        done |= bit(next);
+        let (on, keep, rest): (
+            Buf<Code>,
+            Buf<Code>,
+            Buf<Condition>,
+        ) = (Buf::new(), Buf::new(), Buf::new());
+        for c in conditions.into_iter() {
+            let Condition { code, needs, left } = c;
+            if left == Some(next) {
+                on.push(code)
+            } else if left is None && needs != 0 && needs & !done == 0 {
+                keep.push(code)
+            } else {
+                rest.push(Condition { code, needs, left })
+            }
+        };
+        conditions = rest;
+        steps.push(Step { table: next, left, access, on, keep })
+    };
+    let when: Buf<Code> = Buf::new();
+    for c in conditions.into_iter() {
+        let Condition { code, .. } = c;
+        when.push(code)
+    };
+    (steps, when)
+}
+
+// The table to read next: the one found best by what the others already gave, and among equals the
+// one that makes another's way best.
+fn best_next(
+    schema: &Schema,
+    tables: &Buf<usize>,
+    conditions: &Buf<Condition>,
+    done: u64,
+) -> usize with Alloc, Panic {
+    let cost = |i: usize, done: u64| {
+        let (rank, _) = access(&schema.tables[tables[i]], i, conditions, done, false);
+        rank
+    };
+    let best: Option<(usize, usize, usize)> = None;
+    for i in 0..tables.len() {
+        if done & bit(i) != 0 { continue };
+        let after = usize::MAX;
+        for j in 0..tables.len() {
+            if j != i && done & bit(j) == 0 { after = usize::min(after, cost(j, done | bit(i))) }
+        };
+        let own = cost(i, done);
+        let better = match best {
+            None => true,
+            Some((o, a, _)) => own < o || own == o && after < a,
+        };
+        if better { best = Some((own, after, i)) }
+    };
+    best.expect("a table is left").2
+}
+
+// The best way to the rows of table `t`, the query's `i`th, once the tables of `done` have one
+// each, and its rank, the lower the better.
+fn access(t: &Table, i: usize, conditions: &Buf<Condition>, done: u64, left: Bool) -> (
+    usize,
+    Access,
+) with Alloc {
+    let mine = bit(i);
+    let (terms, hashed): (
+        Buf<(usize, Test, &Code)>,
+        Buf<(&Code, &Code)>,
+    ) = (Buf::new(), Buf::new());
+    for c in conditions {
+        if c.needs & !(done | mine) != 0 || c.needs & mine == 0 { continue };
+        if c.left != (if left { Some(i) } else { None }) { continue };
+        let Code::Compare(test, a, b) = &c.code else { continue };
+        for (a, b, test) in [(a, b, *test), (b, a, test.turned())] {
+            if needs(b) & mine != 0 || needs(a) != mine { continue };
+            if let Code::Column { column, .. } = &**a { terms.push((*column, test, &**b)) };
+            if test is Equal && needs(b) != 0 { hashed.push((&**a, &**b)) }
+        }
+    };
+    let equal = |column: usize| terms.iter().find(|(c, test, _)| *c == column && *test is Equal);
+    let bound = |column: usize, low: Bool| {
+        let term = terms.iter().find(|(c, test, _)| {
+            *c == column && if low { *test is Above | AtLeast } else { *test is Below | AtMost }
+        });
+        term.map(|(_, _, code)| (*code).clone())
+    };
+    if let Some(key) = t.rowid && let Some((_, _, code)) = equal(key) {
+        return (0, One((*code).clone()))
+    };
+    let (rank, best) = (100usize, Scan);
+    if !hashed.is_empty() {
+        let (mine, theirs): (Buf<Code>, Buf<Code>) = (Buf::new(), Buf::new());
+        for (a, b) in &hashed {
+            mine.push((**a).clone());
+            theirs.push((**b).clone())
+        };
+        rank = 25;
+        best = Hash { mine, theirs }
+    };
+    if let Some(key) = t.rowid && 30 < rank {
+        let (low, high) = (bound(key, true), bound(key, false));
+        if low.is_some() || high.is_some() {
+            rank = 30;
+            best = Range { low, high }
+        }
+    };
+    for x in &t.indexes, index in 0.. {
+        let codes: Buf<Code> = Buf::new();
+        // The same entries for every row before it are worth less than a hash table.
+        let steady = done != 0;
+        for (column, _) in &x.columns {
+            let Some((_, _, code)) = equal(*column) else { break };
+            if needs(*code) != 0 { steady = false };
+            codes.push((*code).clone())
+        };
+        let n = codes.len();
+        let whole = n == x.columns.len();
+        let (low, high) = match x.columns.as_slice().get(n) {
+            Some((column, _)) => (bound(*column, true), bound(*column, false)),
+            None => (None, None),
+        };
+        let r = if n == 0 {
+            if low is None && high is None { continue };
+            40
+        } else if steady {
+            26
+        } else if whole && x.unique {
+            10
+        } else {
+            20 -| n.min(5)
+        };
+        if r < rank {
+            rank = r;
+            best = Access::Index { index, equal: codes, low, high }
+        }
+    };
+    (rank, best)
+}
+
+// Where an index picks more than this part of a table, the whole table is read sooner: a row found
+// by its key costs as much as some 16 read in their order.
+const MUCH: f64 = 0.0625;
+
+impl Query {
+    // Reads the whole table where an index would lead to much of it, unless its order may let a
+    // `LIMIT` stop early.
+    fn weigh(&mut self, p: &mut Pager, schema: &Schema) with Store {
+        let (start, end): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+        for d in 0..self.steps.len() {
+            let step = &self.steps[d];
+            let Index { index, equal, low, high } = &step.access else { continue };
+            if d == 0 && self.limit.is_some() && !self.order.is_empty() { continue };
+            let fixed = |c: &Option<Code>| if let Some(c) = c { needs(c) == 0 } else { true };
+            if !fixed(low) || !fixed(high) || equal.iter().any(|c| needs(c) != 0) { continue };
+            let x = &schema.tables[self.tables[step.table]].indexes[*index];
+            if !put_range(x, (equal, low, high), &[], &mut start, &mut end) { continue };
+            // No key goes on with 255.
+            end.push(255);
+            if MUCH < x.tree.part_before(p, &end) - x.tree.part_before(p, &start) {
+                self.steps[d].access = Scan
+            }
+        }
+    }
+
+    // Drops the sort where the first table's rows come in its order, for the others' follow them.
+    fn avoid_sort(&mut self, schema: &Schema) with Alloc, Panic {
+        if self.order.is_empty()
+            || self.groups.is_some()
+            || self.distinct
+            || self.steps.is_empty()
+        {
+            return
+        };
+        let first = &self.steps[0];
+        let t = &schema.tables[self.tables[first.table]];
+        // The columns that `ORDER BY` names, where they are all of the first table.
+        let wanted: Buf<(usize, Bool)> = Buf::new();
+        for (by, down) in &self.order {
+            let code = match by {
+                Output(i) => &self.output[*i],
+                Value(code) => code,
+            };
+            match code {
+                Code::Column { table, column } if *table == first.table => wanted.push(
+                    (*column, *down),
+                ),
+                _ => return,
+            }
+        };
+        let follows = |columns: &[(usize, Bool)]| {
+            for (i, (column, down)) in wanted.iter().enumerate() {
+                match columns.get(i) {
+                    Some((c, d)) => if *c != *column || *d != *down { return false },
+                    // After an index's columns come the rows' keys.
+                    None => return i == columns.len() && t.rowid == Some(*column) && !*down,
+                };
+            };
+            true
+        };
+        let sorted = match &first.access {
+            One(_) => true,
+            Scan | Range { .. } => t.rowid.is_some()
+                && t.rowid == Some(wanted[0].0)
+                && !wanted[0].1,
+            Index { index, equal, .. } => follows(&t.indexes[*index].columns[equal.len()..]),
+            Hash { .. } => false,
+        };
+        if sorted {
+            self.order.clear();
+            return
+        };
+        // A few rows are found sooner in an index's order than among all of them.
+        if first.access is Scan && self.limit.is_some() {
+            if let Some(index) = t.indexes.position(|x| follows(&x.columns)) {
+                self.steps[0].access = Access::Index {
+                    index,
+                    equal: Buf::new(),
+                    low: None,
+                    high: None,
+                };
+                self.order.clear()
+            }
+        }
+    }
+}

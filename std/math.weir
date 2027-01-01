@@ -1,27 +1,45 @@
-//! The float types' methods beyond the built-in ones (`abs`, `sqrt`, `floor`, `ceil`, `trunc`,
-//! `round`, `mul_add`, `min`, `max`, `is_nan`, `to_bits`): the constants (`f64::PI`, `E`,
-//! `INFINITY`, `NAN`, `EPSILON`, `MAX`, `MIN_POSITIVE`, …), the elementary functions (`sin`, `cos`,
-//! `sin_cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`,
-//! `atanh`, `exp`, `exp2`, `exp_m1`, `ln`, `log2`, `log10`, `ln_1p`, `powf`, `powi`, `hypot`,
-//! `cbrt`) and the small ones (`total_cmp`, by which floats are sorted, `fract`, `round_ties_even`,
-//! `next_up`, `next_down`, `signum`, `is_sign_negative`, `copysign`, `clamp`, `is_finite`,
-//! `is_infinite`, `to_degrees`, `to_radians`, `div_euclid`, `rem_euclid`), for `f64` and `f32`. The
-//! floats are core scalars; their inherent items are this module's, which a program loads when it
-//! names one, so `x.sin()` and `f64::PI` need no `use` (decision 8700). Names and results are
-//! Rust's; none panics but `clamp` (Rust's).
+//! Mathematics on `f64` and `f32`: constants, powers and roots, logarithms, trigonometry, rounding.
+//! All are methods and constants of the types, `x.sin()` and `f64::PI`, with no `use` and Rust's
+//! names; `pow` is `powf` or, for an integer exponent, `powi`. The integers' `pow` and `isqrt` are
+//! [`std::num`]'s. A text is read as a number by [`std::bytes::parse_f64`], and written with two
+//! decimal places by `f"{x:.2}"`.
+//!
+//! ```weir
+//! use std::string::{println};
+//!
+//! fn main() with Stdout {
+//!     let (x, y) = (3.0, 4.0);
+//!     println(f"{x.hypot(y)} {y.atan2(x).to_degrees():.1} {2.0.powf(0.5):.4}");
+//!     println(f"{(f64::PI / 6.0).sin():.3} {f64::NAN.is_nan()} {(-7.5).rem_euclid(2.0)}")
+//! }
+//!
+//! //> 5.0 53.1 1.4142
+//! //> 0.500 true 0.5
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Here are the constants (`PI`, `E`, `INFINITY`, `NAN`, `EPSILON`, `MAX`, `MIN_POSITIVE`, …), the
+//! elementary functions (`sin`, `cos`, `sin_cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`,
+//! `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `exp2`, `exp_m1`, `ln`, `log2`, `log10`,
+//! `ln_1p`, `powf`, `powi`, `hypot`, `cbrt`) and the small ones (`total_cmp`, by which floats are
+//! sorted, `fract`, `round_ties_even`, `next_up`, `next_down`, `signum`, `is_sign_negative`,
+//! `copysign`, `clamp`, `is_finite`, `is_infinite`, `to_degrees`, `to_radians`, `div_euclid`,
+//! `rem_euclid`), beside the built-in `abs`, `sqrt`, `floor`, `ceil`, `trunc`, `round`, `mul_add`,
+//! `min`, `max`, `is_nan` and `to_bits`. None panics but `clamp`, as Rust's.
 //!
 //! Every function is written in Weir over the correctly rounded built-ins, ported from FreeBSD
 //! msun, the fdlibm lineage musl and Rust's `libm` crate carry (credits below and in
 //! THIRD-PARTY.md), never bound to the platform's libm or to LLVM's intrinsics, whose results
 //! differ between platforms and versions: the interpreter, native code on every target and the
-//! simulator give one result, bit for bit, musl's. Each has musl's error, not correctly rounded:
-//! below 1 ULP but `atan2`, `sinh`, `cosh`, `asinh`, `atanh` (below 2), `tanh` and `acosh` (just
-//! past 2), measured against 300-bit references; CORE-MATH's correctly rounded functions are the
-//! upgrade path. The `f32` functions compute in `f64` and round once, so each is within 0.5 + 2^-28
-//! ULP, correctly rounded but where the exact value lies that close to a rounding boundary. `powi`
-//! is `powf` at an integer, below 1 ULP, where repeated multiplication drifts (Rust's docs call its
-//! `powi`'s precision unspecified). There is no `pow` on a float: Rust's `powf` and `powi` say
-//! which exponent.
+//! simulator give one result, bit for bit. Each has its source's error, not correctly rounded:
+//! below 1 ULP but `hypot` (just past 1), `atan2`, `sinh`, `cosh`, `asinh`, `atanh` (below 2),
+//! `tanh` and `acosh` (past 2, at most 2.2 found), searched for against 200-bit references;
+//! CORE-MATH's correctly rounded functions are the upgrade path. The `f32` functions compute in
+//! `f64` and round once, so each is within 0.5 + 2^-27 ULP, correctly rounded but where the exact
+//! value lies that close to a rounding boundary. `powi` is `powf` at an integer, below 1 ULP, where
+//! repeated multiplication drifts (Rust's docs call its `powi`'s precision unspecified). There is no
+//! `pow` on a float: Rust's `powf` and `powi` say which exponent.
 // The kernels below are ports of FreeBSD msun (the fdlibm lineage, Copyright (C) 1993-2004 Sun
 // Microsystems, Inc.; s_exp2.c Copyright (c) 2005 David Schultz) and of musl's own `sinh`, `cosh`,
 // `tanh`, `asinh`, `acosh`, `atanh`, `hypot` and `__expo2` (MIT, Copyright © 2005-2020 Rich Felker,
@@ -1299,9 +1317,8 @@ fn cosh64(x: f64) -> f64 {
     expo2(x)
 }
 
-// musl's tanh.c: by `expm1(2x)`, 1 past `|x| = 20` (error about 2 ULP: 2.008 the largest of
-// 200,000 inputs measured, near `|x| = 0.23`, where `t / (t + 2)` adds `expm1`'s error to
-// its own).
+// musl's tanh.c: by `expm1(2x)`, 1 past `|x| = 20` (error about 2 ULP: 2.19 the largest a search
+// found, near `|x| = 0.23`, where `t / (t + 2)` adds `expm1`'s error to its own).
 fn tanh64(x: f64) -> f64 {
     let neg = x.to_bits() >> 63 != 0;
     let x = x.abs();
@@ -1377,7 +1394,8 @@ fn atanh64(x: f64) -> f64 {
 }
 
 // musl's hypot.c: the squares exact by `square`, scaled by 2^±700 away from overflow and
-// underflow (error below 1 ULP).
+// underflow (error about 1 ULP: 1.03 the largest a search found, where the sum of the squares is
+// just past a power of two).
 fn hypot64(x: f64, y: f64) -> f64 {
     let ux = x.to_bits() & 0x7fffffffffffffff;
     let uy = y.to_bits() & 0x7fffffffffffffff;
@@ -1545,7 +1563,7 @@ impl f64 {
         cosh64(self)
     }
 
-    /// The hyperbolic tangent. About 2 ULP (musl's: 2.01 the largest measured); O(1).
+    /// The hyperbolic tangent. About 2 ULP (2.19 the largest found); O(1).
     pub fn tanh(self) -> f64 {
         tanh64(self)
     }
@@ -1556,8 +1574,8 @@ impl f64 {
         asinh64(self)
     }
 
-    /// The inverse hyperbolic cosine, at least 0; NaN below 1. About 2 ULP (musl's: 2.06 the
-    /// largest measured); O(1).
+    /// The inverse hyperbolic cosine, at least 0; NaN below 1. About 2 ULP (2.11 the largest
+    /// found); O(1).
     pub fn acosh(self) -> f64 {
         acosh64(self)
     }
@@ -1593,7 +1611,8 @@ impl f64 {
         log2_64(self)
     }
 
-    /// The base-10 logarithm. Below 1 ULP; O(1).
+    /// The base-10 logarithm, a whole number at every power of ten that is a normal float (`1e-307`
+    /// to `1e308`). Below 1 ULP; O(1).
     pub fn log10(self) -> f64 {
         log10_64(self)
     }
@@ -1611,12 +1630,14 @@ impl f64 {
     }
 
     /// `self` to the integer power `n`, as `powf` computes it: below 1 ULP, where Rust's
-    /// repeated multiplication drifts by up to hundreds of thousands of ULP. O(1).
+    /// repeated multiplication drifts by up to hundreds of thousands of ULP. A power of 2 is exact.
+    /// O(1).
     pub fn powi(self, n: i32) -> f64 {
         pow64(self, f64::from(n))
     }
 
-    /// `sqrt(self² + other²)` without overflow or underflow in the squares. Below 1 ULP; O(1).
+    /// `sqrt(self² + other²)` without overflow or underflow in the squares; an infinity where
+    /// either is one, though the other be a NaN. About 1 ULP (1.03 the largest found); O(1).
     pub fn hypot(self, other: f64) -> f64 {
         hypot64(self, other)
     }
@@ -1795,8 +1816,8 @@ impl f64 {
     #[builtin]
     pub fn max(self, other: f64) -> f64;
 
-    /// Whether `self` is a NaN.
-    /// Performs nothing, the same bits on every target (systems.md §1.7). Rust's `is_nan`.
+    /// Whether `self` is a NaN: `x == f64::NAN` never holds. Rust's `is_nan`, C's `isnan`.
+    /// Performs nothing, the same bits on every target (systems.md §1.7).
     #[builtin]
     pub fn is_nan(self) -> Bool;
 
@@ -1817,9 +1838,9 @@ impl f64 {
 }
 
 // The `f32` functions widen to `f64`, which is exact, compute there, and round once: the f64
-// result's error is below 2^-52 relative, so the f32 result is the correctly rounded one but
-// where the exact value lies within about 2^-29 ULP of a rounding boundary, and is never off by
-// more than 0.5 + 2^-28 ULP: within musl's f32 bounds everywhere, so its f32 kernels are not
+// result is off by 2.2 ULP at most, each 2^-29 of an f32's, so the f32 result is the correctly
+// rounded one but where the exact value lies that close to a rounding boundary, and is never off by
+// more than 0.5 + 2^-27 ULP: within musl's f32 bounds everywhere, so its f32 kernels are not
 // ported. Overflow, underflow and subnormal results round once too.
 /// The IEEE 754 binary32 float: 4 bytes, 24-bit significand. A float literal is an `f32` with
 /// the suffix `f32` (`1.5f32`) or where an `f32` is expected. Arithmetic follows IEEE 754 and
@@ -2148,8 +2169,8 @@ impl f32 {
     #[builtin]
     pub fn max(self, other: f32) -> f32;
 
-    /// Whether `self` is a NaN.
-    /// Performs nothing, the same bits on every target (systems.md §1.7). Rust's `is_nan`.
+    /// Whether `self` is a NaN: `x == f64::NAN` never holds. Rust's `is_nan`, C's `isnan`.
+    /// Performs nothing, the same bits on every target (systems.md §1.7).
     #[builtin]
     pub fn is_nan(self) -> Bool;
 

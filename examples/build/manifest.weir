@@ -1,0 +1,1039 @@
+// What a `build.ninja` says: the files, the commands that make some of them from others, and the
+// variables a command is written with. The format is ninja's (https://ninja-build.org/manual.html);
+// `dyndep` and `deps = msvc` are refused, and every other construct is read.
+//
+// Every value is a `Span` of one buffer, a rule's as it was written: what `$in` or `$flags` is
+// differs from one build statement to the next, and is worked out where a command is wanted.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveOrd, DeriveOrdinal, Eq, Hasher, Ord, Ordinal, min};
+use std::debug::{Debug, DeriveDebug};
+use std::error::{ErrorKind};
+use std::fs::{Fs};
+use std::id::{BitSet, DeriveId, Id, IdMap, Ids, Interner, Table};
+use std::iter::{Iterator};
+use std::map::{HashMap};
+use std::memfs::{MemFs, root};
+use std::path::{Path};
+use std::result::{catch};
+use std::scan::{find, find2};
+use std::string::{Display, Fmt, String, append_fmt};
+use std::test::{assert_contains, assert_eq, assert_ok};
+use tree::{Place, Tree, is_clean};
+
+// A file, by its name as `Path::clean` has it.
+pub struct NodeId(u32): forget copy;
+
+// A `build` statement: one command, with what it reads and what it makes.
+pub struct EdgeId(u32): forget copy;
+
+struct RuleId(u32): forget copy;
+
+struct ScopeId(u32): forget copy;
+
+pub struct PoolId(u32): forget copy;
+
+impl Id for NodeId = DeriveId;
+impl Id for EdgeId = DeriveId;
+impl Id for RuleId = DeriveId;
+impl Id for ScopeId = DeriveId;
+impl Id for PoolId = DeriveId;
+impl Eq for NodeId = DeriveEq;
+impl Eq for EdgeId = DeriveEq;
+impl Eq for PoolId = DeriveEq;
+impl Ord for EdgeId = DeriveOrd;
+impl Debug for NodeId = DeriveDebug;
+impl Debug for EdgeId = DeriveDebug;
+
+// Bytes `lo..hi` of `Manifest::text`, or the pairs there of `Manifest::bindings`.
+struct Span: forget copy {
+    lo: usize,
+    hi: usize,
+}
+
+// What a rule may say, each word a variable of its own that a build statement may replace.
+pub enum Key: forget copy {
+    Command,
+    Depfile,
+    Deps,
+    Description,
+    Generator,
+    PoolName,
+    Restat,
+    Rspfile,
+    RspfileContent,
+}
+
+impl Ordinal for Key = DeriveOrdinal;
+
+const KEYS: [(&[u8], Key); 9] = [
+    (b"command", Command),
+    (b"depfile", Depfile),
+    (b"deps", Deps),
+    (b"description", Description),
+    (b"generator", Generator),
+    (b"pool", PoolName),
+    (b"restat", Restat),
+    (b"rspfile", Rspfile),
+    (b"rspfile_content", RspfileContent),
+];
+
+fn key_named(name: &[u8]) -> Option<Key> {
+    for (word, key) in &KEYS { if *word == name { return Some(*key) } };
+    None
+}
+
+struct Rule: forget copy {
+    says: [Option<Span>; 9] = [None; 9],
+}
+
+pub struct Pool: forget copy {
+    // How many of its commands run at once; 0 for no limit.
+    pub depth: usize,
+}
+
+// The pool of whatever names none, and ninja's own, whose one command has the terminal.
+pub const EVERY: PoolId = PoolId(0);
+
+pub const CONSOLE: PoolId = PoolId(1);
+
+// A file's variables and rules. A `subninja` has its own, and sees those above it.
+struct Scope {
+    above: Option<ScopeId>,
+    vars: HashMap<Buf<u8>, Span>,
+    rules: HashMap<Buf<u8>, RuleId>,
+}
+
+// The files of a build statement are beside each other in `Manifest::links`: the outputs that
+// `$out` names, those it does not, the inputs that `$in` names, those it does not, those that are
+// only to be there first, and those to be checked beside it. Each field is where a run ends.
+struct Edge: forget copy {
+    rule: Option<RuleId>,
+    scope: ScopeId,
+    // Its own variables.
+    bound: Span,
+    pool: PoolId,
+    start: usize,
+    outs: usize,
+    more_outs: usize,
+    ins: usize,
+    more_ins: usize,
+    order: usize,
+    checks: usize,
+}
+
+pub struct Manifest {
+    // The values, one after the other.
+    text: Buf<u8>,
+    names: Interner<NodeId, Buf<u8>>,
+    // The statement that makes a file.
+    makers: IdMap<NodeId, EdgeId>,
+    edges: Table<EdgeId, Edge>,
+    links: Buf<NodeId>,
+    bindings: Buf<(Span, Span)>,
+    rules: Table<RuleId, Rule>,
+    pools: Table<PoolId, Pool>,
+    pool_names: HashMap<Buf<u8>, PoolId>,
+    scopes: Table<ScopeId, Scope>,
+    defaults: Buf<NodeId>,
+}
+
+// Why a build file cannot be used, and where.
+pub struct Mistake {
+    pub path: Buf<u8>,
+    // 1 for the first, 0 for a file that cannot be read.
+    pub line: usize,
+    pub column: usize,
+    // The line, for the reader to see.
+    pub text: Buf<u8>,
+    pub why: String,
+}
+
+impl Display for Mistake {
+    fn fmt(&self) with Fmt {
+        if self.line == 0 { return f"{self.path}: {self.why}".fmt() };
+        f"{self.path}:{self.line}:{self.column}: {self.why}\n    {self.text}\n    ".fmt();
+        for _ in 1..self.column { " ".fmt() }
+        "^".fmt()
+    }
+}
+
+// Why a file cannot be read on, at a byte of it: the reason, then the `word` bytes there.
+struct Wrong: forget copy {
+    at: usize,
+    word: usize,
+    why: Str,
+}
+
+fn wrong(at: usize, why: Str) -> ! with Throw<Wrong> {
+    throw(Wrong { at, word: 0, why })
+}
+
+// A build file being read, and how far.
+struct Reader {
+    text: Buf<u8>,
+    at: usize,
+}
+
+// A run of a `Reader`'s bytes; `plain` when it has no `$`, and so is its own value.
+struct Raw: forget copy {
+    lo: usize,
+    hi: usize,
+    plain: Bool,
+}
+
+fn is_name(c: u8) -> Bool {
+    c is b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.'
+}
+
+impl Reader {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_slice().get(self.at).copied()
+    }
+
+    fn of(&self, r: Raw) -> &[u8] with Panic {
+        &self.text[r.lo..r.hi]
+    }
+
+    // Past spaces, and the ends of lines that a `$` takes back.
+    fn blanks(&mut self) with Panic {
+        loop {
+            match &self.text[self.at..] {
+                [b' ', ..] => self.at += 1,
+                [b'$', b'\n', ..] => self.at += 2,
+                [b'$', b'\r', b'\n', ..] => self.at += 3,
+                _ => return,
+            }
+        }
+    }
+
+    // Whether the line that starts here is empty or a comment; it is passed if so.
+    fn nothing(&mut self) -> Bool with Panic {
+        let i = self.at;
+        while i < self.text.len() && self.text[i] == b' ' { i += 1 };
+        let end = match &self.text[i..] {
+            [] => i,
+            [b'\n', ..] => i + 1,
+            [b'\r', b'\n', ..] => i + 2,
+            [b'#', ..] => min(find(&self.text, i, b'\n') + 1, self.text.len()),
+            _ => return false,
+        };
+        self.at = end;
+        true
+    }
+
+    // Whether another `name = value` of the block follows, its spaces passed. A comment is no end
+    // of a block, and an empty line is one.
+    fn indented(&mut self) -> Bool with Panic, Throw<Wrong> {
+        loop {
+            match self.peek() {
+                Some(b'\t') => wrong(self.at, "a tab: indent with spaces"),
+                Some(b' ' | b'#') => (),
+                _ => return false,
+            };
+            if self.nothing() { continue };
+            self.blanks();
+            return true
+        }
+    }
+
+    fn name(&mut self) -> Raw with Panic, Throw<Wrong> {
+        let lo = self.at;
+        while self.at < self.text.len() && is_name(self.text[self.at]) { self.at += 1 };
+        if self.at == lo { wrong(lo, "expected a name") };
+        let r = Raw { lo, hi: self.at, plain: true };
+        self.blanks();
+        r
+    }
+
+    fn equals(&mut self) with Panic, Throw<Wrong> {
+        if self.peek() != Some(b'=') { wrong(self.at, "expected `=`") };
+        self.at += 1;
+        self.blanks()
+    }
+
+    fn end_of_line(&mut self) with Panic, Throw<Wrong> {
+        match &self.text[self.at..] {
+            [] => (),
+            [b'\n', ..] => self.at += 1,
+            [b'\r', b'\n', ..] => self.at += 2,
+            _ => wrong(self.at, "expected the end of the line"),
+        }
+    }
+
+    // The byte after the escape that starts at `i`.
+    fn escape(&self, i: usize) -> usize with Panic, Throw<Wrong> {
+        match &self.text[i + 1..] {
+            [b'$' | b' ' | b':' | b'\n', ..] => i + 2,
+            [b'\r', b'\n', ..] => i + 3,
+            [b'{', rest @ ..] => {
+                let n = 0;
+                while n < rest.len() && is_name(rest[n]) { n += 1 };
+                if n == 0 || rest.len() <= n || rest[n] != b'}' { wrong(i, "expected `${name}`") };
+                i + n + 3
+            },
+            [c, ..] if is_name(*c) && *c != b'.' => i + 2,
+            _ => wrong(i, "a bad `$`: `$$` is a dollar sign"),
+        }
+    }
+
+    // The rest of the line, which it passes.
+    fn value(&mut self) -> Raw with Panic, Throw<Wrong> {
+        let r = Raw { lo: self.at, hi: self.at, plain: true };
+        loop {
+            r.hi = find2(&self.text, r.hi, b'\n', b'$');
+            if r.hi == self.text.len() || self.text[r.hi] == b'\n' { break };
+            r.plain = false;
+            r.hi = self.escape(r.hi)
+        };
+        self.at = r.hi;
+        if r.lo < r.hi && self.text[r.hi - 1] == b'\r' { r.hi -= 1 };
+        self.end_of_line();
+        r
+    }
+
+    // The path here and the spaces after it, `None` where something else stands.
+    fn path(&mut self) -> Option<Raw> with Panic, Throw<Wrong> {
+        let r = Raw { lo: self.at, hi: self.at, plain: true };
+        while r.hi < self.text.len() {
+            match self.text[r.hi] {
+                b' ' | b':' | b'|' | b'\n' | b'\r' => break,
+                b'$' => {
+                    r.plain = false;
+                    r.hi = self.escape(r.hi)
+                },
+                _ => r.hi += 1,
+            }
+        }
+        self.at = r.hi;
+        if r.lo == r.hi { return None };
+        self.blanks();
+        Some(r)
+    }
+
+    // Whether `mark` stands here, `|`, `||` or `|@`; it and the spaces after it are passed if so.
+    fn bar(&mut self, mark: &[u8]) -> Bool with Panic {
+        let n = match &self.text[self.at..] {
+            [b'|', b'|' | b'@', ..] => 2,
+            [b'|', ..] => 1,
+            _ => 0,
+        };
+        if &self.text[self.at..self.at + n] != mark { return false };
+        self.at += n;
+        self.blanks();
+        true
+    }
+
+    fn paths(&mut self, into: &mut Buf<Raw>) -> usize with Alloc, Panic, Throw<Wrong> {
+        while let Some(r) = self.path() { into.push(r) };
+        into.len()
+    }
+
+    // `Wrong` as its reader is told it.
+    fn mistake(&self, path: &[u8], w: Wrong) -> Mistake with Alloc, Panic {
+        let at = if w.at < self.text.len() { w.at } else { self.text.len() };
+        let lo = match self.text[..at].rfind_byte(b'\n') {
+            Some(i) => i + 1,
+            None => 0,
+        };
+        let why = String::from_str(w.why);
+        if 0 < w.word { why.push_fmt(f" `{&self.text[at..at + w.word]}`") };
+        Mistake {
+            path: path.to_buf(),
+            line: self.text[..at].count(b"\n") + 1,
+            column: at - lo + 1,
+            text: self.text[lo..find(&self.text, at, b'\n')].trim_end().to_buf(),
+            why,
+        }
+    }
+}
+
+// What a line begins with.
+enum Head: forget copy {
+    Build,
+    Default,
+    Include,
+    PoolBlock,
+    RuleBlock,
+    Subninja,
+    Let(Raw),
+}
+
+// Where the variables of a value are looked up: among those of a build statement, then, for what its
+// rule says, there and in the statement's files, then in the file and those above it.
+struct Within: forget copy {
+    scope: ScopeId,
+    bound: Span,
+    edge: Option<EdgeId>,
+}
+
+fn of_file(scope: ScopeId) -> Within {
+    Within { scope, bound: Span { lo: 0, hi: 0 }, edge: None }
+}
+
+// A piece of a value as it was written.
+enum Part: forget copy {
+    Text(&[u8]),
+    Name(&[u8]),
+}
+
+// The pieces of a value whose escapes a `Reader` has found good.
+struct Parts: copy {
+    raw: &[u8],
+    at: usize,
+}
+
+impl Iterator for Parts {
+    type Item = Part;
+
+    fn next(&mut self) -> Option<Part> with Panic {
+        let raw = self.raw;
+        let i = self.at;
+        if raw.len() <= i { return None };
+        if raw[i] != b'$' {
+            self.at = find(raw, i, b'$');
+            return Some(Text(&raw[i..self.at]))
+        };
+        match &raw[i + 1..] {
+            [b'{', rest @ ..] => {
+                let n = find(rest, 0, b'}');
+                self.at = i + n + 3;
+                Some(Name(&rest[..n]))
+            },
+            [b'\n' | b'\r', ..] => {
+                let j = find(raw, i, b'\n') + 1;
+                while j < raw.len() && raw[j] == b' ' { j += 1 };
+                self.at = j;
+                Some(Text(b""))
+            },
+            [c, ..] if is_name(*c) => {
+                let j = i + 2;
+                while j < raw.len() && is_name(raw[j]) && raw[j] != b'.' { j += 1 };
+                self.at = j;
+                Some(Name(&raw[i + 1..j]))
+            },
+            _ => {
+                self.at = i + 2;
+                Some(Text(&raw[i + 1..i + 2]))
+            },
+        }
+    }
+}
+
+// Room that one statement after another uses.
+struct Scratch {
+    raws: Buf<Raw>,
+    word: Buf<u8>,
+    path: Buf<u8>,
+}
+
+// How deep files may include each other: more is a file that includes itself.
+const NEST: usize = 64;
+
+impl Manifest {
+    fn new() -> Manifest with Alloc, Panic {
+        let m = Manifest {
+            text: Buf::new(),
+            names: Interner::new(),
+            makers: IdMap::new(),
+            edges: Table::new(),
+            links: Buf::new(),
+            bindings: Buf::new(),
+            rules: Table::new(),
+            pools: Table::new(),
+            pool_names: HashMap::new(),
+            scopes: Table::new(),
+            defaults: Buf::new(),
+        };
+        for (name, depth) in [(b"", 0), (b"console", 1)] {
+            m.pool_names.insert(name.to_buf(), m.pools.push(Pool { depth }));
+        }
+        m
+    }
+
+    // The build that the file `path` and those it includes describe.
+    pub fn load(tree: &Tree, path: &[u8]) -> Result<Manifest, Mistake> with
+        Alloc {alloc: tail} portable,
+        Fs,
+        Panic portable,
+    {
+        let m = Manifest::new();
+        let top = m.scopes.push(Scope { above: None, vars: HashMap::new(), rules: HashMap::new() });
+        m.read(tree, path, top, 0)?;
+        Ok(m)
+    }
+
+    fn at(&self, s: Span) -> &[u8] with Panic {
+        &self.text[s.lo..s.hi]
+    }
+
+    fn keep(&mut self, b: &[u8]) -> Span with Alloc {
+        let lo = self.text.len();
+        self.text.extend_from_slice(b);
+        Span { lo, hi: self.text.len() }
+    }
+
+    // Reads one file into the scope `s`.
+    fn read(
+        &mut self,
+        tree: &Tree,
+        path: &[u8],
+        s: ScopeId,
+        depth: usize,
+    ) -> Result<Unit, Mistake> with Alloc portable, Fs, Panic portable {
+        let text = match tree.reach(path, |dir, name| dir.read_all(name)) {
+            Ok(t) => t,
+            Err(e) => {
+                let why = String::from_fmt(&e);
+                return Err(Mistake {
+                    path: path.to_buf(),
+                    line: 0,
+                    column: 0,
+                    text: Buf::new(),
+                    why,
+                })
+            },
+        };
+        let r = Reader { text, at: 0 };
+        let room = Scratch { raws: Buf::new(), word: Buf::new(), path: Buf::new() };
+        loop {
+            let at = r.at;
+            let step: Result<Option<(Raw, Bool)>, Wrong> = catch(
+                || self.statement(&mut r, s, &mut room),
+            );
+            match step {
+                Ok(None) => if r.at == at { return Ok(()) },
+                Ok(Some((raw, apart))) => {
+                    if depth == NEST {
+                        return Err(
+                            r.mistake(path, Wrong { at, word: 0, why: "files nested too deep" }),
+                        )
+                    };
+                    let name: Buf<u8> = Buf::new();
+                    self.expand(r.of(raw), of_file(s), &mut name);
+                    let inner = if apart {
+                        let fresh = Scope {
+                            above: Some(s),
+                            vars: HashMap::new(),
+                            rules: HashMap::new(),
+                        };
+                        self.scopes.push(fresh)
+                    } else {
+                        s
+                    };
+                    self.read(tree, &name, inner, depth + 1)?
+                },
+                Err(w) => return Err(r.mistake(path, w)),
+            }
+        }
+    }
+
+    // Reads a statement; the file that is to be read next, and whether into a scope of its own. At
+    // the end of the text it reads nothing.
+    fn statement(&mut self, r: &mut Reader, s: ScopeId, room: &mut Scratch) -> Option<(
+        Raw,
+        Bool,
+    )> with Alloc, Panic, Throw<Wrong> {
+        while r.at < r.text.len() && r.nothing() {}
+        match r.peek() {
+            None => return None,
+            Some(b' ') => wrong(r.at, "indented, and no block is open"),
+            Some(b'\t') => wrong(r.at, "a tab: indent with spaces"),
+            _ => (),
+        };
+        let word = r.name();
+        let head = match r.of(word) {
+            b"build" => Build,
+            b"default" => Default,
+            b"include" => Include,
+            b"pool" => PoolBlock,
+            b"rule" => RuleBlock,
+            b"subninja" => Subninja,
+            _ => Let(word),
+        };
+        match head {
+            Build => self.build(r, s, room),
+            Default => self.default(r, s, room),
+            PoolBlock => self.pool(r, s),
+            RuleBlock => self.rule(r, s),
+            Include | Subninja => {
+                let path = r.path() ?? wrong(r.at, "expected a file");
+                r.end_of_line();
+                return Some((path, head is Subninja))
+            },
+            Let(name) => {
+                r.equals();
+                let v = r.value();
+                let v = self.evaluate(r, v, s);
+                self.scopes.at_mut(s).vars.insert(r.of(name).to_buf(), v);
+            },
+        };
+        None
+    }
+
+    // Keeps the value that `raw` has in scope `s` now.
+    fn evaluate(&mut self, r: &Reader, raw: Raw, s: ScopeId) -> Span with Alloc, Panic {
+        if raw.plain { return self.keep(r.of(raw)) };
+        let v: Buf<u8> = Buf::new();
+        self.expand(r.of(raw), of_file(s), &mut v);
+        self.keep(&v)
+    }
+
+    fn pool(&mut self, r: &mut Reader, s: ScopeId) with Alloc, Panic, Throw<Wrong> {
+        let name = r.name();
+        r.end_of_line();
+        let depth = None;
+        while r.indented() {
+            let word = r.name();
+            if r.of(word) != b"depth" {
+                throw(Wrong { at: word.lo, word: word.hi - word.lo, why: "a pool has no" })
+            };
+            r.equals();
+            let raw = r.value();
+            let v = self.evaluate(r, raw, s);
+            depth = Some(self.at(v).parse_usize().ok() ?? wrong(raw.lo, "expected a number"))
+        }
+        let Some(depth) = depth else { wrong(name.lo, "a pool needs a `depth`") };
+        let id = self.pools.push(Pool { depth });
+        if self.pool_names.insert(r.of(name).to_buf(), id).is_some() {
+            throw(Wrong { at: name.lo, word: name.hi - name.lo, why: "a second pool" })
+        }
+    }
+
+    fn rule(&mut self, r: &mut Reader, s: ScopeId) with Alloc, Panic, Throw<Wrong> {
+        let name = r.name();
+        r.end_of_line();
+        let rule = Rule {};
+        while r.indented() {
+            let word = r.name();
+            let Some(key) = key_named(r.of(word)) else {
+                throw(Wrong { at: word.lo, word: word.hi - word.lo, why: "a rule has no" })
+            };
+            r.equals();
+            let raw = r.value();
+            rule.says[key.ordinal()] = Some(self.keep(r.of(raw)))
+        }
+        if rule.says[Command.ordinal()].is_none() { wrong(name.lo, "a rule needs a `command`") };
+        if self.is_circular(&rule) { wrong(name.lo, "a variable of this rule names itself") };
+        let id = self.rules.push(rule);
+        let rules = &mut self.scopes.at_mut(s).rules;
+        if r.of(name) == b"phony" || rules.insert(r.of(name).to_buf(), id).is_some() {
+            throw(Wrong { at: name.lo, word: name.hi - name.lo, why: "a second rule" })
+        }
+    }
+
+    // Whether the value of one of the rule's words needs that value.
+    fn is_circular(&self, rule: &Rule) -> Bool with Panic {
+        let named = [0u32; 9];
+        for says in &rule.says, i in 0.. {
+            let Some(s) = says else { continue };
+            for part in (Parts { raw: self.at(*s), at: 0 }) {
+                if let Name(n) = part && let Some(k) = key_named(n) { named[i] |= 1 << k.ordinal() }
+            }
+        }
+        for _ in 0..9 {
+            for i in 0..9 { for j in 0..9 { if named[i] >> j & 1 == 1 { named[i] |= named[j] } } }
+        };
+        for i in 0..9 { if named[i] >> i & 1 == 1 { return true } };
+        false
+    }
+
+    fn default(&mut self, r: &mut Reader, s: ScopeId, room: &mut Scratch) with
+        Alloc,
+        Panic,
+        Throw<Wrong>,
+    {
+        room.raws.clear();
+        if r.paths(&mut room.raws) == 0 { wrong(r.at, "expected a file") };
+        r.end_of_line();
+        for i in 0..room.raws.len() {
+            let raw = room.raws[i];
+            room.word.clear();
+            self.expand(r.of(raw), of_file(s), &mut room.word);
+            room.path.clear();
+            Path::new(&room.word).clean_into(&mut room.path);
+            let Some(n) = self.names.id_of_view(&room.path[..]) else {
+                throw(Wrong {
+                    at: raw.lo,
+                    word: raw.hi - raw.lo,
+                    why: "nothing above says what makes",
+                })
+            };
+            self.defaults.push(n)
+        }
+    }
+
+    fn build(&mut self, r: &mut Reader, s: ScopeId, room: &mut Scratch) with
+        Alloc,
+        Panic,
+        Throw<Wrong>,
+    {
+        let raws = &mut room.raws;
+        raws.clear();
+        let outs = r.paths(raws);
+        if outs == 0 { wrong(r.at, "expected what the command makes") };
+        let more_outs = if r.bar(b"|") { r.paths(raws) } else { outs };
+        if r.peek() != Some(b':') { wrong(r.at, "expected `:`") };
+        r.at += 1;
+        r.blanks();
+        let name = r.name();
+        let rule = self.rule_named(s, r.of(name));
+        if rule.is_none() && r.of(name) != b"phony" {
+            throw(Wrong { at: name.lo, word: name.hi - name.lo, why: "no rule is called" })
+        };
+        let ins = r.paths(raws);
+        let more_ins = if r.bar(b"|") { r.paths(raws) } else { ins };
+        let order = if r.bar(b"||") { r.paths(raws) } else { more_ins };
+        let checks = if r.bar(b"|@") { r.paths(raws) } else { order };
+        r.end_of_line();
+
+        let bound = Span { lo: self.bindings.len(), hi: 0 };
+        while r.indented() {
+            let word = r.name();
+            r.equals();
+            if r.of(word) == b"dyndep" { wrong(word.lo, "`dyndep` is not known here") };
+            let raw = r.value();
+            let v = self.evaluate(r, raw, s);
+            let k = self.keep(r.of(word));
+            self.bindings.push((k, v))
+        }
+        bound.hi = self.bindings.len();
+
+        let start = self.links.len();
+        let edge = Edge {
+            rule,
+            scope: s,
+            bound,
+            pool: EVERY,
+            start,
+            outs: start + outs,
+            more_outs: start + more_outs,
+            ins: start + ins,
+            more_ins: start + more_ins,
+            order: start + order,
+            checks: start + checks,
+        };
+        let id = self.edges.push(edge);
+        for i in 0..room.raws.len() {
+            let raw = room.raws[i];
+            let n = self.file(r, raw, id, &mut room.word, &mut room.path);
+            self.links.push(n);
+            if i < more_outs && self.makers.insert(n, id).is_some() {
+                throw(Wrong { at: raw.lo, word: raw.hi - raw.lo, why: "a second command makes" })
+            }
+        }
+        match &self.value(id, Deps)[..] {
+            b"" => (),
+            b"gcc" if self.is_set(id, Depfile) => (),
+            b"gcc" => wrong(name.lo, "its `deps` need a `depfile`"),
+            _ => wrong(name.lo, "its `deps` is not `gcc`"),
+        };
+        room.word.clear();
+        self.put_value(id, PoolName, &mut room.word);
+        self.edges.at_mut(id).pool = self.pool_names.get_view(&room.word[..]).copied() ?? wrong(
+            name.lo,
+            "its `pool` is none that was declared",
+        )
+    }
+
+    // The file that a build statement writes as `raw`, whose variables are the statement's too.
+    fn file(
+        &mut self,
+        r: &Reader,
+        raw: Raw,
+        e: EdgeId,
+        word: &mut Buf<u8>,
+        path: &mut Buf<u8>,
+    ) -> NodeId with Alloc, Panic, Throw<Wrong> {
+        if raw.plain && is_clean(r.of(raw)) { return self.node(r.of(raw)) };
+        word.clear();
+        let edge = self.edges.at(e);
+        self.expand(r.of(raw), Within { bound: edge.bound, ..of_file(edge.scope) }, word);
+        if word.is_empty() { wrong(raw.lo, "an empty file name") };
+        path.clear();
+        Path::new(word).clean_into(path);
+        self.node(path)
+    }
+
+    fn rule_named(&self, s: ScopeId, name: &[u8]) -> Option<RuleId> with Panic {
+        let s = Some(s);
+        while let Some(id) = s {
+            let scope = self.scopes.at(id);
+            if let Some(&r) = scope.rules.get_view(name) { return Some(r) };
+            s = scope.above
+        }
+        None
+    }
+
+    // Appends the value of `raw`.
+    fn expand(&self, raw: &[u8], w: Within, out: &mut Buf<u8>) with Alloc, Panic {
+        for part in (Parts { raw, at: 0 }) {
+            match part {
+                Text(t) => out.extend_from_slice(t),
+                Name(n) => self.put_variable(n, w, out),
+            }
+        }
+    }
+
+    // Appends what `name` stands for, nothing where nobody gave it a value.
+    fn put_variable(&self, name: &[u8], w: Within, out: &mut Buf<u8>) with Alloc, Panic {
+        if let Some(e) = w.edge {
+            let edge = self.edges.at(e);
+            match name {
+                b"in" => return self.put_files(edge.more_outs, edge.ins, b' ', out),
+                b"in_newline" => return self.put_files(edge.more_outs, edge.ins, b'\n', out),
+                b"out" => return self.put_files(edge.start, edge.outs, b' ', out),
+                _ => (),
+            }
+        };
+        for i in w.bound.lo..w.bound.hi {
+            let (k, v) = self.bindings[i];
+            if self.at(k) == name { return out.extend_from_slice(self.at(v)) }
+        }
+        if let Some(e) = w.edge
+            && let Some(rule) = self.edges.at(e).rule
+            && let Some(key) = key_named(name)
+            && let Some(says) = self.rules.at(rule).says[key.ordinal()]
+        {
+            return self.expand(self.at(says), w, out)
+        };
+        let s = Some(w.scope);
+        while let Some(id) = s {
+            let scope = self.scopes.at(id);
+            if let Some(&v) = scope.vars.get_view(name) {
+                return out.extend_from_slice(self.at(v))
+            };
+            s = scope.above
+        }
+    }
+
+    // Appends the names of the files `links[lo..hi]` as a shell reads them.
+    fn put_files(&self, lo: usize, hi: usize, between: u8, out: &mut Buf<u8>) with Alloc, Panic {
+        for i in lo..hi {
+            if lo < i { out.push(between) };
+            put_quoted(out, self.path(self.links[i]))
+        }
+    }
+
+    // What a build statement says for `key`, by itself or by its rule.
+    pub fn put_value(&self, e: EdgeId, key: Key, out: &mut Buf<u8>) with Alloc, Panic {
+        let edge = self.edges.at(e);
+        let w = Within { scope: edge.scope, bound: edge.bound, edge: Some(e) };
+        self.put_variable(KEYS[key.ordinal()].0, w, out)
+    }
+
+    pub fn value(&self, e: EdgeId, key: Key) -> Buf<u8> with Alloc, Panic {
+        let out: Buf<u8> = Buf::new();
+        self.put_value(e, key, &mut out);
+        out
+    }
+
+    pub fn is_set(&self, e: EdgeId, key: Key) -> Bool with Alloc, Panic {
+        !self.value(e, key).is_empty()
+    }
+
+    // What tells the command of `e` from another: its text, and that of the file it is to read its
+    // arguments from. `room` is written over.
+    pub fn fingerprint(&self, e: EdgeId, room: &mut Buf<u8>) -> u64 with Alloc, Panic {
+        let h = Hasher::new();
+        for key in [Command, RspfileContent] {
+            room.clear();
+            self.put_value(e, key, room);
+            h.write_bytes(room)
+        };
+        h.finish()
+    }
+
+    // Whether `e` only gives a name to its inputs, and runs nothing.
+    pub fn is_phony(&self, e: EdgeId) -> Bool with Panic {
+        self.edges.at(e).rule.is_none()
+    }
+
+    pub fn pool_of(&self, e: EdgeId) -> PoolId with Panic {
+        self.edges.at(e).pool
+    }
+
+    pub fn pools(&self) -> &Table<PoolId, Pool> {
+        &self.pools
+    }
+
+    // Every file that `e` makes.
+    pub fn outs(&self, e: EdgeId) -> &[NodeId] with Panic {
+        let edge = self.edges.at(e);
+        &self.links[edge.start..edge.more_outs]
+    }
+
+    // The files whose change makes `e` run again.
+    pub fn needs(&self, e: EdgeId) -> &[NodeId] with Panic {
+        let edge = self.edges.at(e);
+        &self.links[edge.more_outs..edge.more_ins]
+    }
+
+    // The files that are to be made before `e` runs, those of `needs` among them.
+    pub fn inputs(&self, e: EdgeId) -> &[NodeId] with Panic {
+        let edge = self.edges.at(e);
+        &self.links[edge.more_outs..edge.order]
+    }
+
+    // The files to be made whenever `e` is wanted, in any order.
+    pub fn checks(&self, e: EdgeId) -> &[NodeId] with Panic {
+        let edge = self.edges.at(e);
+        &self.links[edge.order..edge.checks]
+    }
+
+    pub fn edges(&self) -> usize {
+        self.edges.len()
+    }
+
+    pub fn edge_ids(&self) -> Ids<EdgeId> {
+        self.edges.ids()
+    }
+
+    pub fn nodes(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn path(&self, n: NodeId) -> &[u8] with Panic {
+        self.names.at(n)
+    }
+
+    // The statement that makes `n`, `None` for a source.
+    pub fn maker(&self, n: NodeId) -> Option<EdgeId> {
+        self.makers.get(n).copied()
+    }
+
+    // The file of the clean name `path`.
+    pub fn node(&mut self, path: &[u8]) -> NodeId with Alloc, Panic {
+        self.names.id_view(path, |p| p.to_buf())
+    }
+
+    pub fn node_named(&self, path: &[u8]) -> Option<NodeId> {
+        self.names.id_of_view(path)
+    }
+
+    // What to make where nobody says: the `default`s, or, with none, all that nothing else needs.
+    pub fn targets(&self) -> Buf<NodeId> with Alloc, Panic {
+        if !self.defaults.is_empty() { return self.defaults.clone() };
+        let used: BitSet<NodeId> = BitSet::new();
+        for e in self.edges.ids() {
+            for &n in self.inputs(e) {
+                used.insert(n);
+            }
+        };
+        let all: Buf<NodeId> = Buf::new();
+        for e in self.edges.ids() {
+            for &n in self.outs(e) { if !used.contains(n) { all.push(n) } }
+        }
+        all
+    }
+
+    // The value of a variable of the first file.
+    pub fn variable(&self, name: &[u8]) -> Buf<u8> with Alloc, Panic {
+        let out: Buf<u8> = Buf::new();
+        self.put_variable(name, of_file(ScopeId(0)), &mut out);
+        out
+    }
+}
+
+// Appends `path` as one word of a shell's.
+fn put_quoted(out: &mut Buf<u8>, path: &[u8]) with Alloc {
+    if path.iter().all(|&c| is_name(c) || c is b'/' | b'+') { return out.extend_from_slice(path) };
+    out.push(b'\'');
+    for &c in path { if c == b'\'' { out.extend_from_str("'\\''") } else { out.push(c) } };
+    out.push(b'\'')
+}
+
+fn loaded(files: &[(&[u8], &[u8])]) -> Result<Manifest, String> with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    for (name, text) in files { dir.write_all(*name, *text).expect("a file") };
+    let tree = Tree::new(Place { dir, name: Buf::new() }, None);
+    Manifest::load(&tree, b"build.ninja").map_err(|e| String::from_fmt(&e))
+}
+
+fn command(m: &Manifest, out: &[u8]) -> Buf<u8> with Alloc, Panic {
+    m.value(m.maker(m.node_named(out).expect("a file")).expect("a command"), Command)
+}
+
+#[test]
+fn a_variable_is_what_it_was_where_it_is_used() with Alloc, Loopback, Panic {
+    let top: &[u8] = b"flags = -O1
+early = $flags
+flags = -O2
+rule cc
+  command = cc $flags $early ${own}x $$ $in > $out
+build a.o | a.d: cc a.c b$ c.c | a.h || gen
+  own = $flags.
+build $flags.o: cc
+  flags = -O3
+subninja sub.ninja
+include inc.ninja
+build last: cc
+";
+    let sub: &[u8] = b"flags = -Os\nbuild s.o: cc it's.c\n";
+    let inc: &[u8] = b"flags = -Og$\n    -g\n";
+    let files = [(&b"build.ninja"[..], top), (b"sub.ninja", sub), (b"inc.ninja", inc)];
+    let m = assert_ok(loaded(&files));
+    // What a rule says is worked out once all is read, a build's own value where it stands.
+    assert_eq(&command(&m, b"a.o")[..], b"cc -Og-g -O1 -O2.x $ a.c 'b c.c' > a.o");
+    assert_eq(&command(&m, b"-O3.o")[..], b"cc -O3 -O1 x $  > -O3.o");
+    assert_eq(&command(&m, b"s.o")[..], b"cc -Os -O1 x $ 'it'\\''s.c' > s.o");
+    assert_eq(&command(&m, b"last")[..], b"cc -Og-g -O1 x $  > last");
+    let e = m.maker(m.node_named(b"a.d").expect("a file")).expect("its command");
+    assert_eq((m.outs(e).len(), m.needs(e).len(), m.inputs(e).len()), (2, 3, 4))
+}
+
+#[test]
+fn what_nothing_needs_is_made_by_default() with Alloc, Loopback, Panic {
+    const TEXT: &[u8] = b"rule r
+  command = r
+build a: r x
+build b: r a
+build c: r || a
+build ./d/../e: phony b
+";
+    let named = |m: &Manifest| -> Buf<u8> {
+        let out: Buf<u8> = Buf::new();
+        for &n in &m.targets() { append_fmt(&mut out, f"{m.path(n)} ") };
+        out
+    };
+    let m = assert_ok(loaded(&[(b"build.ninja", TEXT)]));
+    assert_eq(&named(&m)[..], b"c e ");
+    let chosen: Buf<u8> = TEXT.to_buf();
+    chosen.extend_from_slice(b"default a $\n  b\n");
+    let m = assert_ok(loaded(&[(b"build.ninja", &chosen[..])]));
+    assert_eq(&named(&m)[..], b"a b ")
+}
+
+#[test]
+fn a_mistake_is_shown_where_it_is() with Alloc, Loopback, Panic {
+    let cases: [(&[u8], &[u8]); 24] = [
+        (b"x 1\n", b"build.ninja:1:3: expected `=`\n    x 1\n      ^"),
+        (b"\n# c\n  x = 1\n", b"3:1: indented, and no block is open"),
+        (b"\tx = 1\n", b"1:1: a tab"),
+        (b"x = $%\n", b"1:5: a bad `$`"),
+        (b"x = ${a\n", b"1:5: expected `${name}`"),
+        (b"rule r\n", b"1:6: a rule needs a `command`"),
+        (b"rule r\n  command = c\n  comand = d\n", b"3:3: a rule has no `comand`"),
+        (b"rule r\n  command = $rspfile\n  rspfile = $command\n", b"1:6: a variable of this rule names itself"),
+        (b"rule phony\n  command = c\n", b"1:6: a second rule `phony`"),
+        (b"build a: cc b\n", b"1:10: no rule is called `cc`"),
+        (b"build a b\n", b"1:10: expected `:`"),
+        (b"build : phony\n", b"1:7: expected what the command makes"),
+        (b"build a: phony\nbuild b a: phony\n", b"2:9: a second command makes `a`"),
+        (b"build a: phony b : c\n", b"1:18: expected the end of the line"),
+        (b"build a: phony\n  pool = p\n", b"1:10: its `pool` is none that was declared"),
+        (b"build a: phony\n  dyndep = d\n", b"2:3: `dyndep` is not known here"),
+        (b"rule r\n  command = c\n  deps = msvc\nbuild a: r\n", b"4:10: its `deps` is not `gcc`"),
+        (b"rule r\n  command = c\n  deps = gcc\nbuild a: r\n", b"4:10: its `deps` need a `depfile`"),
+        (b"pool p\n", b"1:6: a pool needs a `depth`"),
+        (b"pool p\n  depth = some\n", b"2:11: expected a number"),
+        (b"pool p\n  depth = 1\npool p\n  depth = 2\n", b"3:6: a second pool `p`"),
+        (b"default a\n", b"1:9: nothing above says what makes `a`"),
+        (b"include no.ninja\n", b"no.ninja: No such file or directory"),
+        (b"include build.ninja\n", b"files nested too deep"),
+    ];
+    for (text, want) in &cases {
+        let Err(why) = loaded(&[(b"build.ninja", *text)]) else { panic("no mistake") };
+        assert_contains(why.as_bytes(), *want)
+    }
+}

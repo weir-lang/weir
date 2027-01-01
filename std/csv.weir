@@ -1,0 +1,1964 @@
+//! CSV, comma-separated values, the rows of a spreadsheet as text: read from any source, and
+//! written. It is Python's `csv` and Rust's `csv` crate, for tabs (TSV) and semicolons too: the
+//! delimiter is given. A [`CsvReader`] answers each row as bytes or as a struct, and a
+//! [`CsvWriter`] appends rows to a `Buf<u8>`, with quotes where a field needs them. Data that is no
+//! table is better as JSON ([`std::codec`]), and a line with no quotes in it is split by
+//! [`std::bytes`].
+//!
+//! A [`CsvReader`] holds the bytes a source brought until their record is whole:
+//! [`CsvReader::next`] lends each record in turn as a [`CsvRecord`], whose fields are views of
+//! those bytes, with no copy and no allocation a record, and [`CsvReader::decode`] makes each a
+//! value of a type that has [`Decode`], its fields found by the names in the header. The source is
+//! a closure of [`std::io`]'s kind, `|b| file.read_next(b, &mut at)` or `|b| socket.recv(b, None)`,
+//! and what is held is bounded ([`CsvReadOptions::max_record`]), whatever the input. The rules are
+//! RFC 4180's, and where it is silent those below.
+//!
+//! Rows read into a struct, the bad ones named and passed over, and written again:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode};
+//! use std::csv::{CsvError, CsvReader, CsvWriter};
+//! use std::error::{ErrorKind};
+//! use std::io::{read_slice};
+//! use std::string::{String, print, println};
+//!
+//! struct City {
+//!     name: String,
+//!     people: u32,
+//!     mayor: Option<String>,
+//! }
+//!
+//! impl Decode for City = DeriveDecode;
+//!
+//! impl Encode for City = DeriveEncode;
+//!
+//! fn shout(
+//!     from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+//!     out: &mut Buf<u8>,
+//! ) -> Result<Unit, CsvError> with Alloc, Stdout {
+//!     let r = CsvReader::new(b',');
+//!     let w = CsvWriter::new(b';');
+//!     loop {
+//!         match r.decode::<City>(from) {
+//!             Ok(Some(city)) => {
+//!                 city.name.make_ascii_uppercase();
+//!                 if let Err(e) = w.encode(out, &city) { println(f"{e}") }
+//!             },
+//!             Ok(None) => return Ok(()),
+//!             Err(Mistyped(e)) => println(f"{e}"),
+//!             Err(e) => return Err(e),
+//!         }
+//!     }
+//! }
+//!
+//! fn main() with Alloc, Stdout {
+//!     let text = b"people,region,name,mayor
+//! 8258035,NY,\"New York, NY\",
+//! many,TX,Austin,Kirk
+//! 383,\"\",\"Truth or \"\"C\"\"\",Rolf
+//! ";
+//!     let at = 0usize;
+//!     let out: Buf<u8> = Buf::new();
+//!     if let Err(e) = shout(|b| read_slice(text, &mut at, b), &mut out) { println(f"{e}") };
+//!     print(&out)
+//! }
+//!
+//! //> expected an integer in field `people` at line 3 column 1
+//! //> name;people;mayor
+//! //> NEW YORK, NY;8258035;
+//! //> "TRUTH OR ""C""";383;Rolf
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Two smaller programs are with the items they use: the sum of one column, with no type for the rows,
+//! at [`CsvReader`]; a report under names of its own, a row of values at a time, at
+//! [`CsvWriter::encode`].
+//!
+//! What a text means where RFC 4180 is silent or files stray from it:
+//!
+//! - A record ends at `\n`, `\r\n` or a lone `\r`, as Python and Rust's `csv` have it, and the last one
+//!   at the end of the input. Between quotes each is text, kept as it is.
+//! - A line with nothing on it is no record. One field that is empty is written `""`, so that it is
+//!   one.
+//! - A UTF-8 byte order mark before the first record, which Excel writes, is passed over. Fields are
+//!   bytes and need not be UTF-8; a `String` decoded from one must be. A UTF-16 file is no CSV here
+//!   until `std::utf16` has converted it.
+//! - Spaces are part of a field, unless [`CsvReadOptions::trim`].
+//! - A record with more fields or fewer than the first is an error, unless
+//!   [`CsvReadOptions::ragged`].
+//! - A quote in a field that does not begin with one (`5" pipe`) is an error, unless
+//!   [`CsvReadOptions::bare_quotes`]. Text after a closing quote (`"5" pipe`) and a quote never closed
+//!   always are: other readers each make something else of the first, and of the second one field out
+//!   of the rest of the file.
+//!
+//! A spreadsheet runs a field that begins with `=`, `+`, `-` or `@` as a formula, quoted or not. It is
+//! written as given: a program that hands strangers' text to spreadsheets decides what to do with it.
+use buf::{Buf};
+use bytes::{ParseIntError, decimal_tail};
+use codec::{Decode, DecodeError, Decoder, Encode, Encoder, Kind, Mark};
+use cmp::{Eq, DeriveEq, max, min};
+use debug::{Debug, DeriveDebug};
+use error::{ErrorKind, InputOutputError, Interrupted};
+use iter::{Iterator};
+use scan::{Block, find};
+use string::{Display, Fmt, Utf8View, fit, put_f32, put_f64};
+
+/// What a [`CsvReader`] takes beyond RFC 4180 ([`CsvReader::with_options`]); `CsvReadOptions {}` is
+/// nothing.
+pub struct CsvReadOptions: copy {
+    /// Whether the format has quotes, which stand around a field that holds delimiters, line ends or a
+    /// quote, doubled there. Many tab-separated ones have none: each is then text. Another quote than
+    /// `"` is [`CsvReader::with_quote`]'.
+    pub quotes: Bool = true,
+    /// Whether a quote inside a field that does not begin with one is text, as in `5" pipe`.
+    pub bare_quotes: Bool = false,
+    /// Whether spaces and tabs around a field, outside its quotes, are dropped, as `1, "a, b" , 2`
+    /// wants. A line of nothing else is then no record.
+    pub trim: Bool = false,
+    /// Whether records may differ in how many fields they have. A field a short one lacks is then
+    /// decoded as a column the header lacks is, but that only its row is at fault.
+    pub ragged: Bool = false,
+    /// The most bytes a record may take, its quotes and one byte of its line end with them, 2^30 at
+    /// most: a longer one is an error, which is where a quote never closed ends too. The reader holds
+    /// up to about twenty times as much, for a record that is all delimiters, and 64 KiB for any.
+    pub max_record: usize = 1048576,
+}
+
+/// Every field, as the derive writes a struct.
+impl Debug for CsvReadOptions = DeriveDebug;
+
+/// Why there is no next record. After `Uneven` and `Mistyped` the next call answers the record after
+/// the one at fault, after `Unread` it goes on where the source stopped, and after `Malformed` every
+/// call answers the same again. Lines and columns, both from 1, are the text's, columns in bytes.
+pub enum CsvError: copy {
+    /// The source failed.
+    from Unread(ErrorKind),
+    /// The text is no CSV from here on, holds a record past [`CsvReadOptions::max_record`], or has a
+    /// header that lacks a column the type needs or has it twice.
+    Malformed(DecodeError),
+    /// The record at this line has not as many fields as the first ([`CsvReadOptions::ragged`]).
+    Uneven { line: usize, fields: usize, expected: usize },
+    /// The record is whole, and a field of it no value of the type's: which, and where it starts.
+    Mistyped(DecodeError),
+}
+
+/// As written: `Uneven { line: 3, fields: 2, expected: 4 }`.
+impl Debug for CsvError = DeriveDebug;
+
+/// The same fault at the same place.
+impl Eq for CsvError = DeriveEq;
+
+// One line for a user, the place in it.
+impl Display for CsvError {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Unread(e) => e.fmt(),
+            Malformed(e) | Mistyped(e) => e.fmt(),
+            Uneven { line, fields, expected } => {
+                f"{fields} fields at line {line}, where the first record has {expected}".fmt()
+            },
+        }
+    }
+}
+
+// A part of the buffer, `lo..hi`.
+struct Cell: copy forget {
+    lo: u32,
+    hi: u32,
+}
+
+// The bytes a reader's first read asks for, what it doubles to while they keep coming, and the bytes
+// past those it may fill that a block load reaches.
+const FIRST: usize = 4096;
+const USUAL: usize = 65536;
+const SLACK: usize = 64;
+
+// The most `max_record` may ask for: offsets are `u32`s.
+const MOST: usize = 1073741824;
+
+enum Mode: copy forget {
+    // In a field no quote opened, its first byte included.
+    Plain,
+    // As `Plain`, once a quote was met: another opens nothing either.
+    Text,
+    // Between a field's quotes.
+    Quoted,
+    // Past a quote that ends the field, or is the first of two.
+    Closed,
+}
+
+enum Stop: copy forget {
+    // A record's end.
+    Whole,
+    // The end of the bytes held.
+    Dry,
+    // The byte at this offset cannot stand there.
+    Fault(usize, Str),
+}
+
+/// Reads records from a source, which each call is given, one source a reader: the bytes past a record
+/// are held for the next. It keeps its buffers from record to record, so a long file costs a few
+/// allocations.
+///
+/// A file summed up with no type for its rows, the header read as the record it is:
+///
+/// ```weir
+/// use std::csv::{CsvError, CsvReader};
+/// use std::fs::{Dir, Fs};
+/// use std::memfs::{MemFs, root};
+///
+/// // The sum of the column `name` of the file `path`, what is no number left out.
+/// fn total(dir: &Dir, path: &[u8], name: &[u8]) -> Result<Int, CsvError> with Alloc, Fs, Panic {
+///     let file = dir.open(path)?;
+///     let at = 0usize;
+///     let from = |b: &mut [u8]| file.read_next(b, &mut at);
+///     let r = CsvReader::new(b',');
+///     let column = match r.next(from)? {
+///         Some(header) => header.iter().position(|x| x == name) ?? return Ok(0),
+///         None => return Ok(0),
+///     };
+///     let sum = 0;
+///     while let Some(record) = r.next(from)? {
+///         if let Some(x) = record.get(column) { sum += x.parse_int().unwrap_or(0) }
+///     }
+///     Ok(sum)
+/// }
+///
+/// fn main() -> Int with Alloc, Loopback, Panic {
+///     with MemFs(slots());
+///     let dir = root().expect("a root");
+///     dir.write_all(b"t.csv", b"item,price\n\"nuts, bolts\",40\nnails,2\ngift,\n").expect("a file");
+///     total(&dir, b"t.csv", b"price").expect("a sum")
+/// }
+///
+/// //> outcome: value 42
+/// //> trace:
+/// ```
+pub struct CsvReader {
+    delimiter: u8,
+    quote: u8,
+    options: CsvReadOptions,
+    // Zeroed to its length once: the bytes read are `buf[..end]`, and `SLACK` more than may be
+    // filled are there.
+    buf: Buf<u8>,
+    end: usize,
+    ended: Bool,
+    // The record begun, or answered by the last call: its first byte, and the one after its line's
+    // end once it is `whole`.
+    first: usize,
+    next: usize,
+    whole: Bool,
+    // Whether the record answered last is to be answered again: what was made of it was refused.
+    again: Bool,
+    cells: Buf<Cell>,
+    // Where the record's quoted fields end a line, at a `\n` or a lone `\r`.
+    breaks: Buf<u32>,
+    // The scan: the marks of the block at `block` not yet visited, the first byte in no block yet,
+    // the field begun.
+    marks: u64,
+    block: usize,
+    seen: usize,
+    mode: Mode,
+    start: usize,
+    close: usize,
+    doubled: Bool,
+    // The line the record begins on, how many it and its end take, whether that end was a `\r`.
+    line: usize,
+    lines: usize,
+    cr: Bool,
+    fresh: Bool,
+    // The bytes of the source before `buf[0]`.
+    gone: usize,
+    width: Option<usize>,
+    broken: Option<DecodeError>,
+    // The header's bytes and its names in them, once `named`, whether the type first decoded was held
+    // against them, and the columns the type decoded last asked for.
+    named: Bool,
+    fits: Bool,
+    head: DecodeError,
+    names: Buf<u8>,
+    heads: Buf<Cell>,
+    plan: Buf<Column>,
+}
+
+impl<r> CsvReader in r {
+    /// A reader of fields between `delimiter`s, most often `b','`, `b';'` or `b'\t'`: no quote (34)
+    /// and no line end (10, 13), which a program that takes it from its user tests first.
+    pub fn new(delimiter: u8) -> CsvReader in r with
+        Alloc in r requires delimiter != 34, delimiter != 10, delimiter != 13 {
+        CsvReader::with_options(delimiter, CsvReadOptions {})
+    }
+
+    /// [`CsvReader::new`] of a text that strays from RFC 4180 as `options` say.
+    ///
+    /// ```weir
+    /// use std::csv::{CsvReadOptions, CsvReader};
+    /// use std::io::{read_slice};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let text = b"3/4\" pipe | 2\n\"a | b\"   | 10 | new\n";
+    ///     let at = 0usize;
+    ///     let options = CsvReadOptions { trim: true, bare_quotes: true, ragged: true };
+    ///     let r = CsvReader::with_options(b'|', options);
+    ///     while let Ok(Some(record)) = r.next(|b| read_slice(text, &mut at, b)) {
+    ///         for x in record.iter() { println(f"[{x}]") }
+    ///     }
+    /// }
+    ///
+    /// //> [3/4" pipe]
+    /// //> [2]
+    /// //> [a | b]
+    /// //> [10]
+    /// //> [new]
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn with_options(delimiter: u8, options: CsvReadOptions) -> CsvReader in r with
+        Alloc in r requires delimiter != 34, delimiter != 10, delimiter != 13 {
+        CsvReader::with_quote(delimiter, b'"', options)
+    }
+
+    /// [`CsvReader::with_options`] of a text whose quote is `quote`, `b'\''` say: not the delimiter, and
+    /// no line end (10, 13).
+    pub fn with_quote(delimiter: u8, quote: u8, options: CsvReadOptions) -> CsvReader in r with
+        Alloc in r requires delimiter != 10, delimiter != 13, quote != 10, quote != 13, quote != delimiter {
+        let buf: Buf<u8> in r = Buf::new();
+        let cells: Buf<Cell> in r = Buf::new();
+        let breaks: Buf<u32> in r = Buf::new();
+        let names: Buf<u8> in r = Buf::new();
+        let heads: Buf<Cell> in r = Buf::new();
+        let plan: Buf<Column> in r = Buf::new();
+        CsvReader {
+            delimiter,
+            quote,
+            options: CsvReadOptions {
+                max_record: if options.max_record < MOST { options.max_record } else { MOST },
+                ..options
+            },
+            buf,
+            end: 0,
+            ended: false,
+            first: 0,
+            next: 0,
+            whole: false,
+            again: false,
+            cells,
+            breaks,
+            marks: 0,
+            block: 0,
+            seen: 0,
+            mode: Mode::Plain,
+            start: 0,
+            close: 0,
+            doubled: false,
+            line: 1,
+            lines: 0,
+            cr: false,
+            fresh: true,
+            gone: 0,
+            width: None,
+            broken: None,
+            named: false,
+            fits: false,
+            head: DecodeError { at: 0, what: "", field: "", line: 1, column: 1 },
+            names,
+            heads,
+            plan,
+        }
+    }
+
+    /// The source's next record, the header like any other, viewed where it was read until the next
+    /// call: `Ok(None)` at the end. It allocates where a record is larger, or has more fields, than
+    /// any before it. An `Alloc` that refuses it, or a source that fails, loses nothing: the next
+    /// call goes on.
+    pub fn next(
+        &mut self,
+        from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Option<CsvRecord>, CsvError> with Alloc in r {
+        if !self.advance(from)? { return Ok(None) };
+        Ok(Some(self.record()))
+    }
+
+    // Takes the record read for the header.
+    fn name_columns(&mut self) with Alloc in r {
+        self.names.clear();
+        self.names.extend_from_slice(part(&self.buf, self.first, self.next));
+        self.heads.clear();
+        let off = self.first.wrap::<u32>();
+        self.heads.reserve(self.cells.len());
+        for c in &self.cells { self.heads.push(Cell { lo: c.lo -% off, hi: c.hi -% off }) }
+        self.head = self.record().located(self.first, "", "");
+        self.named = true
+    }
+
+    // Reads the next record into `cells`: whether there was one. What a source's error interrupts is
+    // gone on with by the next call.
+    fn advance(
+        &mut self,
+        from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Bool, CsvError> with Alloc in r {
+        if let Some(e) = self.broken { return Err(Malformed(e)) };
+        if self.again {
+            self.again = false;
+            return Ok(true)
+        };
+        if self.whole {
+            self.whole = false;
+            self.line +%= self.lines;
+            self.lines = 0;
+            self.first = self.next;
+            self.cells.clear();
+            self.breaks.clear()
+        };
+        while self.fresh {
+            if self.end < 3 && !self.ended {
+                self.fill(from)?
+            } else {
+                self.fresh = false;
+                if self.buf.as_slice().starts_with(b"\xef\xbb\xbf") {
+                    self.first = 3;
+                    self.start = 3;
+                    self.seen = 3
+                }
+            }
+        }
+        loop {
+            match self.scan() {
+                Stop::Whole => break,
+                Stop::Fault(at, what) => return Err(Malformed(self.fault(at, what))),
+                Stop::Dry if !self.ended => {
+                    if self.options.max_record < self.end -| self.first {
+                        let e = if self.mode is Mode::Quoted {
+                            self.fault(self.start -% 1, "a quote closed within `max_record` bytes")
+                        } else {
+                            self.fault(self.first, LONG)
+                        };
+                        return Err(Malformed(e))
+                    };
+                    self.fill(from)?
+                },
+                Stop::Dry => match self.last() {
+                    Stop::Whole => break,
+                    Stop::Fault(at, what) => return Err(Malformed(self.fault(at, what))),
+                    Stop::Dry => return Ok(false),
+                },
+            }
+        }
+        if self.options.max_record < self.next -| self.first {
+            return Err(Malformed(self.fault(self.first, LONG)))
+        };
+        self.whole = true;
+        let fields = self.cells.len();
+        let expected = self.width ?? fields;
+        self.width = Some(expected);
+        if fields != expected && !self.options.ragged {
+            return Err(Uneven { line: self.line, fields, expected })
+        };
+        Ok(true)
+    }
+
+    // The fault `what` at the byte `at` of the buffer, which every later call answers.
+    fn fault(&mut self, at: usize, what: Str) -> DecodeError {
+        let e = self.record().located(at, what, "");
+        self.broken = Some(e);
+        e
+    }
+
+    fn record(&self) -> CsvRecord {
+        CsvRecord {
+            text: &self.buf,
+            cells: &self.cells,
+            breaks: &self.breaks,
+            first: self.first,
+            line: self.line,
+            gone: self.gone,
+        }
+    }
+
+    // Reads the source once, after what is held of the record begun, making room for it first.
+    fn fill(
+        &mut self,
+        from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Unit, ErrorKind> with Alloc in r {
+        let room = self.buf.len() -| SLACK;
+        if room <= self.end {
+            let held = self.end -| self.first;
+            // Small for a short text; and at most half of it is moved for a read of the other half.
+            if room < USUAL || room / 2 <= held {
+                let twice = if room == 0 { FIRST } else { room *| 2 };
+                // A byte past the longest record shows it longer.
+                self.grow(min(twice, max(self.options.max_record +| 1, USUAL)) +| SLACK)
+            };
+            self.settle()
+        };
+        let room = self.buf.len() -| SLACK;
+        let end = self.end;
+        let b = self.buf.as_bytes_mut();
+        if !(end < room <= b.len()) { return Err(InputOutputError) };
+        let n = pull(&mut b[end..room], from)?;
+        self.end = end +% n;
+        self.ended = n == 0;
+        Ok(())
+    }
+
+    // Zero bytes appended until the buffer is `len` long.
+    fn grow(&mut self, len: usize) with Alloc in r {
+        let zeros = [0u8; FIRST];
+        self.buf.reserve(len -| self.buf.len());
+        while self.buf.len() < len {
+            self.buf.extend_from_slice(part(&zeros, 0, min(len -% self.buf.len(), FIRST)))
+        }
+    }
+
+    // Moves the record begun to the buffer's start.
+    fn settle(&mut self) {
+        let by = self.first;
+        if by == 0 { return };
+        let end = self.end;
+        let b = self.buf.as_bytes_mut();
+        if by <= end <= b.len() {
+            for i in 0..end - by {
+                let j = by +% i;
+                if i < b.len() && j < b.len() { b[i] = b[j] }
+            }
+        };
+        let off = by.wrap::<u32>();
+        for c in self.cells.iter_mut() { *c = Cell { lo: c.lo -% off, hi: c.hi -% off } }
+        for k in self.breaks.iter_mut() { *k -%= off }
+        self.first = 0;
+        self.next -%= by;
+        self.start -%= by;
+        self.close -%= by;
+        self.block -%= by;
+        self.seen -%= by;
+        self.end -%= by;
+        self.gone +%= by
+    }
+
+    // Goes on with the record begun over the bytes held: each delimiter, quote and line end in turn,
+    // found 64 bytes at a time.
+    fn scan(&mut self) -> Stop with Alloc in r {
+        let delimiter = self.delimiter;
+        // With no quote every mark a quote's would be is a delimiter's, which is tested first.
+        let quote = if self.options.quotes { self.quote } else { delimiter };
+        let (trim, bare, end) = (self.options.trim, self.options.bare_quotes, self.end);
+        let (marks, block, seen) = (self.marks, self.block, self.seen);
+        let (mode, start) = (self.mode, self.start);
+        let stop = loop {
+            if marks == 0 {
+                // Room for what a block may add, taken where an `Alloc` that refuses it leaves the scan
+                // to go on from here.
+                self.marks = 0;
+                self.seen = seen;
+                self.mode = mode;
+                self.start = start;
+                self.cells.reserve(64);
+                self.breaks.reserve(64);
+                let b = self.buf.as_slice();
+                if end <= seen || b.len() < 64 || b.len() - 64 < seen { break Stop::Dry };
+                block = seen;
+                let v = Block::load(b, seen).v;
+                let m = v.simd_eq(Simd::splat(delimiter)).to_bits() | v.simd_eq(
+                    Simd::splat(quote),
+                ).to_bits() | v.simd_eq(Simd::splat(b'\n')).to_bits() | v.simd_eq(
+                    Simd::splat(b'\r'),
+                ).to_bits();
+                let held = (end - seen).wrap::<u64>();
+                if held < 64 {
+                    marks = m & ((1u64 << held) -% 1);
+                    seen = end
+                } else {
+                    marks = m;
+                    seen += 64
+                };
+                continue
+            };
+            let at = block +% marks.trailing_zeros().wrap::<usize>();
+            marks &= marks -% 1;
+            if self.buf.len() <= at { break Stop::Dry };
+            let c = self.buf[at];
+            match mode {
+                Mode::Plain | Mode::Text => {
+                    if c == delimiter {
+                        self.keep(start, at);
+                        mode = Mode::Plain;
+                        start = at +% 1
+                    } else if c == quote {
+                        if mode is Mode::Text {
+                            continue
+                        } else if at == start || trim && self.blank(start, at) {
+                            start = at +% 1;
+                            mode = Mode::Quoted
+                        } else if bare {
+                            mode = Mode::Text
+                        } else {
+                            break Stop::Fault(
+                                at,
+                                "a field with no quote inside it, or quoted whole",
+                            )
+                        }
+                    } else {
+                        let (cr, empty) = (self.cr, self.cells.is_empty());
+                        self.cr = c == b'\r';
+                        self.next = at +% 1;
+                        mode = Mode::Plain;
+                        if empty && (at == start || trim && self.blank(start, at)) {
+                            // A line with nothing on it, the `\n` of a `\r\n` among them.
+                            let same = cr && c == b'\n' && at == start;
+                            self.line +%= if same { 0 } else { 1 };
+                            start = at +% 1;
+                            self.first = start
+                        } else {
+                            self.keep(start, at);
+                            self.lines +%= 1;
+                            start = at +% 1;
+                            break Stop::Whole
+                        }
+                    }
+                },
+                Mode::Quoted => {
+                    if c == quote {
+                        self.close = at;
+                        mode = Mode::Closed
+                    } else if c is b'\n' | b'\r' {
+                        self.break_line(at, c)
+                    }
+                },
+                Mode::Closed => {
+                    let after = self.close +% 1;
+                    if at == after && c == quote && c != delimiter {
+                        self.doubled = true;
+                        mode = Mode::Quoted
+                    } else if (at == after || trim && self.blank(after, at)) && c != quote {
+                        self.unquoted(start, quote);
+                        mode = Mode::Plain;
+                        start = at +% 1;
+                        if c != delimiter {
+                            self.cr = c == b'\r';
+                            self.next = at +% 1;
+                            self.lines +%= 1;
+                            break Stop::Whole
+                        }
+                    } else {
+                        break Stop::Fault(after, "a delimiter or a line end after a closing quote")
+                    }
+                },
+            }
+        };
+        self.marks = marks;
+        self.block = block;
+        self.seen = seen;
+        self.mode = mode;
+        self.start = start;
+        stop
+    }
+
+    // A line ends at the `\n` or `\r` at `at`, between quotes: one line for a `\r\n`, which ends at
+    // its second byte.
+    fn break_line(&mut self, at: usize, c: u8) with Alloc in r {
+        let n = self.breaks.len();
+        if c == b'\n' && 0 < n {
+            let last = usize::from(self.breaks[n - 1]);
+            if last +% 1 == at && last < self.buf.len() && self.buf[last] == b'\r' {
+                self.breaks[n - 1] = at.wrap::<u32>();
+                return
+            }
+        };
+        self.breaks.push(at.wrap::<u32>());
+        self.lines +%= 1
+    }
+
+    // The record the source's end ends, where one was begun.
+    fn last(&mut self) -> Stop with Alloc in r {
+        let (start, end) = (self.start, self.end);
+        self.cells.reserve(1);
+        match self.mode {
+            Mode::Plain | Mode::Text => {
+                if self.cells.is_empty()
+                    && (start == end || self.options.trim && self.blank(start, end))
+                {
+                    return Stop::Dry
+                };
+                self.keep(start, end)
+            },
+            Mode::Quoted => return Stop::Fault(start -% 1, "a quote that is closed"),
+            Mode::Closed => {
+                let after = self.close +% 1;
+                if after != end && !(self.options.trim && self.blank(after, end)) {
+                    return Stop::Fault(after, "a delimiter or a line end after a closing quote")
+                };
+                self.unquoted(start, self.quote)
+            },
+        };
+        self.mode = Mode::Plain;
+        self.start = end;
+        self.next = end;
+        Stop::Whole
+    }
+
+    // Whether the bytes `lo..hi` are all spaces and tabs.
+    fn blank(&self, lo: usize, hi: usize) -> Bool {
+        for &c in part(&self.buf, lo, hi) { if !(c is b' ' | b'\t') { return false } }
+        true
+    }
+
+    // Adds the field `lo..hi`, which has no quotes around it.
+    fn keep(&mut self, lo: usize, hi: usize) with Alloc in r {
+        if self.options.trim {
+            let b = self.buf.as_slice();
+            while lo < hi && lo < b.len() && b[lo] is b' ' | b'\t' { lo += 1 };
+            while lo < hi <= b.len() && b[hi - 1] is b' ' | b'\t' { hi -= 1 }
+        };
+        self.cells.push(Cell { lo: lo.wrap::<u32>(), hi: hi.wrap::<u32>() })
+    }
+
+    // Adds the field from `lo` to its closing quote, each doubled quote in it made one in place.
+    fn unquoted(&mut self, lo: usize, quote: u8) with Alloc in r {
+        let hi = self.close;
+        if self.doubled {
+            self.doubled = false;
+            let b = self.buf.as_bytes_mut();
+            let (to, i) = (lo, lo);
+            while i < hi {
+                if i < b.len() && to < b.len() {
+                    b[to] = b[i];
+                    i +%= if b[i] == quote { 2 } else { 1 }
+                } else {
+                    break
+                };
+                to +%= 1
+            };
+            hi = to
+        };
+        self.cells.push(Cell { lo: lo.wrap::<u32>(), hi: hi.wrap::<u32>() })
+    }
+}
+
+const LONG: Str = "a record of no more bytes than `max_record`";
+
+// One read of `from` into `b`: `Interrupted` asked again, a count past `b` the device's fault.
+fn pull(
+    b: &mut [u8],
+    from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+) -> Result<usize, ErrorKind> ensures Ok(n) => n <= b.len {
+    loop {
+        match from(b) {
+            Ok(n) => {
+                if b.len() < n { return Err(InputOutputError) };
+                return Ok(n)
+            },
+            Err(Interrupted) => (),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// `b[lo..hi]`, empty where that is no part of `b`.
+fn part(b: &[u8], lo: usize, hi: usize) -> &[u8] {
+    if lo <= hi <= b.len() { &b[lo..hi] } else { b"" }
+}
+
+/// A record of a [`CsvReader`]: its fields, without their quotes, each a view of what was read.
+pub struct CsvRecord: copy {
+    text: &[u8],
+    cells: &[Cell],
+    breaks: &[u32],
+    first: usize,
+    line: usize,
+    gone: usize,
+}
+
+impl CsvRecord {
+    /// How many fields it has, one at least.
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// The field `i`, from 0, or `None` past the last.
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        let cells = self.cells;
+        if cells.len() <= i { return None };
+        Some(slice(self.text, cells[i]))
+    }
+
+    /// The line and the column, from 1, where the text of field `i` starts in the source, past its
+    /// quote, the column in bytes: for a program's own word on what a field holds. The record's start
+    /// where it has no field `i`.
+    pub fn place(&self, i: usize) -> (usize, usize) {
+        let cells = self.cells;
+        let at = if i < cells.len() { usize::from(cells[i].lo) } else { self.first };
+        self.line_of(at)
+    }
+
+    // The byte of the source field `i` starts at.
+    fn offset(&self, i: usize) -> usize {
+        let cells = self.cells;
+        self.gone +% if i < cells.len() { usize::from(cells[i].lo) } else { self.first }
+    }
+
+    /// The fields in order as a `T`, for a text with no header: a tuple, or a struct in the order it
+    /// is declared, read as [`CsvReader::decode`] reads each. Fields past the last it takes are passed
+    /// over, and one it lacks is `Mistyped`, or `None` where it is an `Option`; a `Buf` takes the rest.
+    /// An `Option` of several fields is `Mistyped`, as [`CsvReader::decode`] refuses it.
+    ///
+    /// ```weir
+    /// use std::csv::{CsvReader};
+    /// use std::io::{read_slice};
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let at = 0usize;
+    ///     let r = CsvReader::new(b'\t');
+    ///     while let Ok(Some(record)) = r.next(|b| read_slice(b"ada\t36\nbob\tx\n", &mut at, b)) {
+    ///         match record.decode::<(String, u8)>() {
+    ///             Ok((name, age)) => println(f"{name} is {age}"),
+    ///             Err(e) => println(f"{e}"),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// //> ada is 36
+    /// //> expected an integer at line 2 column 5
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn decode<T: Decode + drops {Alloc}>(&self) -> Result<T, CsvError> with Alloc {
+        let plan: Buf<Column> = Buf::new();
+        let row = row_of(*self, b"", &[], None, &mut plan, false);
+        let r: Result<T, CsvError> = with RowReader::<T>(&mut row) { Ok(T::decode()) };
+        if !row.absent { return r };
+        // A `None` took one field, and only the type says whether its `Some` takes more.
+        let row = row_of(*self, b"", &[], None, &mut plan, true);
+        let fits: Result<T, CsvError> = with RowReader::<T>(&mut row) { Ok(T::decode()) };
+        match fits {
+            Err(e) if row.unfit => Err(e),
+            _ => r,
+        }
+    }
+
+    // The line and the column, from 1, of the byte `at` of the buffer.
+    fn line_of(&self, at: usize) -> (usize, usize) {
+        let breaks = self.breaks;
+        // The line ends within the record before it.
+        let n = breaks.partition_point(|&k| usize::from(k) < at);
+        let from = if 0 < n { usize::from(breaks[n - 1]) +% 1 } else { self.first };
+        (self.line +% n, at -| from +| 1)
+    }
+
+    fn located(&self, at: usize, what: Str, field: Str) -> DecodeError {
+        let (line, column) = self.line_of(at);
+        DecodeError { at: self.gone +% at, what, field, line, column }
+    }
+
+    /// The fields in order.
+    pub fn iter(&self) -> CsvFields {
+        CsvFields { text: self.text, cells: self.cells, at: 0 }
+    }
+}
+
+fn slice(b: &[u8], c: Cell) -> &[u8] {
+    part(b, usize::from(c.lo), usize::from(c.hi))
+}
+
+/// The fields of a [`CsvRecord`] in order, from [`CsvRecord::iter`].
+pub struct CsvFields: copy {
+    text: &[u8],
+    cells: &[Cell],
+    at: usize,
+}
+
+impl Iterator for CsvFields {
+    type Item = &[u8];
+
+    /// The next field, or `None` after the last.
+    fn next(&mut self) -> Option<&[u8]> {
+        let i = self.at;
+        let cells = self.cells;
+        if cells.len() <= i { return None };
+        self.at = i + 1;
+        Some(slice(self.text, cells[i]))
+    }
+}
+
+impl CsvReader {
+    /// The source's next record as a `T`, `Ok(None)` at the end. The first record this meets is the
+    /// header (after what [`CsvReader::next`] was called for, a title say), and a struct's fields are
+    /// found by its names there, in any order: columns the struct does not name are passed over, and
+    /// one it needs that the header lacks, or has twice, is `Malformed` before any row is read. With
+    /// no header, [`CsvRecord::decode`].
+    ///
+    /// Each field is one column, read as its type:
+    ///
+    /// - a number as Rust parses it, with no space, a `Bool` as `true`, `True` or `TRUE` and the like,
+    ///   a `char` alone, a `String` in UTF-8, a [`std::codec::ByteBuf`] any bytes;
+    /// - an enum's variant by its name, one that holds a value not at all;
+    /// - an `Option` as `None` where the field is empty, quoted or not, or the column is not there:
+    ///   `Some` of an empty `String` is not told from it;
+    /// - a struct of one unnamed field as that field; any other struct as its own fields, each a
+    ///   column by its own name.
+    ///
+    /// A tuple, a struct of several unnamed fields or a `Buf` as `T` takes the fields in order, the
+    /// header passed over; a `Buf` holds values of one field and is the last. A type that is none of
+    /// these is `Malformed` too, whatever the rows hold: a tuple or a `Buf` as a struct's field, an
+    /// `Option` of several fields, which an empty one would not count. To see it, the first call
+    /// decodes a `T` once from no row. Another name for a column, or a default, is
+    /// [`std::codec::Fields`]'. A type
+    /// that reads its text itself performs [`Decoder::read_str`] and then [`Decoder::invalid`], whose
+    /// error has the field's place.
+    pub fn decode<T: Decode + drops {Alloc}>(
+        &mut self,
+        from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Option<T>, CsvError> with Alloc {
+        if !self.named {
+            // Of a header read and refused its copy, it is this one's.
+            if !self.again { self.width = None };
+            if !self.advance(from)? { return Ok(None) };
+            self.name_columns() on_abort { self.again = true }
+        };
+        if !self.fits {
+            // What is wrong with one value of the type, `invalid` say, is no fault of the type.
+            let r: Result<T, CsvError> = self.row(true);
+            if let Err(Malformed(e)) = &r { return Err(Malformed(*e)) };
+            self.fits = true
+        };
+        if !self.advance(from)? { return Ok(None) };
+        let r: Result<T, CsvError> = self.row(false) on_abort { self.again = true };
+        Ok(Some(r?))
+    }
+
+    // The record read as a `T`, or as a `probe` a `T` of no record, which asks for all that a `T` may.
+    fn row<T: Decode + drops {Alloc}>(&mut self, probe: Bool) -> Result<T, CsvError> with Alloc {
+        self.plan.reserve(self.heads.len());
+        // Out of `self` while the record borrows from it. An abort loses it, and with it only time.
+        let plan = replace(&mut self.plan, Buf::new());
+        // Not `self.record()`, whose borrow of all of `self` the writes to `plan` are taken to end.
+        let rec = CsvRecord {
+            text: &self.buf,
+            cells: &self.cells,
+            breaks: &self.breaks,
+            first: self.first,
+            line: self.line,
+            gone: self.gone,
+        };
+        let row = row_of(rec, &self.names, &self.heads, Some(self.head), &mut plan, probe);
+        let r = with RowReader::<T>(&mut row) { Ok(T::decode()) };
+        self.plan = plan;
+        if let Err(Malformed(e)) = &r { self.broken = Some(*e) };
+        r
+    }
+}
+
+// What decoding a record holds beside it.
+struct Row {
+    rec: CsvRecord,
+    // The header's names, where fields are looked up by them.
+    names: &[u8],
+    heads: &[Cell],
+    by_name: Bool,
+    // Where the header is.
+    head: DecodeError,
+    // The names asked for in the order they are, and the column of each.
+    plan: &mut Buf<Column>,
+    asked: usize,
+    // The field a value is read from, the one after the last read, and whether the record or the
+    // header lacks the one asked for.
+    at: usize,
+    next: usize,
+    lack: Lack,
+    field: Str,
+    // Whether fields are being found by name, whether the value next is an `Option`'s, and whether the
+    // struct begun is, or a sequence's, or any of these.
+    named: Bool,
+    some: Bool,
+    one: Bool,
+    single: Bool,
+    // Whether a sequence is begun, how many elements it was asked for, and whether one has ended.
+    listed: Bool,
+    items: usize,
+    ended: Bool,
+    // How many boxes and buffers are begun.
+    boxes: usize,
+    // Whether every field is there and every `Option` holds a value, to see all of the type.
+    probe: Bool,
+    // Whether an `Option` was `None`, and whether the type fits no record.
+    absent: Bool,
+    unfit: Bool,
+}
+
+// A name asked for and where the header has it: `heads.len()` nowhere, more twice.
+struct Column: copy {
+    name: Str,
+    at: usize,
+}
+
+enum Lack: copy forget {
+    Nothing,
+    // The record ends before the field.
+    Short,
+    // The header has no such name.
+    Unnamed,
+    // The header has it twice.
+    Twice,
+}
+
+// How deep a type of boxes may nest: a row holds no nesting to bound it.
+const DEPTH: usize = 64;
+
+fn row_of(
+    rec: CsvRecord,
+    names: &[u8],
+    heads: &[Cell],
+    head: Option<DecodeError>,
+    plan: &mut Buf<Column>,
+    probe: Bool,
+) -> Row {
+    Row {
+        rec,
+        names,
+        heads,
+        by_name: head.is_some(),
+        head: head ?? DecodeError { at: 0, what: "", field: "", line: 0, column: 0 },
+        plan,
+        asked: 0,
+        at: 0,
+        next: 0,
+        lack: Lack::Nothing,
+        field: "",
+        named: false,
+        some: false,
+        one: false,
+        single: false,
+        listed: false,
+        items: 0,
+        ended: false,
+        boxes: 0,
+        probe,
+        absent: false,
+        unfit: false,
+    }
+}
+
+const ONE: Str = "a type of one field";
+
+impl Row {
+    // The field to read a value from, which is then read.
+    fn take(&mut self) -> Result<&[u8], CsvError> {
+        let i = self.at;
+        self.next = i +% 1;
+        self.some = false;
+        if self.lack is Lack::Nothing {
+            if self.probe { return Ok(b"0") };
+            if let Some(b) = self.rec.get(i) { return Ok(b) }
+        };
+        Err(self.fault(""))
+    }
+
+    // The error that the field to read holds no `what`, or is lacking.
+    fn fault(&self, what: Str) -> CsvError {
+        let field = self.field;
+        match self.lack {
+            Lack::Unnamed => return Malformed(DecodeError {
+                what: "missing field",
+                field,
+                ..self.head
+            }),
+            Lack::Twice => return Malformed(DecodeError {
+                what: "one column of that name",
+                field,
+                ..self.head
+            }),
+            Lack::Nothing | Lack::Short => {},
+        };
+        let (line, column) = self.rec.place(self.at);
+        let lacking = self.rec.len() <= self.at;
+        let what = if lacking { "missing field" } else { what };
+        Mistyped(DecodeError { at: self.rec.offset(self.at), what, field, line, column })
+    }
+
+    // The error that the type fits no record, whatever the record holds.
+    fn misfit(&mut self, what: Str) -> CsvError {
+        self.unfit = true;
+        if self.head.line != 0 {
+            return Malformed(DecodeError { what, field: self.field, ..self.head })
+        };
+        let (line, column) = self.rec.place(self.at);
+        Mistyped(DecodeError {
+            at: self.rec.offset(self.at),
+            what,
+            field: self.field,
+            line,
+            column,
+        })
+    }
+
+    // Goes to the next field, whatever its name.
+    fn element(&mut self) -> Result<Unit, CsvError> {
+        if self.ended { return Err(self.misfit("no field after a sequence")) };
+        self.some = false;
+        self.at = self.next;
+        self.lack = if self.probe || self.at < self.rec.len() {
+            Lack::Nothing
+        } else {
+            Lack::Short
+        };
+        Ok(())
+    }
+
+    // Finds the field named `name`: whether there is one.
+    fn seek(&mut self, name: Str) -> Result<Bool, CsvError> {
+        if self.ended { return Err(self.misfit("no field after a sequence")) };
+        if is_place(name) {
+            if name == "_0" {
+                // A struct of one field with no name is that field; the first of several is at hand.
+                if !self.by_name { self.element()? };
+                return Ok(self.lack is Lack::Nothing)
+            };
+            // One of several is a tuple's.
+            if self.single || self.named && self.by_name { return Err(self.misfit(ONE)) };
+            self.by_name = false
+        } else if self.one {
+            return Err(self.misfit(ONE))
+        } else {
+            self.field = name
+        };
+        if !self.by_name {
+            self.element()?;
+            return Ok(self.lack is Lack::Nothing)
+        };
+        self.named = true;
+        self.some = false;
+        let k = self.asked;
+        self.asked = k +% 1;
+        let known = self.plan.as_slice().get(k).copied();
+        let c = match known {
+            Some(c) if c.name == name => c,
+            _ => self.look_up(k, name),
+        };
+        self.at = c.at;
+        let n = self.heads.len();
+        self.lack = if n < c.at {
+            Lack::Twice
+        } else if n == c.at {
+            Lack::Unnamed
+        } else if self.probe || c.at < self.rec.len() {
+            Lack::Nothing
+        } else {
+            Lack::Short
+        };
+        // An `Option` or a default would take it for no column.
+        if self.lack is Lack::Twice { return Err(self.fault("")) };
+        Ok(self.lack is Lack::Nothing)
+    }
+
+    // Several fields with no names begin, which are taken in order.
+    fn many(&mut self) -> Result<Unit, CsvError> {
+        if self.some || self.listed || self.named && self.by_name { return Err(self.misfit(ONE)) };
+        self.by_name = false;
+        Ok(())
+    }
+
+    // Where the header has `name`, kept as the `k`th asked for while there is room.
+    fn look_up(&mut self, k: usize, name: Str) -> Column {
+        let n = self.heads.len();
+        let at = n;
+        for &c in self.heads, i in 0.. {
+            if slice(self.names, c) == name.as_bytes() {
+                at = if at == n { i } else { n +% 1 };
+            }
+        };
+        let c = Column { name, at };
+        if k < self.plan.len() {
+            self.plan[k] = c
+        } else {
+            let _ = self.plan.try_push(c);
+        };
+        c
+    }
+}
+
+// Whether `name` is what reflection calls a field declared without one, `_0` or `_1`.
+fn is_place(name: Str) -> Bool {
+    name.as_bytes() is [b'_', b'0'..=b'9', ..]
+}
+
+fn unsigned(row: &mut Row, max: u64) -> Result<u64, CsvError> {
+    match row.take()?.parse_u64() {
+        Ok(v) if v <= max => Ok(v),
+        Ok(_) | Err(Overflow) => Err(row.fault("an integer in range")),
+        Err(_) => Err(row.fault("an integer")),
+    }
+}
+
+fn signed(row: &mut Row, max: i64) -> Result<i64, CsvError> {
+    match row.take()?.parse_i64() {
+        Ok(v) if -1 -% max <= v <= max => Ok(v),
+        Ok(_) | Err(Overflow) => Err(row.fault("an integer in range")),
+        Err(_) => Err(row.fault("an integer")),
+    }
+}
+
+fn truth(row: &mut Row) -> Result<Bool, CsvError> {
+    match row.take()? {
+        _ if row.probe => Ok(false),
+        b"true" | b"True" | b"TRUE" => Ok(true),
+        b"false" | b"False" | b"FALSE" => Ok(false),
+        _ => Err(row.fault("`true` or `false`")),
+    }
+}
+
+fn float(row: &mut Row) -> Result<f64, CsvError> {
+    Ok(row.take()?.parse_f64().ok() ?? return Err(row.fault("a number")))
+}
+
+fn float32(row: &mut Row) -> Result<f32, CsvError> {
+    Ok(row.take()?.parse_f32().ok() ?? return Err(row.fault("a number")))
+}
+
+fn character(row: &mut Row) -> Result<char, CsvError> {
+    if let Ok(v) = Utf8View::new(row.take()?) {
+        let cs = v.chars();
+        if let Some(c) = cs.next() { if cs.next().is_none() { return Ok(c) } }
+    };
+    Err(row.fault("one character"))
+}
+
+fn sized(row: &mut Row) -> Result<usize, CsvError> {
+    Ok(row.take()?.len())
+}
+
+fn nothing(row: &mut Row) -> Result<Unit, CsvError> {
+    if row.take()?.is_empty() || row.probe { Ok(()) } else { Err(row.fault("an empty field")) }
+}
+
+// The field `take` answered last.
+fn taken(row: &Row) -> &[u8] {
+    if row.probe { b"0" } else { row.rec.get(row.at) ?? b"" }
+}
+
+// Whether the field to read holds a value: none where it is lacking or empty, and is then read.
+fn present(row: &mut Row) -> Bool {
+    if row.probe { row.lack = Lack::Nothing };
+    if row.lack is Lack::Nothing && (row.probe || row.rec.get(row.at) is Some([_, ..])) {
+        row.some = true;
+        return true
+    };
+    row.absent = true;
+    row.some = false;
+    row.lack = Lack::Nothing;
+    row.next = row.at +% 1;
+    false
+}
+
+// All of a row's state that a look ahead moves, in a mark. Not `asked`, which only says where in
+// `plan` to look first: restored, a column the header lacks would take the slot of the one asked for
+// after it, and each row would search the header for both. Nor `absent`, which asks for one more
+// look at the type where it need not, nor `unfit`, which ends the decode.
+fn place_of(row: &Row) -> Mark {
+    let lack = match row.lack {
+        Lack::Nothing => 0usize,
+        Lack::Short => 1,
+        Lack::Unnamed => 2,
+        Lack::Twice => 3,
+    };
+    let bit = |on: Bool, k: usize| if on { k } else { 0 };
+    let state = lack | bit(row.by_name, 4) | bit(row.named, 8) | bit(row.some, 16) | bit(
+        row.one,
+        32,
+    ) | bit(row.single, 64) | bit(row.listed, 128) | bit(row.ended, 256)
+    // Whether it is the first element is all that is asked of `items`, and `DEPTH` bounds `boxes`.
+    | (min(row.items, 2) << 9) | (row.boxes << 11);
+    Mark::new([row.at, row.next, state], row.field)
+}
+
+// Puts `row` back where `place_of` answered `m`.
+fn go_back(row: &mut Row, m: Mark) {
+    let [at, next, state] = m.place();
+    row.at = at;
+    row.next = next;
+    row.field = m.field();
+    row.lack = match state & 3 {
+        0 => Lack::Nothing,
+        1 => Lack::Short,
+        2 => Lack::Unnamed,
+        _ => Lack::Twice,
+    };
+    row.by_name = state & 4 != 0;
+    row.named = state & 8 != 0;
+    row.some = state & 16 != 0;
+    row.one = state & 32 != 0;
+    row.single = state & 64 != 0;
+    row.listed = state & 128 != 0;
+    row.ended = state & 256 != 0;
+    row.items = state >> 9 & 3;
+    row.boxes = state >> 11
+}
+
+// Reads a `T` from a record's fields.
+handler RowReader<T>(mut row: &mut Row) for Decoder -> Result<T, CsvError> {
+    fallible fn read_unit() {
+        if let Err(e) = nothing(self.row) { abort(Err(e)) }
+    }
+    fallible fn read_bool() {
+        match truth(self.row) {
+            Ok(v) => v,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_u8() {
+        match unsigned(self.row, 255) {
+            Ok(v) => v.wrap::<u8>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_u16() {
+        match unsigned(self.row, 65535) {
+            Ok(v) => v.wrap::<u16>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_u32() {
+        match unsigned(self.row, 4294967295) {
+            Ok(v) => v.wrap::<u32>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_u64() {
+        match unsigned(self.row, u64::MAX) {
+            Ok(v) => v,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_i8() {
+        match signed(self.row, 127) {
+            Ok(v) => v.wrap::<i8>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_i16() {
+        match signed(self.row, 32767) {
+            Ok(v) => v.wrap::<i16>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_i32() {
+        match signed(self.row, 2147483647) {
+            Ok(v) => v.wrap::<i32>(),
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_i64() {
+        match signed(self.row, i64::MAX) {
+            Ok(v) => v,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_f32() {
+        match float32(self.row) {
+            Ok(v) => v,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_f64() {
+        match float(self.row) {
+            Ok(v) => v,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_char() {
+        match character(self.row) {
+            Ok(v) => v,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_str() {
+        match sized(self.row) {
+            Ok(n) => n,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn read_bytes() {
+        match sized(self.row) {
+            Ok(n) => n,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    tail fn copy_text(_len, dst) {
+        let Ok(v) = Utf8View::new(taken(self.row)) else { return false };
+        dst.try_push_view(v, 0, v.len())
+    }
+    tail fn copy_str(_len, dst) {
+        dst.try_extend_from_slice(taken(self.row))
+    }
+    tail fn read_into(dst) {
+        let b = taken(self.row);
+        if b.len() == dst.len() { dst.copy_from_slice(b) }
+    }
+    tail fn read_option() {
+        present(self.row)
+    }
+    fallible fn read_seq() {
+        if let Err(e) = self.row.many() { abort(Err(e)) };
+        self.row.listed = true;
+        self.row.items = 0;
+        None
+    }
+    fallible fn next_element() {
+        if let Err(e) = self.row.element() { abort(Err(e)) };
+        self.row.items +%= 1;
+        // One element shows what they are.
+        let more = if self.row.probe {
+            self.row.items == 1
+        } else {
+            self.row.lack is Lack::Nothing
+        };
+        if !more {
+            self.row.listed = false;
+            self.row.ended = true
+        };
+        more
+    }
+    fallible fn read_element() {
+        if let Err(e) = self.row.element() { abort(Err(e)) }
+    }
+    tail fn read_alike(_start, _n) {}
+    fallible fn read_tuple(_len) {
+        if let Err(e) = self.row.many() { abort(Err(e)) }
+    }
+    tail fn read_tuple_end() {}
+    // The answer is what the struct around this one was: `one` and `single`, a bit each.
+    tail fn read_struct(_name) {
+        let r = &mut *self.row;
+        let outer = if r.one { 3usize } else if r.single { 1 } else { 0 };
+        r.one = r.some || r.listed;
+        r.single = r.one || r.named && r.by_name;
+        outer
+    }
+    fallible fn read_field(name) {
+        match self.row.seek(name) {
+            Ok(found) => found,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    tail fn read_struct_end(outer) {
+        self.row.one = outer == 3;
+        self.row.single = outer != 0
+    }
+    fallible fn read_variant(_ty) {
+        if let Err(e) = sized(self.row) { abort(Err(e)) }
+    }
+    tail fn is_variant(name, _index, len) {
+        len == 0 && (self.row.probe || taken(self.row) == name.as_bytes())
+    }
+    tail fn read_variant_end(_len) {}
+    fallible fn read_map() {
+        abort(Err(self.row.misfit(ONE)))
+    }
+    tail fn next_key() {
+        false
+    }
+    tail fn read_key() {}
+    tail fn read_value() {}
+    tail fn read_map_end() {}
+    fallible fn nest() {
+        if self.row.boxes == DEPTH { abort(Err(self.row.fault("less nesting"))) };
+        self.row.boxes +%= 1
+    }
+    tail fn unnest() {
+        self.row.boxes -%= 1
+    }
+    tail fn mark() {
+        place_of(self.row)
+    }
+    tail fn reset(m) {
+        go_back(self.row, m)
+    }
+    fallible fn skip() {
+        if let Err(e) = sized(self.row) { abort(Err(e)) }
+    }
+    fallible fn peek_kind() {
+        if !(self.row.lack is Lack::Nothing) { abort(Err(self.row.fault(""))) };
+        Kind::Str
+    }
+    fn invalid(what) {
+        Err(self.row.fault(what))
+    }
+}
+
+/// How a [`CsvWriter`] writes ([`CsvWriter::with_options`]).
+pub struct CsvWriteOptions: copy {
+    /// Whether a record ends in `\r\n`, as RFC 4180 has it, and not in `\n`: some old Windows programs
+    /// want it, and every reader takes both.
+    pub crlf: Bool = false,
+    /// Whether the first struct [`CsvWriter::encode`] writes has the names of its fields before it.
+    pub header: Bool = true,
+}
+
+/// Every field, as the derive writes a struct.
+impl Debug for CsvWriteOptions = DeriveDebug;
+
+/// The value given to [`CsvWriter::encode`] is no record: its field `field` (`""` where it is in none)
+/// is `what`, a sequence or a map say, for which a record has no place.
+pub struct CsvShapeError: copy {
+    pub field: Str,
+    pub what: Str,
+}
+
+/// As written: `CsvShapeError { field: "tags", what: "a sequence" }`.
+impl Debug for CsvShapeError = DeriveDebug;
+
+/// The same field and the same shape.
+impl Eq for CsvShapeError = DeriveEq;
+
+impl Display for CsvShapeError {
+    fn fmt(&self) with Fmt {
+        if self.field != "" { f"field `{self.field}`: ".fmt() };
+        f"{self.what} has no place in a CSV record".fmt()
+    }
+}
+
+/// Appends records to a `Buf<u8>`, which the caller sends on and clears when it likes, so that a file
+/// of any length takes one buffer. What it writes, a [`CsvReader`] of the same delimiter reads back
+/// field for field, with [`CsvReadOptions::trim`] too.
+///
+/// The second column of a text, sent on 4,096 bytes at a time:
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::csv::{CsvError, CsvReader, CsvWriter};
+/// use std::error::{ErrorKind};
+/// use std::io::{StdoutWrite, Write, read_slice, write_all};
+///
+/// fn second(from: fn(&mut [u8]) -> Result<usize, ErrorKind>) -> Result<Unit, CsvError> with
+///     Alloc,
+///     Write,
+/// {
+///     let r = CsvReader::new(b',');
+///     let w = CsvWriter::new(b',');
+///     let out: Buf<u8> = Buf::new();
+///     while let Some(record) = r.next(from)? {
+///         w.field(&mut out, record.get(1) ?? b"");
+///         w.end(&mut out);
+///         if 4096 <= out.len() {
+///             write_all(&out)?;
+///             out.clear()
+///         }
+///     }
+///     Ok(write_all(&out)?)
+/// }
+///
+/// fn main() -> Bool with Alloc, Stdout {
+///     with StdoutWrite;
+///     let at = 0usize;
+///     second(|b| read_slice(b"a,b\n1,\"x\"\n2,\"y \"\"z\"\"\"\n3,\n", &mut at, b)).is_ok()
+/// }
+///
+/// //> b
+/// //> x
+/// //> "y ""z"""
+/// //> ""
+/// //> outcome: value true
+/// //> trace:
+/// ```
+pub struct CsvWriter: copy {
+    delimiter: u8,
+    options: CsvWriteOptions,
+    // Whether the record begun has a field, and whether nothing is written of it yet.
+    begun: Bool,
+    blank: Bool,
+    headed: Bool,
+}
+
+impl CsvWriter {
+    /// A writer with `delimiter` between fields, `\n` after records and quotes where a field needs
+    /// them. The delimiter is no quote (34) and no line end (10, 13).
+    pub fn new(
+        delimiter: u8,
+    ) -> CsvWriter requires delimiter != 34, delimiter != 10, delimiter != 13 {
+        CsvWriter::with_options(delimiter, CsvWriteOptions {})
+    }
+
+    /// [`CsvWriter::new`] that writes as `options` say.
+    pub fn with_options(
+        delimiter: u8,
+        options: CsvWriteOptions,
+    ) -> CsvWriter requires delimiter != 34, delimiter != 10, delimiter != 13 {
+        CsvWriter { delimiter, options, begun: false, blank: true, headed: !options.header }
+    }
+
+    /// Appends the bytes `x` to the record begun as a field, or begins one; numbers and other values are
+    /// [`CsvWriter::encode`]'s, a tuple of them a record. It is quoted where it holds a delimiter, a
+    /// quote or a line end, or starts or ends in a space. An `Alloc` that refuses it leaves `out` and
+    /// the record as they were.
+    pub fn field<r>(&mut self, out: &mut Buf<u8> in r, x: &[u8]) with Alloc in r {
+        let at = out.len();
+        append(out, *self, x) on_abort { out.truncate(at) };
+        self.blank = self.blank && at == out.len();
+        self.begun = true
+    }
+
+    /// Ends the record that [`CsvWriter::field`] began. One with nothing on its line, a single empty
+    /// field, is written `""`, since a reader passes over an empty line.
+    pub fn end<r>(&mut self, out: &mut Buf<u8> in r) with Alloc in r {
+        finish(out, self.options.crlf, self.blank);
+        self.blank = true;
+        self.begun = false
+    }
+
+    /// Appends `x` as a record. The first struct has a header before it, its fields' names
+    /// ([`CsvWriteOptions::header`]), and [`CsvReader::decode`] reads it back, but that the `Some` of
+    /// what is written empty is read as `None`. A tuple, a struct of several unnamed fields or a `Buf`
+    /// is its fields in order, with no header, for [`CsvRecord::decode`].
+    ///
+    /// What could not be read back is refused at the first record that shows it: a list or a tuple in
+    /// a struct under a header, a list of structs or tuples (`encode` each), a list with a field after
+    /// it, two columns of one name, an `Option` of several fields (once it is `Some`), a map, a variant
+    /// that holds a value. An error, or an `Alloc` that refuses it, leaves `out` as it was. A record
+    /// that `field` began is ended first.
+    ///
+    /// A report with names of its own over its columns:
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::csv::{CsvWriter};
+    /// use std::string::{print, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let w = CsvWriter::new(b',');
+    ///     let out: Buf<u8> = Buf::new();
+    ///     for name in [b"Item", b"Sold", b"Rank"] { w.field(&mut out, name) };
+    ///     w.end(&mut out);
+    ///     for row in [("nuts, bolts", 120, Some(1)), ("nails", -2, None)] {
+    ///         if let Err(e) = w.encode(&mut out, &row) { println(f"{e}") }
+    ///     }
+    ///     print(&out)
+    /// }
+    ///
+    /// //> Item,Sold,Rank
+    /// //> "nuts, bolts",120,1
+    /// //> nails,-2,
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn encode<T: Encode, r>(
+        &mut self,
+        out: &mut Buf<u8> in r,
+        x: &T,
+    ) -> Result<Unit, CsvShapeError> with Alloc in r {
+        let at = out.len();
+        let r = rows(out, *self, x) on_abort { out.truncate(at) };
+        match r {
+            Ok(headed) => {
+                *self = CsvWriter { begun: false, blank: true, headed, ..*self };
+                Ok(())
+            },
+            Err(e) => {
+                out.truncate(at);
+                Err(e)
+            },
+        }
+    }
+}
+
+// Appends `x` to the record begun, between quotes where it needs them.
+fn append<r>(out: &mut Buf<u8> in r, w: CsvWriter, x: &[u8]) with Alloc in r {
+    if w.begun { out.push(w.delimiter) };
+    if !needs_quotes(x, w.delimiter) {
+        out.extend_from_slice(x);
+        return
+    };
+    out.push(b'"');
+    let rest = x;
+    loop {
+        let i = find(rest, 0, b'"');
+        if rest.len() <= i { break };
+        out.extend_from_slice(&rest[..i + 1]);
+        out.push(b'"');
+        rest = &rest[i + 1..]
+    }
+    out.extend_from_slice(rest);
+    out.push(b'"')
+}
+
+// Whether `x` is read back as it is only between quotes: a delimiter, quote or line end in it, a
+// space at an end, which some readers drop, or what a reader takes for a byte order mark.
+fn needs_quotes(x: &[u8], delimiter: u8) -> Bool {
+    let ([first, ..], [.., last]) = (x, x) else { return false };
+    if *first is b' ' | b'\t' || *last is b' ' | b'\t' || x.starts_with(b"\xef\xbb\xbf") {
+        return true
+    };
+    let n = x.len();
+    if n < 16 {
+        for &c in x { if c == delimiter || c is b'"' | b'\n' | b'\r' { return true } }
+        return false
+    };
+    let i = 0usize;
+    while i < n - 16 {
+        if marks16(x, i, delimiter) != 0 { return true };
+        i += 16
+    }
+    marks16(x, n - 16, delimiter) != 0
+}
+
+// The delimiters, quotes and line ends among the 16 bytes of `x` from `i`.
+fn marks16(x: &[u8], i: usize, delimiter: u8) -> u64 requires i + 16 <= x.len() {
+    let v = Simd::<u8, 16>::load(x, i);
+    v.simd_eq(Simd::splat(delimiter)).to_bits() | v.simd_eq(
+        Simd::splat(b'"'),
+    ).to_bits() | v.simd_eq(Simd::splat(b'\n')).to_bits() | v.simd_eq(Simd::splat(b'\r')).to_bits()
+}
+
+// Ends a record; a line with nothing on it is no record to a reader, so a `blank` one has quotes.
+fn finish<r>(out: &mut Buf<u8> in r, crlf: Bool, blank: Bool) with Alloc in r {
+    out.reserve(4);
+    if blank { out.extend_from_slice(b"\"\"") };
+    out.extend_from_slice(if crlf { b"\r\n" } else { b"\n" })
+}
+
+// Appends `x` as a record, after the header where `w` has written none and `x` has one: whether the
+// header is written.
+fn rows<T: Encode, r>(
+    out: &mut Buf<u8> in r,
+    w: CsvWriter,
+    x: &T,
+) -> Result<Bool, CsvShapeError> with Alloc in r {
+    if w.begun { finish(out, w.options.crlf, w.blank) };
+    let at = out.len();
+    let line = Line {
+        w: CsvWriter { begun: false, ..w },
+        names: true,
+        from: at,
+        twice: false,
+        ordered: !w.options.header,
+        named: false,
+        len: 0,
+        name: "",
+        some: false,
+        listed: false,
+        ended: false,
+    };
+    if !w.headed {
+        with RowWriter(out, line) {
+            x.encode();
+            Ok(())
+        }?;
+        if at < out.len() { finish(out, w.options.crlf, false) }
+    };
+    let start = out.len();
+    with RowWriter(out, Line { names: false, ..line }) {
+        x.encode();
+        Ok(())
+    }?;
+    finish(out, w.options.crlf, start == out.len());
+    Ok(w.headed || at < start)
+}
+
+// Where a pass over a value is in its record.
+struct Line: copy {
+    w: CsvWriter,
+    // Whether the pass writes the names of the fields and not their values: the header from `from` on,
+    // and whether it has the name written last twice.
+    names: Bool,
+    from: usize,
+    twice: Bool,
+    // Whether fields go by their order, as a tuple's do, or by their names.
+    ordered: Bool,
+    named: Bool,
+    // How many fields the struct begun last has, the field begun last and whether its value is an
+    // option's.
+    len: usize,
+    name: Str,
+    some: Bool,
+    // Whether a sequence is begun, and whether one has ended.
+    listed: Bool,
+    ended: Bool,
+}
+
+impl Line {
+    fn refused(&self, what: Str) -> Result<Unit, CsvShapeError> {
+        Err(CsvShapeError { field: self.name, what })
+    }
+
+    // Several fields with no names begin: the line then.
+    fn many(self, what: Str) -> Result<Line, CsvShapeError> {
+        if self.some || self.listed || self.named {
+            return Err(CsvShapeError { field: self.name, what })
+        };
+        Ok(Line { ordered: true, ..self })
+    }
+
+    // What the header or the record so far has no place for.
+    fn sound(&self) -> Result<Unit, CsvShapeError> {
+        if self.twice { return self.refused("a second column of that name") };
+        // It takes the rest of the record.
+        if self.ended { return self.refused("a sequence before the last field") };
+        Ok(())
+    }
+
+    // The field `name` begins: the line then.
+    fn field(self, name: Str) -> Result<Line, CsvShapeError> {
+        self.sound()?;
+        // A struct of one field with no name is that field, one of several a tuple.
+        if name == "_0" && self.len == 1 { return Ok(self) };
+        if is_place(name) { return if name == "_0" { self.many("a tuple") } else { Ok(self) } };
+        // Where it is `None` no one knows how many fields it has.
+        let what = if self.some { "an optional struct" } else { "a struct in a sequence" };
+        if self.some || self.listed { return Err(CsvShapeError { field: self.name, what }) };
+        if self.ordered { return Ok(Line { name, ..self }) };
+        if name == "" {
+            return Err(CsvShapeError { field: self.name, what: "a field with no name" })
+        };
+        Ok(Line { name, named: true, ..self })
+    }
+}
+
+// Appends the field `x`, or its name: where the line is then.
+fn cell<r>(out: &mut Buf<u8> in r, l: Line, x: &[u8]) -> Line with Alloc in r {
+    let twice = false;
+    if !l.names {
+        append(out, l.w, x)
+    } else if l.named {
+        let end = out.len();
+        append(out, l.w, l.name.as_bytes());
+        let start = if l.w.begun { end +% 1 } else { end };
+        twice = has(part(out, l.from, end), part(out, start, out.len()), l.w.delimiter)
+    } else {
+        // A record that is no struct has no header.
+        return Line { some: false, ..l }
+    };
+    Line { some: false, twice, w: CsvWriter { begun: true, ..l.w }, ..l }
+}
+
+// Whether `x` is one of the fields of `record`, both as they are written.
+fn has(record: &[u8], x: &[u8], delimiter: u8) -> Bool {
+    let (from, quoted) = (0usize, false);
+    for &c in record, i in 0.. {
+        if c == b'"' { quoted = !quoted };
+        if c == delimiter && !quoted {
+            if part(record, from, i) == x { return true };
+            from = i +% 1
+        }
+    }
+    from < record.len() && part(record, from, record.len()) == x
+}
+
+fn integer<r>(out: &mut Buf<u8> in r, l: Line, neg: Bool, u: u64) -> Line with Alloc in r {
+    let d = [0u8; 21];
+    let i = decimal_tail(&mut d, neg, u);
+    cell(out, l, &d[i..])
+}
+
+fn negative<r>(out: &mut Buf<u8> in r, l: Line, v: i64) -> Line with Alloc in r {
+    let u = v.wrap::<u64>();
+    integer(out, l, v < 0, if v < 0 { 0 -% u } else { u })
+}
+
+// Writes a value's fields, or their names.
+handler RowWriter<r>(
+    out: &mut Buf<u8> in r,
+    mut l: Line,
+) for Encoder -> Result<Unit, CsvShapeError> with Alloc in r {
+    fallible fn write_unit() {
+        self.l = cell(self.out, self.l, b"")
+    }
+    fallible fn write_bool(v) {
+        self.l = cell(self.out, self.l, if v { b"true" } else { b"false" })
+    }
+    fallible fn write_u8(v) {
+        self.l = integer(self.out, self.l, false, u64::from(v))
+    }
+    fallible fn write_u16(v) {
+        self.l = integer(self.out, self.l, false, u64::from(v))
+    }
+    fallible fn write_u32(v) {
+        self.l = integer(self.out, self.l, false, u64::from(v))
+    }
+    fallible fn write_u64(v) {
+        self.l = integer(self.out, self.l, false, v)
+    }
+    fallible fn write_i8(v) {
+        self.l = negative(self.out, self.l, i64::from(v))
+    }
+    fallible fn write_i16(v) {
+        self.l = negative(self.out, self.l, i64::from(v))
+    }
+    fallible fn write_i32(v) {
+        self.l = negative(self.out, self.l, i64::from(v))
+    }
+    fallible fn write_i64(v) {
+        self.l = negative(self.out, self.l, v)
+    }
+    fallible fn write_f32(v) {
+        let t = [0u8; 16];
+        let n = put_f32(&mut t, 0, v);
+        self.l = cell(self.out, self.l, part(&t, 0, n))
+    }
+    fallible fn write_f64(v) {
+        let t = [0u8; 24];
+        let n = put_f64(&mut t, 0, v);
+        self.l = cell(self.out, self.l, part(&t, 0, n))
+    }
+    fallible fn write_char(v) {
+        let t = [0u8; 4];
+        let n = fit(&v, &mut t);
+        self.l = cell(self.out, self.l, part(&t, 0, n))
+    }
+    fallible fn write_str(v) {
+        self.l = cell(self.out, self.l, v)
+    }
+    fallible fn write_bytes(v) {
+        self.l = cell(self.out, self.l, v)
+    }
+    fallible fn write_none() {
+        self.l = cell(self.out, self.l, b"")
+    }
+    tail fn write_some() {
+        self.l.some = true
+    }
+    fallible fn begin_seq(_len) {
+        match self.l.many("a sequence") {
+            Ok(l) => self.l = Line { listed: true, ..l },
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn element() {
+        if let Err(e) = self.l.sound() { abort(Err(e)) }
+    }
+    tail fn end_seq() {
+        self.l.listed = false;
+        self.l.ended = true
+    }
+    fallible fn begin_tuple(_len) {
+        match self.l.many("a tuple") {
+            Ok(l) => self.l = l,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    tail fn end_tuple() {}
+    fallible fn begin_struct(_name, len) {
+        if len == 0 { abort(self.l.refused("a struct of no fields")) };
+        self.l.len = len
+    }
+    fallible fn field(name) {
+        match self.l.field(name) {
+            Ok(l) => self.l = l,
+            Err(e) => abort(Err(e)),
+        }
+    }
+    fallible fn end_struct() {
+        if self.l.twice { abort(self.l.sound()) }
+    }
+    fallible fn begin_variant(_ty, name, _index, len) {
+        if 0 < len { abort(self.l.refused("a variant that holds a value")) };
+        self.l = cell(self.out, self.l, name.as_bytes())
+    }
+    tail fn end_variant(_len) {}
+    fallible fn begin_map(_len) {
+        abort(self.l.refused("a map"))
+    }
+    tail fn key() {}
+    tail fn value() {}
+    tail fn end_map() {}
+}

@@ -1,0 +1,256 @@
+//! The append-only file on a simulated disk: what is read back of it, and what is left when the
+//! power goes at any moment of its life.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::sim::{Disk, disk_faults, each_fault};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_eq};
+use aof::{Damage, Files, Unreadable, put_piece};
+use engine::{Engine};
+use resp::{Reply};
+
+// The engine that the log in `dir` makes, and what of its end is left out.
+fn read(dir: &Dir) -> Result<(Engine, Option<Damage>), Unreadable> with
+    Alloc portable,
+    Fs,
+    Panic portable,
+{
+    let e = Engine::new(1, 0, 0);
+    let files = Files::open(dir.open_dir(b".").expect("the same directory"), 64)?;
+    let damage = files.load(&mut e)?;
+    Ok((e, damage))
+}
+
+// The text a key holds, `-` where there is none.
+fn held(e: &Engine, key: &[u8]) -> Buf<u8> with Alloc {
+    match e.db.entry(key) {
+        Some(e) => match &e.value {
+            Text(b) => Buf::from_slice(b),
+            _ => Buf::new(),
+        },
+        None => Buf::from_slice(b"-"),
+    }
+}
+
+// Commands typed as a person would, one to a line, as the log holds them.
+fn commands(lines: &[u8]) -> Buf<u8> with Alloc {
+    let out = Reply::new();
+    for line in lines.lines() {
+        let args: Buf<&[u8]> = line.split(b' ').collect();
+        out.bulks(&args)
+    };
+    let Reply { bytes, .. } = out;
+    bytes
+}
+
+// The same as one piece of a file.
+fn piece(lines: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    put_piece(&mut out, &commands(lines));
+    out
+}
+
+#[test]
+fn a_log_is_read_back() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(
+        b"appendonly.manifest",
+        b"append-only files, in order\nappendonly.7.aof\nappendonly.4.aof\n",
+    ).expect("written");
+    let seven = piece(b"set a 1\nincr a\nincr a");
+    seven.append(&mut piece(b"append a x"));
+    dir.write_all(b"appendonly.7.aof", &seven).expect("written");
+    dir.write_all(b"appendonly.4.aof", &piece(b"append a y\nset b 2 PXAT 1")).expect("written");
+    // One that the manifest does not name was being made when the server died.
+    dir.write_all(b"appendonly.8.aof", &piece(b"set a no")).expect("written");
+    let (e, damage) = read(&dir).expect("a log");
+    assert_eq((&held(&e, b"a")[..], damage is None), (b"3xy", true));
+    assert_eq(e.db.len(), 2);
+    assert(!(dir.try_exists(b"appendonly.8.aof") is Ok(true)), "it is still there")
+}
+
+#[test]
+fn what_is_no_log_is_told_apart() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    // The manifest, the first file and the second, and what is said of them; none where they are read.
+    let whole: Buf<u8> = piece(b"set a 1");
+    let whole: &[u8] = &whole;
+    let (unknown, reads) = (piece(b"set a 1\nnosuch"), piece(b"set a 1\nget a"));
+    let both = b"append-only files, in order\nappendonly.1.aof\nappendonly.2.aof\n";
+    let rows: [(&[u8], &[u8], &[u8], &[u8]); 10] = [
+        (both, whole, whole, b""),
+        (both, whole, &whole[..40], b""),
+        (both, &whole[..40], whole, b"appendonly.1.aof: damaged from byte 0 on"),
+        // One made to go on in, and nothing written to it: the damage is at the end still.
+        (both, &whole[..40], b"", b""),
+        (b"append-only files, in order\nappendonly.1.aof\nappendonly.3.aof\n", whole, whole, b"appendonly.3.aof: No such file or directory"),
+        (b"append-only files, in order\n../../etc/passwd\n", whole, whole, b"appendonly.manifest: not a manifest of this server"),
+        // Cut to nothing, it does not say that there are no keys.
+        (b"", whole, whole, b"appendonly.manifest: not a manifest of this server"),
+        (both, whole, unknown.as_slice(), b"appendonly.2.aof: no log of this server from byte 0 on"),
+        (both, whole, reads.as_slice(), b"appendonly.2.aof: no log of this server from byte 0 on"),
+        (b"append-only files, in order\n", b"", b"", b""),
+    ];
+    for (manifest, one, two, want) in &rows {
+        dir.write_all(b"appendonly.manifest", *manifest).expect("written");
+        dir.write_all(b"appendonly.1.aof", *one).expect("written");
+        dir.write_all(b"appendonly.2.aof", *two).expect("written");
+        assert_eq(&said(&dir)[..], *want)
+    };
+    // Files that no manifest speaks of are not taken for rubbish.
+    dir.write_all(b"appendonly.1.aof", whole).expect("written");
+    dir.remove(b"appendonly.manifest").expect("removed");
+    assert_eq(
+        &said(&dir)[..],
+        b"appendonly.1.aof: there is no appendonly.manifest to say what it is",
+    )
+}
+
+// Why the log cannot be read.
+fn said(dir: &Dir) -> Buf<u8> with Alloc portable, Fs, Panic portable {
+    match read(dir) {
+        Ok(_) => Buf::new(),
+        Err(e) => String::from_fmt(&e).into_bytes(),
+    }
+}
+
+// Lengths and bytes all through a file's last piece: what was before it is read, and it is not.
+#[test]
+fn a_damaged_end_is_left_out() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"appendonly.manifest", ONE).expect("written");
+    let first = piece(b"set a 1");
+    let whole = Buf::from_slice(&first);
+    whole.append(&mut piece(b"set a 2"));
+    for n in (first.len()..whole.len()).iter().step_by(6) {
+        for cut in [true, false] {
+            let bytes = Buf::from_slice(if cut { &whole[..n] } else { &whole });
+            if !cut { bytes[n] ^= 1 };
+            dir.write_all(b"appendonly.1.aof", &bytes).expect("written");
+            let (e, damage) = read(&dir).expect("a log");
+            assert_eq(&held(&e, b"a")[..], b"1");
+            let lost = bytes.len() - first.len();
+            assert_eq(
+                damage.map(|d| (d.at, d.lost)),
+                if lost == 0 { None } else { Some((first.len(), lost)) },
+            )
+        }
+    }
+}
+
+const ONE: &[u8] = b"append-only files, in order\nappendonly.1.aof\n";
+
+#[test]
+fn a_damaged_end_is_set_aside() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"appendonly.manifest", ONE).expect("written");
+    let log = piece(b"set b 2");
+    let end = log.len();
+    // Longer than what is copied at once.
+    let rubbish = b"rubbish ".repeat(20).expect("short");
+    log.extend_from_slice(&rubbish);
+    dir.write_all(b"appendonly.1.aof", &log).expect("written");
+    let (_, damage) = read(&dir).expect("a log");
+    let damage = damage.expect("damage");
+    let files = Files::open(dir.open_dir(b".").expect("the same directory"), 64).expect("files");
+    files.repair(damage).expect("made whole");
+    destroy files;
+    let (e, damage) = read(&dir).expect("a log");
+    assert_eq((&held(&e, b"b")[..], damage is None), (b"2", true));
+    let aside = String::from_fmt(f"damaged.1.{end}.aof");
+    assert_eq(&dir.read_all(aside.as_bytes()).expect("what was damaged")[..], &rubbish[..])
+}
+
+// Of two servers on one directory each would write over what the other wrote.
+#[test]
+fn a_directory_is_one_servers() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let files = Files::open(dir.open_dir(b".").expect("the same directory"), 64).expect("files");
+    assert_eq(&said(&dir)[..], b"another server has the directory");
+    destroy files;
+    assert_eq(&said(&dir)[..], b"")
+}
+
+// Its cause may be that the disk is full.
+#[test]
+fn a_rewrite_that_fails_leaves_nothing() with Alloc, Loopback, Panic {
+    let n = each_fault(|fault| {
+        with MemFs(slots());
+        let dir = root().expect("a root");
+        dir.write_all(b"appendonly.manifest", ONE).expect("written");
+        dir.write_all(b"appendonly.1.aof", &piece(b"set a 1\nset b 2")).expect("written");
+        let files = Files::open(dir.open_dir(b".").expect("the same directory"), 64).expect(
+            "files",
+        );
+        extend(&mut files, b"set c 3").expect("written");
+        let r = files.start_rewrite();
+        let made = disk_faults(ANY, || r.run(&dir, 1).is_ok());
+        assert_eq(made, !fault.struck());
+        assert_eq(dir.names().expect("names").len(), if made { 5 } else { 4 })
+    });
+    assert(5 < n, "too little of it can fail")
+}
+
+// Each operation in turn that a disk may refuse.
+const ANY: Disk = Disk { fail: 1, full: 1, names: 1 };
+
+// What a rewrite makes is what was there, whatever the kind of a key and however many its members.
+#[test]
+fn a_log_written_anew_makes_the_same_keys() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let old = piece(
+        b"set s x PXAT 1800000000000\nrpush l a b a\nhset h f 1 g 2\nsadd m a b\nzadd z 1.5 a -inf b\nzadd gone 1 a\ndel gone",
+    );
+    let long = Buf::from_slice(b"rpush long");
+    for i in 0..70 { append_fmt(&mut long, f" {i}") };
+    old.append(&mut piece(&long));
+    dir.write_all(b"appendonly.manifest", ONE).expect("written");
+    dir.write_all(b"appendonly.1.aof", &old).expect("written");
+    let files = Files::open(dir.open_dir(b".").expect("the same directory"), 64).expect("files");
+    extend(&mut files, b"rpush l c").expect("written");
+    let r = files.start_rewrite();
+    r.run(&dir, 1).expect("written anew");
+    files.finish_rewrite(&r).expect("in place");
+    destroy files;
+    // The two files, the manifest and the lock.
+    assert_eq(dir.names().expect("names").len(), 4);
+    // Without the lines that begin the pieces.
+    let text = dir.read_all(b"appendonly.3.aof").expect("the file made");
+    let made: Buf<u8> = Buf::new();
+    for line in text.split_inclusive(b'\n') {
+        if !line.starts_with(b"#") { made.extend_from_slice(line) }
+    };
+    let want = commands(
+        b"SET s x\nPEXPIREAT s 1800000000000\nRPUSH l a b a\nHSET h f 1 g 2\nSADD m a b\nZADD z -inf b 1.5 a",
+    );
+    assert(made.starts_with(&want), "the first keys are written another way");
+    let (e, damage) = read(&dir).expect("a log");
+    assert_eq((e.db.len(), damage is None), (6, true));
+    let length = |key: &[u8]| match e.db.entry(key) {
+        Some(e) => match &e.value {
+            List(l) => l.len(),
+            _ => 0,
+        },
+        None => 0,
+    };
+    assert_eq((length(b"l"), length(b"long")), (4, 70))
+}
+
+// Goes on with the log in a new file, which begins with these commands.
+fn extend(files: &mut Files, lines: &[u8]) -> Result<Unit, ErrorKind> with
+    Alloc portable,
+    Fs,
+    Panic portable,
+{
+    let w = files.extend()?;
+    w.write_all(&piece(lines))?;
+    w.close()
+}

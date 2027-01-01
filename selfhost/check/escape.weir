@@ -1268,6 +1268,9 @@ fn stored(cx: &mut Cx, s: &Nodes, g: &Gain, called: Bool, told: &Buf<Region>) wi
         _ => false,
     };
     if !beyond { return };
+    // Nor does drop glue store there what outlives it: that is the caller's storage, who sees no call
+    // that says so (clause 19). One into a shape was told of as that.
+    let glue = cx.here.self_ is Self_::Dropped(_) && !cx.here.trace.shaped;
     for &o in &s.reached(cx, &of, ERROR) {
         let ends = match o.node {
             Local(_) | Frame => true,
@@ -1285,11 +1288,15 @@ fn stored(cx: &mut Cx, s: &Nodes, g: &Gain, called: Bool, told: &Buf<Region>) wi
             Behind(l) => g.to is Node::Answer || cx.here.trace.lock_of(l).is_some(),
             _ => false,
         };
-        if ends {
+        if ends || glue {
             tells(
                 Rule::Store,
                 g.line,
-                || if g.own { say_escape::unconfined() } else { say_escape::kept(cx, g, o.node) },
+                || if g.own || !ends {
+                    say_escape::unconfined()
+                } else {
+                    say_escape::kept(cx, g, o.node)
+                },
             );
             return
         }

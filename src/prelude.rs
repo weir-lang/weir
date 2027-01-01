@@ -95,11 +95,14 @@ effect Stdin {
 
 // Whether each standard stream is a terminal (systems.md §28.2): a program that colours or lays
 // out what it prints for a reader asks `stdout`. False for a pipe, a file or a closed stream, and
-// in every run whose streams the interpreter or `--report` captures.
+// in every run whose streams the interpreter or `--report` captures. `columns` and `rows` are the
+// size of the first of stdout, stderr and stdin that is a terminal, 0 where none is or it says none.
 effect Terminal {
     tail op stdin() -> Bool;
     tail op stdout() -> Bool;
     tail op stderr() -> Bool;
+    tail op columns() -> usize;
+    tail op rows() -> usize;
 }
 
 // CPU features as capabilities (systems.md §18.4, decision 9460). The root's `Cpu` answers

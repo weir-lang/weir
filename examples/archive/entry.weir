@@ -1,0 +1,141 @@
+//! What an archive holds, whatever its format.
+
+use std::buf::{Buf};
+use std::calendar::{Timestamp};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{Display, Fmt, String, put_str, put_utf8_lossy};
+use std::test::{assert_eq};
+
+/// What an entry is.
+pub enum Kind: copy {
+    File,
+    Directory,
+    Symlink,
+    /// Another name of an earlier entry.
+    Hardlink,
+    /// A file with holes, in GNU's formats, whose map this program does not read.
+    Sparse,
+    /// A device, a pipe or a part of a file, by its letter in a tar header.
+    Special(u8),
+}
+
+impl Eq for Kind = DeriveEq;
+
+impl Debug for Kind = DeriveDebug;
+
+/// An entry: all of it but its bytes.
+pub struct Entry {
+    pub path: Buf<u8>,
+    pub kind: Kind,
+    /// What a link points to; in a zip file it is the entry's bytes, and this is empty.
+    pub link: Buf<u8>,
+    pub size: u64,
+    /// The permission bits.
+    pub mode: u32,
+    /// Seconds since 1970.
+    pub mtime: Int,
+}
+
+impl Eq for Entry = DeriveEq;
+
+impl Debug for Entry = DeriveDebug;
+
+impl Entry {
+    /// Its line in a long listing.
+    pub fn long(&self) -> Long {
+        Long { e: self }
+    }
+}
+
+/// An entry as `ls -l` shows a file, but for its owner.
+pub struct Long: copy {
+    e: &Entry,
+}
+
+impl Display for Long {
+    fn fmt(&self) with Fmt {
+        let e = self.e;
+        put_str(match e.kind {
+            File | Sparse => "-",
+            Directory => "d",
+            Symlink => "l",
+            Hardlink => "h",
+            Special(_) => "s",
+        });
+        for bit in [8u32, 7, 6, 5, 4, 3, 2, 1, 0] {
+            put_str(
+                if e.mode & 1 << (bit & 15) == 0 {
+                    "-"
+                } else {
+                    match bit % 3 {
+                        2 => "r",
+                        1 => "w",
+                        _ => "x",
+                    }
+                },
+            )
+        };
+        f" {e.size:>12} ".fmt();
+        match Timestamp::from_secs(e.mtime).map(|t| t.to_date_time()) {
+            Some(t) => f"{t.date()} {t.time().hour():02}:{t.time().minute():02} ".fmt(),
+            None => "????-??-?? ??:?? ".fmt(),
+        };
+        shown(&e.path).fmt();
+        if !e.link.is_empty() { f" -> {shown(&e.link)}".fmt() }
+    }
+}
+
+/// A name for a terminal: what could move its cursor, end the line or turn the direction of the text is
+/// `\ooo`, as GNU's `tar` shows it, and a backslash `\\`.
+pub struct Shown: copy {
+    name: &[u8],
+}
+
+pub fn shown(name: &[u8]) -> Shown {
+    Shown { name }
+}
+
+impl Display for Shown {
+    fn fmt(&self) with Fmt {
+        let name = self.name;
+        let plain = 0usize;
+        for &x in name, i in 0.. {
+            if i < plain || name.len() < i { continue };
+            let n = obeyed(&name[i..]);
+            if n == 0 { continue };
+            put_utf8_lossy(&name[plain..i]);
+            if x == b'\\' {
+                put_str("\\\\")
+            } else {
+                for &x in name.get_range(i, i +% n) ?? &[] { f"\\{x:03o}".fmt() }
+            };
+            plain = i +% n
+        };
+        if plain <= name.len() { put_utf8_lossy(&name[plain..]) }
+    }
+}
+
+// How many bytes at the start of `name` a terminal would not show but obey, 0 where it shows them.
+fn obeyed(name: &[u8]) -> usize {
+    match name {
+        [0..0x20 | 0x7F | b'\\', ..] => 1,
+        // U+0080 to U+009F: some terminals take U+009B for the start of an escape.
+        [0xC2, 0x80..0xA0, ..] => 2,
+        // The marks and brackets of a direction: U+061C, U+200E and F, U+202A to E, U+2066 to 9.
+        [0xD8, 0x9C, ..] => 2,
+        [0xE2, 0x80, 0x8E | 0x8F | 0xAA..0xAF, ..] | [0xE2, 0x81, 0xA6..0xAA, ..] => 3,
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_terminal_obeys_no_name() with Alloc, Panic {
+    let show = |b: &[u8]| String::from_fmt(f"{shown(b)}");
+    assert_eq(show("né\\\n".as_bytes()).as_bytes(), "né\\\\\\012".as_bytes());
+    assert_eq(
+        show("a\u{9b}2Jb\u{202e}gpj".as_bytes()).as_bytes(),
+        b"a\\302\\2332Jb\\342\\200\\256gpj",
+    );
+    assert_eq(show(b"\xff\xe2").as_bytes(), "\u{fffd}\u{fffd}".as_bytes())
+}

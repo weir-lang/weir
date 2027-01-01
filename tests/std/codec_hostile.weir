@@ -3,7 +3,7 @@
 // it, and every cut and many one-byte changes of a good encoding. Each decode ends within a test's
 // steps, asks its `Alloc` for no more than a constant times the input's length, and gives a value
 // only for bytes that are its encoding.
-use std::alloc::{FailAfter};
+use std::alloc::{Allocated, Counting, FailAfter};
 use std::buf::{Buf};
 use std::codec::{ByteBuf, Decode, DecodeError, DeriveDecode, DeriveEncode, Encode, Entries, Limits, from_bytes, from_bytes_with, from_cursor, to_bytes};
 use std::map::{HashMap};
@@ -179,24 +179,9 @@ fn record() -> Buf<u8> with Alloc {
     )
 }
 
-// Counts the bytes asked for.
-handler Counting(mut n: &mut usize) for Alloc in up with up: Alloc {
-    fn alloc(l) {
-        *self.n +%= l.size;
-        up.alloc(l)
-    }
-    fn free(m) {
-        up.free(m)
-    }
-    fn resize(m, l) {
-        *self.n +%= l.size;
-        up.resize(m, l)
-    }
-}
-
 // Decodes `b`, checks what it cost, and answers whether it is a record's encoding.
 fn sound(b: &[u8]) -> Bool with Alloc, Panic {
-    let asked = 0usize;
+    let asked = Allocated {};
     let ok = with Counting(&mut asked) {
         match from_bytes::<Record>(b) {
             // A map's repeated key keeps one entry, so an encoding may come back shorter.
@@ -210,7 +195,7 @@ fn sound(b: &[u8]) -> Bool with Alloc, Panic {
             },
         }
     };
-    assert(asked <= 2000, "more memory than a constant times the input");
+    assert(asked.bytes <= 500, "more memory than a constant times the input");
     ok
 }
 
@@ -218,7 +203,7 @@ fn sound(b: &[u8]) -> Bool with Alloc, Panic {
 fn every_cut_is_refused() with Alloc, Panic {
     let b = record();
     assert(sound(&b[..]), "the whole decodes");
-    for n in 0..b.len() { assert(!sound(&b[..n]), "a cut decodes") };
+    for n in 0..b.len() { assert_eq((n, sound(&b[..n])), (n, false)) };
     b.push(0);
     assert(!sound(&b[..]), "a byte more")
 }

@@ -1,19 +1,20 @@
 use std::error::{ErrorKind};
-use std::net::{Addr, Net, Blocking, Evented, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Blocking, Evented, Socket, Listener};
 
 // One request, one reply. No `async`, no `.await`, no executor parameter:
 // the row says `Net`, and whoever handles `Net` decides how a call waits.
 fn ask(port: u16) -> Result<u8, ErrorKind> with Net {
-    let s = Socket::connect(Addr::loopback(port))?;
-    s.send_all(b"?")?;
+    let s = Socket::connect(SocketAddr::loopback(port), None)?;
+    s.send_all(b"?", None)?;
     let reply = [0u8; 1];
-    s.recv_exact(&mut reply)?;
+    s.recv_exact(&mut reply, None)?;
     Ok(reply[0])
 }
 
 fn main() -> Int with Alloc, Reactor, Sys, Threads {
     // Blocking system calls: a task holds its thread while it waits.
-    with Blocking(slots(), atomic(false)) { spawn(|| -> Unit { session(7001) }) };
+    with Blocking(slots(), 256, atomic(false)) { spawn(|| -> Unit { session(7001) }) };
     // Tasks parked in io_uring: `ask` is compiled to a state machine.
     with Evented(slots(), 2, atomic(false)) { spawn(|| -> Unit { session(7002) }) };
     0
@@ -22,7 +23,7 @@ fn main() -> Int with Alloc, Reactor, Sys, Threads {
 // ---
 // A server task that answers one request with `*` (42), and the client that asks.
 fn session(port: u16) with Net {
-    let Ok(l) = Listener::bind(Addr::loopback(port), 8) else {
+    let Ok(l) = Listener::bind(SocketAddr::loopback(port), 8) else {
         event("listen failed");
         return
     };
@@ -32,10 +33,10 @@ fn session(port: u16) with Net {
 }
 
 fn answer(l: Listener) with Net {
-    if let Ok(s) = l.accept() {
+    if let Ok(s) = l.accept(None) {
         let req = [0u8; 1];
-        if s.recv_exact(&mut req).is_ok() {
-            let _ = s.send_all(b"*");
+        if s.recv_exact(&mut req, None).is_ok() {
+            let _ = s.send_all(b"*", None);
         }
     }
 }

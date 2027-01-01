@@ -1,0 +1,160 @@
+// `{x:.3e}`: a float's exact value rounded half to even to that many digits past the first, against
+// values computed with Python's `decimal`, which Rust writes the same. What each group caught or would:
+// a guess of the exponent one too high that a carry makes look right, a value that rounds to nothing
+// under it, and a tie that a fraction below a half breaks.
+use std::string::{String, float_fmt, println};
+use std::test::{assert_eq};
+
+const CASES: [(u64, usize, Str); 103] = [
+    // Values that the exponent above theirs rounds to a power of ten: the first digit is not theirs.
+    (0x4022000000000000, 0, "9e0"),
+    (0x4022cccccccccccd, 0, "9e0"),
+    (0x4023000000000000, 0, "1e1"),
+    (0x4023000000000000, 1, "9.5e0"),
+    (0x4023e147ae147ae1, 1, "9.9e0"),
+    (0x4023eb851eb851ec, 1, "1.0e1"),
+    (0x4058e00000000000, 2, "9.95e1"),
+    (0x4058e00000000000, 1, "1.0e2"),
+    (0xc08f3c0000000000, 3, "-9.995e2"),
+    (0x3fee666666666666, 0, "9e-1"),
+    (0x3fb851eb851eb852, 0, "1e-1"),
+    (0x4021000000000000, 0, "8e0"),
+    (0x4023800000000000, 2, "9.75e0"),
+    (0x44b52a4ce4323445, 3, "9.995e22"),
+    (0x3f18e757928e0c9e, 1, "9.5e-5"),
+    (0x7e6c5f07e1808ba9, 1, "9.5e300"),
+    // Under it others round to nothing.
+    (0x3ff3333333333333, 0, "1e0"),
+    (0x3ff0a3d70a3d70a4, 1, "1.0e0"),
+    (0x405a000000000000, 0, "1e2"),
+    (0x4450000000000000, 0, "1e21"),
+    (0x3e7ad7f29abcaf48, 0, "1e-7"),
+    // A tie but for what the fraction adds, however little, and true ties, to even.
+    (0x41300f1d60000000, 5, "1.05245e6"),
+    (0x406f4e3d70a3d70a, 0, "3e2"),
+    (0x4039000000000000, 0, "2e1"),
+    (0x4041800000000000, 0, "4e1"),
+    (0x4039000000000001, 0, "3e1"),
+    (0x406f400000000000, 0, "2e2"),
+    (0x41e2a05f20000000, 0, "2e9"),
+    (0x41e2a05f20000001, 0, "3e9"),
+    (0x42074876e8020000, 1, "1.3e10"),
+    (0x42074876e8000000, 1, "1.2e10"),
+    (0x3fe0000000000000, 0, "5e-1"),
+    (0x4004000000000000, 0, "2e0"),
+    (0x400c000000000000, 0, "4e0"),
+    (0x3fc0000000000000, 1, "1.2e-1"),
+    (0x3fd8000000000000, 1, "3.8e-1"),
+    (0x40934a0000000000, 3, "1.234e3"),
+    (0x40934e0000000000, 3, "1.236e3"),
+    // Powers of ten, held exactly and not.
+    (0x3ff0000000000000, 0, "1e0"),
+    (0x4024000000000000, 0, "1e1"),
+    (0x408f400000000000, 2, "1.00e3"),
+    (0x4480f0cf064dd592, 17, "1.00000000000000000e22"),
+    (0x44b52d02c7e14af6, 0, "1e23"),
+    (0x44b52d02c7e14af6, 15, "9.999999999999999e22"),
+    (0x44b52d02c7e14af6, 17, "9.99999999999999916e22"),
+    (0x3ee4f8b588e368f1, 3, "1.000e-5"),
+    (0x3ee4f8b588e368f1, 20, "1.00000000000000008180e-5"),
+    (0x7e37e43c8800759c, 1, "1.0e300"),
+    (0x1a56e1fc2f8f359, 16, "1.0000000000000000e-300"),
+    // Paxson and Kahan, "A program for testing IEEE decimal-binary conversion", tables 3 and 4: digits
+    // that go on nearly as a half, below it and above.
+    (0x2dde3cbc9907fdc8, 0, "9e-88"),
+    (0xfb27b2e4f210075, 1, "4.6e-233"),
+    (0x5206c309024bab4b, 2, "1.41e87"),
+    (0x47bdf4170f0fdecc, 3, "3.981e37"),
+    (0x49670105df3d47cb, 4, "4.1040e45"),
+    (0x709d657059dc79aa, 5, "2.92084e234"),
+    (0x26b31e0cf0b3e774, 6, "2.891946e-122"),
+    (0x12805c19e680456, 7, "4.3787718e-303"),
+    (0x5abc569e968e0944, 8, "1.22770163e129"),
+    (0x5ac540f6f0ea86f3, 9, "1.841552452e129"),
+    (0x4903abde2775e9b5, 10, "5.4835744350e43"),
+    (0x6f99ab8261990292, 11, "3.89190181146e229"),
+    (0x6f89ab8261990292, 12, "1.945950905732e229"),
+    (0x4a8eebabe0957af3, 13, "1.4460958381605e51"),
+    (0x4afc6c26f899dd1, 14, "4.17367747458531e-286"),
+    (0x170a80a6e566428c, 15, "1.107950772878888e-197"),
+    (0x2b659a2783ce70ab, 16, "1.2345501366327440e-99"),
+    (0x704dca94e3990085, 17, "9.25031711960365024e232"),
+    (0xf7ab223efcee35a, 18, "4.198047150284889840e-234"),
+    (0x2dadd54c40a2f25f, 19, "1.1716315319786511046e-88"),
+    (0x4fd7ec0ba61194cf, 20, "4.32810072844612493629e76"),
+    (0x25acbf21a5f9247a, 21, "3.317710118160031081518e-127"),
+    (0x7eb754e31cd072da, 0, "3e302"),
+    (0x64a7d93193f78fc6, 1, "7.6e176"),
+    (0x6497d93193f78fc6, 2, "3.78e176"),
+    (0x762d2df246ecd2d, 3, "4.350e-273"),
+    (0x3a32405b773fbdf3, 4, "2.3037e-28"),
+    (0x59e7e1e0f1c7a4ac, 5, "1.26301e125"),
+    (0x38a2fcbc91078fef, 6, "7.142211e-36"),
+    (0xdedbbac6f83a821, 7, "1.3934574e-241"),
+    (0x127ff5a70d3d2fef, 8, "1.41463449e-219"),
+    (0x2b4fc575867314ee, 9, "4.539277920e-100"),
+    (0x2b3fc575867314ee, 10, "2.2696389598e-100"),
+    (0x2b2fc575867314ee, 11, "1.13481947988e-100"),
+    (0x33a8bf7e7fa6f02a, 12, "7.700366561890e-60"),
+    (0x3398bf7e7fa6f02a, 13, "3.8501832809448e-60"),
+    (0x3388bf7e7fa6f02a, 14, "1.92509164047238e-60"),
+    (0x657a999ddec72aca, 15, "6.898586531774201e180"),
+    (0x4d73de005bd620df, 16, "1.3076622631878654e65"),
+    (0x6ccf92bacb3cb40c, 17, "1.36052020756121240e216"),
+    (0x6e58d92d2bcc7a81, 18, "3.592810217475959676e223"),
+    (0x67ff41596ae0562f, 19, "8.9125197712484551899e192"),
+    (0x543a28e81a50d339, 20, "5.58769757362301140950e97"),
+    (0x273e5fb8fc355526, 21, "1.176257830728540379990e-119"),
+    // The ends of the format.
+    (0x7fefffffffffffff, 0, "2e308"),
+    (0x7fefffffffffffff, 16, "1.7976931348623157e308"),
+    (0x7fefffffffffffff, 30, "1.797693134862315708145274237317e308"),
+    (0x1, 0, "5e-324"),
+    (0x1, 1, "4.9e-324"),
+    (0x1, 30, "4.940656458412465441765687928682e-324"),
+    (0x10000000000000, 16, "2.2250738585072014e-308"),
+    (0xfffffffffffff, 2, "2.23e-308"),
+    (0x8000000000000000, 2, "-0.00e0"),
+    (0x0, 0, "0e0"),
+];
+
+fn written(cases: &[(u64, usize, Str)]) with Alloc, Panic {
+    let s = String::new();
+    for &(bits, digits, want) in cases {
+        let x = f64::from_bits(bits);
+        s.clear();
+        // `{x:.Ne}`, the `N` known at run time.
+        s.push_fmt(&float_fmt(&x, ' ', 5 << 8 | 32, 0, digits));
+        if s.as_bytes() != want.as_bytes() {
+            assert_eq((bits, digits, s.as_bytes()), (bits, digits, want.as_bytes()))
+        }
+    }
+}
+
+#[test]
+fn the_first_cases() with Alloc, Panic {
+    written(&CASES[..40])
+}
+
+#[test]
+fn the_middle_cases() with Alloc, Panic {
+    written(&CASES[40..60])
+}
+
+#[test]
+fn the_later_cases() with Alloc, Panic {
+    written(&CASES[60..80])
+}
+
+#[test]
+fn the_last_cases() with Alloc, Panic {
+    written(&CASES[80..])
+}
+
+fn main() with Stdout {
+    println(f"{9.5:.1e} {-1052445.375:.5E} {9.5f32:.1e} {0.95f32:.0e} {9.5:>10.1e}|{9.5:010.1e}")
+}
+
+//> 9.5e0 -1.05245E6 9.5e0 9e-1      9.5e0|000009.5e0
+//> outcome: value ()
+//> trace:

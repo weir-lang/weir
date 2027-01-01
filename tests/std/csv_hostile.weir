@@ -1,0 +1,430 @@
+// `CsvReader` on input in pieces, on every short text of the bytes it treats apart (against a plain
+// reader a byte at a time), at its limits, from a source that fails and with an `Alloc` that refuses
+// it at each turn.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::codec::{Decode, DeriveDecode};
+use std::csv::{CsvError, CsvReadOptions, CsvReader};
+use std::error::{ErrorKind};
+use std::io::{read_slice};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_eq};
+
+// Appends the records `r` has left, a `|` before each field and a `;` after each record, and where a
+// fault is a `!`.
+fn drain(r: &mut CsvReader, out: &mut Buf<u8>, from: fn(&mut [u8]) -> Result<usize, ErrorKind>) with
+    Alloc,
+{
+    loop {
+        match r.next(from) {
+            Ok(Some(rec)) => {
+                out.reserve(64);
+                for x in rec.iter() {
+                    out.push(b'|');
+                    out.extend_from_slice(x)
+                };
+                out.push(b';')
+            },
+            Ok(None) => return,
+            Err(_) => {
+                out.push(b'!');
+                return
+            },
+        }
+    }
+}
+
+// `text` read `k` bytes at a time.
+fn by(text: &[u8], k: usize, options: CsvReadOptions) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let at = 0usize;
+    let r = CsvReader::with_options(b',', options);
+    drain(
+        &mut r,
+        &mut out,
+        |b| read_slice(text, &mut at, if k < b.len() { &mut b[..k] } else { b }),
+    );
+    out
+}
+
+const TEXT: &[u8] = b"\xef\xbb\xbfid,\"na\"\"me\"\r\n1,\"x\r\n\"\"y\"\"\"\n\r\n\"\",\r2,\"\"\n\n3,abcdefghij";
+
+#[test]
+fn in_pieces() with Alloc, Panic {
+    let whole = by(TEXT, usize::MAX, CsvReadOptions {});
+    assert_eq(&whole[..], b"|id|na\"me;|1|x\r\n\"y\";||;|2|;|3|abcdefghij;");
+    for k in 1..20usize { assert_eq(&by(TEXT, k, CsvReadOptions {})[..], &whole[..]) }
+}
+
+// What a byte is to the plain reader.
+enum At: copy {
+    Start,
+    Text,
+    Quoted,
+    Closed,
+}
+
+// The records of `text` as `drain` writes them, by the rules of the module's documentation: a byte at
+// a time, with no buffer, no block and no field kept.
+fn plain(text: &[u8], options: CsvReadOptions) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let done = 0usize;
+    let state = Start;
+    // Whether the line has anything on it.
+    let some = false;
+    for &c in text {
+        match state {
+            Start | Text => match c {
+                b',' => {
+                    if !some { out.push(b'|') };
+                    out.push(b'|');
+                    some = true;
+                    state = Start
+                },
+                b'\n' | b'\r' => {
+                    if some {
+                        out.push(b';');
+                        done = out.len()
+                    };
+                    some = false;
+                    state = Start
+                },
+                b'"' if state is Start => {
+                    if !some { out.push(b'|') };
+                    some = true;
+                    state = Quoted
+                },
+                b'"' if !options.bare_quotes => {
+                    out.truncate(done);
+                    out.push(b'!');
+                    return out
+                },
+                _ => {
+                    if !some { out.push(b'|') };
+                    out.push(c);
+                    some = true;
+                    state = Text
+                },
+            },
+            Quoted => if c == b'"' { state = Closed } else { out.push(c) },
+            Closed => match c {
+                b'"' => {
+                    out.push(c);
+                    state = Quoted
+                },
+                b',' => {
+                    out.push(b'|');
+                    state = Start
+                },
+                b'\n' | b'\r' => {
+                    out.push(b';');
+                    done = out.len();
+                    some = false;
+                    state = Start
+                },
+                _ => {
+                    out.truncate(done);
+                    out.push(b'!');
+                    return out
+                },
+            },
+        }
+    }
+    if state is Quoted {
+        out.truncate(done);
+        out.push(b'!')
+    } else if some {
+        out.push(b';')
+    };
+    out
+}
+
+// Every text of up to `n` bytes that starts with `first`, of the five kinds of byte there are.
+fn all(first: u8, n: u32) with Alloc, Panic {
+    let kinds = b"a,\"\n\r";
+    let count = 1usize;
+    for len in 0..n {
+        for i in 0..count {
+            let text: Buf<u8> = Buf::new();
+            text.push(first);
+            let rest = i;
+            for _ in 0..len {
+                text.push(kinds[rest % 5]);
+                rest /= 5
+            };
+            for bare_quotes in [false, true] {
+                let o = CsvReadOptions { ragged: true, bare_quotes };
+                let want = plain(&text, o);
+                assert_eq(by(&text, usize::MAX, o), want)
+            }
+        };
+        count *= 5
+    }
+}
+
+#[test]
+fn short_texts_from_a_letter() with Alloc, Panic {
+    all(b'a', 3)
+}
+
+#[test]
+fn short_texts_from_a_comma() with Alloc, Panic {
+    all(b',', 3)
+}
+
+#[test]
+fn short_texts_from_a_quote() with Alloc, Panic {
+    all(b'"', 3)
+}
+
+#[test]
+fn short_texts_from_a_return() with Alloc, Panic {
+    all(b'\r', 3)
+}
+
+// Bytes changed within reach of a block's edge.
+#[test]
+fn a_byte_changed() with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    text.extend_from_slice(
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,\"b\"\"b,\r\n\n\"\"\",c\r\nd,\"\",e",
+    );
+    let o = CsvReadOptions { ragged: true };
+    for i in 56..text.len() {
+        let was = text[i];
+        for c in b"x,\"\n" {
+            text[i] = *c;
+            assert_eq(by(&text, usize::MAX, o), plain(&text, o))
+        };
+        text[i] = was
+    }
+}
+
+// The error that ends a text read with records of up to `max` bytes, or how many it had.
+fn within(text: &[u8], max: usize) -> Result<usize, CsvError> with Alloc {
+    let at = 0usize;
+    let r = CsvReader::with_options(b',', CsvReadOptions { max_record: max });
+    let n = 0usize;
+    while r.next(|b| read_slice(text, &mut at, b))?.is_some() { n +%= 1 }
+    Ok(n)
+}
+
+#[test]
+fn the_longest_record() with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    for n in [1usize, 2, 9, 70, 5000] {
+        text.clear();
+        text.extend_from_slice(b"\n");
+        for _ in 0..2 {
+            text.resize(text.len() + n - 1, b'x');
+            text.push(b'\n')
+        };
+        let records = if n == 1 { 0 } else { 2usize };
+        assert_eq(within(&text, n), Ok(records));
+        if n == 1 { continue };
+        match within(&text, n - 1) {
+            Err(Malformed(e)) => assert_eq((e.at, e.line, e.column), (1usize, 2usize, 1usize)),
+            _ => assert(false, "a record past the limit"),
+        };
+        // With no line end it is as long as its bytes.
+        text.pop();
+        assert_eq(within(&text, n), Ok(records))
+    };
+    // A quote never closed is named, not the record it swallows.
+    text.clear();
+    text.extend_from_slice(b"a\nb,\"");
+    text.resize(300, b'x');
+    match within(&text, 200) {
+        Err(Malformed(e)) => assert_eq((e.at, e.line, e.column), (4usize, 2usize, 3usize)),
+        _ => assert(false, "a quote never closed"),
+    };
+    assert_eq(within(b"", 0), Ok(0));
+    assert(within(b"a", 0).is_err(), "a record of one byte")
+}
+
+// Every call after a fault answers it, and none after the end reads.
+#[test]
+fn a_fault_stays() with Alloc, Panic {
+    let at = 0usize;
+    let r = CsvReader::new(b',');
+    let from = |b: &mut [u8]| read_slice(b"a\n\"b\nc\n", &mut at, b);
+    assert(r.next(from).is_ok(), "the first record");
+    for _ in 0..2 {
+        match r.next(from) {
+            Err(Malformed(e)) => assert_eq((e.at, e.line, e.column), (2usize, 2usize, 1usize)),
+            _ => assert(false, "a quote never closed"),
+        }
+    };
+    let reads = 0;
+    let r = CsvReader::new(b',');
+    for _ in 0..3 {
+        let end = r.next(|_| {
+            reads += 1;
+            Ok(0)
+        });
+        assert(end is Ok(None), "no record")
+    };
+    assert_eq(reads, 1)
+}
+
+#[test]
+fn a_source_that_fails() with Alloc, Panic {
+    let want = by(TEXT, usize::MAX, CsvReadOptions {});
+    // Each read brings seven bytes, and between two of them one is interrupted and one times out.
+    let out: Buf<u8> = Buf::new();
+    let (at, turn, timeouts) = (0usize, 0, 0);
+    let r = CsvReader::new(b',');
+    loop {
+        let got = r.next(|b| {
+            turn += 1;
+            match turn % 3 {
+                0 => Err(Interrupted),
+                1 => Err(TimedOut),
+                _ => read_slice(TEXT, &mut at, &mut b[..7]),
+            }
+        });
+        match got {
+            Ok(Some(rec)) => {
+                for x in rec.iter() {
+                    out.push(b'|');
+                    out.extend_from_slice(x)
+                };
+                out.push(b';')
+            },
+            Ok(None) => break,
+            Err(e) => {
+                assert_eq(e, Unread(TimedOut));
+                timeouts += 1
+            },
+        }
+    };
+    assert_eq(out, want);
+    assert(5 < timeouts, "it timed out in the middle");
+    // A count past the view is the device's fault.
+    let r = CsvReader::new(b',');
+    assert(r.next(|b| Ok(b.len() + 1)) is Err(Unread(InputOutputError)), "more than the view")
+}
+
+// A reader refused at its `k`th allocation goes on with none: nothing is lost and nothing twice.
+#[test]
+fn an_alloc_that_refuses() with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    for i in 0..3 {
+        append_fmt(&mut text, f"{i},");
+        text.extend_from_slice(
+            b"\"\n\"\"\n\",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n",
+        )
+    };
+    let want = by(&text, usize::MAX, CsvReadOptions {});
+    let k = 0usize;
+    loop {
+        let out: Buf<u8> = Buf::with_capacity(4096);
+        let at = 0usize;
+        let from = |b: &mut [u8]| read_slice(
+            &text,
+            &mut at,
+            if 50 < b.len() { &mut b[..50] } else { b },
+        );
+        let r = CsvReader::new(b',');
+        let done = with FailAfter(k) { Some(drain(&mut r, &mut out, from)) };
+        if done.is_none() { drain(&mut r, &mut out, from) };
+        assert_eq(&out[..], &want[..]);
+        if done.is_some() { break };
+        k += 1
+    };
+    assert(3 < k, "it allocates")
+}
+
+struct Pair {
+    name: String,
+    n: u8,
+}
+
+impl Decode for Pair = DeriveDecode;
+
+fn pairs(r: &mut CsvReader, out: &mut Buf<u8>, from: fn(&mut [u8]) -> Result<usize, ErrorKind>) with
+    Alloc,
+{
+    while let Ok(Some(p)) = r.decode::<Pair>(from) {
+        out.reserve(8);
+        out.push(p.n);
+        out.extend_from_slice(p.name.as_bytes())
+    }
+}
+
+#[test]
+fn a_row_refused_is_decoded_again() with Alloc, Panic {
+    let k = 0usize;
+    loop {
+        let out: Buf<u8> = Buf::with_capacity(64);
+        let at = 0usize;
+        let from = |b: &mut [u8]| read_slice(b"n,name\n1,ab\n2,cd\n3,ef\n", &mut at, b);
+        let r = CsvReader::new(b',');
+        let done = with FailAfter(k) { Some(pairs(&mut r, &mut out, from)) };
+        if done.is_none() { pairs(&mut r, &mut out, from) };
+        assert_eq(&out[..], b"\x01ab\x02cd\x03ef");
+        if done.is_some() { break };
+        k += 1
+    };
+    assert(5 < k, "it allocates")
+}
+
+// Refused at any turn, and retried: the header still says how many fields a row has.
+#[test]
+fn a_header_refused_keeps_its_width() with Alloc, Panic {
+    let k = 0usize;
+    loop {
+        let at = 0usize;
+        let from = |b: &mut [u8]| read_slice(b"n,name\n1\n2,b\n3,c\n", &mut at, b);
+        let r = CsvReader::new(b',');
+        let first = with FailAfter(k) { Some(r.decode::<Pair>(from).is_err()) };
+        if first.is_none() { assert(r.decode::<Pair>(from).is_err(), "a short row") };
+        for n in 2..4u8 {
+            match r.decode::<Pair>(from) {
+                Ok(Some(p)) => assert_eq(p.n, n),
+                _ => assert(false, "a row"),
+            }
+        };
+        if first.is_some() { break };
+        k += 1
+    };
+    assert(5 < k, "it allocates")
+}
+
+#[test]
+fn a_small_limit_reads_as_much() with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    for _ in 0..1000 { text.extend_from_slice(b"abcdefghi\n") };
+    let (at, reads, records) = (0usize, 0, 0);
+    let r = CsvReader::with_options(b',', CsvReadOptions { max_record: 10 });
+    while let Ok(Some(_)) = r.next(|b| {
+        reads += 1;
+        read_slice(&text, &mut at, b)
+    }) { records += 1 };
+    assert_eq(records, 1000);
+    assert(reads < 5, "4 KiB, then more, then the end")
+}
+
+// Lines that end in `\r`, between quotes and out of them, `\r\n` one of them, across reads.
+#[test]
+fn lines_of_each_kind() with Alloc, Panic {
+    let text = b"\"a\rb\r\nc\n\r\",d\r\"\r\r\n\n\",\"e\n\r\"\r\nf,g";
+    for k in [1usize, 2, 3, 100] {
+        let at = 0usize;
+        let r = CsvReader::new(b',');
+        let from = |b: &mut [u8]| read_slice(
+            text,
+            &mut at,
+            if k < b.len() { &mut b[..k] } else { b },
+        );
+        for want in [((1usize, 2usize), (5usize, 3usize)), ((6, 2), (9, 4)), ((12, 1), (12, 3))] {
+            let rec = r.next(from).expect("a record").expect("a record");
+            assert_eq((rec.place(0), rec.place(1)), want)
+        }
+    }
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

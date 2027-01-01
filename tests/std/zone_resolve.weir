@@ -1,0 +1,177 @@
+// `TimeZone::resolve`: the hour read twice and the hour skipped, to the nanosecond at their edges; a
+// whole day skipped (Samoa, 2011-12-30) and one lived twice (Kwajalein, 1969-09-30); changes closer
+// together than their sizes, against a plain search of every moment; and the ends of `Timestamp`.
+use std::buf::{Buf};
+use std::calendar::{Date, Offset, Time, Timestamp};
+use std::test::{assert, assert_eq, assert_ok};
+use std::time::{Duration};
+use std::wire::{put_i32_be, put_i64_be, put_u32_be};
+use std::zone::{Resolved, TimeZone};
+
+fn at(t: Str) -> Timestamp with Panic {
+    Timestamp::parse_rfc3339(t.as_bytes()).expect("a moment")
+}
+
+// When the clocks of `zone` show what `t`'s UTC text says.
+fn showing(zone: &TimeZone, t: Timestamp) -> Resolved {
+    let dt = t.to_date_time();
+    zone.resolve(dt.date(), dt.time())
+}
+
+fn shows(zone: &TimeZone, t: Str) -> Resolved with Panic {
+    showing(zone, at(t))
+}
+
+// A file of these changes, `(second, offset)`, on a clock of UTC, with no rule after them.
+fn file(changes: &[(Int, i32)]) -> TimeZone with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    let n = changes.len().wrap::<u32>();
+    for wide in [false, true] {
+        b.extend_from_slice(b"TZif2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        for k in [0, 0, 0, if wide { n } else { 0 }, if wide { n + 1 } else { 1 }, 4] {
+            put_u32_be(&mut b, k)
+        };
+        if wide {
+            for (t, _) in changes { put_i64_be(&mut b, i64::from(*t)) };
+            for i in 0..n { b.push((i + 1).wrap::<u8>()) }
+        };
+        b.extend_from_slice(b"\0\0\0\0\0\0");
+        if wide {
+            for (_, offset) in changes {
+                put_i32_be(&mut b, *offset);
+                b.extend_from_slice(b"\0\0")
+            }
+        };
+        b.extend_from_slice(b"AAA\0")
+    };
+    b.extend_from_slice(b"\n\n");
+    assert_ok(TimeZone::from_tzif(&b))
+}
+
+fn main() with Alloc, Panic {
+    let zone = assert_ok(TimeZone::from_posix(b"EST5EDT,M3.2.0,M11.1.0"));
+    // 02:00 to 03:00 is skipped, its first nanosecond with it and its end not.
+    let change = at("2026-03-08T07:00:00Z");
+    assert_eq(
+        shows(&zone, "2026-03-08T01:59:59.999999999Z"),
+        Once(at("2026-03-08T06:59:59.999999999Z")),
+    );
+    let first = shows(&zone, "2026-03-08T02:00:00Z");
+    assert_eq(first, Skipped { earlier: at("2026-03-08T06:00:00Z"), later: change, change });
+    assert_eq(first.compatible(), change);
+    let last = shows(&zone, "2026-03-08T02:59:59.999999999Z");
+    let earlier = at("2026-03-08T06:59:59.999999999Z");
+    let later = at("2026-03-08T07:59:59.999999999Z");
+    assert_eq(last, Skipped { earlier, later, change });
+    assert_eq(last.compatible(), later);
+    assert_eq(shows(&zone, "2026-03-08T03:00:00Z"), Once(change));
+    // 01:00 to 02:00 is read twice.
+    assert_eq(
+        shows(&zone, "2026-11-01T00:59:59.999999999Z"),
+        Once(at("2026-11-01T04:59:59.999999999Z")),
+    );
+    let twice = shows(&zone, "2026-11-01T01:00:00Z");
+    assert_eq(twice, Twice {
+        earlier: at("2026-11-01T05:00:00Z"),
+        later: at("2026-11-01T06:00:00Z"),
+    });
+    assert_eq(twice.compatible(), at("2026-11-01T05:00:00Z"));
+    let twice = shows(&zone, "2026-11-01T01:59:59.999999999Z");
+    let earlier = at("2026-11-01T05:59:59.999999999Z");
+    assert_eq(twice, Twice { earlier, later: at("2026-11-01T06:59:59.999999999Z") });
+    assert_eq(shows(&zone, "2026-11-01T02:00:00Z"), Once(at("2026-11-01T07:00:00Z")));
+    // A clock that never changes.
+    let zone = TimeZone::fixed(Offset::from_secs(-12600).expect("in range"));
+    assert_eq(shows(&zone, "2026-03-08T02:00:00Z"), Once(at("2026-03-08T05:30:00Z")))
+}
+
+// From -10:00 to +14:00 at midnight, and from +11:00 back to -12:00 at another.
+#[test]
+fn across_the_date_line() with Alloc, Panic {
+    let change = at("2011-12-30T10:00:00Z");
+    let samoa = file(&[(0, -36000), (change.as_secs(), 50400)]);
+    assert_eq(shows(&samoa, "2011-12-29T23:59:59Z"), Once(at("2011-12-30T09:59:59Z")));
+    let noon = shows(&samoa, "2011-12-30T12:00:00Z");
+    assert_eq(noon, Skipped {
+        earlier: at("2011-12-29T22:00:00Z"),
+        later: at("2011-12-30T22:00:00Z"),
+        change,
+    });
+    assert_eq(shows(&samoa, "2011-12-31T00:00:00Z"), Once(change));
+    let kwajalein = file(&[(-1000000000, 39600), (at("1969-09-30T13:00:00Z").as_secs(), -43200)]);
+    let noon = shows(&kwajalein, "1969-09-30T12:00:00Z");
+    assert_eq(noon, Twice {
+        earlier: at("1969-09-30T01:00:00Z"),
+        later: at("1969-10-01T00:00:00Z"),
+    })
+}
+
+// Six changes within two minutes, each reading against a search of all moments.
+#[test]
+fn changes_closer_than_their_size() with Alloc, Panic {
+    let zone = file(&[(100, 40), (130, -20), (135, 60), (160, 0), (161, -50), (200, 10)]);
+    let second = |n: Int| Timestamp::from_secs(n).expect("in range");
+    let shown: Buf<Int> = Buf::new();
+    for n in 0..300 { shown.push(n + zone.at(second(n)).offset().as_secs()) };
+    for l in 85..=215 {
+        let first: Int = -1;
+        let last: Int = -1;
+        for n in l - 70..=l + 70 {
+            if shown[n.wrap::<usize>()] == l {
+                if first < 0 { first = n };
+                last = n
+            }
+        };
+        match showing(&zone, second(l)) {
+            Once(t) => assert(t.as_secs() == first && first == last, "once"),
+            Twice { earlier, later } => {
+                assert(
+                    earlier.as_secs() == first && later.as_secs() == last && first < last,
+                    "twice",
+                )
+            },
+            Skipped { earlier, later, change } => {
+                assert(first == -1, "skipped");
+                assert(earlier < change && change <= later, "about the change");
+                let n = change.as_secs().wrap::<usize>();
+                assert(shown[n - 1] < l && l < shown[n], "the change that skips it")
+            },
+        }
+    }
+}
+
+// At the ends of the range the clock stops there, and nothing wraps.
+#[test]
+fn the_ends_of_time() with Alloc, Panic {
+    for rule in [
+        b"AAA-24:59:59BBB,J1/0,J100/167:59:59",
+        b"AAA24:59:59BBB24,J1/0,J365/167",
+        b"EST5EDT,M3.2.0,M11.1.0",
+    ] {
+        let zone = assert_ok(TimeZone::from_posix(rule));
+        for t in [Timestamp::MIN, Timestamp::MAX] {
+            let shown = zone.at(t);
+            assert_eq(shown.timestamp(), t);
+            let near = |d: Duration| if t == Timestamp::MIN {
+                t.saturating_add(d)
+            } else {
+                t.saturating_sub(d)
+            };
+            let u = zone.resolve(shown.date(), shown.time()).compatible();
+            assert(Timestamp::MIN <= u && u <= Timestamp::MAX, "in range");
+            // Four days in, all is as anywhere.
+            let t = near(Duration::from_hours(96));
+            let there = zone.at(t);
+            assert_eq(zone.resolve(there.date(), there.time()), Once(t))
+        };
+        assert(
+            zone.resolve(Date::MIN, Time::MIDNIGHT).compatible() <= Timestamp::from_secs(
+                -9223372036854620000,
+            ).expect("in range"),
+            "near the start",
+        )
+    }
+}
+
+//> outcome: value ()
+//> trace:

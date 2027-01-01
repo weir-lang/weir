@@ -1,17 +1,44 @@
-//! Randomness as an effect: code draws random numbers only through a `Random` capability, and
-//! fault points only through `Draw`, so its caller decides where the answers come from. The root
-//! supplies no `Random`: [`OsRandom`] draws the operating system's entropy through the root's
-//! `Sys`, [`Xoshiro`] is a fast seeded generator for code outside simulation,
-//! [`std::sim::SimRandom`] is the simulation's seeded generator, and [`Calm`] answers every
-//! `Draw` the common way.
+//! Random numbers: in a range, shuffled, chosen, from a seed or from the system. [`range`] and
+//! [`below`] answer an integer, [`next_f64`] a float below 1, [`choose`] an element, [`shuffle`]
+//! mixes a buffer. The one who installs the handler says where they come from: [`XoshiroRandom`]
+//! with a seed is fast and repeats, [`OsRandom`] is the system's, for a key or a token that nobody
+//! may guess.
+//!
+//! A function that draws says `Random` in its row. Here a seed, for a run that repeats; `with
+//! OsRandom([0u8; 256], 0);` instead, and `Sys` in `main`'s row, for numbers nobody can foresee:
+//!
+//! ```weir
+//! use std::rand::{Random, Xoshiro, XoshiroRandom, choose, range_inclusive, shuffle_slice};
+//! use std::string::{println};
+//!
+//! fn throw(dice: Int) -> Int with Panic, Random {
+//!     let sum = 0;
+//!     for _ in 0..dice { sum += range_inclusive(1, 6).expect("not empty") };
+//!     sum
+//! }
+//!
+//! fn main() with Panic, Stdout {
+//!     with XoshiroRandom(Xoshiro::seed(42));
+//!     let cards = ["ace", "king", "queen", "jack"];
+//!     shuffle_slice(&mut cards);
+//!     println(f"{throw(2)} {throw(2)} {cards[0]} {choose(&cards).copied()}")
+//! }
+//!
+//! //> 12 6 ace Some(ace)
+//! //> outcome: value ()
+//! //> trace:
+//! ```
 //!
 //! Over any `Random` in the row: [`next_u64`] (64 bits), [`below`] (`0..n` with no modulo bias),
 //! [`range`] (`lo..hi` of any integer type, through [`Uniform`]), [`next_f64`] (`[0, 1)`),
-//! [`chance`] and [`coin`], [`fill`] (bytes), [`shuffle`] and [`shuffle_slice`] (Fisher-Yates)
-//! and [`choose`] (an element's borrow). Rust's std ships no generator at all, and the `rand`
-//! crate's API has broken on most of its major versions; this surface is small, and each
-//! function's draws (how many `next()`s it spends, and how) are part of its contract, so a
-//! seed's sequence stays the same from release to release.
+//! [`chance`] and [`coin`], [`fill`] (bytes), [`shuffle`] and [`shuffle_slice`] (Fisher-Yates) and
+//! [`choose`] (an element's borrow). Each function's draws (how many `next()`s it spends, and how)
+//! are part of its contract, so a seed's sequence stays the same from release to release.
+//!
+//! The root supplies no `Random`. [`Xoshiro`] is the generator by itself, for code that holds one;
+//! [`std::sim::SimRandom`] is the simulation's. [`Draw`] is another effect, by which a simulated
+//! world draws its faults, and [`Calm`] answers every `Draw` the common way; tests over random
+//! inputs are [`std::prop`]'s.
 // Decisions 10517–10519.
 use buf::{Buf};
 use debug::{Debug};
@@ -21,8 +48,8 @@ use device::{op_getrandom, sys_run};
 /// A stream of random numbers; [`OsRandom`] draws them from the OS, [`Xoshiro`] and
 /// [`std::sim::SimRandom`] deterministically from a seed.
 pub effect Random {
-    /// The next number of the sequence, at least 0: 63 uniform bits from [`OsRandom`] and
-    /// [`XoshiroRandom`], 31 from [`std::sim::SimRandom`]. The functions below draw through
+    /// The next number of the sequence, at least 0: 63 uniform bits from [`OsRandom`],
+    /// [`XoshiroRandom`] and [`std::sim::SimRandom`]. The functions below draw through
     /// [`next_u64`], which serves any generator whose answers are uniform in their low 31 bits.
     fn next() -> Int;
 }
@@ -30,9 +57,9 @@ pub effect Random {
 /// 64 uniform bits from three draws `a`, `b`, `c`: MurmurHash3's `fmix64` of `(a << 33) ^ (b <<
 /// 11) ^ c` [from Appleby's MurmurHash3, public domain]. Every bit of the word is some draw's
 /// bit 0 to 30, so it is uniform where each draw is uniform in its low 31 bits (a 63-bit
-/// generator and the 31-bit [`std::sim::SimRandom`] alike), and the bijective finalizer spreads
-/// the high bits of each draw over all 64, so an LCG's weak low bits do not show in the low
-/// bits of the result. Three draws, always, whatever they answer.
+/// generator and a 31-bit one of yours alike), and the bijective finalizer spreads the high bits
+/// of each draw over all 64, so an LCG's weak low bits do not show in the low bits of the result.
+/// Three draws, always, whatever they answer.
 pub fn next_u64() -> u64 with Random {
     let a = Random.next().wrap::<u64>();
     let b = Random.next().wrap::<u64>();
@@ -264,7 +291,7 @@ fn upto(i: usize) -> usize with Random {
 }
 
 /// A borrow of a uniformly chosen element of `s`, or `None` when it is empty. One call of
-/// [`below`]; `index` is the index form.
+/// [`below`]; `index` is the index form. Python's `random.choice`.
 pub fn choose<T>(s: &[T]) -> Option<&T> with Random {
     let i = index(s.len())?;
     if i < s.len() { Some(&s[i]) } else { None }

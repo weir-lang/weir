@@ -1,0 +1,222 @@
+//! The commands of a key whatever it holds: whether it is there, when it goes, and the walks over
+//! them all.
+use std::buf::{Buf};
+use std::bytes::{put_uint};
+use args::{int, is};
+use db::{Db, Entry, Expiry, NEVER, NO_KEY, Refusal, SYNTAX, Say};
+use glob::{matches};
+use resp::{Reply, Request};
+use strings::{TimeUnit, keep_until};
+
+/// `DEL` and `UNLINK`.
+pub fn del(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic {
+    let n = 0;
+    for i in 1..r.len() { if db.remove(r.arg(i)) { n += 1 } };
+    out.int(n)
+}
+
+/// `EXISTS`: a key named twice counts twice.
+pub fn exists(db: &Db, r: Request, out: &mut Reply) with Alloc {
+    out.count((1..r.len()).iter().filter(|i| db.has(r.arg(*i))).count())
+}
+
+pub fn kind(db: &Db, r: Request, out: &mut Reply) with Alloc {
+    out.simple(match db.entry(r.arg(1)) {
+        Some(e) => e.value.kind(),
+        None => "none",
+    })
+}
+
+/// `EXPIRE`, `PEXPIRE`, `EXPIREAT` and `PEXPIREAT`: `key time [NX | XX | GT | LT]`.
+pub fn expire(db: &mut Db, r: Request, out: &mut Reply, unit: TimeUnit) with
+    Alloc,
+    Panic,
+    Throw<Refusal>,
+{
+    let n = int(r, 2);
+    let (fresh, there, later, sooner) = (false, false, false, false);
+    for i in 3..r.len() {
+        if is(r, i, "NX") {
+            fresh = true
+        } else if is(r, i, "XX") {
+            there = true
+        } else if is(r, i, "GT") {
+            later = true
+        } else if is(r, i, "LT") {
+            sooner = true
+        } else {
+            throw(Say("ERR Unsupported option"))
+        }
+    };
+    if fresh && (there || later || sooner) {
+        throw(Say("ERR NX and XX, GT or LT options at the same time are not compatible"))
+    };
+    if later && sooner { throw(Say("ERR GT and LT options at the same time are not compatible")) };
+    let until = unit.moment(n, db.now) ?? throw(
+        Expiry(match unit {
+            Seconds => "expire",
+            Millis => "pexpire",
+            AtSeconds => "expireat",
+            AtMillis => "pexpireat",
+        }),
+    );
+    let had = match db.entry(r.arg(1)) {
+        Some(e) => e.until,
+        None => return out.flag(false),
+    };
+    // A key that stays is one that goes later than any.
+    let no = (fresh && had != NEVER)
+        || (there && had == NEVER)
+        || (later && until <= had)
+        || (sooner && had <= until);
+    out.flag(!no && keep_until(db, r.arg(1), until))
+}
+
+/// `TTL`, `PTTL`, `EXPIRETIME` and `PEXPIRETIME`: -2 with no such key, -1 for one that stays.
+pub fn ttl(db: &Db, r: Request, out: &mut Reply, unit: TimeUnit) with Alloc, Panic {
+    let until = match db.entry(r.arg(1)) {
+        None => return out.int(-2),
+        Some(e) if e.until == NEVER => return out.int(-1),
+        Some(e) => e.until,
+    };
+    let left = until - db.now;
+    out.int(match unit {
+        // To the nearest.
+        Seconds => left / 1000 + (if 500 <= left % 1000 { 1 } else { 0 }),
+        Millis => left,
+        AtSeconds => until / 1000,
+        AtMillis => until,
+    })
+}
+
+pub fn persist(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic {
+    let timed = match db.entry(r.arg(1)) {
+        Some(e) => e.until != NEVER,
+        None => false,
+    };
+    if timed {
+        keep_until(db, r.arg(1), NEVER);
+    };
+    out.flag(timed)
+}
+
+/// `RENAME` and `RENAMENX`: the key takes its deadline with it.
+pub fn rename(db: &mut Db, r: Request, out: &mut Reply, fresh: Bool) with Alloc, Throw<Refusal> {
+    let (from, to) = (r.arg(1), r.arg(2));
+    if !db.has(from) { throw(NO_KEY) };
+    if fresh && db.has(to) { return out.flag(false) };
+    if from != to && let Some(Entry { value, until }) = db.take(from) { db.put(to, value, until) };
+    if fresh { out.flag(true) } else { out.ok() }
+}
+
+pub fn keys(db: &Db, r: Request, out: &mut Reply) with Alloc {
+    let pattern = r.arg(1);
+    let found: Buf<&[u8]> = Buf::new();
+    for i in 0..db.len() {
+        let Some((key, _)) = db.live_at(i) else { continue };
+        if matches(pattern, key.bytes()) { found.push(key.bytes()) }
+    };
+    out.bulks(&found)
+}
+
+pub fn randomkey(db: &mut Db, out: &mut Reply) with Alloc {
+    // Where many have had their time and are not yet removed, one of them comes up now and then.
+    for _ in 0..100 {
+        let i = db.random.range(0, db.len()) ?? return out.nil();
+        if let Some((key, _)) = db.live_at(i) { return out.bulk(key.bytes()) }
+    };
+    out.nil()
+}
+
+/// `FLUSHALL` and `FLUSHDB`: `[ASYNC | SYNC]`, which are the same here.
+pub fn flush(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    if r.len() == 2 && !(is(r, 1, "ASYNC") || is(r, 1, "SYNC")) { throw(SYNTAX) };
+    db.clear();
+    out.ok()
+}
+
+/// What `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` are asked: `cursor [MATCH pattern] [COUNT n]`, and
+/// for the first `[TYPE kind]`.
+///
+/// The cursor is how many entries are still to be looked at, from the last to the first: one that
+/// is there from the first step to the last is met, since what is removed on the way is replaced
+/// by an entry from the end, which was met already. The server keeps nothing between two steps.
+pub struct Scan {
+    left: usize,
+    count: usize,
+    pattern: Option<&[u8]>,
+    kind: Option<&[u8]>,
+}
+
+impl Scan {
+    /// The options from argument `i` on, of a walk over `len` entries.
+    pub fn new(r: Request, i: usize, len: usize) -> Scan with Panic, Throw<Refusal> {
+        let at = r.arg(i).parse_usize().ok() ?? throw(Say("ERR invalid cursor"));
+        let s = Scan {
+            left: if at == 0 || len < at { len } else { at },
+            count: 10,
+            pattern: None,
+            kind: None,
+        };
+        i += 1;
+        while i < r.len() {
+            let value = i + 1;
+            if r.len() <= value { throw(SYNTAX) };
+            if is(r, i, "MATCH") {
+                s.pattern = Some(r.arg(value))
+            } else if is(r, i, "COUNT") {
+                let n = int(r, value);
+                if n < 1 { throw(SYNTAX) };
+                s.count = usize::try_from(n) ?? throw(SYNTAX)
+            } else if is(r, i, "TYPE") {
+                s.kind = Some(r.arg(value))
+            } else {
+                throw(SYNTAX)
+            };
+            i += 2
+        }
+        s
+    }
+
+    /// Whether the name of an entry is one that is asked for.
+    pub fn wants(&self, name: &[u8]) -> Bool {
+        match self.pattern {
+            Some(p) => matches(p, name),
+            None => true,
+        }
+    }
+
+    /// Replies with the next step of the walk: `show` replies with what it wants of the `n`th
+    /// entry, and answers how many bulk strings that was.
+    pub fn reply(self, out: &mut Reply, show: fn(&Scan, usize, &mut Reply) -> usize with Alloc) with
+        Alloc,
+        Panic,
+    {
+        let found = Reply::new();
+        let (n, left) = (0usize, self.left);
+        for _ in 0..self.count {
+            if left == 0 { break };
+            left -= 1;
+            n += show(&self, left, &mut found)
+        };
+        let cursor: Buf<u8> = Buf::new();
+        put_uint(&mut cursor, u64::from(left));
+        out.array(2);
+        out.bulk(&cursor);
+        out.array(n);
+        out.bytes.extend_from_slice(&found.bytes)
+    }
+}
+
+pub fn scan(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    Scan::new(r, 1, db.len()).reply(out, |s, i, out| {
+        let Some((key, e)) = db.live_at(i) else { return 0 };
+        let kind = match s.kind {
+            Some(k) => k.eq_ignore_ascii_case(e.value.kind().as_bytes()),
+            None => true,
+        };
+        if !kind || !s.wants(key.bytes()) { return 0 };
+        out.bulk(key.bytes());
+        1
+    })
+}

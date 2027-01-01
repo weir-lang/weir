@@ -6,15 +6,16 @@
 //   weir build -O examples/words.weir -o words && ./words -in 5 --skip the -xa README.md
 //   weir run examples/words.weir -- --help
 //   weir test examples/words.weir
-use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, from_env, opt, parse};
+use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, from_env, opt};
 use std::buf::{Buf};
 use std::bytes::{split_ascii_whitespace, to_ascii_lowercase};
 use std::error::{ErrorKind};
 use std::fs::{Blocking, named};
 use std::io::{read_to_end};
 use std::map::{HashMap};
+use std::program::{ran};
 use std::string::{String, eprintln, print};
-use std::test::{assert_eq};
+use std::test::{assert_eq, assert_text, each_row};
 
 enum By {
     Word,
@@ -108,7 +109,8 @@ fn failed(name: &[u8], e: ErrorKind) -> ExitCode with Stderr {
     ExitCode::FAILURE
 }
 
-fn main() -> ExitCode with Alloc, Env, Exit, Stderr, Stdin, Stdout, Sys {
+// All of the program, for the tests to run too: `main` itself serves the root alone.
+fn words() -> ExitCode with Alloc, Env, Exit, Stderr, Stdin, Stdout, Sys {
     let o: Words = from_env("words", "print the most frequent words of files");
     let text: Buf<u8> = Buf::new();
     if o.files.is_empty() && let Err(e) = read_to_end(&mut text) {
@@ -131,21 +133,33 @@ fn main() -> ExitCode with Alloc, Env, Exit, Stderr, Stdin, Stdout, Sys {
     ExitCode::SUCCESS
 }
 
-// What is printed of `text` under the options `line`.
-fn printed(line: &[Str], text: &[u8]) -> String with Alloc, Panic {
-    let Ok(o) = parse::<Words>("words", "", line) else { panic("the options are refused") };
-    let seen: HashMap<Buf<u8>, u64> = HashMap::new();
-    count(&o, text, &mut seen);
-    report(&o, &seen)
+fn main() -> ExitCode with Alloc, Env, Exit, Stderr, Stdin, Stdout, Sys {
+    words()
 }
 
 #[test]
-fn the_options_choose_what_is_printed() with Alloc, Panic {
-    let text = b"b a b\nb a cc\n";
-    assert_eq(printed(&[], text).as_bytes(), b"      3 b\n      2 a\n      1 cc\n");
-    assert_eq(printed(&["--bare", "-n2", "-r"], text).as_bytes(), b"a\nb\n");
-    assert_eq(printed(&["--bare", "--order=name", "-xb"], text).as_bytes(), b"a\ncc\n");
-    assert_eq(printed(&["--bare", "-m", "2", "--by", "line", "-n1"], text).as_bytes(), b"b a b\n")
+fn the_options_choose_what_is_printed() with Alloc, Lock, Panic, Sys {
+    each_row(
+        &[
+            (&[][..], "      3 b\n      2 a\n      1 cc\n"),
+            (&[b"--bare", b"-n2", b"-r"][..], "a\nb\n"),
+            (&[b"--bare", b"--order=name", b"-xb"][..], "a\ncc\n"),
+            (&[b"--bare", b"-m", b"2", b"--by", b"line", b"-n1"][..], "b a b\n"),
+        ],
+        |&(args, want)| {
+            let r = ran(args, b"b a b\nb a cc\n", || words());
+            assert_text(&r.err, "");
+            assert_text(&r.out, want);
+            assert_eq(r.code, 0)
+        },
+    )
+}
+
+#[test]
+fn a_file_that_is_not_there_is_named() with Alloc, Lock, Panic, Sys {
+    let r = ran(&[b"no such file"], b"", || words());
+    assert_text(&r.err, "words: no such file: No such file or directory\n");
+    assert_eq(r.code, 1)
 }
 
 //> outcome: exit 0
