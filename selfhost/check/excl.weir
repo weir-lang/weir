@@ -390,6 +390,7 @@ impl Lending {
 
     // The loan that `d` is.
     pub fn loan(&self, d: Dep) -> Option<&{self} Loan> with Panic {
+        if LOANS.0 <= d.0 { return None };
         if let What::Loan(i) = self.web.what(d) { Some(&self.loans[i]) } else { None }
     }
 
@@ -1113,7 +1114,7 @@ impl Lending {
                 }
             }
         };
-        let within = self.starts_of(&mine);
+        let within = self.starts_of(cx, &mine, &storage, from);
         let s = Spot { base: storage, through, also, within, by: mine.clone(), ..Spot::new() };
         let (all, there): (BitSet<Dep>, BitSet<Dep>) = (BitSet::new(), BitSet::new());
         for d in &mine {
@@ -1134,8 +1135,11 @@ impl Lending {
         // No loan says where in the rest it is.
         if !all.is_empty() && (several || !s.base.is_subset(&all)) {
             s.path.clear();
-            s.path.push(At::Any)
+            s.path.push(At::Any);
+            return s
         };
+        // Some elements of each of them are some elements there.
+        if !all.is_empty() && mine.iter().all(|d| self.is_part(d)) { s.part = within };
         s
     }
 
@@ -1461,7 +1465,6 @@ impl Lending {
         out.path.push(At::Any);
         let lent: BitSet<Dep> = BitSet::new();
         let held = self.exclusive(&self.contents(&s.base));
-        out.within = self.starts_of(&held);
         for d in &held {
             out.through.insert(d);
             if let Some(l) = self.loan(d) {
@@ -1475,6 +1478,7 @@ impl Lending {
         for &d in &elsewhere {
             out.base.remove(d);
         };
+        out.within = self.starts_of(cx, &held, &out.base, &s.base);
         out
     }
 
@@ -1557,6 +1561,7 @@ impl Lending {
         let out: Buf<(u32, Option<Dep>)> = Buf::new();
         let (d, up) = (s.part, s.within);
         while let Some(of) = d {
+            if of != NEW && LOANS.0 <= of.0 { return out };
             let row = if of == NEW { Some(self.row) } else { self.loan(of).map(|l| l.row) };
             out.push((row ?? return out, up));
             // A loop's pass may have taken it through itself, and of two ranges it is of neither.
@@ -1569,8 +1574,10 @@ impl Lending {
 
     // `s` is this place or `o`.
     pub fn either(&mut self, s: &mut Spot, o: &Spot) with Alloc, Panic {
-        s.within = self.start_of(s, o);
-        s.joins(o)
+        let at = self.start_of(s, o);
+        let part = if s.part == o.part { s.part } else { s.part.and(o.part).and(at) };
+        s.joins(o);
+        (s.part, s.within) = (part, at)
     }
 
     // `s` is this place, or `o`, which `d` leads to.
@@ -1579,15 +1586,26 @@ impl Lending {
         s.lies(d, o)
     }
 
-    // What a slice that one of `loans` lent starts at.
-    fn starts_of(&mut self, loans: &BitSet<Dep>) -> Option<Dep> with Alloc, Panic {
+    // What a slice of `storage` starts at, read out of `from`: what one of `loans` lent, or, of what
+    // none of them lends or what was received there, where that does.
+    fn starts_of(
+        &mut self,
+        cx: &Cx,
+        loans: &BitSet<Dep>,
+        storage: &BitSet<Dep>,
+        from: &BitSet<Dep>,
+    ) -> Option<Dep> with Alloc, Panic {
         let (out, first): (Option<Dep>, Bool) = (None, true);
+        let rest = storage.clone();
         for d in loans {
-            let at = (self.loan(d) ?? continue).at.start();
+            let l = self.loan(d) ?? continue;
+            rest.difference_with(&l.at.base);
+            let at = l.at.start();
             out = if first { at } else { from_either(&mut self.starts, out, at) };
             first = false
         };
-        out
+        if first || rest.is_empty() && !from.iter().any(|d| self.is_received(cx, d)) { return out };
+        from_either(&mut self.starts, out, None)
     }
 
     // What a slice of `a` or of `b` starts at.
@@ -2123,8 +2141,10 @@ impl Lending {
             l.at.within = within;
             l.at.of = s.of
         } else if l.at.part != part {
-            l.at.within = from_either(&mut self.starts, l.at.start(), part.or(within));
-            l.at.part = None
+            let at = from_either(&mut self.starts, l.at.start(), part.or(within));
+            l.at.within = at;
+            // Some elements of one range or of another are some elements there.
+            l.at.part = l.at.part.and(part).and(at)
         } else {
             l.at.within = from_either(&mut self.starts, l.at.within, within)
         };
