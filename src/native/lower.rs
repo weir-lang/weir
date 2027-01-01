@@ -324,6 +324,10 @@ struct HandlerInst {
     /// Its clause runs in a drive a `shield` encloses, so each of its own drives is one too:
     /// what its clause is an instance of there, never a capability's (`LowerCtx::in_shield`).
     in_shield: bool,
+    /// Its clause answers a perform a `shield` encloses (`LowerCtx::covered`), so what it suspends
+    /// on is inside that `shield` too until it drives the performer on: a cancel there would
+    /// cancel the performer with it. Of its clause alone, as `in_shield`.
+    covered: bool,
     /// The CPU features its installation proved beyond its handler's own (`Feature::bit`s): the
     /// level of a `Widest` arm, which makes each arm its own instance; else none.
     isa: u8,
@@ -654,7 +658,7 @@ pub fn lower<'a>(
         task_starts: HashMap::new(),
         closure_envs: HashMap::new(),
         foreign_entries: HashMap::new(),
-        shared_frames: HashMap::new(),
+        shared_frames: HashSet::new(),
         hframes: HashMap::new(),
         pars: Vec::new(),
         foreign: Vec::new(),
@@ -665,6 +669,7 @@ pub fn lower<'a>(
         copied: reads.copied,
         refilled: reads.refilled,
         shielded_drives: shielded_drives(idx.program()),
+        writes_shield: tasks::program_has(idx, |e| matches!(e.kind, ExprKind::Shield(_))),
         dyn_tables: dynbox::DynTables::default(),
         with_names: HashMap::new(),
         with_jumps: HashMap::new(),
@@ -1334,9 +1339,8 @@ struct LowerCtx<'a, 'p> {
     /// step (`FnBuilder::foreign_callback`), by that function.
     foreign_entries: HashMap<String, String>,
     /// `with` frame layouts of handlers whose clauses or `finally` hold a `par`: their comm
-    /// fields are per thread (`frame_field_place`). Each maps to a drive-capable handler
-    /// installed outside one of its `with`s, which keeps its `par`s on one thread.
-    shared_frames: HashMap<LayoutId, Option<String>>,
+    /// fields are per thread (`frame_field_place`).
+    shared_frames: HashSet<LayoutId>,
     /// Each `with` frame layout's field indices by role.
     hframes: HashMap<LayoutId, hframe::HFrameLayout<'p>>,
     /// Every `par` site's verdict, in lowering order.
@@ -1361,6 +1365,8 @@ struct LowerCtx<'a, 'p> {
     refilled: HashSet<crate::syntax::ExprId>,
     /// The drives a `shield` encloses (`shielded_drives`).
     shielded_drives: HashSet<crate::syntax::ExprId>,
+    /// Some `shield` is written.
+    writes_shield: bool,
     /// `dyn` literals, their call dispatchers, instances and releases (`dynbox`).
     dyn_tables: dynbox::DynTables<'p>,
     /// Per `with` body (by address), the names its code may resolve against a binding outside
@@ -1528,6 +1534,20 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         self.intern(HandlerInst {
             shielded: shielded.collect(),
             in_shield: true,
+            ..HandlerInst::clone(inst)
+        })
+    }
+
+    /// `inst` as its clause answers a perform a `shield` encloses (`HandlerInst::covered`): `inst`
+    /// itself where that says nothing more.
+    fn covered(&self, inst: &Inst) -> Inst {
+        let says =
+            self.writes_shield && !inst.in_shield && inst.caps.iter().any(|c| self.cap_suspends(c));
+        if !says {
+            return inst.clone();
+        }
+        self.intern(HandlerInst {
+            covered: true,
             ..HandlerInst::clone(inst)
         })
     }
@@ -2201,6 +2221,9 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                     fb.hand_cont = Some(k.to_string());
                 }
                 fb.bind_var(k, lid, Ty::Cont(Box::new(op_ret), cl.kind), None, None);
+                if inst.covered {
+                    fb.covered = Some((k, fb.covered_caps(inst)));
+                }
                 fb.tail_drives = crate::check::tail_drives(&cl.body);
             }
         }
@@ -2586,6 +2609,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 site: None,
                 shielded: Vec::new(),
                 in_shield: false,
+                covered: false,
                 isa: 0,
             }),
         ))
@@ -2651,7 +2675,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 let at = fb.frame_field_place(frame_ptr, frame, HField::Cap(&cp.name))?;
                 fb.assign(at, Rvalue::Use(Operand::NullPtr));
             }
-            fb.note_par_handler(hdecl, &inst.caps, frame);
+            fb.note_par_handler(hdecl, frame);
             args.push(Operand::local(frame_ptr, MirTy::Ptr));
             installed.push((hdecl, inst, frame_ptr));
         }
@@ -3240,6 +3264,9 @@ struct FnBuilder<'c, 'a, 'p> {
     in_clause: bool,
     /// Lowering a clause body as run in a drive a `shield` encloses (`HandlerInst::in_shield`).
     in_shield: bool,
+    /// Lowering a covered clause body (`HandlerInst::covered`) up to where it drives its own
+    /// continuation, this one, on: the capabilities it is covered in, by scope and place.
+    covered: Option<(&'p str, Vec<(usize, usize)>)>,
     /// That clause suspends its performer, whose `HField::Shield` is then its perform's.
     clause_suspends: bool,
     /// The suspending handler installation whose clauses or `finally` this code is in.

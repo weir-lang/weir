@@ -3,8 +3,8 @@
 // --- shared setup ---
 effect Net {
     tail op waker() -> Waker;
-    once op listen(w: Waker, port: u16, backlog: Int) -> Result<Fd, Int>;
-    once op connect(w: Waker, port: u16) -> Result<Fd, Int>;
+    once op listen(w: Waker, at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
+    once op connect(w: Waker, at: &Slice u8) -> Result<Fd, Int>;
     once op accept(w: Waker, l: &Fd) -> Result<Fd, Int>;
     once op send(w: Waker, c: &Fd, b: &Slice u8) -> Result<usize, Int>;
     once op recv(w: Waker, c: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
@@ -12,11 +12,11 @@ effect Net {
 }
 handler Asking[lb: Loopback](s: Slots[Unit, once], misses: &Atomic[Int], log: &Atomic[Int]) for Net shared strict cross {
     tail waker() { slot_new(self.s) }
-    once listen(w: Waker, port: u16, backlog: Int) cont k { slot_submit[lb](self.s, w, k, op_listen(0x7f000001u32, port, backlog)) }
-    once connect(w: Waker, port: u16) cont k { slot_submit[lb](self.s, w, k, op_connect(0x7f000001u32, port)) }
-    once accept(w: Waker, l: &Fd) cont k { slot_submit[lb](self.s, w, k, op_accept(l)) }
-    once send(w: Waker, c: &Fd, b: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_send(c, b)) }
-    once recv(w: Waker, c: &Fd, b: &mut Slice u8) cont k { slot_submit[lb](self.s, w, k, op_recv(c, b)) }
+    once listen(w: Waker, at: &Slice u8, backlog: Int) cont k { slot_submit[lb](self.s, w, k, op_listen(at, backlog, 0)) }
+    once connect(w: Waker, at: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_connect(at, 9223372036854775807)) }
+    once accept(w: Waker, l: &Fd) cont k { slot_submit[lb](self.s, w, k, op_accept(l, 9223372036854775807)) }
+    once send(w: Waker, c: &Fd, b: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_send(c, b, 9223372036854775807)) }
+    once recv(w: Waker, c: &Fd, b: &mut Slice u8) cont k { slot_submit[lb](self.s, w, k, op_recv(c, b, 9223372036854775807)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     finally {
         loop {
@@ -51,9 +51,9 @@ fn main[lb: Loopback, al: Alloc]() -> Int {
     let res = atomic(0);
     let out = array_repeat(0u8, 4);
     with ex = Asking[lb](slots[al](), &misses, &log) {
-        let v = match ex.listen(ex.waker(), 18463, 4) {
+        let v = match ex.listen(ex.waker(), b"\x04\x00\x1f\x48\x7f\x00\x00\x01", 4) {
             Ok(l) => {
-                let rc = ex.connect(ex.waker(), 18463) on_abort { ex.close(ex.waker(), l); () };
+                let rc = ex.connect(ex.waker(), b"\x04\x00\x1f\x48\x7f\x00\x00\x01") on_abort { ex.close(ex.waker(), l); () };
                 match rc {
                     Ok(cl) => {
                         let ra = ex.accept(ex.waker(), &l) on_abort { ex.close(ex.waker(), cl); ex.close(ex.waker(), l); () };

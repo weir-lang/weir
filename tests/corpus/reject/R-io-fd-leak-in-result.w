@@ -3,12 +3,12 @@
 // --- shared setup ---
 effect Net {
     tail op waker() -> Waker;
-    once op socket(w: Waker, dom: u16, ty: Int) -> Result<Fd, Int>;
+    once op socket(w: Waker, at: &Slice u8, ty: Int) -> Result<Fd, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
 handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Net shared strict cross {
     tail waker() { slot_new(self.s) }
-    once socket(w: Waker, dom: u16, ty: Int) cont k { slot_submit[rx](self.s, w, k, op_listen(0x7f000001u32, dom, ty)) }
+    once socket(w: Waker, at: &Slice u8, ty: Int) cont k { slot_submit[rx](self.s, w, k, op_listen(at, ty, 0)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
     finally {
         par[th] i in 0..1 {
@@ -34,7 +34,7 @@ handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Net shared stri
 fn main[rx: Reactor, th: Threads, al: Alloc]() -> Unit {
     with ex = Pool[rx, th](slots[al]()) {
         ex.spawn(|| -> Unit {
-            let r = ex.socket(ex.waker(), 2, 1);
+            let r = ex.socket(ex.waker(), b"\x04\x00\x02\x00\x7f\x00\x00\x01", 1);
             event("opened")
         });
         ()

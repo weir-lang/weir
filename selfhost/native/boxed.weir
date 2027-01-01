@@ -95,18 +95,17 @@ fn block_of(cx: &mut Cx, idx: &Index, vars: List<TyId>) -> (Buf<u64>, u64, u64) 
     for i in 0..cx.types.tys(vars).len() {
         let t = cx.types.tys(vars)[i];
         let l = cx.layout(idx, t);
-        size = size.next_multiple_of(l.align);
+        size = size.align_up(l.align);
         at.push(size);
         size += l.size;
         align = align.max(l.align)
     };
-    (at, size.next_multiple_of(align), align)
+    (at, size.align_up(align), align)
 }
 
 // The signature of literal `l` made here.
 fn signature_of(cx: &mut Cx, idx: &Index, l: Closure, a: Access) -> TyId with Alloc, Panic {
-    let own: Buf<Region> = Buf::new();
-    for i in 0..l.regions { own.push(Region::Brought(i)) };
+    let own: Buf<Region> = (0..l.regions).iter().map(|i| Region::Brought(i)).collect_exact();
     let env = with_regions(cx, l, cx.here.env, &own);
     let caps: Buf<TyId> = Buf::new();
     for p in rows(&idx.cap_params, l.caps) {
@@ -134,8 +133,7 @@ pub fn boxed(cx: &mut Cx, idx: &Index, caps: Span<CapUse>, at: u32, a: Access, t
     let l = idx.closures[at];
     let c = capability(cx, idx, rows(&idx.cap_uses, caps)[0]);
     let vars = rows(&idx.vars, l.vars);
-    let tys: Buf<TyId> = Buf::new();
-    for v in vars { tys.push(cx.local(*v).ty) };
+    let tys: Buf<TyId> = vars.iter().map(|v| cx.local(*v).ty).collect_exact();
     let tys = cx.types.list(&tys[..]);
     let (offsets, size, align) = block_of(cx, idx, tys);
     // The boxes it captures are its own: an allocation that aborts destroys them, the first first.
@@ -371,8 +369,7 @@ fn dispatcher(cx: &mut Cx, idx: &Index, w: Waiting, sig: TyId, m: &mut Mir) with
     {
         with Build(m);
         let (first, starts) = choose(cx, idx, ret, &lits);
-        let args: Buf<Val> = Buf::new();
-        for i in first..own { args.push(Val::Param(i)) };
+        let args: Buf<Val> = (first..own).iter().map(|i| Val::Param(i)).collect_exact();
         for n in &lits, l in &starts {
             put(Do::Label(*l));
             let f = literal(cx, *n, w.caps);
@@ -411,8 +408,7 @@ fn chosen(cx: &mut Cx, idx: &Index, w: Waiting, c: ClosureAt, m: &mut Mir) with
     {
         with Build(m);
         let (first, starts) = choose(cx, idx, ret, &numbers);
-        let args: Buf<Val> = Buf::new();
-        for i in first..own { args.push(Val::Param(i)) };
+        let args: Buf<Val> = (first..own).iter().map(|i| Val::Param(i)).collect_exact();
         for n in &numbers, l in &starts {
             put(Do::Label(*l));
             let is = cx.boxes.choices.at(*n).is;

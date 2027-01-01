@@ -704,6 +704,9 @@ impl BodyLowerer<'_> {
                 | SlotOp::FailAt
                 | SlotOp::ShortAt
                 | SlotOp::BytesAt
+                | SlotOp::Timed
+                | SlotOp::UntilAt
+                | SlotOp::EndAt
                 | SlotOp::LabelAt,
             ) => {
                 let roots: &[RootEffect] = match b {
@@ -714,6 +717,9 @@ impl BodyLowerer<'_> {
                         | SlotOp::FailAt
                         | SlotOp::ShortAt
                         | SlotOp::BytesAt
+                        | SlotOp::Timed
+                        | SlotOp::UntilAt
+                        | SlotOp::EndAt
                         | SlotOp::LabelAt,
                     ) => &[RootEffect::Loopback],
                     // A cancel request also reaches the table's blocking calls, so a handler
@@ -740,6 +746,8 @@ impl BodyLowerer<'_> {
                     | SlotOp::FailAt
                     | SlotOp::ShortAt
                     | SlotOp::BytesAt
+                    | SlotOp::UntilAt
+                    | SlotOp::EndAt
                     | SlotOp::Kill,
                 ) = b
                 {

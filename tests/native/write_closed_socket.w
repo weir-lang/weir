@@ -1,16 +1,20 @@
 // Decision 556: `write_at` on a connected socket whose peer has closed, on a real backend.
 // Whatever error each write gets, the process ends with an outcome: SIGPIPE is ignored.
+// The address record (systems.md §27.2) of port `port` of `127.0.0.1`.
+fn at(port: u16) -> Array[8] u8 {
+    [4u8, 0u8, wrap<u16, u8>(port), wrap<u16, u8>(shr_proved(port, 8u16)), 127u8, 0u8, 0u8, 1u8]
+}
 effect Sock {
-    once op listen(port: u16, backlog: Int) -> Result<Fd, Int>;
-    once op connect(port: u16) -> Result<Fd, Int>;
+    once op listen(at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
+    once op connect(at: &Slice u8) -> Result<Fd, Int>;
     once op accept(l: &Fd) -> Result<Fd, Int>;
     once op write_at(c: &Fd, b: &Slice u8, off: usize) -> Result<usize, Int>;
     linear op close(fd: Fd) -> Result<Unit, Int>;
 }
 handler Open[rx: Reactor](s: Slots[Unit, once]) for Sock shared strict cross {
-    once listen(port: u16, backlog: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_listen(0x7f000001u32, port, backlog)); () }
-    once connect(port: u16) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_connect(0x7f000001u32, port)); () }
-    once accept(l: &Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_accept(l)); () }
+    once listen(at: &Slice u8, backlog: Int) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_listen(at, backlog, 0)); () }
+    once connect(at: &Slice u8) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_connect(at, 9223372036854775807)); () }
+    once accept(l: &Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_accept(l, 9223372036854775807)); () }
     once write_at(c: &Fd, b: &Slice u8, off: usize) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_write_at(c, b, off)); () }
     linear close(fd: Fd) cont k { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_close(fd)); () }
     finally {
@@ -36,9 +40,11 @@ fn main[rx: Reactor, al: Alloc]() -> Int {
     let b: Array[4] u8 = array_repeat(0u8, 4);
     let got = 0;
     with ex = Open[rx](slots[al]()) {
-        match ex.listen(8083, 4) {
+        let a = at(8083u16);
+        match ex.listen(array_view(&a), 4) {
             Ok(l) => {
-                let rc = ex.connect(8083) on_abort { ex.close(l); () };
+                let a = at(8083u16);
+                let rc = ex.connect(array_view(&a)) on_abort { ex.close(l); () };
                 match rc {
                     Ok(c) => {
                         let ra = ex.accept(&l) on_abort { ex.close(c); ex.close(l); () };

@@ -13,11 +13,13 @@ use std::string::{String};
 use std::test::{assert_eq};
 use lsp::document::{Document, Documents};
 use lsp::library::{Files, InMemory};
+use lsp::meaning::{capability, op_of};
 use lsp::scope::{From, Local, Scope, binding, declared_kind};
 use lsp::source::{name_of};
 use lsp::text::{Text};
 use lsp::world::{Node, OWN, UnitId, World, joined_path, split_path};
-use surface::token::{Ident, Kw, Sym};
+use native::prelude::{LINES};
+use surface::token::{Ident, Interp, Kw, Sym};
 use surface::tree;
 use surface::tree::{Kind, Tree};
 use surface::word::{Word};
@@ -287,8 +289,13 @@ impl Typer {
         if let Some(n) = around {
             let own = match w.kind(n) {
                 Trait => y.tys.push(Implementor(n)),
-                // Its clauses read its fields by `self`.
-                Handler => y.tys.push(Named { decl: Item(n), args: Args { from: 0, len: 0 } }),
+                // Its clauses read its fields by `self`, as a `drop` block does its struct's.
+                Handler | Struct => {
+                    let own: Buf<TyId> = y.envs.at(HERE).params.iter().map(
+                        |(_, t)| *t,
+                    ).collect_exact();
+                    y.filled(Item(n), &own)
+                },
                 _ => match w.child(n, Kind::Ty) {
                     Some(ty) => y.ty(ty, HERE),
                     None => UNKNOWN,
@@ -1308,6 +1315,69 @@ impl Typer {
         e
     }
 
+    // The type of parameter `k` of the clause `c`, by the op it answers.
+    fn asked(&mut self, c: tree::Id, k: usize) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
+        let w = self.w;
+        let of = Node { unit: OWN, id: parent(w.tree(OWN), c) ?? return UNKNOWN };
+        let name = w.name(Node { unit: OWN, id: c }) ?? return UNKNOWN;
+        let e = w.child(of, Kind::QualName).and_then(|q| w.named_by(q, |k| k is Effect));
+        let e = e ?? return UNKNOWN;
+        let op = op_of(w, e, name, 0) ?? return UNKNOWN;
+        let ty = nth_of(w, op, k, |k| k is OpParam).and_then(|p| w.child(p, Kind::Ty));
+        let ty = ty ?? return UNKNOWN;
+        // The effect's own parameters are what the handler writes after its name.
+        let args: Buf<TyId> = Buf::new();
+        if let Some(list) = w.child(of, Kind::TArgs) {
+            for t in w.tree(OWN).nodes(list.id) {
+                args.push(self.ty(Node { unit: OWN, id: t }, HERE))
+            }
+        };
+        let args = self.list(&args);
+        let env = self.applied(e, args, UNKNOWN);
+        self.ty(ty, env)
+    }
+
+    // The declaration of what `Self` stands for at the place.
+    pub fn own_type(&self) -> Option<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
+        match self.at(self.behind(self.envs.at(HERE).self_ty)) {
+            Named { decl: Item(n), .. } | Implementor(n) => Some(n),
+            Named { decl: Builtin(b), .. } => self.w.item(
+                home_of(self.w, b)?,
+                b.as_bytes(),
+                |k| k is BuiltinType,
+            ),
+            _ => None,
+        }
+    }
+
+    // What a call of the local `i` gives, where that is a closure or says what it gives.
+    fn call_local(&mut self, i: usize) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+        let w = self.w;
+        let tree = w.tree(OWN);
+        if let Value(c) = self.scope.locals[i].from && tree.is(c, Kind::ExprClosure) {
+            if let Some(ty) = tree.child(c, Kind::Ty) {
+                return self.ty(Node { unit: OWN, id: ty }, HERE)
+            };
+            let body: Option<tree::Id> = None;
+            for n in tree.nodes(c) { body = Some(n) };
+            return self.typed(body ?? return UNKNOWN)
+        };
+        let own = self.local(i);
+        let Function(n, e) = self.at(own) else { return UNKNOWN };
+        let of = w.tree(n.unit);
+        let past = false;
+        for c in of.parts(n.id) {
+            if of.tok(c) is Some(Sym(Arrow)) { past = true };
+            if past && of.is(c, Kind::Ty) { return self.ty(Node { unit: n.unit, id: c }, e) }
+        };
+        self.known("Unit", &[])
+    }
+
     // What `path` names in the file, of the kinds `keep` takes: an item, or a variant or an op whose
     // name is in scope with its type's.
     pub fn named(&self, path: &[u8], keep: fn(Kind) -> Bool) -> Option<Node> with
@@ -1436,8 +1506,7 @@ impl Typer {
 
     // The type `n` declares with the parameters `e` holds.
     fn fixed(&mut self, n: Node, e: EnvId) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
-        let args: Buf<TyId> = Buf::new();
-        for (_, t) in &self.envs.at(e).params { args.push(*t) };
+        let args: Buf<TyId> = self.envs.at(e).params.iter().map(|(_, t)| *t).collect_exact();
         self.filled(Item(n), &args)
     }
 
@@ -1613,6 +1682,9 @@ impl Typer {
         let name = t.text(src, callee);
         let (path, sep) = path_before(t, src, callee);
         if sep is Some(Sym(Dot)) {
+            if let Some(e) = named_before(t, callee).and_then(|c| capability(w, c)) {
+                return Some((op_of(w, e, name, 0)?, false))
+            };
             let recv = self.receiver(callee);
             return Some((self.method(recv, name, true)?.0, true))
         };
@@ -1621,7 +1693,8 @@ impl Typer {
         if owner.is_empty() && self.scope.local(t, src, name, self.locals.len()).is_some() {
             return None
         };
-        let called = self.named(&whole, |k| k is Fn | Extern | Op | Variant);
+        // A tuple struct and a handler take their fields so.
+        let called = self.named(&whole, |k| k is Fn | Extern | Op | Variant | Struct | Handler);
         if called.is_some() || owner.is_empty() { return called.map(|n| (n, false)) };
         let of = self.path_type(owner);
         if let Named { decl: Item(n), .. } = self.at(of) {
@@ -1657,7 +1730,12 @@ impl Typer {
     }
 
     // The type of the expression that ends at token `dot`.
-    fn ending_at(&mut self, dot: tree::Id) -> TyId with Alloc {alloc: tail}, Files, Lock, Panic {
+    pub fn ending_at(&mut self, dot: tree::Id) -> TyId with
+        Alloc {alloc: tail},
+        Files,
+        Lock,
+        Panic,
+    {
         let tree = self.w.tree(OWN);
         let k = dot.0;
         let found: Option<tree::Id> = None;
@@ -1676,14 +1754,15 @@ impl Typer {
                     let end = tree.end(id).0;
                     if last < end && end <= dot.0 {
                         // Of brackets that are open the dot is inside: only closed ones are before it.
-                        let end = tree.tok(tree::Id(last));
+                        let end_of = tree.tok(tree::Id(last));
                         if kind is Args | IndexArg | Block {
-                            if end is Some(Sym(RParen | RBracket | RBrace)) { continue };
+                            if end_of is Some(Sym(RParen | RBracket | RBrace)) { continue };
                             break
                         };
-                        if kind is ExprIf | ExprMatch | ExprBlock && !(end is Some(Sym(RBrace))) {
-                            break
-                        };
+                        let closed = end_of is Some(Sym(RBrace));
+                        if kind is ExprIf | ExprMatch | ExprBlock && !closed { break };
+                        // A literal whose hole the dot is in ends before it all the same.
+                        if kind is ExprInterp && !(end_of is Some(Interp(Whole | Close))) { break };
                         if !is_operand(kind) { break };
                         found = Some(id)
                     } else if last < end {
@@ -1735,12 +1814,13 @@ impl Typer {
         if let Some(i) = self.scope.local(tree, src, &name, n) { return self.local(i) };
         // A clause has it without a receiver of its own.
         if name.as_bytes() == b"self" { return self.envs.at(HERE).self_ty };
-        let made = self.named(&name, |k| k is Const);
+        let made = self.named(&name, |k| k is Const | Static);
         if let Some(c) = made {
-            return match self.w.child(c, Kind::Ty) {
-                Some(ty) => { self.ty(ty, self.open(&[])) },
-                None => UNKNOWN,
-            }
+            let ty = self.w.child(c, Kind::Ty) ?? return UNKNOWN;
+            let e = self.open(&[]);
+            let of = self.ty(ty, e);
+            // The name of a `static` is a pointer to it.
+            return if w.kind(c) is Const { of } else { self.known("Ptr", &[of]) }
         };
         self.variant_call(&name, &[])
     }
@@ -1809,6 +1889,7 @@ impl Typer {
             Each(n) => { self.each(self.typed(n)) },
             Count(n) => self.typed(n),
             Given(c, k) => self.given(c, k),
+            Asked(c, k) => self.asked(c, k),
             Nothing => UNKNOWN,
         };
         match l.pattern {
@@ -1943,7 +2024,18 @@ impl Typer {
         let first = tree.nodes(n).next();
         match k {
             ExprLit => return self.literal(n),
-            ExprStructLit | ExprNew => return self.literal_struct(n),
+            ExprStructLit => return self.literal_struct(n),
+            ExprNew => {
+                // `new V(a, b)` too.
+                let t = match tree.child(n, Kind::Args) {
+                    Some(_) => self.call_path(
+                        &w.unaliased(OWN, &path_of(tree, src, n)),
+                        &args_of(tree, n),
+                    ),
+                    None => self.literal_struct(n),
+                };
+                return self.known("Box", &[t])
+            },
             ExprName => return self.name_type(tree.tokens(n).next() ?? return UNKNOWN),
             ExprPath => {
                 let path = path_of(tree, src, n);
@@ -1999,11 +2091,20 @@ impl Typer {
             ExprCall => {
                 if !(tree.kind(x) is Some(ExprName | ExprPath)) { return UNKNOWN };
                 let path = self.w.unaliased(OWN, &path_of(tree, src, x));
+                if let Some(i) = self.scope.local(tree, src, &path, self.scope.locals.len()) {
+                    return self.call_local(i)
+                };
                 self.call_path(&path, &args_of(tree, n))
             },
             ExprMethodCall => {
                 let name = name_of(tree, n) ?? return UNKNOWN;
                 let recv = self.typed(x);
+                if recv == UNKNOWN && tree.is(x, Kind::ExprName) {
+                    // `c.op()` of a capability, or `Fs.op()`.
+                    let e = tree.tokens(x).next().and_then(|t| capability(w, t));
+                    let op = e.and_then(|e| op_of(w, e, tree.text(src, name), 0));
+                    if let Some(op) = op { return self.call(op, None, UNKNOWN, &args_of(tree, n)) }
+                };
                 self.method_call(recv, &Buf::from_slice(tree.text(src, name)), &args_of(tree, n))
             },
             ExprField => {
@@ -2238,6 +2339,7 @@ fn is_operand(k: Kind) -> Bool {
         | ExprMethodCall
         | ExprField
         | ExprStructLit
+        | ExprNew
         | ExprTry
         | ExprIndex
         | ExprArray
@@ -2280,11 +2382,16 @@ fn holds(t: &Tree, src: &[u8], n: tree::Id, text: &[u8]) -> Bool with Panic {
     false
 }
 
-// The path that the tokens of `n` itself write, up to its first bracket: `a::b`.
+// The path that the tokens of `n` itself write, up to its first bracket: `a::b`. That of `new[c] a::b`
+// is after the `new` and its capability.
 pub fn path_of(t: &Tree, src: &[u8], n: tree::Id) -> Buf<u8> with Alloc, Panic {
     let out: Buf<u8> = Buf::new();
+    let is_new = t.is(n, Kind::ExprNew);
     for c in t.tokens(n) {
         match t.tok(c) {
+            Some(Kw(New)) if is_new => (),
+            Some(Sym(LBracket)) if is_new && out.is_empty() => (),
+            Some(Sym(RBracket)) if is_new => out.clear(),
             Some(Ident(_) | Kw(SelfType | SelfValue)) => out = joined_path(&out, t.text(src, c)),
             Some(Sym(ColonColon)) => (),
             _ => break,
@@ -2306,6 +2413,20 @@ fn borrow_before(t: &Tree, n: tree::Id) -> Option<Bool> with Panic {
             tok if tok.is_trivia() => (),
             _ => return None,
         }
+    };
+    None
+}
+
+// The one word before the `.` before token `t`.
+pub fn named_before(t: &Tree, n: tree::Id) -> Option<tree::Id> with Panic {
+    let (k, dot) = (n.0, false);
+    while 0 < k {
+        k -= 1;
+        let tok = t.tok(tree::Id(k)) ?? continue;
+        if tok.is_trivia() { continue };
+        if dot { return if tok is Ident(_) { Some(tree::Id(k)) } else { None } };
+        if !(tok is Sym(Dot)) { return None };
+        dot = true
     };
     None
 }
@@ -2459,10 +2580,19 @@ pub fn parent(t: &Tree, n: tree::Id) -> Option<tree::Id> with Panic {
 
 // The named `impl`, `impl H<T> Tr for T`, that the file means by `name`: its own, or one it imports.
 fn impl_named(w: &World, name: &[u8]) -> Option<Node> with Alloc {alloc: tail}, Files, Lock, Panic {
-    let (u, item) = match w.imported(OWN, name) {
-        Some((module, item)) => (w.module(OWN, module)?, item),
-        None => (OWN, name),
-    };
+    match w.imported(OWN, name) {
+        Some((module, item)) => impl_in(w, w.module(OWN, module)?, item),
+        None => impl_in(w, OWN, name),
+    }
+}
+
+// The name of the named `impl` that unit `u` calls `item`.
+pub fn impl_in(w: &World, u: UnitId, item: &[u8]) -> Option<Node> with
+    Alloc {alloc: tail},
+    Files,
+    Lock,
+    Panic,
+{
     let t = w.tree(u);
     for c in t.nodes(t.root()) {
         let id = t.child(c, Kind::ImplName) ?? continue;
@@ -2535,11 +2665,16 @@ impl<A> W<A> { fn m(&self, v: &mut Buf<A>, s: &[u8], r: Result<Int, Str>) {
 
 // The type of what is before the `$` at the end of each of `bodies`, written in a method of `W<A>`.
 fn typed_all(bodies: &[&[u8]]) -> String with Alloc, Lock, Panic {
+    typed_after(MAIN, bodies)
+}
+
+// The same, each of `bodies` after `head`.
+fn typed_after(head: &[u8], bodies: &[&[u8]]) -> String with Alloc, Lock, Panic {
     let out = String::new();
     let docs = mutex(Documents::new());
     with InMemory(&STD);
     for body in bodies {
-        let text: Buf<u8> = Buf::from_slice(MAIN);
+        let text: Buf<u8> = Buf::from_slice(head);
         text.extend_from_slice(*body);
         text.extend_from_slice(b". } }\n");
         let doc = Document {
@@ -2550,7 +2685,7 @@ fn typed_all(bodies: &[&[u8]]) -> String with Alloc, Lock, Panic {
             seq: 1,
         };
         let w = World::of(&docs, &doc);
-        let (tree, dot) = (w.tree(OWN), MAIN.len() + body.len());
+        let (tree, dot) = (w.tree(OWN), head.len() + body.len());
         let y = Typer::new(&w, u32::try_from(dot) ?? 0);
         for t in tree.leaves(tree.root()) {
             if usize::from(tree.hi(t)) == dot + 1 {
@@ -2642,6 +2777,8 @@ fn a_part_is_of_what_is_matched() with Alloc, Lock, Panic {
                 b"v.sort_by(|a, b| b",
                 b"let k = 1; keep(k, |n, (_, m)| m",
                 b"if s",
+                b"g(f\"{v",
+                b"let k = f\"{s} {self",
             ],
         ).as_bytes(),
         b"char
@@ -2657,6 +2794,81 @@ u8
 &A
 Int
 &[u8]
+&mut Buf<A>
+W<A>
 ",
     )
+}
+
+const NEWER: &[u8] = b"use std::buf::{Buf};
+struct W<T> { v: T, n: Int }
+effect Ask<E> { fn one(x: E, k: &[u8]) -> W<E>; }
+handler H(cap: usize) for Ask<Str> with outer: Ask<Str> { fn one(x, k) { ";
+
+// `typed_all`, each body at the end of `NEWER`, in a clause that is not finished.
+#[test]
+fn a_newer_form_has_its_type() with Alloc, Lock, Panic {
+    assert_eq(
+        typed_after(
+            NEWER,
+            &[
+                b"x",
+                b"k",
+                b"self.cap",
+                b"outer.one(x, k).n",
+                b"1 } } struct S<T> { w: W<T> } drop { self.w",
+                b"1 } } fn f(w: W<u8>) { let b = new W { v: 'c', n: 1 }; b",
+                b"1 } } fn f(w: W<u8>) { const K: W<u8> = L; K",
+                b"1 } } fn f(w: W<u8>) { with c = H(1); c.one()",
+                b"1 } } fn f(w: W<u8>) { let g = |n: Int| W { v: 'c', n }; g(1)",
+                b"1 } } fn f(g: fn(Int) -> W<u8>) { g(1)",
+                b"1 } } extern \"C\" fn f(p: W<i32>) -> Int link \"f\" { p",
+                b"1 } } unsafe fn f(p: W<i32>) { p",
+                b"1 } } export \"C\" fn f(p: W<i32>) { p",
+                b"1 } } fn f(w: W<u8>) { with c = H(1) { w",
+            ],
+        ).as_bytes(),
+        b"Str
+&[u8]
+usize
+Int
+W<T>
+Box<W<char>>
+W<u8>
+W<_>
+W<char>
+W<u8>
+W<i32>
+W<i32>
+W<i32>
+W<u8>
+",
+    )
+}
+
+// The tables of what the compiler knows, held to the prelude and to the words the parser reads.
+#[test]
+fn every_type_the_compiler_knows_is_here() with Alloc, Panic {
+    let n = 0usize;
+    while let Some(w) = Word::of(n) {
+        n += 1;
+        if !w.is_type() || w is Word::Dyn { continue };
+        assert_eq((w.text(), builtin(w.text().as_bytes()).is_some()), (w.text(), true))
+    };
+    let k = 0usize;
+    for line in &LINES {
+        let rest = line.as_bytes().strip_prefix(b"enum ") ?? continue;
+        let end = rest.iter().position(|c| *c is b'<' | b':' | b' ') ?? rest.len();
+        let name = &rest[..end];
+        let (_, all) = rest.split_once_str(b"{ ").expect("its variants");
+        for v in all.trim_end_with(|c| c is b'}' | b' ').split_str(b", ") {
+            let v = v.split(b'(').next() ?? v;
+            k += 1;
+            assert_eq(
+                (v, VARIANTS.iter().any(|x| x.0.as_bytes() == name && x.1.as_bytes() == v)),
+                (v, true),
+            )
+        }
+    };
+    assert_eq(k, VARIANTS.len())
 }

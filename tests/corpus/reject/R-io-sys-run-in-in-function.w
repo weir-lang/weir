@@ -2,7 +2,7 @@
 
 //~ ERROR R-Sys @5
 fn wait[sy: Sys](t: &Slots[Unit, once], l: &Fd) -> Int {
-    match sys_run_in[sy](t, op_accept(l)) {
+    match sys_run_in[sy](t, op_accept(l, 9223372036854775807)) {
         Some(r) => match r {
             Ok(c) => { sys_run[sy](op_close(c)); 1 },
             Err(e) => 0

@@ -18,12 +18,12 @@ handler Echo[sy: Sys, th: Threads](s: Slots[Unit, once], l: &Fd, got: &Atomic[In
                     }
                 }
             } else if i == 1 {
-                match sys_run_in[sy](self.s, op_accept(self.l)) {
+                match sys_run_in[sy](self.s, op_accept(self.l, 9223372036854775807)) {
                     Some(r) => match r {
                         Ok(sv) => {
                             let b = array_repeat(0u8, 1);
-                            match sys_run_in[sy](self.s, op_recv(&sv, array_view_mut(&mut b))) {
-                                Some(n) => { let m = sys_run_in[sy](self.s, op_send(&sv, array_view(&b))); () },
+                            match sys_run_in[sy](self.s, op_recv(&sv, array_view_mut(&mut b), 9223372036854775807)) {
+                                Some(n) => { let m = sys_run_in[sy](self.s, op_send(&sv, array_view(&b), 9223372036854775807)); () },
                                 None => ()
                             };
                             sys_run[sy](op_close(sv));
@@ -34,14 +34,14 @@ handler Echo[sy: Sys, th: Threads](s: Slots[Unit, once], l: &Fd, got: &Atomic[In
                     None => ()
                 }
             } else {
-                match sys_run_in[sy](self.s, op_connect(0x7f000001u32, 8080u16)) {
+                match sys_run_in[sy](self.s, op_connect(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 9223372036854775807)) {
                     Some(r) => match r {
                         Ok(cl) => {
                             let out = array_repeat(0u8, 1);
                             let ok = byte_put(array_view_mut(&mut out), 0, 7u8);
                             let echo = array_repeat(0u8, 1);
-                            match sys_run_in[sy](self.s, op_send(&cl, array_view(&out))) {
-                                Some(n) => match sys_run_in[sy](self.s, op_recv(&cl, array_view_mut(&mut echo))) {
+                            match sys_run_in[sy](self.s, op_send(&cl, array_view(&out), 9223372036854775807)) {
+                                Some(n) => match sys_run_in[sy](self.s, op_recv(&cl, array_view_mut(&mut echo), 9223372036854775807)) {
                                     Some(m) => match byte_get(array_view(&echo), 0) {
                                         Some(x) => { if x == 7u8 { let o = fetch_add(self.got, 7, SeqCst); () } else { () } },
                                         None => ()
@@ -64,7 +64,7 @@ handler Echo[sy: Sys, th: Threads](s: Slots[Unit, once], l: &Fd, got: &Atomic[In
     }
 }
 fn main[sy: Sys, th: Threads, al: Alloc]() -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)) {
         Ok(l) => {
             let got = atomic(0);
             with ex = Echo[sy, th](slots[al](), &l, &got) { ex.nop() };

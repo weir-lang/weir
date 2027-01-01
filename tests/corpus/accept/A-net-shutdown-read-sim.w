@@ -14,8 +14,8 @@ fn check(ok: Bool, what: Str) -> Unit {
 fn both(a: Bool, b: Bool) -> Bool {
     if a { b } else { false }
 }
-fn listen_code[sy: Sys](port: u16) -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, port, 4)) {
+fn listen_code[sy: Sys](at: &Slice u8) -> Int {
+    match sys_run[sy](op_listen(at, 4, 0)) {
         Ok(l) => { sys_run[sy](op_close(l)); 0 },
         Err(e) => e
     }
@@ -25,20 +25,20 @@ fn main[sy: Sys, p: Panic]() -> Int {
     put_str[p](array_view_mut(&mut one), 0, "x");
     let buf: Array[4] u8 = array_repeat(0u8, 4);
     let rec: Array[8] u8 = array_repeat(0u8, 8);
-    match sys_run[sy](op_listen(0x7f000001u32, 9000u16, 4)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x28\x23\x7f\x00\x00\x01", 4, 0)) {
         Ok(l) => {
-            match sys_run[sy](op_connect(0x7f000001u32, 9000u16)) {
+            match sys_run[sy](op_connect(b"\x04\x00\x28\x23\x7f\x00\x00\x01", 9223372036854775807)) {
                 Ok(c) => {
-                    match sys_run[sy](op_accept(&l)) {
+                    match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                         Ok(s) => {
                             check(unit(sys_run[sy](op_shutdown(&c, 0))) == 0, "shut read");
-                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 0, "end of file");
-                            let sent = count(sys_run[sy](op_send(&s, array_view(&one))));
-                            check(both(sent == 1, count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 1), "later byte kept");
-                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 0, "then end of file");
-                            check(listen_code[sy](32768u16) == 98, "listen on the connect's port: EADDRINUSE");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf), 9223372036854775807))) == 0, "end of file");
+                            let sent = count(sys_run[sy](op_send(&s, array_view(&one), 9223372036854775807)));
+                            check(both(sent == 1, count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf), 9223372036854775807))) == 1), "later byte kept");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf), 9223372036854775807))) == 0, "then end of file");
+                            check(listen_code[sy](b"\x04\x00\x00\x80\x7f\x00\x00\x01") == 98, "listen on the connect's port: EADDRINUSE");
                             sys_run[sy](op_close(l));
-                            check(listen_code[sy](9000u16) == 0, "listen beside an accepted end");
+                            check(listen_code[sy](b"\x04\x00\x28\x23\x7f\x00\x00\x01") == 0, "listen beside an accepted end");
                             check(unit(sys_run[sy](op_shutdown(&c, 1))) == 0, "shut write too");
                             sys_run[sy](op_close(s));
                             check(count(sys_run[sy](op_sockname(&c, 1, array_view_mut(&mut rec)))) == 0 -% 107, "peer after both ends: ENOTCONN");
@@ -57,11 +57,11 @@ fn main[sy: Sys, p: Panic]() -> Int {
         },
         Err(e) => event("wrong")
     };
-    match sys_run[sy](op_listen(0x7f000001u32, 9001u16, 4)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x29\x23\x7f\x00\x00\x01", 4, 0)) {
         Ok(l) => {
-            match sys_run[sy](op_connect(0x7f000001u32, 9001u16)) {
+            match sys_run[sy](op_connect(b"\x04\x00\x29\x23\x7f\x00\x00\x01", 9223372036854775807)) {
                 Ok(c) => {
-                    match sys_run[sy](op_accept(&l)) {
+                    match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                         Ok(s) => {
                             let a = unit(sys_run[sy](op_shutdown(&c, 1)));
                             let b = unit(sys_run[sy](op_shutdown(&s, 1)));
@@ -78,21 +78,21 @@ fn main[sy: Sys, p: Panic]() -> Int {
                 },
                 Err(e) => event("wrong")
             };
-            match sys_run[sy](op_connect(0x7f000001u32, 9001u16)) {
+            match sys_run[sy](op_connect(b"\x04\x00\x29\x23\x7f\x00\x00\x01", 9223372036854775807)) {
                 Ok(c) => {
                     check(unit(sys_run[sy](op_shutdown(&l, 1))) == 0, "stopped listener: write shutdown 0");
                     check(unit(sys_run[sy](op_shutdown(&l, 0))) == 0, "read shutdown 0");
-                    match sys_run[sy](op_connect(0x7f000001u32, 9001u16)) {
+                    match sys_run[sy](op_connect(b"\x04\x00\x29\x23\x7f\x00\x00\x01", 9223372036854775807)) {
                         Ok(d) => { sys_run[sy](op_close(d)); event("wrong") },
                         Err(e) => check(e == 111, "connect: ECONNREFUSED")
                     };
-                    match sys_run[sy](op_accept(&l)) {
+                    match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                         Ok(s) => { sys_run[sy](op_close(s)); event("wrong") },
                         Err(e) => check(e == 22, "accept: EINVAL")
                     };
                     check(unit(sys_run[sy](op_shutdown(&l, 2))) == 107, "second shutdown: ENOTCONN");
-                    check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf)))) == 0, "pending connection closed");
-                    check(listen_code[sy](9001u16) == 0, "listen on its port");
+                    check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut buf), 9223372036854775807))) == 0, "pending connection closed");
+                    check(listen_code[sy](b"\x04\x00\x29\x23\x7f\x00\x00\x01") == 0, "listen on its port");
                     sys_run[sy](op_close(c));
                     ()
                 },

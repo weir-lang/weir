@@ -10,6 +10,7 @@ use std::string::{String};
 use ast::{Edges, GroundAtom};
 use check::cx::{CapId, Cx};
 use check::decl::{Admits, CapParam, EffectAt, FnId};
+use check::extent;
 use check::frames::{gives_back};
 use check::limits;
 use check::limits::{WHOLE, admits_all, bit, is_within, owners, row_of};
@@ -172,7 +173,8 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
             || f.entered(cx, x.unit, a).iter().any(|e| {
                 let By::Installed(h, _, _) = e.0 else { return false };
                 f.clause_of(cx, h, e.1).is_some_and(|u| f.is_unending(u))
-            });
+            })
+            || runs_on_own(cx, f, x.unit, a);
         if runs_on { atoms.push(Atom::Ground(GroundAtom::Diverge)) };
         let given = charged(cx, f, x, a);
         for &e in &given { atoms.push(Atom::Effect(e)) };
@@ -203,6 +205,18 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
     if !l.suspends { if let Some(w) = first(cx, f, x, l, Breaks::Pauses) { out.push(w) } };
     if !l.aborts { if let Some(w) = first(cx, f, x, l, Breaks::Aborts) { out.push(w) } };
     out
+}
+
+// Whether act `a` of unit `u` enters a closure's own capability, which may not end for what the closure's
+// type says of it: whoever runs the closure gives it that.
+fn runs_on_own(cx: &mut Cx, f: &Follow, u: usize, a: Act) -> Bool with Alloc, Panic {
+    for &(b, _) in &f.entered(cx, u, a) {
+        let By::Closure(k) = b else { continue };
+        let t = f.owned_ty(cx, k) ?? continue;
+        let l = extent::does(cx, t) ?? return true;
+        if admits(cx, l, Atom::Ground(GroundAtom::Diverge)) { return true }
+    };
+    false
 }
 
 // The residual row of unit `u`, which takes `caps`: the ground atoms in their order, then the effects by

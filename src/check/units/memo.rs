@@ -105,6 +105,8 @@ pub(in crate::check) struct Entry {
     /// The units whose code it runs without reading their summary (`Reads::reached`): a
     /// replay instantiates them as the check did, and reads nothing of them.
     pub(in crate::check) reached: Vec<UnitName>,
+    /// What the rounds had settled its unit's bounds at (`Reads::floor`).
+    floor: Vec<Constraint>,
     pub(in crate::check) summary: Arc<InstSummary>,
     pub(in crate::check) diags: Vec<Diag>,
     /// A function body's residual row (R-Residual); empty for other units.
@@ -144,6 +146,7 @@ impl Entry {
                 .collect(),
             glue: reads.glue.into_iter().map(glue).collect(),
             reached: reads.reached.into_iter().map(UnitName::of).collect(),
+            floor: reads.floor,
             summary,
             diags,
             residual,
@@ -205,8 +208,9 @@ impl<'p> Replayable<'p> {
 pub(in crate::check) struct Memo {
     pub(in crate::check) entries: Vec<Arc<Entry>>,
     /// The reusable checks of an earlier run (`Memo::reusable`) of units this run has no
-    /// instance of (`check::report_reach` checks some units only): still keyed by an unchanged
-    /// declaration and environment, so a later run may reuse them. No read of this run.
+    /// instance of, and, where it checked some units only (`check::report_reach`), those of the
+    /// others that it did not reuse: still keyed by an unchanged declaration and environment, so
+    /// a later run may reuse them. No read of this run.
     pub(in crate::check) kept: Vec<Arc<Entry>>,
     /// Whether the program had no expansive type use: every type query depends on it.
     pub(in crate::check) finite: bool,
@@ -280,9 +284,9 @@ pub(in crate::check) struct Reuse<'p> {
 }
 
 impl<'p> Reuse<'p> {
-    /// The first check of `unit` that would read now what it read, each summary as `view`
-    /// publishes it and the drop-glue memo stepping through the same states (`View::replay`),
-    /// which leaves `view`'s memo as that check left it.
+    /// The first check of `unit` that would read now what it read, its bounds settled where they
+    /// were, each summary as `view` publishes it and the drop-glue memo stepping through the same
+    /// states (`View::replay`), which leaves `view`'s memo as that check left it.
     pub(in crate::check) fn replay(
         &self,
         unit: Unit<'p>,
@@ -290,7 +294,8 @@ impl<'p> Reuse<'p> {
     ) -> Option<Rc<Replayable<'p>>> {
         let replays = |e: &&Rc<Replayable<'p>>| {
             let units = e.reads.iter().map(|&(u, _)| u);
-            view.replay(units.zip(&e.entry.summaries), &e.entry.glue, &e.glue)
+            view.floor(unit) == e.entry.floor
+                && view.replay(units.zip(&e.entry.summaries), &e.entry.glue, &e.glue)
         };
         let found = (self.replayable.get(&unit).into_iter().flatten()).find(replays);
         found.map(Rc::clone)
@@ -301,12 +306,19 @@ impl<'p> Reuse<'p> {
         self.replayable.get(&unit).is_some_and(|r| !r.is_empty())
     }
 
-    /// The checks of the units `view` has no instance of: a run that checked some units only
-    /// (`check::report_reach`) keeps them for a later one.
+    /// The checks of the units `view` has no instance of, which a run keeps for a later one.
     pub(in crate::check) fn unchecked(self, view: &View<'p>) -> Vec<Arc<Entry>> {
         (self.entries.into_iter())
             .filter(|(u, _)| view.instance_of(*u).is_none())
             .flat_map(|(_, es)| es)
+            .collect()
+    }
+
+    /// The checks that are none of `entries`, those a run ran or reused.
+    pub(in crate::check) fn unused(self, entries: &[Arc<Entry>]) -> Vec<Arc<Entry>> {
+        let used: FxSet<*const Entry> = entries.iter().map(Arc::as_ptr).collect();
+        (self.entries.into_values().flatten())
+            .filter(|e| !used.contains(&Arc::as_ptr(e)))
             .collect()
     }
 }

@@ -73,10 +73,7 @@ fn persist(n: &Node, d: &mut Disk, out: &Outbox) with Alloc, Panic {
     if let Some(h) = out.hard { d.hard = h }
     if let Some(s) = &out.snapshot {
         let covered = (s.last_index.v -| d.base.v).wrap::<usize>();
-        let keep = d.log.len -| covered;
-        d.log.reverse();
-        d.log.truncate(keep);
-        d.log.reverse();
+        if covered <= d.log.len { d.log.remove_range(0, covered) } else { d.log.clear() }
         d.base = s.last_index;
         d.snap = Some(clone_snapshot(s));
     }
@@ -102,10 +99,7 @@ fn clone_snapshot(s: &Snapshot) -> Snapshot with Alloc {
 // What node `i` finds on its disk at a restart.
 fn recover(d: &Disk) -> Boot with Alloc {
     let snap = d.snap.as_ref().map(|s| clone_snapshot(s));
-    let entries: Buf<Entry> = Buf::with_capacity(d.log.len);
-    for e in &d.log {
-        entries.push(clone_entry(e));
-    }
+    let entries: Buf<Entry> = d.log.iter().map(|e| clone_entry(e)).collect_exact();
     Boot { hard: d.hard, snapshot: snap, entries: entries }
 }
 
@@ -118,25 +112,15 @@ fn step(c: &mut Cluster, i: usize, input: Input) with Alloc, Panic {
     for a in &out.applied {
         m.applied.push(*a);
     }
-    let msgs = replace(&mut out.msgs, Buf::new());
-    msgs.reverse();
-    while let Some(msg) = msgs.pop() {
-        c.wire.push(msg);
-    }
-    let replies = replace(&mut out.replies, Buf::new());
-    replies.reverse();
-    while let Some(a) = replies.pop() {
-        c.answers.push(a);
-    }
+    c.wire.append(&mut out.msgs);
+    c.answers.append(&mut out.replies);
 }
 
 // Delivers what is on the wire, and what that provokes, until it is quiet.
 fn deliver(c: &mut Cluster) with Alloc, Panic {
     let rounds = 0;
     while c.wire.len > 0 && rounds < 100 {
-        let batch = replace(&mut c.wire, Buf::new());
-        batch.reverse();
-        while let Some(m) = batch.pop() {
+        for m in replace(&mut c.wire, Buf::new()).into_iter() {
             let from = m.from.slot();
             let to = m.to.slot();
             if c.up[to] && !c.cut[to] && !c.cut[from] {

@@ -6,6 +6,7 @@ use std::buf::{Buf};
 use std::string::{String};
 use std::test::{assert_eq};
 use lsp::answer::{Diagnostic, Highlight, Hover, Location, Markup, Severity};
+use lsp::attribute;
 use lsp::complete::{complete, one_line};
 use lsp::declared::{doc, head, shown};
 use lsp::document::{Document, Documents, uri_of};
@@ -19,7 +20,7 @@ use lsp::signature::{signature};
 use lsp::source::{name_of, path_to};
 use lsp::text::{Position, Range, Text};
 use lsp::typer::{TyId, Typer, UNKNOWN, parent, path_before};
-use lsp::world::{Node, OWN, World};
+use lsp::world::{Node, OWN, UnitId, World, joined_path};
 use surface::token::{Hole, Ident, Kw, Label, Sym, Tok};
 use surface::tree::{Id, Kind, Tree};
 
@@ -137,8 +138,22 @@ impl Asked {
         Settled,
     {
         let w = &self.w;
-        let is_name = self.token() is Some(Ident(_) | Kw(SelfValue));
+        let is_name = self.token() is Some(Ident(_) | Kw(SelfValue | SelfType));
         let out = String::new();
+        if let Some(a) = attribute_at(w.tree(OWN), self.at) {
+            let says = attribute::about(w.tree(OWN).text(w.src(OWN), a))?;
+            return Some(Hover { contents: Markup { value: says } })
+        };
+        if let Some(u) = module_at(w, self.at) {
+            out.push_fmt(f"```weir\n{w.path(u)}\n```");
+            // Its own doc comment, which opens it.
+            for line in w.src(u).lines(), k in 0usize.. {
+                let line = line.strip_prefix(b"//!") ?? break;
+                out.push_str(if k == 0 { "\n\n" } else { "\n" });
+                out.push_utf8_lossy(line.strip_prefix(b" ") ?? line)
+            };
+            return Some(Hover { contents: Markup { value: out } })
+        };
         let local = if is_name { binder(w, &self.locals, self.at) } else { None };
         if let Some(b) = local {
             out.push_fmt(f"```weir\n{local_shown(w, now, b)?}\n```")
@@ -191,9 +206,12 @@ impl Asked {
 
     fn definition(&self, v: View) -> Option<Location> with Alloc {alloc: tail}, Files, Lock, Panic {
         let w = &self.w;
-        if !(self.token() is Some(Ident(_) | Label | Kw(SelfValue))) { return None };
+        if !(self.token() is Some(Ident(_) | Label | Kw(SelfValue | SelfType))) { return None };
         if let Some(b) = binder(w, &self.locals, self.at) {
             return Some(Location { uri: v.doc.uri.clone(), range: range(&v.doc.text, w, b) })
+        };
+        if let Some(u) = module_at(w, self.at) {
+            return Some(Location { uri: uri_of(w.file(u)), range: Range::ZERO })
         };
         located(v, w, meaning(w, self.at)?)
     }
@@ -375,8 +393,10 @@ fn local_shown(w: &World, now: &Document, b: Id) -> Option<String> with
     let (tree, src) = (w.tree(OWN), w.src(OWN));
     let name = plain(tree.text(src, b));
     let n = parent(tree, b)?;
-    if tree.kind(n) is Some(StmtWith | ExprWith) { return Some(head(tree, src, n)) };
-    if tree.kind(n) is Some(RowAtom) { return Some(one_line(tree.text(src, n))) };
+    if tree.kind(n) is Some(StmtWith | ExprWith | Const) { return Some(head(tree, src, n)) };
+    if tree.kind(n) is Some(RowAtom | TParam | OpParam) {
+        return Some(one_line(tree.text(src, n)))
+    };
     let l = binding(tree, b)?;
     match l.from {
         Type(ty) if l.pattern.is_none() => {
@@ -412,6 +432,20 @@ fn value(w: &World, now: &Document, n: Node) -> Option<String> with
     let v = Settled.value_of(now, tree.lo(name_of(tree, n.id)?))?;
     let text = w.text(n).trim_end_with(|c| c == b';');
     if text.ends_with(v.as_bytes()) { None } else { Some(v) }
+}
+
+// The module that token `t` ends the path of, in a `use`.
+fn module_at(w: &World, t: Id) -> Option<UnitId> with Alloc {alloc: tail}, Files, Lock, Panic {
+    let (tree, src) = (w.tree(OWN), w.src(OWN));
+    if !tree.is(parent(tree, t)?, Kind::Use) || !(tree.tok(t) is Some(Ident(_))) { return None };
+    let (path, _) = path_before(tree, src, t);
+    w.module(OWN, &joined_path(&path, tree.text(src, t)))
+}
+
+// The attribute, `#[…]`, that token `t` is of.
+fn attribute_at(tree: &Tree, t: Id) -> Option<Id> with Panic {
+    let n = parent(tree, t)?;
+    if tree.is(n, Kind::ItemAttr) { Some(n) } else { None }
 }
 
 // The type that the `impl` around `n` is of.

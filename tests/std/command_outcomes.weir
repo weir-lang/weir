@@ -1,0 +1,176 @@
+// How a program that `std::command` runs may end, on the simulated device, whose programs are scripts
+// (docs/systems.md §28.1): its status, what it was given, what it wrote within the limit, and why one
+// does not start. Under both executors.
+use std::command;
+use std::command::{Command, Output, Processes, Program, SearchPath, Stdio, search_path};
+use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_mkdirat, op_openat, op_symlinkat, op_write_at, sys_run};
+use std::error::{ErrorKind};
+use std::fs;
+use std::fs::{Dir, Fs, cwd};
+use std::string::{println};
+
+fn put(dir: &Dir, name: &[u8], text: &[u8], mode: Int) with Sys {
+    if let Ok(f) = sys_run(op_openat(dir.fd(), name, OPEN_WRITE | OPEN_CREATE, mode)) {
+        let _ = sys_run(op_write_at(&f, text, 0));
+        let _ = sys_run(op_close(f));
+    }
+}
+
+fn show(name: &[u8], r: Result<Output, ErrorKind>) with Free, Stdout {
+    match r {
+        Ok(o) => {
+            let more = if o.cut { " and more" } else { "" };
+            println(f"{name:?}: {o.status}, {o.stdout.as_slice():?}, {o.stderr.as_slice():?}{more}")
+        },
+        Err(e) => println(f"{name:?}: {e:?}"),
+    }
+}
+
+fn run(dir: &Dir, name: &[u8]) with Alloc portable, Fs, Processes, Stdout {
+    let prog = match Program::open(dir, name) {
+        Ok(p) => p,
+        Err(e) => return println(f"{name:?}: no file, {e:?}"),
+    };
+    let c = Command::new(name).arg(b"a b").arg(b"").var(b"K", b"v=w").input(b"in");
+    show(name, c.output(&prog, dir, 12, None))
+}
+
+const NAMES: [&[u8]; 8] = [
+    b"true",
+    b"false",
+    b"told",
+    b"killed",
+    b"long",
+    b"none",
+    b"data",
+    b"junk",
+];
+
+fn suite(dir: &Dir) with Alloc portable, Fs, Processes, Stdout {
+    for name in &NAMES { run(dir, *name) };
+    if let Ok(prog) = Program::open(dir, b"told") {
+        let c = Command::new(b"told").arg(b"a\0b");
+        show(b"a NUL", c.output(&prog, dir, 9, None));
+        let c = Command::new(b"told").var(b"a=b", b"");
+        show(b"a name", c.output(&prog, dir, 9, None));
+        // The last word on a variable is the one that counts.
+        let c = Command::new(b"v").var(b"A", b"1").var(b"AB", b"2").var(b"A", b"3").var(b"B", b"4");
+        show(b"set twice", c.var(b"AB", b"5").output(&prog, dir, 99, None));
+        // An output nobody asked for goes nowhere.
+        let c = Command::new(b"told").stdout(Stdio::Null);
+        match c.status(&prog, dir, None) {
+            Ok(s) => println(f"status: {s}"),
+            Err(e) => println(f"status: {e:?}"),
+        };
+        // An input that nobody took is at its end, or `cat` would wait for ever.
+        let c = Command::new(b"told").stdin(Stdio::Piped);
+        show(b"piped", c.output(&prog, dir, 5, None));
+        if let Ok(s) = c.status(&prog, dir, None) { println(f"piped: {s}") };
+        if let Ok(c) = c.spawn(&prog, dir) && let Ok(s) = c.wait(None) { println(f"piped: {s}") }
+    }
+}
+
+fn find(path: &SearchPath, name: &[u8]) with Fs, Processes, Stdout {
+    match path.find(name) {
+        Ok(_) => println(f"{name:?} is there"),
+        Err(e) => println(f"{name:?}: {e:?}"),
+    }
+}
+
+fn main() with Alloc portable, Panic, Reactor, Stdout, Sys {
+    with fs::Blocking;
+    let dir = cwd().expect("a directory");
+    put(&dir, b"true", b"#!sim\n", 0o755);
+    put(&dir, b"false", b"#!sim\nexit 1\n", 0o755);
+    put(&dir, b"told", b"#!sim\nargs\nenv\nerr oops\ncat\nexit 7\n", 0o755);
+    put(&dir, b"killed", b"#!sim\nout a\nkill 6\nout b\n", 0o755);
+    put(&dir, b"long", b"#!sim\nfill out 30\nfill err 12\nexit 0\n", 0o755);
+    put(&dir, b"data", b"#!sim\n", 0o644);
+    put(&dir, b"junk", b"#!sim\nfly\n", 0o755);
+    {
+        with command::Blocking;
+        println("blocking");
+        suite(&dir)
+    };
+    {
+        with command::Evented(slots());
+        println("evented");
+        suite(&dir)
+    };
+    let _ = sys_run(op_mkdirat(dir.fd(), b"bin", 0o755));
+    put(&dir, b"bin/tool", b"#!sim\n", 0o755);
+    let bin = dir.open_dir(b"bin").expect("bin");
+    put(&dir, b"bin/data", b"#!sim\n", 0o644);
+    put(&dir, b"bin/only", b"#!sim\nout ran\n", 0o111);
+    let _ = sys_run(op_symlinkat(dir.fd(), b"../told", b"bin/away"));
+    let names = [b"tool", b"true", b"data", b"none", b"only", b"away", b"bin/tool", b".", b""];
+    with command::Blocking;
+    println("directories");
+    for name in names { find(&SearchPath::of(&[&bin, &dir]), name) };
+    // The system's own is `bin` alone.
+    println("the system's");
+    let path = search_path().expect("a search path");
+    for name in names { find(&path, name) };
+    for name in [b"only", b"away"] {
+        if let Ok(prog) = path.find(name) {
+            show(name, Command::new(b"x").output(&prog, &dir, 99, None))
+        }
+    }
+}
+
+//> blocking
+//> b"true": exit status 0, b"", b""
+//> b"false": exit status 1, b"", b""
+//> b"told": exit status 7, b"told\na b\n\nK=", b"oops\n" and more
+//> b"killed": signal 6, b"a\n", b""
+//> b"long": exit status 0, b"xxxxxxxxxxxx", b"xxxxxxxxxxxx" and more
+//> b"none": no file, NotFound
+//> b"data": PermissionDenied
+//> b"junk": ExecFormatError
+//> b"a NUL": InvalidInput
+//> b"a name": InvalidInput
+//> b"set twice": exit status 7, b"v\nA=3\nB=4\nAB=5\n", b"oops\n"
+//> status: exit status 7
+//> b"piped": exit status 7, b"told\n", b"oops\n"
+//> piped: exit status 7
+//> piped: exit status 7
+//> evented
+//> b"true": exit status 0, b"", b""
+//> b"false": exit status 1, b"", b""
+//> b"told": exit status 7, b"told\na b\n\nK=", b"oops\n" and more
+//> b"killed": signal 6, b"a\n", b""
+//> b"long": exit status 0, b"xxxxxxxxxxxx", b"xxxxxxxxxxxx" and more
+//> b"none": no file, NotFound
+//> b"data": PermissionDenied
+//> b"junk": ExecFormatError
+//> b"a NUL": InvalidInput
+//> b"a name": InvalidInput
+//> b"set twice": exit status 7, b"v\nA=3\nB=4\nAB=5\n", b"oops\n"
+//> status: exit status 7
+//> b"piped": exit status 7, b"told\n", b"oops\n"
+//> piped: exit status 7
+//> piped: exit status 7
+//> directories
+//> b"tool" is there
+//> b"true" is there
+//> b"data": PermissionDenied
+//> b"none": NotFound
+//> b"only" is there
+//> b"away": LeavesDirectory
+//> b"bin/tool": InvalidInput
+//> b".": InvalidInput
+//> b"": InvalidInput
+//> the system's
+//> b"tool" is there
+//> b"true": NotFound
+//> b"data": PermissionDenied
+//> b"none": NotFound
+//> b"only" is there
+//> b"away" is there
+//> b"bin/tool": InvalidInput
+//> b".": InvalidInput
+//> b"": InvalidInput
+//> b"only": exit status 0, b"ran\n", b""
+//> b"away": exit status 7, b"x\n", b"oops\n"
+//> outcome: value ()
+//> trace:

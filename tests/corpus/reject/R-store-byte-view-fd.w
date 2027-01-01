@@ -13,8 +13,8 @@ fn main[sy: Sys, p: Panic]() -> Int {
     let h = H { r: &z };
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            match sys_run[sy](op_openat(&d, array_view(&f), 6)) { Ok(w) => { sys_run[sy](op_write_at(&w, array_view(&f), 0usize)); sys_run[sy](op_close(w)); () }, Err(e) => () };
-            let r = match sys_run[sy](op_openat(&d, array_view(&f), 65)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 6, 0o644)) { Ok(w) => { sys_run[sy](op_write_at(&w, array_view(&f), 0usize)); sys_run[sy](op_close(w)); () }, Err(e) => () };
+            let r = match sys_run[sy](op_openat(&d, array_view(&f), 65, 0o644)) {
                 Ok(m) => {
                     keep(&mut h, &m);
                     sys_run[sy](op_close(m));

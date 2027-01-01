@@ -841,9 +841,13 @@ Serves the language server over stdio for `.w` and `.weir` files. It has no opti
 It answers diagnostics, hover (a local or an expression as `name: Type` or its type, spelled as the file writes types;
 a function, method or op by its signature and doc comment;
 other items by their interface, effects by their declaration;
+an attribute by what it does, a module in a `use` by the doc comment that opens its file;
 items named as written), completion in `.weir` files (after `e.` the fields and methods of `e`'s type as the check typed it, else as the declarations `e`'s initializer calls give it, nothing when neither does;
 those methods are its own, the ones the traits it implements give it, derived and provided ones included, and for a slice, a byte view or an iterator the std functions that are its methods (surface.md §10 "A view's methods"); a string or byte-string literal starts `e` as a local bound to it would;
+after `c.` the operations of the effect that capability `c` is of;
 after `p::` the modules under `p` and module `p`'s `pub` items, or a type's variants and associated functions, and after `T::` the associated functions and consts its traits give `T`; in a `use` before its first `::` the package's root modules, its dependencies' names and `std`;
+where one place takes few names, those: in the braces of a literal or a pattern the fields it does not name yet, after `#[` the attributes the item takes, after `within` the limits, after the `:` of a `struct`, an `enum` or a `handler` what may stand there, after the `=` of `impl Tr for T =` the derives of `Tr`, each with its `use`, after a handler's last `..` the capabilities of its row;
+where a pattern starts, in a `match` or after `is`, the variants of what is matched, first;
 elsewhere the names in scope, the built-in functions and the keywords, and once a name is begun the `pub` items of modules the file does not import, each with its `use` as an additional edit), definition, references, document highlight, rename, document symbols, formatting, code actions and work-done progress.
 In a package, completion reads every module under its root and under each `dep`'s root, whether or not a file imports it, an open file as the editor has it; a module file created or removed outside the editor is seen once the manifest, or a module file not yet seen, is next opened, saved or closed in the editor, and one changed outside it once it is.
 A begun name offers at most 100 items that need a `use`, the list then marked incomplete so the editor asks again as the name grows.
@@ -858,7 +862,7 @@ Inlay hints (`textDocument/inlayHint`, `.weir` files) show what elaboration know
 and `with A, B` where a closure passed for an `Fn` bound would write its row: such a row is never written, and elaboration infers it from what the body performs (surface.md §10, "A closure literal's row"); an empty row shows nothing, and a function's row, always written, gets no hint.
 While the buffer does not elaborate, the hints are those of its last text that did, each where the edit since leaves its whole `let` or closure unchanged.
 A request for one range supersedes only an earlier one for the same range, so a client's requests for each range it shows are all answered; a client that sets `workspace.inlayHint.refreshSupport` is sent `workspace/inlayHint/refresh` when a module's edit re-checks a document that loads it.
-Signature help (`textDocument/signatureHelp`, triggered by `(` and `,`, `.weir` files) shows, inside a call's argument list, the callee's declaration on one line with its `with` row and `requires`, its doc comment, and the parameter the position is at:
+Signature help (`textDocument/signatureHelp`, triggered by `(` and `,`, `.weir` files) shows, inside a call's argument list, the callee's declaration on one line with its `with` row and `requires`, its doc comment, and the parameter the position is at, a handler's state in `with H(` and a tuple struct's fields among them:
 the commas of the call's own list before it, never those inside a nested call, a string, a closure's parameters or type arguments; a receiver written before `.` is counted as the first; an argument past the last parameter is at the last. Outside a call the answer is `null`.
 The callee is what the name resolves to, a method its receiver's type's; while the buffer does not elaborate, it is resolved in its last text that did, at its place there, or for a call typed since by its name there, a method among those of the type its receiver, a local, has there.
 
@@ -1001,6 +1005,7 @@ It runs:
 - `scripts/rule30_test.sh` (build.rs: an optimized build under `CARGO_INCREMENTAL=1` fails naming rule 30 and decision 3859; one under `0`, unset, or a debug build passes);
 - `scripts/records_test.sh` ([`just records`](#just-records));
 - `scripts/perf_counted_test.sh` (bench/perf_counted.sh, the benches' reading of `perf stat -x,`: a hybrid CPU's line per PMU, the one not run on `<not counted>`, gives the counted value, two counted lines their sum, and an event with none fails naming it);
+- `scripts/bootstrap_test.sh` (scripts/bootstrap.py's choice of what makes `weir1`, with no build: the last `weir`, the Rust one where there is none or that one is too old, and exit 2 where `from=` named it);
 - and `cargo fmt --check`.
 
 All of it in the `gate` profile `check` uses (optimized, assertions and overflow checks on, never incremental: the recipe exports `CARGO_INCREMENTAL=0`; decision 6901);
@@ -1021,6 +1026,7 @@ It runs:
 - `scripts/weir_mutants_test.sh`;
 - `scripts/rule30_test.sh`;
 - `scripts/perf_counted_test.sh`;
+- `scripts/bootstrap_test.sh`;
 - `scripts/handoff_test.sh`;
 - `scripts/records_test.sh`;
 - `just rule19-test`;
@@ -1350,9 +1356,9 @@ It keeps its per-program results in a `mktemp -d` under `TMPDIR` until it writes
 
 `just bootstrap` (`scripts/bootstrap.py`; docs/selfhosting.md) prints a line a step: wall time, CPU time, peak memory, size and hash. Everything it makes is in target/bootstrap (`out=<dir>` for another).
 
-It copies `std/` and `selfhost/` first, so an edit during the run changes nothing. `target/selfhost/weir`, the last one made, makes `weir1`, and is replaced by the result with its files in it (`weir pack`). With none there, the Rust `weir` and clang make `asm1`, of `selfhost/asm.weir`; `asm1` makes the runtime's objects and `asm2`, which makes `weir1`. After `asm1`, `PATH` holds only stand-ins for `clang`, `cc`, `ld` and the like that record their caller and fail.
+It copies `std/` and `selfhost/` first, so an edit during the run changes nothing. `target/selfhost/weir`, the last one made, makes `weir1`, and is replaced by the result with its files in it (`weir pack`). With none there, or where that one is too old to make `weir1` (which one line says), the Rust `weir` and clang make `asm1`, of `selfhost/asm.weir`; `asm1` makes the runtime's objects and `asm2`, which makes `weir1`. After `asm1`, `PATH` holds only stand-ins for `clang`, `cc`, `ld` and the like that record their caller and fail.
 
-- `from=<weir>`: `weir1` by that self-hosted `weir`; `rust`: by the Rust one's way, whatever was made last;
+- `from=<weir>`: `weir1` by that self-hosted `weir`, or exit 2; `rust`: by the Rust one's way, whatever was made last;
 - `plain`: builds without `-O`, which leaves the optimiser out of a difference;
 - `diverse`: a second first `weir`, `llvm1`, by the Rust `weir` and clang alone, which takes far longer; the `llvm2` it makes must be `weir2`;
 - `unchecked`: leaves out `weir2 check selfhost/weir.weir`, the last step;

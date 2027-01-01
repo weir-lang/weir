@@ -35,8 +35,8 @@ fn main[sy: Sys, p: Panic]() -> Int {
     let short: Array[127] u8 = array_repeat(0u8, 127);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let made = unit(sys_run[sy](op_mkdirat(&d, array_view(&dn))));
-            match sys_run[sy](op_openat(&d, array_view(&f), 6)) {
+            let made = unit(sys_run[sy](op_mkdirat(&d, array_view(&dn), 0o755)));
+            match sys_run[sy](op_openat(&d, array_view(&f), 6, 0o644)) {
                 Ok(fd) => {
                     let w = sys_run[sy](op_write_at(&fd, array_view(&data), 0usize));
                     sys_run[sy](op_close(fd));
@@ -63,7 +63,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
             put_str[p](array_view_mut(&mut fslash), 0, "f/");
             check(count(sys_run[sy](op_statat(&d, array_view(&fslash), 0, array_view_mut(&mut rec)))) == 0 -% 20, "file slash: ENOTDIR");
             sys_run[sy](op_timeout(5));
-            match sys_run[sy](op_openat(&d, array_view(&f), 2)) {
+            match sys_run[sy](op_openat(&d, array_view(&f), 2, 0o644)) {
                 Ok(fd) => {
                     let w = sys_run[sy](op_write_at(&fd, array_view(&data), 1usize));
                     let r = count(sys_run[sy](op_fstat(&fd, array_view_mut(&mut rec))));
@@ -86,10 +86,10 @@ fn main[sy: Sys, p: Panic]() -> Int {
             };
             let mn: Array[1] u8 = array_repeat(0u8, 1);
             put_str[p](array_view_mut(&mut mn), 0, "m");
-            let rn = unit(sys_run[sy](op_renameat(&d, array_view(&ln), array_view(&mn))));
+            let rn = unit(sys_run[sy](op_renameat(&d, array_view(&ln), array_view(&mn), 0)));
             let r = count(sys_run[sy](op_statat(&d, array_view(&mn), 0, array_view_mut(&mut rec))));
             check(both(rn +% r == 128, both(u32_at[p](array_view(&rec), 104usize) == 7, u32_at[p](array_view(&rec), 88usize) == 0)), "renamed link: changed at 7 ns only");
-            match sys_run[sy](op_openat(&d, array_view(&dn), 33)) {
+            match sys_run[sy](op_openat(&d, array_view(&dn), 33, 0o644)) {
                 Ok(dd) => {
                     let rm = unit(sys_run[sy](op_removeat(&d, array_view(&dn))));
                     let r = count(sys_run[sy](op_fstat(&dd, array_view_mut(&mut rec))));

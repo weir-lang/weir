@@ -13,6 +13,7 @@
 use std::buf::{Buf};
 use std::cmp::{Reverse, max};
 use std::heap::{BinaryHeap};
+use std::iter::{successors};
 use native::mir::{Cast, Fun, Inst, Mir, Reg, Rep, Slot, Val, bytes, each_def, each_use, written};
 use wasm::flow::{Flow};
 use wasm::ins::{Ty};
@@ -468,12 +469,12 @@ impl Plan {
             if self.vars.is_memory(Slot(k)) {
                 let align = max(s.align, 1).wrap::<u32>();
                 self.align = max(self.align, align);
-                at = (self.size + align - 1) & !(align - 1);
+                at = self.size.align_up(align);
                 self.size = at + u32::try_from(s.size).expect("a frame of 4 GB")
             };
             self.slots.push(at)
         };
-        self.size = (self.size + self.align - 1) & !(self.align - 1)
+        self.size = self.size.align_up(self.align)
     }
 }
 
@@ -491,12 +492,10 @@ fn given_type(params: &[Rep], n: u32) -> usize {
 // outermost loop that holds the use alone.
 fn lived(flow: &Flow, def: usize, b: usize, at: u32) -> u32 with Panic {
     let to = 2 * at;
-    let next = flow.inner[b];
-    while let Some(l) = next {
+    for l in successors(flow.inner[b], |l| flow.loops[l].outer) {
         let l = flow.loops[l];
         if l.head <= def && def <= l.end { break };
-        to = 2 * u32::try_from(flow.blocks[l.end].1).expect("a function's instructions") + 1;
-        next = l.outer
+        to = 2 * u32::try_from(flow.blocks[l.end].1).expect("a function's instructions") + 1
     }
     to
 }
