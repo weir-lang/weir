@@ -230,6 +230,9 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
     // Units that perform `diverge` themselves: a `loop`, or a call of a `dyn` box, which may
     // reach itself through a store with no call-graph cycle (R-Dyn clause 8).
     let mut diverging: Vec<bool> = Vec::new();
+    // What each does that no clause runs: the installation of a CPU feature's handler, which halts
+    // where the CPU lacks it, and a `par` (R-GroundCharge clause 1).
+    let mut charged: Vec<Ground> = Vec::new();
     // What each body destroys by type: in all of it, and outside `held` closures.
     let mut by_type: Vec<ByType> = Vec::new();
     // Handlers whose clauses or `finally` resume: what they destroy may be a value of the
@@ -296,6 +299,7 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
         let (mut canon_out, mut canon_frame) = (HashSet::new(), HashSet::new());
         let boxes = dyn_calls(&bodies);
         let mut diverges = false;
+        let mut charge = Ground::NONE;
         let mut has_resume = false;
         let (mut destroys, mut frame_destroys) = (ByType::default(), ByType::default());
         for b in blocks {
@@ -315,7 +319,14 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
                             here.glue = builtin_destroys(b);
                         }
                     }
-                    ExprKind::With { handler, .. } => out.push(Unit::Handler(handler)),
+                    ExprKind::With { handler, .. } => {
+                        let asks = (idx.handler(handler)).and_then(prelude::Feature::of_handler);
+                        if asks.is_some() {
+                            charge = charge.with(GroundAtom::Halt);
+                        }
+                        out.push(Unit::Handler(handler))
+                    }
+                    ExprKind::Par { .. } => charge = charge.union(prelude::PAR_GROUND),
                     // Which declaration serves the type is known only at instantiation.
                     ExprKind::WithCanon { effect, .. } => {
                         let handlers =
@@ -366,6 +377,7 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
         succ.push(out);
         frame_succ.push(frame_out);
         diverging.push(diverges);
+        charged.push(charge);
         resumes.push(has_resume);
         by_type.push(destroys);
         frame_by_type.push(frame_destroys);
@@ -486,6 +498,7 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
             if (cyclic && rec.unbounded[m]) || diverging[m] {
                 atoms.insert(DIVERGE.to_string());
             }
+            atoms.extend(charged[m].iter().map(|g| g.name().to_string()));
             let row = row_of(m);
             for &n in edges[m].iter().filter(|&&n| comp_of[n] != c) {
                 let d = (declared_ambient[n].as_ref()).unwrap_or(&comp_ambient[comp_of[n]]);

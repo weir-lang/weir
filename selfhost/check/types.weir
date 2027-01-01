@@ -251,6 +251,10 @@ impl Mentions {
     const ERROR: Mentions = Mentions(8);
     const REGIONS: Mentions = Mentions(2 | 4);
     const ANSWER: Mentions = Mentions(16);
+    // A length that a `const` gives.
+    const LENGTH: Mentions = Mentions(32);
+    // What `Types::bare` replaces.
+    const ASIDE: Mentions = Mentions(2 | 4 | 32);
     // What a use of a declaration replaces.
     const LEAVES: Mentions = Mentions(1 | 2 | 4);
 
@@ -307,6 +311,9 @@ pub struct Types {
     fields: Option<IdMap<TyId, List<TyId>>>,
     // What `bare` answered of each type.
     bares: IdMap<TyId, TyId>,
+    // By `const`, the lengths that were found after the types were read (interp::compile::layout
+    // `measure`): none for the checker.
+    lengths: Buf<Option<u64>>,
     // Whether some type of the program has infinitely many instances (W-Type clause 13).
     endless: Bool,
 }
@@ -333,6 +340,7 @@ impl Types {
             insides: relisted(&self.insides),
             fields: self.fields.clone(),
             bares: self.bares.clone(),
+            lengths: self.lengths.clone(),
             endless: self.endless,
         }
     }
@@ -416,6 +424,7 @@ impl Types {
             insides: ListInterner::new(),
             fields: None,
             bares: IdMap::new(),
+            lengths: Buf::new(),
             endless: false,
         };
         let slice = TyId(14);
@@ -567,7 +576,8 @@ impl Types {
             Ty::Boxed(r, u) | Ty::Ref(r, u) | Ty::Ptr(r, u) | Ty::Gen(r, u) | Ty::Rc(_, r, u) => {
                 region_mark(r).and(self.mark(u))
             },
-            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) => self.mark(u),
+            Ty::Array(n, u) => self.mark(u).and(length_mark(n)),
+            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Atomic(u) => self.mark(u),
             Ty::Mutex(u) | Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => self.mark(u),
             Ty::Mem(r) => region_mark(r),
             // `home` in what it lists is its own region, whatever holds it.
@@ -579,7 +589,8 @@ impl Types {
             Ty::Fn(f) => self.fn_mark(f),
             Ty::Dyn(r, _, _, f) => region_mark(r).and(self.fn_mark(f)),
             Ty::Unit | Ty::Int | Ty::Bool | Ty::Char | Ty::Str | Ty::Never => Mentions::NOTHING,
-            Ty::Fixed(_) | Ty::Float(_) | Ty::Simd(_, _) | Ty::Mask(_, _) => Mentions::NOTHING,
+            Ty::Simd(n, _) | Ty::Mask(n, _) => length_mark(n),
+            Ty::Fixed(_) | Ty::Float(_) => Mentions::NOTHING,
             Ty::NewQueue | Ty::NewSlots | Ty::Waker | Ty::Fd | Ty::Group => Mentions::NOTHING,
             Ty::Answer => Mentions::ANSWER,
         }
@@ -750,8 +761,10 @@ impl Types {
             },
             Ty::Array(n, u) => {
                 let u = self.rebuild(u, what, depth);
-                self.of(Ty::Array(n, u))
+                self.of(Ty::Array(self.length(n), u))
             },
+            Ty::Simd(n, l) => self.of(Ty::Simd(self.length(n), l)),
+            Ty::Mask(n, l) => self.of(Ty::Mask(self.length(n), l)),
             _ => t,
         }
     }
@@ -822,13 +835,26 @@ impl Types {
         self.rebuild(t, Mentions::REGIONS, 0)
     }
 
+    // The number `n` is, where that is known.
+    fn length(&self, n: Len) -> Len with Panic {
+        let Len::Const(c) = n else { return n };
+        let c = usize::from(c.0);
+        if c < self.lengths.len() && let Some(k) = self.lengths[c] { Len::Lit(k) } else { n }
+    }
+
+    // Takes the lengths that the `const`s are, by `const`, for `bare` to read.
+    pub fn measured(&mut self, lengths: Buf<Option<u64>>) with Alloc {
+        self.lengths = lengths;
+        self.bares = IdMap::new()
+    }
+
     // `t` with its regions forgotten: two types are one up to regions when theirs are.
     pub fn bare(&mut self, t: TyId) -> TyId with Alloc, Panic {
-        if !self.has_regions(t) { return t };
+        if !self.has(t, Mentions::ASIDE) { return t };
         if let Some(&u) = self.bares.get(t) { return u };
         let u = {
             with Forgotten;
-            self.rebuild(t, Mentions::REGIONS, 0)
+            self.rebuild(t, Mentions::ASIDE, 0)
         };
         self.bares.insert(t, u);
         u
@@ -836,7 +862,7 @@ impl Types {
 
     pub fn bare_all(&mut self, l: List<TyId>) -> List<TyId> with Alloc, Panic {
         with Forgotten;
-        self.rebuild_all(l, Mentions::REGIONS, 0)
+        self.rebuild_all(l, Mentions::ASIDE, 0)
     }
 
     // `f`, a `fn` type being called, with its own binders at `regions`: it binds none after.
@@ -878,6 +904,10 @@ fn region_mark(r: Region) -> Mentions {
             Mentions::REGION
         },
     }
+}
+
+fn length_mark(n: Len) -> Mentions {
+    if n is Len::Const(_) { Mentions::LENGTH } else { Mentions::NOTHING }
 }
 
 // The region for `r`, met `under` binding types deep; `home` is kept where `what` leaves it out.

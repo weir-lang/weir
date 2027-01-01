@@ -498,6 +498,39 @@ help: add `Alloc` to the row of `Disk`
    |                                              +++++++
 ```
 
+## R-GroundCharge
+
+From tests/surface/reject/R-ground-charge-feature-in-a-limited-function.weir.
+
+```weir
+fn f(k: i64) -> Int with Sse42 {
+    Int::from(k)
+}
+
+limit still = names only {Cpu} ground {};
+
+fn g() -> Int within still with Cpu {
+    with HasSse42 { f(4) }
+}
+
+fn main() -> Int with Cpu {
+    g()
+}
+```
+
+```text
+error[R-GroundCharge]: the residual row of `g` contains `halt`, which `still` excludes
+ --> example.weir:8:5
+  |
+8 |     with HasSse42 { f(4) }
+  |     ^^^^^^^^^^^^^^^^^^^^^^
+note: `g` runs within `still` here
+ --> example.weir:7:22
+  |
+7 | fn g() -> Int within still with Cpu {
+  |                      ^^^^^
+```
+
 ## R-HandOut
 
 From tests/surface/reject/R-handout-trait-handler-field-precision.weir.
