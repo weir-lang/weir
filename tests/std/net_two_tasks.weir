@@ -1,0 +1,121 @@
+// Several tasks at one socket, under both executors: a wait that another task's `shutdown` ends,
+// four accepts at one listener, two whose deadlines differ, and a connection read and written at
+// once. From Rust's net/tcp/tests.rs (`close_read_wakes_up`, `clone_accept_concurrent`,
+// `clone_while_reading`) and Go's net/timeout_test.go (`TestReadWriteDeadlineRace`).
+use std::ip::{SocketAddr};
+use std::net::{Blocking, Evented, Listener, Net, Shutdown, Socket};
+use std::task::{Scope};
+use std::test::{assert_eq};
+use std::time::{Duration, Instant, sleep};
+
+const PORT: u16 = 18682;
+
+const HERE: SocketAddr = SocketAddr::loopback(PORT);
+
+// Long enough for a task to have begun to wait, natively.
+const BEAT: Duration = Duration::from_millis(20);
+
+fn pair(l: &Listener) -> (Socket, Socket) with Net, Panic {
+    let c = Socket::connect(HERE, None).expect("a connection");
+    (c, l.accept(None).expect("the connection"))
+}
+
+fn woken(l: &Listener) with Alloc, Net, Panic {
+    let ended = atomic(0);
+    let (c, s) = pair(l);
+    let read = |k: &Socket| {
+        let b = [0u8; 4];
+        if k.recv(&mut b, None) == Ok(0) {
+            let _ = ended.fetch_add(1, SeqCst);
+        }
+    };
+    with Scope(open()) {
+        fork(|| read(&c));
+        fork(|| read(&s));
+        sleep(BEAT);
+        // Its own reading ended, and the peer's writing.
+        c.shutdown(Shutdown::Read).expect("shut");
+        c.shutdown(Shutdown::Write).expect("shut")
+    };
+    assert_eq(ended.load(SeqCst), 2)
+}
+
+fn accepts(l: &Listener) with Alloc, Net, Panic {
+    let took = atomic(0);
+    with Scope(open()) {
+        for _ in 0..4 {
+            fork(|| {
+                if l.accept(None).is_ok() {
+                    let _ = took.fetch_add(1, SeqCst);
+                }
+            })
+        };
+        sleep(BEAT);
+        for _ in 0..4 {
+            let _ = Socket::connect(HERE, None).expect("a connection");
+        }
+    };
+    assert_eq(took.load(SeqCst), 4);
+    // The one that gives up first takes nothing from the one that waits on.
+    let late = atomic(false);
+    with Scope(open()) {
+        fork(|| late.store(l.accept(Some(Instant::after(BEAT))) is Err(TimedOut), SeqCst));
+        fork(|| {
+            sleep(BEAT.saturating_mul(2));
+            let _ = Socket::connect(HERE, None).expect("a connection");
+        });
+        let _ = l.accept(None).expect("the connection");
+    };
+    assert_eq(late.load(SeqCst), true)
+}
+
+// More than the two ends hold, so each direction goes on only as the other task reads.
+fn both_ways(l: &Listener) with Alloc, Net, Panic {
+    const ALL: usize = 60000;
+    let (c, s) = pair(l);
+    let back = atomic(0usize);
+    with Scope(open()) {
+        fork(|| {
+            let b = [7u8; 5000];
+            for _ in 0..ALL / 5000 { c.send_all(&b, None).expect("sent") };
+            c.shutdown(Shutdown::Write).expect("shut")
+        });
+        fork(|| {
+            let b = [0u8; 7000];
+            loop {
+                let n = c.recv(&mut b, None).expect("read");
+                if n == 0 { break };
+                let _ = back.fetch_add(n, SeqCst);
+            }
+        });
+        let b = [0u8; 4096];
+        loop {
+            let n = s.recv(&mut b, None).expect("read");
+            if n == 0 { break };
+            s.send_all(&b[..n], None).expect("sent")
+        };
+        s.shutdown(Shutdown::Write).expect("shut")
+    };
+    assert_eq(back.load(SeqCst), ALL)
+}
+
+fn all() with Alloc, Net, Panic {
+    let l = Listener::bind(HERE, 8).expect("a listener");
+    woken(&l);
+    accepts(&l);
+    both_ways(&l)
+}
+
+fn main() with Alloc, Panic, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) {
+        all();
+        event("evented done")
+    };
+    with Blocking(slots(), 256, atomic(false)) {
+        all();
+        event("blocking done")
+    }
+}
+
+//> outcome: value ()
+//> trace: evented done, blocking done

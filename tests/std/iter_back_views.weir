@@ -1,0 +1,135 @@
+// `chunks`, `chunks_exact`, `windows` and `zip` pulled from both ends in every order, for every
+// length to 6 and width to 7: the views, or pairs, that pulls from the front alone answer, each
+// once, with the count left right at every pull. Then widths at the top of `usize`, and `zip` over
+// items that own storage, where what the longer side has too many of is destroyed.
+use std::buf::{Buf};
+use std::iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+// Pulls from the back where the bit of `turns` is 1. An item is told by its number: `first` and
+// `len` of a view as `first * 10 + len`.
+fn either_end<I: Iterator<Item = &[usize]> + DoubleEndedIterator<Item = &[usize]> + ExactSizeIterator>(
+    it: I,
+    turns: usize,
+    want: &[usize],
+) with Free, I::E, Panic {
+    let it = it;
+    let (lo, hi, t) = (0usize, want.len(), turns);
+    loop {
+        assert_eq(it.len(), hi - lo);
+        let back = t % 2 == 1;
+        t /= 2;
+        let Some(v) = (if back { it.next_back() } else { it.next() }) else { break };
+        assert(lo < hi, "one too many");
+        let met = v[0] * 10 + v.len();
+        if back {
+            hi -= 1;
+            assert_eq(met, want[hi])
+        } else {
+            assert_eq(met, want[lo]);
+            lo += 1
+        }
+    };
+    assert_eq(lo, hi);
+    assert(it.next().is_none() && it.next_back().is_none(), "ended for good")
+}
+
+fn views(kind: Int, longest: usize) with Alloc, Panic {
+    for n in 0..longest + 1 {
+        let v: Buf<usize> = (0..n).iter().collect();
+        for w in 1..8usize {
+            let want: Buf<usize> = Buf::new();
+            for i in 0..n {
+                match kind {
+                    0 => if i % w == 0 { want.push(i * 10 + w.min(n - i)) },
+                    1 => if i % w == 0 && i + w <= n { want.push(i * 10 + w) },
+                    _ => if i + w <= n { want.push(i * 10 + w) },
+                }
+            };
+            for turns in 0..1usize << want.len().wrap::<u32>() {
+                match kind {
+                    0 => either_end(v.chunks(w), turns, &want),
+                    1 => either_end(v.chunks_exact(w), turns, &want),
+                    _ => either_end(v.windows(w), turns, &want),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn chunks_from_either_end() with Alloc, Panic {
+    views(0, 6)
+}
+
+#[test]
+fn exact_chunks_from_either_end() with Alloc, Panic {
+    views(1, 6)
+}
+
+#[test]
+fn windows_from_either_end() with Alloc, Panic {
+    views(2, 5)
+}
+
+fn texts(n: Int) -> Buf<String> with Alloc {
+    (0..n).iter().map(|i| String::from_fmt(&i)).collect()
+}
+
+#[test]
+fn pairs_from_either_end() with Alloc, Panic {
+    for n in 0..4 {
+        for m in 0..4 {
+            for turns in 0..8 {
+                let it = texts(n).into_iter().zip(texts(m).into_iter());
+                let (lo, hi, t) = (0, n.min(m), turns);
+                loop {
+                    let back = t % 2 == 1;
+                    t /= 2;
+                    let Some((a, b)) = (if back { it.next_back() } else { it.next() }) else {
+                        break
+                    };
+                    assert(lo < hi, "one too many");
+                    if back { hi -= 1 };
+                    let at = String::from_fmt(&(if back { hi } else { lo }));
+                    if !back { lo += 1 };
+                    assert(a == at && b == at, "another pair")
+                };
+                assert_eq(lo, hi);
+                assert(it.next_back().is_none() && it.next().is_none(), "ended for good")
+            }
+        }
+    }
+}
+
+#[test]
+fn widths_at_the_top() with Panic, Alloc {
+    let v = [1, 2, 3];
+    assert_eq(v.chunks(usize::MAX).rev().next().unwrap(), &v[..]);
+    assert(v.chunks_exact(usize::MAX).next_back().is_none(), "no whole chunk");
+    assert(v.windows(usize::MAX).next_back().is_none(), "wider than there is");
+    let it = v.chunks_exact(2);
+    assert_eq(it.next_back().unwrap(), &[1, 2]);
+    assert_eq(it.remainder(), &[3]);
+    assert_eq([(), (), ()].chunks(2).rev().next().unwrap().len(), 1)
+}
+
+fn main() with Alloc, Stdout {
+    let v = [1, 2, 3, 4, 5];
+    for c in v.chunks(2).rev() { println(f"{c:?}") };
+    for w in v.windows(4).rev() { println(f"{w:?}") };
+    let pairs: Buf<(Int, Str)> = v.iter().copied().zip(
+        ["a", "b", "c"].iter().copied(),
+    ).rev().collect();
+    println(f"{pairs:?}")
+}
+
+//> [5]
+//> [3, 4]
+//> [1, 2]
+//> [2, 3, 4, 5]
+//> [1, 2, 3, 4]
+//> [(3, "c"), (2, "b"), (1, "a")]
+//> outcome: value ()
+//> trace:

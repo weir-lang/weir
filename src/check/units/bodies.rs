@@ -348,6 +348,7 @@ impl<'p> Checker<'p> {
         let left = self.leave_unit(&ctx, &exits, entry::Leave::Fn(f.name), &left);
         // Unsafe code may have made a borrow no origin follows.
         let mut gains: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let mut unstored = BTreeSet::new();
         let nodes = || (param_ids.iter().zip(&received)).enumerate();
         // A value of one of these is stored in by code this body hands it to, which it does not
         // see (`unseen_store`).
@@ -358,19 +359,28 @@ impl<'p> Checker<'p> {
             if let Some(i) = at.filter(|_| !ctx.unsafe_code) {
                 let ty = &f.params[i].ty;
                 let plain = self.idx.plain_through_shared(ty);
+                let mut named = Vec::new();
+                crate::check::tywalk::ty_params(ty, &mut named);
+                let own = !named.iter().any(|n| elsewhere.contains(n));
                 // Storage past a handle or in a mutex is not the parameter's own to record.
-                let seen = plain || {
-                    let at = self.holder_positions(ty);
-                    let mut named = Vec::new();
-                    crate::check::tywalk::ty_params(ty, &mut named);
-                    !named.iter().any(|n| elsewhere.contains(n))
-                        && (at.list.iter()).all(|h| h.kind == PosKind::Mut && h.handle.is_none())
-                };
+                let seen = plain
+                    || own
+                        && (self.holder_positions(ty).list.iter())
+                            .all(|h| h.kind == PosKind::Mut && h.handle.is_none());
+                let (_, r) = nodes().nth(i).expect("a parameter's own row");
+                let within = ctx.stores_within(&exits, id, &r.1.nodes.clone().collect());
+                // Code that is handed what lies past a handle stores there unseen.
+                if own
+                    && !within
+                    && (self.holder_positions(ty).list.iter()).all(|h| h.handle.is_none())
+                {
+                    unstored.insert(i);
+                }
                 let of = |(x, r): (&usize, &entry::Received)| {
                     reached.contains(x) || r.nodes.clone().any(|n| reached.contains(&n))
                 };
                 let from = nodes().filter(|&(j, p)| match j == i {
-                    true => !seen || ctx.stores_within(&exits, *p.0, &p.1.nodes.clone().collect()),
+                    true => !seen || within,
                     false => !plain || of(p),
                 });
                 gains.insert(i, from.map(|(j, _)| j).collect());
@@ -586,6 +596,7 @@ impl<'p> Checker<'p> {
                 .map(|p| p.index)
                 .collect(),
             gains,
+            unstored,
             returned,
             within: BTreeSet::new(),
             destroys: std::mem::take(&mut ctx.destroyed_tparams),
@@ -618,6 +629,7 @@ impl<'p> Checker<'p> {
         if f.foreign.is_some_and(|x| x.body.is_none()) {
             return InstSummary {
                 gains: BTreeMap::new(),
+                unstored: BTreeSet::new(),
                 ..optimistic(&self.idx, f.params, Vec::new())
             };
         }

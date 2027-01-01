@@ -1,0 +1,66 @@
+//! An archive opened to be read: which kind it is, and the bytes of a tar file whether it is
+//! compressed or not.
+
+use error::{Error};
+use std::compress::{Decompressor, Gzip};
+use std::fs::{Fs, Reader};
+use tar::{is_header};
+use zip::{ZipReader};
+
+pub enum Format: copy {
+    Tar,
+    TarGz,
+    Zip,
+}
+
+/// What the file `f` is, by its first bytes, or, for a zip file that something stands before, by
+/// its end.
+pub fn format(f: &Reader) -> Result<Format, Error> with Alloc, Fs local portable {
+    let b = [0u8; 512];
+    let n = f.read_at(&mut b, 0)?;
+    match &b[..n] {
+        [0x1f, 0x8b, ..] => Ok(TarGz),
+        [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] => Ok(Zip),
+        _ if is_header(&b) => Ok(Tar),
+        // An archive of nothing is its end alone.
+        b if b.len() == 512 && b.iter().all(|x| *x == 0) => Ok(Tar),
+        _ => match ZipReader::open(f) {
+            Ok(_) => Ok(Zip),
+            Err(NoList) => Err(NotArchive),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// A tar file as a source of its bytes, decompressed where they are compressed.
+pub struct TarSource {
+    // The next byte to read of the file.
+    at: usize,
+    z: Option<Decompressor>,
+}
+
+impl TarSource {
+    pub fn new(compressed: Bool) -> TarSource with Alloc {
+        TarSource { at: 0, z: if compressed { Some(Decompressor::new(Gzip)) } else { None } }
+    }
+
+    /// Copies the next bytes into `b` and answers their count, 0 at the end.
+    pub fn read(&mut self, f: &Reader, b: &mut [u8]) -> Result<usize, Error> with
+        Fs local portable ensures Ok(n) => n <= b.len {
+        let at = self.at;
+        let n = match &mut self.z {
+            Some(z) => z.read(b, |b| f.read_next(b, &mut at))?,
+            None => f.read_next(b, &mut at)?,
+        };
+        self.at = at;
+        if n <= b.len() { Ok(n) } else { Err(System(InputOutputError)) }
+    }
+
+    /// Reads what follows the last entry of a compressed file, whose checksum is at its very end.
+    pub fn finish(&mut self, f: &Reader) -> Result<Unit, Error> with Fs local portable {
+        if self.z.is_none() { return Ok(()) };
+        let b = [0u8; 16384];
+        while self.read(f, &mut b)? != 0 {};
+        Ok(())
+    }
+}

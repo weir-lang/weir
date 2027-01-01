@@ -215,6 +215,7 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::EnvProgram
         | RtFn::StdinRead
         | RtFn::IsTerminal
+        | RtFn::TerminalSize
         | RtFn::Thread
         | RtFn::StackSize
         | RtFn::ThreadsRefused
@@ -328,6 +329,7 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::SlotFailAt
         | RtFn::SlotEndAt
         | RtFn::SlotShortAt
+        | RtFn::Resolves
         | RtFn::SysRun
         | RtFn::SysTry
         | RtFn::SysRunIn => Runtime,

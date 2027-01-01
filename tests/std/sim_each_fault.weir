@@ -1,0 +1,233 @@
+// `each_fault` over `disk_faults`: one operation fails a run, each in turn, or moves a part of its
+// bytes, and the run after the last has none, which `run` is told. `write_atomic` leaves the old text
+// or the new one, whole, whichever fails, and says which. A full disk is one fault: a part of a write,
+// then `ENOSPC`. Under `Sampled` the faults come from a seed.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::filelock::{Exclusive, try_lock};
+use std::fs::{Dir, Fs, Listing};
+use std::memfs::{MemFs, MemTree, root};
+use std::rand::{Calm, Draw};
+use std::sim::{Disk, Sampled, SimRandom, disk_faults, each_fault};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+const FAILS: Disk = Disk { fail: 1, full: 1, names: 1 };
+
+// The directory that a run works in, the file `name` in it.
+fn dir_with(name: &[u8], text: &[u8]) -> Dir with MemTree, Panic {
+    let dir = root().expect("a root");
+    dir.write_all(name, text).expect("a file");
+    dir
+}
+
+fn copied(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc, Fs {
+    let text = dir.read_all(b"from")?;
+    let w = dir.create(b"to")?;
+    w.write_all(&text)?;
+    w.close()
+}
+
+// Every operation is one that may fail, and the fault that strikes is the only one.
+#[test]
+fn a_copy_is_whole_or_an_error() with Alloc, Loopback, Panic {
+    let whole = 0usize;
+    let n = each_fault(|fault| {
+        with MemFs(slots());
+        let dir = dir_with(b"from", b"a text");
+        match disk_faults(FAILS, || copied(&dir)) {
+            Ok(_) => {
+                assert_eq(&dir.read_all(b"to").expect("to")[..], b"a text");
+                whole += 1
+            },
+            Err(e) => {
+                assert(e is InputOutputError | StorageFull, "the disk's error");
+                assert(fault.struck(), "an error of no fault")
+            },
+        }
+    });
+    // With no fault.
+    assert_eq((n, whole), (8, 1))
+}
+
+#[test]
+fn a_part_that_is_moved_is_no_failure() with Alloc, Loopback, Panic {
+    let struck = 0usize;
+    let n = each_fault(|fault| {
+        with MemFs(slots());
+        let dir = dir_with(b"from", b"012345");
+        assert_eq(disk_faults(Disk { short: 1 }, || copied(&dir)), Ok(()));
+        assert_eq(&dir.read_all(b"to").expect("to")[..], b"012345");
+        if fault.struck() { struck += 1 }
+    });
+    assert_eq((n, struck), (3, 0))
+}
+
+// Each answers an error where a fault struck and only there, and leaves one text or the other: the
+// last sync's failure is told too, when the new name is there already.
+#[test]
+fn a_file_replaced_is_never_half_there() with Alloc, Loopback, Panic {
+    let after = 0usize;
+    let n = each_fault(|fault| {
+        with MemFs(slots());
+        let dir = dir_with(b"f", b"old");
+        let r = disk_faults(FAILS, || dir.write_atomic(b"f", b"the new text"));
+        assert_eq((fault.number(), r.is_err()), (fault.number(), fault.struck()));
+        let f = dir.read_all(b"f").expect("still there");
+        if &f[..] != b"old" { after += 1 };
+        assert(&f[..] is b"old" | b"the new text", "neither text");
+        assert_eq(dir.names().expect("listed").len(), 1)
+    });
+    assert_eq((n, after), (8, 2));
+}
+
+// What a full disk cuts off is there, and the write after it fails.
+#[test]
+fn a_full_disk_is_a_part_and_then_an_error() with Alloc, Loopback, Panic {
+    let n = each_fault(|fault| {
+        with MemFs(slots());
+        let dir = dir_with(b"log", b"0001");
+        let r = disk_faults(Disk { full: 1 }, || -> Result<Unit, ErrorKind> {
+            let f = dir.append(b"log")?;
+            f.write_all(b"0002")?;
+            f.close()
+        });
+        let log = dir.read_all(b"log").expect("log");
+        assert_eq(
+            (r, &log[..]),
+            if fault.struck() { (Err(StorageFull), b"00010") } else { (Ok(()), b"00010002") },
+        )
+    });
+    assert_eq(n, 1)
+}
+
+// Nothing that a run made is there in the next: a copy that says it is made, and is not, is found on
+// the last run too, when nothing fails.
+#[test]
+fn a_run_begins_with_an_empty_tree() with Alloc, Loopback, Panic {
+    let n = each_fault(|_| {
+        with MemFs(slots());
+        assert(dir_is_empty(&root().expect("a root")), "another run's files");
+        let dir = dir_with(b"from", b"a text");
+        let _ = disk_faults(FAILS, || copied(&dir));
+        dir.create_dir_all(b"a/b").expect("a tree")
+    });
+    assert(3 < n, "it was tried")
+}
+
+fn dir_is_empty(dir: &Dir) -> Bool with Alloc, MemTree, Panic {
+    dir.names().expect("listed").is_empty()
+}
+
+fn add(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc, Fs {
+    let text = dir.read_all(b"f")?;
+    text.push(b'+');
+    dir.write_atomic(b"f", &text)
+}
+
+// Code that reads and then writes, and code that tries once more, is right, and passes: the close of
+// what it only read does not fail, and `struck` says that something did, not that all is lost.
+#[test]
+fn right_code_passes() with Alloc, Loopback, Panic {
+    let n = each_fault(|fault| {
+        with MemFs(slots());
+        let dir = dir_with(b"f", b"old");
+        let r = disk_faults(FAILS, || add(&dir));
+        assert_eq((fault.number(), r.is_err()), (fault.number(), fault.struck()))
+    });
+    assert(8 < n, "it was tried");
+    each_fault(|_| {
+        with MemFs(slots());
+        let dir = dir_with(b"f", b"old");
+        let r = disk_faults(FAILS, || if add(&dir).is_err() { add(&dir) } else { Ok(()) });
+        assert_eq(r, Ok(()))
+    });
+}
+
+// A production run draws none; a sampled one some, the same for the same seed.
+#[test]
+fn faults_are_the_handler_of_draws_to_choose() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = dir_with(b"from", b"a text");
+    let often = Disk { fail: 10, names: 10 };
+    let failures = |seed: Int| {
+        with SimRandom(atomic(seed));
+        with Sampled;
+        let n = 0;
+        for _ in 0..30 { if disk_faults(often, || copied(&dir)).is_err() { n += 1 } };
+        n
+    };
+    let n = failures(7);
+    assert(0 < n && n < 30, "some fail");
+    assert_eq(failures(7), n);
+    with Calm;
+    assert_eq(disk_faults(often, || copied(&dir)), Ok(()))
+}
+
+effect Line {
+    fn open() -> Result<Unit, ErrorKind>;
+    fn recv(n: Int) -> Int;
+}
+
+// Opening may fail, and every receive is short, which is no fault of the run's and hides none.
+handler Wire for Line with Draw {
+    fn open() {
+        if fault(10) { Err(TimedOut) } else { Ok(()) }
+    }
+    fn recv(n) {
+        part(n)
+    }
+}
+
+fn fetch() -> Result<Int, ErrorKind> with Line {
+    let first = open();
+    let got = recv(9);
+    first?;
+    Ok(got)
+}
+
+#[test]
+fn a_part_that_no_fault_moved() with Alloc, Loopback, Panic {
+    let n = each_fault(|fault| {
+        let r = with Wire { fetch() };
+        assert_eq(r.is_err(), fault.struck())
+    });
+    assert_eq(n, 1)
+}
+
+// Each operation of `Fs`, once: every one fails in its turn, but the lock given back at the end.
+fn all_operations(dir: &Dir) with Alloc, Fs {
+    let _ = dir.metadata(b"f");
+    let _ = dir.symlink_metadata(b"f");
+    let _ = dir.read_link(b"f");
+    let _ = dir.symlink(b"f", b"s");
+    let _ = dir.hard_link(b"f", b"h");
+    let _ = dir.mkdir(b"d");
+    let _ = dir.rename(b"d", b"e");
+    let _ = dir.remove(b"e");
+    let _ = dir.list(&mut Listing::new());
+    let _ = try_lock(dir, b"f", Exclusive);
+    if let Ok(w) = dir.open_rw(b"f") {
+        let _ = w.metadata();
+        let _ = w.size();
+        let _ = w.set_len(4);
+        let _ = w.set_len_allocated(8);
+        let _ = w.write_at(b"abcd", 0);
+        let _ = w.read_at(&mut [0u8; 4], 0);
+        let _ = w.sync();
+        let _ = w.close();
+    }
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    let n = each_fault(|_| {
+        with MemFs(slots());
+        let dir = dir_with(b"f", b"");
+        disk_faults(FAILS, || all_operations(&dir))
+    });
+    println(f"{n} faults")
+}
+
+//> 23 faults
+//> outcome: value ()
+//> trace: metadata fails, metadata fails, read_link fails, symlink fails, hard_link fails, mkdir fails, rename fails, remove fails, list fails, open fails, lock fails, open fails, metadata fails, size fails, set_len fails, set_len fails, the disk is full, write fails, read fails, sync fails, close fails, close fails

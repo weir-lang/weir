@@ -1,16 +1,19 @@
-//! Bytes in and out, from any source and to any sink.
+//! Reading and writing bytes: standard input, and any source or sink. Lines typed or piped in are
+//! [`read_line`]'s, and all of the input [`read_to_end`]'s. Printing is `println` of
+//! [`std::string`], files are [`std::fs`]'s and sockets [`std::net`]'s; this module has what works
+//! on each of them, reading by the line or by the count, gathering small writes, and copying.
 //!
 //! A **source** of bytes is a closure that copies the next bytes there are into the view it is
 //! given and answers their count, 0 at the end alone, so whatever yields bytes is one:
 //!
-//! - `|b| socket.recv(b)`, a socket ([`std::net::Socket::recv`]);
+//! - `|b| socket.recv(b, None)`, a socket ([`std::net::Socket::recv`]);
 //! - `|b| file.read_next(b, &mut at)`, a file from its byte `at` on
 //!   ([`std::fs::Reader::read_next`]);
 //! - `|b| read_slice(data, &mut at, b)`, bytes in memory, a test's script among them
 //!   ([`read_slice`]);
 //! - `|b| kinded(Stdin.read(b))`, standard input.
 //!
-//! A **sink** is its mirror: `|b| socket.send(b)`, `|b| Write.write(b)`, a closure that takes a
+//! A **sink** is its mirror: `|b| socket.send(b, None)`, `|b| Write.write(b)`, a closure that takes a
 //! prefix of what it is given and answers its length. What a closure performs is its caller's to
 //! have, so one function reads a socket that waits and a slice that does not. [`read_exact`],
 //! [`read_record`], [`read_rest`] and [`copy`] take them as they come; a [`ReadBuffer`] holds what
@@ -74,7 +77,7 @@
 //! line is no system call and needs no `ReadBuffer`. The input is bytes, as given: a line need not
 //! be UTF-8, and `String::from_utf8` validates one. In the simulated world (the library default,
 //! the playground, `weir explore` and `weir test`) standard input is empty; a test scripts it with
-//! [`std::sim::SimStdin`].
+//! [`std::program::SimStdin`].
 //!
 //! Output that can fail goes through the effect [`Write`], Rust's `io::Write`: code that writes
 //! bytes has `Write` in its row and calls [`write_all`] or [`write_fmt`], and the caller chooses
@@ -296,8 +299,9 @@ pub handler SharedBufWrite<r>(out: &Mutex<Buf<u8> in r>): shared for Write with
 /// `io::stdout()` without its buffer: each write, and what `print` wrote before it, is pushed to
 /// the stream, and a write fails with the error the stream met since the last one answered, a
 /// failure of a `print` before it included (`BrokenPipe` once the reader of a pipe has gone,
-/// `StorageFull` for a full disk). `flush` pushes and answers the same way. A native binary
-/// meets these; `weir run`, `weir test` and the playground capture standard output, which never
+/// `StorageFull` for a full disk). `flush` pushes and answers the same way. An error is answered
+/// once, and a later write that goes well, one of no bytes too, is `Ok`: a program that goes on
+/// writing keeps the first error for its status. A native binary meets these; `weir run`, `weir test` and the playground capture standard output, which never
 /// fails.
 pub handler StdoutWrite for Write with Stdout {
     fn write(b) {
@@ -432,16 +436,18 @@ pub handler FailingWrite(kind: ErrorKind): shared for Write {
 }
 
 /// Appends the next line of standard input to `out`, its `\n` included (the last line of an
-/// input that does not end in one has none): `Ok(true)` when there was a line, `Ok(false)` at
-/// the end of the input, `Err(kind)` when a read failed.
+/// input that does not end in one has none): `Ok(true)` when there was a line, `Ok(false)` at the
+/// end of the input, `Err(kind)` when a read failed. C's `getline` and `fgets`, Python's `input()`.
+/// There is no `scanf` or `sscanf`: a line is split and its parts parsed,
+/// `line.trim().parse_int()`.
 ///
-/// A test scripts standard input with `std::sim::SimStdin`; the last of the three lines the body
+/// A test scripts standard input with `std::program::SimStdin`; the last of the three lines the body
 /// counts has no `\n`:
 ///
 /// ```weir
 /// use std::buf::{Buf};
 /// use std::io::{read_line};
-/// use std::sim::{SimStdin};
+/// use std::program::{SimStdin};
 ///
 /// fn count_lines() -> Int with Stdin, Alloc {
 ///     let n = 0;
@@ -454,7 +460,7 @@ pub handler FailingWrite(kind: ErrorKind): shared for Write {
 /// }
 ///
 /// fn main() -> Int with Alloc {
-///     with SimStdin(b"one\ntwo\nthree", 0) { count_lines() }
+///     with SimStdin(b"one\ntwo\nthree", atomic(0)) { count_lines() }
 /// }
 ///
 /// //> outcome: value 3
@@ -694,7 +700,8 @@ pub const READ_BUFFER: usize = 4096;
 /// the bytes and not the source, which each call is given. One buffer serves one source: the bytes
 /// it holds are that source's next ones, and what one call does not use the next one is given
 /// first, so lines, records and views may be read in any order. It is 4 KiB in place, and allocates
-/// nothing; a line that is kept goes into the caller's `Buf`.
+/// nothing; a line that is kept goes into the caller's `Buf`. Go's `bufio.Scanner` is
+/// [`ReadBuffer::next_line`].
 ///
 /// A source's error loses nothing that is held: after a `TimedOut`, say, the same call of `fill`,
 /// `peek`, `next_line`, or `read_exact` and `read_record` of no more than [`READ_BUFFER`] bytes, goes
@@ -1008,7 +1015,9 @@ pub const WRITE_BUFFER: usize = 4096;
 /// `linear`: [`WriteBuffer::finish`] consumes one, so that the last bytes are not left behind, and
 /// [`WriteBuffer::abandon`] gives them up. An abort past a live one drops them. A sink's error loses nothing
 /// that is held: [`WriteBuffer::flush`] may be called until it answers `Ok`, and `finish` after it
-/// writes nothing.
+/// writes nothing. Nor does the buffer remember an error: the call that met it answers it, and a
+/// `finish` that goes well answers `Ok` though an earlier [`WriteBuffer::write_all`] lost bytes. Code
+/// that writes on past an error keeps the first one itself.
 ///
 /// ```weir
 /// use std::error::{ErrorKind};
@@ -1024,7 +1033,7 @@ pub const WRITE_BUFFER: usize = 4096;
 ///
 /// fn main() -> Int with Stdout {
 ///     let sends = 0;
-///     // On a connection, `|b| socket.send(b)`.
+///     // On a connection, `|b| socket.send(b, None)`.
 ///     let r = reply(b"hello\n", |b| {
 ///         sends +%= 1;
 ///         print(&b);

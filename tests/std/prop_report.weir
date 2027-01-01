@@ -1,0 +1,57 @@
+// What a failed `std::prop::check` says: which case, its values as they were drawn, a line for each
+// round of a `while more()`, a fault by its name, the line that keeps it, then the assertion as it
+// fails with them.
+use std::debug::{Debug, DeriveDebug};
+use std::prop::{Arbitrary, DeriveArbitrary, any, any_in, any_of, check};
+use std::rand::{Draw};
+use std::string::{String};
+use std::test::{assert_eq};
+
+enum Op {
+    Take,
+    Put { name: String, count: u8 },
+}
+
+impl Debug for Op = DeriveDebug;
+
+impl Arbitrary for Op = DeriveArbitrary;
+
+effect Shelf {
+    fn put(count: Int) -> Bool;
+}
+
+handler Leaky(held: &Atomic<Int>) for Shelf with Draw {
+    fn put(count) {
+        // Wrong: a put that fails has put.
+        let _ = self.held.fetch_add(count, SeqCst);
+        !fault(20)
+    }
+}
+
+fn main() with Alloc, Panic {
+    check(|| {
+        let room = any_in(1..=3);
+        let _shelf = any_of(&["low", "high"]);
+        let held = atomic(0);
+        let want = 0;
+        with Leaky(&held);
+        while more() {
+            match any::<Op>() {
+                Take => (),
+                Put { count, .. } => {
+                    let n = Int::from(count) % (room + 1);
+                    if put(n) { want += n }
+                },
+            }
+        }
+        assert_eq(held.load(SeqCst), want)
+    })
+}
+
+//> outcome: halt "assert_eq failed: left 1, right 0" at 47:9
+//> trace:
+//> case 46 fails with
+//>   1 "low"
+//>   Put { name: "", count: 1 } fault
+//> to keep it: kept("0.0.1.1.0.1.1", …)
+//> , fatal:assert_eq failed: left 1, right 0

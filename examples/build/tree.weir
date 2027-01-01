@@ -1,0 +1,162 @@
+// The files of a build, and the directories they are looked up in. A program
+// reaches only what is beneath a directory it was handed, so a name that leads out of the build's own
+// directory (`../src/a.c`, `/usr/include/stdio.h`) is looked up beneath the one that `--outside`
+// named, or is not looked at.
+use std::buf::{Buf};
+use std::calendar::{Timestamp};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::path::{Path};
+use std::test::{assert_eq};
+
+// The time of a file that is not there: before that of any that is.
+pub const MISSING: Int = 0;
+
+// Whether `path` is surely what `Path::clean` makes of it, which copies nothing; a name that starts
+// with a dot is not looked at further, and answers `false`.
+pub fn is_clean(path: &[u8]) -> Bool {
+    let [first, rest @ ..] = path else { return false };
+    if *first == b'.' { return false };
+    let before = *first;
+    for &c in rest {
+        if before == b'/' && c is b'/' | b'.' { return false };
+        before = c
+    }
+    before != b'/'
+}
+
+// What of the absolute path `full` is beneath the absolute directory `base`.
+fn beneath(full: &[u8], base: &[u8]) -> Option<&[u8]> {
+    match full.strip_prefix(base)? {
+        b"" => Some(b"."),
+        rest if base == b"/" => Some(rest),
+        [b'/', rest @ ..] => Some(rest),
+        _ => None,
+    }
+}
+
+// A directory and its absolute name.
+pub struct Place {
+    pub dir: Dir,
+    pub name: Buf<u8>,
+}
+
+pub struct Tree {
+    // Where the commands run, and what every relative name is beneath. Its name is empty where nobody
+    // told it.
+    home: Place,
+    outside: Option<Place>,
+}
+
+impl Tree {
+    pub fn new(home: Place, outside: Option<Place>) -> Tree {
+        Tree { home, outside }
+    }
+
+    pub fn dir(&self) -> &Dir {
+        &self.home.dir
+    }
+
+    // Appends `path`, clean, by its name beneath the build's directory where it is there: a
+    // compiler told of `/home/ada/app/src` writes of `/home/ada/app/src/a.h`.
+    pub fn put_local(&self, out: &mut Buf<u8>, path: &[u8]) with Alloc, Panic {
+        let start = out.len();
+        Path::new(path).clean_into(out);
+        if !(path is [b'/', ..]) || self.home.name.is_empty() { return };
+        let short = match beneath(&out[start..], &self.home.name) {
+            Some(rest) => out.len() - start - rest.len(),
+            None => return,
+        };
+        // `.` for the directory itself is no part of its absolute name.
+        if out.len() - start == self.home.name.len() { return };
+        out.remove_range_checked(start, start + short)
+    }
+
+    // What `f` answers of the clean `path`, given a directory and the name beneath it:
+    // `LeavesDirectory` for a name outside of every directory there is.
+    pub fn reach<T: owned>(
+        &self,
+        path: &[u8],
+        f: fn(&Dir, &[u8]) -> Result<T, ErrorKind>,
+    ) -> Result<T, ErrorKind> with Alloc {
+        if !(path is [b'/', ..] | [b'.', b'.'] | [b'.', b'.', b'/', ..]) {
+            return f(&self.home.dir, path)
+        };
+        let Some(outside) = &self.outside else { return Err(LeavesDirectory) };
+        let full: Buf<u8> = Buf::new();
+        if path is [b'/', ..] {
+            full.extend_from_slice(path)
+        } else {
+            if self.home.name.is_empty() { return Err(LeavesDirectory) };
+            let long = self.home.name.clone();
+            long.push(b'/');
+            long.extend_from_slice(path);
+            Path::new(&long).clean_into(&mut full)
+        };
+        f(&outside.dir, beneath(&full, &outside.name) ?? return Err(LeavesDirectory))
+    }
+
+    // Whether `reach` has a directory for `path`.
+    pub fn holds(&self, path: &[u8]) -> Bool with Alloc {
+        self.reach(path, |_, _| Ok(())).is_ok()
+    }
+
+    // When `path` was last written, in nanoseconds, or `MISSING`.
+    pub fn time(&self, path: &[u8]) -> Result<Int, ErrorKind> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        match self.reach(path, |dir, name| dir.metadata(name)) {
+            Ok(m) => {
+                let t = m.modified()?.duration_since(Timestamp::UNIX_EPOCH).as_nanos();
+                Ok(if MISSING < t { t } else { MISSING + 1 })
+            },
+            Err(NotFound | NotADirectory) => Ok(MISSING),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[test]
+fn a_clean_name_is_known_at_a_glance() with Alloc, Panic {
+    for p in [
+        b"a/b.c",
+        b"a//b",
+        b"a/./b",
+        b"a/../b",
+        b"./a",
+        b"../a",
+        b"a/",
+        b"/a",
+        b"/",
+        b"",
+        b"a/.b",
+    ] { if is_clean(p) { assert_eq(Path::new(p).clean().as_bytes(), p) } };
+    assert_eq(is_clean(b"a/b.c") && is_clean(b"/usr/a.h"), true)
+}
+
+#[test]
+fn a_file_outside_is_looked_up_where_that_was_granted() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let top = root().expect("a root");
+    top.create_dir_all(b"home/app").expect("directories");
+    top.write_all(b"home/lib.h", b"x").expect("a file");
+    let there = |outside: Option<Place>| -> Tree {
+        let dir = root().expect("a root").open_dir(b"home/app").expect("the build's directory");
+        Tree::new(Place { dir, name: Buf::from_slice(b"/home/app") }, outside)
+    };
+    let shut = there(None);
+    assert_eq(shut.time(b"a.h"), Ok(MISSING));
+    assert_eq(shut.time(b"../lib.h"), Err(LeavesDirectory));
+    let open = there(Some(Place { dir: top, name: Buf::from_slice(b"/") }));
+    assert_eq(open.time(b"../lib.h"), open.time(b"/home/lib.h"));
+    assert_eq(open.time(b"/home/no.h"), Ok(MISSING));
+    let short: Buf<u8> = Buf::new();
+    open.put_local(&mut short, b"/home/app/./x/a.h");
+    assert_eq(&short[..], b"x/a.h");
+    short.clear();
+    open.put_local(&mut short, b"/home/apple/a.h");
+    assert_eq(&short[..], b"/home/apple/a.h")
+}

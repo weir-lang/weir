@@ -59,7 +59,7 @@ enum Ends: forget copy {
 struct Asked: forget copy {
     code: u8,
     // The address, or the time.
-    aside: [u64; 2],
+    aside: [u64; 4],
     // Its deadline.
     until: i64,
     answer: Option<Answer>,
@@ -168,9 +168,9 @@ impl Kernel {
         let a = self.asked[key.wrap::<usize>()];
         assert_eq(code, a.code);
         if code is TIMEOUT | CONNECT {
-            let aside: At<[u64; 2]> = At(lent.wrap());
-            let [x, y] = *aside.get();
-            assert_eq((x, y), (a.aside[0], a.aside[1]))
+            let aside: At<[u64; 4]> = At(lent.wrap());
+            let [x, y, z, w] = *aside.get();
+            assert_eq((x, y, z, w), (a.aside[0], a.aside[1], a.aside[2], a.aside[3]))
         }
     }
 }
@@ -239,7 +239,16 @@ handler Wire(open: &Atomic<i64>, made: &Atomic<i64>) for Sockets {
     fn send(_fd, _from) {
         0 -% i64::from(EAGAIN)
     }
-    fn socket() {
+    fn send_to(_fd, _from, _to) {
+        0 -% i64::from(EAGAIN)
+    }
+    fn recv_from(_fd, _into, _from) {
+        0 -% i64::from(EAGAIN)
+    }
+    fn datagrams(_fd) {
+        false
+    }
+    fn socket(_family, _kind) {
         self.open.fetch_add(1, SeqCst);
         self.made.fetch_add(1, SeqCst) +% 100
     }
@@ -250,6 +259,12 @@ handler Wire(open: &Atomic<i64>, made: &Atomic<i64>) for Sockets {
         0
     }
     fn bind(_fd, _to) {
+        0
+    }
+    fn set(_fd, _level, _option, _value) {
+        0
+    }
+    fn get(_fd, _level, _option) {
         0
     }
     fn listen(_fd, _backlog) {
@@ -309,24 +324,31 @@ handler NoFiles for FileOps {
     }
 }
 
-// Any op, how the kernel is to find it and what it finds beside it.
-fn drawn(key: u64) -> (Request, u8, [u64; 2]) with Random, Panic {
+// Any op, how the kernel is to find it and what it finds beside it. `to` keeps the address of a
+// connect.
+fn drawn(key: u64, to: &mut Buf<u8>) -> (Request, u8, [u64; 4]) with Alloc, Random, Panic {
     let lent = Lent { at: 0, len: 8 };
     match below(6) {
-        0 => (Recv { fd: 7, into: lent, until: i64::MAX }, RECV, [0; 2]),
-        1 => (Send { fd: 7, from: lent }, SEND, [0; 2]),
-        2 => (Accept(7), ACCEPT, [0; 2]),
-        3 => (Poll { fd: 7, events: 1 }, POLL, [0; 2]),
+        0 => (Recv { fd: 7, into: lent, until: i64::MAX }, RECV, [0; 4]),
+        1 => (Send { fd: 7, from: lent }, SEND, [0; 4]),
+        2 => (Accept(7), ACCEPT, [0; 4]),
+        3 => (Poll { fd: 7, events: 1 }, POLL, [0; 4]),
         4 => {
             let ns = (key.wrap::<i64>() + 1) * 700_000_000;
             (Timer(ns), TIMEOUT, [
                 u64::try_from(ns / 1_000_000_000) ?? 0,
                 u64::try_from(ns % 1_000_000_000) ?? 0,
+                0,
+                0,
             ])
         },
         _ => {
-            let a = [2 | (key % 60000 + 1) << 16 | key << 32, 0];
-            (Connect(Address::of_sockaddr(a).expect("an address")), CONNECT, a)
+            to.resize(24, 0);
+            store_le(to, 2, (key % 60000 + 1).wrap::<u16>());
+            store_le(to, 4, key);
+            to[0] = if coin() { 4 } else { 6 };
+            let a = Address::read(to).ok() ?? Panic.panic("an address");
+            (Connect(Lent { at: address(to), len: 24 }), CONNECT, a.0)
         },
     }
 }
@@ -345,8 +367,10 @@ fn every_op_is_answered_once_with_its_own_result() with Alloc {alloc: tail}, Pan
     let requests: Buf<(Request, i64)> = Buf::new();
     // Those whose cancel was asked for.
     let stopped: Buf<Bool> = Buf::new();
+    let tos: Buf<Buf<u8>> = Buf::new();
     for key in 0..4000 {
-        let (r, code, aside) = drawn(key);
+        tos.push(Buf::new());
+        let (r, code, aside) = drawn(key, &mut tos[key.wrap::<usize>()]);
         // A timer has none.
         let until = if code == TIMEOUT || coin() { i64::MAX } else { (next_u64() >> 24).wrap() };
         requests.push((r, until));

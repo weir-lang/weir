@@ -1,0 +1,178 @@
+// The kernel's calls that children and signals are made of. One answers as the kernel does: its value, or an
+// errno below 0.
+use std::raw::{ptr_addr, slice_ptr};
+use rt::linux::{CLOSE};
+use rt::op::{EINTR};
+use rt::paths::{syscall};
+use rt::sys::{At};
+
+pub effect Kernel {
+    fn call(n: i64, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64;
+    // The same with `w` for the first of what it is given, the second, the third or the fourth: as long
+    // as the longest that the kernel reads or writes, C's `siginfo_t`.
+    fn first(n: i64, w: &mut [u64; 16], b: usize, c: usize, d: usize) -> i64;
+    fn second(n: i64, a: usize, w: &mut [u64; 16], c: usize, d: usize) -> i64;
+    fn third(n: i64, a: usize, b: usize, w: &mut [u64; 16], d: usize, e: usize) -> i64;
+    fn fourth(n: i64, a: usize, b: usize, c: usize, w: &mut [u64; 16]) -> i64;
+    // Starts a process in this one's memory, whose thread waits until it runs its program or ends: it
+    // runs the C function at `run` with `with_` on the stack that ends at `stack`. Its number, and its
+    // descriptor at `to`.
+    fn start(stack: usize, to: usize, run: usize, with_: usize) -> i64;
+    // C's `sigaction`: signal `n` does what the `struct sigaction` at `how` says, unless that is 0, and did
+    // what `was` says: what it runs, 1,024 bits of a mask, the flags, a word of C's own.
+    fn action(n: i32, how: usize, was: &mut [u64; 19]) -> i64;
+}
+
+extern "C" fn c_call(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_first(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    w: &mut [u64; 16],
+    b: usize,
+    c: usize,
+    d: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_second(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    a: usize,
+    w: &mut [u64; 16],
+    c: usize,
+    d: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_third(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    a: usize,
+    b: usize,
+    w: &mut [u64; 16],
+    d: usize,
+    e: usize,
+) -> i64 with {block} link *run;
+
+extern "C" fn c_fourth(
+    run: Ptr<u8> in foreign,
+    n: i64,
+    a: usize,
+    b: usize,
+    c: usize,
+    w: &mut [u64; 16],
+) -> i64 with {block} link *run;
+
+extern "C" fn c_start(
+    stack: usize,
+    to: usize,
+    run: usize,
+    with_: usize,
+) -> i64 with {block} link "rt_process_start";
+
+extern "C" fn c_action(
+    n: i32,
+    how: usize,
+    was: &mut [u64; 19],
+) -> i32 with {block} link "sigaction";
+
+// What C's `syscall` answered, its errno in the place of -1.
+fn answered(r: i64) -> i64 {
+    if r != -1 { return r };
+    0 -% i64::from(*errno())
+}
+
+extern "C" fn errno_at() -> usize link "__errno_location" {
+    0
+}
+
+handler CKernel: link shared for Kernel {
+    fn call(n, a, b, c, d, e, f) {
+        answered(c_call(syscall(), n, a, b, c, d, e, f))
+    }
+    fn first(n, w, b, c, d) {
+        answered(c_first(syscall(), n, w, b, c, d))
+    }
+    fn second(n, a, w, c, d) {
+        answered(c_second(syscall(), n, a, w, c, d))
+    }
+    fn third(n, a, b, w, d, e) {
+        answered(c_third(syscall(), n, a, b, w, d, e))
+    }
+    fn fourth(n, a, b, c, w) {
+        answered(c_fourth(syscall(), n, a, b, c, w))
+    }
+    fn start(stack, to, run, with_) {
+        c_start(stack, to, run, with_)
+    }
+    fn action(n, how, was) {
+        answered(i64::from(c_action(n, how, was)))
+    }
+}
+
+pub fn call1(n: i64, a: usize) -> i64 with Kernel {
+    call(n, a, 0, 0, 0, 0, 0)
+}
+
+pub fn call3(n: i64, a: usize, b: usize, c: usize) -> i64 with Kernel {
+    call(n, a, b, c, 0, 0, 0)
+}
+
+pub fn call4(n: i64, a: usize, b: usize, c: usize, d: usize) -> i64 with Kernel {
+    call(n, a, b, c, d, 0, 0)
+}
+
+// The value of what the kernel answered, or its errno.
+pub fn known(r: i64) -> Result<i64, i32> {
+    if r < 0 { Err((0 -% r).wrap()) } else { Ok(r) }
+}
+
+// The same of a call that a signal may cut short.
+pub fn whole<F: Fn() -> i64>(call: F) -> i64 with F::E {
+    loop {
+        let r = call();
+        if r != 0 -% i64::from(EINTR) { return r }
+    }
+}
+
+// A number of 32 bits as the kernel takes one, its sign kept.
+pub fn wide(n: i32) -> usize {
+    i64::from(n).wrap()
+}
+
+pub fn shut(fd: i32) with Kernel {
+    if 0 <= fd {
+        call1(CLOSE, wide(fd));
+    }
+}
+
+// [u64; 16] that start with `a` and `b`.
+pub fn words(a: u64, b: u64) -> [u64; 16] {
+    let w = [0u64; 16];
+    w[0] = a;
+    w[1] = b;
+    w
+}
+
+// The number of 32 bits at the start of a word.
+pub fn low(w: u64) -> i32 {
+    w.wrap()
+}
+
+pub fn at_of<T>(b: &[T]) -> usize {
+    ptr_addr(slice_ptr(b))
+}
+
+// The thread's errno.
+pub fn errno() -> &mut i32 {
+    let at: At<i32> = At(errno_at());
+    at.get()
+}

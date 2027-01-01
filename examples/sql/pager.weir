@@ -1,0 +1,752 @@
+// Pages in a file, changed by transactions that a crash leaves whole or absent.
+//
+// The database is two files. `<name>` holds pages of `PAGE` bytes. `<name>-wal`, the log, holds
+// the pages that committed transactions wrote since they were last copied to it, a *checkpoint*.
+// The log starts with two headers, of which the valid one of the higher `salt` counts, and goes
+// on in frames:
+//
+//   header  [magic 8][salt u64][the database's id u64][crc u32], at 0 and at 512
+//   frame   [page u32][last u32][crc u32][the page's bytes], from 1024 on, integers little-endian
+//
+// A frame's `crc` continues the one before it, the first's its header's, so a frame counts only
+// after all those before it, and none written under another salt does. `last` is 1 in the frame
+// that ends a transaction. What a crash may leave, and why it does no harm:
+//
+// - a transaction's frames are synced before `commit` answers, and recovery stops at the last
+//   whole transaction: one that was cut short is absent;
+// - a checkpoint syncs the pages it copied before the new header voids the log, so a page torn in
+//   the database is still whole in the log;
+// - the new header is synced before any frame is written over the old ones, and goes to the other
+//   slot, so a torn one leaves the old header and all of its frames.
+//
+// A sync that failed may have lost what it was to keep, though a later one succeeds. The pager then
+// serves nothing more, and `open` trusts nothing it reads to be durable: it writes the log over
+// itself, its header too, and syncs it before it copies a page or writes the other header, for a
+// crash that takes the log away and leaves half of the pages is past repair.
+//
+// Every page carries a checksum of its own (`page`), in both files, and it is what a frame's crc
+// covers of the page.
+//
+// A log beside a database it is not of would put old pages over new ones. So a database has an
+// `id`, drawn when it is made, that its log's header repeats, and `open` writes nothing before it
+// has seen that the two belong together and that no page is missing. The first page is in the
+// database file before any other is made: a file without it has a log with no more than that. What
+// is not told is a copy of the same database made earlier, put beside a later log: copy a database
+// that no program has open.
+//
+// Pages changed and not yet committed are held in memory, whatever their number. A program locks
+// the database file while it has it open, so that no other one opens it.
+use error::{Error, refuse};
+use page::{FREE, PAGE, Page, SPILL, is_sealed};
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::filelock::{Exclusive, FileLock, try_lock};
+use std::fs::{Dir, Fs, Writer};
+use std::hash::{crc32c};
+use std::id::{DeriveId, Id, IdMap};
+use std::memfs::{MemFs, root};
+use std::result::{catch};
+use std::sim::{power_cut};
+use std::test::{assert, assert_eq, assert_ok};
+use std::wire::{put_u32_le};
+
+// A page's place in the file.
+pub struct PageId(pub u32): forget copy;
+
+impl Id for PageId = DeriveId;
+
+// Page 0 is `[magic 16][pages u32][the first free page u32][the database's id u64]`.
+pub const HEADER: PageId = PageId(0);
+const MAGIC: &[u8] = b"weir sql file 1\n";
+const COUNT_AT: usize = 16;
+const FREE_AT: usize = 20;
+const ID_AT: usize = 24;
+const START: usize = 32;
+
+const LOG_MAGIC: &[u8] = b"weirwal1";
+const LOG_HEAD: usize = 28;
+const SLOT: usize = 512;
+const FRAMES_AT: usize = 1024;
+const FRAME_HEAD: usize = 12;
+const FRAME: usize = FRAME_HEAD + PAGE;
+
+pub struct Setup: copy {
+    // Pages kept in memory beside the changed ones.
+    pub cache: usize = 4000,
+    // The log is copied to the database once it holds this many pages.
+    pub log: usize = 1000,
+    // The most pages the database may have.
+    pub pages: usize = 0xffff_ffff,
+    // The id of a database that is made: a random one, for logs to be told apart by.
+    pub id: u64 = 0,
+}
+
+// A commit writes the log this many bytes at a time.
+const BATCH: usize = 1 << 20;
+
+// What reaching a page takes. `Fs local`: a page waits for the disk where it is, in one thread.
+// `alloc: tail`: a function that calls itself and may wait keeps its frames in the heap.
+pub row Store = Alloc {alloc: tail}, Fs any local portable, Panic, Throw<Error> any;
+
+struct Frame {
+    // `None` while it holds no page.
+    id: Option<PageId>,
+    page: Box<Page>,
+    dirty: Bool,
+    // Read since the clock's hand last passed.
+    warm: Bool,
+    // The last statement that kept a copy of it.
+    kept_by: u64,
+}
+
+pub struct Pager {
+    db: FileLock,
+    log: Writer,
+    setup: Setup,
+    // The pages in memory: at most `limits.cache` and as many again as are changed.
+    frames: Buf<Frame>,
+    places: IdMap<PageId, usize>,
+    dirty: Buf<PageId>,
+    hand: usize,
+    // Where in the log each page's last committed frame is, and where the next goes.
+    logged: IdMap<PageId, usize>,
+    log_end: usize,
+    crc: u32,
+    salt: u64,
+    // Of the database.
+    id: u64,
+    // Within a transaction of several statements, the pages as they were before the current one.
+    transaction: Bool,
+    statement: u64,
+    kept: Buf<(PageId, Box<Page>)>,
+    // Why a sync or a checkpoint failed: nothing is served after it.
+    failed: Option<ErrorKind>,
+} drop with Fs portable {
+    // What `commit` answered is durable: a close adds nothing to it.
+    let _ = self.log.close();
+}
+
+impl Pager {
+    // Opens the database `name` of `dir`, or makes it, and finishes what a crash cut short.
+    pub fn open(dir: &Dir, name: &[u8], setup: Setup) -> Pager with Store {
+        // The directory that holds the files is the one whose sync keeps their names.
+        if let Some((above, own)) = name.rsplit_once(b'/') {
+            return Pager::open(&dir.open_dir(above)?, own, setup)
+        };
+        let known = match dir.symlink_metadata(name) {
+            Ok(m) => {
+                // The log would be another beside the link than beside the file.
+                if m.is_symlink() { refuse(f"{name} is a link: name the file it leads to") };
+                true
+            },
+            Err(NotFound) => false,
+            Err(e) => throw(Disk(e)),
+        };
+        let db = try_lock(dir, name, Exclusive)? ?? refuse(f"another program has {name} open");
+        let log_name = log_of(name);
+        let logged = dir.try_exists(&log_name)?;
+        let owner = owner_of(db.file(), logged, name);
+        let log = dir.open_or_create(&log_name)?;
+        // Both names must outlive a crash that the first commit does. Where the sync fails they may
+        // never reach the disk, though they are seen: the next `open` is to make them again.
+        if let Err(e) = dir.sync() {
+            if !known {
+                let _ = dir.remove(name);
+            };
+            if !logged {
+                let _ = dir.remove(&log_name);
+            };
+            throw(Disk(e))
+        };
+        let p = Pager {
+            db,
+            log,
+            setup,
+            frames: Buf::new(),
+            places: IdMap::new(),
+            dirty: Buf::new(),
+            hand: 0,
+            logged: IdMap::new(),
+            log_end: FRAMES_AT,
+            crc: 0,
+            salt: 0,
+            id: 0,
+            transaction: false,
+            statement: 0,
+            kept: Buf::new(),
+            failed: None,
+        };
+        if p.recover(owner) {
+            let id = p.id;
+            let head = p.blank(HEADER);
+            head.0[..16].copy_from_slice(MAGIC);
+            store_le(&mut head.0, COUNT_AT, 1u32);
+            store_le(&mut head.0, ID_AT, id);
+            p.commit();
+            p.checkpoint()?
+        };
+        p
+    }
+
+    // Reads the log up to its last whole transaction, copies it to the database and starts it anew.
+    // `owner` is the id the database file has. Answers whether there is no database yet.
+    fn recover(&mut self, owner: Option<u64>) -> Bool with Store {
+        let size = self.log.size()?;
+        for slot in 0..2 {
+            let head = [0u8; LOG_HEAD];
+            if size < slot * SLOT + LOG_HEAD { continue };
+            self.log.read_exact_at(&mut head, slot * SLOT)?;
+            let salt = load_le::<u64>(&head, 8);
+            let crc = load_le::<u32>(&head, LOG_HEAD - 4);
+            if &head[..8] == LOG_MAGIC
+                && crc == crc32c(0, &head[..LOG_HEAD - 4])
+                && self.salt < salt
+            {
+                (self.salt, self.crc, self.id) = (salt, crc, load_le(&head, 16))
+            }
+        };
+        // The first header is synced before anything else is written, so a crash leaves no more
+        // than a part of it.
+        if self.salt == 0 && !is_torn_header(&self.log, size)? {
+            throw(Corrupt("the file beside it, -wal, is no log of this program"))
+        };
+        let (at, crc) = (FRAMES_AT, self.crc);
+        let start = crc;
+        let pending: Buf<(PageId, usize)> = Buf::new();
+        let frame: Buf<u8> = Buf::new();
+        frame.resize(FRAME, 0);
+        while self.salt != 0 && at + FRAME <= size {
+            self.log.read_exact_at(&mut frame, at)?;
+            crc = frame_crc(crc, &frame);
+            let id = load_le::<u32>(&frame, 0);
+            if crc != load_le::<u32>(&frame, 8) || !is_sealed(&frame[FRAME_HEAD..], id) { break };
+            pending.push((PageId(id), at));
+            at += FRAME;
+            if load_le::<u32>(&frame, 4) == 1 {
+                for (id, from) in &pending {
+                    self.logged.insert(*id, *from);
+                };
+                pending.clear();
+                (self.log_end, self.crc) = (at, crc)
+            }
+        };
+        let (made, known) = (owner is None && self.logged.is_empty(), owner ?? self.id);
+        if !self.logged.is_empty() {
+            if known != self.id {
+                throw(Corrupt("the log beside it, -wal, has changes of another database"))
+            };
+            if owner is None && self.logged.iter().any(|(id, _)| id.0 != 0) {
+                throw(Corrupt("the log beside it, -wal, has changes of a database that is gone"))
+            }
+        };
+        if owner is None && !self.is_begun()? { refuse("the file is no database of this program") };
+        if !made { self.whole(known) };
+        if self.salt != 0 {
+            self.write_header(start)?;
+            for at in 0..(self.log_end - FRAMES_AT) / FRAME {
+                self.log.read_exact_at(&mut frame, FRAMES_AT + at * FRAME)?;
+                self.log.write_all_at(&frame, FRAMES_AT + at * FRAME)?
+            };
+            self.log.sync()?
+        };
+        if self.salt == 0 || made || known != self.id {
+            self.id = if made { self.setup.id } else { known };
+            self.start_log()?
+        } else if !self.logged.is_empty() {
+            self.checkpoint()?
+        };
+        made
+    }
+
+    // Whether the database file, which no whole head starts, is empty or what a full disk or a crash
+    // left of the first page: bytes of the one the log has, and zeros where they were not written.
+    fn is_begun(&mut self) -> Result<Bool, ErrorKind> with Store {
+        let size = self.db.file().size()?;
+        if size == 0 { return Ok(true) };
+        if PAGE < size || !self.logged.contains_key(HEADER) { return Ok(false) };
+        let there = [0u8; PAGE];
+        self.db.file().read_exact_at(&mut there[..size], 0)?;
+        let page = &self.read(HEADER).0;
+        Ok(there[..size].iter().zip(page.iter()).all(|(a, b)| *a == 0 || *a == *b))
+    }
+
+    // Throws unless the first page is that of the database `id`, and every page it counts is in one
+    // file or the other.
+    fn whole(&mut self, id: u64) with Store {
+        let head = &self.read(HEADER).0;
+        if &head[..16] != MAGIC || load_le::<u64>(head, ID_AT) != id {
+            throw(Corrupt("its first page"))
+        };
+        let (count, filed) = (self.count(), self.db.file().size()? / PAGE);
+        let more: usize = 0;
+        for (id, _) in self.logged.iter() {
+            let i = id.0.wrap::<usize>();
+            if filed <= i < count { more += 1 }
+        };
+        if filed + more < count { throw(Corrupt("pages are missing from its file")) }
+    }
+
+    // Copies the log's pages to the database, then voids the log.
+    fn checkpoint(&mut self) -> Result<Unit, ErrorKind> with Alloc, Fs local portable, Panic {
+        let page = [0u8; PAGE];
+        for (id, at) in self.logged.iter() {
+            self.log.read_exact_at(&mut page, *at + FRAME_HEAD)?;
+            self.db.file().write_all_at(&page, id.0.wrap::<usize>() * PAGE)?
+        };
+        self.db.file().sync()?;
+        self.start_log()
+    }
+
+    // Voids every frame of the log: a header of a new salt in the slot the last did not take.
+    fn start_log(&mut self) -> Result<Unit, ErrorKind> with Alloc, Fs local portable, Panic {
+        self.salt += 1;
+        let crc = crc32c(0, LOG_MAGIC);
+        crc = crc32c(crc32c(crc, &self.salt.to_le_bytes()), &self.id.to_le_bytes());
+        self.write_header(crc)?;
+        self.log.sync()?;
+        self.logged = IdMap::new();
+        (self.log_end, self.crc) = (FRAMES_AT, crc);
+        Ok(())
+    }
+
+    // Writes the header of the log's salt, whose crc is `crc`.
+    fn write_header(&self, crc: u32) -> Result<Unit, ErrorKind> with Fs local portable, Panic {
+        let head = [0u8; LOG_HEAD];
+        head[..8].copy_from_slice(LOG_MAGIC);
+        store_le(&mut head, 8, self.salt);
+        store_le(&mut head, 16, self.id);
+        store_le(&mut head, LOG_HEAD - 4, crc);
+        self.log.write_all_at(&head, if self.salt % 2 == 0 { SLOT } else { 0 })
+    }
+
+    // Page `id`, until the next call.
+    pub fn read(&mut self, id: PageId) -> &Page with Store {
+        let at = self.place(id);
+        &self.frames[at].page
+    }
+
+    // Page `id`, which something names as one of a tree. A page that comes from the disk is whole,
+    // but what led to it may lead anywhere.
+    pub fn node(&mut self, id: PageId) -> &Page with Store {
+        let at = self.place(id);
+        if !self.frames[at].page.is_node() { throw(Corrupt("a tree leads to a page of none")) };
+        &self.frames[at].page
+    }
+
+    // `node`, to change.
+    pub fn change(&mut self, id: PageId) -> &mut Page with Store {
+        self.node(id);
+        self.write(id)
+    }
+
+    // Page `id`, which something names as one of a long value.
+    pub fn spilled(&mut self, id: PageId) -> &Page with Store {
+        let at = self.place(id);
+        if self.frames[at].page.kind() != SPILL { throw(Corrupt("a long value ends early")) };
+        &self.frames[at].page
+    }
+
+    // Page `id` to change: what `commit` makes durable and `rollback` forgets.
+    pub fn write(&mut self, id: PageId) -> &mut Page with Store {
+        let at = self.place(id);
+        let f = &mut self.frames[at];
+        if self.transaction && f.kept_by != self.statement {
+            f.kept_by = self.statement;
+            self.kept.push((id, Box::new(*f.page)))
+        };
+        self.touch(at, id);
+        &mut self.frames[at].page
+    }
+
+    fn touch(&mut self, at: usize, id: PageId) with Alloc, Panic {
+        let f = &mut self.frames[at];
+        if !f.dirty {
+            f.dirty = true;
+            self.dirty.push(id)
+        }
+    }
+
+    // Page `id` as a page of zeros to fill, whatever it was: nothing is read.
+    fn blank(&mut self, id: PageId) -> &mut Page with Alloc, Panic {
+        let at = self.places.get(id).copied() ?? self.vacate();
+        self.places.insert(id, at);
+        self.frames[at].id = Some(id);
+        self.touch(at, id);
+        *self.frames[at].page = Page([0; PAGE]);
+        &mut self.frames[at].page
+    }
+
+    // A page that nothing uses, to be written whole.
+    pub fn allocate(&mut self) -> PageId with Store {
+        let head = &self.read(HEADER).0;
+        let (count, free) = (load_le::<u32>(head, COUNT_AT), load_le::<u32>(head, FREE_AT));
+        if free == 0 {
+            let most = self.setup.pages;
+            if most <= count.wrap::<usize>() { refuse(f"the database is full: {most} pages") };
+            store_le(&mut self.write(HEADER).0, COUNT_AT, count + 1);
+            self.blank(PageId(count));
+            return PageId(count)
+        };
+        let page = self.read(PageId(free));
+        if page.kind() != FREE { throw(Corrupt("a page is both free and in use")) };
+        let next = page.next();
+        store_le(&mut self.write(HEADER).0, FREE_AT, next);
+        PageId(free)
+    }
+
+    // Gives page `id` back, for `allocate` to use again.
+    pub fn release(&mut self, id: PageId) with Store {
+        let next = load_le::<u32>(&self.read(HEADER).0, FREE_AT);
+        let page = self.write(id);
+        *page = Page([0; PAGE]);
+        page.set_next(next);
+        store_le(&mut self.write(HEADER).0, FREE_AT, id.0)
+    }
+
+    // How many pages the database has.
+    pub fn count(&mut self) -> usize with Store {
+        load_le::<u32>(&self.read(HEADER).0, COUNT_AT).wrap::<usize>()
+    }
+
+    // How many pages the database has, and those of them that nothing uses.
+    pub fn census(&mut self) -> (usize, Buf<PageId>) with Store {
+        let count = self.count();
+        let free: Buf<PageId> = Buf::new();
+        let next = load_le::<u32>(&self.read(HEADER).0, FREE_AT);
+        while next != 0 {
+            if count <= free.len() { throw(Corrupt("its free pages go in a circle")) };
+            free.push(PageId(next));
+            let page = self.read(PageId(next));
+            if page.kind() != FREE { throw(Corrupt("a page is both free and in use")) };
+            next = page.next()
+        };
+        (count, free)
+    }
+
+    // The frame that holds page `id`, read from the disk where none does.
+    fn place(&mut self, id: PageId) -> usize with Store {
+        if let Some(&at) = self.places.get(id) {
+            self.frames[at].warm = true;
+            return at
+        };
+        let at = self.vacate();
+        let page = &mut self.frames[at].page;
+        match self.logged.get(id) {
+            Some(&from) => self.log.read_exact_at(&mut page.0, from + FRAME_HEAD)?,
+            None => match self.db.file().read_exact_at(&mut page.0, id.0.wrap::<usize>() * PAGE) {
+                Err(UnexpectedEof) => throw(Corrupt("a page is past the end of its file")),
+                r => r?,
+            },
+        };
+        if !page.sealed(id.0) { throw(Corrupt("a page is damaged")) };
+        if id.0 != 0 && !page.sound() { throw(Corrupt("a page is not one of a tree")) };
+        self.frames[at].id = Some(id);
+        self.places.insert(id, at);
+        at
+    }
+
+    // A frame that holds no page: a new one, or one whose page was not read lately.
+    fn vacate(&mut self) -> usize with Alloc, Panic {
+        let n = self.frames.len();
+        if n <= self.setup.cache + self.dirty.len() {
+            let page = Box::new(Page([0; PAGE]));
+            self.frames.push(Frame { id: None, page, dirty: false, warm: false, kept_by: 0 });
+            return n
+        };
+        // More frames than dirty ones, so the hand meets one to give up.
+        loop {
+            self.hand = (self.hand + 1) % n;
+            let f = &mut self.frames[self.hand];
+            if f.dirty { continue };
+            if f.warm {
+                f.warm = false
+            } else {
+                if let Some(old) = f.id.take() {
+                    self.places.remove(old);
+                };
+                return self.hand
+            }
+        }
+    }
+
+    // Whether statements are kept apart from the commit, by `BEGIN`.
+    pub fn in_transaction(&self) -> Bool {
+        self.transaction
+    }
+
+    pub fn begin(&mut self) {
+        self.transaction = true
+    }
+
+    // Starts a statement, which `undo` takes back alone.
+    pub fn start_statement(&mut self) with Alloc, Panic, Throw<Error> {
+        if let Some(e) = self.failed { throw(Disk(e)) };
+        self.statement += 1;
+        self.kept.clear()
+    }
+
+    // Takes back what the statement changed, and within no transaction all that was.
+    pub fn undo(&mut self) with Alloc, Panic {
+        if !self.transaction { return self.rollback() };
+        for (id, page) in &self.kept {
+            if let Some(&at) = self.places.get(*id) { *self.frames[at].page = **page }
+        };
+        self.kept.clear()
+    }
+
+    // Forgets every change since the last commit.
+    pub fn rollback(&mut self) with Alloc, Panic {
+        for &id in &self.dirty {
+            if let Some(at) = self.places.remove(id) {
+                let f = &mut self.frames[at];
+                f.id = None;
+                f.dirty = false;
+                f.warm = false
+            }
+        };
+        self.dirty.clear();
+        self.kept.clear();
+        self.transaction = false
+    }
+
+    // Makes the changes since the last commit durable, all of them or, where it throws, perhaps
+    // none: after an error `rollback` is what is left to do.
+    pub fn commit(&mut self) with Store {
+        self.transaction = false;
+        if self.dirty.is_empty() { return };
+        let (at, crc) = (self.log_end, self.crc);
+        let out: Buf<u8> = Buf::new();
+        for &id in &self.dirty, i in 1.. {
+            let last = i == self.dirty.len();
+            let start = out.len();
+            put_u32_le(&mut out, id.0);
+            put_u32_le(&mut out, if last { 1 } else { 0 });
+            put_u32_le(&mut out, 0);
+            let from = self.places.get(id).copied().expect("a changed page is in memory");
+            let page = &mut self.frames[from].page;
+            page.seal(id.0);
+            out.extend_from_slice(&page.0);
+            crc = frame_crc(crc, &out[start..]);
+            store_le(&mut out, start + 8, crc);
+            if last || BATCH <= out.len() {
+                self.log.write_all_at(&out, at)?;
+                at += out.len();
+                out.clear()
+            }
+        };
+        if let Err(e) = self.log.sync() {
+            self.failed = Some(e);
+            throw(Disk(e))
+        };
+        for &id in &self.dirty {
+            self.logged.insert(id, self.log_end);
+            self.log_end += FRAME;
+            if let Some(&f) = self.places.get(id) { self.frames[f].dirty = false }
+        };
+        self.crc = crc;
+        self.dirty.clear();
+        // The transaction is durable whatever becomes of the checkpoint.
+        if self.setup.log <= (self.log_end - FRAMES_AT) / FRAME { self.settle() }
+    }
+
+    // Copies the log to the database, for the next `open` to find it empty.
+    pub fn settle(&mut self) with Alloc, Fs local portable, Panic {
+        if self.failed is None && !self.logged.is_empty() {
+            if let Err(e) = self.checkpoint() { self.failed = Some(e) }
+        }
+    }
+}
+
+// A frame's crc after the one before it: of its head and of its page's own checksum.
+fn frame_crc(crc: u32, frame: &[u8]) -> u32 with Panic {
+    crc32c(crc32c(crc, &frame[..8]), &frame[FRAME - 4..])
+}
+
+fn log_of(name: &[u8]) -> Buf<u8> with Alloc {
+    let log: Buf<u8> = Buf::from_slice(name);
+    log.extend_from_slice(b"-wal");
+    log
+}
+
+// The id of the database `db`, `None` for a file that has none yet. That is an empty one or, where
+// it has a log to tell (`is_begun`), one with a part of the first page. Any other is refused.
+fn owner_of(db: &Writer, logged: Bool, name: &[u8]) -> Option<u64> with Store {
+    let size = db.size()?;
+    let head = [0u8; START];
+    if START <= size { db.read_exact_at(&mut head, 0)? };
+    if &head[..16] == MAGIC { return Some(load_le(&head, ID_AT)) };
+    if size != 0 && (!logged || PAGE < size) { refuse(f"{name} is no database of this program") };
+    None
+}
+
+// Whether a log of `size` bytes is no more than what a crash leaves of its first header.
+fn is_torn_header(log: &Writer, size: usize) -> Result<Bool, ErrorKind> with Fs local portable {
+    if LOG_HEAD < size { return Ok(false) };
+    let head = [0u8; 8];
+    let n = size.min(8);
+    log.read_exact_at(&mut head[..n], 0)?;
+    Ok(head.iter().zip(LOG_MAGIC.iter()).all(|(a, b)| *a == 0 || *a == *b))
+}
+
+// What the tests take, which cut the power and read files whole.
+row Tested =
+    Alloc {alloc: tail} portable,
+    Fs any local portable,
+    Panic {panic: terminal},
+    Throw<Error> any;
+
+// Writes `n` in the first page after the header, which it makes where there is none.
+fn put(p: &mut Pager, n: u32) with Store {
+    p.start_statement();
+    let (count, _) = p.census();
+    if count == 1 {
+        p.allocate();
+    };
+    p.write(PageId(1)).set_next(n)
+}
+
+fn put_and_commit(dir: &Dir, name: &[u8], n: u32) with Store {
+    let p = Pager::open(dir, name, Setup {});
+    put(&mut p, n);
+    p.commit()
+}
+
+fn in_memory(f: fn(&Dir) with Tested) with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let done: Result<Unit, Error> = catch(|| f(&dir));
+    assert_ok(done)
+}
+
+// `crash.weir` cuts the power at every operation; here the end of a write is lost.
+#[test]
+fn a_torn_transaction_is_absent() with Alloc, Loopback, Panic {
+    in_memory(|dir| {
+        let p = Pager::open(dir, b"t", Setup {});
+        for n in [7, 8] {
+            put(&mut p, n);
+            p.commit()
+        };
+        destroy p;
+        let log = dir.open_rw(b"t-wal")?;
+        log.write_all_at(b"torn", log.size()? - 4)?;
+        log.close()?;
+        assert_eq(Pager::open(dir, b"t", Setup {}).read(PageId(1)).next(), 7)
+    })
+}
+
+// Both files are named in a directory below the one given, and the power goes after the commit.
+#[test]
+fn a_new_database_in_a_directory_outlives_a_crash() with Alloc, Loopback, Panic {
+    in_memory(|dir| {
+        dir.mkdir(b"below")?;
+        dir.sync()?;
+        let cut = power_cut(80, 0, || {
+            let done: Result<Unit, Error> = catch(|| put_and_commit(dir, b"below/t", 7));
+            assert_ok(done);
+            // To the 80th operation, which is the cut.
+            for _ in 0..80 {
+                let _ = dir.try_exists(b"t");
+            }
+        });
+        assert(cut is Off { .. }, "the power went");
+        assert_eq(Pager::open(dir, b"below/t", Setup {}).read(PageId(1)).next(), 7)
+    })
+}
+
+fn refused(dir: &Dir, name: &[u8]) -> Bool with Alloc {alloc: tail}, Fs any local portable, Panic {
+    let opened: Result<Unit, Error> = catch(|| {
+        Pager::open(dir, name, Setup {});
+    });
+    opened is Err(_)
+}
+
+// A log of changes that no checkpoint copied is put beside no file, and beside one that is none.
+#[test]
+fn a_log_goes_with_no_database_but_its_own() with Alloc, Loopback, Panic {
+    in_memory(|dir| {
+        put_and_commit(dir, b"a", 7);
+        let log = dir.read_all(b"a-wal")?;
+        for name in [b"none", b"note"] { dir.write_all(&log_of(name), &log)? };
+        let note = b"SQLite format 3\0 and so on, for 32 bytes";
+        dir.write_all(b"note", note)?;
+        assert(refused(dir, b"none") && refused(dir, b"note"), "refused");
+        assert_eq(&dir.read_all(b"note")?[..], note)
+    })
+}
+
+// Makes the database `t` as a full disk leaves one: its first page in the log, `begun` in its file.
+fn begin(dir: &Dir, begun: &[u8]) with Tested {
+    let p = Pager::open(dir, b"t", Setup {});
+    destroy p;
+    // Without the header of the first checkpoint, the one before it counts again.
+    let log = dir.open_rw(b"t-wal")?;
+    log.write_all_at(&[0; LOG_HEAD], SLOT)?;
+    log.close()?;
+    dir.write_all(b"t", begun)?
+}
+
+#[test]
+fn a_database_that_was_only_begun_is_finished() with Alloc, Loopback, Panic {
+    in_memory(|dir| {
+        begin(dir, &MAGIC[..3]);
+        assert(!refused(dir, b"t"), "taken");
+        assert_eq(dir.metadata(b"t")?.len(), PAGE.wrap::<u64>())
+    })
+}
+
+// Its bytes are not those of the log's page, or there is no log to tell.
+#[test]
+fn a_short_file_that_may_be_somebodys_is_left() with Alloc, Loopback, Panic {
+    in_memory(|dir| {
+        begin(dir, b"wei!");
+        assert(refused(dir, b"t"), "refused");
+        assert_eq(&dir.read_all(b"t")?[..], b"wei!");
+        dir.write_all(b"other", &MAGIC[..3])?;
+        assert(refused(dir, b"other"), "nothing tells whose it is");
+        assert_eq(&dir.read_all(b"other")?[..], &MAGIC[..3])
+    })
+}
+
+#[test]
+fn a_log_of_another_database_is_refused() with Alloc, Loopback, Panic {
+    in_memory(|dir| {
+        put_and_commit(dir, b"a", 7);
+        let other = Pager::open(dir, b"b", Setup { id: 1 });
+        destroy other;
+        dir.write_all(b"b-wal", &dir.read_all(b"a-wal")?)?;
+        assert(refused(dir, b"b"), "refused");
+        // It is whole without.
+        dir.remove(b"b-wal")?;
+        assert(!refused(dir, b"b"), "taken")
+    })
+}
+
+#[test]
+fn one_opens_it_at_a_time() with Alloc, Loopback, Panic {
+    in_memory(|dir| {
+        let p = Pager::open(dir, b"t", Setup {});
+        assert(refused(dir, b"t"), "while it is open");
+        destroy p;
+        assert(!refused(dir, b"t"), "once it is not")
+    })
+}
+
+#[test]
+fn a_statement_is_undone_alone() with Alloc, Loopback, Panic {
+    in_memory(|dir| {
+        let p = Pager::open(dir, b"t", Setup {});
+        put(&mut p, 1);
+        p.commit();
+        p.begin();
+        put(&mut p, 2);
+        put(&mut p, 3);
+        p.allocate();
+        p.undo();
+        assert_eq(p.read(PageId(1)).next(), 2);
+        let (pages, _) = p.census();
+        assert_eq(pages, 2);
+        p.rollback();
+        assert_eq(p.read(PageId(1)).next(), 1)
+    })
+}

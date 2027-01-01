@@ -1,0 +1,74 @@
+// `std::scan::find_class` and `skip_while` against a search a byte at a
+// time. A view of bytes outside the set holds one member at `pos` and a second 40 bytes on, and
+// each search starts before, at and after them and past the end. The lengths take in the views of
+// no window, those of 16-byte windows, the blocks, the 128-byte rounds and what they leave; the
+// view starts `len % 32` bytes into its buffer. The bytes outside the set are its members' near
+// misses: one nibble the same. `full`, for a binary run at each level (`WEIR_CPU`), tries every
+// position.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::scan::{ByteClass, find_class, skip_while};
+use std::string::{println};
+
+fn full() -> Bool with Env, Alloc {
+    match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    }
+}
+
+fn naive(b: &[u8], from: usize, set: &[u8]) -> usize {
+    let i = from;
+    while i < b.len() && !set.contains(&b[i]) { i +%= 1 };
+    if i < b.len() { i } else { b.len() }
+}
+
+// How many of the searches of `b` for `set` differ from the naive one, `plain` being the set of
+// all the bytes of `b` that are not in it.
+fn differ(b: &[u8], set: &[u8], t: ByteClass, plain: ByteClass, pos: usize) -> usize {
+    let bad: usize = 0;
+    for from in [0, pos -| 1, pos, pos +| 1, pos +| 17, b.len() -| 1, b.len(), b.len() +| 3] {
+        let want = naive(b, from, set);
+        if find_class(b, from, t) != want { bad +%= 1 };
+        if skip_while(b, from, plain) != want { bad +%= 1 }
+    };
+    bad
+}
+
+fn main() with Alloc, Env, Panic, Stdout {
+    // Members under every one of the eight high nibbles a class may have.
+    let set: &[u8] = b"\x00\x1f &<Z\\u\xf0";
+    let near: &[u8] = b"\x01\x0f\x10!6,8X]%eq\xf1";
+    let t = ByteClass::of(set).expect("eight high nibbles");
+    let plain = ByteClass::of(near).expect("eight high nibbles");
+    let (step, lens): (usize, &[usize]) = if full() {
+        (1, &[1, 7, 15, 16, 17, 31, 33, 63, 64, 65, 127, 128, 129, 191, 200, 257, 330])
+    } else {
+        (29, &[1, 15, 17, 63, 130, 257])
+    };
+    let (bad, runs): (usize, usize) = (0, 0);
+    let buf: Buf<u8> = Buf::new();
+    for i in 0..400 { buf.push(near[i % near.len()]) };
+    for &len in lens {
+        let at = len % 32;
+        let pos: usize = 0;
+        while pos <= len {
+            let b: Buf<u8> = buf.clone();
+            if pos < len { b[at + pos] = set[pos % set.len()] };
+            if pos + 40 < len { b[at + pos + 40] = set[0] };
+            bad += differ(&b[at..at + len], set, t, plain, pos);
+            runs += 1;
+            pos += step
+        }
+    };
+    println(f"{runs > 15} {bad} wrong");
+    // Nine high nibbles are one too many, and none is a set.
+    println(
+        f"{ByteClass::of(b"\x00\x11\"0@P`p\x80").is_none()} {ByteClass::of(b"").map(|none| find_class(&buf, 0, none))}",
+    )
+}
+
+//> true 0 wrong
+//> true Some(400)
+//> outcome: value ()
+//> trace:

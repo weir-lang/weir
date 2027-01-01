@@ -1,0 +1,105 @@
+// Texts in the order of their numbers, whatever order they are ready in.
+//
+//   weir test examples/find/ordered.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{BufWrite, FailingWrite, Write, write_all};
+use std::map::{HashMap};
+use std::test::{assert_eq};
+
+const FULL: usize = 1 << 16;
+
+pub struct Ordered {
+    // The number of the text that goes out next, and later ones that are ready.
+    next: usize,
+    ready: HashMap<usize, Buf<u8>>,
+    // What was put and not yet written.
+    held: Buf<u8>,
+    // Whether to write each text at once, for a reader who waits.
+    eager: Bool,
+    // What stands between two texts.
+    between: Str,
+    begun: Bool,
+    // Why the output takes no more, from the first write that failed on.
+    lost: Option<ErrorKind>,
+}
+
+impl Ordered {
+    pub fn new(between: Str, eager: Bool) -> Ordered with Alloc {
+        Ordered {
+            next: 0,
+            ready: HashMap::new(),
+            held: Buf::new(),
+            eager,
+            between,
+            begun: false,
+            lost: None,
+        }
+    }
+
+    // Takes the `i`th text, and writes it once all before it were taken. An error is that of a write
+    // before or now: the output takes no more.
+    pub fn put(&mut self, i: usize, text: Buf<u8>) -> Result<Unit, ErrorKind> with
+        Alloc,
+        Panic,
+        Write,
+    {
+        if let Some(e) = self.lost { return Err(e) };
+        if i != self.next {
+            self.ready.insert(i, text);
+            return Ok(())
+        };
+        loop {
+            if !text.is_empty() {
+                if self.begun { self.held.extend_from_str(self.between) };
+                self.begun = true;
+                self.held.extend_from_slice(&text)
+            };
+            self.next += 1;
+            text = self.ready.remove(&self.next) ?? break
+        };
+        if self.eager || FULL <= self.held.len() { self.flush() } else { Ok(()) }
+    }
+
+    // The number of the next text to go out: of the first not yet taken, once `ready` is empty.
+    pub fn taken(&self) -> usize {
+        self.next
+    }
+
+    // Whether any text was put that is not empty.
+    pub fn any(&self) -> Bool {
+        self.begun
+    }
+
+    // Writes what is held. An error is answered at every call from then on.
+    pub fn flush(&mut self) -> Result<Unit, ErrorKind> with Free, Write {
+        if let Some(e) = self.lost { return Err(e) };
+        let r = write_all(&self.held);
+        self.lost = r.err();
+        self.held.clear();
+        r
+    }
+}
+
+#[test]
+fn texts_go_out_in_order() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let o = Ordered::new("--\n", true);
+    with BufWrite(&mut out) {
+        for (i, text) in &[(2usize, "c\n"), (0, ""), (1, "b\n"), (4, "e\n")] {
+            assert_eq(o.put(*i, Buf::from_slice(text.as_bytes())), Ok(()))
+        }
+    };
+    assert_eq(&out[..], b"b\n--\nc\n")
+}
+
+#[test]
+fn a_closed_output_is_an_error() with Alloc, Panic {
+    with FailingWrite(BrokenPipe);
+    let o = Ordered::new("", false);
+    assert_eq(o.put(0, Buf::from_slice(b"a\n")), Ok(()));
+    assert_eq(o.flush(), Err(BrokenPipe));
+    // Nothing is left to write, and the error stands.
+    assert_eq(o.flush(), Err(BrokenPipe));
+    assert_eq(o.put(1, Buf::new()), Err(BrokenPipe))
+}

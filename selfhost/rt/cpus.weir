@@ -1,5 +1,6 @@
-// The CPUs the process started with, kept before a thread is first pinned, when each still has them: what
-// the device's own threads run on, as they work for every thread of the program.
+// The CPUs and the name the process started with, kept before a thread is first pinned or named, when each
+// still has them: what the device's own threads run on, as they work for every thread of the program.
+// And what a thread started late is to be like, which the kernel makes as the thread that starts it is.
 use std::raw::{ptr_addr};
 use rt::linux::{GETAFFINITY, SETAFFINITY};
 use rt::sys::{At};
@@ -43,5 +44,82 @@ pub fn take_first() {
     let kept: At<Atomic<u32>> = At::of(KEPT);
     if kept.get().load(Acquire) == IS_KEPT {
         let _ = c_affinity(SETAFFINITY, 0, BYTES, ptr_addr(FIRST));
+    }
+}
+
+// ── The name ──
+
+extern static FIRST_NAME: [u8; 16] link "rt_first_name";
+
+extern static NAME_KEPT: Atomic<u32> link "rt_first_name_kept";
+
+extern "C" fn c_name(what: i32, name: &mut [u8; 16]) -> i32 link "prctl" {
+    what ^ i32::from(name[0])
+}
+
+const SET_NAME: i32 = 15;
+
+const GET_NAME: i32 = 16;
+
+// Called before a thread is named.
+pub fn keep_name() {
+    let kept = name_kept();
+    if kept.compare_exchange(0, KEEPING, Acquire, Acquire).is_ok() {
+        let _ = c_name(GET_NAME, At::of(FIRST_NAME).get());
+        kept.store(IS_KEPT, Release)
+    }
+}
+
+// ── A thread like another ──
+
+// The name of a thread and its CPUs, `bytes` of them, each where some thread was given one.
+pub struct Likeness: forget {
+    name: [u8; 16],
+    is_named: Bool,
+    cpus: [u64; 128],
+    bytes: usize,
+}
+
+fn name_kept() -> &Atomic<u32> {
+    At::of(NAME_KEPT).get()
+}
+
+fn cpus_kept() -> &Atomic<u32> {
+    At::of(KEPT).get()
+}
+
+extern "C" fn c_affinity_of(
+    call: i64,
+    thread: i64,
+    len: usize,
+    mask: &mut [u64; 128],
+) -> i64 link "syscall" {
+    call ^ thread ^ (len.wrap::<u64>() ^ mask[0]).wrap()
+}
+
+// Notes what this thread is like.
+pub fn look(l: &mut Likeness) {
+    l.is_named = name_kept().load(Acquire) != 0;
+    if l.is_named {
+        let _ = c_name(GET_NAME, &mut l.name);
+    };
+    l.bytes = 0;
+    if cpus_kept().load(Acquire) != 0 {
+        let n = c_affinity_of(GETAFFINITY, 0, BYTES, &mut l.cpus);
+        if 0 < n { l.bytes = n.wrap() }
+    }
+}
+
+// Makes this thread like that one: one given nothing then was as the process started.
+pub fn resemble(l: &mut Likeness) {
+    if l.is_named {
+        let _ = c_name(SET_NAME, &mut l.name);
+    } else if name_kept().load(Acquire) == IS_KEPT {
+        let _ = c_name(SET_NAME, At::of(FIRST_NAME).get());
+    };
+    if l.bytes != 0 {
+        let _ = c_affinity_of(SETAFFINITY, 0, l.bytes, &mut l.cpus);
+    } else {
+        take_first()
     }
 }

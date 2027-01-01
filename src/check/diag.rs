@@ -182,7 +182,8 @@ impl Admits {
             }
             return p;
         };
-        p.bound.opt_in.retain(|x| *x != o);
+        // What a child may not take to another thread, its task may not hold on the way to one.
+        (p.bound.opt_in).retain(|x| o == BoundOptIn::Migrates && *x != BoundOptIn::Migrates);
         let opposite = match o {
             BoundOptIn::Migrates => BoundAttr::Any,
             BoundOptIn::Cross => BoundAttr::Local,

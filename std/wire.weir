@@ -1,8 +1,40 @@
-//! Binary data in byte buffers: fixed-width integers and floats in either byte order, LEB128
-//! varints, and length-prefixed byte strings. The appenders write onto a `Buf<u8>` in any
-//! region (`put_u32_le(&mut out, v)`, `put_varint(&mut out, n)`, `put_bytes(&mut out, b)`), and
-//! a [`Cursor`] reads them back from a `&[u8]`, one value a call, moving past what it read:
-//! `let c = Cursor::new(b); let term = c.get_u64_le()?;`.
+//! Binary data of a file or a protocol: numbers in either byte order, varints, strings with their
+//! length. It is what Python has `struct` for, C `htonl` and `ntohl`, and Go `encoding/binary`. The
+//! appenders write onto a `Buf<u8>` in any region (`put_u32_be(&mut out, v)`, `put_varint(&mut out,
+//! n)`, `put_bytes(&mut out, b)`), and a [`Cursor`] reads them back from a `&[u8]`, one value a
+//! call, moving past what it read. Values that only Weir programs read need no layout by hand:
+//! [`std::codec::to_bytes`].
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::string::{println};
+//! use std::wire::{Cursor, WireError, put_bytes, put_u32_be, put_varint};
+//!
+//! fn read(b: &[u8]) -> Result<(u32, u64), WireError> with Stdout {
+//!     let c = Cursor::new(b);
+//!     let id = c.get_u32_be().ok_or(Short)?;
+//!     let count = c.get_varint()?;
+//!     println(f"{c.get_bytes()?}");
+//!     Ok((id, count))
+//! }
+//!
+//! fn main() with Alloc, Stdout {
+//!     let out: Buf<u8> = Buf::new();
+//!     put_u32_be(&mut out, 7);
+//!     put_varint(&mut out, 300);
+//!     put_bytes(&mut out, b"weir");
+//!     println(f"{out:?}");
+//!     println(f"{read(&out):?}");
+//!     println(f"{read(b"\0\0\0\x07"):?}")
+//! }
+//!
+//! //> b"\x00\x00\x00\x07\xac\x02\x04weir"
+//! //> weir
+//! //> Ok((7, 300))
+//! //> Err(Short)
+//! //> outcome: value ()
+//! //> trace:
+//! ```
 //!
 //! A short read is a value, never a panic. A fixed-width read answers `None` when fewer bytes
 //! remain than the value takes; a varint or a length-prefixed read answers a [`WireError`]
@@ -444,7 +476,8 @@ fn copy_at(dst: &mut [u8], at: usize, b: &[u8]) -> Bool {
 /// moves past it, or answers that it cannot and stays. It holds a borrow of the view, and a
 /// view it answers ([`Cursor::take`], [`Cursor::get_bytes`]) borrows the same input, not the
 /// cursor, so several live together. It is `copy`: `let saved = c;` marks a place to come back
-/// to. Every method is O(1), a varint's or a counted number's O(its bytes).
+/// to. Every method is O(1), a varint's or a counted number's O(its bytes). Python's
+/// `struct.unpack`, a value at a time.
 pub struct Cursor: copy {
     bytes: &[u8],
     // At most `bytes.len()`: only a read that fits moves it.

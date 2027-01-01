@@ -1,0 +1,78 @@
+// What a Lua variable holds. A value is 16 bytes and `copy`: a scalar is in it, and everything
+// else is a number naming a row of the `Heap`, which owns the object. So the stack, tables and
+// closures hold no borrow and no counted handle, and copying a value costs a copy.
+
+use native::{Native};
+
+// A string's row. Strings of at most `heap::SHORT` bytes exist once, so that two of them are equal
+// when their rows are; `long` says that this one may have equals elsewhere.
+pub struct StrId: forget copy {
+    pub row: u32,
+    pub long: Bool,
+}
+
+pub struct TableId(pub u32): forget copy;
+
+pub struct ClosureId(pub u32): forget copy;
+
+// A variable that a closure shares with the function that declared it, and that some code assigns.
+pub struct CellId(pub u32): forget copy;
+
+pub enum Value: forget copy {
+    Nil,
+    Boolean(Bool),
+    Integer(i64),
+    Float(f64),
+    String(StrId),
+    Table(TableId),
+    Closure(ClosureId),
+    Library(Native),
+    // In a register only: no program sees one.
+    Cell(CellId),
+}
+
+impl Value {
+    #[inline]
+    pub fn truthy(self) -> Bool {
+        !(self is Nil | Boolean(false))
+    }
+
+    // `rawequal`, but for two long strings, whose bytes `Heap::equal` compares.
+    #[inline]
+    pub fn same(self, o: Value) -> Bool {
+        match (self, o) {
+            (Integer(x), Integer(y)) => x == y,
+            (Float(x), Float(y)) => x == y,
+            (Integer(x), Float(y)) => i64::try_from(y) == Some(x),
+            (Float(x), Integer(y)) => i64::try_from(x) == Some(y),
+            _ => self.same_key(o),
+        }
+    }
+
+    // Equality of table keys in their normal form (`Heap::key`): one type, one number.
+    #[inline]
+    pub fn same_key(self, o: Value) -> Bool {
+        match (self, o) {
+            (Nil, Nil) => true,
+            (Boolean(x), Boolean(y)) => x == y,
+            (Integer(x), Integer(y)) => x == y,
+            (Float(x), Float(y)) => x == y,
+            (String(x), String(y)) => x.row == y.row,
+            (Table(x), Table(y)) => x.0 == y.0,
+            (Closure(x), Closure(y)) => x.0 == y.0,
+            (Library(x), Library(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    pub fn type_name(self) -> Str {
+        match self {
+            Nil => "nil",
+            Boolean(_) => "boolean",
+            Integer(_) | Float(_) => "number",
+            String(_) => "string",
+            Table(_) => "table",
+            Closure(_) | Library(_) | Cell(_) => "function",
+        }
+    }
+}

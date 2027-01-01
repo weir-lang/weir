@@ -1,0 +1,131 @@
+// A chunk as the parser leaves it: names resolved, nothing else decided.
+use std::buf::{Buf};
+use number::{BinOp};
+use value::{StrId, Value};
+
+// A local variable of the chunk, by its place in `Chunk::vars`.
+pub struct VarId(pub u32): forget copy;
+
+pub struct Var: forget copy {
+    pub name: StrId,
+    // How many functions its own is inside.
+    pub depth: usize,
+    // An inner function names it.
+    pub captured: Bool = false,
+    // It is given a value after its declaration. A variable that is both lives in a shared `Cell`;
+    // one that is only captured is copied into each closure.
+    pub assigned: Bool = false,
+    pub constant: Bool = false,
+}
+
+impl Var {
+    pub fn is_shared(&self) -> Bool {
+        self.captured && self.assigned
+    }
+}
+
+pub struct Chunk {
+    pub main: Function,
+    pub vars: Buf<Var>,
+}
+
+pub struct Function {
+    pub params: Buf<VarId>,
+    pub vararg: Bool,
+    pub body: Block,
+    // The variables of the functions around it that it or a function in it names.
+    pub captures: Buf<VarId>,
+    pub line: u32,
+    pub last_line: u32,
+}
+
+pub struct Block {
+    pub statements: Buf<Statement>,
+}
+
+pub struct Statement {
+    pub line: u32,
+    pub kind: Stat,
+}
+
+pub enum Stat {
+    Local { vars: Buf<VarId>, values: Buf<Expr> },
+    LocalFunction { var: VarId, function: Box<Function> },
+    Assign { targets: Buf<Expr>, values: Buf<Expr> },
+    // A call, for what it does.
+    Do(Expr),
+    Scope(Block),
+    While { test: Expr, body: Block },
+    Repeat { body: Block, until: Expr },
+    If { arms: Buf<Arm>, otherwise: Option<Block> },
+    For { var: VarId, from: Expr, to: Expr, step: Option<Expr>, body: Block },
+    ForIn { vars: Buf<VarId>, values: Buf<Expr>, body: Block },
+    Return(Buf<Expr>),
+    Goto(Label),
+    Mark(Label),
+    Break,
+}
+
+pub struct Arm {
+    pub test: Expr,
+    pub body: Block,
+}
+
+pub struct Label: copy {
+    pub name: StrId,
+    pub line: u32,
+}
+
+pub enum CmpOp: copy {
+    Equal,
+    Unequal,
+    Less,
+    AtMost,
+    Greater,
+    AtLeast,
+}
+
+pub enum Expr {
+    Nil,
+    Boolean(Bool),
+    Number(Value),
+    Text(StrId),
+    Vararg,
+    Var(VarId),
+    Global(StrId),
+    Index { object: Box<Expr>, key: Box<Expr>, line: u32 },
+    Call(Box<Call>),
+    Function(Box<Function>),
+    Table(Buf<Field>),
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr>, line: u32 },
+    Compare { op: CmpOp, left: Box<Expr>, right: Box<Expr>, line: u32 },
+    Concat { parts: Buf<Expr>, line: u32 },
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    Neg { of: Box<Expr>, line: u32 },
+    BitNot { of: Box<Expr>, line: u32 },
+    Len { of: Box<Expr>, line: u32 },
+    // One value, of an expression that could give several.
+    Paren(Box<Expr>),
+}
+
+pub struct Call {
+    pub callee: Expr,
+    // Of `callee:method(…)`.
+    pub method: Option<StrId>,
+    pub args: Buf<Expr>,
+    pub line: u32,
+}
+
+pub enum Field {
+    Item(Expr),
+    Pair(Expr, Expr),
+}
+
+impl Expr {
+    // Whether it can give any number of values.
+    pub fn is_open(&self) -> Bool {
+        self is Call(_) | Vararg
+    }
+}

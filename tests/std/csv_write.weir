@@ -1,0 +1,395 @@
+// What `CsvWriter` writes: the cases of Go's `writeTests` and Python's writer, with a note where it
+// differs on purpose; values with their header; and that `CsvReader` reads back what was written, from
+// fields made to break it.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::codec::{ByteBuf, Decode, DeriveDecode, DeriveEncode, Encode};
+use std::csv::{CsvReadOptions, CsvReader, CsvShapeError, CsvWriteOptions, CsvWriter};
+use std::debug::{Debug, DeriveDebug};
+use std::io::{read_slice};
+use std::rand::{Xoshiro};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn wrote(records: &[&[&[u8]]], options: CsvWriteOptions) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let w = CsvWriter::with_options(b',', options);
+    for record in records {
+        for &x in *record { w.field(&mut out, x) };
+        w.end(&mut out)
+    };
+    out
+}
+
+#[test]
+fn fields() with Alloc, Panic {
+    assert_eq(&wrote(&[&[b"abc"]], CsvWriteOptions {})[..], b"abc\n");
+    assert_eq(&wrote(&[&[b"abc"]], CsvWriteOptions { crlf: true })[..], b"abc\r\n");
+    assert_eq(&wrote(&[&[b"\"abc\""]], CsvWriteOptions {})[..], b"\"\"\"abc\"\"\"\n");
+    assert_eq(&wrote(&[&[b"a\"b"]], CsvWriteOptions {})[..], b"\"a\"\"b\"\n");
+    assert_eq(&wrote(&[&[b"\"a\"b\""]], CsvWriteOptions {})[..], b"\"\"\"a\"\"b\"\"\"\n");
+    assert_eq(&wrote(&[&[b" abc"]], CsvWriteOptions {})[..], b"\" abc\"\n");
+    assert_eq(&wrote(&[&[b"abc,def"]], CsvWriteOptions {})[..], b"\"abc,def\"\n");
+    assert_eq(&wrote(&[&[b"abc", b"def"]], CsvWriteOptions {})[..], b"abc,def\n");
+    assert_eq(&wrote(&[&[b"abc"], &[b"def"]], CsvWriteOptions {})[..], b"abc\ndef\n");
+    assert_eq(&wrote(&[&[b"abc\ndef"]], CsvWriteOptions {})[..], b"\"abc\ndef\"\n");
+    // Go makes the `\n` in the field a `\r\n` too, and drops a `\r`.
+    assert_eq(&wrote(&[&[b"abc\ndef"]], CsvWriteOptions { crlf: true })[..], b"\"abc\ndef\"\r\n");
+    assert_eq(&wrote(&[&[b"abc\rdef"]], CsvWriteOptions {})[..], b"\"abc\rdef\"\n");
+    // Go writes an empty line, which it does not read back.
+    assert_eq(&wrote(&[&[b""]], CsvWriteOptions {})[..], b"\"\"\n");
+    assert_eq(&wrote(&[&[b"", b""]], CsvWriteOptions {})[..], b",\n");
+    assert_eq(&wrote(&[&[b"", b"a", b""]], CsvWriteOptions {})[..], b",a,\n");
+    assert_eq(&wrote(&[&[b"a", b"", b"a"]], CsvWriteOptions {})[..], b"a,,a\n");
+    assert_eq(
+        &wrote(&[&[b"x09A\xb4\x1c", b"aktau"]], CsvWriteOptions {})[..],
+        b"x09A\xb4\x1c,aktau\n",
+    );
+    assert_eq(
+        &wrote(&[&[b",x09A\xb4\x1c", b"aktau"]], CsvWriteOptions {})[..],
+        b"\",x09A\xb4\x1c\",aktau\n",
+    );
+    // The rest as Python writes them, but for the spaces at an end, which it leaves bare.
+    assert_eq(
+        &wrote(
+            &[&[b"a", b"b c", b" d", b"e ", b"", b"x\"y", b"l\nm", b"l\rm", b"\xc3\xa9"]],
+            CsvWriteOptions {},
+        )[..],
+        b"a,b c,\" d\",\"e \",,\"x\"\"y\",\"l\nm\",\"l\rm\",\xc3\xa9\n",
+    );
+    assert_eq(&wrote(&[&[b"\t"], &[b"a\t"]], CsvWriteOptions {})[..], b"\"\t\"\n\"a\t\"\n");
+    assert_eq(&wrote(&[&[b"\""]], CsvWriteOptions {})[..], b"\"\"\"\"\n");
+    assert_eq(&wrote(&[&[b"\"\""]], CsvWriteOptions {})[..], b"\"\"\"\"\"\"\n");
+    assert_eq(&wrote(&[&[b"\xef\xbb\xbfa"]], CsvWriteOptions {})[..], b"\"\xef\xbb\xbfa\"\n");
+    assert_eq(&wrote(&[&[b"\xef\xbba"]], CsvWriteOptions {})[..], b"\xef\xbba\n");
+    assert_eq(&wrote(&[&[]], CsvWriteOptions {})[..], b"\"\"\n");
+    assert_eq(
+        &wrote(
+            &[
+                &[b"aaaaaaaaaaaaaaa,"],
+                &[b",aaaaaaaaaaaaaaa"],
+                &[b"aaaaaaaaaaaaaaaa,"],
+                &[b"aaaaaaaaaaaaaaaaa\r"],
+                &[b"aaaaaaa\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                &[b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\na"],
+                &[b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            ],
+            CsvWriteOptions {},
+        )[..],
+        b"\"aaaaaaaaaaaaaaa,\"\n\",aaaaaaaaaaaaaaa\"\n\"aaaaaaaaaaaaaaaa,\"\n\"aaaaaaaaaaaaaaaaa\r\"\n\"aaaaaaa\"\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\na\"\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    );
+}
+
+struct Id(u64);
+
+impl Encode for Id = DeriveEncode;
+
+impl Decode for Id = DeriveDecode;
+
+impl Debug for Id = DeriveDebug;
+
+enum Kind {
+    Big,
+    Small,
+    Other(u8),
+}
+
+impl Encode for Kind = DeriveEncode;
+
+impl Decode for Kind = DeriveDecode;
+
+impl Debug for Kind = DeriveDebug;
+
+struct Place {
+    city: String,
+    zip: Option<Id>,
+}
+
+impl Encode for Place = DeriveEncode;
+
+impl Decode for Place = DeriveDecode;
+
+impl Debug for Place = DeriveDebug;
+
+struct Shop {
+    id: Id,
+    at: Place,
+    kind: Kind,
+    low: i8,
+    lowest: i64,
+    share: f32,
+    sum: f64,
+    open: Bool,
+    mark: char,
+    none: Unit,
+    note: Option<String>,
+}
+
+impl Encode for Shop = DeriveEncode;
+
+impl Decode for Shop = DeriveDecode;
+
+impl Debug for Shop = DeriveDebug;
+
+fn shop(i: u64) -> Shop with Alloc {
+    Shop {
+        id: Id(i),
+        at: Place {
+            city: String::from_str(if i == 1 { "" } else { "Rome, \"GA\"" }),
+            zip: if i == 1 { None } else { Some(Id(u64::MAX)) },
+        },
+        kind: if i == 1 { Big } else { Small },
+        low: -128,
+        lowest: i64::MIN,
+        share: 0.1,
+        sum: if i == 1 { -2.5e-300 } else { 1e300 },
+        open: i == 1,
+        mark: if i == 1 { ',' } else { 'ʤ' },
+        none: (),
+        note: if i == 1 { None } else { Some(String::from_str(" a\nb")) },
+    }
+}
+
+#[test]
+fn values_and_their_header() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let w = CsvWriter::new(b',');
+    for i in 1..3u64 { assert_eq(w.encode(&mut out, &shop(i)), Ok(())) };
+    assert_eq(
+        String::from_utf8_lossy(&out),
+        String::from_str(
+            "id,city,zip,kind,low,lowest,share,sum,open,mark,none,note
+1,,,Big,-128,-9223372036854775808,0.1,-2.5e-300,true,\",\",,
+2,\"Rome, \"\"GA\"\"\",18446744073709551615,Small,-128,-9223372036854775808,0.1,1e300,false,ʤ,,\" a
+b\"
+",
+        ),
+    );
+    let at = 0usize;
+    let r = CsvReader::new(b',');
+    let from = |b: &mut [u8]| read_slice(&out, &mut at, b);
+    for i in 1..3u64 {
+        let back = r.decode::<Shop>(from).expect("a row");
+        assert_eq(String::from_fmt(f"{back:?}"), String::from_fmt(f"{Some(shop(i)):?}"))
+    };
+    assert(r.decode::<Shop>(from) is Ok(None), "two rows")
+}
+
+struct Listed {
+    id: u8,
+    tags: Buf<u8>,
+}
+
+impl Encode for Listed = DeriveEncode;
+
+struct Maybe {
+    id: u8,
+    at: Option<Place>,
+}
+
+impl Encode for Maybe = DeriveEncode;
+
+struct Kept {
+    kind: Kind,
+}
+
+impl Encode for Kept = DeriveEncode;
+
+fn tags() -> Buf<u8> with Alloc {
+    Buf::from_slice(b"\x01\x02")
+}
+
+#[test]
+fn what_is_no_record() with Alloc, Panic {
+    let out: Buf<u8> = Buf::from_slice(b"x");
+    let w = CsvWriter::new(b',');
+    let no = |field: Str, what: Str| Err(CsvShapeError { field, what });
+    assert_eq(w.encode(&mut out, &Listed { id: 1, tags: tags() }), no("tags", "a sequence"));
+    let place = || Place { city: String::new(), zip: None };
+    assert_eq(
+        w.encode(&mut out, &Maybe { id: 1, at: Some(place()) }),
+        no("at", "an optional struct"),
+    );
+    assert_eq(
+        w.encode(&mut out, &Kept { kind: Other(1) }),
+        no("kind", "a variant that holds a value"),
+    );
+    assert_eq(w.encode(&mut out, &(1, Some((2, 3)))), no("", "a tuple"));
+    assert_eq(&out[..], b"x");
+    // Nothing of those was written, so the header still comes first.
+    assert_eq(w.encode(&mut out, &Kept { kind: Big }), Ok(()));
+    assert_eq(&out[..], b"xkind\nBig\n")
+}
+
+#[test]
+fn values_with_no_header() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let w = CsvWriter::with_options(b';', CsvWriteOptions { header: false });
+    assert_eq(w.encode(&mut out, &Listed { id: 1, tags: tags() }), Ok(()));
+    assert_eq(w.encode(&mut out, &(Id(7), ("a;", ByteBuf { bytes: tags() }))), Ok(()));
+    // A record begun is ended first, and an empty one has its quotes.
+    w.field(&mut out, b"");
+    assert_eq(w.encode(&mut out, &""), Ok(()));
+    w.field(&mut out, b"");
+    w.field(&mut out, b"");
+    assert_eq(w.encode(&mut out, &1.5), Ok(()));
+    assert_eq(&out[..], b"1;1;2\n7;\"a;\";\x01\x02\n\"\"\n\"\"\n;\n1.5\n");
+    out.clear();
+    // A tuple has none; the first struct's comes before it, whatever came before.
+    let w = CsvWriter::new(b',');
+    assert_eq(w.encode(&mut out, &("Report", 2026)), Ok(()));
+    assert_eq(w.encode(&mut out, &Pair(1, 2)), Ok(()));
+    for _ in 0..2 { assert_eq(w.encode(&mut out, &Kept { kind: Big }), Ok(())) };
+    assert_eq(w.encode(&mut out, &Pair(3, 4)), Ok(()));
+    assert_eq(&out[..], b"Report,2026\n1,2\nkind\nBig\nBig\n3,4\n")
+}
+
+// Records of random fields from `letters`, some long, written one way and read back.
+fn back(seed: u64, letters: &[u8], w: CsvWriter, options: CsvReadOptions) with Alloc, Panic {
+    let g = Xoshiro::seed(seed);
+    let below = |n: u64| (g.next_u64() % n).wrap::<usize>();
+    let fields: Buf<Buf<u8>> = Buf::new();
+    let out: Buf<u8> = Buf::new();
+    for _ in 0..8 {
+        for _ in 0..3 {
+            let x: Buf<u8> = Buf::new();
+            for _ in 0..below(4) * below(8) { x.push(letters[below(letters.len().wrap::<u64>())]) };
+            w.field(&mut out, &x);
+            fields.push(x)
+        };
+        w.end(&mut out)
+    };
+    let at = 0usize;
+    let r = CsvReader::with_options(b';', options);
+    let n = 0usize;
+    while let Some(rec) = r.next(|b| read_slice(&out, &mut at, b)).expect("what was written") {
+        assert_eq(rec.len(), 3);
+        for x in rec.iter() {
+            assert_eq(x, &fields[n][..]);
+            n += 1
+        }
+    };
+    assert_eq(n, fields.len())
+}
+
+#[test]
+fn read_back() with Alloc, Panic {
+    let nasty = b";;\"\"\n\r \tab\xef\xbb\xbf";
+    for seed in 0..4u64 {
+        back(seed, nasty, CsvWriter::new(b';'), CsvReadOptions {});
+        back(seed, b";\"a", CsvWriter::new(b';'), CsvReadOptions { bare_quotes: true })
+    }
+}
+
+#[test]
+fn read_back_trimmed() with Alloc, Panic {
+    let w = CsvWriter::with_options(b';', CsvWriteOptions { crlf: true });
+    for seed in 4..8u64 {
+        back(seed, b" \ta;\n", w, CsvReadOptions { trim: true });
+        back(seed, b" \ta;\n\"", w, CsvReadOptions { trim: true, bare_quotes: true })
+    }
+}
+
+// Each allocation refused in turn: a field, a record or a line end is there whole or not at all.
+#[test]
+fn an_alloc_that_refuses() with Alloc, Panic {
+    let k = 0usize;
+    loop {
+        let out: Buf<u8> = Buf::new();
+        let w = CsvWriter::new(b',');
+        let steps = 0;
+        let done = with FailAfter(k) { Some(steps_of(&mut out, &mut w, &mut steps)) };
+        if done.is_none() { steps_of(&mut out, &mut w, &mut steps) };
+        assert_eq(&out[..], b"a,\"b\"\"b\"\nid,at\n1,\n");
+        if done.is_some() { break };
+        k += 1
+    };
+    assert(0 < k, "it allocates")
+}
+
+// Writes from where `at` says on, one step at a time.
+fn steps_of(out: &mut Buf<u8>, w: &mut CsvWriter, at: &mut Int) with Alloc {
+    while *at < 4 {
+        match *at {
+            0 => w.field(out, b"a"),
+            1 => w.field(out, b"b\"b"),
+            2 => w.end(out),
+            _ => {
+                let _ = w.encode(out, &Maybe { id: 1, at: None });
+            },
+        };
+        *at +%= 1
+    }
+}
+
+struct Pair(u32, u32);
+
+impl Encode for Pair = DeriveEncode;
+
+struct HasPair {
+    p: Pair,
+}
+
+impl Encode for HasPair = DeriveEncode;
+
+struct Within {
+    id: u8,
+    kept: Kept,
+    more: Two,
+}
+
+impl Encode for Within = DeriveEncode;
+
+struct Two {
+    n: u8,
+    kind: Kind,
+}
+
+impl Encode for Two = DeriveEncode;
+
+struct None_ {}
+
+impl Encode for None_ = DeriveEncode;
+
+fn refusal<T: Encode>(x: &T, header: Bool) -> Option<CsvShapeError> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let w = CsvWriter::with_options(b',', CsvWriteOptions { header });
+    let r = w.encode(&mut out, x).err();
+    if r.is_some() == out.is_empty() { r } else { Some(CsvShapeError { field: "", what: "half" }) }
+}
+
+// Shapes that would be written and not read back.
+#[test]
+fn what_would_not_come_back() with Alloc, Panic {
+    let no = |field: Str, what: Str| Some(CsvShapeError { field, what });
+    for header in [true, false] {
+        // The list of the rows in place of a row.
+        let rows: Buf<Kept> = Buf::new();
+        rows.push(Kept { kind: Big });
+        assert_eq(refusal(&rows, header), no("", "a struct in a sequence"));
+        assert_eq(refusal(&Buf::from_slice(&[(1, 2)]), header), no("", "a tuple"));
+        let pairs: Buf<Pair> = Buf::new();
+        pairs.push(Pair(1, 2));
+        assert_eq(refusal(&pairs, header), no("", "a tuple"));
+        assert_eq(refusal(&(tags(), 1), header), no("", "a sequence before the last field"));
+        assert_eq(refusal(&Some(Pair(1, 2)), header), no("", "a tuple"));
+        assert_eq(refusal(&None_ {}, header), no("", "a struct of no fields"));
+        // These do.
+        assert_eq(refusal(&(1, tags()), header), None);
+        assert_eq(refusal(&(Kept { kind: Big }, 1), header), None);
+        let ids: Buf<Id> = Buf::new();
+        ids.push(Id(1));
+        ids.push(Id(2));
+        assert_eq(refusal(&ids, header), None)
+    };
+    assert_eq(refusal(&HasPair { p: Pair(1, 2) }, true), no("p", "a tuple"));
+    assert_eq(refusal(&HasPair { p: Pair(1, 2) }, false), None);
+    let twice = Within { id: 1, kept: Kept { kind: Big }, more: Two { n: 1, kind: Big } };
+    assert_eq(refusal(&twice, true), no("kind", "a second column of that name"));
+    assert_eq(refusal(&twice, false), None)
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

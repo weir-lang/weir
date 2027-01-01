@@ -1,0 +1,52 @@
+// The options of a socket and the names of a host, under both executors.
+use std::buf::{Buf};
+use std::ip::{SocketAddr};
+use std::net::{Blocking, Evented, Listener, Net, Socket, resolve};
+use std::test::{assert, assert_eq};
+use std::time::{Duration};
+
+const PORT: u16 = 18676;
+
+fn options(l: &Listener) with Alloc, Net, Panic {
+    let c = Socket::connect(SocketAddr::loopback(PORT), None).expect("a connection");
+    let s = l.accept(None).expect("the connection");
+    assert_eq(c.nodelay(), Ok(false));
+    c.set_nodelay(true).expect("set");
+    // One end's alone.
+    assert_eq((c.nodelay(), s.nodelay()), (Ok(true), Ok(false)));
+    c.set_keepalive(Some(Duration::from_millis(1500))).expect("set");
+    c.set_keepalive(None).expect("set");
+    c.set_send_buffer(65536).expect("set");
+    c.set_recv_buffer(65536).expect("set")
+}
+
+fn names() with Alloc, Net, Panic {
+    let addrs: Buf<SocketAddr> = Buf::new();
+    resolve(b"localhost", PORT, &mut addrs, None).expect("an address");
+    for a in &addrs { assert(a.ip.is_loopback() && a.port == PORT, "localhost is this host") };
+    let _by_name = Socket::connect_host(b"localhost", PORT, None).expect("a connection");
+    let _by_text = Socket::connect_host(b"127.0.0.1", PORT, None).expect("a connection");
+    // `WouldBlock` where no name server answers.
+    let r = Socket::connect_host(b"no-such-host.invalid", PORT, None);
+    assert(r is Err(NotFound | WouldBlock), "no such host")
+}
+
+fn both() with Alloc, Net, Panic {
+    let l = Listener::bind(SocketAddr::loopback(PORT), 8).expect("a listener");
+    options(&l);
+    names()
+}
+
+fn main() with Alloc, Panic, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) {
+        both();
+        event("evented done")
+    };
+    with Blocking(slots(), 256, atomic(false)) {
+        both();
+        event("blocking done")
+    }
+}
+
+//> outcome: value ()
+//> trace: evented done, blocking done

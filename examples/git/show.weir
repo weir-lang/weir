@@ -1,0 +1,261 @@
+//! What the commands print: changes as a patch, a history, a status. The texts are git's own, so
+//! that a user, or `git apply`, reads them the same.
+use diff::{count, unified};
+use error::{Error, Objects};
+use object::{Blob, Commit, Id, MODE_COMMIT, Person, Short};
+use std::buf::{Buf};
+use std::string::{append_fmt};
+use std::test::{assert_eq, assert_some};
+use worktree::{Change, Repo, Side};
+
+/// Appends `path` as git prints one: in quotes, with escapes, where it has bytes that are no plain
+/// text. `before` goes in front of it, inside the quotes.
+pub fn put_path(out: &mut Buf<u8>, before: Str, path: &[u8]) with Alloc {
+    if !path.iter().any(|b| *b < b' ' || 127 <= *b || *b is b'"' | b'\\') {
+        out.extend_from_str(before);
+        out.extend_from_slice(path);
+        return
+    };
+    out.push(b'"');
+    out.extend_from_str(before);
+    for &b in path {
+        match b {
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' | b'\\' => {
+                out.push(b'\\');
+                out.push(b)
+            },
+            b' '..=b'~' => out.push(b),
+            _ => append_fmt(out, f"\\{b:03o}"),
+        }
+    };
+    out.push(b'"')
+}
+
+/// The bytes of one side of a change: an object's, or the work tree's where the store has none.
+fn bytes(repo: &Repo, path: &[u8], side: Option<Side>, in_work: Bool) -> Result<Buf<u8>, Error> with
+    Objects,
+{
+    let s = side ?? return Ok(Buf::new());
+    if s.mode == MODE_COMMIT {
+        let text: Buf<u8> = Buf::new();
+        append_fmt(&mut text, f"Subproject commit {s.id}\n");
+        return Ok(text)
+    };
+    if in_work { repo.content(path, s.mode) } else { repo.store.read_as(s.id, Blob) }
+}
+
+fn is_binary(b: &[u8]) -> Bool {
+    (b.get_range(0, 8000) ?? b).find_byte(0).is_some()
+}
+
+/// Appends the change `c` as `git diff` does. With `in_work` its new side is the work tree's file.
+pub fn put_change(
+    out: &mut Buf<u8>,
+    repo: &Repo,
+    c: &Change,
+    in_work: Bool,
+) -> Result<Unit, Error> with Objects, Panic {
+    // A file that became a link, or the other way round, is one file gone and another made.
+    if let (Some(a), Some(b)) = (c.before, c.after) && a.mode >> 12 != b.mode >> 12 {
+        put_change(
+            out,
+            repo,
+            &Change { path: c.path.clone(), before: c.before, after: None },
+            false,
+        )?;
+        return put_change(
+            out,
+            repo,
+            &Change { path: c.path.clone(), before: None, after: c.after },
+            in_work,
+        )
+    };
+    out.extend_from_slice(b"diff --git ");
+    put_path(out, "a/", &c.path);
+    out.push(b' ');
+    put_path(out, "b/", &c.path);
+    out.push(b'\n');
+    let (from, to) = (c.before.map(|s| s.id) ?? Id::ZERO, c.after.map(|s| s.id) ?? Id::ZERO);
+    match (c.before, c.after) {
+        (None, Some(b)) => append_fmt(out, f"new file mode {b.mode:06o}\n"),
+        (Some(a), None) => append_fmt(out, f"deleted file mode {a.mode:06o}\n"),
+        (Some(a), Some(b)) => if a.mode != b.mode {
+            append_fmt(out, f"old mode {a.mode:06o}\nnew mode {b.mode:06o}\n")
+        },
+        (None, None) => (),
+    };
+    if from == to { return Ok(()) };
+    append_fmt(out, f"index {repo.store.short(from)?}..{repo.store.short(to)?}");
+    if let (Some(a), Some(b)) = (c.before, c.after) && a.mode == b.mode {
+        append_fmt(out, f" {a.mode:06o}")
+    };
+    out.push(b'\n');
+
+    let (a, b) = (bytes(repo, &c.path, c.before, false)?, bytes(repo, &c.path, c.after, in_work)?);
+    let sides = |out: &mut Buf<u8>, between: Str, end: Str| {
+        let name = |out: &mut Buf<u8>, side: Option<Side>, before: Str| {
+            if side.is_none() {
+                out.extend_from_slice(b"/dev/null")
+            } else {
+                put_path(out, before, &c.path);
+                // A name with spaces has its end marked.
+                if end == "\n" && c.path.contains(&b' ') { out.push(b'\t') }
+            }
+        };
+        name(out, c.before, "a/");
+        out.extend_from_str(between);
+        name(out, c.after, "b/");
+        out.extend_from_str(end)
+    };
+    if is_binary(&a) || is_binary(&b) {
+        out.extend_from_slice(b"Binary files ");
+        sides(out, " and ", " differ\n");
+        return Ok(())
+    };
+    let start = out.len();
+    out.extend_from_slice(b"--- ");
+    sides(out, "\n+++ ", "\n");
+    let head = out.len();
+    unified(out, &a, &b);
+    // An empty file made or gone has no lines to show.
+    if out.len() == head { out.truncate(start) };
+    Ok(())
+}
+
+/// Appends what `git commit` says of the files it kept: how many, how many lines, and those made or
+/// gone.
+pub fn put_summary(
+    out: &mut Buf<u8>,
+    repo: &Repo,
+    changes: &Buf<Change>,
+) -> Result<Unit, Error> with Objects, Panic {
+    let (more, less) = (0usize, 0usize);
+    for c in changes {
+        let (a, b) = (bytes(repo, &c.path, c.before, false)?, bytes(
+            repo,
+            &c.path,
+            c.after,
+            false,
+        )?);
+        if is_binary(&a) || is_binary(&b) { continue };
+        let (plus, minus) = count(&a, &b);
+        more += plus;
+        less += minus
+    };
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    append_fmt(out, f" {changes.len()} file{s(changes.len())} changed");
+    if 0 < more || less == 0 { append_fmt(out, f", {more} insertion{s(more)}(+)") };
+    if 0 < less || more == 0 { append_fmt(out, f", {less} deletion{s(less)}(-)") };
+    out.push(b'\n');
+    for c in changes {
+        match (c.before, c.after) {
+            (None, Some(b)) => append_fmt(out, f" create mode {b.mode:06o} "),
+            (Some(a), None) => append_fmt(out, f" delete mode {a.mode:06o} "),
+            (Some(a), Some(b)) if a.mode != b.mode => append_fmt(
+                out,
+                f" mode change {a.mode:06o} => {b.mode:06o} ",
+            ),
+            _ => continue,
+        };
+        put_path(out, "", &c.path);
+        out.push(b'\n')
+    };
+    Ok(())
+}
+
+/// Appends the commit `id` as `git log` does; `up` are the short names of its parents.
+pub fn put_commit(out: &mut Buf<u8>, id: Id, c: &Commit, up: &[Short]) with Alloc {
+    append_fmt(out, f"commit {id}\n");
+    if 1 < up.len() {
+        out.extend_from_slice(b"Merge:");
+        for p in up { append_fmt(out, f" {*p}") };
+        out.push(b'\n')
+    };
+    out.extend_from_slice(b"Author: ");
+    out.extend_from_slice(c.author.who);
+    append_fmt(out, f"\nDate:   {c.author.date()}\n");
+    // The blank lines at the message's ends are no part of it.
+    let blank: usize = 0;
+    let first = true;
+    for line in c.message.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            blank +%= 1;
+            continue
+        };
+        if first {
+            blank = 0;
+            out.push(b'\n')
+        };
+        first = false;
+        for _ in 0..blank { out.extend_from_slice(b"    \n") };
+        blank = 0;
+        out.extend_from_slice(b"    ");
+        let column: usize = 0;
+        for part in line.split_inclusive(b'\t') {
+            let text = part.strip_suffix(b"\t") ?? part;
+            out.extend_from_slice(text);
+            // Characters, not bytes, fill the columns up to the next tab stop.
+            column +%= text.iter().filter(|b| **b & 0xc0 != 0x80).count();
+            if text.len() < part.len() {
+                let gap = 8 -% column % 8;
+                out.resize(out.len() +% gap, b' ');
+                column +%= gap
+            }
+        };
+        out.push(b'\n')
+    }
+}
+
+/// Appends the commit `id` in one line, as `git log --oneline` does: the paragraph the message starts
+/// with.
+pub fn put_oneline(out: &mut Buf<u8>, id: Short, c: &Commit) with Alloc {
+    // The space stands there for a commit with no message too.
+    append_fmt(out, f"{id} ");
+    let first = true;
+    for line in c.paragraph().lines() {
+        let line = line.trim_end();
+        if line.is_empty() { break };
+        if !first { out.push(b' ') };
+        first = false;
+        out.extend_from_slice(line)
+    };
+    out.push(b'\n')
+}
+
+#[test]
+fn paths_are_quoted_as_git_quotes_them() with Alloc, Panic {
+    for (path, want) in &[
+        (b"a b", b"a/a b"),
+        (b"q\"\\", b"\"a/q\\\"\\\\\""),
+        (b"\x01\xc3\xa9\n", b"\"a/\\001\\303\\251\\n\""),
+    ] {
+        let out: Buf<u8> = Buf::new();
+        put_path(&mut out, "a/", *path);
+        assert_eq(&out[..], *want)
+    }
+}
+
+#[test]
+fn a_commit_is_shown_as_git_log_shows_it() with Alloc, Panic {
+    let p = assert_some(Person::parse(b"A <a@b> 0 +0100"));
+    let c = Commit {
+        tree: Id::ZERO,
+        parents: Buf::from_slice(&[Id::ZERO, Id::ZERO]),
+        author: p,
+        committer: p,
+        message: b"\none\ntwo  \n\n\ta\n\n",
+    };
+    let out: Buf<u8> = Buf::new();
+    put_commit(&mut out, Id::ZERO, &c, &[Id::ZERO.short(7), Id::ZERO.short(8)]);
+    assert_eq(
+        &out[..],
+        b"commit 0000000000000000000000000000000000000000\nMerge: 0000000 00000000\nAuthor: A <a@b>\nDate:   Thu Jan 1 01:00:00 1970 +0100\n\n    one\n    two\n    \n            a\n",
+    );
+    out.clear();
+    put_oneline(&mut out, Id::ZERO.short(7), &c);
+    assert_eq(&out[..], b"0000000 one two\n")
+}

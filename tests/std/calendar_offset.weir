@@ -1,0 +1,142 @@
+// `Offset` and `OffsetDateTime`: the text of each and back, an offset kept where `Timestamp`'s parser
+// drops it, the seconds RFC 3339 has no room for, equality of both fields, and the refusals of
+// `Timestamp::parse_rfc3339` unchanged.
+use std::calendar::{Date, Offset, OffsetDateTime, Time, Timestamp};
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_ok, assert_some};
+use std::time::{Malformed, OutOfRange, ParseError};
+
+fn offset(secs: Int, want: Str, compact: Str) with Alloc, Panic {
+    let o = assert_some(Offset::from_secs(secs));
+    assert_eq(o.as_secs(), secs);
+    assert_eq(
+        String::from_fmt(f"{o} {o.compact()}").as_bytes(),
+        String::from_fmt(f"{want} {compact}").as_bytes(),
+    );
+    assert_eq(Offset::parse(want.as_bytes()), Ok(o));
+    assert_eq(Offset::parse(compact.as_bytes()), Ok(o));
+    let out: Buf<u8> = Buf::new();
+    o.append_to(&mut out);
+    o.compact().append_to(&mut out);
+    assert_eq(&out[..], String::from_fmt(f"{want}{compact}").as_bytes())
+}
+
+// `text` read: its offset, what its clock reads, and its text again.
+fn reads(text: Str, secs: Int, clock: Str, again: Str) with Alloc, Panic {
+    let t = assert_ok(OffsetDateTime::parse_rfc3339(text.as_bytes()));
+    assert_eq(t.offset().as_secs(), secs);
+    assert_eq(t.timestamp(), assert_ok(Timestamp::parse_rfc3339(text.as_bytes())));
+    assert_eq(String::from_fmt(f"{t.date()}T{t.time()}").as_bytes(), clock.as_bytes());
+    let shown = String::from_fmt(f"{t}");
+    assert_eq(shown.as_bytes(), again.as_bytes());
+    if t.timestamp().to_date_time().date().year() in 1..=9998 {
+        assert_eq(assert_ok(OffsetDateTime::parse_rfc3339(shown.as_bytes())), t)
+    }
+}
+
+fn refuses(text: Str, e: ParseError) with Alloc, Panic {
+    assert_eq(OffsetDateTime::parse_rfc3339(text.as_bytes()), Err(e))
+}
+
+fn main() with Alloc, Panic {
+    offset(0, "+00:00", "+0000");
+    offset(-18000, "-05:00", "-0500");
+    offset(20700, "+05:45", "+0545");
+    offset(561, "+00:09:21", "+000921");
+    offset(-1, "-00:00:01", "-000001");
+    offset(93599, "+25:59:59", "+255959");
+    offset(-93599, "-25:59:59", "-255959");
+    for secs in [93600, -93600, Int::MAX, Int::MIN] { assert_eq(Offset::from_secs(secs), None) };
+    // RFC 3339, 5.8, and the RFC's edges.
+    reads("1996-12-19T16:39:57-08:00", -28800, "1996-12-19T16:39:57", "1996-12-19T16:39:57-08:00");
+    reads(
+        "1937-01-01T12:00:27.87+00:20",
+        1200,
+        "1937-01-01T12:00:27.870",
+        "1937-01-01T12:00:27.870+00:20",
+    );
+    reads(
+        "1990-12-31T15:59:60-08:00",
+        -28800,
+        "1990-12-31T15:59:59.999999999",
+        "1990-12-31T15:59:59.999999999-08:00",
+    );
+    reads("2026-11-26t19:20:41z", 0, "2026-11-26T19:20:41", "2026-11-26T19:20:41+00:00");
+    reads("2026-11-26T19:20:41-00:00", 0, "2026-11-26T19:20:41", "2026-11-26T19:20:41+00:00");
+    reads("2026-01-01T00:30:00+23:59", 86340, "2026-01-01T00:30:00", "2026-01-01T00:30:00+23:59");
+    reads("2025-12-31T23:30:00-23:59", -86340, "2025-12-31T23:30:00", "2025-12-31T23:30:00-23:59");
+    reads("0000-01-01T00:00:00+00:01", 60, "0000-01-01T00:00:00", "0000-01-01T00:00:00+00:01");
+    reads("9999-12-31T23:59:59-00:01", -60, "9999-12-31T23:59:59", "9999-12-31T23:59:59-00:01");
+    refuses("2026-11-26T19:20:41", Malformed(19));
+    refuses("2026-11-26 19:20:41+01:00", Malformed(10));
+    refuses("2026-11-26T19:20:41+01:0", Malformed(24));
+    refuses("2026-11-26T19:20:41+24:00", OutOfRange(20));
+    refuses("2026-02-29T19:20:41+01:00", OutOfRange(8));
+    refuses("", Malformed(0))
+}
+
+#[test]
+fn what_is_no_offset() with Free, Panic {
+    for (text, e) in [
+        ("", Malformed(0)),
+        ("Z", Malformed(0)),
+        ("0500", Malformed(0)),
+        ("+", Malformed(1)),
+        ("+5:00", Malformed(2)),
+        ("+05", Malformed(3)),
+        ("+05:", Malformed(4)),
+        ("+05:3", Malformed(5)),
+        ("+053", Malformed(4)),
+        ("+0530:21", Malformed(5)),
+        ("+05:3021", Malformed(6)),
+        ("+05:30:2", Malformed(8)),
+        ("+05:30:210", Malformed(9)),
+        ("+0530211", Malformed(7)),
+        ("-26:00", OutOfRange(1)),
+        ("-0560", OutOfRange(3)),
+        ("-05:60", OutOfRange(4)),
+        ("-05:00:60", OutOfRange(7)),
+    ] { assert_eq(Offset::parse(text.as_bytes()), Err(e)) }
+}
+
+// Paris kept its own sun's time until 1911, 9 minutes and 21 seconds ahead.
+#[test]
+fn seconds_in_an_offset() with Alloc, Panic {
+    let t = assert_ok(Timestamp::parse_rfc3339(b"1900-01-01T00:00:00Z"));
+    let paris = OffsetDateTime::new(t, assert_some(Offset::from_secs(561)));
+    assert_eq(
+        String::from_fmt(f"{paris.date()}T{paris.time()} {paris.offset()} {paris}").as_bytes(),
+        b"1900-01-01T00:09:21 +00:09:21 1900-01-01T00:09:00+00:09",
+    );
+    let west = OffsetDateTime::new(t, assert_some(Offset::from_secs(-17776)));
+    let shown = String::from_fmt(f"{west}");
+    assert_eq(shown.as_bytes(), b"1899-12-31T19:04:00-04:56");
+    assert_eq(assert_ok(OffsetDateTime::parse_rfc3339(shown.as_bytes())).timestamp(), t)
+}
+
+#[test]
+fn equality_is_of_both() with Alloc, Panic {
+    let a = assert_ok(OffsetDateTime::parse_rfc3339(b"2026-07-01T12:00:00+02:00"));
+    let b = assert_ok(OffsetDateTime::parse_rfc3339(b"2026-07-01T10:00:00Z"));
+    assert(a != b, "shown differently");
+    assert_eq(a.timestamp(), b.timestamp());
+    assert(a.time() > b.time(), "a clock ahead reads more");
+    assert_eq(a.date(), assert_some(Date::new(2026, 7, 1)));
+    assert_eq(a.time(), assert_some(Time::new(12, 0, 0, 0)))
+}
+
+// A clock at the ends of the range stops there; the moment does not change.
+#[test]
+fn the_ends_of_the_range() with Alloc, Panic {
+    let ahead = assert_some(Offset::from_secs(3600));
+    let behind = assert_some(Offset::from_secs(-3600));
+    let last = OffsetDateTime::new(Timestamp::MAX, ahead);
+    assert_eq(last.timestamp(), Timestamp::MAX);
+    assert_eq(last.date(), Date::MAX);
+    let first = OffsetDateTime::new(Timestamp::MIN, behind);
+    assert_eq((first.date(), first.time()), (Date::MIN, Time::MIDNIGHT))
+}
+
+//> outcome: value ()
+//> trace:

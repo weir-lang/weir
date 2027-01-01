@@ -1,0 +1,442 @@
+// A bound expression, its names resolved to columns, and what it comes to for the rows at hand.
+use error::{Error, refuse};
+use std::buf::{Buf};
+use std::bytes::{ascii_lower};
+use std::clone::{Clone, CopyClone, DeriveClone};
+use std::cmp::{DeriveEq, Eq, Order};
+use std::string::{Spec, String};
+use std::utf8::{char_at, char_count};
+use value::{Row, Value, compare};
+
+pub enum Code {
+    Nothing,
+    Integer(i64),
+    Real(f64),
+    Text(Buf<u8>),
+    // Column `column` of the row of table `table`.
+    Column { table: usize, column: usize },
+    Minus(Box<Code>),
+    Not(Box<Code>),
+    IsNull(Box<Code>),
+    And(Box<Code>, Box<Code>),
+    Or(Box<Code>, Box<Code>),
+    Compare(Test, Box<Code>, Box<Code>),
+    // `IS`, for which two `NULL`s are the same.
+    Same(Box<Code>, Box<Code>),
+    Math(Math, Box<Code>, Box<Code>),
+    Join(Box<Code>, Box<Code>),
+    Like(Box<Code>, Box<Code>),
+    In(Box<Code>, Buf<Code>),
+    Case { arms: Buf<(Code, Code)>, otherwise: Box<Code> },
+    Call(Function, Buf<Code>),
+}
+
+pub enum Test: copy {
+    Equal,
+    Differs,
+    Below,
+    AtMost,
+    Above,
+    AtLeast,
+}
+
+pub enum Math: copy {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+pub enum Function: copy {
+    Abs,
+    Coalesce,
+    Length,
+    Lower,
+    Upper,
+    Round,
+    Substr,
+    // Of two or more values, `NULL` where one is.
+    Least,
+    Greatest,
+}
+
+impl Clone for Code = DeriveClone;
+
+impl Eq for Test = DeriveEq;
+impl Clone for Test = CopyClone;
+impl Clone for Math = CopyClone;
+impl Clone for Function = CopyClone;
+impl Eq for Math = DeriveEq;
+impl Eq for Function = DeriveEq;
+
+impl Test {
+    pub fn holds(self, o: Order) -> Bool {
+        match self {
+            Equal => o.is_eq(),
+            Differs => o.is_ne(),
+            Below => o.is_lt(),
+            AtMost => o.is_le(),
+            Above => o.is_gt(),
+            AtLeast => o.is_ge(),
+        }
+    }
+
+    // The test that `y` meets for `x` where `x` meets this one for `y`.
+    pub fn turned(self) -> Test {
+        match self {
+            Below => Above,
+            AtMost => AtLeast,
+            Above => Below,
+            AtLeast => AtMost,
+            same => same,
+        }
+    }
+}
+
+impl Code {
+    // Whether two expressions are written alike, so that they come to one value for one row.
+    pub fn same(&self, o: &Code) -> Bool {
+        match (self, o) {
+            (Nothing, Nothing) => true,
+            (Integer(a), Integer(b)) => *a == *b,
+            (Real(a), Real(b)) => *a == *b,
+            (Text(a), Text(b)) => a == b,
+            (Column { table: a, column: b }, Column { table: c, column: d }) => *a == *c
+                && *b == *d,
+            (Minus(a), Minus(b)) | (Not(a), Not(b)) | (IsNull(a), IsNull(b)) => a.same(b),
+            (And(a, b), And(c, d))
+            | (Or(a, b), Or(c, d))
+            | (Same(a, b), Same(c, d))
+            | (Join(a, b), Join(c, d))
+            | (Like(a, b), Like(c, d)) => a.same(c) && b.same(d),
+            (Compare(s, a, b), Compare(t, c, d)) => *s == *t && a.same(c) && b.same(d),
+            (Math(s, a, b), Math(t, c, d)) => *s == *t && a.same(c) && b.same(d),
+            (In(a, xs), In(b, ys)) => a.same(b) && all_same(xs, ys),
+            (Call(f, xs), Call(g, ys)) => *f == *g && all_same(xs, ys),
+            (Case { arms: xs, otherwise: a }, Case { arms: ys, otherwise: b }) => {
+                xs.len() == ys.len()
+                    && a.same(b)
+                    && xs.iter().zip(ys.iter()).all(|((a, b), (c, d))| a.same(c) && b.same(d))
+            },
+            _ => false,
+        }
+    }
+
+    // Calls `see` with the table and the place of each column within.
+    pub fn columns(&self, see: fn(usize, usize)) {
+        match self {
+            Nothing | Integer(_) | Real(_) | Text(_) => (),
+            Column { table, column } => see(*table, *column),
+            Minus(a) | Not(a) | IsNull(a) => a.columns(see),
+            And(a, b)
+            | Or(a, b)
+            | Same(a, b)
+            | Join(a, b)
+            | Like(a, b)
+            | Compare(_, a, b)
+            | Math(_, a, b) => {
+                a.columns(see);
+                b.columns(see)
+            },
+            In(a, list) => {
+                a.columns(see);
+                for x in list { x.columns(see) }
+            },
+            Case { arms, otherwise } => {
+                for (when, then) in arms {
+                    when.columns(see);
+                    then.columns(see)
+                };
+                otherwise.columns(see)
+            },
+            Call(_, list) => for x in list { x.columns(see) },
+        }
+    }
+
+    // The value for `rows`, a row for each table. A text is lent by its row or by the expression.
+    pub fn value(&self, rows: &[Row]) -> Value with Alloc, Throw<Error> {
+        match self {
+            Nothing => Null,
+            Integer(n) => Value::Integer(*n),
+            Real(x) => Value::Real(*x),
+            Text(b) => Value::Text(b),
+            Column { table, column } => match rows.get(*table) {
+                Some(row) => row.at(*column),
+                None => Null,
+            },
+            Minus(a) => match a.value(rows) {
+                Value::Integer(n) => Value::Integer(0i64.checked_sub(n) ?? overflow()),
+                Value::Real(x) => Value::Real(-x),
+                _ => Null,
+            },
+            Math(op, a, b) => match math(*op, &a.value(rows), &b.value(rows)) {
+                Some(Whole(n)) => Value::Integer(n),
+                Some(Float(x)) => Value::Real(x),
+                None => Null,
+            },
+            Join(a, b) => {
+                let (x, y) = (a.value(rows), b.value(rows));
+                if x.is_null() || y.is_null() { return Null };
+                Made(String::from_fmt(f"{x}{y}").into_bytes())
+            },
+            Case { arms, otherwise } => {
+                for (when, then) in arms { if when.holds(rows) { return then.value(rows) } };
+                otherwise.value(rows)
+            },
+            Call(f, args) => call(*f, args, rows),
+            _ => match self.truth(rows) {
+                Some(true) => Value::Integer(1),
+                Some(false) => Value::Integer(0),
+                None => Null,
+            },
+        }
+    }
+
+    // Whether a row is kept: a condition that is `NULL` does not keep it.
+    pub fn holds(&self, rows: &[Row]) -> Bool with Alloc, Throw<Error> {
+        self.truth(rows) ?? false
+    }
+
+    // The value as a condition, `None` for `NULL`: no value is made for what is only tested.
+    fn truth(&self, rows: &[Row]) -> Option<Bool> with Alloc, Throw<Error> {
+        match self {
+            Compare(test, a, b) => {
+                let o = compare(&a.value(rows), &b.value(rows))?;
+                Some(test.holds(o))
+            },
+            And(a, b) => match a.truth(rows) {
+                Some(false) => Some(false),
+                x => match b.truth(rows) {
+                    Some(false) => Some(false),
+                    y => Some(x? && y?),
+                },
+            },
+            Or(a, b) => match a.truth(rows) {
+                Some(true) => Some(true),
+                x => match b.truth(rows) {
+                    Some(true) => Some(true),
+                    y => Some(x? || y?),
+                },
+            },
+            Not(a) => Some(!a.truth(rows)?),
+            IsNull(a) => Some(a.value(rows).is_null()),
+            Same(a, b) => {
+                let (x, y) = (a.value(rows), b.value(rows));
+                Some(match compare(&x, &y) {
+                    Some(o) => o.is_eq(),
+                    None => x.is_null() && y.is_null(),
+                })
+            },
+            Like(a, b) => {
+                let (x, y) = (a.value(rows), b.value(rows));
+                let (Some(text), Some(pattern)) = (x.text(), y.text()) else { return None };
+                let is = like(text, pattern);
+                Some(is)
+            },
+            In(a, list) => {
+                // In no list is anything, a `NULL` neither.
+                if list.is_empty() { return Some(false) };
+                let x = a.value(rows);
+                let unknown = x.is_null();
+                if unknown { return None };
+                for y in list {
+                    match compare(&x, &y.value(rows)) {
+                        Some(o) => if o.is_eq() { return Some(true) },
+                        None => unknown = true,
+                    }
+                };
+                if unknown { None } else { Some(false) }
+            },
+            _ => match self.value(rows) {
+                Null => None,
+                Value::Integer(n) => Some(n != 0),
+                Value::Real(x) => Some(x != 0.0),
+                _ => Some(false),
+            },
+        }
+    }
+}
+
+fn all_same(xs: &[Code], ys: &[Code]) -> Bool {
+    xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| x.same(y))
+}
+
+fn overflow() -> ! with Alloc, Throw<Error> {
+    refuse("integer overflow")
+}
+
+enum Number: copy {
+    Whole(i64),
+    Float(f64),
+}
+
+// Two integers make an integer, which must fit; a real makes the other one real. What divides by
+// nought is `None`, `NULL`.
+fn math(op: Math, a: &Value, b: &Value) -> Option<Number> with Alloc, Throw<Error> {
+    if let (Value::Integer(x), Value::Integer(y)) = (a, b) {
+        let (x, y) = (*x, *y);
+        if op is Divide | Remainder && y == 0 { return None };
+        let n = match op {
+            Add => x.checked_add(y),
+            Subtract => x.checked_sub(y),
+            Multiply => x.checked_mul(y),
+            Divide => x.checked_div(y),
+            // The least integer divides by -1 with nothing left, though the quotient is too large.
+            Remainder => if y == -1 { Some(0) } else { x.checked_rem(y) },
+        };
+        return Some(Whole(n ?? overflow()))
+    };
+    let (x, y) = (real(a)?, real(b)?);
+    let r = match op {
+        Add => x + y,
+        Subtract => x - y,
+        Multiply => x * y,
+        Divide => if y == 0.0 { return None } else { x / y },
+        Remainder => {
+            // As SQLite has it, the remainder of the whole parts.
+            let (x, y) = (x.sat::<i64>(), y.sat::<i64>());
+            if y == 0 { return None };
+            if y == -1 { 0.0 } else { (x.checked_rem(y) ?? 0).nearest::<f64>() }
+        },
+    };
+    // There is no value for what is no number.
+    if r.is_nan() { None } else { Some(Float(r)) }
+}
+
+pub fn real(v: &Value) -> Option<f64> {
+    match v {
+        Value::Integer(n) => Some(n.nearest::<f64>()),
+        Value::Real(x) => Some(*x),
+        _ => None,
+    }
+}
+
+fn call(f: Function, args: &[Code], rows: &[Row]) -> Value with Alloc, Throw<Error> {
+    if f is Coalesce {
+        for a in args {
+            let v = a.value(rows);
+            if !v.is_null() { return v }
+        };
+        return Null
+    };
+    let Some(first) = args.first() else { return Null };
+    let x = first.value(rows);
+    if x.is_null() { return Null };
+    if f is Least | Greatest {
+        for a in args {
+            let y = a.value(rows);
+            let o = compare(&y, &x) ?? return Null;
+            if if f is Least { o.is_lt() } else { o.is_gt() } { x = y }
+        };
+        return x
+    };
+    // A second argument and a third, integers.
+    let number = |i: usize| match args.get(i) {
+        Some(a) => match a.value(rows) {
+            Value::Integer(n) => Some(n),
+            Value::Real(x) => Some(x.sat::<i64>()),
+            _ => None,
+        },
+        None => None,
+    };
+    match f {
+        Abs => match x {
+            Value::Integer(n) => Value::Integer(n.checked_abs() ?? overflow()),
+            Value::Real(x) => Value::Real(x.abs()),
+            _ => Null,
+        },
+        Length => Value::Integer(char_count(x.text() ?? return Null).wrap::<i64>()),
+        Lower => Made((x.text() ?? return Null).to_ascii_lowercase()),
+        Upper => Made((x.text() ?? return Null).to_ascii_uppercase()),
+        Round => {
+            let digits = if args.len() == 1 { 0 } else { number(1) ?? return Null };
+            Value::Real(round(real(&x) ?? return Null, digits))
+        },
+        Substr => {
+            let from = number(1) ?? return Null;
+            let len = if args.len() == 2 { None } else { Some(number(2) ?? return Null) };
+            Made(substr(x.text() ?? return Null, from, len).to_buf())
+        },
+        Coalesce | Least | Greatest => Null,
+    }
+}
+
+// `x` to `digits` decimals.
+fn round(x: f64, digits: i64) -> f64 with Alloc {
+    // Past 2^52 a real has no fraction.
+    if 4503599627370496.0 <= x.abs() { return x };
+    if digits <= 0 { return x.round() };
+    let places = digits.min(30).wrap::<usize>();
+    let text = String::new();
+    // A half goes away from nought: `x` is halfway where its digits end in the 5 after the last
+    // kept, which is where twice as many halvings leave it whole.
+    let scaled = x * 2.0f64.powi((places +| 1).wrap::<i32>());
+    if scaled == scaled.trunc() {
+        text.push_fmt(&Spec { precision: Some(places +| 1) }.float(&x));
+        if text.ends_with(b"5") {
+            let bit = 0.1f64.powi(places.wrap::<i32>()) / 4.0;
+            x = if x < 0.0 { x - bit } else { x + bit }
+        };
+        text.clear()
+    };
+    text.push_fmt(&Spec { precision: Some(places) }.float(&x));
+    text.as_bytes().parse_f64().ok() ?? x
+}
+
+// `len` characters of `b` from the `from`th on, the first being 1; from the end where `from` is
+// negative, and those before it where `len` is; to the end where there is no `len`.
+fn substr(b: &[u8], from: i64, len: Option<i64>) -> &[u8] {
+    let count = char_count(b).wrap::<i64>();
+    let start = if 0 < from { from -| 1 } else if from < 0 { count +| from } else { -1 };
+    let at = |n: i64| {
+        let i: usize = 0;
+        for _ in 0..n {
+            i +%= match char_at(b, i) {
+                Some((_, width)) => width,
+                None => 0,
+            }
+        }
+        i
+    };
+    let len = len ?? return b.get_range(at(start.max(0).min(count)), b.len()) ?? b"";
+    let (lo, hi) = if len < 0 { (start +| len, start) } else { (start, start +| len) };
+    let (lo, hi) = (lo.max(0).min(count), hi.max(0).min(count));
+    b.get_range(at(lo), at(hi)) ?? b""
+}
+
+// `LIKE`: `%` stands for any characters and `_` for one; ASCII letters match in either case.
+fn like(text: &[u8], pattern: &[u8]) -> Bool {
+    let (t, p) = (0usize, 0usize);
+    // Where to go on from when what follows the last `%` does not match.
+    let again: Option<(usize, usize)> = None;
+    loop {
+        match pattern.get(p).copied() {
+            Some(b'%') => {
+                p +%= 1;
+                again = Some((t, p));
+                continue
+            },
+            Some(b'_') => if let Some((_, width)) = char_at(text, t) {
+                t +%= width;
+                p +%= 1;
+                continue
+            },
+            Some(c) => if let Some(&d) = text.get(t) && ascii_lower(c) == ascii_lower(d) {
+                t +%= 1;
+                p +%= 1;
+                continue
+            },
+            None => if t == text.len() { return true },
+        };
+        let (from, after) = again ?? return false;
+        if from == text.len() { return false };
+        t = from +% 1;
+        p = after;
+        // The next byte that the pattern can go on with, where it is no wildcard.
+        if let Some(&c) = pattern.get(p) && c != b'_' && c != b'%' {
+            while let Some(&d) = text.get(t) && ascii_lower(c) != ascii_lower(d) { t +%= 1 }
+        };
+        again = Some((t, p))
+    }
+}

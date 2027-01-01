@@ -1,0 +1,251 @@
+//! Archives made from files.
+
+use entry::{Entry, Kind};
+use error::{Error};
+use extract::{clean};
+use std::buf::{Buf};
+use std::compress::{Compressor, Gzip, Level};
+use std::error::{ErrorKind};
+use std::fs::{BufferedWriter, Dir, FileType, Fs, Metadata, Reader, Walk, Writer};
+use std::io::{read_slice};
+use std::map::{HashMap};
+use tar::{put_end, put_header, put_padding};
+use zip::{ZipWriter};
+
+/// What is told of a file that is left out, or is not in the archive as it was.
+pub effect Report {
+    fn report(path: &[u8], why: Error);
+}
+
+/// The bytes of a file that shall have as many as its entry says, whatever happens to it: zeros
+/// where it was cut short or could not be read, and nothing of what was added.
+pub struct Contents {
+    file: Option<Reader>,
+    at: usize,
+    left: u64,
+    wrong: Option<Error>,
+}
+
+impl Contents {
+    pub fn read(&mut self, b: &mut [u8]) -> usize with Fs local portable ensures result <= b.len {
+        let most = usize::try_from(self.left) ?? b.len();
+        let part = if most < b.len() { &mut b[..most] } else { b };
+        if part.is_empty() { return 0 };
+        let n = part.len();
+        while self.wrong.is_none() && let Some(f) = &self.file {
+            match f.read_next(part, &mut self.at) {
+                Ok(0) => self.wrong = Some(Shrank),
+                Ok(k) => {
+                    n = k;
+                    break
+                },
+                Err(Interrupted) => (),
+                Err(e) => self.wrong = Some(System(e)),
+            }
+        };
+        if self.wrong.is_some() { part.fill(0) };
+        self.left -%= n.wrap::<u64>();
+        if n <= b.len() { n } else { 0 }
+    }
+}
+
+/// Hands each file, directory and link at and beneath `path` of `dir` to `add`, a directory before
+/// what is in it, named `before` and its path. What cannot be read is reported and left out, and so
+/// are sockets, pipes and devices, and `own`, the archive itself. An error of `add` ends it.
+pub fn gather(
+    dir: &Dir,
+    before: &[u8],
+    path: &[u8],
+    own: Metadata,
+    add: fn(&Entry, Metadata, &mut Contents) -> Result<Unit, ErrorKind>,
+) -> Result<Unit, ErrorKind> with Alloc portable, Fs local portable, Report {
+    let top = match dir.symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            report(path, System(e));
+            return Ok(())
+        },
+    };
+    one(dir, before, path, top, own, |e, m, c| add(e, m, c))?;
+    if !top.is_dir() { return Ok(()) };
+    let walk = Walk::new(path);
+    loop {
+        match walk.next(dir) {
+            Ok(None) => return Ok(()),
+            Ok(Some(found)) => match dir.symlink_metadata(found.path) {
+                Ok(m) => one(dir, before, found.path, m, own, |e, m, c| add(e, m, c))?,
+                Err(e) => report(found.path, System(e)),
+            },
+            Err(e) => report(walk.path(), System(e)),
+        }
+    }
+}
+
+fn one(
+    dir: &Dir,
+    before: &[u8],
+    path: &[u8],
+    m: Metadata,
+    own: Metadata,
+    add: fn(&Entry, Metadata, &mut Contents) -> Result<Unit, ErrorKind>,
+) -> Result<Unit, ErrorKind> with Alloc portable, Fs local portable, Report {
+    if m.same_file(own) { return Ok(()) };
+    let kind = match m.file_type() {
+        File => Kind::File,
+        Directory => Kind::Directory,
+        Symlink => Kind::Symlink,
+        _ => {
+            report(path, Refused(Device));
+            return Ok(())
+        },
+    };
+    let name = match clean(&[before, path].concat_views()) {
+        Ok(name) => name,
+        Err(e) => {
+            report(path, e);
+            return Ok(())
+        },
+    };
+    if name.is_empty() { return Ok(()) };
+    let e = Entry {
+        path: name,
+        kind,
+        link: Buf::new(),
+        size: 0,
+        mode: m.mode() & 0o7777,
+        mtime: m.modified().map(|t| t.as_secs()).unwrap_or(0),
+    };
+    let c = Contents { file: None, at: 0, left: 0, wrong: None };
+    match kind {
+        Directory => e.path.push(b'/'),
+        Symlink => match dir.read_link(path) {
+            Ok(target) => e.link = target,
+            Err(why) => {
+                report(path, System(why));
+                return Ok(())
+            },
+        },
+        _ => match opened(dir, path) {
+            Ok((f, n)) => {
+                c.file = Some(f);
+                c.left = n.wrap::<u64>();
+                e.size = c.left
+            },
+            Err(why) => {
+                report(path, System(why));
+                return Ok(())
+            },
+        },
+    };
+    add(&e, m, &mut c)?;
+    if let Some(why) = c.wrong { report(path, why) };
+    Ok(())
+}
+
+// The file and its size now.
+fn opened(dir: &Dir, path: &[u8]) -> Result<(Reader, usize), ErrorKind> with Fs local portable {
+    let f = dir.open(path)?;
+    let n = f.size()?;
+    Ok((f, n))
+}
+
+/// A tar file being made, compressed or not.
+pub struct TarMaker {
+    z: Option<Compressor>,
+    // The blocks of an entry before they are written.
+    held: Buf<u8>,
+    // The files with several names, by device and number, and the name each came in by.
+    names: HashMap<(u64, u64), Buf<u8>>,
+}
+
+impl TarMaker {
+    /// `level` where it shall be compressed.
+    pub fn new(level: Option<Level>) -> TarMaker with Alloc {
+        TarMaker {
+            z: level.map(|n| Compressor::new(Gzip, n)),
+            held: Buf::new(),
+            names: HashMap::new(),
+        }
+    }
+
+    fn put(&mut self, w: &mut BufferedWriter, b: &[u8]) -> Result<Unit, ErrorKind> with
+        Fs local portable,
+    {
+        match &mut self.z {
+            Some(z) => z.write_all(b, |b| w.write_all(b).map(|_| b.len())),
+            None => w.write_all(b),
+        }
+    }
+
+    fn put_held(&mut self, w: &mut BufferedWriter) -> Result<Unit, ErrorKind> with
+        Alloc portable,
+        Fs local portable,
+    {
+        let held = replace(&mut self.held, Buf::new());
+        let r = self.put(w, &held);
+        held.clear();
+        self.held = held;
+        r
+    }
+
+    pub fn add(
+        &mut self,
+        w: &mut BufferedWriter,
+        e: &Entry,
+        m: Metadata,
+        c: &mut Contents,
+    ) -> Result<Unit, ErrorKind> with Alloc portable, Fs local portable {
+        if e.kind == Kind::File && 1 < m.nlink() {
+            let id = (m.dev(), m.ino());
+            if let Some(first) = self.names.get(&id) {
+                let again = Entry {
+                    path: e.path.clone(),
+                    kind: Hardlink,
+                    link: first.clone(),
+                    size: 0,
+                    ..*e
+                };
+                put_header(&mut self.held, &again);
+                return self.put_held(w)
+            };
+            self.names.insert(id, e.path.clone());
+        };
+        put_header(&mut self.held, e);
+        self.put_held(w)?;
+        let b = [0u8; 32768];
+        loop {
+            let n = c.read(&mut b);
+            if n == 0 { break };
+            self.put(w, &b[..n])?
+        };
+        put_padding(&mut self.held, e.size);
+        self.put_held(w)
+    }
+
+    pub fn finish(&mut self, w: &mut BufferedWriter) -> Result<Unit, ErrorKind> with
+        Alloc portable,
+        Fs local portable,
+    {
+        put_end(&mut self.held);
+        self.put_held(w)?;
+        match &mut self.z {
+            Some(z) => z.finish(|b| w.write_all(b).map(|_| b.len())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Puts an entry into a zip file: a link's bytes are its target.
+pub fn add_zipped(
+    z: &mut ZipWriter,
+    w: &mut Writer,
+    e: &Entry,
+    c: &mut Contents,
+) -> Result<Unit, ErrorKind> with Alloc portable, Fs local portable {
+    let at = 0usize;
+    if e.kind == Kind::Symlink {
+        z.add(w, e, |b| read_slice(&e.link, &mut at, b))
+    } else {
+        z.add(w, e, |b| Ok(c.read(b)))
+    }
+}

@@ -1,0 +1,441 @@
+// The build tool in memory: `weir test examples/build/build_test.weir`. The files are std's simulated
+// disk and clock, and `sh` is a function that knows five words.
+use std::buf::{Buf};
+use std::bytes::{contains};
+use std::command::{ExitStatus};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::io::{SharedBufWrite};
+use std::net::{Net};
+use std::sim::{Draws, Network, disk_root, net_world};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_contains, assert_eq};
+use std::time::{BlockingClock, Clock, Duration, Instant, sleep};
+use interrupts::{Interrupts};
+use make::{make};
+use run::{End, How};
+use screen::{Screen};
+use shell::{Job, Ran};
+use tree::{Place, Tree};
+
+// What a run of the tool came to.
+struct Came {
+    end: Result<End, String>,
+    // The commands that were started, a line each, in order.
+    ran: Buf<u8>,
+    said: Buf<u8>,
+    // The most that ran at once.
+    most: usize,
+}
+
+// Has files written from now on be newer than those there are: their times are the device's, which
+// the simulated clock that `sleep` moves does not move.
+fn age() with Sys {
+    with BlockingClock;
+    sleep(Duration::from_millis(1))
+}
+
+// What the simulated `sh` keeps count of.
+struct Count {
+    now: Atomic<usize>,
+    most: Atomic<usize>,
+    ran: Mutex<Buf<u8>>,
+}
+
+// A command of the tests: `cat OUT IN..`, `same OUT` (writes OUT only if it is not there), `trace OUT
+// DEPFILE IN..`, `fail OUT` (writes half of it), `hang OUT`. Each takes a tenth of a second.
+fn play(dir: &Dir, job: &Job, c: &Count, stop: &Atomic<u8>) -> Ran with
+    Alloc portable,
+    Clock portable migrates,
+    Fs,
+    Lock portable,
+    Sys,
+{
+    let start = Instant::now();
+    let now = c.now.fetch_add(1, SeqCst) +% 1;
+    let _ = c.most.fetch_max(now, SeqCst);
+    c.ran.with_lock(|r| append_fmt(r, f"{job.text}\n"));
+    let text: Buf<u8> = Buf::new();
+    let end = work(dir, &job.text, stop, &mut text);
+    let _ = c.now.fetch_sub(1, SeqCst);
+    Ran { edge: job.edge, end, text, took: start.elapsed() }
+}
+
+fn work(
+    dir: &Dir,
+    line: &[u8],
+    stop: &Atomic<u8>,
+    text: &mut Buf<u8>,
+) -> Result<ExitStatus, ErrorKind> with Alloc portable, Clock portable migrates, Fs, Sys {
+    let words: Buf<&[u8]> = line.split_ascii_whitespace().collect();
+    if words.is_empty() { return Ok(Code(127)) };
+    match &words[..] {
+        [b"cat", out, from @ ..] => {
+            let all: Buf<u8> = Buf::new();
+            for f in from { all.extend_from_slice(&dir.read_all(*f)?) };
+            sleep(Duration::from_millis(100));
+            age();
+            dir.write_all(*out, &all)?
+        },
+        [b"trace", out, dep, from @ ..] => {
+            let all: Buf<u8> = Buf::new();
+            all.extend_from_slice(*out);
+            all.push(b':');
+            for f in from { append_fmt(&mut all, f" {f}") };
+            sleep(Duration::from_millis(100));
+            age();
+            dir.write_all(*dep, &all)?;
+            dir.write_all(*out, b"traced")?
+        },
+        [b"same", out] => {
+            sleep(Duration::from_millis(100));
+            age();
+            if !dir.try_exists(*out)? { dir.write_all(*out, b"same")? }
+        },
+        [b"fail", out] => {
+            age();
+            dir.write_all(*out, b"half")?;
+            text.extend_from_slice(b"no good");
+            return Ok(Code(3))
+        },
+        [b"hang", out] => {
+            age();
+            dir.write_all(*out, b"half")?;
+            while stop.load(SeqCst) == 0 { sleep(Duration::from_millis(100)) };
+            return Ok(ExitStatus::Signal { signal: stop.load(SeqCst), core: false })
+        },
+        _ => return Ok(Code(127)),
+    };
+    Ok(Code(0))
+}
+
+// A signal that comes a while after the first look.
+handler After(wait: Int, signal: u8, since: Atomic<Int>): shared for Interrupts with Clock {
+    fn hold() {}
+    fn raised() {
+        let t = now();
+        match self.since.compare_exchange(0, t, SeqCst, SeqCst) {
+            Err(first) if first +% self.wait <= t => self.signal,
+            _ => 0,
+        }
+    }
+}
+
+const NEVER: Int = Int::MAX / 2;
+
+const TWO: How = How { jobs: 2 };
+
+// A run of the tool: `build.ninja` read, and `targets` made. A Ctrl-C comes `wait` after its start.
+fn tool(targets: &[&[u8]], how: How, wait: Int) -> Came with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Loopback portable,
+    Net,
+    Panic portable,
+    Sys,
+{
+    let home = Place { dir: disk_root().expect("a disk"), name: Buf::from_slice(b"/home") };
+    let tree = Tree::new(home, None);
+    let none: Buf<u8> = Buf::new();
+    let (said, ran) = (mutex(none.clone()), mutex(none));
+    let c = Count { now: atomic(0), most: atomic(0), ran };
+    let stop = atomic(0u8);
+    let names: Buf<Buf<u8>> = targets.iter().map(|t| t.to_buf()).collect();
+    let end = {
+        with SharedBufWrite(&said);
+        with After(wait, 2, atomic(0));
+        let screen = Screen::new(None);
+        make(b"build.ninja", &names, &tree, how, &mut screen, &stop, |job| {
+            play(tree.dir(), job, &c, &stop)
+        })
+    };
+    let ran = c.ran.with_lock(|r| r.clone());
+    Came { end, ran, said: said.with_lock(|s| s.clone()), most: c.most.load(SeqCst) }
+}
+
+const CALM: Network = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+
+// The disk of the world that runs, with `files` on it.
+fn laid(files: &[(&[u8], &[u8])]) -> Dir with
+    Alloc {alloc: tail} portable,
+    Loopback portable,
+    Net,
+    Panic portable,
+    Sys,
+{
+    let dir = disk_root().expect("a disk");
+    for (name, text) in files { dir.write_all(*name, *text).expect("a file") };
+    age();
+    dir
+}
+
+fn touch(dir: &Dir, name: &[u8], text: &[u8]) with Fs, Panic portable, Sys {
+    age();
+    dir.write_all(name, text).expect("a file");
+    age()
+}
+
+const CHAIN: &[u8] = b"rule cat
+  command = cat $out $in
+build mid: cat a b
+build end: cat mid c
+";
+
+#[test]
+fn what_is_out_of_date_is_made() with Alloc, Lock, Loopback, Panic, Sys {
+    let files = [(&b"build.ninja"[..], CHAIN), (b"a", b"A"), (b"b", b"B"), (b"c", b"C")];
+    net_world(0, Draws::Seed(1), CALM, || {
+        let dir = laid(&files);
+        let came = tool(&[], TWO, NEVER);
+        assert(came.end is Ok(Built), "a first build");
+        assert_eq(&came.ran[..], b"cat mid a b\ncat end mid c\n");
+        assert_eq(&came.said[..], b"[1/2] cat mid a b\n[2/2] cat end mid c\n");
+        assert_eq(&dir.read_all(b"end").expect("the end")[..], b"ABC");
+        assert(tool(&[], TWO, NEVER).end is Ok(Nothing), "nothing changed");
+        touch(&dir, b"c", b"D");
+        assert_eq(&tool(&[], TWO, NEVER).ran[..], b"cat end mid c\n");
+        assert_eq(&dir.read_all(b"end").expect("the end")[..], b"ABD")
+    })
+}
+
+#[test]
+fn as_many_run_at_once_as_may() with Alloc, Lock, Loopback, Panic, Sys {
+    let text: &[u8] = b"pool narrow
+  depth = 1
+rule cat
+  command = cat $out
+rule one
+  command = cat $out
+  pool = narrow
+build a: cat
+build b: cat
+build c: cat
+build d: cat
+build e: one
+build f: one
+build g: one
+build wide: phony a b c d
+build long: phony e f g
+";
+    net_world(0, Draws::Seed(1), CALM, || {
+        laid(&[(b"build.ninja", text)]);
+        for (target, most) in [(b"wide", 3), (b"long", 1)] {
+            let came = tool(&[target], How { jobs: 3 }, NEVER);
+            assert_eq(came.most, most)
+        };
+        assert(tool(&[], How { jobs: 3 }, NEVER).end is Ok(Nothing), "all of it is made")
+    })
+}
+
+#[test]
+fn another_command_or_none_on_record_makes_it_again() with Alloc, Lock, Loopback, Panic, Sys {
+    let files = [(&b"build.ninja"[..], CHAIN), (b"a", b"A"), (b"b", b"B"), (b"c", b"C")];
+    net_world(0, Draws::Seed(1), CALM, || {
+        let dir = laid(&files);
+        tool(&[], TWO, NEVER);
+        let other = CHAIN.to_buf();
+        other.extend_from_slice(b"build more: cat a\n");
+        touch(&dir, b"build.ninja", &other);
+        assert_eq(&tool(&[], TWO, NEVER).ran[..], b"cat more a\n");
+        touch(&dir, b"build.ninja", &other.replace(b"mid c", b"mid c b"));
+        assert_eq(&tool(&[], TWO, NEVER).ran[..], b"cat end mid c b\n");
+        dir.remove(b".build_log").expect("the log removed");
+        let how = How { jobs: 1, explain: true };
+        assert_contains(
+            &tool(&[b"mid"], how, NEVER).said,
+            b"nothing is recorded of how mid was made",
+        )
+    })
+}
+
+#[test]
+fn a_file_left_as_it_was_spares_what_needs_it() with Alloc, Lock, Loopback, Panic, Sys {
+    let text: &[u8] = b"rule same
+  command = same $out
+  restat = 1
+rule cat
+  command = cat $out $in
+build h: same src
+build x: cat h
+build y: cat x
+build z: cat y src
+";
+    net_world(0, Draws::Seed(1), CALM, || {
+        let dir = laid(&[(b"build.ninja", text), (b"src", b"1")]);
+        let first = tool(&[b"y"], TWO, NEVER);
+        assert_eq(&first.ran[..], b"same h\ncat x h\ncat y x\n");
+        touch(&dir, b"src", b"2");
+        let again = tool(&[b"y"], TWO, NEVER);
+        assert_eq(&again.ran[..], b"same h\n");
+        assert_eq(&again.said[..], b"[1/1] same h\n");
+        assert(tool(&[b"y"], TWO, NEVER).end is Ok(Nothing), "a good file stays good, however old")
+    })
+}
+
+#[test]
+fn what_a_depfile_names_is_an_input() with Alloc, Lock, Loopback, Panic, Sys {
+    let text: &[u8] = b"rule cc
+  command = trace $out $out.d $in ./inc/../h.h /home/k.h /usr/far.h
+  depfile = $out.d
+  deps = gcc
+rule cat
+  command = cat $out $in
+build a.o: cc a.c || k.h
+build k.h: cat k
+";
+    let files = [(&b"build.ninja"[..], text), (b"a.c", b""), (b"h.h", b""), (b"k", b"")];
+    net_world(0, Draws::Seed(1), CALM, || {
+        let dir = laid(&files);
+        let first = tool(&[b"a.o"], TWO, NEVER);
+        assert(first.end is Ok(Built), "a first build");
+        assert_contains(&first.said, b"1 file outside of this directory");
+        assert(!(dir.try_exists(b"a.o.d") is Ok(true)), "its depfile is read and gone");
+        assert(tool(&[b"a.o"], TWO, NEVER).end is Ok(Nothing), "nothing changed");
+        touch(&dir, b"h.h", b"x");
+        let how = How { jobs: 1, explain: true };
+        let again = tool(&[b"a.o"], how, NEVER);
+        assert_contains(&again.said, b"a.o is older than h.h");
+        // Made by a command itself, and known to be needed since the first build.
+        touch(&dir, b"k", b"x");
+        let line = b"cat k.h k\ntrace a.o a.o.d a.c ./inc/../h.h /home/k.h /usr/far.h\n";
+        assert_eq(&tool(&[b"a.o"], TWO, NEVER).ran[..], &line[..]);
+        dir.remove(b"h.h").expect("a header removed");
+        assert_contains(&tool(&[b"a.o"], how, NEVER).said, b"h.h is not there")
+    })
+}
+
+#[test]
+fn a_failure_stops_what_is_to_come() with Alloc, Lock, Loopback, Panic, Sys {
+    let text: &[u8] = b"rule sh
+  command = $c
+build bad: sh
+  c = fail bad
+build use: sh bad
+  c = cat use bad
+build good: sh
+  c = cat good
+build better: sh good
+  c = cat better good
+";
+    net_world(0, Draws::Seed(1), CALM, || {
+        laid(&[(b"build.ninja", text)]);
+        let came = tool(&[b"use", b"better"], How { jobs: 1 }, NEVER);
+        assert(came.end is Ok(Failed(1)), "one failed");
+        assert(!contains(&came.ran, b"cat use"), "`use` is not made again");
+        assert_contains(&came.said, b"FAILED: exit status 3: bad\nfail bad\nno good\n");
+        // Half a file is not one that was made.
+        let came = tool(&[b"use", b"better"], How { jobs: 1, failures: 0 }, NEVER);
+        assert(came.end is Ok(Failed(1)), "one failed");
+        assert_contains(&came.ran, b"fail bad\n");
+        assert(tool(&[b"better"], TWO, NEVER).end is Ok(Nothing), "all else was made")
+    })
+}
+
+#[test]
+fn an_interrupt_ends_the_commands_and_takes_back_what_they_wrote() with
+    Alloc,
+    Lock,
+    Loopback,
+    Panic,
+    Sys,
+{
+    let text: &[u8] = b"rule sh
+  command = $c
+build slow: sh
+  c = hang slow
+build quick: sh
+  c = cat quick
+build after: sh quick slow
+  c = cat after
+";
+    net_world(0, Draws::Seed(1), CALM, || {
+        let dir = laid(&[(b"build.ninja", text)]);
+        let came = tool(&[], TWO, 300_000_000);
+        assert(came.end is Ok(Interrupted(2)), "interrupted");
+        assert_eq(dir.try_exists(b"slow"), Ok(false));
+        assert_eq(dir.try_exists(b"after"), Ok(false));
+        assert(!contains(&came.said, b"FAILED"), "nothing is said to have failed");
+        assert(tool(&[b"quick"], TWO, NEVER).end is Ok(Nothing), "what was made is made")
+    })
+}
+
+#[test]
+fn a_build_file_that_is_made_is_made_first() with Alloc, Lock, Loopback, Panic, Sys {
+    let text: &[u8] = b"rule cat
+  command = cat $out $in
+  generator = 1
+build build.ninja: cat template
+build old: cat template
+";
+    net_world(0, Draws::Seed(1), CALM, || {
+        let dir = laid(&[(b"build.ninja", text), (b"template", text)]);
+        tool(&[b"old"], TWO, NEVER);
+        touch(&dir, b"template", &text.replace(b"old", b"new"));
+        let came = tool(&[], TWO, NEVER);
+        assert(came.end is Ok(Built), "made by the new file");
+        assert_eq(&came.ran[..], b"cat build.ninja template\ncat new template\n")
+    })
+}
+
+#[test]
+fn what_cannot_be_made_is_said() with Alloc, Lock, Loopback, Panic, Sys {
+    let text: &[u8] = b"rule cat
+  command = cat $out $in
+build a: cat none
+build b: cat c
+build c: cat b
+build d: cat ../far
+";
+    net_world(0, Draws::Seed(1), CALM, || {
+        laid(&[(b"build.ninja", text)]);
+        let cycle = b"these need each other: ";
+        let came = tool(&[b"a"], TWO, NEVER);
+        let Err(why) = &came.end else { panic("made") };
+        assert_contains(why.as_bytes(), cycle)
+    });
+    let cases: [(&[u8], &[u8]); 3] = [
+        (b"a", b"`none`, which `a` needs, is not there"),
+        (b"d", b"`../far` is outside of this directory: `--outside DIR`"),
+        (b"e", b"unknown target `e`"),
+    ];
+    let text = text.replace(b"build c: cat b\n", b"build c: cat\n");
+    net_world(0, Draws::Seed(1), CALM, || {
+        laid(&[(b"build.ninja", &text[..])]);
+        for (target, want) in &cases {
+            let came = tool(&[*target], TWO, NEVER);
+            let Err(why) = &came.end else { panic("made") };
+            assert_contains(why.as_bytes(), *want)
+        }
+    })
+}
+
+#[test]
+fn a_dry_run_leaves_everything_as_it_is() with Alloc, Lock, Loopback, Panic, Sys {
+    let files = [(&b"build.ninja"[..], CHAIN), (b"a", b"A"), (b"b", b"B"), (b"c", b"C")];
+    net_world(0, Draws::Seed(1), CALM, || {
+        let dir = laid(&files);
+        let came = tool(&[], How { jobs: 1, dry_run: true, explain: true }, NEVER);
+        assert_eq(&came.ran[..], b"");
+        assert_eq(
+            &came.said[..],
+            b"mid is not there\n[1/2] cat mid a b\nmid is made again\n[2/2] cat end mid c\n",
+        );
+        assert_eq(dir.names().expect("the names").len(), 4)
+    })
+}
+
+#[test]
+fn arguments_wait_in_a_file() with Alloc, Lock, Loopback, Panic, Sys {
+    let text: &[u8] = b"rule args
+  command = cat $out $out.rsp
+  rspfile = $out.rsp
+  rspfile_content = $in_newline
+build deep/er/all: args a b
+";
+    net_world(0, Draws::Seed(1), CALM, || {
+        let dir = laid(&[(b"build.ninja", text), (b"a", b""), (b"b", b"")]);
+        assert(tool(&[], TWO, NEVER).end is Ok(Built), "made");
+        assert_eq(&dir.read_all(b"deep/er/all").expect("the file")[..], b"a\nb");
+        assert_eq(dir.try_exists(b"deep/er/all.rsp"), Ok(false))
+    })
+}

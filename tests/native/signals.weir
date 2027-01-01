@@ -1,0 +1,91 @@
+// Real signals (docs/systems.md §28.3): the first argument says what the program does with them. It writes
+// `ready` once it asked for its own, so that tests/native/signals.rs knows when to send them.
+use std::buf::{Buf};
+use std::env::{arg};
+use std::fs;
+use std::net::{Evented};
+use std::signal;
+use std::signal::{InTasks, Interrupts, SignalKind, Signals, signals};
+use std::string::{println};
+use std::task::{Join, Scope, race};
+use std::time::{BlockingClock, Duration, sleep};
+
+// A line that is out by the time this returns.
+fn says(line: Str) with Stdout {
+    println(line);
+    let _ = Stdout.try_write(b"");
+}
+
+fn told(s: &Signals) with Interrupts, Stdout {
+    match s.next(None) {
+        Ok(kind) => println(f"{kind}"),
+        Err(e) => println(f"{e:?}"),
+    }
+}
+
+fn asks(kinds: &[SignalKind]) -> Signals with Panic, Stdout, Sys {
+    let s = signals(kinds).expect("signals");
+    says("ready");
+    s
+}
+
+// Work that a Ctrl-C ends, beside a task that waits for one.
+fn works() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    let ends: [Join<Int>; 2] = [Join::new(), Join::new()];
+    let end = with Evented(slots(), 2, atomic(false)) {
+        let s = asks(&[Interrupt, Terminate]);
+        let (work, ctrl_c) = (&ends[0], &ends[1]);
+        with Scope(open());
+        fork(|| {
+            sleep(Duration::from_secs(3600));
+            work.set(0)
+        });
+        fork(|| {
+            with InTasks;
+            if let Ok(kind) = s.next(None) { ctrl_c.set(Int::from(kind.exit_status())) }
+        });
+        race(&ends[..]).expect("two").1
+    };
+    println(f"ends with {end}")
+}
+
+fn main() with Alloc, Env, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    let asked = arg(0) ?? Buf::new();
+    let how = asked.as_slice();
+    if how == b"works" { return works() };
+    with fs::Blocking;
+    with signal::Blocking;
+    with BlockingClock;
+    if how == b"cleans up" {
+        // It listens on, so the second does nothing.
+        let s = asks(&[Interrupt]);
+        told(&s);
+        says("cleaning up");
+        sleep(Duration::from_millis(300));
+        println("clean")
+    } else if how == b"gives back" {
+        {
+            let s = asks(&[Interrupt]);
+            told(&s)
+        };
+        says("given back");
+        sleep(Duration::from_secs(3600))
+    } else if how == b"never reads" {
+        // The drop sends the INT again, and forgets the WINCH.
+        {
+            let _s = asks(&[Interrupt, WindowChange]);
+            sleep(Duration::from_millis(300))
+        };
+        sleep(Duration::from_secs(3600))
+    } else if how == b"forgets" {
+        {
+            let _s = asks(&[User1]);
+            sleep(Duration::from_millis(300))
+        };
+        println("goes on")
+    } else if how == b"has others" {
+        told(&asks(&[WindowChange]))
+    } else {
+        told(&asks(&[Interrupt, Terminate, Hangup]))
+    }
+}

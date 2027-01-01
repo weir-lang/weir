@@ -1,11 +1,11 @@
-// `std::sim::{every_cut, power_cut, failing}`: a store that appends checksummed bytes recovers at
+// `std::sim::{every_cut, power_cut, each_fault}`: a store that appends checksummed bytes recovers at
 // every operation the power can go at and every outcome the disk admits there, and the same store
 // without its `sync` loses what it said was stored, whether it closes its file or not; a failure at
 // each operation in turn reaches the program as an error.
 use std::error::{ErrorKind};
 use std::fs::{Fs, Dir, Writer};
 use std::memfs::{MemFs, root};
-use std::sim::{every_cut, failing, power_cut};
+use std::sim::{Disk, disk_faults, each_fault, every_cut, power_cut};
 use std::test::{assert, assert_eq};
 
 // A record: a byte and its complement.
@@ -178,17 +178,13 @@ fn a_close_can_be_cut() with Alloc portable, Loopback, Panic {
 fn every_failure_is_an_error() with Alloc portable, Loopback, Panic {
     with MemFs(slots());
     let dir = root().expect("root");
-    seed(&dir);
-    let n = 0;
-    loop {
-        let (r, came) = failing(n, 28, || append(&dir, b'x', true));
-        if !came { break };
-        // open, read, close, open, write, sync, close: a reader's `close` is its drop, whose
-        // error nothing hears.
-        assert_eq(r, if n == 2 { Ok(()) } else { Err(StorageFull) });
-        n +%= 1
-    }
-    assert_eq(n, 7)
+    let n = each_fault(|fault| {
+        seed(&dir);
+        let r = disk_faults(Disk { fail: 1, names: 1 }, || append(&dir, b'x', true));
+        assert_eq(r, if fault.struck() { Err(InputOutputError) } else { Ok(()) })
+    });
+    // open, read, open, write, sync, close.
+    assert_eq(n, 6)
 }
 
 fn main() {

@@ -1,0 +1,394 @@
+// `Decoder::reset` puts a CSV reader back where the mark was made, whatever was looked at since, a
+// container begun or left among it: each test fails where one part of the place is not restored.
+use std::buf::{Buf};
+use std::codec::{Decode, Decoder, DeriveDecode, DeriveDecodeFields, Field, Fields};
+use std::csv::{CsvError, CsvReadOptions, CsvReader};
+use std::debug::{Debug, DeriveDebug};
+use std::io::{read_slice};
+use std::string::{String, append_fmt};
+use std::test::{assert_eq};
+
+// The rows of `text` as `T`s, found by its header, each `{:?}` or its error, and a line end.
+fn rows<T: Decode + Debug + drops {Alloc}>(text: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let at = 0usize;
+    let r = CsvReader::with_options(b',', CsvReadOptions { ragged: true });
+    loop {
+        match r.decode::<T>(|b| read_slice(text, &mut at, b)) {
+            Ok(Some(x)) => append_fmt(&mut out, f"{x:?}\n"),
+            Ok(None) => return out,
+            Err(e) => {
+                append_fmt(&mut out, f"{e}\n");
+                if e is Malformed(_) { return out }
+            },
+        }
+    }
+}
+
+// The records of `text`, which has no header, likewise.
+fn records<T: Decode + Debug + drops {Alloc}>(text: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let at = 0usize;
+    let r = CsvReader::new(b',');
+    while let Ok(Some(rec)) = r.next(|b| read_slice(text, &mut at, b)) {
+        match rec.decode::<T>() {
+            Ok(x) => append_fmt(&mut out, f"{x:?}\n"),
+            Err(e) => append_fmt(&mut out, f"{e}\n"),
+        }
+    }
+    out
+}
+
+fn same(got: Buf<u8>, want: Str) with Alloc, Panic {
+    assert_eq(String::from_utf8_lossy(&got), String::from_str(want))
+}
+
+fn value<T: Decode>() -> T with Decoder, Alloc {
+    T::decode()
+}
+
+// A pair read once ahead, from before its first element or from its value.
+struct Ahead: copy {
+    seen: (u8, u8),
+    from_start: u8,
+    from_value: u8,
+    last: u8,
+}
+
+impl Debug for Ahead = DeriveDebug;
+
+impl Decode for Ahead {
+    fn decode() -> Ahead with Decoder, Alloc {
+        Decoder.read_tuple(2);
+        let start = Decoder.mark();
+        Decoder.read_element();
+        let value = Decoder.mark();
+        let a = u8::decode();
+        Decoder.read_element();
+        let b = u8::decode();
+        Decoder.reset(start);
+        Decoder.read_element();
+        let from_start = u8::decode();
+        Decoder.read_element();
+        let _ = u8::decode();
+        Decoder.reset(value);
+        let from_value = u8::decode();
+        Decoder.read_element();
+        let last = u8::decode();
+        Decoder.read_tuple_end();
+        Ahead { seen: (a, b), from_start, from_value, last }
+    }
+}
+
+// `at` and `next`.
+#[test]
+fn in_a_tuple() with Alloc, Panic {
+    let one = "Ahead { seen: (1, 2), from_start: 1, from_value: 1, last: 2 }\n";
+    same(records::<Ahead>(b"1,2\n"), one);
+    same(rows::<Ahead>(b"x,y\n1,2\n"), one);
+    same(
+        records::<(u8, Ahead, u8)>(b"0,1,2,3\n"),
+        "(0, Ahead { seen: (1, 2), from_start: 1, from_value: 1, last: 2 }, 3)\n",
+    )
+}
+
+// A number whose field is asked about first.
+struct Needed(u8);
+
+impl Debug for Needed = DeriveDebug;
+
+impl Decode for Needed {
+    fn decode() -> Needed with Decoder, Alloc {
+        let m = Decoder.mark();
+        let _ = Decoder.read_option();
+        Decoder.reset(m);
+        Needed(u8::decode())
+    }
+}
+
+struct Holds {
+    a: u8,
+    n: Needed,
+    z: u8,
+}
+
+impl Debug for Holds = DeriveDebug;
+
+impl Decode for Holds = DeriveDecode;
+
+struct Perhaps {
+    a: u8,
+    n: Option<Needed>,
+    z: u8,
+}
+
+impl Debug for Perhaps = DeriveDebug;
+
+impl Decode for Perhaps = DeriveDecode;
+
+// `lack`: a column the header has not is still missing, and a field a short row has not.
+#[test]
+fn at_a_missing_field() with Alloc, Panic {
+    same(rows::<Holds>(b"z,n,a\n3,2,1\n"), "Holds { a: 1, n: Needed(2), z: 3 }\n");
+    same(rows::<Holds>(b"z,a\n3,1\n"), "missing field `n` at line 1 column 1\n");
+    same(rows::<Holds>(b"z,a,n\n3,1\n"), "missing field `n` at line 2 column 1\n");
+    same(
+        rows::<Perhaps>(b"z,n,a\n3,,1\n3,2,1\n"),
+        "Perhaps { a: 1, n: None, z: 3 }\nPerhaps { a: 1, n: Some(Needed(2)), z: 3 }\n",
+    );
+    same(rows::<Perhaps>(b"z,a\n3,1\n"), "Perhaps { a: 1, n: None, z: 3 }\n")
+}
+
+// Looks at the field `b`, then finds fault with `a`.
+struct Blames {}
+
+impl Debug for Blames = DeriveDebug;
+
+impl Decode for Blames {
+    fn decode() -> Blames with Decoder, Alloc {
+        let outer = Decoder.read_struct("Blames");
+        let _ = Decoder.read_field("a");
+        let m = Decoder.mark();
+        let _ = String::decode();
+        let _ = Decoder.read_field("b");
+        let _ = String::decode();
+        Decoder.reset(m);
+        let _ = String::decode();
+        Decoder.read_struct_end(outer);
+        Decoder.invalid("another value")
+    }
+}
+
+// `field`.
+#[test]
+fn the_field_an_error_names() with Alloc, Panic {
+    same(rows::<Blames>(b"b,a\n1,2\n"), "expected another value in field `a` at line 2 column 3\n")
+}
+
+struct Named: copy {
+    a: u8,
+    b: u8,
+}
+
+impl Debug for Named = DeriveDebug;
+
+impl Decode for Named = DeriveDecode;
+
+// The same record in order, then by name, then in order.
+struct Ways {
+    first: (u8, u8),
+    named: Named,
+    last: (u8, u8),
+}
+
+impl Debug for Ways = DeriveDebug;
+
+impl Decode for Ways {
+    fn decode() -> Ways with Decoder, Alloc {
+        let m = Decoder.mark();
+        let first: (u8, u8) = value();
+        Decoder.reset(m);
+        let named = Named::decode();
+        Decoder.reset(m);
+        Ways { first, named, last: value() }
+    }
+}
+
+// `by_name` and `named`.
+#[test]
+fn by_order_and_by_name() with Alloc, Panic {
+    same(
+        rows::<Ways>(b"b,a\n1,2\n"),
+        "Ways { first: (1, 2), named: Named { a: 2, b: 1 }, last: (1, 2) }\n",
+    );
+    same(
+        records::<(u8, Ways)>(b"0,1,2\n"),
+        "(0, Ways { first: (1, 2), named: Named { a: 1, b: 2 }, last: (1, 2) })\n",
+    )
+}
+
+// A pair looked at as an option, left there.
+struct Pair(u8, u8);
+
+impl Debug for Pair = DeriveDebug;
+
+impl Decode for Pair {
+    fn decode() -> Pair with Decoder, Alloc {
+        let m = Decoder.mark();
+        let _ = Decoder.read_option();
+        Decoder.reset(m);
+        let (a, b): (u8, u8) = value();
+        Pair(a, b)
+    }
+}
+
+// A number looked at as an option of a struct of one field, left within the struct.
+struct Deep(u8);
+
+impl Debug for Deep = DeriveDebug;
+
+impl Decode for Deep {
+    fn decode() -> Deep with Decoder, Alloc {
+        let m = Decoder.mark();
+        if Decoder.read_option() {
+            let _ = Decoder.read_struct("Deep");
+            let _ = Decoder.read_field("_0");
+            let _ = u8::decode();
+        };
+        Decoder.reset(m);
+        Deep(u8::decode())
+    }
+}
+
+struct Around {
+    d: Deep,
+    z: u8,
+}
+
+impl Debug for Around = DeriveDebug;
+
+impl Decode for Around = DeriveDecode;
+
+struct Both(Deep, u8);
+
+impl Debug for Both = DeriveDebug;
+
+impl Decode for Both = DeriveDecode;
+
+// `some`, `one` and `single`.
+#[test]
+fn out_of_an_option() with Alloc, Panic {
+    same(records::<(Pair, u8)>(b"1,2,3\n"), "(Pair(1, 2), 3)\n");
+    same(rows::<Around>(b"z,d\n1,2\n"), "Around { d: Deep(2), z: 1 }\n");
+    same(records::<Around>(b"1,2\n"), "Around { d: Deep(1), z: 2 }\n");
+    same(records::<Both>(b"1,2\n"), "Both(Deep(1), 2)\n")
+}
+
+// At most `most` elements of the sequence begun.
+fn elements(most: usize) -> Buf<u16> with Decoder, Alloc {
+    let xs: Buf<u16> = Buf::new();
+    while xs.len() < most && Decoder.next_element() { xs.push(u16::decode()) };
+    xs
+}
+
+// The rest of a record read three times: one of it, all of it, all of it.
+struct Heads {
+    first: Buf<u16>,
+    once: Buf<u16>,
+    all: Buf<u16>,
+}
+
+impl Debug for Heads = DeriveDebug;
+
+impl Decode for Heads {
+    fn decode() -> Heads with Decoder, Alloc {
+        let _ = Decoder.read_seq();
+        let m = Decoder.mark();
+        let first = elements(1);
+        Decoder.reset(m);
+        let once = elements(usize::MAX);
+        Decoder.reset(m);
+        Heads { first, once, all: elements(usize::MAX) }
+    }
+}
+
+// A pair where a list was looked at, left within the list.
+struct NoList((u8, u8));
+
+impl Debug for NoList = DeriveDebug;
+
+impl Decode for NoList {
+    fn decode() -> NoList with Decoder, Alloc {
+        let m = Decoder.mark();
+        let _ = Decoder.read_seq();
+        let _ = elements(1);
+        Decoder.reset(m);
+        NoList(value())
+    }
+}
+
+// `listed` and `ended`.
+#[test]
+fn in_a_sequence_and_out() with Alloc, Panic {
+    same(records::<Heads>(b"1,2,3\n"), "Heads { first: [1], once: [1, 2, 3], all: [1, 2, 3] }\n");
+    same(records::<(u8, Heads)>(b"0,1\n"), "(0, Heads { first: [1], once: [1], all: [1] })\n");
+    same(records::<(NoList, u8)>(b"1,2,3\n"), "(NoList((1, 2)), 3)\n")
+}
+
+// A list of pairs, which is no record, its first element looked at as a number.
+struct Pairs(Buf<(u8, u8)>);
+
+impl Debug for Pairs = DeriveDebug;
+
+impl Decode for Pairs {
+    fn decode() -> Pairs with Decoder, Alloc {
+        let _ = Decoder.read_seq();
+        let m = Decoder.mark();
+        let _ = elements(1);
+        Decoder.reset(m);
+        let xs: Buf<(u8, u8)> = Buf::new();
+        while Decoder.next_element() { xs.push(value()) };
+        Pairs(xs)
+    }
+}
+
+// `items`: the look at a type with no row sees its element again.
+#[test]
+fn the_look_at_a_type() with Alloc, Panic {
+    same(rows::<Pairs>(b"x,y\n"), "expected a type of one field at line 1 column 1\n")
+}
+
+// A number with a hundred boxes looked into, each left within it.
+struct Boxed(Box<u8>);
+
+impl Debug for Boxed = DeriveDebug;
+
+impl Decode for Boxed {
+    fn decode() -> Boxed with Decoder, Alloc {
+        for _ in 0..100 {
+            let m = Decoder.mark();
+            Decoder.nest();
+            Decoder.reset(m)
+        };
+        Boxed(value())
+    }
+}
+
+// `boxes`.
+#[test]
+fn out_of_a_box() with Alloc, Panic {
+    same(records::<(Boxed, u8)>(b"1,2\n"), "(Boxed(1), 2)\n")
+}
+
+// A default for a column the header lacks is a look ahead of the derive's.
+struct Filled {
+    a: u8,
+    b: u8,
+    c: u8,
+}
+
+impl Fields for Filled {
+    fn field(name: Str) -> Field {
+        if name == "b" { Field::defaulted(name) } else { Field::named(name) }
+    }
+}
+
+impl Decode for Filled = DeriveDecodeFields;
+
+impl Debug for Filled = DeriveDebug;
+
+#[test]
+fn past_a_default() with Alloc, Panic {
+    same(
+        rows::<Filled>(b"c,a\n3,1\n4,x\n6,5\n"),
+        "Filled { a: 1, b: 0, c: 3 }
+expected an integer in field `a` at line 3 column 3
+Filled { a: 5, b: 0, c: 6 }
+",
+    )
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

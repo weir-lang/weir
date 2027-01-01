@@ -86,6 +86,7 @@ const CANONICAL: &[&str] = &[
     "tests/rust-oracle",
     "tests/selfhost_elab",
     "tests/selfhost_native",
+    "tests/sql",
     "tests/std",
     "tests/taste",
     "wgrep",
