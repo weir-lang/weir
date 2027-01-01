@@ -1054,11 +1054,8 @@ impl Judge {
                 let q = self.m.points[u][k];
                 if q.row < from || to <= q.row { continue };
                 for &m in &self.movers(cx, u, q) {
-                    // What a `with` in the closure moves is none of the clause's frame, but what that
-                    // hands it.
-                    if m is Mover::Itself && from < q.since && !self.moves_handed(cx, u, a) {
-                        continue
-                    };
+                    // What a `with` in the closure moves is none of the clause's frame.
+                    if m is Mover::Itself && from < q.since { continue };
                     let n = match m {
                         Mover::Param(j) if !self.is_fixed(cx, u, m) => {
                             Need { of: j, is: What::Is(Nature::Stays) }
@@ -1071,6 +1068,18 @@ impl Judge {
                     let t = self.says(cx, u, p, Kept { how, ..Kept::plain(m, Hold::Stays) });
                     because(cx, u, n, Rule::Migrate, p.line, &t)
                 }
+            };
+            // What the clause hands it the closure may hold across a move of its own.
+            if self.moves_handed(cx, u, a) {
+                let n = Need { of, is: What::Is(Nature::Unpinned) };
+                if self.needs.contains(&(u, n)) { continue };
+                self.needs.push((u, n));
+                let how = Route::Beside(origin::number(i));
+                let t = self.says(cx, u, p, Kept {
+                    how,
+                    ..Kept::plain(Mover::Itself, Hold::Stays)
+                });
+                because(cx, u, n, Rule::Migrate, p.line, &t)
             }
         }
     }
@@ -1914,8 +1923,21 @@ impl Judge {
             if q.row < from || to <= q.row { continue };
             let movers = self.movers(cx, u, q);
             movers.retain(|m| m is Mover::Itself);
-            if movers.is_empty() { continue };
-            if self.holds(cx, u, q, &movers).iter().any(|k| k.is == own) { return true }
+            // What it calls there may hold that across a move of its own, which is none of its callers'.
+            let holds = self.holds(cx, u, q, &movers);
+            if holds.iter().any(|k| k.by is Mover::Itself && k.is == own) { return true }
+            // So may the clause of an op that it is given to.
+            let args = rows(&self.m.args, q.args);
+            for (v, caps, _) in &self.callees(cx, u, q) {
+                for &(m, i, why) in &self.sums[*v].whys {
+                    let Cause::Given(op) = why else { continue };
+                    let a = args.get(usize::from(i)) ?? continue;
+                    if !rows(&self.m.holds, a.held).iter().any(|h| h.0 == own) { continue };
+                    if self.holders(cx, u, m, op, caps, args).contains(&Mover::Itself) {
+                        return true
+                    }
+                }
+            }
         };
         false
     }
