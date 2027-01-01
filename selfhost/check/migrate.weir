@@ -755,7 +755,7 @@ impl Judge {
             for &a in args {
                 // A task is not run in the clause (R-Held clause 1).
                 if a.to is Taken::Task { continue };
-                for &is in &self.leaving(u, a) { out.push(Cut { is, by, op }) }
+                for &is in &self.leaving(cx, u, a) { out.push(Cut { is, by, op }) }
             }
         };
         for &(b, op, code) in &self.handed(cx, u, p) {
@@ -767,7 +767,17 @@ impl Judge {
                 Handed::Abort(_, _) => (),
                 Handed::Code(g) => {
                     let a = args.get(usize::from(g)).copied() ?? continue;
-                    for &is in &self.leaving(u, a) { out.push(Cut { is, by, op }) }
+                    // Where its parameter's type admits no abort, none by what it captured leaves it.
+                    let calm = if let Runs::Fn(f, _) = p.runs {
+                        let to = rows(&cx.prog.params, cx.prog.fun(f).params).get(usize::from(g));
+                        to.is_some_and(|x| x.within.is_some_and(|w| !w.aborts))
+                    } else {
+                        false
+                    };
+                    for &is in &self.leaving(cx, u, a) {
+                        if calm && is is Cuts::Cap(_) { continue };
+                        out.push(Cut { is, by, op })
+                    }
                 },
             }
         };
@@ -881,8 +891,8 @@ impl Judge {
         }
     }
 
-    // Whose aborts may leave the code `a`.
-    fn leaving(&self, u: usize, a: Arg) -> Buf<Cuts> with Alloc, Panic {
+    // Whose aborts may leave the code `a`: a callback's too that what it calls runs.
+    fn leaving(&self, cx: &Cx, u: usize, a: Arg) -> Buf<Cuts> with Alloc, Panic {
         let out: Buf<Cuts> = Buf::new();
         if let Some(g) = a.callback { out.push(Cuts::Code(g)) };
         for &(h, _) in rows(&self.m.holds, a.throws) {
@@ -891,7 +901,10 @@ impl Judge {
         let (from, to) = a.code ?? return out;
         for &q in &self.m.points[u] {
             if q.row < from || to <= q.row { continue };
-            if let Runs::Callback(g, _) = q.runs { out.push(Cuts::Code(g)) }
+            for &m in &self.movers(cx, u, q) {
+                let Mover::Callback(g) = m else { continue };
+                if !out.contains(&Cuts::Code(g)) { out.push(Cuts::Code(g)) }
+            }
         };
         out
     }
@@ -1551,7 +1564,7 @@ impl Judge {
             for &(h, w) in rows(&self.m.holds, a.stored) { out.push((h, w, Route::Own, fixed)) };
             // And the callbacks it calls, which its type does not say it holds.
             if a.code.is_none() { continue };
-            for &is in &self.leaving(u, *a) {
+            for &is in &self.leaving(cx, u, *a) {
                 let Cuts::Code(g) = is else { continue };
                 out.push((Hold::Callback(g), Whose::blank(Keeper::None), Route::Own, fixed))
             }
@@ -2189,7 +2202,19 @@ impl Judge {
             Boxed(caps) | Named(_, caps) => {
                 for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) }
             },
-            Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { self.by_cap(cx, u, b, &mut out) },
+            Runs::Op(b, op, _) => {
+                if self.is_edge(cx, u, b, op) { self.by_cap(cx, u, b, &mut out) };
+                // The clause of a parameter's op may run what it is handed, which may move the task.
+                if b is By::Param(_) {
+                    let args = rows(&self.m.args, p.args);
+                    for a in args, i in 0u32.. {
+                        if a.to is Taken::Task { continue };
+                        for &m in &self.mover(cx, u, Mover::Callback(i), &Buf::new(), args) {
+                            add(&mut out, m)
+                        }
+                    }
+                }
+            },
             // Glue out of view may do what the capabilities that end the value there may.
             Glue(_) => for &b in rows(&self.m.by, p.views) { self.by_cap(cx, u, b, &mut out) },
             // The body of a `strict` handler moves the task where it performs on it rerun.
