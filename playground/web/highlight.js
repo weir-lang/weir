@@ -26,7 +26,7 @@ const TOKEN = new RegExp(
     String.raw`(?<comment>\/\/[^\n]*|\/\*[\s\S]*?\*\/)`,
     String.raw`(?<interp>\bf")`,
     String.raw`(?<string>"(?:\\[\s\S]|[^"\\])*"?)`,
-    String.raw`(?<byte>b?'(?:\\u\{[0-9A-Fa-f]{1,6}\}|\\x[0-9A-Fa-f]{2}|\\.|[^\\'\n])'|\bb"(?:\\.|[^"\\\n])*"?)`,
+    String.raw`(?<byte>b?'(?:\\u\{[0-9A-Fa-f]{1,6}\}|\\x[0-9A-Fa-f]{2}|\\.|[^\\'\n])'|\bb"(?:\\[\s\S]|[^"\\])*"?)`,
     String.raw`(?<attr>#\[[^\]\n]*\]?)`,
     String.raw`(?<label>'[A-Za-z_]\w*)`,
     String.raw`(?<hole>(?<!\?)\?[A-Za-z_]\w*)`,

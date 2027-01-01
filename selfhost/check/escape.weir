@@ -545,23 +545,7 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                     }
                 }
             };
-            // What a closure keeps outside it is told where it is called by name (W-ClosureBorrow clause 5).
-            // One by a field of its own `self` is at fault whoever runs it.
-            let (inner, handed) = (cx.here.trace.in_body(at), cx.here.trace.in_code(at));
-            for g in &gaining(cx, s, act, line) {
-                let beyond = g.to is Node::Own | Node::Fields | Node::Answer;
-                // What it puts in the state is at fault as it is written, but for what a `resume` answered,
-                // which is its closure's (W-ClosureBorrow).
-                let field = g.to is Node::Own | Node::Fields
-                    && cx.here.self_ is Self_::State(_, _)
-                    && !s.reached(cx, &g.of, ERROR).iter().any(|o| o.node is Node::Answer);
-                if beyond && !(inner && field) && (inner || handed && !g.own) { continue };
-                if let (Tasks(i), true) = (g.to, inner) && is_installed(cx, i) {
-                    deferred_task(cx, s, i, g, at);
-                    continue
-                };
-                stored(cx, s, g, act is Calls(_), told)
-            };
+            gained(cx, s, at, told);
             if let Act::Calls(k) = act {
                 let c = cx.here.trace.calls[k];
                 if c.what is Callee::Built(builtin::Op::Raw(Raw::BytesStorage)) {
@@ -588,6 +572,7 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
         Gone(l, _) => used(cx, s, Node::Local(l), (at, line), Use::By(Who::Local(l)), told),
         Ends(l, _) => {
             used(cx, s, Node::Local(l), (at, line), Use::By(Who::Local(l)), told);
+            gained(cx, s, at, told);
             // Its glue would find what the value holds of itself where it was (clause 4).
             let own = s.of(Node::Local(l)).iter().any(|o| o.node == Node::Local(l) && !o.stale);
             if !own { return };
@@ -634,10 +619,13 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
             };
             used(cx, s, Node::Inst(i), (at, line), how, told)
         },
-        Installs(_, vs) => for i in 0..vs.count() {
-            let v = rows(&cx.here.trace.lists, vs)[i];
-            if v == NONE { continue };
-            used(cx, s, Node::Val(v), (at, line), Use::By(Who::Arg(origin::number(i))), told)
+        Installs(_, vs) => {
+            for i in 0..vs.count() {
+                let v = rows(&cx.here.trace.lists, vs)[i];
+                if v == NONE { continue };
+                used(cx, s, Node::Val(v), (at, line), Use::By(Who::Arg(origin::number(i))), told)
+            };
+            gained(cx, s, at, told)
         },
         Finishes(i) => {
             // Where a callback's abort alone comes here, that is asked of the callback.
@@ -1165,6 +1153,28 @@ fn lent_bytes(cx: &Cx, s: &Nodes, c: Called) with Checking {
     }
 }
 
+// Judges what storage gains by row `at`.
+fn gained(cx: &mut Cx, s: &Nodes, at: usize, told: &Buf<Region>) with Checking {
+    let Row { act, line, .. } = cx.here.trace.rows[at];
+    // What a closure keeps outside it is told where it is called by name (W-ClosureBorrow clause 5).
+    // One by a field of its own `self` is at fault whoever runs it.
+    let (inner, handed) = (cx.here.trace.in_body(at), cx.here.trace.in_code(at));
+    for g in &gaining(cx, s, act, line) {
+        let beyond = g.to is Node::Own | Node::Fields | Node::Answer;
+        // What it puts in the state is at fault as it is written, but for what a `resume` answered,
+        // which is its closure's (W-ClosureBorrow).
+        let field = g.to is Node::Own | Node::Fields
+            && cx.here.self_ is Self_::State(_, _)
+            && !s.reached(cx, &g.of, ERROR).iter().any(|o| o.node is Node::Answer);
+        if beyond && !(inner && field) && (inner || handed && !g.own) { continue };
+        if let (Tasks(i), true) = (g.to, inner) && is_installed(cx, i) {
+            deferred_task(cx, s, i, g, at);
+            continue
+        };
+        stored(cx, s, g, act is Calls(_), told)
+    }
+}
+
 // Judges what storage gains: what outlives the unit may not hold what does not (R-Store clauses 3, 6
 // and 14), nor a value that a tracked region releases a borrow of that region (R-RegionRef clause 3).
 // `called`: whether code called here stores it.
@@ -1257,7 +1267,9 @@ fn stored(cx: &mut Cx, s: &Nodes, g: &Gain, called: Bool, told: &Buf<Region>) wi
         let ends = match o.node {
             Local(_) | Frame => true,
             Own => true,
-            Inst(i) | State(i) => is_installed(cx, i),
+            // Whoever has the value that glue ends sees no perform of it.
+            Inst(i) | State(i) => is_installed(cx, i)
+                || g.to is Node::Fields && cx.here.self_ is Self_::Dropped(_),
             Region(r) => told.contains(&r),
             Answer => g.to != Node::Answer,
             // Who installed the handler does not see it move from one field to another's.

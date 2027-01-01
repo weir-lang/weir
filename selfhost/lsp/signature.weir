@@ -174,7 +174,7 @@ fn parameters(w: &World, n: Node, label: &[u8]) -> Buf<Parameter> with
     let is_variant = t.is(n.id, Kind::Variant);
     for c in t.nodes(n.id) {
         let is = match t.kind(c) {
-            Some(Param | Recv | OpParam) => true,
+            Some(Param | Recv | OpParam | TupleField) => true,
             Some(Ty) => is_variant,
             _ => false,
         };
@@ -234,6 +234,26 @@ impl P {
 enum E { Pair(Int, Str) }
 effect Log { fn line(m: Str, n: Int); }
 ";
+
+#[test]
+fn what_is_called_as_a_function_is_has_its_help() with Alloc, Lock, Panic {
+    assert_eq(
+        helped(b"struct M(pub Int, Str);\nfn f() { M(1, $) }").as_bytes(),
+        b"struct M(pub Int, Str) | Str",
+    );
+    let h = b"handler H(cap: usize, mut n: Int) for Log { fn line(m, n) { () } }\nfn f() { ";
+    let after = |body: &[u8]| {
+        let all: Buf<u8> = Buf::from_slice(h);
+        all.extend_from_slice(body);
+        helped(&all)
+    };
+    let own = b"handler H(cap: usize, mut n: Int) for Log | mut n: Int";
+    assert_eq(after(b"with H(1, $); }").as_bytes(), own);
+    assert_eq(after(b"with c = H(1, $").as_bytes(), own);
+    let op = b"fn line(m: Str, n: Int) | n: Int";
+    assert_eq(after(b"with c = H(1, 2); c.line(1, $) }").as_bytes(), op);
+    assert_eq(after(b"Log.line(1, $) }").as_bytes(), op)
+}
 
 // The help for `body`, asked at its `$`: the label, the active parameter in it, the doc comment.
 fn helped(body: &[u8]) -> String with Alloc, Lock, Panic {

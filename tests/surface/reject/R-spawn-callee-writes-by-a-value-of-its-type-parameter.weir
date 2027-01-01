@@ -1,0 +1,28 @@
+// surface-only R-spawn-callee-writes-by-a-value-of-its-type-parameter ❌ R-Spawn: a callee is handed an `&mut` as a type parameter's value, and lends it to a callback that writes by it (decision 17363)
+//~ ERROR R-Spawn @24
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope};
+
+struct P {
+    v: Int,
+}
+
+fn lend<T>(x: T, f: fn(&mut T)) {
+    f(&mut x)
+}
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let s = P { v: 0 };
+    let r = &mut s;
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                let y = s.v;
+                event(if y == 0 { "zero" } else { "one" })
+            });
+            yield_now();
+            lend(r, |q| { q.v = 5 })
+        }
+    };
+    s.v
+}

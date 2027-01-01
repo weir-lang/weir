@@ -1325,15 +1325,7 @@ fn stored(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) with Alloc, Pan
             if !r.u.is_storage(d) { continue };
             let t = r.u.stood(cx, d);
             if t.is_some_and(|t| !cx.borrows(t)) { continue };
-            let is_given = r.u.web.what(d) is What::Behind(_);
-            let there: Buf<Held> = Buf::new();
-            for &h in &gained {
-                // Nor is an `&mut` stored in what it is of.
-                let own = r.u.loan(h.of).is_some_and(
-                    |l| (is_given || l.excl) && l.at.base.contains(d),
-                );
-                if !own { there.push(h) }
-            };
+            let there = apart(r, &gained, d);
             lands(cx, r, &only(d), t, &there)
         }
     };
@@ -1517,11 +1509,11 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
     };
     if to.is_empty() && hidden.is_empty() { return };
     let gained: Buf<Held> = Buf::new();
+    // Whether one part of it may be stored in the mutex that another leads to (clause 18).
+    let within = stores_within(cx, c.what, i) && !(feet::parts(cx, a.ty) is Parts::None);
     for b in args, j in 0.. {
         if b.v == NONE || cx.ty(b.ty) is Ty::Fn(_) { continue };
         if j == i {
-            // One part of it may be stored in the mutex that another leads to (clause 18).
-            let within = stores_within(cx, c.what, i) && !(feet::parts(cx, a.ty) is Parts::None);
             if !within { continue };
             let brought = b.reach.clone();
             if cx.ty(b.ty) is Ty::Borrow(_, _) {
@@ -1568,11 +1560,36 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
         // The code writes by the `&mut`s that the payload holds too.
         if !cx.has_mut(t) { continue };
         for d in &r.u.behind_handed(cx, &into) {
-            if !r.u.is_storage(d) || r.u.web.what(d) is What::Behind(_) { continue };
-            let u = r.u.stood(cx, d) ?? continue;
-            if cx.borrows(u) { lands(cx, r, &only(d), Some(u), &gained) }
+            // What this unit was given leads there from the operand alone: not by what was just stored.
+            let is_given = r.u.web.what(d) is What::Behind(_);
+            if !r.u.is_storage(d) || is_given && !there.contains(d) { continue };
+            let u = r.u.stood(cx, d);
+            if u.is_some_and(|u| !cx.borrows(u)) { continue };
+            // One stand-in may be both parts of what this unit was given.
+            if within { is_within(cx, r, d) };
+            let hs = apart(r, &gained, d);
+            // Of a function that only reads there no type says so.
+            let does = if let Fn(f) = c.what {
+                cx.feet.did(f).is_none_or(|d| !d.gains.is_empty())
+            } else {
+                true
+            };
+            if does && !hs.is_empty() { is_past(cx, r, d) };
+            lands(cx, r, &only(d), u, &hs)
         }
     }
+}
+
+// Those of `gained` that code may store in `d`: no `&mut` lies in what it is of, nor a borrow of what this unit
+// was given in that.
+fn apart(r: &Run, gained: &Buf<Held>, d: Dep) -> Buf<Held> with Alloc, Panic {
+    let is_given = r.u.web.what(d) is What::Behind(_);
+    let out: Buf<Held> = Buf::new();
+    for &h in gained {
+        let own = r.u.loan(h.of).is_some_and(|l| (is_given || l.excl) && l.at.base.contains(d));
+        if !own { out.push(h) }
+    };
+    out
 }
 
 // The types of what lies in storage `d`: behind the fields of `self`, what each of them points to.
