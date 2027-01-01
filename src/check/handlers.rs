@@ -3917,6 +3917,8 @@ impl<'p> Checker<'p> {
                 "a `Group` op parameter is used only as `slot_group_close(self.s, g)`: that ends the group, and halts unless every task of it has ended",
             );
         }
+        let who = format!("clause `{}`", cl.op);
+        self.address_read(&who, (&op.ret, cl.span), &op.params, &cl.body);
         // The block `resize` lends is the caller's live allocation's (R-UnsafeScope clause 3).
         if let Some(m) = &clause.lent {
             for at in lent_misuses(&cl.body, m) {

@@ -18,6 +18,44 @@ fn layout_ty() -> Ty {
 }
 
 impl<'p> Checker<'p> {
+    /// R-Escape clause 2: `who`, whose own `body` makes a pointer of an address, which says nothing
+    /// of what lends the storage there, declares the origins of a result `ret` that holds a borrow.
+    pub(super) fn address_read(
+        &mut self,
+        who: &str,
+        (ret, at): (&Ty, Span),
+        params: &[Param],
+        body: &Block,
+    ) {
+        if ret.declared_origins().is_some() {
+            return;
+        }
+        let of_address = |e: &Expr| {
+            matches!(&e.kind, ExprKind::Call { callee, .. }
+                if Builtin::from_name(callee) == Some(Builtin::Raw(RawOp::PtrFromAddr)))
+        };
+        let Some(call) = walk::find_expr(body, of_address).map(|e| e.span) else {
+            return;
+        };
+        let mut held = Vec::new();
+        self.borrow_positions(ret, &mut held);
+        if !held.iter().any(|t| matches!(t, Ty::Borrow(..))) {
+            return;
+        }
+        let lender = (params.iter())
+            .find(|p| matches!(p.ty, Ty::Borrow(..)))
+            .map_or("", |p| p.name.as_str());
+        let msg = format!(
+            "{who} makes a pointer of an address, which names no lender, and its result holds a borrow: declare what that borrows (`-> &{{{lender}}} T`)"
+        );
+        let notes = vec![Note {
+            span: call,
+            msg: "the pointer is made here".to_string(),
+            surface: None,
+        }];
+        self.err_noted(Rule::Escape, at, msg, notes);
+    }
+
     /// `unsafe { b }`: the block, with the raw operations admitted inside it.
     pub(super) fn check_unsafe(
         &mut self,
