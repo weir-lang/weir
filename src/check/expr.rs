@@ -2585,7 +2585,7 @@ impl<'p> Checker<'p> {
                     let written = (!raw).then_some(&pt);
                     let lp = self.loan_place(ctx, flow, place);
                     let at = lp.map_or_else(Vec::new, |lp| ctx.place_spots(&lp));
-                    let by = (written, &at[..]);
+                    let by = (written, (&at[..], &BTreeSet::new()));
                     self.retire_variants_by(ctx, flow, &t, writer.as_slice(), by);
                 }
                 // `*p = v` replaces a whole referent or payload, through a borrow (`&T` is
@@ -2817,7 +2817,13 @@ impl<'p> Checker<'p> {
             if let Some((writers, written)) = shapes
                 && (l.closure.is_some() || l.kind.is_node() || self.idx.writes_variant(l.ty()))
             {
-                self.retire_variants_by(ctx, flow, &atoms, writers, (written, &[]));
+                self.retire_variants_by(
+                    ctx,
+                    flow,
+                    &atoms,
+                    writers,
+                    (written, (&[], &BTreeSet::new())),
+                );
             }
         }
         for r in ctx.held_puts(id).all {

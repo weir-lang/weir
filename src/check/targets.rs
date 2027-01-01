@@ -1131,7 +1131,12 @@ impl Ctx {
     /// where one of them lends storage `t` only behind an `&mut`, or `h` reaches a node that
     /// depends on itself (R-Escape clause 4), whose store put its own node where the loans it
     /// stored were.
-    pub(super) fn borrowed_spots(&self, flow: &Flow, h: usize, t: usize) -> Option<Vec<Spot>> {
+    pub(super) fn borrowed_spots(
+        &self,
+        flow: &Flow,
+        (h, t): (usize, usize),
+        but: &BTreeSet<usize>,
+    ) -> Option<Vec<Spot>> {
         let own = |n: &usize| flow.origins(*n).contains(n);
         let mut held: Vec<Spot> = Vec::new();
         if let Some(r) = self.nodes.elements.get(&h) {
@@ -1145,6 +1150,9 @@ impl Ctx {
                 .filter(|l| self.nodes.loans.contains_key(l))
                 .collect();
             for l in self.lent_from(&loans) {
+                if but.contains(&l) {
+                    continue;
+                }
                 let loan = &self.nodes.loans[&l];
                 if loan.behind.contains(&t) {
                     return None;
@@ -1156,6 +1164,34 @@ impl Ctx {
             }
         }
         Some(held)
+    }
+
+    /// The exclusive loans a value holding `origins` reaches: it writes past its own storage where
+    /// they lend.
+    pub(super) fn held_exclusive(&self, flow: &Flow, origins: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let excl = |l: &usize| self.nodes.loans.get(l).is_some_and(|l| l.excl);
+        flow.reach(origins).into_iter().filter(excl).collect()
+    }
+
+    /// Where exclusive loans `of` lend, what lies behind one at no known path. A call's result taken
+    /// through several of them lends below their places, and nowhere else.
+    pub(super) fn lent_spots<'a>(&self, of: impl IntoIterator<Item = &'a usize>) -> Vec<Spot> {
+        let of: BTreeSet<usize> = of.into_iter().copied().collect();
+        let mut out = Vec::new();
+        for loan in of.iter().map(|l| &self.nodes.loans[l]) {
+            let several = loan.path == [Step::Any] && loan.via.len() > 1;
+            if several && loan.behind.is_empty() && loan.via.is_subset(&of) {
+                continue;
+            }
+            out.extend(self.spots_of((&loan.base, &loan.path), loan.may.values()));
+            if !loan.behind.is_empty() {
+                out.push(Spot {
+                    base: loan.behind.clone(),
+                    path: Vec::new(),
+                });
+            }
+        }
+        out
     }
 
     /// The loans of `own` no other of them is taken through.

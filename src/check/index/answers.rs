@@ -1849,6 +1849,10 @@ impl<'p> Index<'p> {
     /// holds no cell and no handle on the way to them. A type parameter is a part of its own,
     /// since nothing borrows past a lock that one of its values holds.
     pub(in crate::check) fn freezes(&self, t: &Ty) -> bool {
+        // The parts of a type that grows in its argument have no end (W-Type clause 13).
+        if !self.expansive.is_empty() {
+            return false;
+        }
         let mut params = Vec::new();
         super::tywalk::ty_params(t, &mut params);
         let closed: Vec<&str> = params.iter().map(|p| p.as_ref()).collect();
@@ -1907,10 +1911,8 @@ impl<'p> Index<'p> {
                 }
                 Ty::Fd | Ty::Group | Ty::Mem(_) => {}
                 Ty::Borrow(Mutability::Shared, t, _) if own => {
-                    let cell = |p: &(Ty, bool)| matches!(p.0, Ty::Mutex(_) | Ty::Atomic(_));
-                    let there = self.parts_of(t, closed, false)?;
-                    if there.iter().any(cell) {
-                        work.extend(there);
+                    if !self.freezes(t) {
+                        work.extend(self.parts_of(t, closed, false)?);
                     }
                 }
                 Ty::Borrow(_, t, _) => work.push(((**t).clone(), false)),
