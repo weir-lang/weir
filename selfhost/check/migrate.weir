@@ -589,6 +589,20 @@ impl Judge {
                 }
             }
         };
+        // Glue out of view may give what the value borrows to any op of what ends it.
+        for &b in rows(&self.m.by, p.views) {
+            let By::Param(i) = b else { continue };
+            let m = self.parameter(cx, u, i) ?? continue;
+            let e = cap_at(cx, self.f.caps_of(cx, u), i) ?? continue;
+            for &k in rows(&cx.prog.effect_ids, cx.prog.effect(e.effect).includes) {
+                for o in rows(&cx.prog.ops, cx.prog.effect(k).ops) {
+                    if o.params.len == 0 { continue };
+                    for &(h, _) in rows(&self.m.holds, p.ended) {
+                        found.push((m, kept(h) ?? continue, Cause::Given(o.name)))
+                    }
+                }
+            }
+        };
         for (v, caps, fields) in &self.callees(cx, u, p) {
             for &(m, q, why) in &self.sums[*v].whys {
                 if !(why is Cause::Given(_) | Cause::Crosses) { continue };
@@ -1107,6 +1121,8 @@ impl Judge {
                 for i in 0..p.args.len { given.push((m, i)) }
             },
             Runs::Fn(_, _)
+            | Glue(_)
+            | Finally(_, _, _)
             | Runs::Op(Installed(_, _, _), _, _) => for (v, caps, _) in &self.callees(cx, u, p) {
                 for &(m, q, why) in &self.sums[*v].whys {
                     let Cause::Given(op) = why else { continue };
@@ -1118,6 +1134,10 @@ impl Judge {
             _ => return,
         };
         for &(m, i) in &given {
+            if i == FIELDS {
+                if self.lent_on(cx, u, p, m) { return };
+                continue
+            };
             let a = rows(&self.m.args, p.args).get(usize::from(i)).copied() ?? continue;
             let fixed = self.is_fixed(cx, u, m);
             // What suspends its caller moves what the unit holds there; one that does whatever its bound is
@@ -1153,6 +1173,37 @@ impl Judge {
                 return
             }
         }
+    }
+
+    // The same of what the value that ends at `p` borrows, or the fields of the handler whose clause or
+    // `finally` runs there: that hands it to the op by which `m` moves the task. Whether any is told of.
+    fn lent_on(&mut self, cx: &mut Cx, u: usize, p: Point, m: Mover) -> Bool with Checking {
+        let (of, how) = match p.runs {
+            Glue(_) => (p.ended, Route::Own),
+            Finally(h, _, of) | Runs::Op(Installed(h, _, _), _, of) => (of, Route::Fields(h)),
+            _ => return false,
+        };
+        let fixed = self.is_fixed(cx, u, m);
+        for j in 0..of.count() {
+            let (is, w) = rows(&self.m.holds, of)[j];
+            let i = if let Mover::Param(i) = m { i } else { FIELDS };
+            let stays = if let (Token(b), true) = (is, fixed) {
+                b != By::Param(i) && self.stays(cx, u, b) is Stays::Always
+            } else {
+                self.is_held(cx, u, i, is, false)
+            };
+            if !stays { continue };
+            let t = self.says(cx, u, p, Kept { by: m, is, of: w, how });
+            if fixed {
+                self.tells(cx, u, p.line, t)
+            } else {
+                let n = Need { of: i, is: What::Is(Nature::Stays) };
+                self.needs.push((u, n));
+                because(cx, u, n, Rule::Migrate, p.line, &t)
+            };
+            return true
+        };
+        false
     }
 
     // A function hands what an argument borrows to a task, which an executor that it is given here starts on
@@ -1763,6 +1814,11 @@ impl Judge {
             };
             for &(is, of) in rows(&self.m.holds, p.carried) {
                 out.push(Kept { by, is, of, how: Route::Carried(Past::Itself) })
+            };
+            // Glue out of view may hold what the value borrows.
+            if p.views.len == 0 { continue };
+            for &(is, of) in rows(&self.m.holds, p.ended) {
+                out.push(Kept { by, is, of, how: Route::Own })
             }
         };
         for &by in movers {
@@ -1977,7 +2033,8 @@ impl Judge {
                 out.push((v, Buf::from_slice(caps), Buf::from_slice(rows(&self.m.holds, of))))
             },
             Glue(a) => for (v, caps) in self.f.supplied(cx, self.f.act(a)) {
-                out.push((v, Buf::from_slice(caps), Buf::new()))
+                let held = Buf::from_slice(rows(&self.m.holds, p.ended));
+                out.push((v, Buf::from_slice(caps), held))
             },
             Finally(h, caps, of) => if let Some(v) = self.f.finally_of(h) {
                 let caps = Buf::from_slice(rows(&self.m.by, caps));
