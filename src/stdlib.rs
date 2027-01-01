@@ -47,8 +47,12 @@ pub const FILES: &[(&str, &str)] = &[
     ("codec.iface", include_str!("../std/codec.iface")),
     ("command.weir", include_str!("../std/command.weir")),
     ("command.iface", include_str!("../std/command.iface")),
+    ("compress.weir", include_str!("../std/compress.weir")),
+    ("compress.iface", include_str!("../std/compress.iface")),
     ("cstr.weir", include_str!("../std/cstr.weir")),
     ("cstr.iface", include_str!("../std/cstr.iface")),
+    ("csv.weir", include_str!("../std/csv.weir")),
+    ("csv.iface", include_str!("../std/csv.iface")),
     ("debug.weir", include_str!("../std/debug.weir")),
     ("debug.iface", include_str!("../std/debug.iface")),
     ("default.weir", include_str!("../std/default.weir")),
@@ -155,6 +159,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("task.iface", include_str!("../std/task.iface")),
     ("tempdir.weir", include_str!("../std/tempdir.weir")),
     ("tempdir.iface", include_str!("../std/tempdir.iface")),
+    ("term.weir", include_str!("../std/term.weir")),
+    ("term.iface", include_str!("../std/term.iface")),
     ("test.weir", include_str!("../std/test.weir")),
     ("test.iface", include_str!("../std/test.iface")),
     ("text.weir", include_str!("../std/text.weir")),
@@ -179,6 +185,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("width.iface", include_str!("../std/width.iface")),
     ("wire.weir", include_str!("../std/wire.weir")),
     ("wire.iface", include_str!("../std/wire.iface")),
+    ("zone.weir", include_str!("../std/zone.weir")),
+    ("zone.iface", include_str!("../std/zone.iface")),
 ];
 
 /// The path of `path` from `ROOT`, when it is under it.

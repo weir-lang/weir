@@ -1852,7 +1852,8 @@ pub struct Padded<T> {
 /// names; a program that computes them writes [`Spec::text`]. It is `x`'s text cut to its first `precision` `char`s when one is given (Rust cuts
 /// a `str` so; a type of yours is cut too, where Rust leaves the precision to its impl), with
 /// `fill` on the side the alignment leaves to make `width` `char`s, the right when none is
-/// given. No allocation: with a width, `x` is formatted twice, first only to count.
+/// given. A style of [`std::term`] counts none and is never cut, so it ends where it should. No
+/// allocation: with a width, `x` is formatted twice, first only to count.
 pub fn padded<T: Display>(
     x: &T,
     fill: char,
@@ -1880,6 +1881,13 @@ impl<T: Display> Display for Padded<T> {
         };
         put_fill(self.fill, after)
     }
+}
+
+// Whether the run `b` is a terminal's style and no text, as `std::term` puts one: `\x1b[`, numbers, `m`.
+fn is_style(b: &[u8]) -> Bool {
+    let [0x1b, b'[', codes @ .., b'm'] = b else { return false };
+    for &c in codes { if !(c is b'0'..=b'9' | b';') { return false } };
+    true
 }
 
 /// Which side of its width a [`Spec`] puts a value on: `<`, `^` and `>` in a hole.
@@ -2000,16 +2008,19 @@ impl Spec {
 handler Count(mut n: &mut usize) for Fmt {
     tail fn put(s) {
         let b = s.bytes();
+        if is_style(b) { return };
         let c = 0usize;
         for i in 0..b.len() { if !is_cont(b[i]) { c = c +% 1 } };
         *self.n +%= c
     }
 }
 
-// A sink that hands the text's first `*left` `char`s to the sink around it and drops the rest.
+// A sink that hands the text's first `*left` `char`s, and every style, to the sink around it and drops
+// the rest.
 handler Cut(mut left: &mut usize) for Fmt with Fmt {
     tail fn put(s) {
         let b = s.bytes();
+        if is_style(b) { return Fmt.put(s) };
         let left = *self.left;
         let i = 0usize;
         let c = 0usize;

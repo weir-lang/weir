@@ -1,0 +1,2271 @@
+//! Deflate (RFC 1951) and its two wrappings, zlib (RFC 1950) and gzip (RFC 1952): the compression of
+//! `.gz` and `.zip` files, PNG images, Git's objects and HTTP bodies.
+//!
+//! A [`Format`] says which of the three, `Deflate`, `Zlib` or `Gzip`, and the rest is the same for all.
+//! For bytes in memory [`compress`] and [`decompress`] are one call each, and `decompress` asks for the
+//! most it may make: a few KiB of input can ask for a GiB of output.
+//!
+//! ```weir
+//! use std::compress::{Gzip, compress, decompress};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Stdout {
+//!     let text = b"to be, or not to be, or to be, or not";
+//!     let z = compress(Gzip, text);
+//!     // 1 KiB is the most this program takes.
+//!     match decompress(Gzip, &z, 1024) {
+//!         Ok(back) => println(f"{z.len() < 60} {back}"),
+//!         Err(e) => println(&e),
+//!     }
+//! }
+//!
+//! //> true to be, or not to be, or to be, or not
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! A stream of any length goes through a [`Compressor`] or a [`Decompressor`] in buffers of a fixed
+//! size. A `Compressor` is given bytes and hands what it makes to a sink; a `Decompressor` reads a
+//! source, or is given bytes too ([`Decompressor::push`]). Source and sink are closures, as
+//! `std::io`'s are. Either serves one stream after another, and only `new` allocates.
+//!
+//! What a file of no matter what size holds, counted without holding it; the source is a file's
+//! `|b| file.read_next(b, &mut at)` or, here, bytes in memory:
+//!
+//! ```weir
+//! use std::compress::{DecompressError, Decompressor, Gzip, compress};
+//! use std::error::{ErrorKind};
+//! use std::io::{read_slice};
+//! use std::string::{println};
+//!
+//! fn lines(from: fn(&mut [u8]) -> Result<usize, ErrorKind>) -> Result<usize, DecompressError> with
+//!     Alloc,
+//! {
+//!     let (d, n) = (Decompressor::new(Gzip), 0usize);
+//!     loop {
+//!         let b = d.fill(from)?;
+//!         if b.is_empty() { return Ok(n) };
+//!         n +%= b.count(b"\n");
+//!         let taken = b.len();
+//!         d.consume(taken)
+//!     }
+//! }
+//!
+//! fn main() with Alloc, Stdout {
+//!     let (z, at) = (compress(Gzip, b"one\ntwo\nthree\n"), 0usize);
+//!     match lines(|b| read_slice(&z, &mut at, b)) {
+//!         Ok(n) => println(f"{n} lines"),
+//!         Err(e) => println(&e),
+//!     }
+//! }
+//!
+//! //> 3 lines
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! The encoder finds earlier copies through chains of hashed places, waits a byte or two for a longer
+//! copy (lazy matching), and writes each block stored, in the fixed codes or in codes of its own,
+//! whichever is shortest. The decoder refuses what zlib refuses. No input makes either panic, and
+//! nothing here is `unsafe`.
+//!
+//! Not here: a preset dictionary, the name and time a gzip header may hold (they are passed over),
+//! and formats other than these three.
+// The tables of the decoder are zlib's and libdeflate's design: one look at the next bits answers a
+// symbol, the length of its code and its extra bits, and a longer code goes on in a second table. The
+// encoder's search is zlib's, with libdeflate's hash of four bytes beside the one of three.
+// tests/std/compress_*.weir hold the cases of Go's compress/flate, gzip and zlib tests and of zlib's
+// infcover.c; both ways were compared with zlib over 30,000 damaged streams and thousands of texts of
+// megabytes.
+
+use buf::{Buf};
+use bytes::{find_byte, starts_with};
+use cmp::{DeriveEq, Eq, min};
+use debug::{Debug, DeriveDebug};
+use error::{ErrorKind, InputOutputError, Interrupted, InvalidData, TooLong, UnexpectedEof, WriteZero};
+use hash::{adler32, crc32};
+use option::{};
+use result::{};
+use slice::{};
+use string::{Display, Fmt, put_str};
+
+/// What stands around a deflate stream.
+pub enum Format: copy forget {
+    /// Nothing: a zip file's entries. No checksum tells damage.
+    Deflate,
+    /// Two bytes before it and an Adler-32 after: PNG, Git, and what HTTP calls `deflate`.
+    Zlib,
+    /// A header and a CRC-32, once or several times over: `.gz` files, HTTP's `gzip`.
+    Gzip,
+}
+
+/// Why bytes could not be decompressed.
+pub enum DecompressError: copy forget {
+    /// The source failed. The same call may be made again: it goes on where it stopped.
+    Source(ErrorKind),
+    /// The sink of [`Decompressor::push`] failed, which ends the stream; for a program that writes what
+    /// [`Decompressor::fill`] lends, its own writer: `.map_err(|e| Sink(e))`. Neither of the two is made by a
+    /// bare `?`, which would not know whose error it has.
+    Sink(ErrorKind),
+    /// The input ended inside the stream.
+    CutShort,
+    /// The input does not start as the format does.
+    NotFormat,
+    /// The stream breaks a rule of the format, which the text names.
+    Corrupt(Str),
+    /// What came out is not what went in, by the checksum or the length after it.
+    Checksum,
+    /// Something follows the stream; for `Gzip`, something that is neither another member nor
+    /// zeros.
+    Trailing,
+    /// The stream holds more than the caller's limit.
+    TooLarge,
+}
+
+impl Eq for Format = DeriveEq;
+
+impl Debug for Format = DeriveDebug;
+
+impl Eq for DecompressError = DeriveEq;
+
+impl Debug for DecompressError = DeriveDebug;
+
+impl Display for DecompressError {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Source(e) | Sink(e) => e.fmt(),
+            CutShort => put_str("the compressed data is cut short"),
+            NotFormat => put_str("the data is not in the compressed format"),
+            Corrupt(what) => {
+                put_str("the compressed data is corrupt: ");
+                put_str(what)
+            },
+            Checksum => put_str("the checksum of the compressed data does not match"),
+            Trailing => put_str("something else follows the compressed data"),
+            TooLarge => put_str("the data decompresses to more than is allowed"),
+        }
+    }
+}
+
+impl DecompressError {
+    /// The error as a source of `std::io` answers it, so that a `Decompressor` is one:
+    /// `|b| d.read(b, from).map_err(|e| e.kind())`. A source's or a sink's own error is itself, `CutShort` is
+    /// `UnexpectedEof`, `TooLarge` is `TooLong` and the others are `InvalidData`.
+    pub fn kind(self) -> ErrorKind {
+        match self {
+            Source(e) | Sink(e) => e,
+            CutShort => UnexpectedEof,
+            TooLarge => TooLong,
+            _ => InvalidData,
+        }
+    }
+}
+
+/// `src` compressed, in a new buffer, at [`Level::DEFAULT`]: `gzip`, or zlib's `deflate`. It
+/// takes a [`Compressor`] of 390 KiB for the length of the call: to compress many things, or at another
+/// level, make one and keep it.
+pub fn compress(format: Format, src: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    Compressor::new(format, Level::DEFAULT).compress(src, &mut out);
+    out
+}
+
+/// What `src`, one stream of `format` from end to end, decompresses to, in a new buffer: `gunzip`, or
+/// zlib's `inflate`. It is `TooLarge` where that is more than `max` bytes, and `Trailing` where
+/// something follows the stream. Memory grows with what comes out, not with what `src` claims. For a
+/// stream within other data, [`Decompressor::decompress`].
+pub fn decompress(format: Format, src: &[u8], max: usize) -> Result<Buf<u8>, DecompressError> with
+    Alloc,
+{
+    let out: Buf<u8> = Buf::new();
+    let taken = Decompressor::new(format).decompress(src, &mut out, max)?;
+    if taken < src.len() { Err(Trailing) } else { Ok(out) }
+}
+
+// Copies as much of `from` into the front of `to` as fits, and answers how much.
+fn copy_some(to: &mut [u8], from: &[u8]) -> usize ensures result <= to.len, result <= from.len {
+    let n = if from.len() < to.len() { from.len() } else { to.len() };
+    if n <= from.len() && n <= to.len() {
+        (&mut to[..n]).copy_from_slice(&from[..n]);
+        n
+    } else {
+        0
+    }
+}
+
+// Gives the sink `to` all of `b`, as `io::write_all` does for `Write`.
+fn send(b: &[u8], to: fn(&[u8]) -> Result<usize, ErrorKind>) -> Result<Unit, ErrorKind> {
+    let rest = b;
+    while 0 < rest.len() {
+        match to(rest) {
+            Ok(0) => return Err(WriteZero),
+            Ok(n) if n <= rest.len() => rest = &rest[n..],
+            Ok(_) => return Err(InputOutputError),
+            Err(Interrupted) => (),
+            Err(e) => return Err(e),
+        }
+    };
+    Ok(())
+}
+
+// The checksum of `format` over what `sum` is of, then `b`.
+fn checksum(format: Format, sum: u32, b: &[u8]) -> u32 {
+    match format {
+        Deflate => 0,
+        Zlib => adler32(sum, b),
+        Gzip => crc32(sum, b),
+    }
+}
+
+// The checksum of no bytes.
+fn no_bytes(format: Format) -> u32 {
+    if format == Zlib { 1 } else { 0 }
+}
+
+// How far back a match may start.
+const HISTORY: usize = 32768;
+
+// The tables of RFC 1951 3.2.5.
+
+// The extra bits of the length symbols, 257 the first.
+const LENGTH_EXTRA: [u8; 29] = length_extra();
+// The least length each stands for: it goes on where the one before ends, but for the last.
+const LENGTH_BASE: [u16; 29] = length_base();
+
+const fn length_extra() -> [u8; 29] {
+    let t = [0u8; 29];
+    for s in 8..28usize { t[s] = (s / 4).wrap::<u8>() -% 1 };
+    t
+}
+
+const fn length_base() -> [u16; 29] with Panic {
+    let t = [3u16; 29];
+    for s in 1..28usize { t[s] = t[s - 1] + (1 << LENGTH_EXTRA[s - 1]) };
+    t[28] = 258;
+    t
+}
+
+// The extra bits of the distance symbols.
+const DIST_EXTRA: [u8; 30] = dist_extra();
+// The least distance each stands for.
+const DIST_BASE: [u16; 30] = dist_base();
+
+const fn dist_extra() -> [u8; 30] {
+    let t = [0u8; 30];
+    for s in 4..30usize { t[s] = (s / 2).wrap::<u8>() -% 1 };
+    t
+}
+
+const fn dist_base() -> [u16; 30] with Panic {
+    let t = [1u16; 30];
+    for s in 1..30usize { t[s] = t[s - 1] + (1 << DIST_EXTRA[s - 1]) };
+    t
+}
+
+// Compressing.
+
+// The shortest match and the longest one.
+const SHORTEST: usize = 3;
+const LONGEST: usize = 258;
+
+// The input held: half of it is history once it slides. A place in it is a `u16`. `PAD` bytes after
+// it are read by loads that start in it and never count.
+const WINDOW: usize = 65536;
+const PAD: usize = 280;
+const HELD: usize = WINDOW + PAD;
+// The input wanted ahead before a match is looked for, unless it is the last.
+const AHEAD: usize = 3 * LONGEST + 8;
+// The farthest match, and the longest stored block. Both are in the window wherever in it the stream
+// began and it slid, so that the same bytes make the same stream.
+const FARTHEST: usize = HISTORY - AHEAD;
+
+// The matches and literals of a block, at most. A block of literals alone is still in the window
+// when it ends, so that it can be stored. The last step may pass the most by two.
+const TOKENS: usize = 31744;
+const SPACE: usize = 32768;
+// The output held, and the tokens written between two looks at the room left, 48 bits each at most.
+const OUTPUT: usize = 32768;
+const OUTPUT_ROOM: usize = OUTPUT + 8;
+const PART: usize = 1024;
+const PART_BYTES: usize = PART * 6;
+
+// The symbols of literals and lengths and of distances, those reserved included, and the one that
+// ends a block.
+const LITS: usize = 288;
+const DISTS: usize = 32;
+const BOTH: usize = LITS + DISTS;
+const END_BLOCK: usize = 256;
+
+// The symbol, less 257, of each match length less 3.
+const LENGTH_SLOT: [u8; 256] = length_slots();
+
+const fn length_slots() -> [u8; 256] with Panic {
+    let t = [0u8; 256];
+    for s in 0..29usize {
+        for len in usize::from(LENGTH_BASE[s])..=LONGEST { t[len - SHORTEST] = s.wrap::<u8>() }
+    };
+    t
+}
+
+/// How hard a [`Compressor`] looks for copies, from 1, the fastest, to 9, the smallest, the scale of
+/// zlib and gzip.
+pub struct Level: copy forget {
+    // The places of a chain looked at, and a length that ends the search.
+    depth: usize,
+    nice: usize,
+    // How many bytes later a longer match is looked for.
+    lazy: usize,
+}
+
+impl Level {
+    /// Level 1.
+    pub const FAST: Level = Level { depth: 3, nice: 16, lazy: 0 };
+
+    /// Level 6, the one to use where nobody chose.
+    pub const DEFAULT: Level = Level { depth: 32, nice: 96, lazy: 1 };
+
+    /// Level 9: twice the time of level 6 for a hundredth less.
+    pub const BEST: Level = Level { depth: 600, nice: 258, lazy: 2 };
+
+    /// Level `n`, for a number a user gave; `None` outside `1..=9`.
+    pub fn new(n: usize) -> Option<Level> {
+        Some(match n {
+            1 => Level::FAST,
+            2 => Level { depth: 6, nice: 16, lazy: 0 },
+            3 => Level { depth: 12, nice: 24, lazy: 0 },
+            4 => Level { depth: 14, nice: 32, lazy: 1 },
+            5 => Level { depth: 20, nice: 48, lazy: 1 },
+            6 => Level::DEFAULT,
+            7 => Level { depth: 96, nice: 130, lazy: 1 },
+            8 => Level { depth: 250, nice: 258, lazy: 2 },
+            9 => Level::BEST,
+            _ => return None,
+        })
+    }
+}
+
+// A token: a literal's byte, or a match, `MATCH | slot << 23 | (length - 3) << 15 | distance - 1`
+// with `slot` the distance's symbol.
+const MATCH: u32 = 1 << 31;
+
+// The symbol of a distance less 1: twice the number of its highest bit, and the bit below that.
+fn dist_slot(d: u32) -> u32 {
+    if d < 2 { return d };
+    let top = 31 -% d.leading_zeros();
+    top *% 2 +% (d >> (top -% 1 & 31) & 1)
+}
+
+// Gives each symbol of `freq` that occurs a code length of at most `limit` bits in `lens`, the
+// shortest text there is but for the limit, and at least two symbols one: some decoders refuse a
+// code of one.
+fn code_lengths(freq: &[u32], limit: usize, lens: &mut [u8]) requires 1 <= limit, limit <= 15 {
+    lens.fill(0);
+    // The symbols that occur, by how often: the count above the symbol's number.
+    let sorted = [0u64; 512];
+    let n = 0usize;
+    for &f in freq, s in 0.. {
+        if 0 < f {
+            sorted[n & 511] = u64::from(f) << 16 | s.wrap::<u64>();
+            n +%= 1
+        }
+    };
+    if n < 2 {
+        let only = (sorted[0] & 0xFFFF).wrap::<usize>();
+        let one = if n == 0 { 0 } else { only };
+        for s in [one, if one == 0 { 1 } else { 0 }] {
+            lens.set(s, 1);
+        };
+        return
+    };
+    if sorted.len() < n { return };
+    (&mut sorted[..n]).sort_unstable();
+    let count = depths(&sorted, n);
+    // Lengths past the limit are cut to it, and room for them made from shorter ones.
+    for len in limit + 1..64 {
+        count[limit & 63] +%= count[len];
+        count[len] = 0
+    };
+    let taken = 0usize;
+    for len in 1..=limit { taken +%= count[len & 63] << (limit - len & 31) };
+    while 1 << (limit & 31) < taken {
+        count[limit & 63] -%= 1;
+        let len = limit -% 1;
+        while 0 < len && count[len & 63] == 0 { len -= 1 };
+        count[len & 63] -%= 1;
+        count[len +% 1 & 63] +%= 2;
+        taken -%= 1
+    };
+    // The rarest symbols take the longest codes.
+    let len = limit;
+    for i in 0..n {
+        while 0 < len && count[len & 63] == 0 { len -= 1 };
+        lens.set((sorted[i] & 0xFFFF).wrap::<usize>(), len.wrap::<u8>());
+        count[len & 63] -%= 1
+    }
+}
+
+// How many of the `n` symbols, sorted by the counts above bit 16, a Huffman code gives each
+// length [from Moffat and Katajainen, "In-Place Calculation of Minimum-Redundancy Codes", 1995].
+fn depths(sorted: &[u64; 512], n: usize) -> [usize; 64] requires 2 <= n, n <= 512 {
+    let count = [0usize; 64];
+    // First the weights of the inner nodes in the order they are made, each then replaced by its
+    // parent's place; last their depths.
+    let a = [0u64; 512];
+    for i in 0..n { a[i] = sorted[i] >> 16 };
+    let (leaf, node) = (0usize, 0usize);
+    for next in 0..n - 1 {
+        let weight = 0u64;
+        for _ in 0..2 {
+            let l = leaf & 511;
+            let m = node & 511;
+            if leaf < n && (next <= node || sorted[l] >> 16 <= a[m]) {
+                weight +%= sorted[l] >> 16;
+                leaf +%= 1
+            } else {
+                weight +%= a[m];
+                a[m] = next.wrap::<u64>();
+                node +%= 1
+            }
+        };
+        a[next] = weight
+    };
+    a[n - 2] = 0;
+    let i = n - 2;
+    while 0 < i {
+        i -= 1;
+        a[i & 511] = a[a[i & 511].wrap::<usize>() & 511] +% 1
+    };
+    // Level by level: the places there are, less the inner nodes among them, are leaves.
+    let places = 1usize;
+    let depth = 0usize;
+    let left = n - 1;
+    while 0 < places {
+        let inner = 0usize;
+        while 0 < left && a[left - 1 & 511] == depth.wrap::<u64>() {
+            inner +%= 1;
+            left -= 1
+        };
+        count[depth & 63] = places -% inner;
+        places = inner *% 2;
+        depth +%= 1
+    };
+    count
+}
+
+// The code of each symbol from the lengths: its bits, the first lowest, and its length above
+// bit 16.
+fn make_codes(lens: &[u8], codes: &mut [u32]) {
+    let next = [0u32; 17];
+    let count = [0u32; 16];
+    for &len in lens { count[len & 15] +%= 1 };
+    count[0] = 0;
+    for len in 1..16usize { next[len + 1] = next[len] +% count[len] << 1 };
+    for &len in lens, s in 0.. {
+        let n = usize::from(len & 15);
+        let code = reversed(next[n]) >> (16 -% n.wrap::<u32>() & 31);
+        next[n] +%= 1;
+        if let Some(c) = codes.get_mut(s) {
+            *c = if n == 0 { 0 } else { code | n.wrap::<u32>() << 16 }
+        }
+    }
+}
+
+// The low 16 bits of `x` in the opposite order.
+fn reversed(x: u32) -> u32 {
+    let x = (x & 0x5555) << 1 | x >> 1 & 0x5555;
+    let x = (x & 0x3333) << 2 | x >> 2 & 0x3333;
+    let x = (x & 0x0F0F) << 4 | x >> 4 & 0x0F0F;
+    (x & 0x00FF) << 8 | x >> 8 & 0x00FF
+}
+
+// The bits of a text in symbols of these lengths.
+fn cost(freq: &[u32], lens: &[u8]) -> usize {
+    let bits = 0usize;
+    for i in 0.., &f in freq {
+        bits +%= f.wrap::<usize>() *% usize::from(lens.get(i).copied() ?? 0)
+    };
+    bits
+}
+
+const FIXED_LITS: [u8; 288] = fixed_lits();
+
+const fn fixed_lits() -> [u8; 288] {
+    let t = [8u8; 288];
+    for s in 144..256usize { t[s] = 9 };
+    for s in 256..280usize { t[s] = 7 };
+    t
+}
+
+// The extra bits of each symbol of literals and lengths.
+const LIT_EXTRA: [u8; LITS] = lit_extra();
+
+const fn lit_extra() -> [u8; LITS] {
+    let t = [0u8; LITS];
+    for s in 0..29usize { t[257 + s] = LENGTH_EXTRA[s] };
+    t
+}
+
+// What a block with codes of its own begins with: the lengths of both codes, repeated ones
+// counted, in a code whose lengths come first.
+struct Head {
+    lits: usize,
+    dists: usize,
+    // The symbols, each with its extra bits above bit 8.
+    symbols: [u16; BOTH],
+    count: usize,
+    lens: [u8; 32],
+    // How many of `lens` are written, in the order of `ORDER`.
+    sent: usize,
+    bits: usize,
+}
+
+const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+impl Head {
+    fn new(lit_lens: &[u8; LITS], dist_lens: &[u8; DISTS]) -> Head {
+        let lits = 286usize;
+        while 257 < lits && lit_lens[lits - 1] == 0 { lits -= 1 };
+        let dists = 30usize;
+        while 1 < dists && dist_lens[dists - 1] == 0 { dists -= 1 };
+        // One run: a repetition may pass from one code to the other.
+        let all = [0u8; BOTH];
+        let n = 0usize;
+        for part in [&lit_lens[..lits], &dist_lens[..dists]] {
+            for &len in part {
+                if n < all.len() { all[n] = len };
+                n +%= 1
+            }
+        };
+        let symbols = [0u16; BOTH];
+        let count = 0usize;
+        let freq = [0u32; 32];
+        let extra = 0usize;
+        let i = 0usize;
+        while i < n && i < all.len() && count < symbols.len() {
+            let len = all[i];
+            let run = 0usize;
+            for &x in &all[i..] {
+                if x != len { break };
+                run +%= 1
+            };
+            if n - i < run { run = n - i };
+            // The symbol, its extra bits and how many lengths it stands for.
+            let (symbol, value, bits, taken) = match (len, run) {
+                (0, 11..) => (18u16, min(run, 138) -% 11, 7usize, min(run, 138)),
+                (0, 3..) => (17, run -% 3, 3, run),
+                (_, 3..) if 0 < i && all[i - 1] == len => (16, min(run, 6) -% 3, 2, min(run, 6)),
+                _ => (u16::from(len), 0, 0, 1),
+            };
+            symbols[count] = symbol | value.wrap::<u16>() << 8;
+            count += 1;
+            freq[symbol & 31] +%= 1;
+            extra +%= bits;
+            i +%= taken
+        };
+        let lens = [0u8; 32];
+        code_lengths(&freq, 7, &mut lens);
+        let sent = 19usize;
+        while 4 < sent && lens[ORDER[sent - 1] & 31] == 0 { sent -= 1 };
+        let bits = 14 +% sent *% 3 +% extra +% cost(&freq, &lens);
+        Head { lits, dists, symbols, count, lens, sent, bits }
+    }
+
+    // 400 bytes at most.
+    fn write(&self, out: &mut Bits) {
+        out.put((self.lits -% 257 | self.dists -% 1 << 5 | self.sent -% 4 << 10).wrap::<u64>(), 14);
+        for &s in &ORDER, i in 0.. {
+            if i < self.sent { out.put(u64::from(self.lens[s & 31]), 3) }
+        };
+        let codes = [0u32; 32];
+        make_codes(&self.lens, &mut codes);
+        for i in 0..self.count {
+            if self.symbols.len() <= i { return };
+            let s = self.symbols[i] & 31;
+            let c = codes[s];
+            let extra = match s {
+                16 => 2,
+                17 => 3,
+                18 => 7,
+                _ => 0,
+            };
+            out.put(
+                u64::from(c & 0xFFFF) | u64::from(self.symbols[i] >> 8) << (c >> 16 & 31),
+                (c >> 16) +% extra,
+            )
+        }
+    }
+}
+
+// Bits on their way to the sink.
+struct Bits {
+    out: Box<[u8; OUTPUT_ROOM]>,
+    len: usize,
+    bits: u64,
+    held: u32,
+}
+
+impl Bits {
+    // Appends the `n` low bits of `v`, which has no others, 48 at most. The caller saw to the room.
+    fn put(&mut self, v: u64, n: u32) {
+        let len = self.len;
+        if OUTPUT < len { return };
+        self.bits |= v << (self.held & 63);
+        self.held +%= n;
+        store_le(&mut *self.out, len, self.bits);
+        self.len = len +% (self.held >> 3).wrap::<usize>();
+        self.bits >>= self.held & 56;
+        self.held &= 7
+    }
+
+    // Appends tokens in these codes, 6 bytes each at most.
+    fn put_tokens(
+        &mut self,
+        tokens: &[u32],
+        lits: &[u32; LITS],
+        lengths: &[u32; 256],
+        dists: &[u32; DISTS],
+    ) {
+        let out = &mut *self.out;
+        let (len, bits, held) = (self.len, self.bits, self.held);
+        for &t in tokens {
+            if OUTPUT < len { break };
+            if t & MATCH == 0 {
+                let c = lits[t & 255];
+                bits |= u64::from(c & 0xFFFF) << (held & 63);
+                held +%= c >> 16
+            } else {
+                let c = lengths[t >> 15 & 255];
+                bits |= u64::from(c & 0xFFFFFF) << (held & 63);
+                held +%= c >> 24;
+                let slot = t >> 23 & 31;
+                let c = dists[slot];
+                bits |= u64::from(c & 0xFFFF) << (held & 63);
+                held +%= c >> 16;
+                let extra = (slot >> 1) -| 1;
+                bits |= u64::from(t & (1 << (extra & 31)) -% 1) << (held & 63);
+                held +%= extra
+            };
+            store_le(out, len, bits);
+            len +%= (held >> 3).wrap::<usize>();
+            bits >>= held & 56;
+            held &= 7
+        };
+        self.len = len;
+        self.bits = bits;
+        self.held = held
+    }
+
+    // Goes on at a whole byte.
+    fn align(&mut self) {
+        if self.held != 0 { self.put(0, 8 -% self.held) }
+    }
+
+    // Sees to it that `n` bytes can be put.
+    fn room(
+        &mut self,
+        n: usize,
+        to: fn(&[u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Unit, ErrorKind> {
+        if n <= OUTPUT -| self.len { Ok(()) } else { self.flush(to) }
+    }
+
+    fn flush(&mut self, to: fn(&[u8]) -> Result<usize, ErrorKind>) -> Result<Unit, ErrorKind> {
+        let len = self.len;
+        self.len = 0;
+        if len <= OUTPUT { send(&(*self.out)[..len], to) } else { Ok(()) }
+    }
+}
+
+// Where matches are looked for: the last place of each hash of three bytes and of four, and the
+// place before each with the same hash of four. A place is never 0, so that
+// 0 is before every stream: none.
+struct Chains {
+    three: [u16; THREES],
+    four: [u16; FOURS],
+    before: [u16; HISTORY],
+}
+
+const THREES: usize = 1 << 14;
+const FOURS: usize = 1 << 15;
+
+// A match found: `len` of 0 where there is none.
+struct Found: copy {
+    len: usize,
+    back: usize,
+}
+
+/// Compresses to streams of one format, one after another, in 390 KiB whatever their length.
+///
+/// What it is given it holds back, up to 64 KiB of it and more of what it made, until there is
+/// enough for a block: [`Compressor::flush`] sends all of it on, for a reader who waits, and
+/// [`Compressor::finish`] ends the stream. One without `finish` is `CutShort` to every reader.
+///
+/// The stream depends on the bytes, the level and the flushes, and on nothing else: not on how the
+/// bytes were cut into writes, nor on the streams before it.
+///
+/// An error of the sink ends the stream, since how much of a block it took is not known: the rest is
+/// for [`Compressor::reset`].
+///
+/// ```weir
+/// use std::compress::{Compressor, Gzip, Level, decompress};
+/// use std::buf::{Buf};
+/// use std::string::{String, println};
+///
+/// fn main() with Alloc, Panic, Stdout {
+///     let (c, z) = (Compressor::new(Gzip, Level::FAST), Buf::new());
+///     // On a file, `|b| file.write_all(b).map(|_| b.len())`; on a connection, `|b| conn.send(b)`.
+///     let to = |b: &[u8]| {
+///         z.extend_from_slice(b);
+///         Ok(b.len())
+///     };
+///     for n in 1..=100 { c.write_all(String::from_fmt(f"line {n}\n").as_bytes(), to).expect("kept") };
+///     c.finish(to).expect("kept");
+///     let text = decompress(Gzip, &z, 1 << 20).expect("what was written");
+///     println(f"{text.len()} bytes in {z.len()}")
+/// }
+///
+/// //> 792 bytes in 203
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct Compressor {
+    format: Format,
+    level: Level,
+    window: Box<[u8; HELD]>,
+    // The places of `window` where this stream starts, 1 the least, up to which tokens are made, and
+    // up to which there is input. The chains have places before the first: another stream's.
+    since: usize,
+    at: usize,
+    end: usize,
+    chains: Box<Chains>,
+    tokens: Box<[u32; SPACE]>,
+    count: usize,
+    // How often each symbol stands in `tokens`, and how many bytes the tokens are.
+    lits: [u32; LITS],
+    dists: [u32; DISTS],
+    bytes: usize,
+    out: Bits,
+    // Whether the header is written, and the checksum and the length of what came after it.
+    begun: Bool,
+    sum: u32,
+    size: u32,
+}
+
+impl Compressor {
+    /// A compressor at the start of a stream.
+    pub fn new(format: Format, level: Level) -> Compressor with Alloc {
+        Compressor {
+            format,
+            level,
+            window: Box::new([0; HELD]),
+            since: 1,
+            at: 1,
+            end: 1,
+            chains: Box::new(Chains { three: [0; THREES], four: [0; FOURS], before: [0; HISTORY] }),
+            tokens: Box::new([0; SPACE]),
+            count: 0,
+            lits: [0; LITS],
+            dists: [0; DISTS],
+            bytes: 0,
+            out: Bits { out: Box::new([0; OUTPUT_ROOM]), len: 0, bits: 0, held: 0 },
+            begun: false,
+            sum: no_bytes(format),
+            size: 0,
+        }
+    }
+
+    /// Compresses `data`, all of it, and gives the sink the blocks that are full.
+    pub fn write_all(
+        &mut self,
+        data: &[u8],
+        to: fn(&[u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Unit, ErrorKind> {
+        self.begin();
+        self.sum = checksum(self.format, self.sum, data);
+        self.size +%= data.len().wrap::<u32>();
+        let rest = data;
+        while 0 < rest.len() {
+            if WINDOW <= self.end {
+                self.tokens(AHEAD, to)?;
+                self.slide()
+            };
+            let end = self.end;
+            if WINDOW < end { return Err(InputOutputError) };
+            let n = copy_some(&mut (*self.window)[end..WINDOW], rest);
+            self.end = end +% n;
+            rest = &rest[n..]
+        };
+        Ok(())
+    }
+
+    /// Gives the sink all that was written, so that a reader who has it can decompress every byte of
+    /// it (zlib's `Z_SYNC_FLUSH`): five bytes at least each time, and what follows it starts a new
+    /// block, so a flush after every line costs much of what compressing gains.
+    pub fn flush(&mut self, to: fn(&[u8]) -> Result<usize, ErrorKind>) -> Result<Unit, ErrorKind> {
+        self.begin();
+        // The last places are entered by bytes that are not written yet.
+        let end = self.end;
+        if end <= WINDOW { store_le(&mut *self.window, end, 0u32) };
+        self.tokens(0, to)?;
+        if 0 < self.bytes { self.block(false, to)? };
+        // An empty stored block, whose end is a whole byte.
+        self.out.room(PART, to)?;
+        self.out.put(0, 3);
+        self.out.align();
+        self.out.put(0xFFFF0000, 32);
+        self.out.flush(to)
+    }
+
+    /// Writes what is left and the stream's end. What is written next starts another stream.
+    pub fn finish(&mut self, to: fn(&[u8]) -> Result<usize, ErrorKind>) -> Result<Unit, ErrorKind> {
+        self.begin();
+        self.tokens(0, to)?;
+        self.block(true, to)?;
+        self.out.align();
+        self.out.room(8, to)?;
+        match self.format {
+            Deflate => (),
+            Zlib => self.out.put(u64::from(self.sum.swap_bytes()), 32),
+            Gzip => {
+                self.out.put(u64::from(self.sum), 32);
+                self.out.put(u64::from(self.size), 32)
+            },
+        };
+        self.out.flush(to)?;
+        self.reset();
+        Ok(())
+    }
+
+    /// Gives up what was written since the last [`Compressor::finish`]: the start of another stream.
+    pub fn reset(&mut self) {
+        self.since = self.end;
+        self.at = self.end;
+        self.no_tokens();
+        self.out.len = 0;
+        self.out.bits = 0;
+        self.out.held = 0;
+        self.begun = false;
+        self.sum = no_bytes(self.format);
+        self.size = 0
+    }
+
+    /// Appends to `out` the stream of `src`, whole: `write_all` and `finish` into a buffer, for a
+    /// program that compresses many small things.
+    pub fn compress<r>(&mut self, src: &[u8], out: &mut Buf<u8> in r) with Alloc in r {
+        self.reset();
+        let to = |b: &[u8]| {
+            out.extend_from_slice(b);
+            Ok(b.len())
+        };
+        // A buffer takes all it is given.
+        let _ = self.write_all(src, to).and_then(|_| self.finish(to));
+    }
+
+    fn begin(&mut self) {
+        if self.begun { return };
+        self.begun = true;
+        match self.format {
+            Deflate => (),
+            // A window of 32 KiB and the default level, the two bytes a multiple of 31.
+            Zlib => self.out.put(0x9C78, 16),
+            // No name, no time and no system, so that the same bytes make the same file.
+            Gzip => {
+                self.out.put(0x00088B1F, 32);
+                self.out.put(0xFF0000000000, 48)
+            },
+        }
+    }
+
+    fn no_tokens(&mut self) {
+        self.lits = [0; LITS];
+        self.dists = [0; DISTS];
+        self.count = 0;
+        self.bytes = 0
+    }
+
+    // Makes tokens until no more than `ahead` bytes of input are left, and writes each block that
+    // is full.
+    fn tokens(
+        &mut self,
+        ahead: usize,
+        to: fn(&[u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Unit, ErrorKind> {
+        while with Widest { self.tokenize(ahead) } { self.block(false, to)? };
+        Ok(())
+    }
+
+    // Moves the last half of the window to its front.
+    fn slide(&mut self) {
+        if self.at < HISTORY { return };
+        let window = &mut *self.window;
+        let k = 0usize;
+        while k <= HISTORY - 32 {
+            store_le(window, k, load_le::<Simd<u8, 32>>(window, HISTORY + k));
+            k += 32
+        };
+        self.at -%= HISTORY;
+        self.end -%= HISTORY;
+        self.since = if HISTORY < self.since { self.since - HISTORY } else { 1 };
+        let c = &mut *self.chains;
+        forget_half(&mut c.three);
+        forget_half(&mut c.four);
+        forget_half(&mut c.before)
+    }
+
+    // Writes the tokens as a block: stored, in the fixed codes or in codes of its own, whichever is
+    // shortest.
+    fn block(
+        &mut self,
+        last: Bool,
+        to: fn(&[u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Unit, ErrorKind> {
+        self.lits[END_BLOCK] = 1;
+        let lit_lens = [0u8; LITS];
+        let dist_lens = [0u8; DISTS];
+        code_lengths(&self.lits, 15, &mut lit_lens);
+        code_lengths(&self.dists, 15, &mut dist_lens);
+        let head = Head::new(&lit_lens, &dist_lens);
+        // The extra bits of lengths and distances are the same in every code.
+        let own = head.bits +% cost(&self.lits, &lit_lens) +% cost(&self.dists, &dist_lens);
+        let fixed = cost(&self.lits, &FIXED_LITS) +% cost(&self.dists, &[5; DISTS]);
+        let extra = cost(&self.lits, &LIT_EXTRA) +% cost(&self.dists, &DIST_EXTRA);
+        let coded = if own < fixed { own } else { fixed } +% extra;
+        self.out.room(PART, to)?;
+        let last = if last { 1u64 } else { 0 };
+        let (at, bytes) = (self.at, self.bytes);
+        if bytes <= at && bytes <= FARTHEST && 40 +% bytes *% 8 < coded && at <= WINDOW {
+            self.out.put(last, 3);
+            self.out.align();
+            self.out.put(bytes.wrap::<u64>() | (bytes ^ 65535).wrap::<u64>() << 16, 32);
+            self.out.flush(to)?;
+            send(&(*self.window)[at - bytes..at], to)?
+        } else {
+            if own < fixed {
+                self.out.put(last | 2 << 1, 3);
+                head.write(&mut self.out)
+            } else {
+                self.out.put(last | 1 << 1, 3);
+                lit_lens = FIXED_LITS;
+                dist_lens = [5; DISTS]
+            };
+            self.write_tokens(&lit_lens, &dist_lens, to)?
+        };
+        self.no_tokens();
+        Ok(())
+    }
+
+    // Writes the tokens and the block's end in the codes of these lengths.
+    fn write_tokens(
+        &mut self,
+        lit_lens: &[u8; LITS],
+        dist_lens: &[u8; DISTS],
+        to: fn(&[u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Unit, ErrorKind> {
+        let lits = [0u32; LITS];
+        let dists = [0u32; DISTS];
+        make_codes(lit_lens, &mut lits);
+        make_codes(dist_lens, &mut dists);
+        // The code of each match length with its extra bits, and how many they are above bit 24.
+        let lengths = [0u32; 256];
+        for len in 0..256usize {
+            let slot = usize::from(LENGTH_SLOT[len]) & 31;
+            if 29 <= slot { continue };
+            let c = lits[257 + slot];
+            let n = c >> 16;
+            let extra = len.wrap::<u32>() +% 3 -% u32::from(LENGTH_BASE[slot]);
+            lengths[len] = c & 0xFFFF | extra << (n & 31) | n +% u32::from(LENGTH_EXTRA[slot]) << 24
+        };
+        let count = self.count;
+        if count <= SPACE {
+            for part in (&(*self.tokens)[..count]).chunks(PART) {
+                self.out.room(PART_BYTES, to)?;
+                self.out.put_tokens(part, &lits, &lengths, &dists)
+            }
+        };
+        self.out.room(8, to)?;
+        self.out.put(u64::from(lits[END_BLOCK] & 0xFFFF), lits[END_BLOCK] >> 16);
+        Ok(())
+    }
+
+    // Makes tokens of the input until `ahead` bytes of it or fewer are left, `false`, or the block
+    // is full.
+    fn tokenize(&mut self, ahead: usize) -> Bool with Isa {
+        let Level { depth, nice, lazy } = self.level;
+        let window = &*self.window;
+        let c = &mut *self.chains;
+        let t = &mut *self.tokens;
+        let lits = &mut self.lits;
+        let dists = &mut self.dists;
+        let (since, at, end) = (self.since, self.at, self.end);
+        let (first, count) = (at, self.count);
+        let full = loop {
+            if TOKENS <= count { break true };
+            if end <= at || end - at <= ahead || WINDOW <= at { break false };
+            let found = search(window, c, since, at, end, 0, depth, nice);
+            // The first place that is in no chain yet.
+            let unseen = at + 1;
+            // Each turn finds a longer match one byte later, or two, or ends.
+            while 0 < lazy
+                && 0 < found.len
+                && found.len < nice
+                && at < WINDOW - 2
+                && count < TOKENS
+            {
+                let next = search(window, c, since, at + 1, end, found.len -% 1, depth / 2, nice);
+                unseen = at + 2;
+                if better(next, found, 2) {
+                    put_literal(window[at], t, count, lits);
+                    count += 1;
+                    at += 1;
+                    found = next;
+                    continue
+                };
+                if lazy < 2 { break };
+                let next = search(window, c, since, at + 2, end, found.len -% 1, depth / 4, nice);
+                unseen = at + 3;
+                if better(next, found, 6) {
+                    put_literal(window[at], t, count, lits);
+                    put_literal(window[at + 1], t, count + 1, lits);
+                    count += 2;
+                    at += 2;
+                    found = next;
+                    continue
+                };
+                break
+            };
+            if found.len == 0 {
+                put_literal(window[at], t, count, lits);
+                at += 1
+            } else {
+                put_match(found, t, count, lits, dists);
+                let stop = at +% found.len;
+                while unseen < stop && unseen < WINDOW {
+                    enter(window, c, unseen);
+                    unseen += 1
+                };
+                at = stop
+            };
+            count += 1
+        };
+        self.bytes +%= at -% first;
+        self.at = at;
+        self.count = count;
+        full
+    }
+}
+
+fn put_literal(b: u8, t: &mut [u32; SPACE], count: usize, lits: &mut [u32; LITS]) {
+    t[count & SPACE - 1] = u32::from(b);
+    lits[b] +%= 1
+}
+
+fn put_match(
+    m: Found,
+    t: &mut [u32; SPACE],
+    count: usize,
+    lits: &mut [u32; LITS],
+    dists: &mut [u32; DISTS],
+) {
+    let d = m.back.wrap::<u32>() -% 1;
+    let slot = dist_slot(d);
+    let len = (m.len -% SHORTEST).wrap::<u32>() & 255;
+    t[count & SPACE - 1] = MATCH | slot << 23 | len << 15 | d;
+    let symbol = usize::from(LENGTH_SLOT[len]) +% 257;
+    if symbol < LITS { lits[symbol] +%= 1 };
+    dists[slot & 31] +%= 1
+}
+
+// Whether `next`, some bytes later, is worth more than `now` and the literals before it: a byte of
+// length counts four times a halving of the distance.
+fn better(next: Found, now: Found, by: Int) -> Bool {
+    if next.len == 0 || next.len < now.len { return false };
+    let near = now.back.leading_zeros().wrap::<Int>() -% next.back.leading_zeros().wrap::<Int>();
+    by < (next.len -% now.len).wrap::<Int>() *% 4 -% near
+}
+
+// Puts the place `at` in its chains, and answers the last place with the same three bytes and the
+// last with the same four.
+fn enter(window: &[u8; HELD], c: &mut Chains, at: usize) -> (u16, u16) requires at < WINDOW {
+    let x = load_le::<u32>(window, at);
+    let place = at.wrap::<u16>();
+    let h = hash3(x);
+    let three = c.three[h];
+    c.three[h] = place;
+    let h = hash4(x);
+    let four = c.four[h];
+    c.four[h] = place;
+    c.before[at & HISTORY - 1] = four;
+    (three, four)
+}
+
+// Puts `at` in its chains and answers the longest match there of more than `least` bytes, before
+// `end`, among `depth` places from `since` on.
+fn search(
+    window: &[u8; HELD],
+    c: &mut Chains,
+    since: usize,
+    at: usize,
+    end: usize,
+    least: usize,
+    depth: usize,
+    nice: usize,
+) -> Found requires at < WINDOW {
+    let (three, four) = enter(window, c, at);
+    let room = if end -| at < LONGEST { end -| at } else { LONGEST };
+    longest(window, &c.before, since, at, three, four, least, depth, nice, room)
+}
+
+// The hash of the low three bytes of `x`, and of all four.
+fn hash3(x: u32) -> usize ensures result < THREES {
+    ((x << 8) *% 0x9E3779B1 >> 18).wrap::<usize>() & THREES - 1
+}
+
+fn hash4(x: u32) -> usize ensures result < FOURS {
+    (x *% 0x9E3779B1 >> 17).wrap::<usize>() & FOURS - 1
+}
+
+// The longest match of the bytes at `at` that is longer than `least`, among the place `three` and
+// `depth` places of the chain from `four` on, none before `since`; `room` bytes may be matched.
+fn longest(
+    window: &[u8; HELD],
+    before: &[u16; HISTORY],
+    since: usize,
+    at: usize,
+    three: u16,
+    four: u16,
+    least: usize,
+    depth: usize,
+    nice: usize,
+    room: usize,
+) -> Found requires at <= WINDOW {
+    let best = Found { len: 0, back: 0 };
+    let len = least;
+    let want = load_le::<u32>(window, at);
+    if len < 3 && since <= usize::from(three) && at -% usize::from(three) <= 4096 && 3 <= room {
+        if (load_le::<u32>(window, usize::from(three)) ^ want) << 8 == 0 {
+            len = 3;
+            best = Found { len, back: at -% usize::from(three) }
+        }
+    };
+    if len < 3 { len = 3 };
+    if room <= len { return best };
+    let place = four;
+    let left = depth;
+    while 0 < left {
+        let p = usize::from(place);
+        if p < since || at <= p || FARTHEST < at -% p { break };
+        // The bytes a longer match ends with, and those it starts with.
+        if LONGEST <= len { break };
+        if load_le::<u32>(window, p + len - 3) == load_le::<u32>(window, at + len - 3)
+            && load_le::<u32>(window, p) == want
+        {
+            let n = same(window, p, at, room);
+            if len < n {
+                len = n;
+                best = Found { len, back: at - p };
+                if nice <= n || room <= n { break }
+            }
+        };
+        place = before[p & HISTORY - 1];
+        left -= 1
+    };
+    best
+}
+
+// How many bytes from `a` and from `b` on are the same, `room` at most.
+fn same(
+    window: &[u8; HELD],
+    a: usize,
+    b: usize,
+    room: usize,
+) -> usize requires a <= WINDOW, b <= WINDOW {
+    let n = 4usize;
+    while n < room && n <= LONGEST {
+        let x = load_le::<u64>(window, a + n) ^ load_le::<u64>(window, b + n);
+        if x != 0 {
+            n +%= (x.trailing_zeros() >> 3).wrap::<usize>();
+            break
+        };
+        n += 8
+    };
+    if n < room { n } else { room }
+}
+
+fn forget_half(places: &mut [u16]) {
+    for x in places { *x -|= HISTORY.wrap::<u16>() }
+}
+
+// Decompressing.
+
+// The input held, the bytes decoded before they are handed on, and what one step of the loop may
+// write past the last place it starts at.
+const INPUT: usize = 32768;
+const FRESH: usize = 65536;
+const SLACK: usize = BEFORE + LONGEST + STEP;
+// The literals a round takes before a match, and the bytes a match is copied by: its last step may
+// write past its end.
+const BEFORE: usize = 2;
+const STEP: usize = 16;
+const DECODED: usize = HISTORY + FRESH + SLACK;
+
+// Bits a table is indexed by before a second look, and the tables' sizes, powers of two at least
+// what the longest codes need (zlib's `enough 288 11 15` and `enough 32 8 15`: 2342 and 402).
+const LIT_BITS: usize = 11;
+const LIT_SIZE: usize = 4096;
+const DIST_BITS: usize = 8;
+const DIST_SIZE: usize = 512;
+
+// An entry of a table, a `u32`:
+//   bits 0..6    what to take from the input: the code's length, its extra bits included
+//   bits 8..12   the code's length alone; in a `LINK`, how many bits index the second table
+//   bit 13       `LINK`: bits 16.. are where a second table starts
+//   bit 14       `STOP`: a `LINK`, the end of a block or a code that is not there
+//   bit 15       `LITERAL`
+//   bits 16..    the literal, or the least length or distance of the code
+const LINK: u32 = 1 << 13;
+const STOP: u32 = 1 << 14;
+const LITERAL: u32 = 1 << 15;
+const NONE: u32 = STOP;
+const END: u32 = STOP | 1 << 16;
+
+// What symbol `s` decodes to, all of its entry but the code's length.
+const LIT_ENTRIES: [u32; 288] = lit_entries();
+const DIST_ENTRIES: [u32; 32] = dist_entries();
+const LENS_ENTRIES: [u32; 19] = lens_entries();
+
+const fn lit_entries() -> [u32; 288] {
+    let t = [NONE; 288];
+    for s in 0..256usize { t[s] = s.wrap::<u32>() << 16 | LITERAL };
+    t[256] = END;
+    for s in 0..29usize {
+        t[257 + s] = u32::from(LENGTH_BASE[s]) << 16 | u32::from(LENGTH_EXTRA[s])
+    };
+    t
+}
+
+const fn dist_entries() -> [u32; 32] {
+    let t = [NONE; 32];
+    for s in 0..30usize { t[s] = u32::from(DIST_BASE[s]) << 16 | u32::from(DIST_EXTRA[s]) };
+    t
+}
+
+const fn lens_entries() -> [u32; 19] {
+    let t = [NONE; 19];
+    for s in 0..19usize { t[s] = s.wrap::<u32>() << 16 };
+    t
+}
+
+// Fills `table` for the code whose symbol `s` has `lens[s]` bits, 0 for none, and decodes to
+// `entries[s]`: the next `bits` bits of the input index it, and where a code is longer the entry
+// there is a `LINK` to a second table, after the first. `false` where the lengths make no prefix
+// code. As in zlib, a code that leaves some bits without a symbol is refused, but for one of a
+// single symbol of one bit and one of none.
+fn build(table: &mut [u32], bits: usize, lens: &[u8], entries: &[u32]) -> Bool {
+    let count = [0usize; 16];
+    for &len in lens { count[len & 15] +%= 1 };
+    count[0] = 0;
+    // The codes of the present length that are left, and where each length's symbols start below.
+    let left = 1usize;
+    let longest = 0usize;
+    let start = [0usize; 17];
+    for len in 1..16usize {
+        left <<= 1;
+        let n = count[len];
+        if left < n { return false };
+        left -= n;
+        start[len + 1] = start[len] +% n;
+        if 0 < n { longest = len }
+    };
+    if 0 < left && 1 < longest { return false };
+    // The symbols by length, then by number: the order of their codes.
+    let sorted = [0u16; 512];
+    let used = 0usize;
+    for &len in lens, s in 0.. {
+        if len == 0 { continue };
+        sorted[start[len & 15] & 511] = s.wrap::<u16>();
+        start[len & 15] +%= 1;
+        used +%= 1
+    };
+    let size = 1usize << (bits & 15);
+    if table.len() == 0 { return false };
+    // The table as it is for codes of so many bits, then for one bit more: twice the same.
+    let filled = 1usize;
+    table[0] = NONE;
+    let free = size;
+    // The code, its first bit lowest as the input has it, and the second table being filled: the
+    // first `bits` bits of its codes, where it starts and how many bits index it.
+    let code = 0usize;
+    let (prefix, second, more) = (usize::MAX, 0usize, 0usize);
+    let order = if used <= sorted.len() { &sorted[..used] } else { &[] };
+    for &s in order {
+        let s = usize::from(s);
+        let len = usize::from(lens.get(s).copied() ?? 0) & 15;
+        while filled < size && filled >> (len & 15) == 0 { filled = doubled(table, filled) };
+        let entry = (entries.get(s).copied() ?? NONE) +% len.wrap::<u32>() | len.wrap::<u32>() << 8;
+        if len <= bits {
+            if let Some(e) = table.get_mut(code) { *e = entry }
+        } else {
+            if code & size -% 1 != prefix {
+                prefix = code & size -% 1;
+                // As many bits as the codes that start so need.
+                more = len - bits;
+                let room = 1usize << (more & 15);
+                while bits +% more < longest && count[bits +% more & 15] < room {
+                    room = room -% count[bits +% more & 15] << 1;
+                    more +%= 1
+                };
+                second = free;
+                free +%= 1 << (more & 15);
+                if table.len() < free { return false };
+                let link = STOP | LINK | second.wrap::<u32>() << 16 | more.wrap::<u32>() << 8;
+                if let Some(e) = table.get_mut(prefix) { *e = link }
+            };
+            spread(table, second, code >> (bits & 15), len - bits, 1 << (more & 15), entry)
+        };
+        count[len] -%= 1;
+        // One added to a number whose lowest bit is its last.
+        let bit = 1usize << len >> 1;
+        while code & bit != 0 {
+            code ^= bit;
+            bit >>= 1
+        };
+        code |= bit
+    };
+    while filled < size { filled = doubled(table, filled) };
+    true
+}
+
+// Copies the first `n` entries behind themselves, and answers how many there are then.
+fn doubled(table: &mut [u32], n: usize) -> usize {
+    let (from, to) = (0usize, n);
+    let len = table.len();
+    if 8 <= n && 8 <= len {
+        while from < n && from <= len - 8 && to <= len - 8 {
+            let v = Simd::<u32, 8>::load(table, from);
+            Simd::store(table, to, v);
+            from += 8;
+            to += 8
+        }
+    } else {
+        while from < n && from < len && to < len {
+            table[to] = table[from];
+            from += 1;
+            to += 1
+        }
+    };
+    n *% 2
+}
+
+// Writes `entry` for every index of the `size` from `base` on whose low `len` bits are `code`.
+fn spread(table: &mut [u32], base: usize, code: usize, len: usize, size: usize, entry: u32) {
+    let i = code;
+    while i < size {
+        if let Some(e) = table.get_mut(base +% i) { *e = entry };
+        i +%= 1 << (len & 15)
+    }
+}
+
+// The low `n` bits of `x`.
+fn low(x: u64, n: u32) -> u64 {
+    x & (1 << (n & 63)) -% 1
+}
+
+// What a corrupt stream has wrong.
+const LENGTHS: Str = "the lengths of a block's codes make none";
+const SYMBOL: Str = "a code that stands for nothing";
+const TOO_FAR: Str = "a copy from before the first byte";
+
+// Why the loop over symbols stopped.
+enum Pause: copy {
+    // The input held has no whole symbol, or, in the fast loop, fewer than eight bytes.
+    Input,
+    // The window has no room for another match.
+    Room,
+    // The block ended.
+    End,
+    // The bytes are no stream.
+    Bad(Str),
+}
+
+// Where a stream is.
+enum At: copy {
+    // Before the stream's own header.
+    Start,
+    // In a gzip header, with the fields its flags still name, and in the first with so many bytes left.
+    Extra(u8, usize),
+    Fields(u8),
+    // Before a block's header.
+    Header,
+    // In a stored block, with so many bytes left.
+    Stored(usize),
+    // In a block of codes.
+    Codes,
+    // Before the checksum.
+    Trailer,
+    // In the zeros after the last member.
+    Zeros,
+    Finish,
+    // In a stream that is none.
+    Broken(DecompressError),
+}
+
+// What a step came to.
+enum Step: copy {
+    On,
+    // It can do no more without more input.
+    More,
+    Over,
+}
+
+struct Tables {
+    lit: [u32; LIT_SIZE],
+    dist: [u32; DIST_SIZE],
+}
+
+// A gzip header's flags, but for the one that says it is text.
+const HAS_CRC: u8 = 2;
+const HAS_EXTRA: u8 = 4;
+const HAS_NAME: u8 = 8;
+const HAS_COMMENT: u8 = 16;
+
+/// Decompresses streams of one format, one after another, in 150 KiB whatever their length.
+///
+/// It is read as a `std::io::ReadBuffer` is: [`Decompressor::fill`] lends the next bytes and
+/// [`Decompressor::consume`] takes them, or [`Decompressor::read`] copies them. It asks the source
+/// for more only when it can lend nothing without it, so what a [`Compressor::flush`] sent arrives
+/// before the source is waited for. It reads ahead: where something follows the stream in the same
+/// source, [`Decompressor::push`] says how much of the input the stream took.
+///
+/// Bytes are lent before the checksum after them is seen, as in every streaming decoder. Until the
+/// end is answered they are what the stream says, not what was compressed.
+///
+/// After an error other than the source's own it answers the same error until
+/// [`Decompressor::reset`]. A gzip stream may have several members, and ends where the source does:
+/// one that is open longer, a connection, has to be bounded by the caller.
+pub struct Decompressor {
+    format: Format,
+    input: Box<[u8; INPUT]>,
+    // The bytes of `input` that are taken, and those there are.
+    at: usize,
+    end: usize,
+    // No more input comes.
+    ended: Bool,
+    // The bits taken from `input` and not used, the next one lowest. Those past the first `held`
+    // are what the input has there, or 0.
+    bits: u64,
+    held: usize,
+    window: Box<[u8; DECODED]>,
+    // The bytes of `window` that were consumed, and those that are decoded.
+    given: usize,
+    made: usize,
+    tables: Box<Tables>,
+    // The tables are those of the format's fixed codes.
+    fixed: Bool,
+    state: At,
+    // This block is the last one.
+    last: Bool,
+    // The gzip members read, and the checksum and the length of what this one, or of its header,
+    // came to.
+    members: usize,
+    sum: u32,
+    size: u32,
+}
+
+impl Decompressor {
+    /// A decompressor at the start of a stream.
+    pub fn new(format: Format) -> Decompressor with Alloc {
+        Decompressor {
+            format,
+            input: Box::new([0; INPUT]),
+            at: 0,
+            end: 0,
+            ended: false,
+            bits: 0,
+            held: 0,
+            window: Box::new([0; DECODED]),
+            given: 0,
+            made: 0,
+            tables: Box::new(Tables { lit: [NONE; LIT_SIZE], dist: [NONE; DIST_SIZE] }),
+            fixed: false,
+            state: Start,
+            last: false,
+            members: 0,
+            sum: 0,
+            size: 0,
+        }
+    }
+
+    /// Gives up whatever was read: the start of another stream, from another source.
+    pub fn reset(&mut self) {
+        self.at = 0;
+        self.end = 0;
+        self.ended = false;
+        self.bits = 0;
+        self.held = 0;
+        self.given = 0;
+        self.made = 0;
+        self.state = Start;
+        self.members = 0
+    }
+
+    /// The next decompressed bytes, read from the source as they are needed: empty at the end of the
+    /// stream alone, where its checksum was right: what came before that may be damaged. Nothing is
+    /// taken until [`Decompressor::consume`].
+    ///
+    /// The source is read ahead, and past the end of a `Deflate` or `Zlib` stream nothing is looked at:
+    /// that something follows is not told, and a part of it may be read. Where it matters, end the
+    /// source where the stream shall end, or use [`Decompressor::push`] or [`decompress`]. A `Gzip` file
+    /// is read to the end of the source, and `Trailing` tells.
+    ///
+    /// A file unpacked into another, and whose fault it was where it was not:
+    ///
+    /// ```weir
+    /// use std::compress::{DecompressError, Decompressor, Gzip, Sink, Source, compress};
+    /// use std::fs::{Dir, Fs};
+    /// use std::memfs::{MemFs, root};
+    /// use std::string::{println};
+    ///
+    /// fn gunzip(dir: &Dir, from: &[u8], to: &[u8]) -> Result<Unit, DecompressError> with Alloc, Fs {
+    ///     let (f, at) = (dir.open(from).map_err(|e| Source(e))?, 0usize);
+    ///     let w = dir.create(to).map_err(|e| Sink(e))?;
+    ///     let d = Decompressor::new(Gzip);
+    ///     loop {
+    ///         let b = d.fill(|b| f.read_next(b, &mut at))?;
+    ///         if b.is_empty() { break };
+    ///         w.write_all(b).map_err(|e| Sink(e))?;
+    ///         let n = b.len();
+    ///         d.consume(n)
+    ///     };
+    ///     w.close().map_err(|e| Sink(e))
+    /// }
+    ///
+    /// fn main() with Alloc, Loopback, Panic, Stdout {
+    ///     with MemFs(slots());
+    ///     let dir = root().expect("a root");
+    ///     dir.write_all(b"a.gz", &compress(Gzip, b"some text")).expect("a.gz");
+    ///     dir.mkdir(b"d").expect("d");
+    ///     for (from, to) in [(b"a.gz", b"a"), (b"b.gz", b"b"), (b"a.gz", b"d")] {
+    ///         match gunzip(&dir, from, to) {
+    ///             Ok(()) => println(&dir.read_all(to).expect("unpacked")),
+    ///             Err(Sink(e)) => println(f"{to}: {e}"),
+    ///             Err(e) => println(f"{from}: {e}"),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// //> some text
+    /// //> b.gz: No such file or directory
+    /// //> d: Is a directory
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn fill(
+        &mut self,
+        from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<&[u8], DecompressError> {
+        loop {
+            match self.advance()? {
+                On => break,
+                Over => return Ok(&[]),
+                More => self.more(from)?,
+            }
+        };
+        Ok(self.fresh())
+    }
+
+    /// Takes the first `n` of the bytes [`Decompressor::fill`] lent, all of them where `n` is more.
+    pub fn consume(&mut self, n: usize) {
+        self.given = min(self.given +| n, self.made)
+    }
+
+    /// Copies the next decompressed bytes into `b` and answers their count, 0 at the end of the stream
+    /// or where `b` is empty. What follows a `Deflate` or `Zlib` stream is not told:
+    /// [`Decompressor::fill`].
+    pub fn read(
+        &mut self,
+        b: &mut [u8],
+        from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<usize, DecompressError> ensures Ok(n) => n <= b.len {
+        if b.len() == 0 { return Ok(0) };
+        let fresh = self.fill(from)?;
+        let n = copy_some(b, fresh);
+        self.consume(n);
+        Ok(n)
+    }
+
+    /// Decompresses `data`, the next bytes of a stream that arrives in pieces, and gives the sink what
+    /// comes of it, all that does. Answers how many bytes of `data` the stream took: fewer than there
+    /// are where it ended among them, and none after that. [`Decompressor::finish`] says that no more
+    /// comes.
+    ///
+    /// An error of the sink is `Sink`, and ends the stream.
+    ///
+    /// Two streams that touch, a header's length unknown, as Git keeps them in a pack:
+    ///
+    /// ```weir
+    /// use std::compress::{Decompressor, Zlib, compress};
+    /// use std::string::{print, println};
+    ///
+    /// fn main() with Alloc, Panic, Stdout {
+    ///     let all = compress(Zlib, b"first");
+    ///     all.extend_from_slice(&compress(Zlib, b"second"));
+    ///     let (d, rest) = (Decompressor::new(Zlib), &all[..]);
+    ///     while !rest.is_empty() {
+    ///         let n = d.push(rest, |b| {
+    ///             print(&b);
+    ///             Ok(b.len())
+    ///         }).expect("a stream");
+    ///         d.finish().expect("a whole one");
+    ///         println(f": {n} bytes of {rest.len()}");
+    ///         rest = &rest[n..]
+    ///     }
+    /// }
+    /// ```
+    pub fn push(
+        &mut self,
+        data: &[u8],
+        to: fn(&[u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<usize, DecompressError> {
+        let rest = data;
+        loop {
+            match self.advance()? {
+                On => {
+                    if let Err(e) = send(self.fresh(), to) {
+                        self.state = Broken(Sink(e));
+                        return Err(Sink(e))
+                    };
+                    self.given = self.made
+                },
+                // Whole bytes held after the end came with this piece: every one before it was used
+                // when it came.
+                Over => return Ok(data.len() -| rest.len() -| (self.end -| self.at)),
+                More => {
+                    if rest.is_empty() { return Ok(data.len()) };
+                    let n = 0usize;
+                    self.more(|b| {
+                        n = copy_some(b, rest);
+                        Ok(n)
+                    })?;
+                    rest = rest.get_range(n, rest.len()) ?? &[]
+                },
+            }
+        }
+    }
+
+    /// Says that no more input comes, after [`Decompressor::push`]: `CutShort` where the stream is not
+    /// whole. Either way the next `push` starts another stream.
+    pub fn finish(&mut self) -> Result<Unit, DecompressError> {
+        self.ended = true;
+        let r = match self.advance() {
+            Ok(Over) => Ok(()),
+            // `push` handed on all there was: nothing is made without more input.
+            Ok(_) => Err(CutShort),
+            Err(e) => Err(e),
+        };
+        self.reset();
+        r
+    }
+
+    /// Appends to `out` what the stream at the start of `src` holds, whole, and answers how many bytes
+    /// of `src` it takes. `TooLarge` where it holds more than `max`; on any error `out` is as it was.
+    /// (An allocation that is refused leaves in it what had come.)
+    pub fn decompress<r>(
+        &mut self,
+        src: &[u8],
+        out: &mut Buf<u8> in r,
+        max: usize,
+    ) -> Result<usize, DecompressError> with Alloc in r {
+        self.reset();
+        let start = out.len();
+        let left = max;
+        let r = self.push(src, |b| {
+            if left < b.len() { return Err(TooLong) };
+            left -%= b.len();
+            out.extend_from_slice(b);
+            Ok(b.len())
+        });
+        let r = match (r, self.finish()) {
+            (Err(Sink(_)), _) => Err(TooLarge),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+            (Ok(n), Ok(())) => Ok(n),
+        };
+        if r.is_err() { out.truncate(start) };
+        r
+    }
+
+    // What is decoded and not consumed.
+    fn fresh(&self) -> &[u8] {
+        let (lo, hi) = (self.given, self.made);
+        if lo <= hi && hi <= DECODED { &(*self.window)[lo..hi] } else { &[] }
+    }
+
+    // Goes on until there is something decoded, `On`, or input is wanted, or the stream is over.
+    fn advance(&mut self) -> Result<Step, DecompressError> {
+        while self.made <= self.given {
+            match self.step() {
+                Ok(On) => (),
+                Ok(More) if self.given < self.made => (),
+                Ok(More) if self.ended => return Err(CutShort),
+                Ok(step) => return Ok(step),
+                Err(e) => {
+                    self.state = Broken(e);
+                    return Err(e)
+                },
+            }
+        };
+        Ok(On)
+    }
+
+    // Goes on with what is at hand. There is nothing decoded that is not consumed.
+    fn step(&mut self) -> Result<Step, DecompressError> {
+        self.slide();
+        let before = self.made;
+        let step = match self.state {
+            Start => return self.start(),
+            Extra(flags, 0) => {
+                self.state = Fields(flags);
+                return Ok(On)
+            },
+            Extra(flags, left) => {
+                let n = self.pass(left);
+                self.state = Extra(flags, left -% n);
+                return Ok(if n == 0 { More } else { On })
+            },
+            Fields(flags) => return self.fields(flags),
+            Header => return self.header(),
+            Stored(0) => {
+                self.block_end();
+                On
+            },
+            Stored(left) => self.stored(left),
+            Codes => {
+                let pause = match with Widest { self.symbols() } {
+                    Input => self.last_symbols(),
+                    pause => pause,
+                };
+                match pause {
+                    Input => More,
+                    Room => On,
+                    End => {
+                        self.block_end();
+                        On
+                    },
+                    // What was decoded before it is handed on first.
+                    Bad(what) => {
+                        self.state = Broken(Corrupt(what));
+                        On
+                    },
+                }
+            },
+            Trailer => return self.trailer(),
+            Zeros => return self.zeros(),
+            Finish => return Ok(Over),
+            Broken(e) => return Err(e),
+        };
+        let made = self.made;
+        if before <= made && made <= DECODED {
+            self.sum = checksum(self.format, self.sum, &(*self.window)[before..made]);
+            self.size +%= (made - before).wrap::<u32>()
+        };
+        Ok(step)
+    }
+
+    // The input that is not taken. It starts at a whole byte where no bits are held.
+    fn waiting(&self) -> &[u8] {
+        let (lo, hi) = (self.at, self.end);
+        if lo <= hi && hi <= INPUT { &(*self.input)[lo..hi] } else { &[] }
+    }
+
+    fn start(&mut self) -> Result<Step, DecompressError> {
+        // Nothing a stream copies from is in the one before it.
+        self.given = 0;
+        self.made = 0;
+        let first = self.members == 0;
+        let b = self.waiting();
+        if b.is_empty() { return Ok(if self.ended && !first { Over } else { More }) };
+        match self.format {
+            Deflate => self.begin(),
+            Zlib => {
+                let [method, flags, ..] = b else { return Ok(More) };
+                let whole = u32::from(*method) << 8 | u32::from(*flags);
+                // Deflate, with a window of 32 KiB at most.
+                if whole % 31 != 0 || *method & 15 != 8 || 7 < *method >> 4 {
+                    return Err(NotFormat)
+                };
+                if *flags & 32 != 0 { return Err(Corrupt("it needs a dictionary")) };
+                self.at +%= 2;
+                self.begin()
+            },
+            Gzip => {
+                if !first && starts_with(b, b"\0") {
+                    self.state = Zeros;
+                    return Ok(On)
+                };
+                for &x in b, i in 0.. {
+                    if i < 3 && x != [0x1Fu8, 0x8B, 8][i] {
+                        return Err(if first { NotFormat } else { Trailing })
+                    };
+                    if i == 3 { break }
+                };
+                if b.len() < 10 { return Ok(More) };
+                let flags = b[3];
+                if flags & 0xE0 != 0 { return Err(Corrupt("a flag of its header is reserved")) };
+                self.sum = 0;
+                self.pass(10);
+                self.members = self.members +| 1;
+                self.state = Fields(flags)
+            },
+        };
+        Ok(On)
+    }
+
+    // Goes on to the deflate stream.
+    fn begin(&mut self) {
+        self.sum = no_bytes(self.format);
+        self.size = 0;
+        self.state = Header
+    }
+
+    // Takes the next `n` bytes of a gzip header, or as many as there are, and answers how many.
+    fn pass(&mut self, n: usize) -> usize {
+        let b = self.waiting();
+        let b = if n < b.len() { &b[..n] } else { b };
+        let (sum, n) = (crc32(self.sum, b), b.len());
+        self.sum = sum;
+        self.at +%= n;
+        n
+    }
+
+    // Passes over the next field of a gzip header that `flags` names.
+    fn fields(&mut self, flags: u8) -> Result<Step, DecompressError> {
+        let b = self.waiting();
+        if flags & HAS_EXTRA != 0 {
+            let [a, b, ..] = b else { return Ok(More) };
+            let n = usize::from(*a) | usize::from(*b) << 8;
+            self.pass(2);
+            self.state = Extra(flags & !HAS_EXTRA, n)
+        } else if flags & (HAS_NAME | HAS_COMMENT) != 0 {
+            // Each ends in a zero.
+            if b.is_empty() { return Ok(More) };
+            match find_byte(b, 0) {
+                Some(n) => {
+                    self.pass(n +% 1);
+                    self.state = Fields(
+                        flags & if flags & HAS_NAME != 0 { !HAS_NAME } else { !HAS_COMMENT },
+                    )
+                },
+                None => {
+                    self.pass(usize::MAX);
+                },
+            }
+        } else if flags & HAS_CRC != 0 {
+            let [a, b, ..] = b else { return Ok(More) };
+            if u32::from(*a) | u32::from(*b) << 8 != self.sum & 0xFFFF { return Err(Checksum) };
+            self.at +%= 2;
+            self.begin()
+        } else {
+            self.begin()
+        };
+        Ok(On)
+    }
+
+    fn trailer(&mut self) -> Result<Step, DecompressError> {
+        let b = self.waiting();
+        if self.format == Gzip {
+            if b.len() < 8 { return Ok(More) };
+            if load_le::<u32>(b, 0) != self.sum || load_le::<u32>(b, 4) != self.size {
+                return Err(Checksum)
+            };
+            self.at +%= 8;
+            self.state = Start
+        } else {
+            if b.len() < 4 { return Ok(More) };
+            if load_be::<u32>(b, 0) != self.sum { return Err(Checksum) };
+            self.at +%= 4;
+            self.state = Finish
+        };
+        Ok(On)
+    }
+
+    // A tape's or a disk's blocks are filled up with zeros.
+    fn zeros(&mut self) -> Result<Step, DecompressError> {
+        let b = self.waiting();
+        for &x in b { if x != 0 { return Err(Trailing) } };
+        self.at = self.end;
+        Ok(if self.ended { Over } else { More })
+    }
+
+    fn block_end(&mut self) {
+        if !self.last {
+            self.state = Header;
+            return
+        };
+        self.align();
+        self.state = if self.format == Deflate { Finish } else { Trailer }
+    }
+
+    // Leaves room in the window for a match, the last `HISTORY` bytes kept.
+    fn slide(&mut self) {
+        let made = self.made;
+        if made <= DECODED - SLACK || DECODED < made { return };
+        let window = &mut *self.window;
+        let lo = made - HISTORY;
+        let k = 0usize;
+        while k <= HISTORY - 32 {
+            store_le(window, k, load_le::<Simd<u8, 32>>(window, lo + k));
+            k += 32
+        };
+        self.given = HISTORY;
+        self.made = HISTORY
+    }
+
+    // Reads the source once, after what is held, which is less than a block's header takes.
+    fn more(
+        &mut self,
+        from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Unit, DecompressError> {
+        self.give_back();
+        let input = &mut *self.input;
+        let kept = 0usize;
+        for i in self.at..self.end {
+            if i < INPUT && kept < INPUT { input[kept] = input[i] };
+            kept +%= 1
+        };
+        self.at = 0;
+        self.end = kept;
+        if INPUT <= kept { return Err(Corrupt("a header past 32 KiB")) };
+        loop {
+            match from(&mut input[kept..]) {
+                Ok(0) => self.ended = true,
+                Ok(n) if n <= INPUT - kept => self.end = kept +% n,
+                Ok(_) => return Err(Source(InputOutputError)),
+                Err(Interrupted) => continue,
+                Err(e) => return Err(Source(e)),
+            };
+            return Ok(())
+        }
+    }
+
+    // Gives the whole bytes among the bits held back to the input, where they still are.
+    fn give_back(&mut self) {
+        self.at -%= self.held / 8;
+        self.held %= 8;
+        self.bits = low(self.bits, self.held.wrap::<u32>())
+    }
+
+    // Goes on at the next whole byte.
+    fn align(&mut self) {
+        self.give_back();
+        self.bits = 0;
+        self.held = 0
+    }
+
+    // Takes bits from the input until `n` are held, 56 at most: `false` where there are not so many.
+    fn hold(&mut self, n: usize) -> Bool {
+        while self.held < n {
+            let at = self.at;
+            if self.end <= at || INPUT <= at { return false };
+            self.bits |= u64::from((*self.input)[at]) << (self.held & 63);
+            self.held +%= 8;
+            self.at = at + 1
+        };
+        true
+    }
+
+    // The next `n` bits, 16 at most, `CutShort` where the input held has not so many.
+    fn take(&mut self, n: usize) -> Result<usize, DecompressError> {
+        if !self.hold(n) { return Err(CutShort) };
+        let v = low(self.bits, n.wrap::<u32>()).wrap::<usize>();
+        self.bits >>= n & 63;
+        self.held -%= n;
+        Ok(v)
+    }
+
+    // Reads a block's header, or, where the input held has not all of it, nothing.
+    fn header(&mut self) -> Result<Step, DecompressError> {
+        self.give_back();
+        let (at, bits, held) = (self.at, self.bits, self.held);
+        match self.block() {
+            Ok(state) => {
+                self.state = state;
+                Ok(On)
+            },
+            Err(CutShort) => {
+                self.at = at;
+                self.bits = bits;
+                self.held = held;
+                Ok(More)
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    fn block(&mut self) -> Result<At, DecompressError> {
+        self.last = self.take(1)? == 1;
+        match self.take(2)? {
+            0 => {
+                self.align();
+                let len = self.take(16)?;
+                if len ^ self.take(16)? != 0xFFFF {
+                    return Err(Corrupt("the lengths of a stored block differ"))
+                };
+                Ok(Stored(len))
+            },
+            1 => {
+                if self.fixed { return Ok(Codes) };
+                let lens = [8u8; 288];
+                (&mut lens[144..256]).fill(9);
+                (&mut lens[256..280]).fill(7);
+                let state = self.codes(&lens, &[5; 32])?;
+                self.fixed = true;
+                Ok(state)
+            },
+            2 => {
+                self.fixed = false;
+                self.own_codes()
+            },
+            _ => Err(Corrupt("a block of the reserved type")),
+        }
+    }
+
+    // The header of a block with codes of its own.
+    fn own_codes(&mut self) -> Result<At, DecompressError> {
+        let lits = self.take(5)? +% 257;
+        let dists = self.take(5)? +% 1;
+        let count = self.take(4)? +% 4;
+        if 286 < lits || 30 < dists {
+            return Err(Corrupt("a block names more symbols than there are"))
+        };
+        let lens = [0u8; 32];
+        for &s in &ORDER, i in 0.. {
+            if count <= i { break };
+            lens[s & 31] = self.take(3)?.wrap::<u8>()
+        };
+        let table = [NONE; 128];
+        if !build(&mut table, 7, &lens[..19], &LENS_ENTRIES) { return Err(Corrupt(LENGTHS)) };
+        // Both codes' lengths are one run: a repetition may pass from one to the other.
+        let all = [0u8; 320];
+        let n = 0usize;
+        while n < lits +% dists {
+            // A code has seven bits at most, and may be the last thing held.
+            self.hold(7);
+            let e = table[self.bits.wrap::<usize>() & 127];
+            if self.held < usize::from(e & 63) { return Err(CutShort) };
+            if e & STOP != 0 {
+                return Err(if self.held < 7 { CutShort } else { Corrupt(LENGTHS) })
+            };
+            self.take(usize::from(e & 63))?;
+            let (len, times) = match e >> 16 {
+                16 => {
+                    if n == 0 || all.len() < n { return Err(Corrupt(LENGTHS)) };
+                    (all[n - 1], 3 +% self.take(2)?)
+                },
+                17 => (0u8, 3 +% self.take(3)?),
+                18 => (0u8, 11 +% self.take(7)?),
+                len => (len.wrap::<u8>(), 1usize),
+            };
+            for _ in 0..times {
+                if n < all.len() { all[n] = len };
+                n +%= 1
+            }
+        };
+        if lits +% dists < n || all[256] == 0 { return Err(Corrupt(LENGTHS)) };
+        if all.len() < n || n < lits { return Err(Corrupt(LENGTHS)) };
+        self.codes(&all[..lits], &all[lits..n])
+    }
+
+    // The codes of a block, from the lengths of theirs.
+    fn codes(&mut self, lits: &[u8], dists: &[u8]) -> Result<At, DecompressError> {
+        let t = &mut *self.tables;
+        if build(&mut t.lit, LIT_BITS, lits, &LIT_ENTRIES)
+            && build(&mut t.dist, DIST_BITS, dists, &DIST_ENTRIES)
+        {
+            Ok(Codes)
+        } else {
+            Err(Corrupt(LENGTHS))
+        }
+    }
+
+    // Copies the next bytes of a stored block that has `left`.
+    fn stored(&mut self, left: usize) -> Step {
+        self.give_back();
+        let (at, end, made) = (self.at, self.end, self.made);
+        if end <= at || INPUT < end || DECODED < made { return More };
+        let bytes = &(*self.input)[at..end];
+        let bytes = if left < bytes.len() { &bytes[..left] } else { bytes };
+        let n = copy_some(&mut (*self.window)[made..], bytes);
+        self.at = at +% n;
+        self.made = made +% n;
+        self.state = Stored(left -% n);
+        On
+    }
+
+    // Decodes the symbols that the last few bytes of input hold whole, one at a time.
+    fn last_symbols(&mut self) -> Pause {
+        self.give_back();
+        loop {
+            let made = self.made;
+            if DECODED - SLACK < made { return Room };
+            self.hold(56);
+            let (bits, held) = (self.bits, self.held.wrap::<u32>());
+            // The bits that are missing read as zeros: a code that ends before them is right.
+            let e = self.tables.lit[bits.wrap::<usize>() & (1 << LIT_BITS) - 1];
+            if e & LINK != 0 {
+                let i = (e >> 16) +% low(bits >> LIT_BITS, e >> 8 & 15).wrap::<u32>();
+                e = self.tables.lit[i & 4095]
+            };
+            let n = e & 63;
+            if held < n { return Input };
+            if e & LITERAL != 0 {
+                (*self.window)[made] = (e >> 16).wrap::<u8>();
+                self.made = made + 1;
+                self.bits = bits >> n;
+                self.held -%= usize::from(n);
+                continue
+            };
+            if e & STOP != 0 {
+                if e & !0x3FFF != END { return Bad(SYMBOL) };
+                self.bits = bits >> n;
+                self.held -%= usize::from(n);
+                return End
+            };
+            let len = usize::from(e >> 16) +% (low(bits, n) >> (e >> 8 & 15)).wrap::<usize>();
+            let stop = made +% len;
+            if DECODED - STEP < stop { return Room };
+            let bits = bits >> n;
+            let d = self.tables.dist[bits.wrap::<usize>() & (1 << DIST_BITS) - 1];
+            if d & LINK != 0 {
+                let i = (d >> 16) +% low(bits >> DIST_BITS, d >> 8 & 15).wrap::<u32>();
+                d = self.tables.dist[i & 511]
+            };
+            let m = d & 63;
+            if held < n +% m || d & STOP != 0 && held == n { return Input };
+            if d & STOP != 0 { return Bad(SYMBOL) };
+            let back = usize::from(d >> 16) +% (low(bits, m) >> (d >> 8 & 15)).wrap::<usize>();
+            if made < back { return Bad(TOO_FAR) };
+            let window = &mut *self.window;
+            let from = made - back;
+            while made < stop && from < made {
+                window[made] = window[from];
+                from += 1;
+                made += 1
+            };
+            self.made = stop;
+            self.bits = bits >> m;
+            self.held -%= usize::from(n +% m)
+        }
+    }
+
+    // Decodes symbols while there are eight bytes of input to load.
+    fn symbols(&mut self) -> Pause with Isa {
+        let (bits, held) = (self.bits, self.held);
+        let (at, made) = (self.at, self.made);
+        let end = self.end;
+        let input = if end <= INPUT { &(*self.input)[..end] } else { &[] };
+        let window = &mut *self.window;
+        let lit = &self.tables.lit;
+        let dist = &self.tables.dist;
+        let pause = loop {
+            if input.len() < 8 || input.len() - 8 < at { break Input };
+            if DECODED - SLACK < made { break Room };
+            // To 56 bits at least: a length and a distance take 48 at most, a literal 15.
+            bits |= load_le::<u64>(input, at) << (held & 63);
+            at +%= 63 -% held >> 3;
+            held |= 56;
+            let e = lit[bits.wrap::<usize>() & (1 << LIT_BITS) - 1];
+            if e & LITERAL != 0 {
+                window[made] = (e >> 16).wrap::<u8>();
+                made += 1;
+                bits >>= e & 63;
+                held -%= usize::from(e & 63);
+                e = lit[bits.wrap::<usize>() & (1 << LIT_BITS) - 1];
+                if e & LITERAL != 0 {
+                    window[made] = (e >> 16).wrap::<u8>();
+                    made += 1;
+                    bits >>= e & 63;
+                    held -%= usize::from(e & 63);
+                    e = lit[bits.wrap::<usize>() & (1 << LIT_BITS) - 1];
+                    if e & LITERAL != 0 {
+                        window[made] = (e >> 16).wrap::<u8>();
+                        made += 1;
+                        bits >>= e & 63;
+                        held -%= usize::from(e & 63);
+                        continue
+                    }
+                };
+                // The literals took 22 bits at most.
+                if input.len() - 8 < at { continue };
+                bits |= load_le::<u64>(input, at) << (held & 63);
+                at +%= 63 -% held >> 3;
+                held |= 56
+            };
+            if e & STOP != 0 {
+                if e & LINK != 0 {
+                    let i = (e >> 16) +% low(bits >> LIT_BITS, e >> 8 & 15).wrap::<u32>();
+                    e = lit[i & 4095]
+                };
+                if e & STOP != 0 {
+                    if e & !0x3FFF != END { break Bad(SYMBOL) };
+                    bits >>= e & 63;
+                    held -%= usize::from(e & 63);
+                    break End
+                };
+                if e & LITERAL != 0 {
+                    window[made] = (e >> 16).wrap::<u8>();
+                    made += 1;
+                    bits >>= e & 63;
+                    held -%= usize::from(e & 63);
+                    continue
+                }
+            };
+            let len = usize::from(e >> 16) +% (low(bits, e & 63) >> (e >> 8 & 15)).wrap::<usize>();
+            let stop = made +% len;
+            // `SLACK` keeps room for it; were there none, the match is still in `bits`.
+            if DECODED - STEP < stop { break Room };
+            bits >>= e & 63;
+            held -%= usize::from(e & 63);
+            let d = dist[bits.wrap::<usize>() & (1 << DIST_BITS) - 1];
+            if d & STOP != 0 {
+                if d & LINK == 0 { break Bad(SYMBOL) };
+                let i = (d >> 16) +% low(bits >> DIST_BITS, d >> 8 & 15).wrap::<u32>();
+                d = dist[i & 511];
+                if d & STOP != 0 { break Bad(SYMBOL) }
+            };
+            let back = usize::from(d >> 16) +% (low(bits, d & 63) >> (d >> 8 & 15)).wrap::<usize>();
+            bits >>= d & 63;
+            held -%= usize::from(d & 63);
+            if made < back { break Bad(TOO_FAR) };
+            let src = made - back;
+            // Each step writes past what it means to, never past the window, and what it writes
+            // there the next step or symbol writes again.
+            if 16 <= back {
+                while made < stop {
+                    store_le(window, made, load_le::<Simd<u8, 16>>(window, src));
+                    made += 16;
+                    src += 16
+                }
+            } else if back == 1 {
+                let v = Simd::<u8, 16>::splat(window[src]);
+                while made < stop {
+                    store_le(window, made, v);
+                    made += 16
+                }
+            } else {
+                // Of each eight bytes as many are right as there are from `src` to `made`.
+                let right = if back < 8 { back } else { 8 };
+                while made < stop && src < made {
+                    store_le(window, made, load_le::<u64>(window, src));
+                    made += right;
+                    src +%= right
+                }
+            };
+            made = stop
+        };
+        self.bits = bits;
+        self.held = held;
+        self.at = at;
+        self.made = made;
+        pause
+    }
+}

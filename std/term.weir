@@ -1,0 +1,620 @@
+//! Output for a person at a terminal: styles, text of others made harmless, and a line that is written
+//! over. Nothing here keeps a state behind the program's back or asks whether there is a terminal: the
+//! program does, once, and hands the answer on.
+//!
+//! ```weir
+//! use std::string::{println};
+//! use std::term::{Color, Style, colors, printable};
+//!
+//! // What the program shows, each thing in its style.
+//! struct Look: copy {
+//!     name: Style,
+//!     bad: Style,
+//! }
+//!
+//! impl Look {
+//!     fn new(on: Bool) -> Look {
+//!         Look { name: Style::new().bold().when(on), bad: Style::new().fg(Red).when(on) }
+//!     }
+//! }
+//!
+//! fn report(look: Look, name: &[u8]) with Stdout {
+//!     println(f"{look.name.paint(&printable(&name))}: {look.bad.paint("missing")}")
+//! }
+//!
+//! fn main() with Env, Stdout, Terminal {
+//!     let look = Look::new(colors(Terminal.stdout()));
+//!     report(look, b"a.txt");
+//!     report(look, b"\x1b[2Jb.txt")
+//! }
+//!
+//! //> a.txt: missing
+//! //> ␛[2Jb.txt: missing
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! What a program did not write itself, a file's name or a peer's message, may hold the characters
+//! that move a terminal's cursor, hide what follows or reorder it. [`printable`] shows it with none of
+//! them; [`StatusLine`] and [`cut_middle`] do so to all they are given.
+//!
+//! The widths are [`std::width`]'s. Two things a terminal has are not here, for the root does not
+//! answer them: the size of its window, for which [`columns`] has a stand-in, and its keys one at a
+//! time or unseen.
+use buf::{Buf};
+use bytes::{};
+use error::{ErrorKind};
+use grapheme::{graphemes};
+use io::{Write, write_all};
+use iter::{Iterator};
+use string::{Display, Fmt, Utf8View, append_fmt, put_str, put_utf8_lossy};
+use width::{str_width};
+
+/// A colour of a terminal's text or of what is behind it. The first sixteen are the reader's own
+/// choice, made to be read on the reader's background; black, white and their bright forms are each
+/// unreadable on some.
+pub enum Color: copy forget {
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+    /// One of the 256 of xterm's palette: 16 to 231 are a cube of six levels of red, green and blue,
+    /// 232 to 255 a scale of greys.
+    Indexed(u8),
+}
+
+impl Color {
+    // Its place among xterm's 256.
+    const fn index(self) -> u8 {
+        match self {
+            Black => 0,
+            Red => 1,
+            Green => 2,
+            Yellow => 3,
+            Blue => 4,
+            Magenta => 5,
+            Cyan => 6,
+            White => 7,
+            BrightBlack => 8,
+            BrightRed => 9,
+            BrightGreen => 10,
+            BrightYellow => 11,
+            BrightBlue => 12,
+            BrightMagenta => 13,
+            BrightCyan => 14,
+            BrightWhite => 15,
+            Indexed(n) => n,
+        }
+    }
+}
+
+const BOLD: u8 = 1;
+const DIM: u8 = 2;
+const ITALIC: u8 = 4;
+const UNDERLINE: u8 = 8;
+const REVERSE: u8 = 16;
+
+// Ends every style.
+const RESET: Str = "\x1b[0m";
+
+/// How a text looks: `Style::new().fg(Red).bold()`. A program makes its styles once, on or off
+/// ([`Style::when`]) as its output takes them ([`colors`]), and paints with them wherever it prints. What
+/// a style that is off paints is written as it is, for one comparison.
+///
+/// ```weir
+/// use std::string::{String, println};
+/// use std::term::{Color, Style};
+///
+/// const ERROR: Style = Style::new().fg(Red).bold();
+///
+/// fn main() with Alloc, Stdout {
+///     for on in &[false, true] {
+///         let error = ERROR.when(*on);
+///         println(f"{String::from_fmt(f"{error.paint("error")}: no such file"):?}")
+///     }
+/// }
+///
+/// //> "error: no such file"
+/// //> "\u{1b}[1;31merror\u{1b}[0m: no such file"
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct Style: copy forget {
+    fg: Option<u8>,
+    bg: Option<u8>,
+    marks: u8,
+}
+
+impl Style {
+    /// The text as it comes, to be given a colour or a mark.
+    pub const fn new() -> Style {
+        Style { fg: None, bg: None, marks: 0 }
+    }
+
+    /// With the text in `color`.
+    pub const fn fg(self, color: Color) -> Style {
+        Style { fg: Some(color.index()), ..self }
+    }
+
+    /// With `color` behind the text.
+    pub const fn bg(self, color: Color) -> Style {
+        Style { bg: Some(color.index()), ..self }
+    }
+
+    /// In bold.
+    pub const fn bold(self) -> Style {
+        self.marked(BOLD)
+    }
+
+    /// Fainter than other text.
+    pub const fn dim(self) -> Style {
+        self.marked(DIM)
+    }
+
+    /// In italics, where the terminal's font has them.
+    pub const fn italic(self) -> Style {
+        self.marked(ITALIC)
+    }
+
+    /// Underlined.
+    pub const fn underline(self) -> Style {
+        self.marked(UNDERLINE)
+    }
+
+    /// With the text's colour and the one behind it exchanged.
+    pub const fn reverse(self) -> Style {
+        self.marked(REVERSE)
+    }
+
+    const fn marked(self, mark: u8) -> Style {
+        Style { marks: self.marks | mark, ..self }
+    }
+
+    /// Itself where `on`, else the text as it comes.
+    pub const fn when(self, on: Bool) -> Style {
+        if on { self } else { Style::new() }
+    }
+
+    const fn is_plain(self) -> Bool {
+        self.marks == 0 && self.fg is None && self.bg is None
+    }
+
+    /// `x` in this style, printed wherever `x` is: `f"{red.paint(&name)}: {n}"`. What is painted may
+    /// hold what is painted: the outer style goes on after the inner one ends. A hole's width and
+    /// precision count the text alone, `f"{red.paint(&name):>8}"`. No allocation.
+    ///
+    /// The text goes out as it is: paint [`printable`]`(&x)` where the program did not write it.
+    pub fn paint<T: Display>(self, x: &T) -> Painted<T> {
+        Painted { style: self, x }
+    }
+
+    /// Appends `text` in this style to `out`, byte for byte: for text that may be in no encoding, as a
+    /// line of a file is, where [`Style::paint`] writes U+FFFD for what is not UTF-8.
+    pub fn paint_bytes<r>(self, out: &mut Buf<u8> in r, text: &[u8]) with Alloc in r {
+        if self.is_plain() { return out.extend_from_slice(text) };
+        out.extend_from_slice(self.codes().bytes());
+        out.extend_from_slice(text);
+        out.extend_from_str(RESET)
+    }
+
+    // The sequence that begins it.
+    fn codes(self) -> Codes {
+        // The longest, five marks and two colours, `\x1b[1;2;3;4;7;38;5;255;48;5;255m`, is 32 bytes.
+        let out = Codes { b: [0u8; 40], n: 0 };
+        out.byte(0x1b);
+        for &(mark, code) in &[(BOLD, 1u8), (DIM, 2), (ITALIC, 3), (UNDERLINE, 4), (REVERSE, 7)] {
+            if self.marks & mark != 0 { out.code(code) }
+        };
+        if let Some(c) = self.fg { out.color(c, 30) };
+        if let Some(c) = self.bg { out.color(c, 40) };
+        out.byte(b'm');
+        out
+    }
+
+    // One run, by which `std::string`'s widths know a style from the text.
+    fn begin(self) with Fmt {
+        let c = self.codes();
+        Fmt.put(Utf8View::prefix(c.bytes()))
+    }
+}
+
+// A style's sequence as it is made.
+struct Codes: copy {
+    b: [u8; 40],
+    n: usize,
+}
+
+impl Codes {
+    fn bytes(&self) -> &[u8] {
+        self.b[..].get_range(0, self.n) ?? b""
+    }
+
+    fn byte(&mut self, x: u8) {
+        let n = self.n;
+        if n < self.b.len() {
+            self.b[n] = x;
+            self.n = n + 1
+        }
+    }
+
+    // The number `x`, after what stands between it and the one before.
+    fn code(&mut self, x: u8) {
+        self.byte(if self.n == 1 { b'[' } else { b';' });
+        if 100 <= x { self.byte(b'0' +% x / 100) };
+        if 10 <= x { self.byte(b'0' +% x / 10 % 10) };
+        self.byte(b'0' +% x % 10)
+    }
+
+    // The colour `c`, where the first eight begin at `base`.
+    fn color(&mut self, c: u8, base: u8) {
+        if c < 8 {
+            self.code(base +% c)
+        } else if c < 16 {
+            self.code(base +% 52 +% c)
+        } else {
+            self.code(base +% 8);
+            self.code(5);
+            self.code(c)
+        }
+    }
+}
+
+/// A value in a style, from [`Style::paint`].
+pub struct Painted<T> {
+    style: Style,
+    x: &T,
+}
+
+impl<T: Display> Display for Painted<T> {
+    fn fmt(&self) with Fmt {
+        if self.style.is_plain() { return self.x.fmt() };
+        self.style.begin();
+        with Within(self.style) { self.x.fmt() };
+        put_str(RESET)
+    }
+}
+
+// Begins `style` again after each style that ends within it, also one already made a text. It looks for
+// bytes, and may: whoever wrote them, all they bring about is the program's own style.
+handler Within(style: Style) for Fmt with Fmt {
+    tail fn put(s) {
+        let rest = s.bytes();
+        if rest.find_byte(0x1b) is None { return Fmt.put(s) };
+        while let Some(i) = rest.find(RESET.as_bytes()) {
+            let end = i +% RESET.len();
+            Fmt.put(Utf8View::prefix(rest.get_range(0, end) ?? return));
+            self.style.begin();
+            rest = rest.get_range(end, rest.len()) ?? return
+        };
+        if !rest.is_empty() { Fmt.put(Utf8View::prefix(rest)) }
+    }
+}
+
+/// Whether output takes styles, where `terminal` is whether it goes to a terminal:
+/// `colors(Terminal.stdout())`, or `Terminal.stderr()` for what is printed there. The environment
+/// has a say, in this order: where [`NO_COLOR`](https://no-color.org) is set and not empty, no; where
+/// [`FORCE_COLOR`](https://force-color.org) is, yes, to a pipe too, and whatever it is set to; where `TERM` is `dumb` or not set,
+/// no. `CLICOLOR` and `CLICOLOR_FORCE` are not read.
+///
+/// A `--color=auto|always|never` option goes before all of them, and `auto` asks here:
+///
+/// ```text
+/// let on = match o.color {
+///     Auto => colors(Terminal.stdout()),
+///     Always => true,
+///     Never => false,
+/// };
+/// ```
+pub fn colors(terminal: Bool) -> Bool with Env {
+    if is_set(b"NO_COLOR") { return false };
+    is_set(b"FORCE_COLOR") || terminal && !is_dumb()
+}
+
+/// The width of the window that output goes to, in columns. `None` where `terminal` says that it goes
+/// to no terminal, or `TERM` that the cursor does not move: then nothing is cut or written over.
+///
+/// It is `COLUMNS` where that is a number above 0, else 80. The root does not answer the window's own
+/// size, and a shell keeps `COLUMNS` to itself unless it is told to `export` it, so it is mostly 80.
+pub fn columns(terminal: Bool) -> Option<usize> with Env {
+    if !terminal || is_dumb() { return None };
+    let b = [0u8; 20];
+    Some(match Env.var(b"COLUMNS", &mut b) {
+        Ok(n) if n <= b.len() => match b[..n].parse_usize() {
+            Ok(0) | Err(_) => 80,
+            Ok(columns) => columns,
+        },
+        _ => 80,
+    })
+}
+
+fn is_set(name: &[u8]) -> Bool with Env {
+    Env.var(name, &mut [0u8; 1]) is Ok(1..)
+}
+
+// Whether the terminal takes no sequences.
+fn is_dumb() -> Bool with Env {
+    let b = [0u8; 4];
+    match Env.var(b"TERM", &mut b) {
+        Ok(0) | Err(_) => true,
+        Ok(n) => n == 4 && &b[..] == b"dumb",
+    }
+}
+
+/// `x`'s text with nothing in it that a terminal obeys: for what the program did not write. Each
+/// control character is the picture Unicode has of it (`␛`, `␊`, `␉`), one column wide, or `�` for
+/// U+0080 to U+009F and for the characters that reorder the text after them (U+202A to U+202E, U+2066
+/// to U+2069). A style's sequence is shown too, whoever made it, for in a text nothing tells the
+/// program's from a stranger's: paint what is printable, `red.paint(&printable(&name))`, and not the
+/// other way about. No allocation.
+///
+/// ```weir
+/// use std::string::{println};
+/// use std::term::{printable};
+///
+/// fn main() with Stdout {
+///     println(f"{printable(&"notes\x1b[2J\n.txt")}");
+/// }
+///
+/// //> notes␛[2J␊.txt
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn printable<T: Display>(x: &T) -> Printable<T> {
+    Printable { x }
+}
+
+/// A text that no terminal obeys, from [`printable`].
+pub struct Printable<T> {
+    x: &T,
+}
+
+impl<T: Display> Display for Printable<T> {
+    fn fmt(&self) with Fmt {
+        with Signs { self.x.fmt() }
+    }
+}
+
+handler Signs for Fmt with Fmt {
+    tail fn put(s) {
+        put_signs(s.bytes())
+    }
+}
+
+// The length of the character `b` starts with where a terminal would obey it, else 0.
+fn obeyed(b: &[u8]) -> usize {
+    match b {
+        [0x20..=0x7e, ..] => 0,
+        [0..=0x1f | 0x7f, ..] => 1,
+        [0xc2, 0x80..=0x9f, ..] => 2,
+        [0xe2, 0x80, 0xaa..=0xae, ..] | [0xe2, 0x81, 0xa6..=0xa9, ..] => 3,
+        _ => 0,
+    }
+}
+
+// Writes `b`, which is UTF-8, with a sign for each character that a terminal would obey.
+fn put_signs(b: &[u8]) with Fmt {
+    let from = 0usize;
+    for i in 0..b.len() {
+        let len = obeyed(&b[i..]);
+        if len == 0 { continue };
+        if from < i { put_utf8_lossy(&b[from..i]) };
+        if len == 1 {
+            // U+2400 to U+241F are the pictures of the first 32, U+2421 that of U+007F.
+            let c = if b[i] == 0x7f { 0x21 } else { b[i] };
+            Fmt.put(Utf8View::prefix(&[0xe2, 0x90, 0x80 | c]))
+        } else {
+            put_str("\u{FFFD}")
+        };
+        from = i +% len
+    };
+    if from < b.len() { put_utf8_lossy(&b[from..]) }
+}
+
+// The longest cluster that is shown as it is. The longest emoji there are take 35 bytes.
+const CLUSTER: usize = 64;
+
+// The columns the cluster `g` takes once a terminal obeys nothing of it.
+fn width_of(g: &[u8]) -> usize {
+    match g {
+        [0x20..=0x7e] => 1,
+        [b'\r', b'\n'] => 2,
+        _ => if obeyed(g) != 0 || CLUSTER < g.len() { 1 } else { str_width(g) },
+    }
+}
+
+// Whether `b` is printable ASCII, a column each.
+fn is_simple(b: &[u8]) -> Bool {
+    let yes = true;
+    for &c in b { yes &= c in 0x20..=0x7e };
+    yes
+}
+
+/// `x`'s text, [`printable`], in at most `columns` columns, with `…` for as much of its middle as is too
+/// many: the start of a path or a command says what it is, and its end which one. What takes no column
+/// of its own is left out, and a letter under more than sixty bytes of accents is `�`, so the bytes are
+/// bounded by the columns too. No allocation; `x` is formatted twice.
+///
+/// ```weir
+/// use std::string::{println};
+/// use std::term::{cut_middle};
+///
+/// fn main() with Stdout {
+///     println(f"{cut_middle("build/release/objects/main.o", 16)}");
+/// }
+///
+/// //> build/re…/main.o
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn cut_middle<T: Display>(x: &T, columns: usize) -> CutMiddle<T> {
+    CutMiddle { x, columns }
+}
+
+/// A text cut to a width, from [`cut_middle`].
+pub struct CutMiddle<T> {
+    x: &T,
+    columns: usize,
+}
+
+impl<T: Display> Display for CutMiddle<T> {
+    fn fmt(&self) with Fmt {
+        let (all, columns) = (0usize, self.columns);
+        with Measure(&mut all) { self.x.fmt() };
+        if all <= columns {
+            with Keep(all, 0, all, true) { self.x.fmt() }
+        } else {
+            // The columns before and after the mark.
+            with Keep(columns / 2, (columns -| 1) / 2, all, columns == 0) { self.x.fmt() }
+        }
+    }
+}
+
+// Adds the columns of the text to `n`.
+handler Measure(mut n: &mut usize) for Fmt {
+    tail fn put(s) {
+        let b = s.bytes();
+        let n = 0usize;
+        if is_simple(b) { n = b.len() } else { for g in graphemes(b) { n +%= width_of(g) } };
+        *self.n +|= n
+    }
+}
+
+// Passes on the first `head` columns of a text that has `left`, and the last `tail`, a mark between
+// them unless `marked`.
+handler Keep(mut head: usize, tail: usize, mut left: usize, mut marked: Bool) for Fmt with Fmt {
+    tail fn put(s) {
+        let b = s.bytes();
+        if b.len() <= self.head && is_simple(b) {
+            self.head -|= b.len();
+            self.left -|= b.len();
+            return Fmt.put(s)
+        };
+        for g in graphemes(b) {
+            let w = width_of(g);
+            if w == 0 { continue };
+            if w <= self.head {
+                self.head -|= w;
+                put_cluster(g)
+            } else {
+                // Nothing more is of the start.
+                self.head = 0;
+                if self.tail < self.left {
+                    if !self.marked { put_str("…") };
+                    self.marked = true
+                } else {
+                    put_cluster(g)
+                }
+            };
+            self.left -|= w
+        }
+    }
+}
+
+fn put_cluster(g: &[u8]) with Fmt {
+    if CLUSTER < g.len() { put_str("\u{FFFD}") } else { put_signs(g) }
+}
+
+/// A progress line: the last line of a terminal, written over by what comes next. Where there is no
+/// terminal it shows nothing, so a log gets no thousand lines of progress: the program prints there
+/// what is to last.
+///
+/// What it shows is cut in its middle to a column less than `columns` and holds nothing that a terminal
+/// obeys ([`cut_middle`]), so it has no styles. It is one line also in a window narrower than that,
+/// where the terminal cuts it; a window that is made narrower while a line stands may leave a part of
+/// it behind, as with any text. Whatever else is printed goes after [`StatusLine::clear`] or
+/// [`StatusLine::keep`]; the message of a panic lands behind the line.
+///
+/// Each [`StatusLine::set`] is one write of at most some bytes a column. Ten a second are as many as
+/// are read, so a loop over a million small things calls it at every thousandth.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::io::{BufWrite, Write, write_all};
+/// use std::error::{ErrorKind};
+/// use std::string::{println};
+/// use std::term::{StatusLine};
+///
+/// fn check(line: &mut StatusLine, files: &[Str]) -> Result<Unit, ErrorKind> with Alloc, Write {
+///     for &f in files, i in 1.. {
+///         line.set(f"[{i}/{files.len()}] {f}")?;
+///         if f == "b.c" {
+///             line.clear()?;
+///             write_all(b"b.c: empty\n")?
+///         }
+///     };
+///     line.clear()
+/// }
+///
+/// fn main() with Alloc, Stdout {
+///     for columns in [None, Some(80usize)] {
+///         let out: Buf<u8> = Buf::new();
+///         let line = StatusLine::new(columns);
+///         let ok = with BufWrite(&mut out) { check(&mut line, &["a.c", "b.c"]).is_ok() };
+///         println(f"{ok} {out:?}")
+///     }
+/// }
+///
+/// //> true b"b.c: empty\n"
+/// //> true b"\r\x1b[?7l[1/2] a.c\x1b[K\x1b[?7h\r\x1b[?7l[2/2] b.c\x1b[K\x1b[?7h\r\x1b[?7h\x1b[Kb.c: empty\n"
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct StatusLine {
+    columns: Option<usize>,
+    out: Buf<u8>,
+    shown: Bool,
+}
+
+impl<r> StatusLine in r {
+    /// A line in a window of `columns` columns, as [`columns`] answers them, or, for `None`, one that
+    /// is never shown.
+    pub fn new(columns: Option<usize>) -> StatusLine in r with Alloc in r {
+        StatusLine { columns, out: Buf::new(), shown: false }
+    }
+
+    /// Shows `x` in place of what the line showed.
+    pub fn set<T: Display>(&mut self, x: &T) -> Result<Unit, ErrorKind> with Alloc in r, Write {
+        let columns = self.columns ?? return Ok(());
+        self.out.clear();
+        // A character in the last column would leave the cursor on it, and `\x1b[K` erase it.
+        // `\x1b[?7l` keeps the terminal from going on in a second line, until `\x1b[?7h`.
+        append_fmt(&mut self.out, f"\r\x1b[?7l{cut_middle(x, columns -| 1)}\x1b[K\x1b[?7h");
+        self.shown = true;
+        let r = write_all(&self.out);
+        // Of a write that failed a part may have gone out, and not the end.
+        if r.is_err() {
+            let _ = write_all(b"\x1b[?7h");
+        };
+        r
+    }
+
+    /// Takes the line away. Call it before anything else is printed, and at the end.
+    pub fn clear(&mut self) -> Result<Unit, ErrorKind> with Write {
+        self.leave(b"\r\x1b[?7h\x1b[K")
+    }
+
+    /// Leaves the line where it is, as the last of its kind or above what is printed next, and goes
+    /// to the one below.
+    pub fn keep(&mut self) -> Result<Unit, ErrorKind> with Write {
+        self.leave(b"\x1b[?7h\n")
+    }
+
+    // Writes `end` where the line is shown.
+    fn leave(&mut self, end: &[u8]) -> Result<Unit, ErrorKind> with Write {
+        if !self.shown { return Ok(()) };
+        self.shown = false;
+        write_all(end)
+    }
+}

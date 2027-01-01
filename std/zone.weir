@@ -1,0 +1,938 @@
+//! Time zones: what the clocks of a place show at a moment, and at which moment they show a given
+//! time. A moment is [`std::calendar::Timestamp`], one for the whole world; a date and a time read
+//! off a wall are no moment until a [`TimeZone`] says whose wall; a
+//! [`std::calendar::OffsetDateTime`] is a moment with the offset it is shown at, RFC 3339's text.
+//!
+//! From a moment to a clock there is one answer, [`TimeZone::at`]. The way back has three, and
+//! [`TimeZone::resolve`] says which: when the clocks go back an hour is read twice, and when they
+//! go forward one is never read.
+//!
+//! ```weir
+//! use std::calendar::{Date, Time, Timestamp};
+//! use std::string::{println};
+//! use std::zone::{TimeZone};
+//!
+//! fn main() with Alloc, Panic, Stdout {
+//!     let zone = TimeZone::from_posix(b"EST5EDT,M3.2.0,M11.1.0").expect("a rule");
+//!     let t = Timestamp::parse_rfc3339(b"2026-07-04T16:00:00Z").expect("a moment");
+//!     println(f"{zone.at(t)} {zone.period(t).name}");
+//!     for (month, day) in [(3, 7), (3, 8), (11, 1)] {
+//!         let date = Date::new(2026, month, day).expect("a date");
+//!         let two = Time::new(2, 0, 0, 0).expect("a time");
+//!         match zone.resolve(date, two) {
+//!             Once(t) => println(f"{date} is {t}"),
+//!             Twice { earlier, later } => println(f"{date} is {earlier} and {later}"),
+//!             Skipped { change, .. } => println(
+//!                 f"{date} has none: at {change} it is {zone.at(change)}",
+//!             ),
+//!         }
+//!     }
+//! }
+//!
+//! //> 2026-07-04T12:00:00-04:00 EDT
+//! //> 2026-03-07 is 2026-03-07T07:00:00Z
+//! //> 2026-03-08 has none: at 2026-03-08T07:00:00Z it is 2026-03-08T03:00:00-04:00
+//! //> 2026-11-01 is 2026-11-01T07:00:00Z
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! **No zone is built in.** Governments change their clocks several times a year, often with days
+//! of notice, so the rules are a file of the machine that its system keeps up to date, and not a
+//! part of a program that was built last year. [`TimeZone::load`] reads one by its name,
+//! `America/Montreal`, from the directory it is given, `/usr/share/zoneinfo` on most systems;
+//! [`TimeZone::system`] reads the one the machine is set to; [`TimeZone::from_tzif`] takes the bytes
+//! of such a file, which a program meant for a machine without them can hold in a `const`.
+//! Nothing here reads a file or a variable that its row and its arguments do not name.
+//!
+//! A program reaches those directories when it is handed them, `--dir /etc --dir
+//! /usr/share/zoneinfo` of `weir run` or `WEIR_RT='--dir /etc --dir /usr/share/zoneinfo'` for one
+//! that is built, by [`std::fs::preopen`]:
+//!
+//! ```weir no_run
+//! use std::calendar::{Timestamp};
+//! use std::fs::{Blocking, preopen};
+//! use std::string::{println};
+//! use std::time::{SystemClock};
+//! use std::zone::{TimeZone};
+//!
+//! fn main() with Alloc, Env, Stdout, Sys {
+//!     with Blocking;
+//!     with SystemClock;
+//!     let (Ok(etc), Ok(zones)) = (preopen(b"/etc"), preopen(b"/usr/share/zoneinfo")) else {
+//!         return println("local time needs --dir /etc and --dir /usr/share/zoneinfo")
+//!     };
+//!     match TimeZone::system(&etc, &zones) {
+//!         Ok(zone) => println(f"{zone.at(Timestamp::now())}"),
+//!         Err(e) => println(f"no local time: {e}"),
+//!     }
+//! }
+//! ```
+//!
+//! Dates in HTTP are always GMT: [`std::calendar::Timestamp::parse_http_date`]. Nothing here panics.
+// A zone keeps its changes decoded, 16 bytes each, and the rule for what comes after them; both
+// ways ask one question, `stretch`: what does the clock show at this second, and until when.
+use buf::{Buf};
+use bytes::{is_ascii_alphabetic, is_ascii_alphanumeric, is_ascii_digit, is_ascii_graphic};
+use calendar::{Date, DateTime, Offset, OffsetDateTime, Time, Timestamp, is_leap_year};
+use cmp::{Eq, DeriveEq};
+use debug::{Debug, DeriveDebug};
+use env::{var};
+use error::{ErrorKind, InvalidData, InvalidInput, IsADirectory, LeavesDirectory, NotFound, NotSeekable};
+use fs::{Dir, Fs};
+use num::{};
+use option::{};
+use result::{};
+use string::{Display, Fmt, Utf8View, put_str};
+
+const DAY: Int = 86400;
+
+// `a` modulo `b`, in `0..b`.
+fn rem_floor(a: Int, b: Int) -> Int requires 0 < b {
+    let r = a % b;
+    if r < 0 { r +% b } else { r }
+}
+
+/// What a zone's clocks do at a moment, [`TimeZone::period`]'s answer.
+pub struct Period: copy {
+    /// How far they are ahead of UTC.
+    pub offset: Offset,
+    /// Whether the zone's rules call it summer time. Ireland's call the winter so, and an offset
+    /// may change with this unchanged: a difference of clocks is a difference of `offset`.
+    pub dst: Bool,
+    /// Its letters, `EST` or, in a zone that has none, `-03`. For a person to read: `CST` is used
+    /// in America, in Cuba and in China. `-00` is a file's word for a time it does not know.
+    pub name: &[u8],
+}
+
+/// The moments at which a zone's clocks show a date and a time.
+///
+/// The first moment of a day, midnight in most zones on most days, but an hour later where the
+/// clocks skip it:
+///
+/// ```weir
+/// use std::calendar::{Date, Time, Timestamp};
+/// use std::string::{println};
+/// use std::zone::{TimeZone};
+///
+/// fn start(zone: &TimeZone, day: Date) -> Timestamp {
+///     match zone.resolve(day, Time::MIDNIGHT) {
+///         Once(t) | Twice { earlier: t, .. } | Skipped { change: t, .. } => t,
+///     }
+/// }
+///
+/// fn main() with Alloc, Panic, Stdout {
+///     let havana = TimeZone::from_posix(b"CST5CDT,M3.2.0/0,M11.1.0/1").expect("a rule");
+///     for d in 7..=8 {
+///         let day = Date::new(2026, 3, d).expect("a date");
+///         println(f"{havana.at(start(&havana, day))}")
+///     }
+/// }
+///
+/// //> 2026-03-07T00:00:00-05:00
+/// //> 2026-03-08T01:00:00-04:00
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub enum Resolved: copy forget {
+    /// They show it once, as they do nearly every time of a year.
+    Once(Timestamp),
+    /// They were set back and show it twice. (Did they show it more often, these are the first
+    /// moment and the last; no place has.)
+    Twice {
+        /// The first time, by the offset before the change.
+        earlier: Timestamp,
+        /// The second, by the offset after it.
+        later: Timestamp,
+    },
+    /// They were set forward past it and never show it.
+    Skipped {
+        /// Where the offset after the change puts it, before the change: 01:30 for 02:30.
+        earlier: Timestamp,
+        /// Where the offset before the change puts it, after the change: 03:30 for 02:30.
+        later: Timestamp,
+        /// The change: the first moment of the new offset.
+        change: Timestamp,
+    },
+}
+
+impl Eq for Resolved = DeriveEq;
+
+impl Debug for Resolved = DeriveDebug;
+
+impl Resolved {
+    /// The moment that iCalendar (RFC 5545, 3.3.5), java.time and JavaScript's Temporal take for
+    /// it: the first of two, and a skipped time as far after the change as it was written, 03:30
+    /// for 02:30. Right for an alarm; a bill or a log that must not count an hour twice or not at
+    /// all looks at the three cases.
+    pub fn compatible(self) -> Timestamp {
+        match self {
+            Once(t) | Twice { earlier: t, .. } | Skipped { later: t, .. } => t,
+        }
+    }
+}
+
+/// Why there is no zone.
+pub enum ZoneError: copy forget {
+    /// The file could not be read; `NotFound` is a zone that is not there, or misspelt.
+    from Unread(ErrorKind),
+    /// The byte at this index of a file is not what the format allows there; the file's length when
+    /// it ends early.
+    Invalid(usize),
+    /// The file counts leap seconds (the `right/` files of some systems), which no [`Timestamp`]
+    /// does: read as though it did not, it would be up to 27 seconds wrong.
+    LeapSeconds,
+    /// The byte at this index of a rule is wrong, or begins a number that is; the rule's length when
+    /// it ends early ([`TimeZone::from_posix`]).
+    BadRule(usize),
+    /// The variable `TZ` names no zone ([`TimeZone::system`]).
+    BadVariable {
+        /// What it holds.
+        value: Variable,
+        /// Why there is no file of that name; `InvalidData` where there is one and it is no zone's.
+        file: ErrorKind,
+        /// Where it is wrong as a rule, when it seems meant for one: it has a number by then.
+        rule: Option<usize>,
+    },
+}
+
+impl Eq for ZoneError = DeriveEq;
+
+impl Debug for ZoneError = DeriveDebug;
+
+impl Display for ZoneError {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Unread(e) => f"the time zone's file: {e}".fmt(),
+            Invalid(i) => f"not a time zone file, at byte {i}".fmt(),
+            LeapSeconds => put_str("a time zone file that counts leap seconds"),
+            BadRule(i) => f"not a time zone rule, at byte {i}".fmt(),
+            BadVariable { value, file, rule } => {
+                f"TZ is \"{value}\": ".fmt();
+                match file {
+                    NotFound => put_str("no such time zone"),
+                    LeavesDirectory => put_str("a path outside the time zone database"),
+                    InvalidData => put_str("its file is no time zone's, or counts leap seconds"),
+                    e => f"its file: {e}".fmt(),
+                };
+                if let Some(i) = rule { f", and not a rule, at byte {i}".fmt() }
+            },
+        }
+    }
+}
+
+// The bytes of a value kept, more than a zone's name or a usual rule has.
+const KEPT: usize = 64;
+
+/// The value of `TZ` as a message shows it, held so that an error owns no memory: its first 64
+/// bytes, `...` after them when there are more, a byte that is no visible ASCII as `?`.
+pub struct Variable: copy forget {
+    text: [u8; KEPT],
+    len: usize,
+}
+
+impl Variable {
+    fn of(value: &[u8]) -> Variable {
+        let text = [0u8; KEPT];
+        for i in 0..KEPT {
+            if i < value.len() {
+                text[i] = if is_ascii_graphic(value[i]) { value[i] } else { b'?' }
+            }
+        };
+        Variable { text, len: value.len() }
+    }
+
+    fn view(&self) -> &[u8] {
+        if self.len <= KEPT { &self.text[..self.len] } else { &self.text[..] }
+    }
+}
+
+impl Eq for Variable {
+    fn eq(&self, other: &Variable) -> Bool {
+        self.len == other.len && self.view() == other.view()
+    }
+}
+
+impl Display for Variable {
+    fn fmt(&self) with Fmt {
+        Fmt.put(Utf8View::prefix(self.view()));
+        if KEPT < self.len { put_str("...") }
+    }
+}
+
+impl Debug for Variable {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+// What a clock shows for a while: `name` is `names[at..at + len]`.
+struct Kind: copy forget {
+    offset: Offset,
+    at: u16,
+    len: u8,
+    dst: Bool,
+}
+
+// From the second `at` on, `kind`.
+struct Change: copy forget {
+    at: Int,
+    kind: Kind,
+}
+
+// What the clock shows at a second and until `end`, the first second it may differ; `Int::MAX`
+// for ever.
+struct Stretch: copy {
+    kind: Kind,
+    end: Int,
+}
+
+// Its first day, counted from 1970's, and whether it has a 29 February.
+struct Year: copy {
+    first: Int,
+    leap: Bool,
+}
+
+impl Year {
+    // `n` in 1900 to 2500.
+    fn of(n: Int) -> Year {
+        let y = n -% 1;
+        let first = 365 *% y +% y / 4 -% y / 100 +% y / 400 -% 719162;
+        Year { first, leap: is_leap_year(n) }
+    }
+}
+
+const DAYS: [Int; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
+
+// The days of the first `months` months of a year that is no leap year.
+fn days_of(months: usize) -> Int {
+    if months < DAYS.len() { DAYS[months] } else { 365 }
+}
+
+// A change of every year: `secs` seconds of UTC after the start of a day.
+struct Yearly: copy forget {
+    // How many days after 1 January, one more in a leap year where `shifts`.
+    day: Int,
+    shifts: Bool,
+    // The first of this day of the week from there on, Sunday 0.
+    weekday: Option<Int>,
+    secs: Int,
+}
+
+impl Yearly {
+    // The second it falls on in `y`, counted from 1970.
+    fn second_in(self, y: Year) -> Int {
+        let day = y.first +% self.day +% if self.shifts && y.leap { 1 } else { 0 };
+        // Day 0 of 1970 was a Thursday.
+        if let Some(w) = self.weekday { day +%= rem_floor(w -% 4 -% day, 7) };
+        day *% DAY +% self.secs
+    }
+}
+
+// What holds from the last change on.
+enum Rule: copy forget {
+    Same(Kind),
+    // `summer` from each `start` to the `end` that follows it, `winter` else.
+    Seasons { winter: Kind, summer: Kind, start: Yearly, end: Yearly },
+}
+
+// The Gregorian calendar repeats after 400 years, weekdays too.
+const CYCLE: Int = 12622780800;
+
+// The mean length of its year.
+const YEAR: Int = 31556952;
+
+impl Rule {
+    fn stretch(self, t: Int) -> Stretch {
+        let (winter, summer, start, end) = match self {
+            Same(kind) => return Stretch { kind, end: Int::MAX },
+            Seasons { winter, summer, start, end } => (winter, summer, start, end),
+        };
+        // The same second of 1970 to 2369.
+        let r = rem_floor(t, CYCLE);
+        // A change may be written up to a week outside its year, and an offset moves it by a day.
+        // Ten days on, the start of the year after `year` is still to come.
+        let year = 1970 +% (r +% 10 *% DAY) / YEAR;
+        // The last summer to have started decides: one before it ends no later. A summer that
+        // starts as another ends leaves no winter between.
+        let next: Option<Int> = None;
+        for _ in 0..4 {
+            let y = Year::of(year);
+            let from = start.second_in(y);
+            if from <= r {
+                let to = end.second_in(y);
+                if to < from { to = end.second_in(Year::of(year +% 1)) };
+                if r < to { return Stretch { kind: summer, end: t +| (to -% r) } };
+                let to = next ?? start.second_in(Year::of(year +% 1));
+                return Stretch { kind: winter, end: t +| (to -% r) }
+            };
+            next = Some(from);
+            year -%= 1
+        };
+        Stretch { kind: winter, end: Int::MAX }
+    }
+}
+
+/// The clocks of a place, from its first zone to every year to come: a table of the changes that
+/// were, and a rule for those after them. It owns its table, 16 bytes a change (New York has at
+/// most 236, Gaza 308), and answers with no allocation, in the time of a binary search or of the
+/// rule's two dates. Share one as any value, `arc(zone)`.
+pub struct TimeZone {
+    // Until the first change.
+    first: Kind,
+    // Ascending.
+    changes: Buf<Change>,
+    rule: Rule,
+    names: Buf<u8>,
+    // No clock of the zone is behind `least` or ahead of `most`.
+    least: Int,
+    most: Int,
+}
+
+/// How many changes its table has; two zones are told apart by what they answer.
+impl Debug for TimeZone {
+    fn debug(&self) with Fmt {
+        f"TimeZone({self.changes.len()} changes)".fmt()
+    }
+}
+
+// The moment `secs` and `nanos`, held to `Timestamp`'s range.
+fn moment(secs: Int, nanos: u32) -> Timestamp {
+    match Timestamp::new(secs, nanos) {
+        Some(t) => t,
+        None => if secs < 0 { Timestamp::MIN } else { Timestamp::MAX },
+    }
+}
+
+impl TimeZone {
+    // A zone of these parts; `least` and `most` are read off them.
+    fn of<r>(
+        first: Kind,
+        changes: Buf<Change> in r,
+        rule: Rule,
+        names: Buf<u8> in r,
+    ) -> TimeZone in r {
+        let least = first.offset.as_secs();
+        let most = least;
+        for c in changes.as_slice() {
+            let secs = c.kind.offset.as_secs();
+            if secs < least { least = secs };
+            if most < secs { most = secs }
+        };
+        let (a, b) = match rule {
+            Same(k) => (k, k),
+            Seasons { winter, summer, .. } => (winter, summer),
+        };
+        for k in [a, b] {
+            let secs = k.offset.as_secs();
+            if secs < least { least = secs };
+            if most < secs { most = secs }
+        };
+        TimeZone { first, changes, rule, names, least, most }
+    }
+
+    /// A clock always `offset` from UTC, for what takes a zone where only an offset is known. Its
+    /// name is the offset's text, `UTC` for none.
+    pub fn fixed<r>(offset: Offset) -> TimeZone in r with Alloc in r {
+        let names: Buf<u8> in r = Buf::new();
+        if offset == Offset::UTC {
+            names.extend_from_slice(b"UTC")
+        } else {
+            offset.append_to(&mut names)
+        };
+        let len = names.len().wrap::<u8>();
+        let kind = Kind { offset, at: 0, len, dst: false };
+        TimeZone::of(kind, Buf::new(), Same(kind), names)
+    }
+
+    /// Reads a zone's rule as POSIX writes it in `TZ`, `EST5EDT,M3.2.0,M11.1.0` or
+    /// `<+0330>-3:30`: a name, hours **west** of Greenwich, and where there is summer time its name
+    /// and the two dates that bound it, with RFC 9636's hours of -167 to 167. It holds for all
+    /// years, past ones too, which is seldom so of a place: prefer its file.
+    ///
+    /// The dates are required: C libraries take a `CET-1CEST` without them for the United States'
+    /// rule. A name with no numbers, `EST` or `Europe/Paris`, is a file's, [`TimeZone::load`]'s.
+    pub fn from_posix<r>(b: &[u8]) -> Result<TimeZone in r, ZoneError> with Alloc in r {
+        let names: Buf<u8> in r = Buf::new();
+        let rule = posix(b, &mut names)?;
+        let first = match rule {
+            Same(k) => k,
+            Seasons { winter, .. } => winter,
+        };
+        Ok(TimeZone::of(first, Buf::new(), rule, names))
+    }
+
+    /// Reads the bytes of a TZif file (RFC 9636 and, before it, RFC 8536), what
+    /// `/usr/share/zoneinfo` holds and `zic` writes, of any version: the table of 64-bit times
+    /// where there is one, else that of 32 bits, and the rule after it.
+    ///
+    /// Any bytes may be given. Lengths are checked before anything is allocated, and a zone takes
+    /// 16 bytes for each change, which has 9 in a file (5 in one of version 1); times out of order, an index past its table, an offset
+    /// beyond 25:59:59 and a name with bytes that are no visible ASCII are `Err(Invalid(i))`.
+    pub fn from_tzif<r>(b: &[u8]) -> Result<TimeZone in r, ZoneError> with Alloc in r {
+        let h = Header::read(b, 0)?;
+        let at = HEADER;
+        // The size of a time.
+        let wide: usize = 4;
+        if h.version != 0 {
+            // What follows was written for readers of 64 bits; the first table is for the others.
+            at = HEADER +% h.size(4);
+            h = Header::read(b, at)?;
+            at +%= HEADER;
+            wide = 8
+        };
+        h.check(at -% HEADER)?;
+        let end = at +% h.size(wide);
+        if b.len() < end { return Err(Invalid(b.len())) };
+        // Each part's place, in the file's order.
+        let indexes = at +% h.changes *% wide;
+        let kinds = indexes +% h.changes;
+        let letters = kinds +% h.kinds *% 6;
+        let names: Buf<u8> in r = Buf::from_slice(part(b, letters, h.letters));
+        let table = [Kind { offset: Offset::UTC, at: 0, len: 0, dst: false }; 256];
+        for i in 0..256 {
+            if h.kinds <= i { break };
+            table[i] = kind(b, kinds +% i *% 6, letters, h.letters)?
+        };
+        let changes: Buf<Change> in r = Buf::with_capacity(h.changes);
+        let before = Int::MIN;
+        for i in 0..h.changes {
+            let p = at +% i *% wide;
+            let t = if wide == 8 { be64(b, p) } else { be32(b, p) };
+            if t <= before && i != 0 { return Err(Invalid(p)) };
+            before = t;
+            let k = usize::from(byte(b, indexes +% i));
+            if h.kinds <= k || 256 <= k { return Err(Invalid(indexes +% i)) };
+            changes.push(Change { at: t, kind: table[k] })
+        };
+        let last = match changes.last() {
+            Some(c) => c.kind,
+            None => table[0],
+        };
+        let rule = Same(last);
+        if wide == 8 {
+            // The rule stands on a line of its own.
+            if byte(b, end) != b'\n' { return Err(Invalid(end)) };
+            let line = part(b, end +% 1, b.len());
+            let Some((text, _)) = line.split_once(b'\n') else { return Err(Invalid(b.len())) };
+            if !text.is_empty() {
+                rule = match posix(text, &mut names) {
+                    Ok(rule) => rule,
+                    Err(BadRule(i)) => return Err(Invalid(end +% 1 +% i)),
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        Ok(TimeZone::of(table[0], changes, rule, names))
+    }
+
+    /// The zone called `name`, `Asia/Kolkata`, of the compiled time zone database in `zones`: the
+    /// file at that path beneath it, of at most 64 KiB (the largest today has 4). `UTC` and
+    /// `Etc/UTC` need no file, so a machine without the database has them. Each call reads the
+    /// file: keep the zone, and load it again to see a new release of the database.
+    ///
+    /// A name may come from a request: one that leaves the directory is
+    /// `Err(Unread(LeavesDirectory))`, and what is no regular file is refused unopened, a FIFO as
+    /// `NotSeekable`. Any zone file there answers, those that are no place's too (`posixrules`).
+    pub fn load(zones: &Dir, name: &[u8]) -> Result<TimeZone, ZoneError> with Alloc portable, Fs {
+        if name is b"UTC" | b"Etc/UTC" { return Ok(TimeZone::fixed(Offset::UTC)) };
+        // Opening a FIFO waits for whoever writes it.
+        let kind = zones.metadata(name)?;
+        if kind.is_dir() { return Err(Unread(IsADirectory)) };
+        if !kind.is_file() { return Err(Unread(NotSeekable)) };
+        let b: Buf<u8> = zones.read_all_within(name, LARGEST)?;
+        TimeZone::from_tzif(&b)
+    }
+
+    /// The zone the machine, or the person who runs the program, is set to: the variable `TZ`,
+    /// and with none `localtime` in `etc`, the directory `/etc`. `zones` is the database, as
+    /// [`TimeZone::load`] takes it.
+    ///
+    /// `TZ` is a rule ([`TimeZone::from_posix`]) or a name, after a `:` or not. A whole path is
+    /// `/etc/localtime` or leads into the system's database, `/usr/share/zoneinfo/Asia/Tokyo` (or
+    /// `zoneinfo` in `/usr/lib`, `/usr/share/lib` or `/etc`), and the name is looked up in `zones`;
+    /// any other is `LeavesDirectory`. `localtime` is a file, or a link into the database, whose
+    /// name is looked up likewise.
+    ///
+    /// An empty `TZ`, and a machine with no `localtime`, are UTC, as C has it. A `TZ` that names
+    /// no zone is [`ZoneError::BadVariable`], where C says UTC and nothing else.
+    pub fn system(etc: &Dir, zones: &Dir) -> Result<TimeZone, ZoneError> with
+        Alloc portable,
+        Env,
+        Fs,
+    {
+        let Some(v) = var(b"TZ") else { return localtime(etc, zones) };
+        let value = v.as_slice();
+        let name = value.strip_prefix(b":").unwrap_or(value);
+        if name.is_empty() { return Ok(TimeZone::fixed(Offset::UTC)) };
+        let rule = match TimeZone::from_posix(name) {
+            Ok(zone) => return Ok(zone),
+            Err(BadRule(i)) => if numbered(name, i) { Some(i) } else { None },
+            Err(_) => None,
+        };
+        let found = if name == b"/etc/localtime" {
+            localtime(etc, zones)
+        } else if !name.starts_with(b"/") {
+            TimeZone::load(zones, name)
+        } else {
+            match name_in(name) {
+                Some(name) => TimeZone::load(zones, name),
+                None => Err(Unread(LeavesDirectory)),
+            }
+        };
+        let file = match found {
+            Ok(zone) => return Ok(zone),
+            Err(Unread(e)) => e,
+            Err(_) => InvalidData,
+        };
+        Err(BadVariable { value: Variable::of(name), file, rule })
+    }
+
+    // What the clocks show at the second `t`.
+    fn stretch(&self, t: Int) -> Stretch {
+        let cs = self.changes.as_slice();
+        let n = cs.len();
+        if n == 0 || cs[n - 1].at <= t { return self.rule.stretch(t) };
+        // The first change after `t` is in `lo..=hi`.
+        let lo: usize = 0;
+        let hi = n - 1;
+        while lo < hi {
+            let mid = lo +% (hi -% lo) / 2;
+            if mid < n && cs[mid].at <= t { lo = mid +% 1 } else { hi = mid }
+        };
+        let kind = if 1 <= lo <= n { cs[lo - 1].kind } else { self.first };
+        Stretch { kind, end: if lo < n { cs[lo].at } else { Int::MAX } }
+    }
+
+    /// The moment `t` as the clocks there show it. Every moment has one answer.
+    pub fn at(&self, t: Timestamp) -> OffsetDateTime {
+        OffsetDateTime::new(t, self.stretch(t.as_secs()).kind.offset)
+    }
+
+    /// What the clocks there do at `t`: [`TimeZone::at`]'s offset, and what people call it.
+    pub fn period(&self, t: Timestamp) -> Period {
+        let k = self.stretch(t.as_secs()).kind;
+        let name = part(&self.names, usize::from(k.at), usize::from(k.len));
+        Period { offset: k.offset, dst: k.dst, name }
+    }
+
+    /// When the clocks there show `time` on `date`: once, twice or never. About two of [`TimeZone::at`]'s
+    /// lookups; a file made to be slow, thousands of changes within hours, costs one for each.
+    pub fn resolve(&self, date: Date, time: Time) -> Resolved {
+        // The reading, as though it were UTC.
+        let read = DateTime::new(date, time).to_timestamp();
+        let secs = read.as_secs();
+        let nanos = read.subsec_nanos();
+        // No moment outside these shows it, so few stretches are looked at: one, or the two about
+        // a change.
+        let from = secs -| self.most;
+        let until = secs -| self.least;
+        let found: Option<(Int, Int)> = None;
+        let jumped: Option<(Int, Int, Int)> = None;
+        let s = self.stretch(from);
+        loop {
+            let t = secs -| s.kind.offset.as_secs();
+            if from <= t < s.end {
+                found = match found {
+                    Some((first, _)) => Some((first, t)),
+                    None => Some((t, t)),
+                }
+            };
+            if until < s.end || s.end == Int::MAX { break };
+            let next = self.stretch(s.end);
+            let after = secs -| next.kind.offset.as_secs();
+            if after < s.end <= t && jumped is None { jumped = Some((after, t, s.end)) };
+            from = s.end;
+            s = next
+        };
+        match (found, jumped) {
+            (Some((a, b)), _) if a == b => Once(moment(a, nanos)),
+            (Some((a, b)), _) => Twice { earlier: moment(a, nanos), later: moment(b, nanos) },
+            (None, Some((a, b, change))) => Skipped {
+                earlier: moment(a, nanos),
+                later: moment(b, nanos),
+                change: moment(change, 0),
+            },
+            // At the ends of `Int` alone.
+            (None, None) => Once(moment(secs -| s.kind.offset.as_secs(), nanos)),
+        }
+    }
+}
+
+// The largest file `load` reads.
+const LARGEST: usize = 65536;
+
+// Where systems keep the database, macOS last.
+const DATABASES: [&[u8]; 5] = [
+    b"usr/share/zoneinfo/",
+    b"usr/lib/zoneinfo/",
+    b"usr/share/lib/zoneinfo/",
+    b"etc/zoneinfo/",
+    b"var/db/timezone/zoneinfo/",
+];
+
+// The name of a zone in a path to the system's database, whole or up from `/etc`.
+fn name_in(path: &[u8]) -> Option<&[u8]> {
+    let p = path;
+    while let Some(rest) = p.strip_prefix(b"../") { p = rest };
+    if p.len() == path.len() && !path.starts_with(b"/") { return None };
+    p = past_slashes(p);
+    for &d in &DATABASES {
+        if let Some(name) = p.strip_prefix(d) { return Some(past_slashes(name)) }
+    };
+    None
+}
+
+// `p` without the slashes it begins with.
+fn past_slashes(p: &[u8]) -> &[u8] {
+    while let [b'/', rest @ ..] = p { p = rest };
+    p
+}
+
+// Whether `b` has a digit up to `i`.
+fn numbered(b: &[u8], i: usize) -> Bool {
+    for &c in part(b, 0, i +% 1) { if is_ascii_digit(c) { return true } };
+    false
+}
+
+// The zone `localtime` in `etc` is, or links to.
+fn localtime(etc: &Dir, zones: &Dir) -> Result<TimeZone, ZoneError> with Alloc portable, Fs {
+    let link: Result<Buf<u8>, ErrorKind> = etc.read_link(b"localtime");
+    match &link {
+        Ok(target) => if let Some(name) = name_in(target) { return TimeZone::load(zones, name) },
+        Err(NotFound) => return Ok(TimeZone::fixed(Offset::UTC)),
+        // It is a file.
+        Err(InvalidInput) => (),
+        Err(e) => return Err(Unread(*e)),
+    };
+    TimeZone::load(etc, b"localtime")
+}
+
+// The `n` bytes of `b` from `at`, or as many as there are.
+fn part(b: &[u8], at: usize, n: usize) -> &[u8] {
+    if b.len() <= at { return b"" };
+    let rest = &b[at..];
+    if n <= rest.len() { &rest[..n] } else { rest }
+}
+
+// The byte of `b` at `at`, 0 past its end.
+fn byte(b: &[u8], at: usize) -> u8 {
+    if at < b.len() { b[at] } else { 0 }
+}
+
+// The number at `at`, which the caller has checked is in `b`.
+fn be32(b: &[u8], at: usize) -> Int {
+    if 4 <= b.len() && at <= b.len() - 4 { Int::from(load_be::<i32>(b, at)) } else { 0 }
+}
+
+fn be64(b: &[u8], at: usize) -> Int {
+    if 8 <= b.len() && at <= b.len() - 8 { Int::from(load_be::<i64>(b, at)) } else { 0 }
+}
+
+// The bytes of a header.
+const HEADER: usize = 44;
+
+// A header's version and counts, in the file's order.
+struct Header: copy {
+    version: u8,
+    // UT/local and standard/wall indicators, which only say how the file was written.
+    ut: usize,
+    standard: usize,
+    leaps: usize,
+    changes: usize,
+    kinds: usize,
+    letters: usize,
+}
+
+impl Header {
+    fn read(b: &[u8], at: usize) -> Result<Header, ZoneError> {
+        let head = part(b, at, HEADER);
+        for i in 0.., &c in b"TZif" {
+            if i < head.len() && head[i] != c { return Err(Invalid(at +% i)) }
+        };
+        if head.len() < HEADER { return Err(Invalid(b.len())) };
+        let version = head[4];
+        // A later version adds to an earlier one and changes nothing of it (RFC 9636, 3).
+        if version != 0 && !(version in b'2'..=b'9') { return Err(Invalid(at +% 4)) };
+        Ok(Header {
+            version,
+            ut: load_be::<u32>(head, 20).wrap::<usize>(),
+            standard: load_be::<u32>(head, 24).wrap::<usize>(),
+            leaps: load_be::<u32>(head, 28).wrap::<usize>(),
+            changes: load_be::<u32>(head, 32).wrap::<usize>(),
+            kinds: load_be::<u32>(head, 36).wrap::<usize>(),
+            letters: load_be::<u32>(head, 40).wrap::<usize>(),
+        })
+    }
+
+    // The bytes that follow it, its times of `wide`: below 2^38.
+    fn size(self, wide: usize) -> usize {
+        self.changes *% (wide +% 1) +% self.kinds *% 6 +% self.letters +% self.leaps *% (wide +% 4) +% self.standard +% self.ut
+    }
+
+    // Its counts against each other, and what an index of a byte can reach; it is at `at`.
+    fn check(self, at: usize) -> Result<Unit, ZoneError> {
+        if self.leaps != 0 { return Err(LeapSeconds) };
+        if self.ut != 0 && self.ut != self.kinds { return Err(Invalid(at +% 20)) };
+        if self.standard != 0 && self.standard != self.kinds { return Err(Invalid(at +% 24)) };
+        if self.kinds == 0 || 256 < self.kinds { return Err(Invalid(at +% 36)) };
+        if self.letters == 0 || 512 < self.letters { return Err(Invalid(at +% 40)) };
+        Ok(())
+    }
+}
+
+// The type of local time at `at`, its name among the `n` bytes at `letters`.
+fn kind(b: &[u8], at: usize, letters: usize, n: usize) -> Result<Kind, ZoneError> {
+    let Some(offset) = Offset::from_secs(be32(b, at)) else { return Err(Invalid(at)) };
+    let dst = byte(b, at +% 4);
+    if 1 < dst { return Err(Invalid(at +% 4)) };
+    let from = byte(b, at +% 5);
+    let name = part(b, letters, n);
+    let len: usize = 0;
+    loop {
+        let i = usize::from(from) +% len;
+        // No NUL ends it.
+        if name.len() <= i || 255 < len { return Err(Invalid(at +% 5)) };
+        if name[i] == 0 { break };
+        if !is_ascii_graphic(name[i]) { return Err(Invalid(letters +% i)) };
+        len +%= 1
+    };
+    Ok(Kind { offset, at: u16::from(from), len: len.wrap::<u8>(), dst: dst == 1 })
+}
+
+// Reads the rule `b`, a `TZ` string, the names it gives appended to `names`.
+fn posix<r>(b: &[u8], names: &mut Buf<u8> in r) -> Result<Rule, ZoneError> with Alloc in r {
+    let p = Reader { b, i: 0 };
+    let name = p.name()?;
+    let west = p.hours(24)?;
+    let winter = added(names, name, 0 -% west, false);
+    if p.i == b.len() { return Ok(Same(winter)) };
+    let name = p.name()?;
+    // An hour ahead, unless it says.
+    let summer_west = if p.peek() == b',' { west -% 3600 } else { p.hours(24)? };
+    let summer = added(names, name, 0 -% summer_west, true);
+    // Each date is by the clock that it ends.
+    let start = p.date(west)?;
+    let end = p.date(summer_west)?;
+    if p.i != b.len() { return Err(BadRule(p.i)) };
+    Ok(Seasons { winter, summer, start, end })
+}
+
+// A clock `secs` ahead of UTC, within what an `Offset` holds, its `name` appended to `names`.
+fn added<r>(names: &mut Buf<u8> in r, name: &[u8], secs: Int, dst: Bool) -> Kind with Alloc in r {
+    let at = names.len().wrap::<u16>();
+    names.extend_from_slice(name);
+    let offset = Offset::from_secs(secs) ?? Offset::UTC;
+    Kind { offset, at, len: name.len().wrap::<u8>(), dst }
+}
+
+// A `TZ` string, read up to `i`.
+struct Reader {
+    b: &[u8],
+    i: usize,
+}
+
+impl Reader {
+    // The next byte, 0 at the end.
+    fn peek(&self) -> u8 {
+        byte(self.b, self.i)
+    }
+
+    fn expect(&mut self, c: u8) -> Result<Unit, ZoneError> {
+        if self.peek() != c || self.b.len() <= self.i { return Err(BadRule(self.i)) };
+        self.i +%= 1;
+        Ok(())
+    }
+
+    // `EST`, or `<+0330>` without its brackets: 3 to 255 bytes.
+    fn name(&mut self) -> Result<&{self.b} [u8], ZoneError> {
+        let quoted = self.peek() == b'<';
+        if quoted { self.i +%= 1 };
+        let from = self.i;
+        loop {
+            let c = self.peek();
+            let inside = if quoted {
+                is_ascii_alphanumeric(c) || c == b'+' || c == b'-'
+            } else {
+                is_ascii_alphabetic(c)
+            };
+            if !inside { break };
+            self.i +%= 1
+        };
+        let n = self.i -% from;
+        if n < 3 || 255 < n { return Err(BadRule(self.i)) };
+        if quoted { self.expect(b'>')? };
+        Ok(part(self.b, from, n))
+    }
+
+    // A number of at most `most`.
+    fn number(&mut self, most: Int) -> Result<Int, ZoneError> {
+        let from = self.i;
+        let v = 0;
+        while is_ascii_digit(self.peek()) {
+            v = v *% 10 +% Int::from(self.peek() -% b'0');
+            if most < v { return Err(BadRule(from)) };
+            self.i +%= 1
+        };
+        if self.i == from { Err(BadRule(from)) } else { Ok(v) }
+    }
+
+    // `5`, `-3:30` or `+1:02:03`, in seconds, of at most `most` hours and 59:59.
+    fn hours(&mut self, most: Int) -> Result<Int, ZoneError> {
+        let minus = self.peek() == b'-';
+        if minus || self.peek() == b'+' { self.i +%= 1 };
+        let v = self.number(most)? *% 3600;
+        if self.peek() == b':' {
+            self.i +%= 1;
+            v +%= self.number(59)? *% 60;
+            if self.peek() == b':' {
+                self.i +%= 1;
+                v +%= self.number(59)?
+            }
+        };
+        Ok(if minus { 0 -% v } else { v })
+    }
+
+    // `,M3.2.0/2`, by a clock `west` seconds behind UTC; 2 o'clock unless it says.
+    fn date(&mut self, west: Int) -> Result<Yearly, ZoneError> {
+        self.expect(b',')?;
+        let (day, shifts, weekday) = match self.peek() {
+            // `J60`: from 1, 29 February not counted, so 1 March is 60 in every year.
+            b'J' => {
+                self.i +%= 1;
+                let n = self.between(1, 365)?;
+                (n -% 1, 60 <= n, None)
+            },
+            // `M3.2.0`: the second Sunday of March, from its 8th on; week 5 is the last, from the
+            // seventh day before the next month.
+            b'M' => {
+                self.i +%= 1;
+                let month = self.between(1, 12)?.wrap::<usize>();
+                self.expect(b'.')?;
+                let week = self.between(1, 5)?;
+                self.expect(b'.')?;
+                let weekday = Some(self.number(6)?);
+                if week == 5 {
+                    (days_of(month) -% 7, 2 <= month, weekday)
+                } else {
+                    (days_of(month -% 1) +% (week -% 1) *% 7, 3 <= month, weekday)
+                }
+            },
+            // `59`: from 0, 29 February counted.
+            _ => (self.number(365)?, false, None),
+        };
+        let time = 7200;
+        if self.peek() == b'/' {
+            self.i +%= 1;
+            time = self.hours(167)?
+        };
+        Ok(Yearly { day, shifts, weekday, secs: time +% west })
+    }
+
+    // A number of `least` to `most`.
+    fn between(&mut self, least: Int, most: Int) -> Result<Int, ZoneError> {
+        let from = self.i;
+        let v = self.number(most)?;
+        if v < least { Err(BadRule(from)) } else { Ok(v) }
+    }
+}

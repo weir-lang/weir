@@ -238,6 +238,7 @@ pub fn example_files(ext: &str) -> Vec<PathBuf> {
         "w" => &["examples/core", "tests/examples-extra"],
         _ => &[
             "examples",
+            "examples/archive",
             "examples/bugs",
             "examples/http",
             "examples/bank",

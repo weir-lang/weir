@@ -1,0 +1,310 @@
+//! Entries made into files beneath one directory, whatever their names say.
+//!
+//! An archive may come from anybody. What this makes is beneath the directory it is given: a path
+//! that is absolute or has a `..` is refused, no step of a path is a symbolic link, whether the
+//! archive brought it or it was there, and a link that points out of the directory is not made. Each
+//! directory on the way is opened in the one before it, by a call that opens no link, and what is made
+//! is made in the open one: another program that puts a link in the way meanwhile changes nothing.
+//!
+//! A file is written under a name of its own and renamed when it is whole and its checksum is right,
+//! so what was there stays until then, and is never written through: it may be a link, or another
+//! name of something else.
+
+use entry::{Entry, Kind};
+use error::{Error, Refusal};
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Create, Dir, Existing, Fs, Permissions, Writer};
+use std::string::{String};
+
+// The longest path a system follows.
+const LINK: usize = 4096;
+
+/// What an entry counts beside its bytes: a file system seldom gives one less.
+pub const ENTRY: u64 = 4096;
+
+/// Makes entries beneath a directory.
+pub struct Extractor {
+    // The directory of the last entry, open, and its path: none for the one all are beneath.
+    here: Option<Dir>,
+    path: Buf<u8>,
+    // The bytes that may still be written.
+    left: u64,
+    copied: Box<[u8; 65536]>,
+}
+
+impl Extractor {
+    /// One whose entries come to `most` bytes together, `ENTRY` for each beside its own: a few KiB of an
+    /// archive can ask for a disk, or for every file a disk can have.
+    pub fn new(most: u64) -> Extractor with Alloc portable, Fs local portable {
+        Extractor { here: None, path: Buf::new(), left: most, copied: Box::new([0; 65536]) }
+    }
+
+    /// Makes the entry `e` beneath `dir`, the same at every call, its bytes from the source `from`.
+    /// After `TooMuch` there is no use in more.
+    pub fn make(
+        &mut self,
+        dir: &Dir,
+        e: &Entry,
+        from: fn(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<Unit, Error> with Alloc portable, Fs local portable {
+        self.left = self.left.checked_sub(ENTRY).ok_or(TooMuch)?;
+        let path = clean(&e.path)?;
+        let (parent, name) = path.rsplit_once(b'/') ?? (b"", &path[..]);
+        // The directory all are beneath, as `./`.
+        if e.kind == Directory && name.is_empty() { return Ok(()) };
+        if name.is_empty() { return Err(Refused(NoName)) };
+        match e.kind {
+            Directory => {
+                let at = self.reach(dir, parent, true)?;
+                // Its owner writes in it, whatever it says: its files come later.
+                let mode = Permissions::from_mode(e.mode & 0o777 | 0o700);
+                match at.mkdir_with(name, mode) {
+                    Err(AlreadyExists) => {
+                        at.open_dir_nofollow(name)?;
+                        Ok(())
+                    },
+                    r => Ok(r?),
+                }
+            },
+            File => self.file(dir, parent, name, e.mode, from),
+            Symlink => {
+                let target = e.link.clone();
+                // A zip file has it for the entry's bytes.
+                if target.is_empty() {
+                    let b = [0u8; 512];
+                    loop {
+                        let n = from(&mut b)?;
+                        if n == 0 { break };
+                        let Some(part) = b.get_range(0, n) else {
+                            return Err(System(InputOutputError))
+                        };
+                        target.extend_from_slice(part);
+                        if LINK < target.len() { break }
+                    }
+                };
+                if target.is_empty() || LINK < target.len() { return Err(Refused(BadLink)) };
+                if !stays(&path, &target) { return Err(Refused(LinkLeaves)) };
+                let at = self.reach(dir, parent, true)?;
+                match at.symlink(&target, name) {
+                    Err(AlreadyExists) => {
+                        let spare = spare(|spare| at.symlink(&target, spare))?;
+                        replace(at, &spare, name)
+                    },
+                    r => Ok(r?),
+                }
+            },
+            Hardlink => {
+                let first = clean(&e.link)?;
+                let (within, last) = first.rsplit_once(b'/') ?? (b"", &first[..]);
+                if last.is_empty() { return Err(Refused(NoName)) };
+                let at = self.reach(dir, within, false)?;
+                let m = at.symlink_metadata(last)?;
+                // The same link in another place leads to another.
+                if m.is_symlink() && !stays(&path, &at.read_link(last)?) {
+                    return Err(Refused(LinkLeaves))
+                };
+                if &first[..] == &path[..] { return Ok(()) };
+                let at = self.reach(dir, parent, true)?;
+                // Both names are said from `dir`: a second name in another directory is made by no
+                // open one. It is beneath `dir` whatever stands in the way.
+                match dir.hard_link(&first, &path) {
+                    Err(AlreadyExists) => {
+                        let spare = spare(|spare| {
+                            let path = parent.to_buf();
+                            if !path.is_empty() { path.push(b'/') };
+                            path.extend_from_slice(spare);
+                            dir.hard_link(&first, &path)
+                        })?;
+                        replace(at, &spare, name)?;
+                        // Between two names of one file a rename does nothing and tells nobody.
+                        let _ = at.remove(&spare);
+                        Ok(())
+                    },
+                    r => Ok(r?),
+                }
+            },
+            Sparse => Err(Refused(Holes)),
+            _ => Err(Refused(Device)),
+        }
+    }
+
+    fn file(
+        &mut self,
+        dir: &Dir,
+        parent: &[u8],
+        name: &[u8],
+        mode: u32,
+        from: fn(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<Unit, Error> with Alloc portable, Fs local portable {
+        self.reach(dir, parent, true)?;
+        let at = match &self.here {
+            Some(d) => d,
+            None => dir,
+        };
+        // Less the umask, as `tar` does it for all but root, and with nobody's identity.
+        let how = Create {
+            existing: Existing::Refuse,
+            permissions: Permissions::from_mode(mode & 0o777),
+        };
+        let n = 0u32;
+        let (spare, w) = loop {
+            let spare = spare_name(n);
+            match at.create_with(spare.as_bytes(), how) {
+                Ok(w) => break (spare, w),
+                Err(AlreadyExists) if n < SPARES => n += 1,
+                Err(e) => return Err(System(e)),
+            }
+        };
+        if let Err(e) = fill(w, &mut *self.copied, &mut self.left, from) {
+            // Half a file is worse than none.
+            let _ = at.remove(spare.as_bytes());
+            return Err(e)
+        };
+        replace(at, spare.as_bytes(), name)
+    }
+
+    // Opens the directory `path`; where `making`, those that are missing are made.
+    fn reach(&mut self, dir: &Dir, path: &[u8], making: Bool) -> Result<&Dir, Error> with
+        Alloc portable,
+        Fs local portable,
+    {
+        // From the last one where that is on the way.
+        let rest = match path.try_split_at(self.path.len()) {
+            Some((front, rest)) if front == &self.path[..]
+                && (front.is_empty() || rest.is_empty() || rest.starts_with(b"/")) => rest,
+            _ => {
+                self.here = None;
+                self.path.clear();
+                path
+            },
+        };
+        for name in rest.split(b'/') {
+            if name.is_empty() { continue };
+            let at = match &self.here {
+                Some(d) => d,
+                None => dir,
+            };
+            let next = match at.open_dir_nofollow(name) {
+                Err(NotFound) if making => {
+                    at.mkdir(name)?;
+                    at.open_dir_nofollow(name)
+                },
+                r => r,
+            };
+            let next = match next {
+                Ok(d) => d,
+                Err(NotADirectory) if at.symlink_metadata(name)?.is_symlink() => return Err(
+                    Refused(ThroughLink),
+                ),
+                Err(e) => return Err(System(e)),
+            };
+            self.here = Some(next);
+            if !self.path.is_empty() { self.path.push(b'/') };
+            self.path.extend_from_slice(name)
+        };
+        Ok(match &self.here {
+            Some(d) => d,
+            None => dir,
+        })
+    }
+}
+
+// The names tried for what is not whole, one after another: another run may have left some.
+const SPARES: u32 = 1000;
+
+fn spare_name(n: u32) -> String with Alloc {
+    String::from_fmt(f".archive-{n}")
+}
+
+// Makes something under the first of the spare names that is free.
+fn spare(make: fn(&[u8]) -> Result<Unit, ErrorKind>) -> Result<Buf<u8>, Error> with Alloc {
+    let n = 0u32;
+    loop {
+        let name = spare_name(n);
+        match make(name.as_bytes()) {
+            Err(AlreadyExists) if n < SPARES => n += 1,
+            Err(e) => return Err(System(e)),
+            Ok(()) => return Ok(name.as_bytes().to_buf()),
+        }
+    }
+}
+
+// Gives what is under a spare name its own, in place of what has it, but for a directory.
+fn replace(at: &Dir, spare: &[u8], name: &[u8]) -> Result<Unit, Error> with Fs local portable {
+    let r = at.rename(spare, name);
+    if r.is_err() {
+        let _ = at.remove(spare);
+    };
+    Ok(r?)
+}
+
+// Writes what comes to the new file `w`.
+fn fill(
+    w: Writer,
+    b: &mut [u8],
+    left: &mut u64,
+    from: fn(&mut [u8]) -> Result<usize, Error>,
+) -> Result<Unit, Error> with Fs local portable {
+    loop {
+        let n = from(b)?;
+        if n == 0 { break };
+        // `?` closes the file; a `return` would have to.
+        let part = b.get_range(0, n).ok_or(InputOutputError)?;
+        *left = left.checked_sub(n.wrap::<u64>()).ok_or(TooMuch)?;
+        w.write_all(part)?
+    };
+    Ok(w.close()?)
+}
+
+/// A path as this writes it, its names with one slash between two: refused where it is absolute or
+/// has a `..`, and empty where it has no name, as `./` has none.
+pub fn clean(path: &[u8]) -> Result<Buf<u8>, Error> with Alloc {
+    if path.starts_with(b"/") { return Err(Refused(Absolute)) };
+    let out: Buf<u8> = Buf::new();
+    for name in path.split(b'/') {
+        match name {
+            b"" | b"." => continue,
+            b".." => return Err(Refused(Climbs)),
+            _ => (),
+        };
+        if !out.is_empty() { out.push(b'/') };
+        out.extend_from_slice(name)
+    };
+    Ok(out)
+}
+
+// Whether a link at the clean `path` to `target` leads to a place beneath the directory. Its first
+// names may be `..`, as many as there are directories above it, each a real one. A `..` after a
+// name is refused: that name may be a link, whose parent is another place than it looks.
+fn stays(path: &[u8], target: &[u8]) -> Bool {
+    if target.is_empty() || target.starts_with(b"/") { return false };
+    let above = path.iter().filter(|x| **x == b'/').count();
+    let named = false;
+    for name in target.split(b'/') {
+        match name {
+            b"" | b"." => (),
+            b".." => {
+                if named || above == 0 { return false };
+                above -= 1
+            },
+            _ => named = true,
+        }
+    };
+    true
+}
+
+#[test]
+fn links_stay_beneath_the_directory() with Alloc, Panic {
+    for (path, target, want) in [
+        (b"a", b"b", true),
+        (b"a", b"b/c", true),
+        (b"d/a", b"../b", true),
+        (b"d/a", b"../../b", false),
+        (b"a", b"..", false),
+        (b"a", b"/etc", false),
+        (b"d/e/a", b"x/..", false),
+        (b"d/e/a", b"./.././../x/./y", true),
+        (b"a", b"", false),
+    ] { std::test::assert_eq(stays(path, target), want) }
+}
