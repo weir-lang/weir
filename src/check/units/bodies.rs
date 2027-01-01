@@ -935,12 +935,18 @@ impl<'p> Checker<'p> {
             resume: b.resume,
             facts: hi.facts,
         });
-        let summary = InstSummary {
+        let mut summary = InstSummary {
             why: b.why,
             handler,
             ..s
         };
-        if !bound {
+        if bound {
+            if let Some(hi) = &mut summary.handler {
+                let held = self.canon_bound_loans(h);
+                let facts = std::sync::Arc::make_mut(&mut hi.facts);
+                facts.esc.loans.caps.extend(held);
+            }
+        } else {
             self.canon_glue(h, &summary);
             self.check_canon_conformance(h, &summary);
         }
@@ -982,7 +988,12 @@ impl<'p> Checker<'p> {
         }
         // What it stores behind `self`'s fields outlives it; glue never aborts (R-DropRow).
         let who = format!("the drop glue of `{}`", s.name);
-        self.leave_self(&ctx, &[(&flow, fixed())], &who, &s.fields);
+        let told = self.leave_self(&ctx, &[(&flow, fixed())], &who, &s.fields);
+        for at in std::mem::take(&mut self.glue_stores) {
+            if !told {
+                self.err(Rule::Store, at, crate::check::expr::UNCONFINED);
+            }
+        }
         if !eff.aborts.is_empty() {
             self.err_blamed(
                 Rule::DropRow,

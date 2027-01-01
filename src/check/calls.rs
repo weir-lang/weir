@@ -2296,6 +2296,23 @@ impl<'p> Checker<'p> {
                 msg,
                 "; {h} may hold a borrow of {x} only in {f}, whose boxed closures' type is marked `+ &` and so may capture `&` copies, so a call handed both may have left one there: drop the `+ &` if they capture no borrow, hand {h} and a borrow of {x} to separate calls, or keep the boxed closures in storage of their own"
             );
+        } else {
+            // What an earlier call may have kept of it, as no signature says that it does not.
+            let lends = |l: &&usize| {
+                (ctx.nodes.loans.get(l)).is_some_and(|l| common.iter().any(|x| l.base.contains(x)))
+            };
+            let kept = (g.reach.iter())
+                .flat_map(|&h| flow.origins(h))
+                .filter(lends)
+                .find_map(|l| ctx.nodes.kept_by.get(l));
+            if let Some(by) = kept {
+                let them = if common.len() == 1 { "it" } else { "them" };
+                let _ = write!(
+                    msg,
+                    "; {} reaches {them} by an earlier call of {by}",
+                    who(j)
+                );
+            }
         }
         (msg, owned)
     }
@@ -2926,6 +2943,11 @@ impl<'p> Checker<'p> {
                         self.err_owned((Rule::Store, span), msg, blame, owned);
                     }
                 }
+                // A capability's state may stand for storage `self` borrows: glue stores none there
+                // whatever that has.
+                if elided.is_empty() {
+                    self.glue_store(ctx, flow, h, &kept, span);
+                }
                 // What the payload already reaches it gains nothing from (decision 724). Storage
                 // that only gains is judged by what is stored there, on every pass of a loop: the
                 // last, which reports, finds there what the one before stored.
@@ -3071,6 +3093,12 @@ impl<'p> Checker<'p> {
                     .filter(|o| !mine.contains(o))
                     .collect();
                 if !nodes.is_empty() && !kept.is_empty() {
+                    if ctx.self_ty.is_some() {
+                        let at = self.store_reach(ctx, flow, &nodes);
+                        for (h, kept) in self.gains(ctx, flow, &at, &kept, None) {
+                            self.glue_store(ctx, flow, h, &kept, span);
+                        }
+                    }
                     self.add_origins(ctx, flow, &nodes, &kept, None, span);
                 }
             }
@@ -4976,6 +5004,7 @@ impl<'p> Checker<'p> {
             let kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
+            self.glue_store(ctx, flow, x, &kept, *span);
             self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
         }
         // What it stored behind the payload's own `&mut`s lies where those point (clause 9).

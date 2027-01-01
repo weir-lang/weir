@@ -337,7 +337,7 @@ impl Checker<'_> {
             call: None,
             closure: false,
         };
-        self.shared_ends_exclusive(ctx, flow, &lp, l, end, e.span);
+        self.shared_ends_exclusive(ctx, flow, &lp, (l, &BTreeSet::new()), end, e.span);
         Some(l)
     }
 
@@ -537,7 +537,7 @@ impl Checker<'_> {
                     closure,
                 },
             };
-            self.shared_ends_exclusive(ctx, flow, &lp, l, end, e.span);
+            self.shared_ends_exclusive(ctx, flow, &lp, (l, &BTreeSet::new()), end, e.span);
             // Exempt as there: the loans it is reached through and the two-phase operands.
             if behind && !ctx.unfrozen_state(&lp) {
                 let mut keep = ctx.reached_through(&lp, l);
@@ -897,7 +897,7 @@ impl Checker<'_> {
             call: None,
             closure: false,
         };
-        self.shared_ends_exclusive(ctx, flow, &tp, l, end, e.span);
+        self.shared_ends_exclusive(ctx, flow, &tp, (l, &BTreeSet::new()), end, e.span);
         Some(l)
     }
 
@@ -947,7 +947,8 @@ impl Checker<'_> {
     ///   (`two_phase_loans`, clause 16): `v.push(v.len())`;
     /// - handler state a `shared` receiver's clause borrows (`unfrozen_state`, clause 4);
     /// - what a closure's capture may have been given, or not (`Loan::repoint`): a write through
-    ///   the capture ends `l` instead (`ended_by`).
+    ///   the capture ends `l` instead (`ended_by`);
+    /// - `spared`, what the storage that keeps `l` held already (`kept_operands`).
     ///
     /// Two more never reach here, by construction: an instance's region loan
     /// (`lend_to_region`), its own hold of the bytes; and storage past a handle, which
@@ -957,7 +958,7 @@ impl Checker<'_> {
         ctx: &mut Ctx,
         flow: &mut Flow,
         lp: &LoanPlace,
-        l: usize,
+        (l, spared): (usize, &BTreeSet<usize>),
         end: LoanEnd,
         span: Span,
     ) {
@@ -965,6 +966,7 @@ impl Checker<'_> {
             return;
         }
         let mut keep = ctx.reached_through(lp, l);
+        keep.extend(spared);
         keep.extend(ctx.two_phase_loans());
         let given = instead(lp);
         let ended: Vec<(usize, Option<usize>)> = (flow.origins.held_loans())
@@ -1395,10 +1397,11 @@ impl Checker<'_> {
     }
 
     /// R-Loan clause 16: an `&mut` operand of `args` whose loan the result `info` of call or
-    /// perform `e` holds is taken past the call, as a borrow of its place written there would be:
-    /// shared where the result lends shared, else exclusive. While the call ran the loan was
-    /// reserved, and its activation ends nothing where the callee's footprint writes nothing, so
-    /// here it ends what that borrow would (clause 14), but what the result holds itself.
+    /// perform `e` holds, or storage the call stored it in, is taken past the call, as a borrow of
+    /// its place written there would be: shared where what holds it lends shared, else exclusive.
+    /// While the call ran the loan was reserved, and its activation ends nothing where the
+    /// callee's footprint writes nothing, so here it ends what that borrow would (clause 14), but
+    /// what the result holds itself, and the shared borrows such storage held before.
     pub(super) fn kept_operands(
         &mut self,
         ctx: &mut Ctx,
@@ -1406,35 +1409,103 @@ impl Checker<'_> {
         (e, args): (&Expr, &[Expr]),
         info: &ExprInfo,
     ) {
-        let kept: Vec<usize> = (args.iter())
-            .filter_map(|a| {
+        let none = BTreeSet::new();
+        let result = match self.carries_borrow(&info.ty) {
+            true => &info.origins,
+            false => &none,
+        };
+        // Storage holds the loan as the callee may have kept it, too (`kept_loan`).
+        let kept: Vec<(usize, usize, Option<usize>, BTreeSet<usize>)> = (args.iter().enumerate())
+            .filter_map(|(i, a)| {
                 let at = LoanAt::Borrow(reserved_operand(a).id);
                 let l = *ctx.nodes.loan_sites.get(&at)?;
                 let excl = ctx.nodes.loans.get(&l).is_some_and(|loan| loan.excl);
-                (excl && info.origins.contains(&l)).then_some(l)
+                let below = ctx.nodes.loan_sites.get(&LoanAt::Kept(a.id)).copied();
+                let stored: BTreeSet<usize> = ([l].into_iter().chain(below))
+                    .flat_map(|l| flow.origins.holders_of(l))
+                    .collect();
+                let held = !stored.is_empty() || result.contains(&l);
+                (excl && held).then_some((i, l, below, stored))
             })
             .collect();
         if kept.is_empty() {
             return;
         }
-        let shared = self.lends_shared(&info.ty);
-        let own = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
-        for l in kept {
+        let of_result = ctx.handed_loans(flow, std::slice::from_ref(result));
+        for (i, l, below, stored) in kept {
+            // Who may have stored it, for a report here and at a later use of the two.
+            let by = (!stored.is_empty()).then(|| self.keeper(ctx, e, i));
+            if let Some(by) = &by {
+                for l in [l].into_iter().chain(below) {
+                    ctx.nodes.kept_by.insert(l, by.clone());
+                }
+            }
+            let mut own: BTreeSet<usize> = [l].into_iter().chain(below).collect();
+            let mut shared = !result.contains(&l) || self.lends_shared(&info.ty);
+            for h in stored {
+                match ctx.stood_ty(h).is_some_and(|t| self.lends_shared(t)) {
+                    true => own.extend(flow.origins(h).iter().copied()),
+                    false => shared = false,
+                }
+            }
             let lp = ctx.nodes.loans[&l].place();
+            let stored_by = by.is_some();
+            let cause = match by {
+                Some(by) => format!("the call of {by}"),
+                None => format!("`{}`, which keeps the borrow it is given", result_text(e)),
+            };
             if shared {
-                let end = LoanEnd::Shared {
-                    borrow: result_text(e),
-                    place: ctx.nodes.loans[&l].what.trim_start_matches("&mut ").into(),
-                    call: None,
-                    closure: false,
+                let end = match stored_by {
+                    true => LoanEnd::Write(cause),
+                    false => LoanEnd::Shared {
+                        borrow: result_text(e),
+                        place: ctx.nodes.loans[&l].what.trim_start_matches("&mut ").into(),
+                        call: None,
+                        closure: false,
+                    },
                 };
-                self.shared_ends_exclusive(ctx, flow, &lp, l, end, e.span);
+                self.shared_ends_exclusive(ctx, flow, &lp, (l, &own), end, e.span);
             } else {
                 let mut keep = ctx.gone_through(&lp.through);
-                keep.extend(own.iter().copied());
-                let cause = format!("`{}`, which keeps the borrow it is given", result_text(e));
+                keep.extend(of_result.iter().chain(&own).copied());
                 self.end_loans(ctx, flow, &lp, &keep, (cause, e.span));
             }
+        }
+    }
+
+    /// Call or perform `e`, which may keep the borrow it is given as argument `i`: its callee,
+    /// and the parameter where one is declared.
+    fn keeper(&self, ctx: &Ctx, e: &Expr, i: usize) -> String {
+        let (callee, param) = match &e.kind {
+            ExprKind::Call { callee, .. } => (
+                callee,
+                (self
+                    .idx
+                    .callee(callee)
+                    .filter(|_| ctx.lookup(callee).is_none()))
+                .and_then(|f| f.params.get(i))
+                .map(|p| &p.name),
+            ),
+            ExprKind::Perform { cap, op, .. } => (
+                op,
+                (match ctx.lookup(cap) {
+                    Some(Binding::Cap(c)) => self.idx.effect_decl(&c.sig.effect),
+                    _ => None,
+                })
+                .and_then(|d| d.ops.iter().find(|o| o.name == *op))
+                .and_then(|o| o.params.get(i))
+                .map(|p| &p.name),
+            ),
+            _ => unreachable!("only a call or a perform keeps an operand"),
+        };
+        match param {
+            Some(p) => {
+                format!("`{callee}`, which may keep the borrow its parameter `{p}` is given")
+            }
+            None => format!(
+                "`{callee}`, which may keep the borrow of argument {}",
+                i + 1
+            ),
         }
     }
 

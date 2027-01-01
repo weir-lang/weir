@@ -20,6 +20,7 @@ use check::conform;
 use check::hands;
 use check::hands::{Met};
 use check::holds::{positions};
+use check::into;
 use check::into::{holds_code};
 use check::kind::{Owns};
 use check::lead;
@@ -1067,9 +1068,28 @@ pub fn hidden(cx: &mut Cx) with Alloc, Panic {
 }
 
 // A value of type `t` was destroyed: its glue may write by what that holds, and the clause that takes its
-// storage back is one of who supplied the capability.
-pub fn destroys(cx: &mut Cx, t: TyId) with Alloc, Panic {
-    notes(cx, if cx.owns(t).any(Owns::RUNS) { Wrote::Hidden } else { Wrote::Backed })
+// storage back is one of who supplied the capability. `l`: the local that held it.
+pub fn destroys(cx: &mut Cx, l: LocalId, t: TyId) with Alloc, Panic {
+    let runs = cx.owns(t).any(Owns::RUNS);
+    if runs && shows_mut(cx, t) { aim::wields(cx, l, None) };
+    notes(cx, if runs { Wrote::Hidden } else { Wrote::Backed })
+}
+
+// Code handed `a`, of type `t`, wrote by it what is not told: whatever an `&mut` in it leads to, too. One
+// that is no more than an `&mut` writes where it points, as its call says.
+fn wrote_by(cx: &mut Cx, a: &Expr, t: TyId) with Alloc, Panic {
+    let u = if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) { u } else { t };
+    if shows_mut(cx, u) { aim::handed(cx, a) }
+}
+
+// Whether a value of type `t` holds an `&mut` that the type says, or code: what one of a type parameter may
+// hold came from the caller, and is of nothing lent here.
+fn shows_mut(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if !cx.has_mut(t) { return false };
+    let held: Buf<TyId> = Buf::new();
+    into::positions(cx, t, &mut held);
+    held.iter().any(|b| !(cx.ty(*b) is Ty::Borrow(Mutability::Shared, _) | Ty::Owner(_, _, _)))
+        || holds_lock(cx, t)
 }
 
 // Code here wrote `w`, and does wherever the closure around it runs.
@@ -1081,8 +1101,9 @@ fn notes(cx: &mut Cx, w: Wrote) with Alloc, Panic {
 // Whether code handed `a`, of type `t`, may write by it what is not told: not what an `&mut` place lends,
 // nor what a closure known here writes.
 fn is_unknown(cx: &mut Cx, a: &Expr, t: TyId) -> Bool with Alloc, Panic {
-    if !hands::may_write(cx, t) { return false };
     let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
+    // The `&mut`s among a buffer's elements go with it.
+    if !hands::may_write(cx, t) && (is_mut || !shows_mut(cx, t)) { return false };
     match bare(a) {
         Expr::Borrow(Mutability::Mut, _) => !is_mut || holds_lock(cx, t),
         Expr::Var(x) => {
@@ -1233,7 +1254,11 @@ pub fn calls(cx: &mut Cx, args: &[Expr], ts: &[TyId], ret: TyId) with Alloc, Pan
     };
     for &t in ts { brings(cx, t) };
     let unknown = false;
-    for a in args, &t in ts { unknown |= is_unknown(cx, a, t) };
+    for a in args, &t in ts {
+        if !is_unknown(cx, a, t) { continue };
+        unknown = true;
+        wrote_by(cx, a, t)
+    };
     if unknown { hidden(cx) };
     codes_run(cx, args);
     gains(cx, args, ts);
@@ -1474,7 +1499,10 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId], ret: TyId) with Allo
         let p = rows(&cx.prog.params, f.params)[i].ty;
         // Only the callee's own code sees one it declares at its type parameters alone.
         if !hands::is_opaque(cx, p, &met.seen) {
-            unknown |= is_unknown(cx, a, t);
+            if is_unknown(cx, a, t) {
+                unknown = true;
+                wrote_by(cx, a, t)
+            };
             // What it is handed at a type parameter, that code writes by.
             let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
             if is_mut && cx.ty(p) is Ty::Param(_) && let Some(at) = lent(cx, a, None) {
