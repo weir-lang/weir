@@ -116,6 +116,9 @@ impl Clone for Spot = DeriveClone;
 // The elements a loan that is taken names itself.
 const NEW: Dep = Dep(0xffff_ffff);
 
+// Those past it name what may be one of several (`Lending::starts`).
+const LOANS: Dep = Dep(0xff00_0000);
+
 impl Spot {
     pub fn new() -> Spot with Alloc {
         Spot {
@@ -190,15 +193,36 @@ impl Spot {
         };
         self.below.retain(|b| o.below.contains(b));
         self.by.union_with(&o.by);
-        if self.part != o.part {
-            // No range is known that both are of.
-            self.part = None;
-            self.within = None
-        } else if self.within != o.within {
-            self.within = Some(NEW)
-        };
+        if self.part != o.part { self.part = None };
         agrees(&mut self.path, &o.path)
     }
+
+    // What an index of a slice there counts from: the range it is, or what it is some of.
+    fn start(&self) -> Option<Dep> {
+        self.part.or(self.within)
+    }
+}
+
+// What a slice starts at that may start at `a` or at `b`: the same for the same ones.
+fn from_either(all: &mut Buf<Buf<Option<Dep>>>, a: Option<Dep>, b: Option<Dep>) -> Option<Dep> with
+    Alloc,
+    Panic,
+{
+    if a == b { return a };
+    let of: Buf<Option<Dep>> = Buf::new();
+    for x in [a, b] {
+        let i = if let Some(d) = x && d != NEW && LOANS.0 <= d.0 { usize::from(d.0 - LOANS.0) } else {
+            if !of.contains(&x) { of.push(x) };
+            continue
+        };
+        for &y in &all[i] { if !of.contains(&y) { of.push(y) } }
+    };
+    of.sort_by(|x, y| x.map_or(0, |d| d.0).cmp(&y.map_or(0, |d| d.0)));
+    let at = all.iter().position(|x| x.as_slice() == of.as_slice()) ?? {
+        all.push(of);
+        all.len() - 1
+    };
+    Some(Dep(LOANS.0 + at.wrap::<u32>()))
 }
 
 // `p` is what it and `o` have in common, and anything past that.
@@ -295,6 +319,8 @@ pub struct Lending {
     // that lends.
     pub kept: Buf<(u32, u32)>,
     row: u32,
+    // What a slice that one of several paths gave may start at, which is told by its number here.
+    starts: Buf<Buf<Option<Dep>>>,
     // Whether a loan was found to lend more than was known of it.
     pub news: Bool,
     // What the code writes through its parameters, and those behind which it may change a shape.
@@ -342,6 +368,7 @@ impl Lending {
             hidden: BitSet::new(),
             below: None,
             kept: Buf::new(),
+            starts: Buf::new(),
             row: 0,
             news: false,
             wrote: Buf::new(),
@@ -1086,7 +1113,8 @@ impl Lending {
                 }
             }
         };
-        let s = Spot { base: storage, through, also, by: mine.clone(), ..Spot::new() };
+        let within = self.starts_of(&mine);
+        let s = Spot { base: storage, through, also, within, by: mine.clone(), ..Spot::new() };
         let (all, there): (BitSet<Dep>, BitSet<Dep>) = (BitSet::new(), BitSet::new());
         for d in &mine {
             let l = self.loan(d) ?? continue;
@@ -1432,7 +1460,9 @@ impl Lending {
         };
         out.path.push(At::Any);
         let lent: BitSet<Dep> = BitSet::new();
-        for d in &self.exclusive(&self.contents(&s.base)) {
+        let held = self.exclusive(&self.contents(&s.base));
+        out.within = self.starts_of(&held);
+        for d in &held {
             out.through.insert(d);
             if let Some(l) = self.loan(d) {
                 lent.union_with(&l.at.base);
@@ -1530,18 +1560,53 @@ impl Lending {
             let row = if of == NEW { Some(self.row) } else { self.loan(of).map(|l| l.row) };
             out.push((row ?? return out, up));
             // A loop's pass may have taken it through itself, and of two ranges it is of neither.
-            if up.is_some_and(|u| u == NEW || of != NEW && u.0 >= of.0) { return out };
+            if up.is_some_and(|u| LOANS.0 <= u.0 || of != NEW && u.0 >= of.0) { return out };
             d = up;
             if let Some(u) = d { up = (self.loan(u) ?? return out).at.within }
         };
         out
     }
 
+    // `s` is this place or `o`.
+    pub fn either(&mut self, s: &mut Spot, o: &Spot) with Alloc, Panic {
+        s.within = self.start_of(s, o);
+        s.joins(o)
+    }
+
+    // `s` is this place, or `o`, which `d` leads to.
+    pub fn lies_at(&mut self, s: &mut Spot, d: Dep, o: &Spot) with Alloc, Panic {
+        s.within = self.start_of(s, o);
+        s.lies(d, o)
+    }
+
+    // What a slice that one of `loans` lent starts at.
+    fn starts_of(&mut self, loans: &BitSet<Dep>) -> Option<Dep> with Alloc, Panic {
+        let (out, first): (Option<Dep>, Bool) = (None, true);
+        for d in loans {
+            let at = (self.loan(d) ?? continue).at.start();
+            out = if first { at } else { from_either(&mut self.starts, out, at) };
+            first = false
+        };
+        out
+    }
+
+    // What a slice of `a` or of `b` starts at.
+    fn start_of(&mut self, a: &Spot, b: &Spot) -> Option<Dep> with Alloc, Panic {
+        if a.part == b.part { return from_either(&mut self.starts, a.within, b.within) };
+        from_either(&mut self.starts, a.start(), b.start())
+    }
+
     // `s` is one of the elements there, which the call in row `row` picks.
     pub fn picks(&mut self, s: &mut Spot, row: u32) {
         self.row = row;
-        s.within = s.part;
+        if let Some(of) = s.part { s.within = Some(of) };
         s.part = Some(NEW)
+    }
+
+    // `s` is what the call in row `row` answers with: some of the elements there, which nothing says,
+    // so an index of it is none of what it was made from.
+    pub fn answers(&mut self, s: &mut Spot, row: u32) {
+        if s.part.is_some() { self.picks(s, row) } else { s.within = Some(NEW) }
     }
 
     // Whether two places may share storage.
@@ -2051,7 +2116,6 @@ impl Lending {
         let l = &mut self.loans[i];
         let first = l.at.base.is_empty() && l.at.through.is_empty();
         l.excl = excl;
-        // Cut from itself, it is cut from no range that is known, and apart from none.
         let mine = |d: Option<Dep>| if d == Some(NEW) { Some(l.dep) } else { d };
         let (part, within) = (mine(s.part), mine(s.within));
         if first {
@@ -2059,10 +2123,10 @@ impl Lending {
             l.at.within = within;
             l.at.of = s.of
         } else if l.at.part != part {
-            l.at.part = None;
-            l.at.within = None
-        } else if l.at.within != within {
-            l.at.within = Some(l.dep)
+            l.at.within = from_either(&mut self.starts, l.at.start(), part.or(within));
+            l.at.part = None
+        } else {
+            l.at.within = from_either(&mut self.starts, l.at.within, within)
         };
         let more = l.at.base.union_with(&s.base);
         more |= l.at.behind.union_with(&s.behind);
@@ -2341,8 +2405,8 @@ impl Lending {
 
     // `at` is some of the elements there, of its field `of`.
     pub fn within(&self, cx: &Cx, at: &mut Spot, of: Option<Name>) with Alloc, Panic {
-        at.within = at.part;
         let whole = at.part.is_none();
+        if !whole { at.within = at.part };
         at.part = Some(NEW);
         if !whole || known(&at.path) != at.path.len() { return };
         if let Some(f) = of { at.goes(At::Field(f)) };
