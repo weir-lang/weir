@@ -391,6 +391,8 @@ pub struct Cx {
     // Whether a `use` is at fault, after which nothing is judged by Core W's rules: what the file
     // meant by the names it binds is not known.
     pub astray: Bool,
+    // The files whose text does not parse, by number: no other fault is of one.
+    pub garbled: Buf<u32>,
     // What each item of the files whose bodies are lowered names, of a program that breaks no rule
     // (elab::unused).
     pub named: HashMap<Item, Buf<Item>>,
@@ -451,6 +453,7 @@ impl Cx {
             run: HashSet::new(),
             made: None,
             astray: false,
+            garbled: Buf::new(),
             named: HashMap::new(),
             begun: None,
         }
@@ -491,6 +494,7 @@ impl Cx {
             run: HashSet::new(),
             made: None,
             astray: false,
+            garbled: Buf::new(),
             named: HashMap::new(),
             begun: self.begun.clone(),
         }
@@ -646,10 +650,17 @@ impl Cx {
         self.told_below("W-Arity", f"{what} takes {takes} argument{s}, {given} given")
     }
 
-    // Leaves of the faults said twice at one place one, in the order of the text.
+    // Where `d` is told among the others: in the order of the text, and of a file that does not parse as
+    // its reader came on it, the cause before what follows from it.
+    pub fn rank(&self, d: &Diagnostic) -> (u32, u32, u32) {
+        if self.garbled.contains(&d.at.file) { return (d.at.file, 0, 0) };
+        (d.at.file, d.at.lo, d.at.hi)
+    }
+
+    // Leaves of the faults said twice at one place one, in order.
     pub fn once(&mut self) with Alloc, Panic {
         let all = take(&mut self.faults);
-        all.sort_by_key(|d| (d.at.file, d.at.lo, d.at.hi));
+        all.sort_by_key(|d| self.rank(d));
         for d in all.into_iter() {
             let told = self.faults.iter().rev().take_while(|e| e.at == d.at).any(|e| {
                 e.code == d.code && e.text.as_bytes() == d.text.as_bytes()
