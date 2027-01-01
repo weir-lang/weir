@@ -410,7 +410,8 @@ land branch: _host-room
             stable) set -- env RUSTC_WRAPPER= CARGO_TARGET_DIR="$tree/target/stable" just stable ;;
             model) set -- just model target/proofs/model ;;
             mdiff) set -- env MODEL_DIFF_PIN=1 just model-diff ;;
-            mmd) set -- just model-matrices-diff $mmd ;;
+            # A worker for each of the landing's cpus, whatever it holds at first: it is given the rest as they free.
+            mmd) set -- env MODEL_MATRICES_JOBS="$widest" just model-matrices-diff $mmd ;;
             mats) set -- env -u WEIR just matrices $mats ;;
             # Builds the binaries and records how cargo runs each (the runner), running none.
             tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_NATIVE_SINCE="$start" WEIR_STD_DEMAND_SINCE="$start" WEIR_LAND_CAPTURE="$cap/run" SELFHOST_SUITES="$selfhost" bash -c 'cargo test -q --profile gate --no-fail-fast "$@" && { [ -z "$SELFHOST_SUITES" ] || cargo test -q --profile gate --no-fail-fast $SELFHOST_SUITES "$@"; }' tests --config "target.$host.runner = ['$logs/runner']" ;;

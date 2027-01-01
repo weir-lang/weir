@@ -115,7 +115,7 @@ t:cli 34
 t:spec 4 1.4
 EOF
 # A long suite waits for each short one to start, whatever order they were queued in.
-plan=$(printf '%s\n' 'mask 8 2' 'free 0,1 2,3 4,5 6,7' 'pending 0' 'queue t:native 13000 800 grow' 'queue t:lib 600 - grow' 'queue t:std 3000 300 grow' 'queue t:lsp 160 - grow' | python3 "$here/scripts/land_sched.py" plan)
+plan=$(printf '%s\n' 'mask 8 2' 'free 0,1 2,3 4,5 6,7' 'pending 0' 'queue t:native 13000 800' 'queue t:lib 600 -' 'queue t:std 3000 300' 'queue t:lsp 160 -' | python3 "$here/scripts/land_sched.py" plan)
 [ "$(cut -d' ' -f2 <<<"$plan" | head -2 | sort | tr '\n' ' ')" = "t:lib t:lsp " ] || { echo "land_test: a long suite starts before a short one: $plan" >&2; exit 1; }
 # What a landing holds back (decision 17065), over plain data.
 python3 - "$here/scripts" <<'EOF' || { echo "land_test: land_aside picks the wrong work" >&2; exit 1; }
