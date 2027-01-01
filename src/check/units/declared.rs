@@ -308,6 +308,7 @@ impl<'p> Checker<'p> {
         // (`told_stores`); a result with no line may borrow every one that is a borrow.
         let none = (0..f.params.len()).map(|i| (i, BTreeSet::new()));
         top.gains = none.collect();
+        top.unstored = BTreeSet::new();
         let borrowed = (f.params.iter().enumerate()).filter(|(_, p)| self.lends(&p.ty));
         top.returned = borrowed.map(|(i, _)| i).collect();
         (top.gains, top.returned) = read_stores(self.told_stores(f, &top));
@@ -633,6 +634,8 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         writes,
         moves,
         gains,
+        // No interface says it.
+        unstored: _,
         returned,
         // A function has none.
         within: _,
@@ -960,6 +963,7 @@ mod tests {
             writes,
             moves,
             gains,
+            unstored: _,
             returned,
             within: _,
             destroys,
@@ -1033,6 +1037,7 @@ mod tests {
             writes,
             moves,
             gains,
+            unstored: BTreeSet::new(),
             returned,
             within: BTreeSet::new(),
             destroys,

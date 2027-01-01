@@ -6075,6 +6075,11 @@ impl<'p> Checker<'p> {
             .iter()
             .any(|c| RootEffect::from_name(&c.sig.effect).is_none_or(|r| r == RootEffect::Lock));
         a.gains.clone_from(&summary.gains);
+        if ctx.self_ty.is_some() {
+            for i in &summary.unstored {
+                a.gains.entry(*i).and_modify(|from| _ = from.remove(i));
+            }
+        }
         // It stores there none of the borrows its parameters are, where it can only move values;
         // one it is handed as a type parameter's value (`v: V`, `V = &Int`) moves whole.
         let marked =
