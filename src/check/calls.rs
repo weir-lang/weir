@@ -4757,7 +4757,7 @@ impl<'p> Checker<'p> {
                 ctx.pin_callbacks([&g], &Pin::giving(got.iter()));
                 Unseen::Callback(&g).run(&mut here);
                 self.unseen_body_writes(ctx, flow, &declared, span);
-                self.pin_handed(ctx, flow, &here.calls, &a.origins, span);
+                self.pin_handed(ctx, flow, &here.calls, (&a.origins, &declared), span);
             }
             (None, None) if boxed => {
                 let call = (callee, &declared[..], span);
@@ -7105,8 +7105,52 @@ impl<'p> Checker<'p> {
             // Of what it pinned, that which it may hand the closure, whose own frames alone move
             // by a handler it installs: its own where it says so, an argument but for a `fn`.
             let (mut handed, mut reached) = (Vec::new(), BTreeSet::new());
+            let mut given = Pin {
+                handed: sum.handed,
+                ..Pin::default()
+            };
             if sum.handed {
                 handed.clone_from(&pin.why);
+            }
+            for t in &sum.handed_of {
+                let Some((_, ty)) = sub.iter().find(|(n, _)| n == t) else {
+                    continue;
+                };
+                let hands = |what: &str| {
+                    let m = format!(
+                        "`{callee}` hands the callback passed for `{}` values of `{t}`, {what}",
+                        p.name
+                    );
+                    (span, m, fixed())
+                };
+                if !self.portable(ty) {
+                    handed.push(hands(&format!("here `{ty}`, which is not portable")));
+                    match self.portable_but_for(ty) {
+                        Some(of) => given.handed_of.extend(of),
+                        None => given.handed = true,
+                    }
+                }
+                if !self.carries_borrow(ty) {
+                    continue;
+                }
+                // What such a value borrows it has from an argument, or from a capability whose
+                // ops answer one.
+                for (i, o) in per_arg.iter().enumerate() {
+                    self.hand_over(ctx, flow, o, &mut given);
+                    reached.extend(flow.reach(o).iter().copied());
+                    if let Some(d) = self.non_portable_dep(ctx, flow, o) {
+                        handed.push(hands(&format!(
+                            "which may borrow what argument {} does, {}",
+                            i + 1,
+                            ctx.non_portable_storage(d)
+                        )));
+                    }
+                }
+                let asks = |c: &CapParam| c.effect_args.iter().any(|(a, _)| mentions(a, t));
+                if f.caps.iter().any(asks) {
+                    handed.push(hands("which may borrow what a capability supplied holds"));
+                    given.handed = true;
+                }
             }
             for &i in &sum.holds {
                 let (Some(arg), Some(o)) = (args.get(i), per_arg.get(i)) else {
@@ -7149,6 +7193,7 @@ impl<'p> Checker<'p> {
                 let nodes = flow.reach(o);
                 if !matches!(f.params.get(i).map(|p| &p.ty), Some(Ty::Fn(_))) {
                     handed.extend(why.clone());
+                    self.hand_over(ctx, flow, o, &mut given);
                     reached.extend(nodes.iter().copied());
                 }
                 pin.why.extend(why);
@@ -7205,7 +7250,8 @@ impl<'p> Checker<'p> {
                 here.join_here(c.eff.clone());
                 calls.extend(c.eff.calls.iter().cloned());
             }
-            pin.handed = !handed.is_empty();
+            pin.handed = given.handed;
+            pin.handed_of = given.handed_of;
             self.callback_cleanup(ctx, (&what, p, sum), (c.as_deref(), a), &got, &mut here);
             // Code on the path of an abort out of the closure may move the task: what each of
             // its aborts carries must move with it, and a callback of this code it passes on or
@@ -9894,11 +9940,16 @@ impl<'p> Checker<'p> {
         ctx: &mut Ctx,
         flow: &Flow,
         calls: &VecSet<String>,
-        origins: &[BTreeSet<usize>],
+        (origins, tys): (&[BTreeSet<usize>], &[Ty]),
         span: Span,
     ) {
         let mut pin = Pin::default();
+        // A value of a type parameter's may borrow what this code does not see.
+        for t in tys {
+            pin.handed_of.extend(self.unportable_params(t));
+        }
         for (i, o) in origins.iter().enumerate() {
+            self.hand_over(ctx, flow, o, &mut pin);
             pin.nodes.extend(flow.reach(o));
             if let Some(d) = self.non_portable_dep(ctx, flow, o) {
                 let msg = format!(
@@ -9907,7 +9958,6 @@ impl<'p> Checker<'p> {
                     ctx.non_portable_storage(d)
                 );
                 pin.why.push((span, msg, self.portable_cause(ctx, d)));
-                pin.handed = true;
             }
         }
         ctx.pin_callbacks(calls, &pin);

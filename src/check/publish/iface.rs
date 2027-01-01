@@ -603,6 +603,9 @@ impl<'p> Checker<'p> {
             if cb.handed {
                 l.push_str(&format!("; {HANDED}"));
             }
+            if !cb.handed_of.is_empty() {
+                l.push_str(&format!("; {HANDED_OF}{}", list(&cb.handed_of)));
+            }
             if cb.locked {
                 l.push_str(&format!("; {LOCKED}"));
             }

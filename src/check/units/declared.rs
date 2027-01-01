@@ -475,6 +475,7 @@ impl<'p> Checker<'p> {
                 pinned: Vec::new(),
                 holds: BTreeSet::new(),
                 handed: false,
+                handed_of: BTreeSet::new(),
                 locked: false,
                 aborts_held: Fact::new(),
                 tasks: BTreeSet::new(),
@@ -508,6 +509,8 @@ impl<'p> Checker<'p> {
                     cb.holds = n.params(ps)?;
                 } else if part == ifacetext::HANDED {
                     cb.handed = true;
+                } else if let Some(ts) = part.strip_prefix(ifacetext::HANDED_OF) {
+                    cb.handed_of = split_list(ts).into_iter().map(str::to_string).collect();
                 } else if part == ifacetext::LOCKED {
                     cb.locked = true;
                 } else if let Some(f) = part.strip_prefix(ifacetext::ABORTS_HELD) {
@@ -672,6 +675,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
             pinned: _,
             holds,
             handed,
+            handed_of,
             locked,
             aborts_held,
             tasks,
@@ -686,6 +690,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
             && fact(&pins(c), &pins(d))
             && holds.is_subset(&d.holds)
             && (!handed || d.handed)
+            && (d.handed || handed_of.is_subset(&d.handed_of))
             && (!locked || d.locked)
             && fact(aborts_held, &d.aborts_held)
             && tasks.is_subset(&d.tasks)
@@ -982,6 +987,7 @@ mod tests {
                 pinned,
                 holds,
                 handed,
+                handed_of,
                 locked,
                 aborts_held,
                 tasks,
@@ -1003,6 +1009,7 @@ mod tests {
                 },
                 holds,
                 handed,
+                handed_of,
                 locked,
                 aborts_held: always(&aborts_held),
                 tasks,

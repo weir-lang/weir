@@ -45,6 +45,9 @@ pub(super) const LOCKED: &str = "runs under a lock";
 /// How a callback line says some of what pins it is handed to it (`CallbackSummary::handed`,
 /// R-Migrate clause 6).
 pub(super) const HANDED: &str = "handed what may not move";
+/// The same of what may not where a type parameter's values may not
+/// (`CallbackSummary::handed_of`).
+pub(super) const HANDED_OF: &str = "handed values of ";
 /// How a callback line says code on the path of an abort out of the closure supplied may move
 /// the task (`CallbackSummary::aborts_held`, R-Migrate clause 10).
 pub(super) const ABORTS_HELD: &str = "its aborts carried across a move: ";

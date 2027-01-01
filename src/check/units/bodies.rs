@@ -481,6 +481,7 @@ impl<'p> Checker<'p> {
                     .collect(),
                 holds,
                 handed: pin.handed,
+                handed_of: pin.handed_of,
                 locked: pin.locked,
                 aborts_held: (self.cb_abort_holds.as_mut())
                     .and_then(|h| h.remove(&p.name))

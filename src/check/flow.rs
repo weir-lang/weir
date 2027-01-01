@@ -3398,6 +3398,8 @@ pub(super) struct Pin {
     pub(super) nodes: BTreeSet<usize>,
     /// Some of `why` is what a call hands the callback (`CallbackSummary::handed`).
     pub(super) handed: bool,
+    /// The same of values of these type parameters (`CallbackSummary::handed_of`).
+    pub(super) handed_of: BTreeSet<String>,
     /// Some call runs under a lock (`with_lock`, R-Envelope clause 8): the closure supplied
     /// reaches no scheduling point and does not migrate the task, even through a handler it
     /// installs.
@@ -3438,6 +3440,7 @@ impl Pin {
         }
         self.nodes.extend(o.nodes.iter().copied());
         self.handed |= o.handed;
+        self.handed_of.extend(o.handed_of.iter().cloned());
         self.locked |= o.locked;
         self.tasks.extend(o.tasks.iter().copied());
         self.task_local |= o.task_local;
