@@ -960,6 +960,7 @@ exit 9 4211.
 | `just check` | merge-batch gate ([below](#just-check)) |
 | `just land <branch>` | the integrator's merge of one branch, no mutation pass or fuzzer (docs/agent/rules.md 10, decision 7600; [below](#just-land)) |
 | `just background [jobs]`, `just background-report` | the mutation pass and the long sweeps and fuzzers on master, at idle priority in a worktree of their own, written to a report; no landing waits for it ([below](#just-background)) |
+| `just landed [--clean] [--idle <hours>]` | the branches and worktrees of what has landed, and their `gate/` and `bless/` branches on GitHub: what would go, and what stays and why; `--clean` removes it, as `just land` does at its end ([below](#just-landed)) |
 | `just linearize [--dry-run] [upstream]` | in the checkout on master, before a push: rewrites master since `upstream` (default `origin/master`) as one plain commit per commit of its first-parent line, a landing's merge replaced by a commit with exactly its files and its branch's message and author (several commits' messages oldest first), so nothing is gated again; refuses off master, with uncommitted changes, an `upstream` not an ancestor, or an octopus merge; moves `refs/weir/mutated` along (decision 14003; scripts/linearize_test.sh) |
 | `just deep <base> [seed]` | the long gate `just background` runs on master, off the critical path ([below](#just-deep)) |
 | `just mutants-owed [base] [jobs] [flags]` | the mutants src/ has that it did not have, or excluded, at `refs/weir/mutated` (the last pass's HEAD, shared by worktrees) or `base` if newer, through `just weir-mutants --since` (by key, so moved code owes nothing; [below](#just-weir-mutants)); moves the ref to HEAD unless the driver failed to run (exit 1, 4); survivors, timeouts and deferred mutants to mutants.land/<from>-<to>.txt, marked `(rerun after a timeout)`, `(missed on a sample)` or `(deferred behind a survivor of its function)`, and exit 1; first refuses a `TMPDIR` on tmpfs |
@@ -1008,6 +1009,7 @@ It runs:
 - `scripts/records_test.sh` ([`just records`](#just-records));
 - `scripts/perf_counted_test.sh` (bench/perf_counted.sh, the benches' reading of `perf stat -x,`: a hybrid CPU's line per PMU, the one not run on `<not counted>`, gives the counted value, two counted lines their sum, and an event with none fails naming it);
 - `scripts/bootstrap_test.sh` (scripts/bootstrap.py's choice of what makes `weir1`, with no build: the last `weir`, the Rust one where there is none or that one is too old, and exit 2 where `from=` named it);
+- `scripts/landed_test.sh` ([`just landed`](#just-landed) on a repository of its own: what landed goes, what is changed, locked, in use or just touched stays);
 - and `cargo fmt --check`.
 
 All of it in the `gate` profile `check` uses (optimized, assertions and overflow checks on, never incremental: the recipe exports `CARGO_INCREMENTAL=0`; decision 6901);
@@ -1029,6 +1031,7 @@ It runs:
 - `scripts/rule30_test.sh`;
 - `scripts/perf_counted_test.sh`;
 - `scripts/bootstrap_test.sh`;
+- `scripts/landed_test.sh`;
 - `scripts/handoff_test.sh`;
 - `scripts/records_test.sh`;
 - `just rule19-test`;
@@ -1172,6 +1175,13 @@ the next `just land` reports the interrupted landing from `.git/weir-land.state`
 - a good branch lands;
 - `scripts/land_sched.py replay` over a real landing's binaries meets its bound;
 - last line `land_test: ok`.
+
+#### just landed
+
+A branch has landed when master reaches its tip, when a commit of master has the very tree of its tip, as a landing of many commits in one leaves it, or when a branch that has landed reaches it.
+`just landed` lists, and with `--clean` removes: a worktree of a landed commit with its `target/`, unless a tracked file in it is changed, a process stands or runs in it, it is locked (`git worktree lock <path>` keeps one) or it was touched in the last day (`--idle <hours>`); the trees that the recipes keep, `<checkout>-landing` and `<checkout>-background`, never go;
+then each landed branch no worktree holds; then on GitHub each `gate/` and `bless/` branch whose commit has landed or is a week old. A worktree's files that are neither committed nor ignored go to `.git/weir-landed/<worktree>/`.
+A branch comes back by `git branch <name> refs/weir/landed/<name>/<commit>`. `just land` ends with `--clean`; what goes wrong there is said and fails no landing.
 
 #### just deep
 
