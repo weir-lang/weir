@@ -240,20 +240,53 @@ fn put_byte(x: u8) with Fmt {
     }
 }
 
-// `x`'s value when `T` is `u8`: its `Debug` text is its decimal digits, which this sink reads
-// back. A generic `Buf<T>` or slice at `T = u8` prints as a byte string through it (an impl for
-// `Buf<u8>` beside the one for `Buf<T>` would be two impls for one type, S-Coherence).
-handler Digits(mut v: &mut u32) for Fmt {
+// The bytes of a byte string literal, gathered from the `Debug` texts of its `u8`s, their decimal
+// digits, one `put` each. A generic `Buf<T>` or slice at `T = u8` prints as a byte string through it
+// (an impl for `Buf<u8>` beside the one for `Buf<T>` would be two impls for one type, S-Coherence).
+// It performs no `Fmt` of its own: `put_bytes` is also part of the code for every other `T`, and for
+// one that holds a `Buf` of itself, a tree, a handler over the `Fmt` outside would be one over
+// itself, and over that, without end.
+handler Bytes(mut run: &mut [u8; 64], mut n: &mut usize) for Fmt {
     tail fn put(s) {
-        let b = s.bytes();
-        for i in 0..b.len() { *self.v = *self.v *% 10 +% u32::from(b[i] -% b'0') }
+        let x = match s.bytes() {
+            [a] => *a -% b'0',
+            [a, b] => (*a -% b'0') *% 10 +% (*b -% b'0'),
+            [a, b, c] => ((*a -% b'0') *% 10 +% (*b -% b'0')) *% 10 +% (*c -% b'0'),
+            _ => 0,
+        };
+        let n = *self.n;
+        if n < 64 {
+            self.run[n] = x;
+            *self.n = n + 1
+        }
     }
 }
 
-fn byte_of<T: Debug>(x: &T) -> u8 {
-    let v = 0u32;
-    with Digits(&mut v) { x.debug() };
-    v.wrap::<u8>()
+// The `u8`s of `xs` as a byte string literal, 64 at a time.
+fn put_bytes<T: Debug>(xs: &[T]) with Fmt {
+    put_str("b\"");
+    while !xs.is_empty() {
+        let k = if xs.len() < 64 { xs.len() } else { 64 };
+        let (run, n) = ([0u8; 64], 0usize);
+        with Bytes(&mut run, &mut n) { for x in &xs[..k] { x.debug() } };
+        let n = n;
+        if n <= 64 { put_run(&run[..n]) };
+        xs = &xs[k..]
+    };
+    put_str("\"")
+}
+
+// Bytes inside a byte string literal, those that stand for themselves written together.
+fn put_run(b: &[u8]) with Fmt {
+    let lo = 0usize;
+    for i in 0..b.len() {
+        let x = b[i];
+        if x in 0x20..0x7f && x != b'"' && x != b'\\' && x != b'\'' { continue };
+        if lo < i { put_utf8_lossy(&b[lo..i]) };
+        put_byte(x);
+        lo = i + 1
+    };
+    if lo < b.len() { put_utf8_lossy(&b[lo..]) }
 }
 
 // What comes before element `i` of a list: `[` before the first, `, ` before the others.
@@ -393,11 +426,7 @@ impl Debug for Utf8View {
 impl<T: Debug> Debug for &[T] {
     fn debug(&self) with Fmt {
         let s = *self;
-        if type_name::<T>() == "u8" {
-            put_str("b\"");
-            for i in 0..s.len() { put_byte_in_string(byte_of(&s[i])) };
-            return put_str("\"")
-        };
+        if type_name::<T>() == "u8" { return put_bytes(s) };
         for i in 0.., x in s {
             put_list_open(i);
             x.debug()
@@ -408,25 +437,12 @@ impl<T: Debug> Debug for &[T] {
 
 impl<T: Debug> Debug for Buf<T> {
     fn debug(&self) with Fmt {
-        if type_name::<T>() == "u8" {
-            put_str("b\"");
-            for x in self { put_byte_in_string(byte_of(x)) };
-            return put_str("\"")
-        };
+        if type_name::<T>() == "u8" { return put_bytes(self.as_slice()) };
         for i in 0.., x in self {
             put_list_open(i);
             x.debug()
         };
         put_str(if self.len() == 0 { "[]" } else { "]" })
-    }
-}
-
-// Byte `x` inside a byte string literal: itself when printable ASCII other than a quote or `\`.
-fn put_byte_in_string(x: u8) with Fmt {
-    if x in 0x20..0x7f && x != b'"' && x != b'\\' && x != b'\'' {
-        put_char(char::from(x))
-    } else {
-        put_byte(x)
     }
 }
 

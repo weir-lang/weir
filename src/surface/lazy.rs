@@ -18,9 +18,10 @@ use super::read::lex::{Sym, Token, TokenKind};
 /// whose tables a program that calls none of them never parses; `std::string`'s and
 /// `std::str`'s Unicode case mappings over the same tables; `Str`'s methods that answer a
 /// `String`, so a program calling only `"…".chars()` never parses `std::string`; and the
-/// `Debug`, `Display`, `Encode` and `Decode` impls of std's types in their own modules, with
-/// what only they reach, so a program that shows, encodes and decodes none of them loads
-/// neither `std::debug`, `std::string` nor `std::codec` for them; and the text helpers of
+/// `Debug`, `Display`, `Encode`, `Decode` and `Arbitrary` impls of std's types in their own
+/// modules, with what only they reach, so a program that shows, encodes, decodes and draws
+/// none of them loads none of `std::debug`, `std::string`, `std::codec` and `std::prop` for
+/// them; and the text helpers of
 /// `std::time` and `std::fs` over `std::bytes` and `std::scan`, `write_fmt` in
 /// `std::fs`, `std::fs`'s `Metadata` times over `std::calendar`, `arg_string` in `std::env`,
 /// the assertions in `std::test`, and `Result`'s `unwrap`, `expect`, `unwrap_err` and
@@ -31,12 +32,14 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("base64", "debug"),
     ("base64", "string"),
     ("btree", "debug"),
+    ("btree", "prop"),
     ("btree", "string"),
     ("calendar", "debug"),
     ("calendar", "string"),
     ("char", "unicode"),
     ("codec", "debug"),
     ("deque", "debug"),
+    ("deque", "prop"),
     ("deque", "string"),
     ("effect", "debug"),
     ("env", "string"),
@@ -58,6 +61,7 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("log", "debug"),
     ("map", "codec"),
     ("map", "debug"),
+    ("map", "prop"),
     ("map", "string"),
     ("net", "debug"),
     ("path", "debug"),
@@ -70,6 +74,7 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("result", "debug"),
     ("result", "string"),
     ("set", "debug"),
+    ("set", "prop"),
     ("set", "string"),
     ("sim", "debug"),
     ("str", "string"),
@@ -97,6 +102,7 @@ pub(crate) const GATED_TRAITS: &[GatedTrait] = &[
     GatedTrait::new("codec", "Decode", &["decode"]),
     GatedTrait::new("codec", "Encode", &["encode"]),
     GatedTrait::new("debug", "Debug", &["debug"]),
+    GatedTrait::new("prop", "Arbitrary", &["arbitrary"]),
     GatedTrait::new("string", "Display", &["fmt"]),
 ];
 

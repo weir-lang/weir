@@ -6008,12 +6008,12 @@ trace: stderr:usage: wc file...
 
 The examples run in the simulated world and are given no arguments, so this one writes its usage to the root's `Stderr` and ends `exit 2`. `weir run` reports each `Stderr` write as a `stderr:` trace event, its line's final `\n` left to the trace's `, `. On the command line, `weir run wc.weir -- a.txt b.txt` passes the arguments after `--`, relative to the directory you run it in, absolute or through `..`: for two files of two lines and one it prints `2 a.txt` and `1 b.txt` and ends `outcome: exit 0`, and a missing file writes its diagnostic, the others are still counted, and the run ends `outcome: exit 1`, which is also `weir run`'s exit status. `weir build wc.weir -o wc` makes it a plain program: `./wc a.txt b.txt` prints only the two lines, the diagnostic goes to stderr, and the exit status is the `ExitCode`, as for any Unix tool. Every argument is the program's, `--report` included; the runtime's own flags come from the environment variable `WEIR_RT`, so `WEIR_RT=--report ./wc a.txt b.txt` adds the outcome and trace lines `weir run` prints. `p.as_bytes()` borrows `p`, so `p` cannot change while the view lives: a `push` onto it in between is an error. `examples/wc.weir` is the full tool, which counts lines, words and bytes and prints them as GNU `wc` does, a total line included, and a `#[test]` that runs its counting function under `MemFs` against files it makes: `weir test examples/wc.weir`.
 
-A filter reads standard input instead. The root supplies `Stdin`, a prelude effect beside `Stdout` and `Stderr`: `Stdin.read(&mut b)` copies the next bytes there are into `b`, `Stdin.read_line(&mut b)` those up to and including the next `\n`, and each answers the count, 0 at the end of the input. `std::io`'s `read_line(&mut buf)` appends the next line to a `Buf<u8>` and answers `Ok(true)`, or `Ok(false)` at the end, and `read_to_end(&mut buf)` appends the rest. The input is bytes, as given; `String::from_utf8` validates a line that should be text. `weir run` reads the process's stdin, and the simulated world sees an input at its end; `std::sim`'s `SimStdin(input, 0)` serves `Stdin` from bytes, so a test scripts what a filter reads:
+A filter reads standard input instead. The root supplies `Stdin`, a prelude effect beside `Stdout` and `Stderr`: `Stdin.read(&mut b)` copies the next bytes there are into `b`, `Stdin.read_line(&mut b)` those up to and including the next `\n`, and each answers the count, 0 at the end of the input. `std::io`'s `read_line(&mut buf)` appends the next line to a `Buf<u8>` and answers `Ok(true)`, or `Ok(false)` at the end, and `read_to_end(&mut buf)` appends the rest. The input is bytes, as given; `String::from_utf8` validates a line that should be text. `weir run` reads the process's stdin, and the simulated world sees an input at its end; `std::program`'s `SimStdin(input, atomic(0))` serves `Stdin` from bytes, so a test scripts what a filter reads:
 
 ```weir
 use std::buf::{Buf};
 use std::io::{read_line};
-use std::sim::{SimStdin};
+use std::program::{SimStdin};
 
 // Echoes each line of standard input and answers how many there were.
 fn echo() -> Int with Stdin, Stdout, Alloc {
@@ -6028,7 +6028,7 @@ fn echo() -> Int with Stdin, Stdout, Alloc {
 }
 
 fn main() -> Int with Alloc, Stdout {
-    with SimStdin(b"one\ntwo\nthree\n", 0) { echo() }
+    with SimStdin(b"one\ntwo\nthree\n", atomic(0)) { echo() }
 }
 ```
 

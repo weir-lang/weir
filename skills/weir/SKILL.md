@@ -24,16 +24,16 @@ metadata:
 ## Procedure
 
 1. List what the program must do: inputs, exact output, each error, the empty and extreme cases.
-2. Read, before the first line, what governs the world the program touches.
-   - Files, arguments, standard input: `weir doc std::fs`, then `std::env`, `std::io`.
+2. Read first what governs the program's world.
+   - Files, arguments, standard input: `weir doc std::fs`, then `std::env`, `std::io`; so too any module of the table below.
    - Sockets, tasks, timers; files or programs on many threads: [references/tasks-and-network.md](references/tasks-and-network.md).
    - Text to parse, a tree, a graph, a container of your own, an arena, an allocator: [references/memory.md](references/memory.md).
-   - Tests of code that reads, writes, waits, connects or must survive a power cut: [references/testing.md](references/testing.md).
-3. Choose the data as said below, then write the program.
+   - Tests, of failures, power cuts and any input too: [references/testing.md](references/testing.md).
+3. Choose the data as below, then write the program.
 4. `weir check --format short main.weir` (`--lib` with no `main`). Repair the first error of each kind, apply `help:` lines, check again.
-5. If the message does not say what to write, look under "When stuck", then at the end of `weir explain R-Loan`.
-6. Read the task again. Name the `#[test]` or the run that shows each, and write what is missing, the hostile case first: a number past the range, no input, a line without end, a peer that stops reading. A test calls the function `main` calls, never a copy of its wiring, and compares the exit status too. `weir test main.weir`.
-7. Run it as its user will, `weir run main.weir -- args < input`, and read every line of output and the exit status against the task. `weir run` limits steps and simulates the network: build a server or a long computation, `weir build -O main.weir -o main`.
+5. If the message does not say what to write, see "When stuck", then at the end of `weir explain R-Loan`.
+6. Read the task again. Name the `#[test]` or the run that shows each; write what is missing, the hostile case first: a number past the range, no input, a line without end, a peer that stops reading. A test calls the function `main` calls, never a copy of its wiring, and compares the exit status too. `weir test main.weir`.
+7. Run it as its user will, `weir run main.weir -- args < input`, and read the output and the exit status against the task. `weir run` limits steps and simulates the network: build a server or a long computation, `weir build -O main.weir -o main`.
 8. `weir fmt --write main.weir`, then `weir check`: no warning is left. Report what you did not run.
 
 Where the compiler and this page disagree, believe the compiler.
@@ -55,7 +55,7 @@ Where the compiler and this page disagree, believe the compiler.
 
 ### Values, types, control flow
 
-Any local can be assigned; there is no `mut` on one. A `match` arm ends in a comma, also after a block. `+ - *` trap on overflow in every build, `+%` wraps, `+|` clamps, `checked_add` answers an `Option`.
+Any local can be assigned, with no `mut`. A `match` arm ends in a comma, also after a block. `+ - *` trap on overflow in every build, `+%` wraps, `+|` clamps, `checked_add` answers an `Option`.
 
 ```weir
 use std::buf::{Buf};
@@ -148,7 +148,7 @@ fn main() with Alloc, Panic, Stdout {
 
 Also: `const LIMITS: [u32; 2] = [2, 3];`, `while let Some(x) = it.next()`, `let Some(x) = o else { return };`, `match &v[..] { [b'-', rest @ ..] => …, [b'0'..=b'9', ..] | b"x" => …, _ => … }`, `0 <= i < n`, `for i in (0..n).iter().rev()`, `for x in a, y in b` over two slices of one length, `&v[a..b]`, `trait Size { fn size(&self) -> usize; }`, `b'x'` a byte, `destroy x;` to end a value early.
 
-In a pattern `&` stands before a name or a variant, `Some(&x)`, `&Some(x)`: `for &x in &xs` and `|&x|` copy once, where `*x` would clutter the body. `is Some(2)` and `{:?}` want `.copied()` on an `Option<&Int>`. `for x in &c` is for std's collections; else `for x in c.iter()`.
+In a pattern `&` stands before a name or a variant, `Some(&x)`, `&Some(x)`: `for &x in &xs` and `|&x|` copy once. `is Some(2)` and `{:?}` want `.copied()` on an `Option<&Int>`. `for x in &c` is for std's collections; else `for x in c.iter()`.
 
 `v[i]` copies a `copy` element, `&v[i]` borrows any; `v.as_slice().get(i)` answers an `Option<&T>` (of one element, no range), where a `Buf`'s own `get` wants a proof. A value leaves a box by `Box::into_inner(b)`, an `Option` field by `.take()`. A container is `impl<T: owned + drops {Alloc}> Stack<T> { … }`.
 
@@ -204,7 +204,7 @@ fn main() with Alloc, Stdout {
 //> trace:
 ```
 
-`with H(…);` lasts to the end of its block. A clause's value is the operation's answer. A handler that changes one operation and leaves the others to the one outside ends in `..name`: `handler Loud() for Store with outer: Store, Stdout { fn put(key, v) { println(key); outer.put(key, v) } ..outer }`.
+`with H(…);` lasts to the end of its block. A clause's value is the operation's answer. A handler that changes one operation leaves the others to the one outside by `..name`: `handler Loud() for Store with outer: Store, Stdout { fn put(key, v) { println(key); outer.put(key, v) } ..outer }`.
 
 `r?` returns the `Err` where the function's result is a `Result`, and throws it anywhere else, a `catch` closure included. There write the type: `let r: Result<Int, Error> = catch(|| …);`.
 
@@ -298,7 +298,7 @@ fn sums_files() with Alloc, Loopback, Panic, Stderr {
 In a test:
 
 - The row is `with Alloc, Panic` at least.
-- `assert_eq(a, b)`, never `assert(a == b, …)`. It takes both and wants `Eq` and `Debug`; `assert_ok` and `expect` want `Debug` of the error, and `expect` one that owns nothing. A list is compared whole, `assert_eq(xs, Buf::from_slice(&[1, 2]))`.
+- `assert_eq(a, b)`, never `assert(a == b, …)`. It takes both and wants `Eq` and `Debug`; `assert_ok` and `expect` want `Debug` of the error, and `expect` one that owns nothing. A list is `assert_items(&xs, &[1, 2])`; of slices `assert_eq` takes those of bytes alone.
 - Bind an owner before you read a field: `let o = assert_ok(options(args)); assert_eq(o.top, 3)`.
 
 ## Where std keeps things
@@ -306,9 +306,9 @@ In a test:
 | Need | Item |
 |---|---|
 | collections | `std::buf::Buf`, `std::map::HashMap`, `std::btree::BTreeMap` (ordered), `std::set::HashSet`, `std::deque::Deque`, `std::heap::BinaryHeap`; `std::cmp::{min, max, Reverse}` |
-| rows named by a number; each distinct value numbered once | `std::id::{Table, Slab, IdMap, BitSet, Interner}` |
+| rows named by a number; distinct values numbered | `std::id::{Table, Slab, IdMap, BitSet, Interner}` |
 | a value out of a field behind `&mut` | `std::default::take` |
-| flags, `--help`, subcommands | `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli` |
+| flags, `--help`, subcommands | `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, see `weir doc std::cli` |
 | stdin | `std::io::{read_line, read_line_within, read_to_end}` |
 | bytes from a socket or a file, by the line or the count | a source is a closure, `\|b\| socket.recv(b, until)`, `\|b\| file.read_next(b, &mut at)`, in a test `read_slice`: `std::io::{ReadBuffer, read_exact, read_record, read_rest, copy}` |
 | many small writes | `std::io::WriteBuffer`, `std::fs::BufferedWriter` |
@@ -320,11 +320,11 @@ In a test:
 | logging | `std::log::{Log, info, warn}`, by `ToStderr(Info)` or `Discard` |
 | random | `std::rand::{Random, below}`, by `XoshiroRandom(Xoshiro::seed(1))` |
 | formats | `std::json`, `std::toml`, `std::wire` (binary), `std::regex`, `std::hash` |
-| tests | `std::test::{assert, assert_eq, assert_ok, assert_err, assert_some, expect_panic}`; arguments, `std::env::GivenEnv` |
+| tests | `std::test::{assert_eq, assert_items, assert_text, assert_lines, assert_ok, each_row, expect_panic}`; any input, `std::prop::{any, check}`; a whole program, `std::program::ran`; every error path, `std::sim::each_fault` |
 
 ## Looking things up
 
-- std: `weir doc std::map` a module, `weir doc HashMap` a type and its methods, `weir doc HashMap::get_or_insert` one of them with its row and an example. `weir doc --search binary search` when you do not know the name.
+- std: `weir doc std::map` a module, `weir doc HashMap` a type and its methods, `weir doc HashMap::get_or_insert` one, with its row and an example. `weir doc --search binary search` when you do not know the name.
 - the language: `weir doc reference` lists its sections, `weir doc reference:6.2` prints one.
 
 ## What the compiler accepts and you should not write

@@ -178,6 +178,32 @@ fn std_search_index_lands_on_its_pages() {
     assert_eq!(sigs["op op.Tasks.waker"], r#"[[],["Waker"],["Tasks"],""]"#);
 }
 
+/// The self-hosted weir's list of std's modules is std's modules, each once and in order: one that is
+/// missing there is a module it cannot name.
+fn self_hosted_modules_are_std_s() {
+    let path = Path::new(ROOT).join("selfhost/elab/load.weir");
+    let text = std::fs::read_to_string(path).expect("read selfhost/elab/load.weir");
+    let list = text
+        .split_once("pub const MODULES: [Str; ")
+        .expect("MODULES")
+        .1;
+    let list = list.split_once("] = [").expect("its elements").1;
+    let listed: Vec<&str> = (list.split_once("];").expect("its end").0)
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .collect();
+    let mut std: Vec<String> = (modules().iter())
+        .map(|m| {
+            m.trim_start_matches("std/")
+                .trim_end_matches(".weir")
+                .to_string()
+        })
+        .collect();
+    std.sort();
+    assert_eq!(listed, std, "`MODULES` in selfhost/elab/load.weir");
+}
+
 /// The embedded table lists each file of `std/` once, with its text, and nothing else.
 fn table_lists_every_std_file() {
     let dir = Path::new(ROOT).join("std");
@@ -1924,13 +1950,17 @@ struct Case<'p> {
 }
 
 /// The checks over the whole, by name.
-const WHOLE: [(&str, fn()); 27] = [
+const WHOLE: [(&str, fn()); 28] = [
     ("std_items_have_doc_comments", std_items_have_doc_comments),
     (
         "std_search_index_lands_on_its_pages",
         std_search_index_lands_on_its_pages,
     ),
     ("table_lists_every_std_file", table_lists_every_std_file),
+    (
+        "self_hosted_modules_are_std_s",
+        self_hosted_modules_are_std_s,
+    ),
     ("std_modules_load_from_core_w", std_modules_load_from_core_w),
     (
         "std_const_fns_run_only_their_own_module",

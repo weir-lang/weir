@@ -6,7 +6,7 @@ use std::buf::{Buf};
 use std::error::{ErrorKind};
 use std::fs::{Dir, Fs, LineBlocks, Listing, Walk};
 use std::memfs::{MemFs, root};
-use std::sim::{failing};
+use std::sim::{Disk, disk_faults, each_fault};
 use std::test::{assert, assert_eq};
 
 fn climbing(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Free, Panic {
@@ -96,14 +96,17 @@ fn a_signal_ends_no_write() with Alloc, Loopback, Panic {
 fn a_failed_listing_is_empty() with Alloc, Loopback, Panic {
     with MemFs(slots());
     let dir = root().expect("a root");
-    dir.write_all(b"f", b"").expect("f");
-    let l = Listing::new();
-    assert_eq(dir.list(&mut l), Ok(1));
-    let (got, failed) = failing(0, 5, || dir.list(&mut l));
-    assert(failed, "the listing failed");
-    assert_eq(got, Err(InputOutputError));
-    assert_eq(l.len(), 0);
-    assert(l.get(0).is_none(), "nothing in it")
+    let n = each_fault(|fault| {
+        dir.write_all(b"f", b"").expect("f");
+        let l = Listing::new();
+        assert_eq(dir.list(&mut l), Ok(1));
+        let got = disk_faults(Disk { names: 1 }, || dir.list(&mut l));
+        if !fault.struck() { return };
+        assert_eq(got, Err(InputOutputError));
+        assert_eq(l.len(), 0);
+        assert(l.get(0).is_none(), "nothing in it")
+    });
+    assert(0 < n, "the listing failed")
 }
 
 // Counts the writes.

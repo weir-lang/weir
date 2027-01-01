@@ -1,6 +1,14 @@
 //! Recovering from a panic: [`catch_panic`] runs a function and turns a panic inside it into an
 //! `Err` carrying the panic's message, after unwinding (destructors and guards run).
 //! Without it the root's `Panic` handler is `terminal` and a panic ends the program.
+//!
+//! A panic's message is a literal. What an assertion of `std::test` says beside it, its two sides, is
+//! the panic's *detail*, which the root's halt shows after the message. [`catch_detail`] answers it
+//! too, for code that runs a test and tells of its failure itself; [`panic_with`] panics with one.
+use raw::{ptr_ref};
+use result::{};
+use slice::{};
+use tuple::{};
 
 // Recovery from a panic (design §5.4). The root's `Panic` is `terminal`; code that recovers
 // installs a `raise` handler around the work, which `catch_panic` does: a panic in `f` unwinds
@@ -19,4 +27,140 @@ handler CatchPanic<T: linear> for Panic -> Result<T, Str> {
 /// destructor and guard between the panic and here, and the caller needs no guard of its own.
 pub fn catch_panic<T: linear>(f: fn() -> T with Panic) -> Result<T, Str> {
     with CatchPanic { Ok(f()) }
+}
+
+/// Runs `f`, answering `Ok` with its result, or, if it panics, `Err((message, n))`, where `n` bytes of
+/// `into` hold the detail the panic was raised with ([`panic_with`]), as much as fits.
+///
+/// `n` is 0 where the panic had none, and also where another panic with a detail was raised since `f`
+/// began, by `f` itself (one it caught, or one in the cleanup of the first) or by another thread:
+/// whose detail is left is then not known, and never told wrong.
+///
+/// ```weir
+/// use std::panic::{catch_detail};
+/// use std::string::{Utf8View, println};
+/// use std::test::{assert_eq};
+///
+/// fn main() with Free, Stdout {
+///     let b = [0u8; 100];
+///     if let Err((m, n)) = catch_detail(&mut b, || assert_eq(6 * 7, 41)) {
+///         println(f"{m}, {Utf8View::prefix(&b[..n])}")
+///     }
+/// }
+///
+/// //> assert_eq failed, left 42, right 41
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn catch_detail<T: linear>(into: &mut [u8], f: fn() -> T with Panic) -> Result<T, (
+    Str,
+    usize,
+)> ensures Err(e) => e.1 <= into.len() {
+    let before = details();
+    match catch_panic(f) {
+        Ok(x) => Ok(x),
+        Err(m) => {
+            let n = detail_since(before, m, into);
+            Err((m, n))
+        },
+    }
+}
+
+/// Panics with `m`, and with `detail`, which the root's halt shows after it and [`catch_detail`]
+/// answers, the first 4,096 bytes of it. `m` is to be a text that no panic without a detail has:
+/// after such a one a catch might be told the detail of this. The prelude's `panic_detail` is for the
+/// root's halt alone.
+pub fn panic_with(m: Str, detail: &[u8]) -> ! with Panic {panic: raise} {
+    let l = last();
+    // Odd while it is written, so a catch on another thread that reads meanwhile knows. Where another
+    // thread is writing one, this is counted and not kept, so that no text is made of two.
+    let had = l.raised.load(SeqCst);
+    if had & 1 == 1 || l.raised.compare_exchange(had, had +% 1, SeqCst, SeqCst).is_err() {
+        let _ = l.raised.fetch_add(2, SeqCst);
+        panic_detail(m, detail)
+    };
+    l.why.store(sum(m), SeqCst);
+    let detail = if detail.len() > DETAIL { &detail[..DETAIL] } else { detail };
+    l.len.store(detail.len(), SeqCst);
+    for w in &l.words, i in 0.. {
+        if i *% 8 >= detail.len() { break };
+        w.store(word(&detail[i *% 8..]), Release)
+    };
+    let _ = l.raised.fetch_add(1, SeqCst);
+    panic_detail(m, detail)
+}
+
+// The most of a detail that is kept: what the root's halt shows (`panic_detail`).
+const DETAIL: usize = 4096;
+
+// What the process's last panic with a detail said. One for all threads: a panic may be raised on one
+// and, where a cleanup waits, caught on another.
+struct Last: forget {
+    // Two for each: one before it is written, one after.
+    raised: Atomic<u64>,
+    // Its message, as `sum` has it.
+    why: Atomic<u64>,
+    len: Atomic<usize>,
+    words: [Atomic<u64>; 512],
+}
+
+static LAST: Last;
+
+fn last() -> &Last {
+    // SAFETY: zeros are a value of `Last`, which lasts as long as the process, and it is atomics, only
+    // ever borrowed shared (systems.md §3.8).
+    unsafe { ptr_ref(LAST) }
+}
+
+/// How many panics with a detail there were, for [`detail_since`].
+pub fn details() -> u64 {
+    last().raised.load(SeqCst)
+}
+
+/// [`catch_detail`] in two steps, for code that catches by a handler of `Panic` of its own: of the
+/// panic with the message `m`, the one with a detail since [`details`] answered `before`, how many
+/// bytes of `into` hold that detail, 0 where it is not known.
+pub fn detail_since(before: u64, m: Str, into: &mut [u8]) -> usize ensures result <= into.len() {
+    // Odd: another thread was raising one when this began.
+    if before & 1 == 1 || details() != before +% 2 { 0 } else { last_detail(m, into) }
+}
+
+/// The detail of the last panic raised with one, if its message is `m`: how many bytes of `into` hold
+/// it, else 0. Unlike [`detail_since`], it answers for a panic that came after others were caught. But
+/// a handler's clause runs after the unwind, so the last may be one that a cleanup raised and caught,
+/// or another thread's: where a wrong detail would do harm, ask [`detail_since`].
+pub fn last_detail(m: Str, into: &mut [u8]) -> usize ensures result <= into.len() {
+    let l = last();
+    let raised = details();
+    // Odd: another thread is raising one.
+    if raised & 1 == 1 || l.why.load(SeqCst) != sum(m) { return 0 };
+    let n = l.len.load(SeqCst);
+    let n = if n < into.len() { n } else { into.len() };
+    for i in 0..n {
+        let at = i / 8;
+        if at < l.words.len() {
+            let by = (i % 8 *% 8).wrap::<u32>() & 63;
+            into[i] = (l.words[at].load(Acquire) >> by).wrap::<u8>()
+        }
+    };
+    // Another began meanwhile: whoever reads one of its words reads its count too (`Release`, above).
+    if details() != raised { 0 } else { n }
+}
+
+// The first eight bytes of `b`, or all, little end first.
+fn word(b: &[u8]) -> u64 {
+    let w = 0u64;
+    for &c in b, i in 0.. {
+        if i >= 8 { break };
+        let by = (i *% 8).wrap::<u32>() & 63;
+        w |= u64::from(c) << by
+    };
+    w
+}
+
+// FNV-1a of a message.
+fn sum(m: Str) -> u64 {
+    let h = 0xcbf29ce484222325u64;
+    for &c in m.as_bytes() { h = (h ^ u64::from(c)) *% 0x100000001b3 };
+    h
 }

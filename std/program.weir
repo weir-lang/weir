@@ -1,0 +1,183 @@
+//! A whole program run inside a test: [`ran`] gives it its arguments and its input, and answers
+//! what it wrote and the status it ended with. No process is started, so a run costs
+//! what the program does, under `weir test`'s monitors, and a panic in it is the test's.
+//!
+//! What else the program reaches is made up by the handlers around the call: files by
+//! [`std::memfs::MemFs`], which the test fills before and reads after, time by
+//! [`std::sim::SimClock`], and what of it fails by [`std::sim::each_fault`]. `main` takes the root's own
+//! effects alone, so what a test runs is the function that `main` calls, as `run` here. One that
+//! needs the root's `Sys`, which no handler serves, runs in a test whose row has it: it reads the
+//! files of the working directory, and what it writes there is gone with the run, but under `weir
+//! test --native`, which writes them.
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::program::{ran};
+//! use std::cli::{Args, DeriveArgs, Opt, Options, arg, flag, from_env};
+//! use std::fs::{Dir, Fs};
+//! use std::memfs::{MemFs, root};
+//! use std::string::{eprintln, print};
+//! use std::test::{assert_eq, assert_text};
+//!
+//! struct Cat {
+//!     number: Bool,
+//!     file: Buf<u8>,
+//! }
+//!
+//! impl Args for Cat = DeriveArgs;
+//!
+//! impl Options for Cat {
+//!     fn options() -> &[Opt] {
+//!         const OPTS: [Opt; 2] = [
+//!             flag("number", "number the lines").short('n'),
+//!             arg("file", "FILE", "what to print"),
+//!         ];
+//!         &OPTS
+//!     }
+//! }
+//!
+//! fn run(dir: &Dir) -> ExitCode with Alloc, Env, Exit, Fs, Panic, Stderr, Stdout {
+//!     let of: Cat = from_env("cat", "Prints a file.");
+//!     let text = match dir.read_all(&of.file) {
+//!         Ok(text) => text,
+//!         Err(e) => {
+//!             eprintln(f"cat: {of.file}: {e}");
+//!             return ExitCode::FAILURE
+//!         },
+//!     };
+//!     for line in text.lines(), n in 1.. {
+//!         if of.number { print(f"{n} ") };
+//!         print(f"{line}\n")
+//!     }
+//!     ExitCode::SUCCESS
+//! }
+//!
+//! fn main() with Alloc, Lock, Loopback, Panic {
+//!     with MemFs(slots());
+//!     let dir = root().expect("a root");
+//!     dir.write_all(b"a", b"one\ntwo\n").expect("a file");
+//!     let r = ran(&[b"-n", b"a"], b"", || run(&dir));
+//!     assert_text(&r.out, "1 one\n2 two\n");
+//!     let r = ran(&[b"b"], b"", || run(&dir));
+//!     assert_text(&r.err, "cat: b: No such file or directory\n");
+//!     assert_eq(r.code, 1);
+//!     // The status of a wrong command line.
+//!     let r = ran(&[], b"", || run(&dir));
+//!     assert_eq(r.code, 2)
+//! }
+//!
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+use buf::{Buf};
+use env::{GivenEnv};
+
+/// What a program run by [`ran`] did.
+pub struct Ran {
+    /// The status it returned, or gave to `exit`.
+    pub code: u8,
+    /// What it wrote to standard output.
+    pub out: Buf<u8>,
+    /// What it wrote to standard error.
+    pub err: Buf<u8>,
+}
+
+/// Runs `main` with the arguments `args`, the program's name not among them, and `input` as all of
+/// its standard input, and answers what it wrote and how it ended. One that returns nothing is
+/// `|| { run(); ExitCode::SUCCESS }`.
+///
+/// `main` is the function that the program's own `main` calls, `fn run() -> ExitCode`, not that one,
+/// whose row takes the root's handlers alone. Its `Exit`, `Stdin`, `Stdout`, `Stderr` and `Env` are
+/// served here, the last four in the tasks it starts too, where `exit` is refused, as under the root.
+/// What it does by any other effect goes to the handlers in scope at the call. It has no variables:
+/// one that reads some is run under a [`std::env::GivenEnv`] of its own, `|| { with GivenEnv(b"",
+/// &[b"-n"], &[b"HOME=/h"]); run() }`. A write never fails: a pipe that closes is
+/// [`std::io::FailingWrite`]'s, around code that writes by [`std::io::Write`].
+pub fn ran(
+    args: &[&[u8]],
+    input: &[u8],
+    main: fn() -> ExitCode with
+        Env any portable,
+        Exit any,
+        Stderr any portable,
+        Stdin any portable,
+        Stdout any portable,
+        Panic any portable,
+) -> Ran with Alloc {alloc: tail} portable, Lock portable, Panic any portable {
+    let (out, err): (Mutex<Buf<u8>>, Mutex<Buf<u8>>) = (mutex(Buf::new()), mutex(Buf::new()));
+    let code = {
+        with GivenEnv(b"", args, &[]);
+        with SimStdin(input, atomic(0));
+        with Printed(&out);
+        with Complained(&err);
+        with Ended { main() }
+    };
+    Ran { code: code.code, out: taken(&out), err: taken(&err) }
+}
+
+fn taken(b: &Mutex<Buf<u8>>) -> Buf<u8> with Alloc, Lock {
+    b.with_lock(|b| replace(b, Buf::new()))
+}
+
+handler Ended for Exit -> ExitCode {
+    raise fn exit(code) {
+        ExitCode { code }
+    }
+}
+
+handler Printed(to: &Mutex<Buf<u8>>): shared for Stdout with Alloc portable, Lock portable {
+    fn write(s) {
+        put(self.to, s.as_bytes())
+    }
+    fn write_bytes(b) {
+        put(self.to, b)
+    }
+    fn try_write(b) {
+        put(self.to, b);
+        Ok(())
+    }
+}
+
+handler Complained(to: &Mutex<Buf<u8>>): shared for Stderr with Alloc portable, Lock portable {
+    fn write(s) {
+        put(self.to, s.as_bytes())
+    }
+    fn write_bytes(b) {
+        put(self.to, b)
+    }
+    fn try_write(b) {
+        put(self.to, b);
+        Ok(())
+    }
+}
+
+fn put(to: &Mutex<Buf<u8>>, b: &[u8]) with Alloc, Lock {
+    to.with_lock(|to| to.extend_from_slice(b))
+}
+
+/// A scripted standard input: `Stdin.read` and `Stdin.read_line` answer the bytes of `input` from
+/// `at` on, as the root's answer the process's, and 0 once they are all read. For code written `with
+/// Stdin` that is no whole program: `with SimStdin(b"one\ntwo\n", atomic(0)) { … }`.
+pub handler SimStdin(input: &[u8], at: Atomic<usize>): shared for Stdin {
+    fn read(b) {
+        Ok(typed(self.input, &self.at, b, false))
+    }
+    fn read_line(b) {
+        Ok(typed(self.input, &self.at, b, true))
+    }
+}
+
+// Copies into `b` the bytes of `input` from `at` on, as many as fit, stopping after a `\n` under
+// `line`, and answers their count.
+fn typed(input: &[u8], at: &Atomic<usize>, b: &mut [u8], line: Bool) -> usize {
+    let (n, i) = (0usize, at.load(SeqCst));
+    while n < b.len() && i < input.len() {
+        let x = input[i];
+        b[n] = x;
+        n +%= 1;
+        i +%= 1;
+        if line && x == b'\n' { break }
+    };
+    at.store(i, SeqCst);
+    n
+}

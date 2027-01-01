@@ -451,6 +451,74 @@ test a_refused_name_is_not_added: ok
 1 tests: 1 passed, 0 failed
 -- file main.weir
 use std::buf::{Buf};
+use std::id::{DeriveId, Id, Table};
+use std::string::{String, println};
+
+// A place in `Tree::nodes`: `copy`, so links may go up, down and round.
+struct NodeId(pub u32): copy;
+
+impl Id for NodeId = DeriveId;
+
+struct Node {
+    name: String,
+    parent: Option<NodeId>,
+    children: Buf<NodeId>,
+}
+
+struct Tree {
+    nodes: Table<NodeId, Node>,
+}
+
+impl Tree {
+    fn add(&mut self, parent: Option<NodeId>, name: Str) -> NodeId with Alloc, Panic {
+        let node = Node { name: String::from_str(name), parent, children: Buf::new() };
+        let id = self.nodes.push(node);
+        if let Some(p) = parent { self.nodes.at_mut(p).children.push(id) };
+        id
+    }
+
+    // The names from the root down to `id`.
+    fn path(&self, id: NodeId) -> String with Alloc, Panic {
+        let node = self.nodes.at(id);
+        let text = node.parent.map(|p| self.path(p)) ?? String::new();
+        text.push_fmt(f"/{node.name}");
+        text
+    }
+
+    // How many nodes are beneath `id`, itself among them. No depth of tree can end the stack.
+    fn size(&self, id: NodeId) -> usize with Alloc, Panic {
+        let todo = Buf::from_slice(&[id]);
+        let n = 0;
+        while let Some(id) = todo.pop() {
+            n += 1;
+            todo.extend_from_slice(&self.nodes.at(id).children)
+        };
+        n
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let tree = Tree { nodes: Table::new() };
+    let root = tree.add(None, "src");
+    let check = tree.add(Some(root), "check");
+    let loans = tree.add(Some(check), "loans");
+    tree.add(Some(root), "main");
+    println(f"{tree.path(loans)} {tree.size(root)}")
+}
+
+//> /src/check/loans 4
+//> outcome: value ()
+//> trace:
+-- run weir check main.weir
+-- out
+ok
+-- run weir run main.weir
+-- out
+/src/check/loans 4
+outcome: value ()
+trace: 
+-- file main.weir
+use std::buf::{Buf};
 use std::string::{println};
 use std::task::{Pool, Scope, Tasks};
 
@@ -494,6 +562,157 @@ ok
 -- run weir run main.weir
 -- out
 [111, 118, 0]
+outcome: value ()
+trace: 
+-- file main.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, Walk, cwd};
+use std::memfs::{MemFs, root};
+use std::parallel::{Parallel, Threaded, map};
+use std::scan::{count};
+use std::string::{eprintln, println};
+use std::test::{assert_eq, assert_ok};
+use std::thread::{cpu_count};
+
+// The files beneath `at` whose names end in `end`.
+fn files(dir: &Dir, at: &[u8], end: &[u8]) -> Result<Buf<Buf<u8>>, ErrorKind> with Alloc, Fs local {
+    let found: Buf<Buf<u8>> = Buf::new();
+    let walk = Walk::new(at);
+    while let Some(e) = walk.next(dir)? {
+        if e.kind.is_file() && e.path.ends_with(end) { found.push(Buf::from_slice(e.path)) }
+    };
+    Ok(found)
+}
+
+// The work on one file. It names `Fs`, so a test runs it over files in memory.
+fn lines(dir: &Dir, path: &[u8]) -> Result<usize, ErrorKind> with Alloc, Fs local {
+    Ok(count(&dir.read_all(path)?, 0, b'\n'))
+}
+
+// The answers are in the order of `paths`, however many threads there are.
+fn all_lines(dir: &Dir, paths: &[Buf<u8>]) -> Buf<Result<usize, ErrorKind>> with
+    Alloc portable,
+    Panic,
+    Parallel,
+    Sys portable,
+{
+    map(paths.len(), |i| {
+        with Blocking;
+        match paths.get(i) {
+            Some(path) => lines(dir, path),
+            None => Err(NotFound),
+        }
+    })
+}
+
+fn main() -> ExitCode with Alloc, Panic, Stderr, Stdout, Sys, Threads {
+    with Blocking;
+    with Threaded(atomic(cpu_count()));
+    let dir = cwd().expect("a working directory");
+    let paths = files(&dir, b".", b".md").expect("the files listed");
+    let status = ExitCode::SUCCESS;
+    // A thousand at a time, so that the first answers show before the last file is read.
+    for some in paths.chunks(1000) {
+        for path in some, n in &all_lines(&dir, some) {
+            match n {
+                Ok(n) => println(f"{n} {path}"),
+                Err(e) => {
+                    eprintln(f"{path}: {e}");
+                    status = ExitCode::FAILURE
+                },
+            }
+        }
+    };
+    status
+}
+
+#[test]
+fn counts_lines() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.create_dir_all(b"docs/old").expect("docs");
+    dir.write_all(b"docs/old/a.md", b"1\n2\n").expect("a written");
+    dir.write_all(b"docs/b.txt", b"1\n").expect("b written");
+    let found = assert_ok(files(&dir, b"docs", b".md"));
+    assert_eq(lines(&dir, &found[0]), Ok(2));
+    assert_eq(found.len(), 1);
+    assert_eq(&found[0][..], b"docs/old/a.md")
+}
+//> outcome: exit 0
+//> trace:
+-- run weir check main.weir
+-- out
+ok
+-- run weir run main.weir
+-- out
+outcome: exit 0
+trace: 
+-- run weir test main.weir
+-- out
+test counts_lines: ok
+1 tests: 1 passed, 0 failed
+-- file main.weir
+use std::buf::{Buf};
+use std::command::{Blocking, Command, ExitStatus, Program, search_path};
+use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+use std::error::{ErrorKind};
+use std::fs;
+use std::fs::{Dir, cwd};
+use std::string::{println};
+use std::task::{Pool, Scope};
+
+// Runs `cc -c FILE` for each of `files`, at most `jobs` at once: how each ended, in their order.
+fn compile(
+    cc: &Program,
+    dir: &Dir,
+    files: &[&[u8]],
+    jobs: usize,
+) -> Buf<Result<ExitStatus, ErrorKind>> with Alloc, Lock, Panic, Reactor, Sys, Threads {
+    let room: Buf<Result<ExitStatus, ErrorKind>> = Buf::new();
+    room.resize(files.len(), Err(Interrupted));
+    let ends = mutex(room);
+    with Pool(slots(), jobs, atomic(false)) {
+        with Scope(open());
+        for &file in files, i in 0.. {
+            fork(|| {
+                with fs::Blocking;
+                with Blocking;
+                let ran = Command::new(b"cc").args(&[b"-c", file]).output(cc, dir, 1 << 16, None);
+                let end = ran.map(|o| o.status);
+                ends.with_lock(|all| { all[i] = end })
+            })
+        }
+    };
+    ends.with_lock(|all| replace(all, Buf::new()))
+}
+
+fn main() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    with fs::Blocking;
+    with Blocking;
+    let dir = cwd().expect("a directory");
+    dir.mkdir(b"bin").expect("a directory of programs");
+    make(&dir);
+    let cc = search_path().expect("a search path").find(b"cc").expect("cc on PATH");
+    println(f"{compile(&cc, &dir, &[b"a.c", b"b.c", b"c.c"], 2):?}")
+}
+
+// A compiler for this example: under `weir run` a program is a script of the simulated device.
+fn make(dir: &Dir) with Sys {
+    if let Ok(f) = sys_run(op_openat(dir.fd(), b"bin/cc", OPEN_WRITE | OPEN_CREATE, 0o755)) {
+        let _ = sys_run(op_write_at(&f, b"#!sim\nout ok\nexit 1\n", 0));
+        let _ = sys_run(op_close(f));
+    }
+}
+//> [Ok(Code(1)), Ok(Code(1)), Ok(Code(1))]
+//> outcome: value ()
+//> trace:
+-- run weir check main.weir
+-- out
+ok
+-- run weir run main.weir
+-- out
+[Ok(Code(1)), Ok(Code(1)), Ok(Code(1))]
 outcome: value ()
 trace: 
 -- file main.weir
@@ -620,7 +839,8 @@ use std::fs::{Dir, Fs};
 use std::io::{BufWrite, FailingWrite, Write, read_line, write_fmt};
 use std::log::{Capture, Log, Warn, warn};
 use std::memfs::{MemFs, root};
-use std::sim::{SimClock, SimStdin};
+use std::program::{SimStdin};
+use std::sim::{SimClock};
 use std::test::{assert, assert_eq, assert_ok};
 use std::time::{Clock, Duration, sleep};
 
@@ -640,7 +860,7 @@ fn double() -> Result<Unit, ErrorKind> with Alloc, Stdin, Write {
 
 fn doubled(input: &[u8]) -> Buf<u8> with Alloc, Panic {
     let out: Buf<u8> = Buf::new();
-    with SimStdin(input, 0) { with BufWrite(&mut out) { assert_ok(double()) } };
+    with SimStdin(input, atomic(0)) { with BufWrite(&mut out) { assert_ok(double()) } };
     out
 }
 
@@ -652,7 +872,7 @@ fn doubles_each_line() with Alloc, Panic {
 
 #[test]
 fn a_closed_output_ends_it() with Alloc, Panic {
-    with SimStdin(b"1\n2\n", 0);
+    with SimStdin(b"1\n2\n", atomic(0));
     with FailingWrite(BrokenPipe);
     assert_eq(double(), Err(BrokenPipe))
 }
@@ -721,3 +941,262 @@ test a_closed_output_ends_it: ok
 test finds_the_longest_file: ok
 test asks_again_after_each_wait: ok
 4 tests: 4 passed, 0 failed
+-- file main.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::hash::{crc32};
+use std::memfs::{MemFs, root};
+use std::sim::{Disk, Draws, disk_world, every_cut};
+use std::test::{assert};
+use std::wire::{Cursor, put_u32_le};
+
+// A log of numbers: four bytes each, then their CRC-32, so that a half-written one shows.
+fn read(dir: &Dir) -> Result<Buf<u32>, ErrorKind> with Alloc, Fs local {
+    let all: Buf<u32> = Buf::new();
+    let text = match dir.read_all(b"log") {
+        Err(NotFound) => return Ok(all),
+        r => r?,
+    };
+    let c = Cursor::new(&text);
+    while let (Some(n), Some(sum)) = (c.get_u32_le(), c.get_u32_le()) {
+        if sum != check(n) { break };
+        all.push(n)
+    };
+    Ok(all)
+}
+
+fn check(n: u32) -> u32 {
+    crc32(0, &n.to_le_bytes())
+}
+
+// Writes `n` as record `at`, over what a power cut left there. `Ok` once it is on the disk.
+fn append(dir: &Dir, at: usize, n: u32) -> Result<Unit, ErrorKind> with Alloc, Fs local, Panic {
+    let record: Buf<u8> = Buf::new();
+    put_u32_le(&mut record, n);
+    put_u32_le(&mut record, check(n));
+    let log = dir.open_or_create(b"log")?;
+    log.write_all_at(&record, at * 8)?;
+    // The bytes, then the name of a new file.
+    log.close()?;
+    dir.sync()
+}
+
+const NUMBERS: [u32; 3] = [7, 8, 9];
+
+#[test]
+fn what_was_acknowledged_is_there_after_any_power_cut() with Alloc portable, Loopback, Panic {
+    with MemFs(slots());
+    let told = atomic(0usize);
+    every_cut(
+        // Before each run: the disk as it is to be found. Everything here is durable.
+        |_dir| told.store(0, SeqCst),
+        // The run that is cut: it notes what it was told, outside the disk.
+        |dir| {
+            for &n in &NUMBERS, at in 0.. {
+                if append(dir, at, n).is_err() { return };
+                told.store(at + 1, SeqCst)
+            }
+        },
+        // The next start: what must hold of what is left.
+        |dir, _done| {
+            let all = read(dir).expect("the log opens");
+            assert(told.load(SeqCst) <= all.len(), "a number was acknowledged and is lost");
+            assert(NUMBERS.starts_with(&all), "the log holds something else")
+        },
+    )
+}
+
+// Puts a new log of `all` in the place of the old.
+fn settle(dir: &Dir, all: &[u32]) -> Result<Unit, ErrorKind> with Alloc, Fs local {
+    let text: Buf<u8> = Buf::new();
+    for &n in all {
+        put_u32_le(&mut text, n);
+        put_u32_le(&mut text, check(n))
+    };
+    dir.write_all(b"log.new", &text)?;
+    dir.rename(b"log.new", b"log")?;
+    dir.sync()
+}
+
+// One start of the program: checks what is there, then goes on from it.
+fn start(dir: &Dir, told: &Atomic<usize>) -> Result<Unit, ErrorKind> with
+    Alloc portable,
+    Fs local,
+    Panic,
+{
+    let all = read(dir)?;
+    assert(told.load(SeqCst) <= all.len(), "a number was acknowledged and is lost");
+    // A failed sync leaves bytes that can be read and are on no disk: what this start builds on is
+    // written anew.
+    settle(dir, &all)?;
+    for &n in &NUMBERS, at in 0.. {
+        if at < all.len() { continue };
+        append(dir, at, n)?;
+        told.store(at + 1, SeqCst)
+    };
+    Ok(())
+}
+
+// Of a hundred operations ten fail, and after ten the machine goes down and starts again. A program
+// that ends in an error is started again, on the same disk.
+#[test]
+fn it_goes_on_after_a_failed_operation() with Alloc, Loopback, Panic {
+    for seed in 30..35 {
+        let told = atomic(0usize);
+        let disk = Disk { fail: 10, crash: 10 };
+        disk_world(Draws::Seed(seed), disk, || {
+            let dir = root().expect("a root");
+            for _ in 0..20 { if start(&dir, &told).is_ok() { break } }
+        })
+    }
+}
+-- run weir check --lib main.weir
+-- out
+ok
+-- run weir test main.weir
+-- out
+test what_was_acknowledged_is_there_after_any_power_cut: ok
+test it_goes_on_after_a_failed_operation: ok
+2 tests: 2 passed, 0 failed
+-- file main.weir
+use std::buf::{Buf};
+use std::debug::{Debug, DeriveDebug};
+use std::prop::{Arbitrary, DeriveArbitrary, any, any_in, check};
+use std::test::{assert_eq};
+
+// The last `room` numbers pushed.
+struct Recent {
+    room: usize,
+    held: Buf<u8>,
+    next: usize,
+}
+
+impl Recent {
+    fn push(&mut self, x: u8) with Alloc, Panic {
+        if self.held.len() < self.room { self.held.push(x) } else { self.held[self.next] = x };
+        self.next = (self.next + 1) % self.room
+    }
+    fn oldest(&self) -> Option<u8> with Panic {
+        if self.held.len() == 0 { return None };
+        Some(if self.held.len() < self.room { self.held[0] } else { self.held[self.next] })
+    }
+}
+
+enum Op: copy {
+    Oldest,
+    Push(u8),
+}
+
+impl Debug for Op = DeriveDebug;
+
+impl Arbitrary for Op = DeriveArbitrary;
+
+#[test]
+fn keeps_the_last_ones() with Alloc, Panic {
+    check(|| {
+        let room = any_in(1..=4);
+        let recent = Recent { room, held: Buf::new(), next: 0 };
+        let all: Buf<u8> = Buf::new();
+        while more() {
+            match any() {
+                Push(x) => {
+                    recent.push(x);
+                    all.push(x)
+                },
+                Oldest => {
+                    let last = &all[all.len() -| room..];
+                    assert_eq(recent.oldest(), last.get(0).copied())
+                },
+            }
+        }
+    })
+}
+-- run weir check --lib main.weir
+-- out
+ok
+-- run weir test main.weir
+-- out
+test keeps_the_last_ones: ok
+1 tests: 1 passed, 0 failed
+-- file main.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, MemTree, root};
+use std::prop::{Case, any, any_in, check_n, in_case};
+use std::sim::{Disk, disk_faults, each_fault, power_cut};
+use std::test::{assert, assert_eq};
+
+// Notes of a byte each, in one file. One that `add` answered `Ok` for is there for good.
+fn notes(dir: &Dir) -> Result<Buf<u8>, ErrorKind> with Alloc, Fs {
+    match dir.read_all(b"notes") {
+        Err(NotFound) => Ok(Buf::new()),
+        read => read,
+    }
+}
+
+fn add(dir: &Dir, note: u8) -> Result<Unit, ErrorKind> with Alloc, Fs {
+    let all = notes(dir)?;
+    all.push(note);
+    dir.write_atomic(b"notes", &all)
+}
+
+// Each operation fails once: the caller is told, and the file is the old one or the new one.
+#[test]
+fn a_failure_is_told() with Alloc, Loopback, Panic {
+    let n = each_fault(|fault| {
+        with MemFs(slots());
+        let dir = root().expect("a root");
+        let added = disk_faults(Disk { fail: 1, full: 1, names: 1 }, || add(&dir, 7));
+        assert_eq(added.is_err(), fault.struck());
+        let kept = notes(&dir).expect("read");
+        assert(&kept[..] == b"" || &kept[..] == b"\x07", "half a file")
+    });
+    assert(n > 0, "there were operations to fail")
+}
+
+fn add_each(dir: &Dir, todo: &Buf<u8>, told: &Atomic<usize>) with Alloc, Fs {
+    for &x in todo {
+        if add(dir, x).is_ok() {
+            let _ = told.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+// The disk of a `MemFs` outlasts it, so a case begins with a clean one.
+fn clean() -> Dir with MemTree local, Panic {
+    let dir = root().expect("a root");
+    let _ = dir.remove(b"notes");
+    dir.sync().expect("synced");
+    dir
+}
+
+// Any notes, the power cut at any operation, and any part lost of what was not synced.
+fn after_a_crash() with Alloc, Case, Loopback {
+    let todo: Buf<u8> = any();
+    let (cut, how) = (any_in(0..40), any_in(0..9));
+    with MemFs(slots());
+    in_case(|| {
+        let dir = clean();
+        let told = atomic(0usize);
+        let _ = power_cut(cut, how, || add_each(&dir, &todo, &told));
+        let kept = notes(&dir).expect("read");
+        assert(kept.len() >= told.load(SeqCst), "one that was told is gone");
+        assert(todo.starts_with(&kept), "others than were added")
+    })
+}
+
+// Forty cases, since a disk takes steps.
+#[test]
+fn a_crash_loses_nothing_told() with Alloc, Loopback, Panic {
+    check_n(40, || after_a_crash())
+}
+-- run weir check --lib main.weir
+-- out
+ok
+-- run weir test main.weir
+-- out
+test a_failure_is_told: ok
+test a_crash_loses_nothing_told: ok
+2 tests: 2 passed, 0 failed
