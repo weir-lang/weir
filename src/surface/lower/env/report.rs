@@ -31,6 +31,10 @@ pub struct Report {
     /// (W-Name, W-Type) of a program that lowers, and it leads what follows from it in one that
     /// does not.
     no_fields: Vec<SurfaceError>,
+    /// Each perform of an op its effect has not, and each name of a capability where a value is
+    /// due, of the body being lowered: the check tells them (W-Name) of a body that it comes to,
+    /// `body` of one that failed.
+    below: Vec<SurfaceError>,
     /// Whether the declarations reported an error (`declared`): a struct may then lack a field
     /// its text has, which nothing here says.
     bad_decls: bool,
@@ -44,6 +48,7 @@ pub struct Mark {
     ambiguous: usize,
     error_nodes: usize,
     no_fields: usize,
+    below: usize,
 }
 
 /// The reports `keep_since` lifted off, which `restore` puts back after a rollback.
@@ -92,6 +97,7 @@ impl Report {
             ambiguous: self.ambiguous.len(),
             error_nodes: self.error_nodes.len(),
             no_fields: self.no_fields.len(),
+            below: self.below.len(),
         }
     }
 
@@ -114,6 +120,7 @@ impl Report {
         self.errors.truncate(m.errors);
         self.error_nodes.truncate(m.error_nodes);
         self.no_fields.truncate(m.no_fields);
+        self.below.truncate(m.below);
         self.ambiguous.truncate(m.ambiguous);
         self.unresolved.truncate(m.unresolved);
     }
@@ -212,6 +219,26 @@ impl Report {
     /// Every declaration is lowered, and the bodies follow.
     pub fn declared(&mut self) {
         self.bad_decls = self.has_errors();
+    }
+
+    /// What is at `span` is no op or no value, as `msg` says (`below`).
+    pub fn below(&mut self, span: Span, msg: String) {
+        (self.below).push(SurfaceError::new(SRule::Name, span, msg));
+    }
+
+    /// `errors`, a body's that began at `m`, with what the check would have told of it where that
+    /// does not come to it: one that `failed`, or has a node that stands for an error.
+    pub fn with_below(&mut self, m: Mark, failed: bool, errors: &mut Vec<SurfaceError>) {
+        let below = self.below.split_off(m.below);
+        if !failed && self.error_nodes.len() == m.error_nodes {
+            return;
+        }
+        for e in below {
+            let at = (errors.iter())
+                .position(|x| x.span.lo >= e.span.lo)
+                .unwrap_or(errors.len());
+            errors.insert(at, e);
+        }
     }
 
     /// The field step at `span` names a field its base has not, as `msg` says.

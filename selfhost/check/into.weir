@@ -314,6 +314,13 @@ fn same(cx: &Cx, a: TyId, b: TyId, closed: &[ParamId]) -> Bool with Alloc, Panic
 // Whether all that a value of type `t` reaches is plain data that the code sees whole: no mutex, handle, raw
 // storage, owner, code or type parameter (R-Store clause 9).
 pub fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.seen_whole.get(t) { return b };
+    let b = all_plain(cx, t);
+    cx.holds.seen_whole.insert(t, b);
+    b
+}
+
+fn all_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let met: HashSet<TyId> = HashSet::new();
     let left: Buf<TyId> = Buf::from_slice(&[t]);
     while let Some(t) = left.pop() {
@@ -333,6 +340,13 @@ pub fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 // Whether a value of type `t` leads, through borrows, boxes, `Arc`s and fields, to a struct with raw storage,
 // whose `unsafe` code stores there with no capability to show for it (R-UnsafeScope clause 4).
 pub fn reaches_raw(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.raws.get(t) { return b };
+    let b = finds_raw(cx, t);
+    cx.holds.raws.insert(t, b);
+    b
+}
+
+fn finds_raw(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let met: HashSet<TyId> = HashSet::new();
     let left: Buf<TyId> = Buf::from_slice(&[t]);
     while let Some(t) = left.pop() {
@@ -475,9 +489,12 @@ fn are_beside(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
                     levels.push(u)
                 },
                 Ptr(_, u) | Array(_, u) | Slice(u) => left.push((u, true)),
-                Boxed(_, u) | Mutex(u) | Atomic(u) | Rc(_, _, u) | Ref(_, u) | Gen(_, u) => {
+                // A borrow of what lies past a handle into a region is one that it brings.
+                Ref(_, u) | Gen(_, u) => {
+                    borrows += 1;
                     left.push((u, many))
                 },
+                Boxed(_, u) | Mutex(u) | Atomic(u) | Rc(_, _, u) => left.push((u, many)),
                 Named(_, _, _) => if inside.insert(t) {
                     if inside.len() > MOST { return true };
                     let held: Buf<TyId> = Buf::new();

@@ -1,0 +1,73 @@
+// surface-only A-bound-any-given-to-an-implementation ✅ R-Bound: implementations and closures lend what an `Rc` counts to a capability whose clause moves no task, and a closure lends a number to one that does (decision 17845)
+//~ OUTCOME value 4
+use std::sched::{migrate};
+
+effect Ys {
+    linear fn ys();
+}
+
+handler Hop: shared strict for Ys {
+    linear fn ys() cont k {
+        migrate();
+        resume k(())
+    }
+}
+
+effect Read {
+    fn read(x: &Int) -> Int;
+}
+
+// It reads what it is lent after it moved the task.
+handler Late: shared for Read {
+    fn read(x) {
+        with Hop;
+        ys();
+        *x
+    }
+}
+
+fn runs(f: fn() -> Int with Read) -> Int with Read {
+    f()
+}
+
+trait Sum {
+    fn sum(&self) -> Int with Read;
+}
+
+struct Lent {
+    r: &Int,
+}
+
+impl Sum for Lent {
+    fn sum(&self) -> Int with Read {
+        read(self.r)
+    }
+}
+
+fn calls<F: Fn() -> Int>(f: F) -> Int with F::E {
+    f()
+}
+
+handler Now: shared for Read {
+    fn read(x) {
+        *x
+    }
+}
+
+fn total<T: Sum>(x: &T) -> Int with Read {
+    x.sum()
+}
+
+fn main() -> Int with Alloc {
+    let r = rc(1);
+    let n = {
+        with Late;
+        runs(|| {
+            let one = 1;
+            read(&one)
+        })
+    };
+    with Now;
+    let l = Lent { r: &*r };
+    n +% l.sum() +% total(&l) +% calls(|| read(&*r))
+}

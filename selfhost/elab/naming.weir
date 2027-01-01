@@ -12,7 +12,7 @@ use std::string::{Display, String, joined};
 use ast::{Destr};
 use diag::{Diagnostic, FixClass, Severity};
 use elab::builtin::{is_type};
-use elab::core::{FnId};
+use elab::core::{FnId, Mark};
 use elab::cx::{Cx};
 use elab::fault::{Rule};
 use elab::hir;
@@ -41,7 +41,8 @@ pub enum Sought: forget copy {
     Owner,
     // Told at each use, with the trait of std so named.
     Trait,
-    // A field its struct has not, which Core W tells of a program that has no other fault.
+    // A field its struct has not, which Core W tells of a program that has no other fault; so of an op that its
+    // effect has not and of a capability as a value (`told_here`).
     Field,
     // An item named as the prelude's are: what every other name means may follow from it.
     Clash,
@@ -680,6 +681,22 @@ pub fn lacks<T: Display>(cx: &mut Cx, n: Name, at: Place, what: Sought, text: &T
     };
     cx.missing.push(Missing { fault: cx.faults.len(), name: n, what, closed, tail: "" });
     cx.fault(Rule::Name, at, &text)
+}
+
+// Tells of the names that Core W is to tell of in the body whose rows are those since `from`, where it does not
+// come to that: the body has another fault, or one of them leaves it without a type that is written.
+pub fn told_here(cx: &mut Cx, from: Mark) with Alloc, Panic {
+    if !cx.unsound.iter().skip(cx.here.below).any(|d| d.code == "W-Name") { return };
+    if !cx.failed() && !cx.core.has_nothing(from) && !cx.infer.loses(&mut cx.types) { return };
+    let i = cx.here.below;
+    while i < cx.unsound.len() {
+        if cx.unsound[i].code != "W-Name" {
+            i += 1;
+            continue
+        };
+        let d = cx.unsound.remove(i);
+        lacks(cx, NONE, d.at, Sought::Field, &d.text)
+    }
 }
 
 // That the file imports item `n` by another name.

@@ -531,6 +531,14 @@ impl<'p> Checker<'p> {
             // carries (`self_root_field`).
             let mut out = ctx.self_origins(field, whole);
             out.extend(ctx.self_backs_of(super::walk::self_root_field(place), false));
+            // Past a counted handle it still lies in what the owned field keeps, as `&*r` of a
+            // local does.
+            if let Some(owned) = &ctx.self_fields {
+                out.extend(
+                    self.keeping_self_field(ctx, place)
+                        .and_then(|f| owned.get(f)),
+                );
+            }
             return out;
         }
         let Some(id) = ctx.place_root_local(place) else {
@@ -568,6 +576,27 @@ impl<'p> Checker<'p> {
                     Ty::Borrow(Mutability::Mut, ..) | Ty::Boxed(..) => p = b,
                     _ => return None,
                 },
+                _ => return None,
+            }
+        }
+    }
+
+    /// The field of `self` that keeps the storage `place` lies in: reached through fields, boxes
+    /// and counted handles only.
+    fn keeping_self_field<'e>(&self, ctx: &Ctx, place: &'e Expr) -> Option<&'e str> {
+        let mut p = place;
+        loop {
+            if let Some(f) = super::walk::self_field(p) {
+                return Some(f);
+            }
+            match &p.kind {
+                ExprKind::Field(b, _) => p = b,
+                ExprKind::Deref(b, caps) if caps.is_empty() => {
+                    match &*self.pure_place(ctx, b)?.ty {
+                        Ty::Boxed(..) | Ty::Rc(..) => p = b,
+                        _ => return None,
+                    }
+                }
                 _ => return None,
             }
         }

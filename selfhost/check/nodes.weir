@@ -15,6 +15,7 @@ use check::beside::{owner_of};
 use check::canon::{answers_held, is_trait};
 use check::cx::{CapId, Cx, LocalId, OfCaps, Self_, Source};
 use check::decl::{ALL, Lends};
+use check::entering::{lent_by};
 use check::excl::{param_at};
 use check::feet;
 use check::gain::{Gain, gaining, lends_any, names_lender};
@@ -1348,7 +1349,11 @@ fn gone(cx: &Cx, s: &mut Nodes, l: LocalId, v: ValId, at: usize) with Alloc, Pan
     let was = s.of(Node::Local(l));
     s.clears(Node::Local(l));
     for &o in &was {
-        if o.node is Node::Local(_) {
+        if o.node is Node::Local(_)
+            | Node::Behind(_)
+            | Node::Fields
+            | Node::Inst(_)
+            | Node::State(_) {
             s.holds(Node::Was(l), o);
         }
     };
@@ -2314,7 +2319,15 @@ fn lent_of(cx: &mut Cx, s: &mut Nodes, v: ValId, caps: Span<InstId>, has: OfCaps
         };
         if has.states >> (j % 64) & 1 == 0 { continue };
         let of = s.reach(cx, Node::State(i));
-        of.push(Origin { own: true, ..whole(Node::State(i), ERROR, line) });
+        // An instance installed here lends only what its own clauses do (R-HandOut clause 3).
+        let by = if cx.borrows(t) { lent_by(cx, i) } else { Buf::from_slice(&[i]) };
+        if !by.contains(&i) {
+            of.retain(|o| !(o.node == Node::State(i) || o.node == Node::Inst(i)))
+        };
+        for &k in &by {
+            if k != i { of.extend_from_slice(&s.reach(cx, Node::State(k))) };
+            of.push(Origin { own: true, ..whole(Node::State(k), ERROR, line) })
+        };
         given(cx, s, v, &of, line)
     }
 }

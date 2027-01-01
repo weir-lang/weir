@@ -580,6 +580,22 @@ impl<'p> Checker<'p> {
                     reached.insert(b);
                 }
             }
+        } else if let Some(own) = &ctx.self_fields {
+            // Drop glue's `copy` fields are no locals: one that later code reads is held here.
+            let read =
+                |i: usize| (self.live.self_field(i)).is_some_and(|u| self.live.used(&ctx.live, u));
+            for (_, f) in own.copied().iter().filter(|(i, _)| read(*i)) {
+                if !self.portable(&f.ty) {
+                    let msg = format!(
+                        "{what}, and later code reads non-portable `self.{}: {}`",
+                        f.name, f.ty
+                    );
+                    out.push((msg, fixed()));
+                }
+                if self.carries_borrow(&f.ty) {
+                    reached.extend(flow.reach(&ctx.self_deps.into_iter().collect()));
+                }
+            }
         }
         out
     }
