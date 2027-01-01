@@ -858,7 +858,7 @@ mutate secs="30":
 # `carriers:` line, mutants, findings and their classes by seed and monitor, is the measure of how near
 # the checker is to no holes; `self-fuzz` prints the self-hosted one's.
 mutate-carriers secs="3600":
-    WEIR_MUT_OPS=carry-local,carry-param,carry-code just mutate {{secs}}
+    WEIR_MUT_OPS=carry-local,carry-param,carry-code,carry-over just mutate {{secs}}
 
 # The carriers of the checker written in Weir (selfhost/fuzz.weir), over the surface's cases; `flags`
 # are the fuzzer's (`target/self-fuzz/fuzz --help`): `--first` for other programs, `--show <n>` for one.

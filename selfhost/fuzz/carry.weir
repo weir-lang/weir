@@ -4,11 +4,12 @@
 // it reads it there. `carry-code`: a statement, or the rest of a block, is run by other code (`RUNNERS`):
 // a closure, a callback, a lock, a clause, a `drop`, a task or a callee that is handed what it uses. A
 // rule told of a local is often not told of the same storage behind an element or a field, nor one told
-// of a write here of the same write there. `carry-const`: what a body reads goes into a `const` among its
+// of a write here of the same write there. `carry-over`: a method that a trait provides is called in the
+// place of a statement, or before it, and an impl's own, at a type that holds nothing, a borrow, an
+// `Atomic`, a `Mutex` or an owner, does the statement, or keeps what it is handed. `carry-const`: what a body reads goes into a `const` among its
 // statements.
 //
-// tests/mutator/carry.rs has `carry-local`, `carry-param` and `carry-code`, by the same names, for the
-// Rust checker. Core W writes a generic's type arguments out, so there a carrier is an array, which needs
+// tests/mutator/carry.rs has all but `carry-const`, by the same names, for the Rust checker. Core W writes a generic's type arguments out, so there a carrier is an array, which needs
 // none, or a struct where the program says the type.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
@@ -1183,6 +1184,40 @@ fn outer(t: &Toks, s: &Shape, at: usize, lo: usize) -> usize with Random, Panic 
     best
 }
 
+// The code `lo..hi` as it stands in who is handed `all`: each is called by its name after `of` there, the
+// first by what `first` says, and a value that is lent is read through its borrow.
+fn stands(
+    t: &Toks,
+    lo: usize,
+    hi: usize,
+    all: &[Handed],
+    of: Str,
+    first: Option<Str>,
+) -> String with Alloc, Panic {
+    let out = String::new();
+    for j in lo..hi {
+        if j != lo && !t.all[j].glued { out.push_str(" ") };
+        let w = text(t, j, j + 1);
+        let is_use = !follows(t, j, ".") && !(t.is(j + 1, ":") && !t.is_pair(j + 1, "::"));
+        match all.iter().position(|h| t.at(h.name) == t.at(j)) {
+            Some(i) if is_use => {
+                let h = &all[i];
+                let said = match first {
+                    Some(f) if i == 0 => String::from_str(f),
+                    _ => String::from_fmt(f"{of}{w}"),
+                };
+                if asks_field(t, j) {
+                    out.push_fmt(f"{said}{h.field}")
+                } else {
+                    out.push_fmt(f"{h.whole.0}{said}{h.whole.1}")
+                }
+            },
+            _ => out.push_fmt(f"{w}"),
+        }
+    };
+    out
+}
+
 // The locals of `f` that `lo..hi` uses, each once; `None`: the type of one is not told.
 fn used(ed: &Edit, f: Fun, lo: usize, hi: usize) -> Option<Buf<Handed>> with Random, Alloc, Panic {
     let (t, s) = (ed.t, ed.s);
@@ -1382,25 +1417,8 @@ fn code_in(t: &Toks, s: &Shape, surface: Bool) -> Option<Toks> with Random, Allo
             let open = past_types(t, s, f.name + 1);
             let generic = text(t, f.name + 1, open);
             if !generic.is_empty() && !(r is Callee | Left) { return None };
-            // The code as it stands there: a value that is lent is read through its borrow.
-            let there = String::new();
-            for j in lo..hi {
-                if j != lo && !t.all[j].glued { there.push_str(" ") };
-                let w = text(t, j, j + 1);
-                let h = all.iter().find(|h| t.at(h.name) == t.at(j));
-                let is_use = !follows(t, j, ".") && !(t.is(j + 1, ":") && !t.is_pair(j + 1, "::"));
-                match h {
-                    Some(h) if is_use => {
-                        let of = if r is Destroyed | Ended { "self." } else { "" };
-                        if asks_field(t, j) {
-                            there.push_fmt(f"{of}{w}{h.field}")
-                        } else {
-                            there.push_fmt(f"{h.whole.0}{of}{w}{h.whole.1}")
-                        }
-                    },
-                    _ => there.push_fmt(f"{w}"),
-                }
-            };
+            let of = if r is Destroyed | Ended { "self." } else { "" };
+            let there = stands(t, lo, hi, &all, of, None);
             let (ps, gs, fs) = (String::new(), String::new(), String::new());
             let (names, same) = (String::new(), String::new());
             for h in &all { if let Some((at, b)) = &h.before { ed.put(*at, *at, b.clone()) } };
@@ -1470,4 +1488,232 @@ fn code_in(t: &Toks, s: &Shape, surface: Bool) -> Option<Toks> with Random, Allo
     ed.put(lo, hi, put);
     ed.declare();
     ed.done(&item)
+}
+
+// What the type of an impl that writes a provided method holds.
+enum Holds: forget copy {
+    Nothing,
+    Lent,
+    Atom,
+    Cell,
+    Owner,
+}
+
+const HOLDS: [Holds; 5] = [Holds::Nothing, Holds::Lent, Holds::Atom, Holds::Cell, Holds::Owner];
+
+// What a provided method does so that its row has what the impl's own needs: a capability, and code.
+const DOES: [(Str, Str); 5] = [
+    ("Alloc", "let _cya = Box::new(0); "),
+    ("Lock", "mutex(0).with_lock(|_cyl| {}); "),
+    ("Panic", "let _cyx = Some(0).expect(\"c\"); "),
+    ("Fork", "fork(|| {}); "),
+    ("Tasks", "yield_now(); "),
+];
+
+// `s;` → a call of a method that a trait provides and an impl writes itself: the impl's does `s`, or keeps
+// what `s` uses in a cell of its type, which is read after `s`. The code itself calls it, a generic
+// function or another provided method.
+pub fn over(t: &mut Toks, s: &Shape, surface: Bool) -> Option<Unit> with Random, Alloc, Panic {
+    if !surface { return None };
+    let made = over_in(t, s)?;
+    *t = completed(made, surface)?;
+    Some(())
+}
+
+// `<a, b>`, or nothing.
+fn angled(of: &[String]) -> String with Alloc {
+    if of.is_empty() { return String::new() };
+    let out = String::from_str("<");
+    for x in of, i in 0usize.. { out.push_fmt(f"{if i == 0 { "" } else { ", " }}{x}") };
+    out.push_str(">");
+    out
+}
+
+// A statement of `f` that a `;` ends and that other code may do.
+fn done_by(t: &Toks, s: &Shape, f: Fun) -> Option<Range> with Random, Panic {
+    for _ in 0..16 {
+        let (st, ended) = stated(t, s, f.body + 1 + index(s.mate[f.body] - f.body - 1)?)?;
+        if !ended || st.lo <= f.body || st.hi <= st.lo { continue };
+        if t.at(st.lo) is b"return" | b"break" | b"continue" | b"use" | b"fn" | b"let" { continue };
+        return Some(st)
+    };
+    None
+}
+
+fn over_in(t: &Toks, s: &Shape) -> Option<Toks> with Random, Alloc, Panic {
+    let ed = Edit::of(t, s);
+    let f = one(&ed.funs)?;
+    let close = s.mate[f.body];
+    if t.at(f.name).starts_with(b"cy_") || close < f.body + 2 || t.is(f.name + 1, "<") {
+        return None
+    };
+    let Range { lo, hi } = done_by(t, s, f)?;
+    let k = 1;
+    while ["CyOv", "CyV", "cyn", "cyv"].iter().any(
+        |w| has(t, String::from_fmt(f"{*w}{k}").as_bytes()),
+    ) { k += 1 };
+    let v = one(&HOLDS)?;
+    let keeps = chance(0.35);
+    let all = used(&ed, f, lo, hi)?;
+    for h in &all { if let Some((at, b)) = &h.before { ed.put(*at, *at, b.clone()) } };
+    if keeps {
+        // One that `s` does not end, lent or as it is.
+        let i = index(all.len())?;
+        all.swap(0, i);
+        all.truncate(1);
+        if !all[0].ty.as_bytes().starts_with(b"&") { return None }
+    };
+    // The first of them is in the type's field, in the place of a number.
+    if !keeps && v is Lent && !all[0].ty.as_bytes().starts_with(b"&") { return None };
+    let held = !keeps && (v is Lent || v is Cell | Owner && coin());
+    // What is in a field as it is may be written there.
+    let is_mut = held && !(v is Cell) || chance(0.6);
+    let by = if is_mut { "&mut " } else { "&" };
+    let (ty, given) = if held {
+        (all[0].ty.clone(), all[0].given.clone())
+    } else {
+        (String::from_str("Int"), String::from_str("0"))
+    };
+    let (typed, of) = match v {
+        Nothing | Lent => (("", ""), ("", "")),
+        Atom => (("Atomic<", ">"), ("atomic(", ")")),
+        Cell => (("Mutex<", ">"), ("mutex(", ")")),
+        Owner => (("Box<", ">"), ("Box::new(", ")")),
+    };
+    let field = String::from_fmt(f"{typed.0}{ty}{typed.1}");
+    let made = String::from_fmt(f"{of.0}{given}{of.1}");
+    let (before, body, after) = (String::new(), String::new(), String::new());
+    // What the trait's may do as well, which knows none of the type's fields.
+    let same = String::new();
+    let caps: Buf<Str> = Buf::new();
+    if keeps {
+        let (ty, w) = (&all[0].ty, text(t, all[0].name, all[0].name + 1));
+        let of = ty.as_bytes().strip_prefix(b"&mut") ?? &ty.as_bytes()[1..];
+        while of.starts_with(b" ") { of = &of[1..] };
+        let plain = of is b"Int" | b"Bool" | b"u8" | b"usize" | b"u32" | b"u64";
+        let read = if plain { "**cyx" } else { "&**cyx" };
+        // A cell of its own, or one that it borrows; or a place that holds it as it is.
+        let cell = String::from_fmt(f"Option<{ty}>");
+        if v is Cell | Lent {
+            caps.push("Lock");
+            if v is Lent {
+                before.push_fmt(f"let cym{k} = mutex(None); ");
+                field = String::from_fmt(f"&Mutex<{cell}>");
+                made = String::from_fmt(f"&cym{k}")
+            } else {
+                field = String::from_fmt(f"Mutex<{cell}>");
+                made = String::from_str("mutex(None)")
+            };
+            body.push_fmt(f"self.t.with_lock(|cyt| {{ *cyt = Some({w}); }});");
+            after.push_fmt(
+                f"cyv{k}.t.with_lock(|cyt| {{ if let Some(cyx) = &(*cyt) {{ let _cyz = {read}; }} }})",
+            )
+        } else {
+            if !is_mut { return None };
+            let star = if v is Owner { "*" } else { "" };
+            if v is Owner {
+                field = String::from_fmt(f"Box<{cell}>");
+                made = String::from_str("Box::new(None)")
+            } else {
+                field = cell;
+                made = String::from_str("None")
+            };
+            body.push_fmt(f"{star}self.t = Some({w});");
+            after.push_fmt(f"if let Some(cyx) = &({star}cyv{k}.t) {{ let _cyz = {read}; }}")
+        }
+    } else {
+        let row = row_of(&ed, f, lo, hi);
+        for (c, _) in &DOES { if has_word(row.as_bytes(), c.as_bytes()) { caps.push(*c) } };
+        // What no code here asks for.
+        let commas = row.as_bytes().iter().filter(|c| **c == b',').count();
+        if !row.is_empty() && commas + 1 != caps.len() { return None };
+        let first = match v {
+            _ if !held => None,
+            Cell => Some("(*cyt)"),
+            Owner => Some("(*self.t)"),
+            _ => Some("self.t"),
+        };
+        let there = stands(t, lo, hi, &all, "", first);
+        if v is Cell && held {
+            if !caps.contains(&"Lock") { caps.push("Lock") };
+            body.push_fmt(f"self.t.with_lock(|cyt| {{ {there}; }});")
+        } else {
+            same.push_fmt(f"{there};");
+            if v is Atom && coin() { body.push_str("self.t.store(1, SeqCst); ") };
+            body.push_fmt(f"{there};")
+        }
+    };
+    let row = String::new();
+    for c in &caps, i in 0usize.. { row.push_fmt(f"{if i == 0 { " with " } else { ", " }}{*c}") };
+    // Each by its type, or by a parameter of the trait, which an op of it may take.
+    let (gens, args): (Buf<String>, Buf<String>) = (Buf::new(), Buf::new());
+    let (sig, own, given, names) = (String::new(), String::new(), String::new(), String::new());
+    let (op, own_op, lent) = (String::new(), String::new(), String::new());
+    for h in &all[if held { 1usize } else { 0usize }..], i in 0usize.. {
+        let w = text(t, h.name, h.name + 1);
+        let sep = if i == 0 { "" } else { ", " };
+        given.push_fmt(f"{sep}{h.given}");
+        names.push_fmt(f"{sep}{w}");
+        own.push_fmt(f", {w}: {h.ty}");
+        if !chance(0.3) {
+            sig.push_fmt(f", {w}: {h.ty}");
+            continue
+        };
+        sig.push_fmt(f", {w}: CyA{i}");
+        op.push_fmt(f", {w}: &CyA{i}");
+        own_op.push_fmt(f", {w}: & {h.ty}");
+        lent.push_fmt(f"{if lent.is_empty() { "" } else { ", " }}&{w}");
+        gens.push(String::from_fmt(f"CyA{i}"));
+        args.push(h.ty.clone())
+    };
+    let takes = chance(0.6);
+    // What the trait's does: the same, or no more than its row says and its op may.
+    let less = String::new();
+    if !held && !keeps && gens.is_empty() && chance(0.6) {
+        less = same
+    } else {
+        for (c, code) in &DOES { if caps.contains(c) { less.push_str(*code) } };
+        if takes && chance(0.75) { less.push_fmt(f"self.cyp{k}({lent});") }
+    };
+    let (g, a) = (angled(&gens), angled(&args));
+    let item = String::from_fmt(f"struct CyV{k} {{ t: {field} }} trait CyOv{k}{g} {{ ");
+    if takes { item.push_fmt(f"fn cyp{k}({by}self{op}); ") };
+    item.push_fmt(f"fn cyn{k}({by}self{sig}){row} {{ {less} }} ");
+    let call = match index(20)? {
+        0..=7 => String::from_fmt(f"cyv{k}.cyn{k}({given})"),
+        8..=15 => {
+            let all: Buf<String> = Buf::new();
+            all.push(String::from_fmt(f"CyS: CyOv{k}{g}"));
+            for x in &gens { all.push(x.clone()) };
+            let of = angled(&all);
+            item.push_fmt(f"}} fn cyg{k}{of}(cys: {by}CyS{sig}){row} {{ cys.cyn{k}({names}) ");
+            let sep = if given.is_empty() { "" } else { ", " };
+            String::from_fmt(f"cyg{k}({by}cyv{k}{sep}{given})")
+        },
+        _ => {
+            item.push_fmt(f"fn cyr{k}({by}self{sig}){row} {{ self.cyn{k}({names}) }} ");
+            String::from_fmt(f"cyv{k}.cyr{k}({given})")
+        },
+    };
+    item.push_fmt(f"}} impl CyOv{k}{a} for CyV{k} {{ ");
+    if takes { item.push_fmt(f"fn cyp{k}({by}self{own_op}) {{}} ") };
+    item.push_fmt(f"fn cyn{k}({by}self{own}){row} {{ {body} }} }}");
+    // A task's scope is around the statement already.
+    for c in ["Alloc", "Lock", "Panic"] {
+        if caps.contains(&c) || v is Owner && c == "Alloc" { ed.needs(lo, &[c]) }
+    };
+    let call = String::from_fmt(f"{before}let cyv{k} = CyV{k} {{ t: {made} }}; {call}");
+    if keeps {
+        ed.put(lo, lo, String::from_fmt(f"{call};"));
+        ed.put(hi, hi, String::from_fmt(f"; {after}"))
+    } else {
+        ed.put(lo, hi, String::from_fmt(f"{{ {call}; }}"))
+    };
+    ed.declare();
+    ed.done(&item)
+}
+
+// Whether the row `row` names `w`.
+fn has_word(row: &[u8], w: &[u8]) -> Bool {
+    row.split_str(b", ").any(|c| (c.strip_prefix(b" with ") ?? c) == w)
 }

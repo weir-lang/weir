@@ -9,6 +9,7 @@ use ast;
 use check::entries;
 use check::entries::{Entries};
 use check::evaluated::{Evaluated};
+use check::over::{Runs};
 use check::program::{check_knowing, follow, publish};
 use check::report::{Found, diagnostics};
 use diag::{Diagnostic, Severity, refuses};
@@ -39,6 +40,7 @@ use tool::entered::{entered};
 use tool::extent;
 use tool::files::{Files, join, read_text, unread};
 use tool::home::{root};
+use tool::iface_check::{overridden};
 use tool::iface_text;
 use tool::iface_text::{Sort};
 use tool::interpreter::{each, every, once};
@@ -73,8 +75,14 @@ pub handler Whole for Toolchain with
         judged(l, lib, &join(&root(), b"std"), Asked::Verdict);
     }
     fn publish(l, lib) {
-        let Learnt { entries, canons, .. } = judged(l, lib, &join(&root(), b"std"), Asked::Entries);
+        let Learnt { entries, canons, runs, .. } = judged(
+            l,
+            lib,
+            &join(&root(), b"std"),
+            Asked::Entries,
+        );
         l.canons = canons;
+        overridden(l, &entries, &runs);
         entries
     }
     fn believe(l, lib, line) {
@@ -257,6 +265,7 @@ handler Keep(
     near: &[u32],
     types: &mut Buf<(u32, String, Bool)>,
     canons: &mut Buf<(Canonical, u32)>,
+    runs: &mut Buf<Runs>,
     residuals: Bool,
     verified: Bool,
 ) for Entries with Alloc {
@@ -274,6 +283,9 @@ handler Keep(
             at: Place { file: 0, lo: 0, hi: 0 },
         };
         self.canons.push((c, at))
+    }
+    fn runs_for(r) {
+        self.runs.push(r.clone())
     }
     fallible fn asks_types(to) {
         self.types.clear();
@@ -353,6 +365,7 @@ enum Asked: forget copy {
 struct Learnt {
     entries: Buf<iface_text::Entry>,
     canons: Buf<Canonical>,
+    runs: Buf<Runs>,
     // By the place each is of, and whether it is a call's.
     types: Buf<(u32, String, Bool)>,
     beliefs: Buf<Belief>,
@@ -462,10 +475,12 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
     let prog = l.core.take() ?? return Learnt {
         entries: Buf::new(),
         canons,
+        runs: Buf::new(),
         types,
         beliefs,
         steps,
     };
+    let runs: Buf<Runs> = Buf::new();
     let served: Buf<(Canonical, u32)> = Buf::new();
     let held = Beliefs::new();
     if let Asked::Beliefs(line) = asked { held.near = on_line(&prog, &l.sources, line) };
@@ -527,12 +542,14 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
                     Asked::Entries | Asked::Types(_) => {
                         told.clear();
                         served.clear();
+                        runs.clear();
                         with Keep(
                             &mut told,
                             None,
                             &near,
                             &mut types,
                             &mut served,
+                            &mut runs,
                             residuals,
                             verified,
                         );
@@ -600,7 +617,7 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
     accepted_only(&mut l.found);
     in_place(&mut l.found);
     l.core = Some(prog);
-    Learnt { entries, canons, types, beliefs, steps }
+    Learnt { entries, canons, runs, types, beliefs, steps }
 }
 
 // Refuses a program of which the elaborator left out a body or a declaration, while no fault says why.

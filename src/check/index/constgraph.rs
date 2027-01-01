@@ -523,6 +523,7 @@ fn item_names<'p>(item: ItemRef<'p>, m: &mut Mentions<'p>) {
         ItemRef::Canon(c) => {
             m.items.push(&c.effect);
             m.items.push(&c.handler);
+            (m.items).extend(c.overrides.iter().map(|o| o.by.as_str()));
             (c.effect_args.iter().chain(&c.targs)).for_each(|(t, _)| ty_names(t, &mut m.items));
         }
     }

@@ -23,6 +23,18 @@ pub(in crate::check) struct Declared {
     halts: BTreeMap<usize, bool>,
 }
 
+impl Declared {
+    /// Summary `summary` of a body performing `ambient`, whose bounds are compared elsewhere.
+    pub(in crate::check) fn unbounded(summary: InstSummary, ambient: BTreeSet<String>) -> Self {
+        Declared {
+            summary,
+            ambient,
+            bounds: Vec::new(),
+            halts: BTreeMap::new(),
+        }
+    }
+}
+
 /// How a `bound` line says so (`Checker::render_bound`).
 const HALTS: &str = " { panic: terminal }";
 

@@ -296,9 +296,11 @@ pub(crate) fn certificate_key(prog: &Program) -> String {
             handler,
             handler_span: _,
             targs,
+            overrides,
             span: _,
         } = c;
         put(&(tparams, effect, effect_span, effect_args, handler, targs));
+        (overrides.iter()).for_each(|o| put(&(&o.provided, &o.by)));
     }
     let mut bodies = HashSet::new();
     for f in fns {

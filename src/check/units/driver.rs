@@ -1140,6 +1140,17 @@ impl<'p> Driver<'p> {
                 self.found(unit);
             }
         }
+        // What a call of a function may run instead is read by no caller of it (R-Override).
+        for &unit in units.iter().map(|(u, _)| u).chain(reached) {
+            let Unit::Fn(f) = unit else { continue };
+            let by: Vec<Unit<'p>> = self.c.idx.overrides_of(f).map(Unit::Fn).collect();
+            for g in by {
+                let known = self.embedded.is_some_and(|e| e.covers(g));
+                if !known && self.view.instance_of(g).is_none() {
+                    self.found(g);
+                }
+            }
+        }
         if glue {
             self.glue_users.insert(id);
         }

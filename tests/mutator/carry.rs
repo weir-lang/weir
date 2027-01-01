@@ -3,11 +3,13 @@
 //! answers, or what a callback, a lock or a clause lends to the code after it), by value or by `&mut`,
 //! and every use of it reads it there. `carry-code`: a statement, or the rest of a block, is run by
 //! other code (`RUNNERS`): a closure, a callback, a lock, a clause, a `drop`, a task or a callee that is
-//! handed what it uses. A rule told of a local is often not told of the same storage behind an element
+//! handed what it uses. `carry-over`: a method that a trait provides is called in the place of a
+//! statement, or before it, and an impl's own, at a type that holds nothing, a borrow, an `Atomic`, a
+//! `Mutex` or an owner, does the statement, or keeps what it is handed. A rule told of a local is often not told of the same storage behind an element
 //! or a field, nor one told of a write here of the same write there.
 //!
 //! They edit a program's tokens, on the surface and in Core W alike, reading names, brackets and the
-//! types that a `let` or a parameter shows; `selfhost/fuzz/carry.weir` has the same three, by the same
+//! types that a `let` or a parameter shows; `selfhost/fuzz/carry.weir` has the same four, by the same
 //! names, for the self-hosted checker.
 //! Core W writes a generic's type arguments out, so there a carrier is an array, which needs none, or a
 //! struct where the program says the type.
@@ -1346,6 +1348,30 @@ impl Toks {
         best
     }
 
+    /// The code `at` as it stands in who is handed `all`, each of them called `said` there: a value
+    /// that is lent is read through its borrow.
+    fn there(&self, at: Range<usize>, all: &[Local], said: impl Fn(&str) -> String) -> String {
+        let (lo, mut out) = (at.start, String::new());
+        for j in at {
+            if j != lo && !self.all[j].glued {
+                out.push(' ');
+            }
+            let w = self.at(j);
+            let label = self.is(j + 1, ":") && !self.pair(j + 1, "::");
+            match all.iter().find(|h| h.name == w) {
+                Some(h) if self.before(j) != "." && !label => {
+                    out.push_str(&if self.asks_field(j) {
+                        format!("{}{}", said(w), h.field)
+                    } else {
+                        format!("{}{}{}", h.whole.0, said(w), h.whole.1)
+                    })
+                }
+                _ => out.push_str(w),
+            }
+        }
+        out
+    }
+
     /// The locals of `f` that `at` uses, each once; `None`: the type of one is not told.
     fn used(&self, f: Fun, at: Range<usize>, rng: &mut Rng) -> Option<Vec<Local>> {
         let mut out: Vec<Local> = Vec::new();
@@ -1564,30 +1590,12 @@ pub fn code(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)>
                 return None;
             }
             puts.extend(all.iter_mut().filter_map(|h| h.before.take()));
-            // The code as it stands there: a value that is lent is read through its borrow.
             let of = if matches!(r, Runner::Destroyed | Runner::Ended) {
                 "self."
             } else {
                 ""
             };
-            let mut there = String::new();
-            for j in lo..hi {
-                if j != lo && !t.all[j].glued {
-                    there.push(' ');
-                }
-                let w = t.at(j);
-                let label = t.is(j + 1, ":") && !t.pair(j + 1, "::");
-                match all.iter().find(|h| h.name == w) {
-                    Some(h) if t.before(j) != "." && !label => {
-                        there.push_str(&if t.asks_field(j) {
-                            format!("{of}{w}{}", h.field)
-                        } else {
-                            format!("{}{of}{w}{}", h.whole.0, h.whole.1)
-                        });
-                    }
-                    _ => there.push_str(w),
-                }
-            }
+            let there = t.there(lo..hi, &all, |w| format!("{of}{w}"));
             let list = |say: &dyn Fn(&Local) -> String| {
                 all.iter().map(say).collect::<Vec<String>>().join(", ")
             };
@@ -1655,4 +1663,270 @@ pub fn code(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)>
     let text = t.with(puts)? + &item + "\n";
     let more = items(&t, &text);
     Some((finished(text, &more), who))
+}
+
+/// What the type of an impl that writes a provided method holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    Nothing,
+    Borrow,
+    Atomic,
+    Mutex,
+    Owner,
+}
+
+const HOLDS: [(Holds, &str); 5] = [
+    (Holds::Nothing, "nothing"),
+    (Holds::Borrow, "borrow"),
+    (Holds::Atomic, "atomic"),
+    (Holds::Mutex, "mutex"),
+    (Holds::Owner, "owner"),
+];
+
+/// What a provided method does so that its row has what the impl's own needs: a capability, and code.
+const DOES: [(&str, &str); 5] = [
+    ("Alloc", "let _cya = Box::new(0);"),
+    ("Lock", "mutex(0).with_lock(|_cyl| {});"),
+    ("Panic", "let _cyx = Some(0).expect(\"c\");"),
+    ("Fork", "fork(|| {});"),
+    ("Tasks", "yield_now();"),
+];
+
+/// `s;` → a call of a method that a trait provides and an impl writes itself: the impl's does `s`, or
+/// keeps what `s` uses in a cell of its type, which is read after `s`. How: what the type holds, `keeps`,
+/// and who calls it: the code itself, a generic function or another provided method.
+pub fn over(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)> {
+    let t = Toks::of(src, surface).filter(|t| t.surface)?;
+    let f = *rng.pick(&t.fns())?;
+    if t.at(f.0).starts_with("cy_") || t.mate[f.2] < f.2 + 2 || t.is(f.0 + 1, "<") {
+        return None;
+    }
+    let whole = ["return", "break", "continue", "use", "fn", "let"];
+    let st = (0..16).find_map(|_| {
+        let (st, ended) = t.stmt(f.2 + 1 + rng.below(t.mate[f.2] - f.2 - 1))?;
+        let has = ended && st.start > f.2 && st.end > st.start;
+        (has && !whole.contains(&t.at(st.start))).then_some(st)
+    })?;
+    let (lo, hi) = (st.start, st.end);
+    let names = ["CyOv", "CyV", "cyn", "cyv"];
+    let k = (1..).find(|k| !names.iter().any(|w| t.has(&format!("{w}{k}"))))?;
+    let (v, what) = *rng.pick(&HOLDS)?;
+    let keeps = rng.chance(35);
+    let mut all = t.used(f, lo..hi, rng)?;
+    let mut puts: Vec<Put> = all.iter_mut().filter_map(|h| h.before.take()).collect();
+    if keeps {
+        // One that `s` does not end, lent or as it is.
+        let i = rng.below(all.len());
+        all = vec![all.swap_remove(i)];
+        if !all[0].ty.starts_with('&') {
+            return None;
+        }
+    }
+    // The first of them is in the type's field, in the place of a number.
+    let lent = all[0].ty.starts_with('&');
+    let held = !keeps
+        && match v {
+            Holds::Borrow if !lent => return None,
+            Holds::Borrow => true,
+            Holds::Mutex | Holds::Owner => rng.chance(50),
+            _ => false,
+        };
+    // What is in a field as it is may be written there.
+    let is_mut = held && v != Holds::Mutex || rng.chance(60);
+    let by = if is_mut { "&mut " } else { "&" };
+    let first = Local {
+        given: "0".to_string(),
+        ty: "Int".to_string(),
+        ..Local::default()
+    };
+    let h = if held { &all[0] } else { &first };
+    let (mut field, mut made) = match v {
+        Holds::Nothing | Holds::Borrow => (h.ty.clone(), h.given.clone()),
+        Holds::Atomic => ("Atomic<Int>".to_string(), "atomic(0)".to_string()),
+        Holds::Mutex => (format!("Mutex<{}>", h.ty), format!("mutex({})", h.given)),
+        Holds::Owner => (format!("Box<{}>", h.ty), format!("Box::new({})", h.given)),
+    };
+    let mut before = String::new();
+    let mut caps: Vec<String> = Vec::new();
+    let mut need = |c: &str| {
+        if !caps.iter().any(|x| x == c) {
+            caps.push(c.to_string());
+        }
+    };
+    let mut body;
+    let mut after = String::new();
+    // What the trait's may do as well, which knows none of the type's fields.
+    let mut same = String::new();
+    if keeps {
+        let h = &all[0];
+        // A cell of its own, or one that it borrows; or a place that holds it as it is.
+        let cell = format!("Option<{}>", h.ty);
+        let it = match v {
+            Holds::Mutex | Holds::Borrow => {
+                need("Lock");
+                field = format!("Mutex<{cell}>");
+                made = "mutex(None)".to_string();
+                if v == Holds::Borrow {
+                    before = format!("let cym{k} = {made}; ");
+                    (field, made) = (format!("&{field}"), format!("&cym{k}"));
+                }
+                body = format!("self.t.with_lock(|cyt| {{ *cyt = Some({}); }});", h.name);
+                "(*cyt)"
+            }
+            _ if !is_mut => return None,
+            Holds::Owner => {
+                (field, made) = (format!("Box<{cell}>"), "Box::new(None)".to_string());
+                body = format!("*self.t = Some({});", h.name);
+                "(*cyv.t)"
+            }
+            _ => {
+                (field, made) = (cell, "None".to_string());
+                body = format!("self.t = Some({});", h.name);
+                "cyv.t"
+            }
+        };
+        let it = it.replace("cyv", &format!("cyv{k}"));
+        let of = h.ty.trim_start_matches("&mut ").trim_start_matches('&');
+        let plain = matches!(of.trim(), "Int" | "Bool" | "u8" | "usize" | "u32" | "u64");
+        let read = if plain { "**cyx" } else { "&**cyx" };
+        after = format!("if let Some(cyx) = &{it} {{ let _cyz = {read}; }}");
+        if it == "(*cyt)" {
+            after = format!("cyv{k}.t.with_lock(|cyt| {{ {after} }})");
+        }
+    } else {
+        let row = t.row_of(f, lo..hi, rng);
+        row.trim_start_matches(" with ")
+            .split(", ")
+            .filter(|c| !c.is_empty())
+            .for_each(&mut need);
+        let first = held.then(|| all[0].name.clone());
+        let there = t.there(lo..hi, &all, |w| match v {
+            _ if first.as_deref() != Some(w) => w.to_string(),
+            Holds::Mutex => "(*cyt)".to_string(),
+            Holds::Owner => "(*self.t)".to_string(),
+            _ => "self.t".to_string(),
+        });
+        same = format!("{there};");
+        body = same.clone();
+        if v == Holds::Mutex && held {
+            need("Lock");
+            body = format!("self.t.with_lock(|cyt| {{ {body} }});");
+        } else if v == Holds::Atomic && rng.chance(50) {
+            body = format!("self.t.store(1, SeqCst); {body}");
+        }
+    }
+    let ps = &all[usize::from(held)..];
+    // Each by its type, or by a parameter of the trait, which an op of it may take.
+    let open: Vec<bool> = ps.iter().map(|_| rng.chance(30)).collect();
+    let takes = rng.chance(60);
+    let list = |say: &dyn Fn(usize, &Local) -> Option<String>| {
+        (ps.iter().enumerate())
+            .filter_map(|(i, h)| say(i, h))
+            .collect::<Vec<String>>()
+    };
+    let gens = list(&|i, _| open[i].then(|| format!("CyA{i}")));
+    let args = list(&|i, h| open[i].then(|| h.ty.clone()));
+    let angle = |of: &[String]| match of {
+        [] => String::new(),
+        _ => format!("<{}>", of.join(", ")),
+    };
+    let sig = |own: bool| {
+        list(&|i, h| {
+            let ty = if open[i] && !own {
+                format!("CyA{i}")
+            } else {
+                h.ty.clone()
+            };
+            Some(format!(", {}: {ty}", h.name))
+        })
+        .concat()
+    };
+    let op = |own: bool| {
+        let ps = list(&|i, h| {
+            open[i].then(|| {
+                let ty = if own { h.ty.clone() } else { format!("CyA{i}") };
+                format!(", {}: & {ty}", h.name)
+            })
+        });
+        format!("fn cyp{k}({by}self{})", ps.concat())
+    };
+    let row = if caps.is_empty() {
+        String::new()
+    } else {
+        format!(" with {}", caps.join(", "))
+    };
+    // What the trait's does: the same, or no more than its row says and its op may.
+    let mut less = String::new();
+    if !held && !keeps && gens.is_empty() && rng.chance(60) {
+        less = same;
+    } else {
+        for c in &caps {
+            let (_, code) = DOES.iter().find(|(w, _)| w == c)?;
+            less.push_str(code);
+            less.push(' ');
+        }
+        if takes && rng.chance(75) {
+            let ps = list(&|i, h| open[i].then(|| format!("&{}", h.name)));
+            less.push_str(&format!("self.cyp{k}({});", ps.join(", ")));
+        }
+    }
+    let (g, a) = (angle(&gens), angle(&args));
+    let given = ps.iter().map(|h| h.given.clone()).collect::<Vec<_>>();
+    let names = list(&|_, h| Some(h.name.clone())).join(", ");
+    let mut item = format!("struct CyV{k} {{ t: {field} }} trait CyOv{k}{g} {{ ");
+    if takes {
+        item.push_str(&format!("{}; ", op(false)));
+    }
+    item.push_str(&format!(
+        "fn cyn{k}({by}self{}){row} {{ {less} }} ",
+        sig(false)
+    ));
+    let (call, who) = match rng.below(20) {
+        0..8 => (format!("cyv{k}.cyn{k}({})", given.join(", ")), ""),
+        8..16 => {
+            let mut all = vec![format!("CyS: CyOv{k}{g}")];
+            all.extend(gens.iter().cloned());
+            let of = format!("fn cyg{k}{}(cys: {by}CyS{}){row}", angle(&all), sig(false));
+            item.push_str(&format!("}} {of} {{ cys.cyn{k}({names}) "));
+            let given = [vec![format!("{by}cyv{k}")], given].concat();
+            (format!("cyg{k}({})", given.join(", ")), "-by-generic")
+        }
+        _ => {
+            let of = format!("fn cyr{k}({by}self{}){row}", sig(false));
+            item.push_str(&format!("{of} {{ self.cyn{k}({names}) }} "));
+            (
+                format!("cyv{k}.cyr{k}({})", given.join(", ")),
+                "-by-provided",
+            )
+        }
+    };
+    item.push_str(&format!("}} impl CyOv{k}{a} for CyV{k} {{ "));
+    if takes {
+        item.push_str(&format!("{} {{}} ", op(true)));
+    }
+    item.push_str(&format!(
+        "fn cyn{k}({by}self{}){row} {{ {body} }} }}",
+        sig(true)
+    ));
+    let mut rows = Rows::new();
+    // A task's scope is around the statement already.
+    let mut caps: Vec<&'static str> = (["Alloc", "Lock", "Panic"].into_iter())
+        .filter(|w| caps.iter().any(|c| c == w))
+        .collect();
+    if v == Holds::Owner {
+        caps.push("Alloc");
+    }
+    t.needs(lo, &caps, &mut rows);
+    let call = format!("{before}let cyv{k} = CyV{k} {{ t: {made} }}; {call}");
+    if keeps {
+        puts.push(put(lo..lo, format!("{call};")));
+        puts.push(put(hi..hi, format!("; {after}")));
+    } else {
+        puts.push(put(lo..hi, format!("{{ {call}; }}")));
+    }
+    t.declare(rows, &mut puts);
+    let text = t.with(puts)? + &item + "\n";
+    let more = items(&t, &text);
+    let how = format!("{what}{}{who}", if keeps { "-keeps" } else { "" });
+    Some((finished(text, &more), how))
 }

@@ -21,6 +21,8 @@ use check::items::{items};
 use check::ledger::{all_judged};
 use check::judge::{Learnt, judge};
 use check::link::{links};
+use check::overrides;
+use check::overrides::{Heard, Hears};
 use check::pool::{ends, unended};
 use check::reach::{ahead};
 use check::read::{read};
@@ -72,6 +74,24 @@ pub fn check_knowing(prog: &mut Program, std: &mut Heads, e: &mut Evaluated) wit
     wants(&mut cx, e)
 }
 
+// Judges what the functions in the braces of `prog`'s `canon`s do, where it has any.
+fn overriding(cx: &mut Cx, prog: &Program, std: &Heads, l: &mut Learnt, needs: &Buf<Buf<Need>>) with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Report,
+{
+    let names = overrides::named(cx, prog);
+    if names.is_empty() || cx.evaluated.ahead { return };
+    let heard = Heard::new();
+    {
+        with Hears(&names, &mut heard);
+        entries(cx, &std.prog, prog, l, needs)
+    };
+    overrides::judged(cx, prog, &heard)
+}
+
 // `check_knowing`, and what the aborts that it followed run, by the places `Cx::visited` has.
 pub fn follow(prog: &mut Program, std: &mut Heads, e: &mut Evaluated) -> Buf<(u32, u32)> with
     Many,
@@ -107,7 +127,10 @@ pub fn publish(prog: &mut Program, std: &mut Heads, e: &mut Evaluated) with
     cx.evaluated = replace(e, Evaluated::new());
     if let Some((l, needs)) = judged(&mut cx, &mut *prog, &mut *std) {
         // Of a round that goes ahead of the others, nothing is told.
-        if !cx.evaluated.ahead { entries(&mut cx, &std.prog, prog, &mut l, &needs) }
+        if !cx.evaluated.ahead {
+            entries(&mut cx, &std.prog, prog, &mut l, &needs);
+            overrides::tells_runs(&mut cx)
+        }
     };
     for &(at, t, calls) in &cx.near_types { typed(at, &show::ty(&cx, t), calls) };
     wants(&mut cx, e)
@@ -133,8 +156,9 @@ fn judged(cx: &mut Cx, prog: &mut Program, std: &mut Heads) -> Option<(Learnt, B
     Refuse,
 {
     let prelude = std.prelude();
-    let found = over(cx, &prelude, prog, &mut *std);
+    let found = over(cx, &prelude, &mut *prog, &mut *std);
     std.given = Some(prelude);
+    if let Some((l, needs)) = &mut found { overriding(cx, prog, std, l, needs) };
     found
 }
 
