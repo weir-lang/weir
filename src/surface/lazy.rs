@@ -101,7 +101,7 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
 pub(crate) const GATED_TRAITS: &[GatedTrait] = &[
     GatedTrait::new("codec", "Decode", &["decode"]),
     GatedTrait::new("codec", "Encode", &["encode"]),
-    GatedTrait::new("debug", "Debug", &["debug"]),
+    GatedTrait::new("debug", "Debug", &["byte_string", "debug"]),
     GatedTrait::new("prop", "Arbitrary", &["arbitrary"]),
     GatedTrait::new("string", "Display", &["fmt"]),
 ];

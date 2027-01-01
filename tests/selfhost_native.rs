@@ -265,9 +265,10 @@ enum Verdict {
 }
 
 /// Programs `weir check` accepts that weirc's `--check` refuses.
-const CORE_REFUSED: [&str; 10] = [
+const CORE_REFUSED: [&str; 12] = [
     // As docs/core.md does (R-Loan clauses 21 and 28), and `weir check` is to: an element of a
     // call's result that lends nothing (spikes/r15753-round/findings.md 45).
+    "tests/rust-oracle/borrowck/issue-17263.weir",
     "tests/rust-oracle/borrowck/issue-81365-6.weir",
     // The rest the two checkers say apart, and which is right is open. A cursor re-pointed in a
     // loop keeps, by weirc, the loan of the place it left:
@@ -284,6 +285,7 @@ const CORE_REFUSED: [&str; 10] = [
     // apart to it where their steps are.
     "tests/corpus/accept/A-loan-two-muts-of-one-value.w",
     "tests/surface/accept/A-closure-performs-param-row.weir",
+    "tests/surface/accept/A-loan-elements-of-two-halves.weir",
     "tests/surface/accept/A-loan-exchange-of-a-pointer-beside-another.weir",
     "tests/surface/accept/A-loan-two-muts-of-one-value-surface.weir",
 ];

@@ -484,6 +484,11 @@ fn canon_decl(out: &mut Out, c: &CanonDecl) {
     type_args(out, &c.effect_args);
     put!(out; " = ", Name::plain(&c.handler));
     type_args(out, &c.targs);
+    if !c.overrides.is_empty() {
+        list(out, " { ", &c.overrides, " }", |out, o| {
+            put!(out; Name::plain(&o.provided), " = ", Name::plain(&o.by));
+        });
+    }
     out.push(';');
 }
 

@@ -675,7 +675,7 @@ pub struct Trait {
     /// `const N: T [= e];`: associated consts, receiver-less `terminates` ops.
     pub consts: Vec<TraitConst>,
     pub methods: Vec<TraitMethod>,
-    /// Methods with a body: provided, not overridable, generic free functions `Tr__m`.
+    /// Methods with a body: provided, generic free functions `Tr__m`.
     pub provided: Vec<Fn>,
 }
 
@@ -722,6 +722,9 @@ pub struct Impl {
     pub alias: Option<QualName>,
     /// Each method with whether it is written `pub`.
     pub methods: Vec<(bool, Fn)>,
+    /// Those of a trait impl its trait provides, which `lower::assoc::expand_impls` takes out of
+    /// `methods`; empty as read.
+    pub overrides: Vec<Fn>,
     /// `#[builtin]` methods (surface.md §3 "Built-in declarations"), each written `pub`.
     pub builtins: Vec<BuiltinDecl>,
     /// `type X = U;`: the associated types of a trait impl.

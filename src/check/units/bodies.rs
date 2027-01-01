@@ -645,7 +645,9 @@ impl<'p> Checker<'p> {
             }
         }
         if f.caps.is_empty() {
-            return self.check_fn_body(f, &[]);
+            let s = self.check_fn_body(f, &[]);
+            self.check_override_interface(f, &s);
+            return s;
         }
         let from = |c: &mut Self, start: &[CapBound]| {
             c.infer(
@@ -681,6 +683,7 @@ impl<'p> Checker<'p> {
             }
             self.pub_bounds(f, &start, &b);
         }
+        self.check_override_interface(f, &s);
         InstSummary { why: b.why, ..s }
     }
 
