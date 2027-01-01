@@ -14,6 +14,15 @@ for one line a file, `{}` its path. The lines that differ are written to `$TMPDI
 and is not there, or is there and agrees, is printed after `DRIFT ` and fails the run; `--bless`
 rewrites the file by the lines judged.
 
+Where the two print another interface of a program, a hole of one of the checkers may be behind it: one
+believes less of a function than it does, and lets a caller through. So such a line there ends with
+who wrote the caller that this would let through and found it refused, after what the self-hosted one
+says: `less` where it leaves out anything that the Rust one says, else `more`.
+
+    weir interface $T/examples/wc.weir # less: Name
+
+`--bless` keeps that and adds a new line without it, which fails the run until it is said.
+
 What the Rust binary answers a line is kept in `$TMPDIR/tool-kept`, by the binary, the line and the
 files it reads: std and the documents are in the binary.
 """
@@ -159,12 +168,13 @@ def main():
     ap.add_argument("--again", help="a file of the lines to judge, instead of the lists")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
-    known = read_known(a.known) if a.known else set()
+    marks = read_marked(a.known) if a.known else {}
+    known = set(marks)
     judged, differ = set(), set()
     # A sample only notes a listed line that agrees: the whole run holds the list to what is.
     whole = a.step == 1
     if a.again:
-        todo = open(a.again).read().splitlines()
+        todo = sorted(read_marked(a.again))
     else:
         every, always = lines(a.names), read_known(os.path.join(ROOT, "tests/selfhost_tool.d/always"))
         todo = [l for i, l in enumerate(every) if l in always or i >= a.first and (i - a.first) % a.step == 0]
@@ -208,14 +218,18 @@ def main():
         # A line that is in no list any more is stale too.
         judged |= known - set(lines([]))
         if a.bless:
-            write_known(a.known, known - judged | differ)
+            write_known(a.known, known - judged | differ, marks)
             return
         for line in sorted(differ - known):
             print(f"DRIFT {line}: the two differ")
         stale = known & judged - differ
         for line in sorted(stale):
             print(f"{'DRIFT' if whole else 'note:'} {line}: it no longer differs: take it out of {a.known}")
-        sys.exit(1 if differ - known or whole and stale else 0)
+        unseen = sorted(l for l, mark in marks.items() if command(l) == "interface" and not mark)
+        for line in unseen:
+            print(f"DRIFT {line}: who looked for a hole behind it? End it in {a.known} with"
+                  " `# less: <name>` or `# more: <name>` (scripts/selfhost_tool.py)")
+        sys.exit(1 if differ - known or unseen or whole and stale else 0)
 
 
 def read_known(path):
@@ -223,11 +237,23 @@ def read_known(path):
         return {l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")}
 
 
-def write_known(path, those):
+MARK = re.compile(r" # (?:less|more): \w+$")
+
+
+def read_marked(path):
+    """The lines of `path`, each with who looked at it and what they say, or nothing."""
+    out = {}
+    for l in read_known(path):
+        m = MARK.search(l)
+        out[l[:m.start()] if m else l] = m[0] if m else ""
+    return out
+
+
+def write_known(path, those, marks):
     with open(path) as f:
         head = [l for l in f if l.startswith("#")]
     with open(path, "w") as f:
-        f.writelines(head + [l + "\n" for l in sorted(those)])
+        f.writelines(head + [l + marks.get(l, "") + "\n" for l in sorted(those)])
 
 
 if __name__ == "__main__":

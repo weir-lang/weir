@@ -1,0 +1,48 @@
+// surface-only R-migrate-abort-of-a-callback-handed-to-an-op ❌ R-Migrate: a function hands its callback to an op whose clause moves the task as an abort leaves it, and the abort carries an `Rc` (decision 17842)
+//~ ERROR R-Migrate @47
+//~ UNCHECKED violation migration
+use std::sched::{migrate};
+
+effect Ys {
+    linear fn ys();
+}
+
+handler Hop: shared strict for Ys {
+    linear fn ys() cont k {
+        migrate();
+        resume k(())
+    }
+}
+
+effect Run {
+    fn run(f: fn() -> Int portable) -> Int;
+}
+
+// It moves the task, and as an abort leaves `f` again.
+handler Moves: shared for Run {
+    fn run(f) {
+        with Hop;
+        ys();
+        f() on_abort { ys() }
+    }
+}
+
+effect Leave {
+    raise fn leave(r: Rc<Int>);
+}
+
+handler Ends: shared for Leave with Free {
+    raise fn leave(r) {
+        *r
+    }
+}
+
+fn via(g: fn() -> Int portable) -> Int with Run {
+    run(g)
+}
+
+fn main() -> Int with Alloc {
+    with Ends;
+    with Moves;
+    via(|| leave(rc(1)))
+}

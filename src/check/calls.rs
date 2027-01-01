@@ -296,7 +296,10 @@ impl Captures {
                 (f.to_string(), nid)
             })
             .collect();
-        let self_fields = ctx.self_fields.as_ref().map(|_| SelfFields::new(fields));
+        let self_fields = ctx
+            .self_fields
+            .as_ref()
+            .map(|s| SelfFields::new(fields, s.copied().to_vec()));
         let frame = (ctx.frame).map(|o| {
             self.take(
                 ctx,

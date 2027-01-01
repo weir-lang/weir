@@ -1051,6 +1051,10 @@ impl<'p> Checker<'p> {
         let kept = export_kept(&eff.kept, |u| cap_uids.iter().position(|c| c == u));
         InstSummary {
             migrates: param_fact(&moves.strict_why(), &cap_uids),
+            // What `self`'s fields borrow, as what a parameter does (R-Migrate clause 6).
+            holds_params: (ctx.marks_of(ctx.self_deps).held.into_iter())
+                .map(|why| (0, param_fact(&why, &cap_uids)))
+                .collect(),
             pauses: pause_ops(&eff, &cap_uids, bounds),
             sched: param_fact(&eff.sched_why(), &cap_uids),
             holds_loans: param_holds(&eff, &cap_uids),

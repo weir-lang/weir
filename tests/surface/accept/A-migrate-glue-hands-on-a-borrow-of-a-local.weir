@@ -1,0 +1,56 @@
+// surface-only A-migrate-glue-hands-on-a-borrow-of-a-local ✅ R-Migrate: drop glue hands on a borrow of storage that any thread may read, and an `Rc` beside it is read where no clause moves the task (decision 17399)
+//~ OUTCOME value 5
+use std::sched::{migrate};
+
+effect Ys {
+    linear fn ys();
+}
+
+handler Hop: shared strict for Ys {
+    linear fn ys() cont k {
+        migrate();
+        resume k(())
+    }
+}
+
+pub effect Use default migrates {
+    fn take(a: &Int) -> Int;
+}
+
+// Its clause reads what it was lent after the move.
+handler Reads: shared for Use {
+    fn take(a) {
+        with Hop;
+        ys();
+        *a
+    }
+}
+
+struct Lends: destruct {
+    r: &Int,
+} drop with Use {
+    let _ = take(self.r);
+}
+
+handler Stays: shared for Use {
+    fn take(a) {
+        *a
+    }
+}
+
+fn ends<A: portable + drops {Use}>(a: A) with Use {
+    destroy a
+}
+
+fn main() -> Int with Alloc {
+    let p = rc(5);
+    let n = 7;
+    {
+        with Reads;
+        let d = Lends { r: &n };
+        destroy d
+    };
+    with Stays;
+    ends(Lends { r: &*p });
+    *p
+}
