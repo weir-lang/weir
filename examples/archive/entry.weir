@@ -4,8 +4,8 @@ use std::buf::{Buf};
 use std::calendar::{Timestamp};
 use std::cmp::{DeriveEq, Eq};
 use std::debug::{Debug, DeriveDebug};
-use std::string::{Display, Fmt, String, put_str, put_utf8_lossy};
-use std::test::{assert_eq};
+use std::string::{Display, Fmt, put_str};
+use std::term::{printable};
 
 /// What an entry is.
 pub enum Kind: copy {
@@ -48,7 +48,8 @@ impl Entry {
     }
 }
 
-/// An entry as `ls -l` shows a file, but for its owner.
+/// An entry as `ls -l` shows a file, but for its owner. Its names are an archive's, which may hold
+/// what a terminal obeys.
 pub struct Long: copy {
     e: &Entry,
 }
@@ -81,61 +82,7 @@ impl Display for Long {
             Some(t) => f"{t.date()} {t.time().hour():02}:{t.time().minute():02} ".fmt(),
             None => "????-??-?? ??:?? ".fmt(),
         };
-        shown(&e.path).fmt();
-        if !e.link.is_empty() { f" -> {shown(&e.link)}".fmt() }
+        printable(&e.path).fmt();
+        if !e.link.is_empty() { f" -> {printable(&e.link)}".fmt() }
     }
-}
-
-/// A name for a terminal: what could move its cursor, end the line or turn the direction of the text is
-/// `\ooo`, as GNU's `tar` shows it, and a backslash `\\`.
-pub struct Shown: copy {
-    name: &[u8],
-}
-
-pub fn shown(name: &[u8]) -> Shown {
-    Shown { name }
-}
-
-impl Display for Shown {
-    fn fmt(&self) with Fmt {
-        let name = self.name;
-        let plain = 0usize;
-        for &x in name, i in 0.. {
-            if i < plain || name.len() < i { continue };
-            let n = obeyed(&name[i..]);
-            if n == 0 { continue };
-            put_utf8_lossy(&name[plain..i]);
-            if x == b'\\' {
-                put_str("\\\\")
-            } else {
-                for &x in name.get_range(i, i +% n) ?? &[] { f"\\{x:03o}".fmt() }
-            };
-            plain = i +% n
-        };
-        if plain <= name.len() { put_utf8_lossy(&name[plain..]) }
-    }
-}
-
-// How many bytes at the start of `name` a terminal would not show but obey, 0 where it shows them.
-fn obeyed(name: &[u8]) -> usize {
-    match name {
-        [0..0x20 | 0x7F | b'\\', ..] => 1,
-        // U+0080 to U+009F: some terminals take U+009B for the start of an escape.
-        [0xC2, 0x80..0xA0, ..] => 2,
-        // The marks and brackets of a direction: U+061C, U+200E and F, U+202A to E, U+2066 to 9.
-        [0xD8, 0x9C, ..] => 2,
-        [0xE2, 0x80, 0x8E | 0x8F | 0xAA..0xAF, ..] | [0xE2, 0x81, 0xA6..0xAA, ..] => 3,
-        _ => 0,
-    }
-}
-
-#[test]
-fn a_terminal_obeys_no_name() with Alloc, Panic {
-    let show = |b: &[u8]| String::from_fmt(f"{shown(b)}");
-    assert_eq(show("né\\\n".as_bytes()).as_bytes(), "né\\\\\\012".as_bytes());
-    assert_eq(
-        show("a\u{9b}2Jb\u{202e}gpj".as_bytes()).as_bytes(),
-        b"a\\302\\2332Jb\\342\\200\\256gpj",
-    );
-    assert_eq(show(b"\xff\xe2").as_bytes(), "\u{fffd}\u{fffd}".as_bytes())
 }

@@ -2,7 +2,7 @@
 // The glue's capability parameter `l: Link<T>` declares `keep`, so `T` is kept in the glue's scope as in a function's (R-Store clause 5; decision 13030, found by review), and the glue's exit finds the self-borrow behind `self.xs` (decision 13031). Unchecked, `raw` fires at the read.
 //~ ERROR R-ShapeStable @10
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Option<&W>] }
 fn link_w[lk: Lock](a: &W, b: &W) -> Unit { lk.with_lock(&b.m, |p: &mut Option<&W>| -> Unit { *p = Some<&W>(a) }) }
 effect Link<T> { tail op link(a: keep &T, b: keep &T) -> Unit; }

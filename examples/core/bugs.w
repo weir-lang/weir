@@ -1,6 +1,6 @@
 // Thirteen plausible bugs. Weir rejects every one before the program runs.
 // Bugs 7-10 are shapes from counterexamples.org (https://counterexamples.org).
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref, Buf::slice_mut as buf_slice_mut};
 use std::slice::{index_mut as slice_ref_mut};
 use std::task::{Tasks, Pool, Scope};
 

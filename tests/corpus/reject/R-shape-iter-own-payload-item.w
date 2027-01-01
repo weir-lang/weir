@@ -4,7 +4,7 @@
 //~ ERROR R-Loan @17
 //~ ERROR R-ShapeStable @13
 //~ UNCHECKED violation shape
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 use std::iter::{Iterator};
 struct Node: forget { val: Int, next: Option<usize> }
 struct Iter: forget { src: &Int, cur: Option<Node> }

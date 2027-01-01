@@ -2,7 +2,7 @@
 // The base refused it alike; the note of decision 13050 is for a tie only the lending bound makes, and tests/cli.rs pins its absence here.
 //~ ERROR R-Escape @24
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tn: forget { k: Int }
 struct Kz: forget { z: Int }
 struct Wr<X>: forget { w: X, n: Int }

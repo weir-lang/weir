@@ -168,7 +168,7 @@ fn resolve_written(sm: &SourceMap, text: &str) -> Option<String> {
         let close = body.find(END).unwrap_or(body.len());
         let (at, what) = parse_mark(&body[..close]);
         let fallback = what.strip_prefix(WRITTEN).unwrap_or(what);
-        // A construct elaboration expands into calls (a `for` loop's `get_ref(&v, i)`) is no
+        // A construct elaboration expands into calls (a `for` loop's `index_ref(&v, i)`) is no
         // name for one of them: its fallback is.
         let construct = |s: &str| {
             // A generated element borrow can span a whole labelled `for`. Skip its label,

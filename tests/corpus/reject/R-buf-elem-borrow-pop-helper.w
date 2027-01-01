@@ -2,7 +2,7 @@
 // `shrink`'s summary writes `{len}` through `v` (its callee `buf_pop`'s footprint), a field of the `Buf`'s shape, so the call retires `x`; run unchecked, slot 0 was moved out.
 //~ ERROR R-Escape @15
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::get_ref_checked as buf_ref_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::index_ref_checked as buf_ref_checked};
 struct P: forget { n: Int }
 fn shrink(v: &mut Buf<P>) -> Unit {
     let o = buf_pop<P>(v);

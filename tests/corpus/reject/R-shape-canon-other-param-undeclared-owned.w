@@ -2,7 +2,7 @@
 // `kid` declares `-> &{kk, xs[i]} Int`; the base accepted it and its unchecked run read a slot `realloc_raw` moved (decision 13050; route p2-undecl-grow-main of spikes/r13000-canon/routes.py).
 //~ ERROR R-Escape @25
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::pop as buf_pop, Buf::clear as buf_clear};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref, Buf::pop as buf_pop, Buf::clear as buf_clear};
 struct Tn: forget { k: Int }
 struct Kz: forget { z: Int }
 struct Wr<X>: forget { w: X }

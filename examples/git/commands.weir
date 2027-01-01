@@ -26,11 +26,7 @@ use std::string::{String, append_fmt};
 use std::test::{assert, assert_eq, assert_ok, assert_some};
 use std::time::{WallClock};
 use std::zone::{TimeZone};
-use worktree::{Change, Repo, between_trees, index_to_work, is_same, tree_to_index, untracked, write_tree};
-
-fn refused(why: String) -> Error {
-    Refused(why)
-}
+use worktree::{Change, Repo, between_trees, index_to_work, tree_to_index, untracked, write_tree};
 
 /// Sends `out` on, and empties it.
 fn send(out: &mut Buf<u8>) -> Result<Unit, Error> with Alloc, Write {
@@ -72,7 +68,7 @@ pub fn hash_object(
         Commit => Commit::parse(data).is_some(),
         _ => true,
     };
-    if !ok { return Err(refused(String::from_fmt(f"this is no {kind}"))) };
+    if !ok { return Err(Refused(String::from_fmt(f"this is no {kind}"))) };
     let id = match repo {
         Some(repo) => repo.store.write(kind, data)?,
         None => hash(kind, data),
@@ -153,7 +149,7 @@ fn conflicts(index: &Index) -> Buf<(&[u8], Str)> with Alloc {
     // The sides of one path stand side by side.
     let sides: usize = 0;
     for e in files, i in 1.. {
-        if 0 < e.stage <= 3 { sides |= 1usize << (e.stage -% 1 & 3) };
+        if 0 < e.stage <= 3 { sides |= 1usize << (e.stage - 1 & 3) };
         if files.get(i).is_some_and(|next| next.path == e.path) { continue };
         if sides != 0 { all.push((&e.path[..], LETTERS[sides & 7])) };
         sides = 0
@@ -188,7 +184,7 @@ pub fn status(repo: &Repo, short: Bool, out: &mut Buf<u8>) -> Result<Unit, Error
             }
         };
         for (path, how) in &unmerged { rows.push((*path, how.byte(0), how.byte(1))) };
-        rows.sort_by(|a, b| a.0 < b.0);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
         for &(path, x, y) in &rows {
             out.extend_from_slice(&[x, y, b' ']);
             put_short_path(out, path)
@@ -273,7 +269,7 @@ pub fn status(repo: &Repo, short: Bool, out: &mut Buf<u8>) -> Result<Unit, Error
 fn put_short_path(out: &mut Buf<u8>, path: &[u8]) with Alloc {
     let start = out.len();
     put_path(out, "", path);
-    if path.contains(&b' ') && out.as_slice().get(start).copied() != Some(b'"') {
+    if path.contains(&b' ') && out.get(start).copied() != Some(b'"') {
         out.truncate(start);
         out.push(b'"');
         out.extend_from_slice(path);
@@ -386,9 +382,9 @@ fn commit_index(
     out: &mut Buf<u8>,
 ) -> Result<Unit, Error> with Objects, Env, Panic, WallClock {
     let message = clean_message(message);
-    if message.is_empty() { return Err(refused(String::from_str("a commit needs a message"))) };
+    if message.is_empty() { return Err(Refused(String::from_str("a commit needs a message"))) };
     if at(b"MERGE_HEAD", repo.git.try_exists(b"MERGE_HEAD"))? {
-        return Err(refused(String::from_str("a merge is under way, which this program cannot end")))
+        return Err(Refused(String::from_str("a merge is under way, which this program cannot end")))
     };
     let index = Index::read(&repo.git)?;
     let tree = write_tree(&mut repo.store, &index)?;
@@ -396,7 +392,7 @@ fn commit_index(
     let before = tree_of(repo, last)?;
     let changes = between_trees(&repo.store, before, Some(tree))?;
     if changes.is_empty() && !empty {
-        return Err(refused(String::from_str("nothing to commit: the index is as the last commit")))
+        return Err(Refused(String::from_str("nothing to commit: the index is as the last commit")))
     };
     let author = Signature::of("AUTHOR", &repo.config, zone)?;
     let committer = Signature::of("COMMITTER", &repo.config, zone)?;
@@ -547,7 +543,7 @@ fn tree_to_work(repo: &Repo, tree: Id) -> Result<Buf<Change>, Error> with Object
             Some(w) => w.after,
             None => s.after,
         };
-        if !is_same(s.before, after) {
+        if s.before != after {
             changes.push(Change { path: s.path.clone(), before: s.before, after })
         }
     };

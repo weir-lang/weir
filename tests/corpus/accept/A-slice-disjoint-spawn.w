@@ -1,6 +1,6 @@
 // corpus.md §5.W.9 A-slice-disjoint-spawn ✅ R-Disjoint: two `&mut` views of disjoint halves handed to two tasks
 
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::slice_mut as buf_slice_mut};
 use std::slice::{index_mut as slice_ref_mut};
 // --- shared setup ---
 effect Tasks {

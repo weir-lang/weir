@@ -88,7 +88,7 @@ UNREAD = {
     "native rt_dev rust_oracle selfhost_check selfhost_elab selfhost_native selfhost_programs "
     "selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std std_demand surface trace unicode stable "
     "mats mdiff mmd model play",
-    "bench/": "bin-weir cases cli copies corpus examples explain fixes floats generate incremental lib lsp "
+    "bench/": "bin-weir cases cli copies corpus explain fixes floats generate incremental lib lsp "
     "macos metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab "
     "selfhost_native selfhost_programs selfhost_rt selfhost_run selfhost_tool selfhost_wasm "
     "selfhost_x86 std std_demand surface trace unicode bless stable mats mdiff mmd model play",

@@ -1022,6 +1022,7 @@ fn rooted_paths(
 mod tests {
     use super::*;
     use crate::stdlib::{FILES, ROOT};
+    use crate::surface::StdDeclarations;
 
     /// Every std module parses without errors, so `std_tree` serves it, and the tree it serves
     /// is the one a parse under any file id gives; `Embedded::of` names no other text at the
@@ -1091,6 +1092,21 @@ mod tests {
         file
     }
 
+    /// An item is found by its span, which starts after its inline hint, on a line of its own or
+    /// not.
+    #[test]
+    fn a_hinted_std_item_is_found_by_its_span() {
+        let id = FileId::User(7);
+        let text = "fn a() {}\n\n/// Said.\n#[inline(always)]\npub fn b() {}\n#[cold] fn c() {}\n";
+        let (tree, _) = parse::parse(id, text);
+        let whole = parse::build_std(id, text, &tree, Bodies::Parse);
+        let decls = StdDeclarations::read(text).expect("declared");
+        assert_eq!(whole.items.len(), 3);
+        for item in &whole.items {
+            assert!(decls.build(id, item.span.lo).0 == *item, "{:?}", item.span);
+        }
+    }
+
     /// What a program declaring only what it reaches reads of each std file is what a whole
     /// parse gives: the declarations tree holds every token, and builds the whole parse's AST
     /// with each body empty; each item parsed alone from its tokens is the whole parse's node,
@@ -1114,9 +1130,9 @@ mod tests {
             let written = nodes.len();
             let mut lifted = Vec::new();
             for (n, item) in nodes.into_iter().zip(&whole.items) {
-                let alone = decls.item(n.lo);
+                let alone = decls.item(item.span.lo);
                 assert!(alone.node == *n, "{file} at {}", n.lo);
-                let (built, extra) = decls.build(id, n.lo);
+                let (built, extra) = decls.build(id, item.span.lo);
                 assert!(built == *item, "{file} at {}", n.lo);
                 lifted.extend(extra);
                 assert!(alone.words.windows(2).all(|w| w[0].0 < w[1].0), "{file}");

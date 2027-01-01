@@ -2,7 +2,7 @@
 // No `keep`, no generic code: the function form (`fn tie(xs: &Buf<W>)`) is refused at its exit, but nothing judged what handler code leaves behind its fields. A clause's or `finally`'s exit now judges what `*self` reaches for shapes where a field reaches storage it may write through, a `Mutex` behind `&` among them (R-Store clause 14, R-ShapeStable clause 6). The keep-free route of hole 12778 (spikes/r13000-keep/feature.md), decision 13031. Unchecked, `raw` fires at the read.
 //~ ERROR R-ShapeStable @9
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Option<&W>] }
 fn put_w[lk: Lock](a: &W, b: &W) -> Unit { lk.with_lock(&b.m, |p: &mut Option<&W>| -> Unit { *p = Some<&W>(a) }) }
 effect Nop { tail op nop() -> Unit; }

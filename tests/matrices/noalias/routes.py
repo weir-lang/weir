@@ -235,7 +235,7 @@ def program(route, copy, body):
     return PRE + extra + callee + "\n" + main + "\n"
 
 
-REF_PRE = """use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut_checked as buf_mut, Buf::slice_mut_checked as buf_slice_mut};
+REF_PRE = """use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_mut_checked as buf_mut, Buf::slice_mut_checked as buf_slice_mut};
 struct P: forget { v: Int, w: Int }
 struct Q: forget { p: P, k: Int }
 fn wr(x: &mut Int) -> Unit { *x = 2 }

@@ -1080,8 +1080,14 @@ pub(crate) struct StdItem {
 pub(crate) fn std_declarations(std: Embedded) -> Option<&'static StdDeclarations> {
     static DECLARATIONS: [OnceLock<Option<StdDeclarations>>; FILES.len()] =
         [const { OnceLock::new() }; FILES.len()];
-    let read = || {
-        let text = std.text();
+    DECLARATIONS[std.index()]
+        .get_or_init(|| StdDeclarations::read(std.text()))
+        .as_ref()
+}
+
+impl StdDeclarations {
+    /// The declarations of `text`, when it lexes and parses without errors.
+    fn read(text: &'static str) -> Option<StdDeclarations> {
         let (tokens, errors) = lex::lex(FileId::OUTSIDE, text);
         if !errors.is_empty() {
             return None;
@@ -1109,11 +1115,8 @@ pub(crate) fn std_declarations(std: Embedded) -> Option<&'static StdDeclarations
             at: at.into_boxed_slice(),
             items,
         })
-    };
-    DECLARATIONS[std.index()].get_or_init(read).as_ref()
-}
+    }
 
-impl StdDeclarations {
     /// The tree of its declarations, each body kept as tokens.
     pub(crate) fn tree(&self) -> &cst::Node {
         &self.tree

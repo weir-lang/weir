@@ -1,7 +1,7 @@
 // corpus.md §5.W.17 A-trait-generic-smallmap-find ✅ R-Spawn, R-Loan: a generic binary search compares an element borrow with the key through a trait capability (Expressiveness probe i15_smallmap)
 // `find<K>[o: Ord<K>]` performs `o.cmp(e, k)` with `e` an element borrow of `keys`. `cmp` declares no `keep` parameter, so the perform hands on no writer of storage another argument reaches and lends no state (R-HandOut clause 4; formerly R-Spawn and R-Loan, decision 647). Value 1.
 //~ OUTCOME value 1
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref_checked as buf_ref_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref_checked as buf_ref_checked};
 enum Order: forget copy { Less, Equal, Greater }
 effect Ord<Self_> { tail op cmp(__self: &Self_, other: &Self_) -> Order; }
 struct Key: forget copy { k: Int }
