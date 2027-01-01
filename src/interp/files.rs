@@ -290,6 +290,8 @@ pub(super) struct NameChange {
     moved: Vec<(usize, usize)>,
     /// The directories the moved ones went beneath, up to the root.
     over: Vec<usize>,
+    /// The directory it removed, or put another in the place of, which had to be empty.
+    gone: Option<usize>,
     swaps: bool,
     doomed: bool,
     by: i64,
@@ -302,10 +304,12 @@ impl NameChange {
     }
 
     /// Whether it stands on change `on`, made before it: they changed entries of one directory, or
-    /// it moved a directory beneath one that `on` moved, which would be beneath itself were `on`
-    /// alone taken back.
+    /// it removed a directory that `on` changed an entry of, which would not be empty were `on`
+    /// alone taken back, or it moved a directory beneath one that `on` moved, which would be
+    /// beneath itself.
     fn stands_on(&self, on: &NameChange) -> bool {
         self.edits.iter().any(|e| on.changed(e.0))
+            || self.gone.is_some_and(|d| on.changed(d))
             || on.moved.iter().any(|m| self.over.contains(&m.0))
     }
 }
@@ -852,7 +856,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         };
         if let Some(n) = n {
             self.name_node(n, false);
-            self.reclaim_file(n);
+            self.reclaim_node(n);
         }
     }
 
@@ -874,36 +878,69 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// Gives back the bytes of file `n` when nothing links it, holds it open or could link it
-    /// again: an unsynced name change whose entry held it.
-    fn reclaim_file(&mut self, n: usize) {
-        let held = (self.names_unsynced.iter()).any(|c| c.edits.iter().any(|e| e.2 == Some(n)));
-        if !held
-            && let FsNode::File {
-                bytes,
-                links: 0,
-                opens: 0,
-                unsynced,
-                ..
-            } = &mut self.files[n]
-        {
-            bytes.clear();
-            bytes.shrink_to_fit();
-            unsynced.clear();
+    /// Whether no directory has node `n`, and no crash could give it to one again: an unsynced
+    /// name change whose entry held it.
+    fn is_lost(&self, n: usize) -> bool {
+        !self.linked(n)
+            && !(self.names_unsynced.iter()).any(|c| c.edits.iter().any(|e| e.2 == Some(n)))
+    }
+
+    /// Gives back what node `n` holds when nothing links it, holds it open or could link it
+    /// again: a file's bytes, or a directory's entries, with what no other directory has and with
+    /// the unsynced changes of them, of which no crash can show anything.
+    fn reclaim_node(&mut self, n: usize) {
+        let mut todo = Vec::new();
+        let mut next = Some(n);
+        while let Some(n) = next {
+            if self.is_lost(n) {
+                match &mut self.files[n] {
+                    FsNode::File {
+                        bytes,
+                        opens: 0,
+                        unsynced,
+                        ..
+                    } => {
+                        bytes.clear();
+                        bytes.shrink_to_fit();
+                        unsynced.clear();
+                    }
+                    FsNode::Dir { names, .. } => {
+                        for m in std::mem::take(names).into_values() {
+                            self.name_node(m, false);
+                            todo.push(m);
+                        }
+                        self.names_unsynced.retain_mut(|c| {
+                            c.edits.retain(|e| {
+                                if e.0 == n {
+                                    todo.extend(e.2);
+                                }
+                                e.0 != n
+                            });
+                            !c.edits.is_empty()
+                        });
+                    }
+                    FsNode::File { .. } | FsNode::Link { .. } => {}
+                }
+            }
+            next = todo.pop();
         }
     }
 
     /// Records an op's name changes as unsynced (systems.md §21.14). The directories they change
     /// are written again, so each doomed change sharing a directory with them, or with one so
     /// revived, is unsynced again: a sync may make it durable, as a later write of a directory
-    /// carries the entries a failed writeback left (decision 5416). So is one that moved a directory
-    /// this op moves another beneath. So no change stands on a doomed one.
+    /// carries the entries a failed writeback left (decision 5416). So is one of a directory this
+    /// op removes, and one that moved a directory this op moves another beneath. So no change
+    /// stands on a doomed one.
     fn note_names(
         &mut self,
         edits: Vec<(usize, Vec<u8>, Option<usize>)>,
         moved: Vec<(usize, usize)>,
         swaps: bool,
     ) {
+        let gone = (edits.iter().filter_map(|e| e.2)).find(|&n| {
+            matches!(self.files[n], FsNode::Dir { .. }) && moved.iter().all(|m| m.0 != n)
+        });
         let mut over = Vec::new();
         for &(n, _) in &moved {
             let i = usize::from(edits[0].2 == Some(n));
@@ -921,6 +958,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             edits,
             moved,
             over,
+            gone,
             swaps,
             doomed: false,
             by: self.op_by,
@@ -970,7 +1008,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
         }
         for n in touched {
-            self.reclaim_file(n);
+            self.reclaim_node(n);
         }
     }
 
@@ -979,7 +1017,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         for c in cs {
             for (_, _, old) in c.edits {
                 if let Some(o) = old {
-                    self.reclaim_file(o);
+                    self.reclaim_node(o);
                 }
             }
         }
@@ -1691,7 +1729,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     }
                 }
                 self.mem -= freed;
-                self.reclaim_file(n);
+                self.reclaim_node(n);
                 Ok(())
             }
             FileRef::Host(h) if of.owes_sync() => match h.sync_data().map_err(|e| errno(&e)) {

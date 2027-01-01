@@ -7,6 +7,7 @@ use std::ip::{SocketAddr};
 use std::log::{Discard, Log};
 use std::memfs::{MemFs};
 use std::net::{Net, Socket};
+use std::signal::{signals};
 use std::sim::{Draws, Network, SimWallClock, disk_root, lose_unsynced, net_world};
 use std::task::{Join, Scope};
 use std::test::{assert, assert_eq};
@@ -33,12 +34,13 @@ const SMALL: Settings = Settings {
 const NETWORK: Network = Network { fail: 0, short: 30, latency: 1000, cut: 0 };
 const START: Timestamp = Timestamp::from_millis(1_700_000_000_000);
 
-// What a scene has: a world with a network, a disk and two clocks.
-row World = Alloc {alloc: tail} portable, Lock portable, Log portable, Net, WallClock portable;
+// What a scene has: a world with a network, a disk, signals and two clocks.
+row World = Alloc {alloc: tail} portable, Lock portable, Log portable, Net, Sys, WallClock portable;
 
 // The server, and in `ended` whether it ended well.
 fn serve(dir: Option<Dir>, ended: &Join<Bool>) with World, Panic portable {
-    ended.set(run(ADDR, dir, SMALL).is_ok())
+    let asked = signals(&[Terminate]).expect("signals");
+    ended.set(run(ADDR, dir, SMALL, &asked).is_ok())
 }
 
 // Tells the server to stop, and waits until it has.
@@ -96,7 +98,7 @@ fn some_commands() with World, Panic portable {
 }
 
 #[test]
-fn a_client_is_answered_in_order() with Alloc, Lock, Loopback, Panic {
+fn a_client_is_answered_in_order() with Alloc, Lock, Loopback, Panic, Sys {
     for seed in 0..5 {
         net_world(0, Draws::Seed(seed), NETWORK, || {
             with Discard;
@@ -119,7 +121,7 @@ fn two_at_once() with World, Panic portable {
 }
 
 #[test]
-fn two_clients_share_the_keys() with Alloc, Lock, Loopback, Panic {
+fn two_clients_share_the_keys() with Alloc, Lock, Loopback, Panic, Sys {
     for seed in 0..5 {
         net_world(0, Draws::Seed(seed), NETWORK, || {
             with Discard;
@@ -149,7 +151,7 @@ fn a_slow_one_and_a_silent_one() with World, Panic portable {
 }
 
 #[test]
-fn a_client_that_is_slow_or_silent_is_let_go() with Alloc, Lock, Loopback, Panic {
+fn a_client_that_is_slow_or_silent_is_let_go() with Alloc, Lock, Loopback, Panic, Sys {
     net_world(0, Draws::Seed(1), NETWORK, || {
         with Discard;
         with SimWallClock(START);
@@ -178,7 +180,7 @@ fn too_much_and_too_many() with World, Panic portable {
 }
 
 #[test]
-fn what_a_client_may_take_is_limited() with Alloc, Lock, Loopback, Panic {
+fn what_a_client_may_take_is_limited() with Alloc, Lock, Loopback, Panic, Sys {
     net_world(0, Draws::Seed(2), NETWORK, || {
         with Discard;
         with SimWallClock(START);
@@ -203,7 +205,7 @@ fn a_steady_one() with World, Panic portable {
 }
 
 #[test]
-fn patience_is_with_each_command() with Alloc, Lock, Loopback, Panic {
+fn patience_is_with_each_command() with Alloc, Lock, Loopback, Panic, Sys {
     net_world(0, Draws::Seed(1), NETWORK, || {
         with Discard;
         with SimWallClock(START);
@@ -233,7 +235,7 @@ fn one_that_listened() with World, Panic portable {
 }
 
 #[test]
-fn who_no_longer_listens_is_answered_as_any() with Alloc, Lock, Loopback, Panic {
+fn who_no_longer_listens_is_answered_as_any() with Alloc, Lock, Loopback, Panic, Sys {
     for seed in 0..3 {
         net_world(0, Draws::Seed(seed), NETWORK, || {
             with Discard;
@@ -261,7 +263,7 @@ fn a_listener_and_a_speaker() with World, Panic portable {
 }
 
 #[test]
-fn a_message_reaches_who_waits() with Alloc, Lock, Loopback, Panic {
+fn a_message_reaches_who_waits() with Alloc, Lock, Loopback, Panic, Sys {
     for seed in 0..5 {
         net_world(0, Draws::Seed(seed), NETWORK, || {
             with Discard;
@@ -294,13 +296,56 @@ fn a_second_life(dir: Dir) with World, Panic portable {
 
 // Every change that was answered is there after the server ended and started anew.
 #[test]
-fn the_keys_outlive_the_server() with Alloc, Lock, Loopback, Panic {
+fn the_keys_outlive_the_server() with Alloc, Lock, Loopback, Panic, Sys {
     net_world(0, Draws::Seed(1), NETWORK, || {
         with Discard;
         with SimWallClock(START);
         a_first_life(disk_root().expect("a disk"));
         a_second_life(disk_root().expect("a disk"))
     })
+}
+
+// A change and a long reply, asked for as the server is told to stop `after` a while: what is
+// answered.
+fn asked_to_stop(dir: Dir, after: Duration) -> Buf<u8> with World, Panic portable {
+    let (ended, asked) = (Join::new(), signals(&[Terminate]).expect("signals"));
+    with Scope(open());
+    fork(move(dir) || ended.set(run(ADDR, Some(dir), SMALL, &asked).is_ok()));
+    let s = connect();
+    fork(|| {
+        sleep(after);
+        asked.raise(Terminate).expect("one of them")
+    });
+    let _ = s.send_all(b"INCR n\nECHO 0123456789012345678901234567890123456789\n", None);
+    let got = rest(&s);
+    assert(ended.join(), "the server did not end well");
+    got
+}
+
+// Whenever it is told, a command that was run is answered, and whole; the other one may come too late.
+// Of the worlds asked, some stop it before the first command, some between the two, some after both.
+#[test]
+fn a_signal_stops_it_between_two_commands() with Alloc, Lock, Loopback, Panic, Sys {
+    let (first, both) = (b":1\r\n", b":1\r\n$40\r\n0123456789012345678901234567890123456789\r\n");
+    let seen = [0, 0, 0];
+    for seed in 6..8 {
+        for step in 0..4 {
+            let answered = net_world(0, Draws::Seed(seed), NETWORK, || {
+                with Discard;
+                with SimWallClock(START);
+                let after = Duration::from_nanos(step * 250);
+                let got = asked_to_stop(disk_root().expect("a disk"), after);
+                let ran = number_kept(disk_root().expect("the same disk"));
+                assert_eq(ran, if got.is_empty() { 0 } else { 1 });
+                if got.is_empty() { return 0usize };
+                if got.as_slice() == first { return 1usize };
+                assert_eq(&got[..], both);
+                2usize
+            });
+            seen[answered] += 1
+        }
+    };
+    assert(seen.iter().all(|&n| 0 < n), "one of the three never came")
 }
 
 // What a new connection is answered to `text`, unless something failed on the way.
@@ -384,9 +429,10 @@ fn adds_before_the_power_goes<F: Fn() + portable>(dir: Dir, sync: Sync, cut: F) 
 
 // A server, started again a few times where the disk does not let it start.
 fn keep_running(dir: Dir, sync: Sync) with World, Panic portable {
+    let asked = signals(&[Terminate]).expect("signals");
     for _ in 0..5 {
         let again = dir.open_dir(b".").expect("the same directory");
-        if run(ADDR, Some(again), Settings { sync, ..SMALL }).is_ok() { break };
+        if run(ADDR, Some(again), Settings { sync, ..SMALL }, &asked).is_ok() { break };
         sleep(Duration::from_millis(100))
     }
 }
@@ -394,7 +440,7 @@ fn keep_running(dir: Dir, sync: Sync) with World, Panic portable {
 // A sync that fails leaves what it was to put on disk there to be read and not on the disk, and the
 // next one says that all is well, to the server that starts next too: what was answered is kept all
 // the same. Seeds in which what the first server left is on no disk until the second writes it.
-fn outlives_the_power(sync: Sync, seed: Int) with Alloc, Lock, Loopback, Panic {
+fn outlives_the_power(sync: Sync, seed: Int) with Alloc, Lock, Loopback, Panic, Sys {
     let (last, kept) = (atomic(0), atomic(0));
     net_world(0, Draws::Seed(seed), Network { fail: 10, ..NETWORK }, || {
         with Discard;
@@ -408,13 +454,13 @@ fn outlives_the_power(sync: Sync, seed: Int) with Alloc, Lock, Loopback, Panic {
 }
 
 #[test]
-fn what_was_answered_outlives_the_power() with Alloc, Lock, Loopback, Panic {
-    outlives_the_power(Always, 65)
+fn what_was_answered_outlives_the_power() with Alloc, Lock, Loopback, Panic, Sys {
+    outlives_the_power(Always, 112)
 }
 
 #[test]
-fn so_does_what_was_synced_each_second() with Alloc, Lock, Loopback, Panic {
-    outlives_the_power(EverySecond, 19)
+fn so_does_what_was_synced_each_second() with Alloc, Lock, Loopback, Panic, Sys {
+    outlives_the_power(EverySecond, 81)
 }
 
 // The number that the log in `dir` leaves the key.
@@ -431,9 +477,9 @@ fn number_kept(dir: Dir) -> Int with Alloc {alloc: tail} portable, Fs, Panic por
 // Eight in a hundred of what waits for the network fail, and as many syncs of the disk: what was
 // answered is kept, and what was not may be.
 #[test]
-fn what_was_answered_is_kept_whatever_fails() with Alloc, Lock, Loopback, Panic {
+fn what_was_answered_is_kept_whatever_fails() with Alloc, Lock, Loopback, Panic, Sys {
     let last = atomic(0);
-    net_world(0, Draws::Seed(3), Network { fail: 8, ..NETWORK }, || {
+    net_world(0, Draws::Seed(14), Network { fail: 8, ..NETWORK }, || {
         with Discard;
         with SimWallClock(START);
         last.store(adds_that_may_fail(disk_root().expect("a disk")), SeqCst)

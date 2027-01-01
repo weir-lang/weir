@@ -18,7 +18,7 @@ use check::decl::{ALL, Lends};
 use check::excl::{param_at};
 use check::feet;
 use check::gain::{Gain, gaining, lends_any, names_lender};
-use check::holds::{borrowed, lies, may_be, pointees, positions};
+use check::holds::{borrowed, holds_foreign, lies, may_be, pointees, positions};
 use check::into;
 use check::into::{holds_shape};
 use check::origin;
@@ -838,7 +838,7 @@ impl Followed {
                 }
             }
         };
-        out.sort_by(|a, b| a.0 < b.0);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
 
@@ -1172,7 +1172,7 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         },
         // What a closure called by name answers its call does (`calls`).
         Exits(v, inner) => if inner && v != NONE { gives(cx, s, Node::Val(v), RETURNED, line) },
-        Turns(n, to, _) => {
+        Turns(n, to) => {
             s.held.retain(
                 |h| match h.1.node {
                     // One around it that an abort left so holds what is no more all the same.
@@ -1673,6 +1673,14 @@ fn answers(cx: &mut Cx, s: &mut Nodes, v: ValId, vs: &Buf<ValId>, line: u32) wit
             })
         };
         given(cx, s, v, &leads, line);
+        // A foreign pointer leads to anything.
+        if !(of is None | Some(Built(_))) {
+            for &o in &leads {
+                if o.ty == ERROR || !holds_foreign(cx, o.ty) { continue };
+                let exclusive = o.exclusive && cx.has_mut(cx.here.trace.val(v).0);
+                s.holds(Node::Val(v), Origin { own: true, exclusive, line, ..o })
+            }
+        };
         if named_ {
             for &o in &s.of(Node::Val(k)) {
                 if o.own && o.node is Local(_) {

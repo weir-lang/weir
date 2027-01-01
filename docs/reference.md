@@ -3436,7 +3436,7 @@ fn main() -> Int with Panic {
 | `std::sync` | tasks that wait for each other: `Channel`, `Semaphore`, `Watch`, `Notify` |
 | `std::task` | tasks: `Pool`, `Scope`, `Join`, `race`, and the effect `Tasks` that starts them |
 | `std::tempdir` | `TempDir`, a directory that removes itself |
-| `std::term` | styles, and others' text made harmless, for a terminal: `Style`, `colors`, `printable`, `StatusLine` |
+| `std::term` | styles, and others' text made harmless, for a terminal: `Style`, `colors`, `columns`, `printable`, `StatusLine` |
 | `std::test` | assertions: `assert_eq`, `assert_ok`, `assert_err`, `assert_items`, `assert_text`, `assert_near`, `expect_panic`, `each_row` |
 | `std::text` | the line and column of an offset: `position`, `LineIndex` |
 | `std::thread` | the thread that runs: `set_name`, `pin`, `cpus`, `cpu_count` |
@@ -3606,7 +3606,7 @@ fn main() with Alloc, Stdout, Panic {
 //> sha256 ba7816bf8f01cfea… crc32 3421780262
 //> tag ok: true
 //> a%26b%3Dc%20d a&b=c d
-//> die 5, deck 0 4 1 2 3
+//> die 5, deck 0 3 2 1 4
 //> outcome: value ()
 //> trace:
 ```

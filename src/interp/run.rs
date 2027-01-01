@@ -814,7 +814,7 @@ fn main() -> Int with Alloc, Panic {{
         x = (x * 1103515245 + 12345) % 2147483648;
         v.push(Rec {{ key: x / 16 % 1000000, at: i }});
     }};
-    slice::sort_by(&mut v[..], |a: &Rec, b: &Rec| a.key < b.key);
+    slice::sort_by(&mut v[..], |a: &Rec, b: &Rec| a.key.cmp(&b.key));
     let bad = 0;
     for i in 1..v.len() {{
         if v[i].key < v[i - 1].key {{ bad += 1 }}
@@ -842,7 +842,7 @@ fn main() -> Int with Alloc, Panic {{
 
     /// A call handing on a view costs the `noalias` monitor no work per slot of the view
     /// (`alias::Stretch`, `alias::Cover`): sorting through `&mut v[..]`, which calls
-    /// `get_ref`, the comparison and `rotate_range` per step with the view live, stays
+    /// `index_ref`, the comparison and `rotate_range` per step with the view live, stays
     /// O(n log² n). `weir run` of this program on a gate build took 0.12 s
     /// for 128 records and 0.47 s for 1,024 (0.07 s of each is the start); with a footprint of
     /// a location per slot, each call O(n), it took 0.26 s and 33.3 s, and `weir test

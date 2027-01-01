@@ -1,7 +1,7 @@
 // corpus.md §5.W.4 A-buf-replace-after-borrow ✅ R-Footprint clauses 6, 8: `buf_replace` writes element storage only, one slot (`{[i]}`), so `v.len`'s facts hold across it, and an element borrow last read before it is no conflict
 // The loop writes every slot under `i < v.len`, which each replace keeps; the payload `x` is read before the replace ends its loan. `two` lends two elements the facts keep apart through its `&mut` parameter, each range a loan of its own (R-Loan clause 14), writes both, then replaces slot 0 once neither is used (decision 5345).
 //~ OUTCOME value 33
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_mut as buf_mut, Buf::replace_at as buf_replace};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_mut as buf_mut, Buf::replace_at as buf_replace};
 enum Slot: forget { Full(Int), Empty }
 fn two(v: &mut Buf<Int>) -> Int {
     if 1usize < v.len {

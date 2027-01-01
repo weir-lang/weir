@@ -9,6 +9,7 @@
 //! Core W reaches, which this over-approximates.
 
 use crate::fxhash::{FxMap, FxSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::super::super::lazy::Written;
@@ -32,9 +33,6 @@ const SUGAR: &[(&str, &[&str])] = &[
         "[",
         &[
             "Buf",
-            "get",
-            "get_ref",
-            "get_mut",
             "index",
             "index_ref",
             "index_mut",
@@ -107,6 +105,9 @@ pub(super) enum Materialised {
 /// What is taken of one item of a std file whose bodies were skipped (`ast::Bodies::Skip`):
 /// the item, built whole, and of a trait its provided methods, of an inherent impl its methods
 /// then its consts, each by its position. A part is taken only with its item.
+///
+/// After a file's items come the `const`s lifted out of the bodies taken, which the declarations
+/// lack.
 pub(super) struct Taken {
     whole: Option<ast::Item>,
     parts: Box<[bool]>,
@@ -141,8 +142,28 @@ impl Materialised {
         files: &'a [ast::File],
     ) -> impl Iterator<Item = ((usize, usize), crate::syntax::FileId, &'a ast::Item)> + Clone {
         (files.iter().enumerate()).flat_map(move |(fi, f)| {
-            (0..f.items.len())
+            (0..self.count(files, fi))
                 .filter_map(move |ii| Some(((fi, ii), f.file, self.whole(files, fi, ii)?)))
+        })
+    }
+
+    /// How many items file `file` has, those lifted out of its bodies among them.
+    pub(super) fn count(&self, files: &[ast::File], file: usize) -> usize {
+        match self {
+            Materialised::Reached(taken) => taken[file].as_ref().map(Vec::len),
+            Materialised::All => None,
+        }
+        .unwrap_or(files[file].items.len())
+    }
+
+    /// The `const`s lifted out of the bodies taken, each with its file.
+    pub(super) fn lifted<'a>(
+        &'a self,
+        files: &'a [ast::File],
+    ) -> impl Iterator<Item = (FileId, &'a ast::Const)> {
+        (self.items(files)).filter_map(|((fi, ii), file, item)| match &item.kind {
+            ast::ItemKind::Const(c) if ii >= files[fi].items.len() => Some((file, c)),
+            _ => None,
         })
     }
 
@@ -314,6 +335,7 @@ impl<'a> Reach<'a> {
                     self.write(n);
                 }
             }
+            self.units[u.0 as usize].text = text;
         }
     }
 }
@@ -454,13 +476,10 @@ pub(super) fn materialise<'a>(
                     };
                     (Some(r.add(unit, [f.name.name.as_str()])), Vec::new())
                 }
-                // A lifted default has no item node of its own. Its struct's text includes
-                // all of its dependencies; building that node produces the constant too.
+                // One lifted out of an item has no node of its own. The item's text includes
+                // all it depends on; building that node produces the constant too.
                 ast::ItemKind::Const(c)
-                    if matches!(
-                        c.lifted.as_ref().map(|l| &l.from),
-                        Some(ast::LiftedFrom::Default)
-                    ) =>
+                    if (c.lifted.as_ref()).is_some_and(|l| l.from != ast::LiftedFrom::Check) =>
                 {
                     (None, Vec::new())
                 }
@@ -620,19 +639,34 @@ pub(super) fn materialise<'a>(
     let taken = (files.iter().zip(&decls).zip(taken))
         .map(|((file, decls), t)| {
             let (decls, _) = (*decls)?;
-            let mut lifted = FxMap::default();
-            let items = (file.items.iter().zip(t?))
+            let mut lifted = BTreeMap::new();
+            let taken = |u: &UnitId| r.taken[u.0 as usize];
+            let mut items: Vec<Taken> = (file.items.iter().zip(t?))
                 .map(|(item, (own, parts))| Taken {
-                    whole: if own.is_some_and(|u| r.taken[u.0 as usize]) {
+                    whole: if own.as_ref().is_some_and(taken) {
                         let (built, extra) = decls.build(file.file, item.span.lo);
-                        lifted.extend(extra.into_iter().map(|c| (c.span.lo, c)));
+                        // Those of a part, or a body, that is not taken have names that are not.
+                        let read = |at: u32| {
+                            (own.iter().chain(&parts).filter(|u| taken(u)))
+                                .flat_map(|u| &r.units[u.0 as usize].text)
+                                .any(|&(lo, hi)| lo <= at && at < hi)
+                        };
+                        lifted.extend(
+                            (extra.into_iter())
+                                .filter(|c| read(c.span.lo))
+                                .map(|c| (c.span.lo, c)),
+                        );
                         Some(as_declared(built, item))
                     } else {
                         lifted.remove(&item.span.lo)
                     },
-                    parts: parts.iter().map(|u| r.taken[u.0 as usize]).collect(),
+                    parts: parts.iter().map(taken).collect(),
                 })
                 .collect();
+            items.extend(lifted.into_values().map(|c| Taken {
+                whole: Some(c),
+                parts: Box::default(),
+            }));
             Some(items)
         })
         .collect();

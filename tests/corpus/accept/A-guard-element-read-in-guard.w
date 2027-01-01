@@ -1,7 +1,7 @@
 // corpus.md §5.L.4 A-guard-element-read-in-guard ✅ R-guard-store-element-pop-after's neighbour
 // The guard reads the element through its own borrow and stores only the value (decision 709).
 //~ OUTCOME value 2
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::get_ref as buf_ref};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::index_ref as buf_ref};
 struct EP: forget { n: Int }
 handler Catch for Throw { raise throw(m: Str) { () } }
 fn main[al: Alloc, fr: Free]() -> Int {

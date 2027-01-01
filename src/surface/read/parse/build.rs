@@ -52,17 +52,40 @@ pub fn build(file: FileId, src: &str, root: &Node) -> Result<File, Vec<SurfaceEr
 
 /// `build` of a tree of the embedded std, which holds no reserved identifier (tests/std.rs
 /// checks each file with `build`): its every program skips the scan. `bodies` is how `root`
-/// was parsed (`parse_tokens`).
-pub fn build_std(file: FileId, src: &str, root: &Node, bodies: Bodies) -> File {
-    Builder::new(file, src).file(root, bodies)
+/// was parsed (`parse_tokens`), `numbers` what a build of less than the whole file numbers what it
+/// lifts by.
+pub fn build_std(
+    file: FileId,
+    src: &str,
+    root: &Node,
+    bodies: Bodies,
+    numbers: Option<Numbers>,
+) -> File {
+    Builder::of_std(file, src, numbers).file(root, bodies)
 }
 
 /// A reached std item and its lifted constants. `index` counts written items, not `use` lines,
-/// so a `const _` has the same name as in a whole-file build.
-pub fn build_std_item(file: FileId, src: &str, node: &Node, index: usize) -> (Item, Vec<Item>) {
-    let builder = Builder::new(file, src);
+/// so a `const _` has the same name as in a whole-file build; `numbers` as `build_std`'s.
+pub fn build_std_item(
+    file: FileId,
+    src: &str,
+    node: &Node,
+    index: usize,
+    numbers: Numbers,
+) -> (Item, Vec<Item>) {
+    let builder = Builder::of_std(file, src, Some(numbers));
     let item = builder.item(node, index);
     (item, builder.lifted.into_inner())
+}
+
+/// The number of the `const` lifted at a place, in a build of its whole file.
+pub type Numbers<'a> = &'a dyn std::ops::Fn(u32) -> usize;
+
+/// Where each `const` of the std file parsed whole as `root` is lifted, and its number.
+pub fn std_numbers(src: &str, root: &Node) -> Vec<(u32, usize)> {
+    let builder = Builder::of_std(FileId::OUTSIDE, src, None);
+    builder.file(root, Bodies::Parse);
+    builder.numbered.into_inner()
 }
 
 /// A string literal's text without its quotes.
@@ -73,6 +96,10 @@ fn unquote(lit: &str) -> &str {
 struct Builder<'s> {
     file: FileId,
     src: &'s str,
+    /// What numbers what is lifted where less than the whole file is built (`build_std`).
+    numbers: Option<Numbers<'s>>,
+    /// Where each `const` was lifted, and its number.
+    numbered: std::cell::RefCell<Vec<(u32, usize)>>,
     /// The `const` items expressions written in place elaborate to, in the order met
     /// (`lift_const`).
     lifted: std::cell::RefCell<Vec<Item>>,
@@ -157,6 +184,8 @@ impl<'s> Builder<'s> {
         Builder {
             file,
             src,
+            numbers: None,
+            numbered: Default::default(),
             lifted: Default::default(),
             refused: Default::default(),
             malformed: Default::default(),
@@ -165,6 +194,21 @@ impl<'s> Builder<'s> {
             block_const_count: Default::default(),
             cmp_temps: Default::default(),
         }
+    }
+
+    /// The builder of a file of the embedded std, or of an item of one.
+    fn of_std(file: FileId, src: &'s str, numbers: Option<Numbers<'s>>) -> Self {
+        Builder {
+            numbers,
+            ..Self::new(file, src)
+        }
+    }
+
+    /// The number of what is lifted at `at`, the `count`th of its kind built.
+    fn number(&self, at: Span, count: usize) -> usize {
+        let k = self.numbers.map_or(count, |of| of(at.lo));
+        self.numbered.borrow_mut().push((at.lo, k));
+        k
     }
 
     /// The inline hint member `n` is written with (surface.md §3), when it takes one: `refusal`
@@ -354,7 +398,10 @@ impl<'s> Builder<'s> {
             LiftedFrom::Default => unreachable!("a default is lifted by `field_default`"),
         };
         let name = Ident {
-            name: format!("{prefix}__{}", self.lifted.borrow().len()),
+            name: format!(
+                "{prefix}__{}",
+                self.number(span, self.lifted.borrow().len())
+            ),
             span: at,
         };
         self.push_lifted(name, ty, e, span, Lifted { shown, from })
@@ -421,7 +468,7 @@ impl<'s> Builder<'s> {
         let mut scope = self.block_consts.borrow_mut();
         let outer = scope.len();
         for c in n.child_nodes_of(SyntaxKind::Const) {
-            let name = self.first_ident(c).name;
+            let Ident { name, span } = self.first_ident(c);
             if name == "_" {
                 continue;
             }
@@ -431,6 +478,7 @@ impl<'s> Builder<'s> {
                 None => {
                     let k = self.block_const_count.get();
                     self.block_const_count.set(k + 1);
+                    let k = self.number(span, k);
                     // No module's name starts with a digit, so none's item is spelled so.
                     format!("{name}__{k}b")
                 }
@@ -465,7 +513,7 @@ impl<'s> Builder<'s> {
             true => {
                 let k = self.block_const_count.get();
                 self.block_const_count.set(k + 1);
-                name.name = format!("check__{k}b");
+                name.name = format!("check__{}b", self.number(name.span, k));
                 LiftedFrom::Check
             }
             false => LiftedFrom::Block,

@@ -3,7 +3,7 @@
 //~ ERROR R-Loan @19
 //~ ERROR R-Loan @24
 //~ UNCHECKED violation frozen-referent
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut as buf_mut, Buf::as_slice as buf_slice, Buf::as_mut_slice as buf_slice_mut};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut as buf_mut, Buf::as_slice as buf_slice, Buf::as_mut_slice as buf_slice_mut};
 use std::slice::{index_ref as idx, index_mut as idx_mut};
 struct C: destruct { b: Buf<Int>, d: Buf<Int>, k: Int }
 fn one[a: Alloc](n: Int) -> Buf<Int> { let b: Buf<Int> = buf_new<Int>[a](); buf_push<Int>[a](&mut b, n); b }

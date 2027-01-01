@@ -2,7 +2,7 @@
 // The push may move the elements: `n` depends on the `Buf`'s shape, which the call retires, and the push ends the loan `n` holds (R-Loan) (decision 9980's neighbour).
 //~ ERROR R-Loan @16
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Node: forget { val: Int, next: Option<usize> }
 struct List: destruct { nodes: Buf<Node> }
 struct IterM: forget { list: &mut List, at: Option<usize> }

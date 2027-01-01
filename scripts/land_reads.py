@@ -44,7 +44,7 @@ READS = {
     "tests/readme/": "cases examples fmt fmt_widths macos selfhost_fmt selfhost_tool",
     "tests/rt_dev/": "rt_dev",
     "tests/rust-oracle/": "cases cli fmt fmt_widths rust_oracle selfhost_fmt selfhost_native",
-    "tests/selfhost_check/": "selfhost_check",
+    "tests/selfhost_check/": "selfhost_check selfhost_native",
     "tests/selfhost_elab/": "fmt fmt_widths selfhost_elab selfhost_fmt selfhost_native",
     "tests/selfhost_native/": "fmt fmt_widths selfhost_fmt selfhost_native selfhost_x86",
     "tests/selfhost_tool.d/": "selfhost_tool",
@@ -88,7 +88,7 @@ UNREAD = {
     "native rt_dev rust_oracle selfhost_check selfhost_elab selfhost_native selfhost_programs "
     "selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std std_demand surface trace unicode stable "
     "mats mdiff mmd model play",
-    "bench/": "bin-weir cases cli copies corpus examples explain fixes floats generate incremental lib lsp "
+    "bench/": "bin-weir cases cli copies corpus explain fixes floats generate incremental lib lsp "
     "macos metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab "
     "selfhost_native selfhost_programs selfhost_rt selfhost_run selfhost_tool selfhost_wasm "
     "selfhost_x86 std std_demand surface trace unicode bless stable mats mdiff mmd model play",

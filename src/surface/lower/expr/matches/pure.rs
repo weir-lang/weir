@@ -2,7 +2,6 @@
 //! binds nothing and moves nothing (`emit_pure`), read through a shared borrow, as a chain and a
 //! guard's condition test.
 
-use super::super::control::{BUF_GET, buf_get};
 use super::*;
 
 impl BodyLowerer<'_> {
@@ -217,14 +216,8 @@ impl BodyLowerer<'_> {
         let occ_ty = self.unboxed(&held_ty);
         let Some((home, targs)) = self.enum_instance(&occ_ty, en, span) else {
             if !matches!(self.infer.shallow_resolve(&occ_ty), ITy::Error) {
-                let got = match &em.root {
-                    Some(root) if occ.is_empty() && en == "Option" && buf_get(root) => {
-                        format!(": {BUF_GET}")
-                    }
-                    _ => String::new(),
-                };
                 let msg = format!(
-                    "a variant of `{en}` where `{}` is matched{got}",
+                    "a variant of `{en}` where `{}` is matched",
                     self.infer.resolve(&occ_ty).user_shown()
                 );
                 self.err(SRule::Type, span, msg);

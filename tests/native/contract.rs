@@ -8,11 +8,11 @@
 //! landing lowers the self-hosted programs, whose checks take minutes, as it runs the other sets
 //! (`Landing`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use weir::native::{self, EmitOpts, Target};
 
-use super::common::{self, par_map};
+use super::common::{self, par_map, programs_under};
 use super::{covered, file_analysis};
 
 /// The programs `weir build` refuses though `weir check` accepts them, by path, each with the
@@ -49,22 +49,6 @@ const KNOWN_REFUSALS: &[(&str, &str, &str)] = &[
         "as with_body_calls_recursive_closure.weir, in a closure",
     ),
 ];
-
-/// Every `.weir` and `.w` file under `dir`, recursively, sorted.
-fn programs_under(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<PathBuf> = rd.map(|e| e.expect("entry").path()).collect();
-    entries.sort();
-    for p in entries {
-        if p.is_dir() {
-            programs_under(&p, out);
-        } else if p.extension().is_some_and(|x| x == "weir" || x == "w") {
-            out.push(p);
-        }
-    }
-}
 
 #[test]
 fn checked_programs_lower() {

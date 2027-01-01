@@ -1,15 +1,14 @@
 // `std::rand`'s functions over `Random` and its seeded generator (decisions 10517–10519).
 // `Xoshiro`'s first outputs for seeds 0 and 42, after a `jump`, and from the state [1, 2, 3, 4]
 // are the reference C's (`xoshiro256plusplus.c` seeded by `splitmix64.c`), as is SplitMix64's
-// own stream. `below` has no modulo bias by construction: under a stub `Random` that makes
-// `next_u64` answer each masked value in turn, every value below `n` comes out exactly once and
-// every other is rejected, for each `n` up to 33 (the `#[test]`s). `range` and `range_inclusive` stay in bounds
+// own stream. `below` has no bias by construction: for each `n` up to 33 and some near
+// powers of two every value below `n` is the answer to as many of the 2^64 draws, and the others are
+// thrown away (the `#[test]`s). `range` and `range_inclusive` stay in bounds
 // over generated ranges of three types, `next_f64` in [0, 1), `shuffle` permutes owned
 // elements, and the pinned value sums draws a fixed seed makes, so the draws each function
 // spends stay as they are.
 use std::buf::{Buf};
-use std::rand::{LentXoshiro, Random, Xoshiro, XoshiroRandom, below, chance, choose, coin, fill, index, next_f64, next_u64, range, range_inclusive, shuffle, shuffle_slice, splitmix64};
-use std::sim::{SimRandom};
+use std::rand::{LentXoshiro, Random, Xoshiro, XoshiroRandom, below, chance, choose, coin, fill, index, next_f64, range, range_inclusive, shuffle, shuffle_slice, splitmix64};
 use std::string::{String};
 use std::test::{assert, assert_eq};
 
@@ -41,47 +40,52 @@ fn reference() with Panic, Alloc {
     assert_eq(splitmix64(&mut x), 13511426838097143398);
 }
 
-// `Random` answering, three draws per `next_u64`, the draws that make `next_u64` the values
-// `top`, `top - 1`, … down to 0, then 0 forever: `fmix64`'s inverse of each value cut into the
-// three draws `next_u64` joins.
-handler Values(mut top: u64, mut part: u64, mut x: u64) for Random {
+// `Random` answering `first`, then 0, counting its draws.
+handler Then(mut first: u64, mut drawn: &mut Int) for Random {
     fn next() {
-        if self.part == 0 {
-            self.x = unmix(self.top);
-            if self.top > 0 { self.top -%= 1 };
-        };
-        let x = self.x;
-        let p = self.part;
-        self.part = if p == 2 { 0 } else { p +% 1 };
-        if p == 0 {
-            (x >> 33).wrap::<Int>()
-        } else if p == 1 {
-            0
-        } else {
-            (x & 8589934591).wrap::<Int>()
-        }
+        let x = self.first;
+        self.first = 0;
+        *self.drawn +%= 1;
+        x
     }
 }
 
-// The inverse of MurmurHash3's `fmix64`.
-fn unmix(v: u64) -> u64 {
-    let z = v ^ (v >> 33);
-    let z = z *% 0x9cb4b2f8129337db;
-    let z = z ^ (z >> 33);
-    let z = z *% 0x4f74430c22a54005;
-    z ^ (z >> 33)
+// What `below(n)` makes of the draw `x`, or `None` where it draws again: it then answers 0, which it
+// makes of the 0 that comes next.
+fn made(x: u64, n: u64) -> Option<u64> with Panic, Free requires 0 < n {
+    let drawn = 0;
+    let v = with Then(x, &mut drawn) { below(n) };
+    if drawn == 1 { return Some(v) };
+    assert_eq((drawn, v), (2, 0));
+    None
 }
 
-// `below(n)` over every value of its mask, highest first: the first call rejects each value
-// from the mask down to `n` and answers `n - 1`, the next ones `n - 2`, …, 0, so each value of
-// the mask is seen once and each value below `n` answered once: no value is favoured.
-fn exhaustive(n: u64) with Panic, Alloc {
-    let m = if n == 1 { 0 } else { u64::MAX >> (n - 1).leading_zeros() };
-    with Values(m, 0, 0);
+// `below(n)` answers each value of `0..n` for one run of draws, all of `q = 2^64 / n` numbers, and
+// throws away the `2^64 % n` between them: no value is favoured. A greater draw never answers less,
+// so a run is known by its ends.
+fn exhaustive(n: u64) with Panic, Free requires 1 < n {
+    let left = (u64::MAX % n + 1) % n;
+    let q = u64::MAX / n + if left == 0 { 1 } else { 0 };
+    let (from, thrown) = (0, 0);
     for k in 0..n {
-        let want = n - 1 - k;
-        if 0 < n { assert_eq(below(n), want) };
-    }
+        // The least draw whose product with `n` reaches `k * 2^64`.
+        let first = k *% q +% (k * left).div_ceil(n);
+        for x in from..first {
+            assert_eq(made(x, n), None);
+            thrown += 1
+        };
+        assert_eq(made(first, n), Some(k));
+        assert_eq(made(first +% (q -% 1), n), Some(k));
+        from = first +% q
+    };
+    // The last run ends at `u64::MAX` where none is thrown away after it.
+    if from != 0 {
+        for x in from..=u64::MAX {
+            assert_eq(made(x, n), None);
+            thrown += 1
+        }
+    };
+    assert_eq(thrown, left)
 }
 
 fn bounds() with Panic, Random {
@@ -100,7 +104,7 @@ fn bounds() with Panic, Random {
         let c = range(-1000000, 1000000).expect("a range");
         let x = range(c, c + 3).expect("a nonempty range");
         assert(x in c..c + 3, "Int range");
-        let n = 1 + next_u64() % 1000;
+        let n = 1 + Random.next() % 1000;
         if 0 < n { assert(below(n) < n, "below") };
         let f = next_f64();
         assert(0.0 <= f < 1.0, "next_f64");
@@ -115,7 +119,7 @@ fn bounds() with Panic, Random {
 
 // The sum of a fixed seed's draws through each function, and the permutation checks.
 fn pinned() -> u64 with Panic, Alloc, Random {
-    let acc = next_u64() % 1000000;
+    let acc = Random.next() % 1000000;
     acc += below(1000);
     acc += u64::from(range(10u8, 20).expect("a range"));
     acc += (next_f64() * 1000.0).sat::<u64>();
@@ -147,13 +151,14 @@ fn pinned() -> u64 with Panic, Alloc, Random {
 }
 
 #[test]
-fn below_unbiased_small() with Panic, Alloc {
-    for n in 1..17 { exhaustive(n) };
+fn below_unbiased_small() with Panic, Free {
+    for x in [0, 1, u64::MAX] { assert_eq(made(x, 1), Some(0)) };
+    for n in 2..34 { exhaustive(n) };
 }
 
 #[test]
-fn below_unbiased_large() with Panic, Alloc {
-    for n in 17..34 { exhaustive(n) };
+fn below_unbiased_large() with Panic, Free {
+    for n in [63, 64, 65, 100, 255, 256, 257, 641] { if 1 < n { exhaustive(n) } };
 }
 
 #[test]
@@ -181,12 +186,9 @@ fn a_lent_generator_goes_on() with Panic, Free {
 
 fn main() -> u64 with Panic, Alloc {
     reference();
-    let p = with XoshiroRandom(Xoshiro::seed(7)) { pinned() };
-    // The simulation's 31-bit generator serves too: its draws fill all 64 bits.
-    let hi = with SimRandom(atomic(1)) { next_u64() >> 32 };
-    assert(hi != 0, "a 31-bit generator's draws reach the high bits");
-    p
+    with XoshiroRandom(Xoshiro::seed(7));
+    pinned()
 }
 
-//> outcome: value 414472
+//> outcome: value 667745
 //> trace:

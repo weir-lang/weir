@@ -1,6 +1,6 @@
 // corpus.md §5.W.18 A-callback-writes-declared-dyn ✅ R-Spawn clause 22, R-Dyn clause 8: a callback and a `dyn` box each handed an element borrow of a buffer beside a task reading it (decision 870)
 // The callback parameter `f` and the box `g` are typed `fn(&Entry) -> Bool`: their bodies write what `&Entry` names through handles, nothing, not the raw storage of `b` in `_` the argument reaches. Before decision 870 each call was R-Spawn against the task. `go` forks the task on a `Scope` it installs, and runs as a task itself, so the calls run beside the task on two workers. `f` is declared `portable`: `go` holds it across the scope's join, where the task may move. Value 3.
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 // --- shared setup ---
 effect Tasks {
     tail op open() -> Group;

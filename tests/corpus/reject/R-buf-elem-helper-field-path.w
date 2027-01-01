@@ -2,7 +2,7 @@
 // `reset`'s footprint is `{v}`, a path of fields whose type holds element storage, which covers that storage (R-Footprint clauses 6, 8), so its activation ends the element loans of `c.v`. Before decision 5345 a field path met no element range; run unchecked, `r` reads storage the destroyed inner buffer freed.
 //~ ERROR R-Loan @25
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::get_mut as buf_mut};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref, Buf::index_mut as buf_mut};
 struct Cells: destruct { v: Buf<Buf<Int>>, n: usize }
 fn swap_in[a: Alloc, f: Free](v: &mut Buf<Buf<Int>>) -> Unit {
     if 0usize < v.len {

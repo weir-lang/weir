@@ -75,12 +75,12 @@ HEADER = """\
 //! `div_euclid`, `rem_euclid`, `abs`, `next_power_of_two`) traps through the operator that
 //! overflows, as `*`, `/`, `%`, `+` and `-` do (`halt "integer overflow"`, `"division by zero"`),
 //! and `clamp`, `isqrt` and `ilog2` of a value outside their domain panic with Rust's message, so
-//! each has `Panic` in its row. A count of bits, `leading_ones`, `trailing_ones`, `bit_width` and
-//! the amount of a shift, is of the receiver's type, as the built-in `leading_zeros`'s is (a `u32`
-//! in Rust); `ilog2`, `ilog10` and `pow`'s exponent are `u32`, as Rust's. A result a caller indexes
-//! or divides by states its bound with `ensures`: `rem_euclid` of an unsigned value is below its
-//! modulus, `isqrt` is at most its argument, `ilog2` is below the type's width. Every method is
-//! `pub const fn`, as Rust's are, so another package's `const` may call it.
+//! each has `Panic` in its row. A count of bits or digits, `leading_ones`, `trailing_ones`,
+//! `bit_width`, `ilog2` and `ilog10`, and the amount of a shift are of the receiver's type, as the
+//! built-in `leading_zeros`'s is (a `u32` in Rust); `pow`'s exponent is a `u32`, as Rust's. A result
+//! a caller indexes or divides by states its bound with `ensures`: `rem_euclid` of an unsigned value
+//! is below its modulus, `isqrt` is at most its argument, `ilog2` is below the type's width. Every
+//! method is `pub const fn`, as Rust's are, so another package's `const` may call it.
 //!
 //! The built-in methods (the `checked_` and `saturating_` arithmetic, the conversions `wrap`, `sat`
 //! and `nearest`, and on all but `Int` `count_ones`, `leading_zeros`, `trailing_zeros`,
@@ -151,8 +151,8 @@ HELPERS += """
 // `int_log10`]. Ten and five digits are divided off, and of the at most five left each sum below
 // carries into its bits 17 to 19 from a power of ten on, 10, 100, 1000 and 10000, so that those
 // bits, put together, count the powers reached. O(1): two divisions at most.
-fn ilog10_64(x: u64) -> u32 ensures result <= 19 {
-    let n: u32 = 0;
+fn ilog10_64(x: u64) -> u64 ensures result <= 19 {
+    let n: u64 = 0;
     let v = x;
     if v >= 10000000000 {
         v /= 10000000000;
@@ -163,7 +163,7 @@ fn ilog10_64(x: u64) -> u32 ensures result <= 19 {
         n +%= 5;
     };
     let ones = ((v +% 393206) & (v +% 524188)) ^ ((v +% 916504) & (v +% 514288));
-    n +%= (ones >> 17).wrap::<u32>();
+    n +%= ones >> 17;
     if n <= 19 { n } else { 19 }
 }
 
@@ -261,7 +261,6 @@ def methods(t, signed, bits, u):
     is_int = t == "Int"
     width_of = f"{bits if bits else 64}"
     # The bit-level built-ins (`leading_zeros`, `count_ones`, …) take the fixed-width types.
-    bit_ty = "i64" if is_int else t
     as_bits = "i64::from(self)" if is_int else "self"
     panic = "with Panic {panic: raise}"
 
@@ -615,36 +614,39 @@ def methods(t, signed, bits, u):
     # `ilog2` is below the width; `ilog10` at most the digits of `MAX` less one.
     log2_bound = (bits if bits else 64) - (1 if signed else 0)
     log10_bound = {8: 2, 16: 4, 32: 9, 64: 19 if not signed else 18}[bits if bits else 64]
-    top = f"{bit_ty}::BITS -% 1" if bits is None else f"{(bits if bits else 64) - 1}"
-    lz = f"{as_bits}.leading_zeros().wrap::<u32>()"
+    top = f"{t}::BITS.wrap::<{t}>() -% 1" if bits is None else f"{bits - 1}"
+    lz = f"{as_bits}.leading_zeros()"
+    log2 = f"{top} -% {lz}" + (f".wrap::<{t}>()" if is_int else "")
+    log10 = f"ilog10_64({wide})" + ("" if t == "u64" else f".wrap::<{t}>()")
+    above = "result >= 0, " if signed else ""
     positive = "self <= 0" if signed else "self == 0"
     m(
         "The base-2 logarithm, rounded down: the position of the highest set bit, below the\n"
         "width. Panics when `self` is not positive, as Rust's does. O(1).",
-        f"ilog2(self) -> u32 {panic} ensures result < {log2_bound}",
+        f"ilog2(self) -> {t} {panic} ensures {above}result < {log2_bound}",
         f"""        if {positive} {{ Panic.panic("argument of integer logarithm must be positive") }};
-        let r = ({top}) -% {lz};
-        if r < {log2_bound} {{ r }} else {{ 0 }}""",
+        let r = {log2};
+        if {"0 <= " if signed else ""}r < {log2_bound} {{ r }} else {{ 0 }}""",
     )
     m(
         "The base-2 logarithm, rounded down, or `None` when `self` is not positive. O(1).",
-        f"checked_ilog2(self) -> Option<u32>",
+        f"checked_ilog2(self) -> Option<{t}>",
         f"""        if {positive} {{ return None }};
-        Some(({top}) -% {lz})""",
+        Some({log2})""",
     )
     m(
         "The base-10 logarithm, rounded down: the count of decimal digits less one. Panics when\n"
         "`self` is not positive, as Rust's does. O(1).",
-        f"ilog10(self) -> u32 {panic} ensures result <= {log10_bound}",
+        f"ilog10(self) -> {t} {panic} ensures {above}result <= {log10_bound}",
         f"""        if {positive} {{ Panic.panic("argument of integer logarithm must be positive") }};
-        let r = ilog10_64({wide});
-        if r <= {log10_bound} {{ r }} else {{ 0 }}""",
+        let r = {log10};
+        if {"0 <= " if signed else ""}r <= {log10_bound} {{ r }} else {{ 0 }}""",
     )
     m(
         "The base-10 logarithm, rounded down, or `None` when `self` is not positive. O(1).",
-        f"checked_ilog10(self) -> Option<u32>",
+        f"checked_ilog10(self) -> Option<{t}>",
         f"""        if {positive} {{ return None }};
-        Some(ilog10_64({wide}))""",
+        Some({log10})""",
     )
 
     # A pointer's width is not a number the checker has: these go through 64 bits, whose shift past

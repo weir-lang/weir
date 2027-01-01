@@ -3,7 +3,7 @@
 //~ ERROR R-Escape @18
 //~ ERROR R-Loan @18
 //~ UNCHECKED violation shape
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut as buf_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_mut as buf_mut};
 enum E: forget copy { V(Int), N }
 struct P: forget { o: E, d: Int }
 fn wipe(b: &mut Buf<P>[_], q: &Int) -> Int {

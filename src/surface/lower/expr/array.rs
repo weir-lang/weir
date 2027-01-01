@@ -83,7 +83,13 @@ impl BodyLowerer<'_> {
             ast::ExprKind::Borrow(_, e) => e,
             _ => recv,
         };
-        if let ast::ExprKind::Name(_) = of.kind {
+        if let ast::ExprKind::Name(n) = &of.kind {
+            if self.lookup_local(&n.name).is_none()
+                && let Some(c) = self.env.const_named(n.span.file, &n.name)
+            {
+                let c = c.to_string();
+                self.env.uses.match_const(&c);
+            }
             return true;
         }
         let m = self.mark();
@@ -91,7 +97,11 @@ impl BodyLowerer<'_> {
         let (e, _) = self.lower_place_or_expr(of);
         let bound = !self.temps.pop().expect("the statement").is_empty();
         self.rollback(m);
-        !bound && (super::const_path(&e) || super::arith::quiet(&e))
+        if let Some(c) = super::const_path(&e) {
+            self.env.uses.match_const(c);
+            return !bound;
+        }
+        !bound && super::arith::quiet(&e)
     }
 
     /// The element type of an array of type `ty`, through at most one borrow.

@@ -97,7 +97,7 @@ impl BodyLowerer<'_> {
         expected: Option<&ITy>,
     ) -> (Expr, ITy) {
         if !self.env.decls.has_fn(name) {
-            // `Buf__std__buf__get`, `range__std__slice`: the module follows `__std__`.
+            // `Buf__std__buf__index`, `range__std__slice`: the module follows `__std__`.
             let module = (name.split_once("__std__"))
                 .map_or(name, |(_, m)| m.split("__").next().unwrap_or(m));
             let msg = format!("this form calls std's `{module}`: write `use std::{module}::{{}};`");

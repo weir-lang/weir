@@ -2,7 +2,7 @@
 
 // `resize(m: &mut Mem[_], l)` returns nothing; whether the allocation grew is read from `*m` after the clause: another address halts, else it grew iff `*m` holds `l.size` bytes. Before decision 668 the swapped-in block was lost and the caller kept its elements in the block the handler held (`violation[raw]` at a double `free`, a double free natively). `*m` is the storage of the caller's live allocation, so taking it out is the `unsafe` code's obligation: outside `unsafe` the swap is R-UnsafeScope, since the clause could free it before the read-back (R-alloc-resize-swap-frees, decision 832).
 //~ OUTCOME halt "an allocator's `resize` replaced the block it was lent"
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_checked as buf_get_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_checked as buf_get_checked};
 handler Swap[up: Alloc](mut kept: Option<Mem[_]>) for Alloc region up {
     fallible alloc(l: Layout) { up.alloc(l) }
     tail free(m: Mem[_]) {

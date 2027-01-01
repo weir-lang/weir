@@ -2241,7 +2241,7 @@ fn buf_primitives_differential() {
         (
             "buf-primitives-checked",
             r#"
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_checked as buf_get_checked, Buf::swap_checked as buf_swap_checked, Buf::insert_checked as buf_insert_checked, Buf::remove_checked as buf_remove_checked, Buf::swap_remove_checked as buf_swap_remove_checked, Buf::truncate as buf_truncate, Buf::clear as buf_clear};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_checked as buf_get_checked, Buf::swap_checked as buf_swap_checked, Buf::insert_checked as buf_insert_checked, Buf::remove_checked as buf_remove_checked, Buf::swap_remove_checked as buf_swap_remove_checked, Buf::truncate as buf_truncate, Buf::clear as buf_clear};
 fn main[a: Alloc, p: Panic]() -> Int {
     let v = buf_with_capacity<Int>[a](0usize);
     buf_push<Int>[a](&mut v, 1);

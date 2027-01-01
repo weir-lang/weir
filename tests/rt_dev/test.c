@@ -963,6 +963,16 @@ static void times_out(int way, WeirDevOp o, const char *what) {
   }
 }
 
+/* Waits until `fd` has something to read: macOS hands a loopback packet over on a thread of its own, so what
+ * was sent or connected is there a little after. */
+static void arrived(int64_t fd) {
+  WeirDevOp p = op_of(WEIR_DEV_POLL);
+  p.fd = fd;
+  p.x = 1;
+  p.y = weir_dev_now() + INT64_C(5000000000);
+  must(&p, "arrival");
+}
+
 static void deadline_checks(void) {
   WeirDevOp con;
   int64_t lfd = listener(16, &con), fd[2];
@@ -984,6 +994,7 @@ static void deadline_checks(void) {
     int64_t v = 0;
     /* What is there wins, however long the deadline is past, and a poll and a send too. */
     must(&s, "send");
+    arrived(fd[0]);
     p.y = r.x = 0;
     int ok = run_way(way, &p, &v);
     CHECK(ok == 1 && v == 1, "%s, poll of bytes until 0: ok=%d val=%ld", way_name[way], ok, (long)v);
@@ -995,10 +1006,15 @@ static void deadline_checks(void) {
     ok = run_way(way, &r, &v);
     CHECK(ok == 1 && v == 5, "%s, recv with a deadline: ok=%d val=%ld", way_name[way], ok, (long)v);
     WeirDevOp c = con;
+#ifdef __APPLE__
+    c.x = weir_dev_now() + INT64_C(5000000000); /* its handshake takes that thread too */
+#else
     c.x = 0;
+#endif
     ok = run_way(way, &c, &v);
-    CHECK(ok == 1, "%s, connect until 0: errno %ld", way_name[way], (long)v);
+    CHECK(ok == 1, "%s, connect until %ld: errno %ld", way_name[way], (long)c.x, (long)v);
     if (ok == 1) dev_close_fd(v);
+    arrived(lfd);
     a.x = 0;
     ok = run_way(way, &a, &v);
     CHECK(ok == 1, "%s, accept until 0: errno %ld", way_name[way], (long)v);
@@ -1007,9 +1023,10 @@ static void deadline_checks(void) {
     static uint8_t big[1 << 16];
     s.buf = big;
     s.len = sizeof big;
-    s.x = 0;
-    while (run_way(way, &s, &v) == 1) {
-    }
+    /* Each with time for what was sent to move on into the peer's. */
+    do {
+      s.x = weir_dev_now() + 50 * 1000 * 1000;
+    } while (run_way(way, &s, &v) == 1);
     CHECK(v == ETIMEDOUT, "%s, send into full buffers: errno %ld", way_name[way], (long)v);
     s.len = 1 << 16;
     times_out(way, s, "send");
