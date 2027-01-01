@@ -9920,16 +9920,16 @@ static void thread_give_back(WeirThread *t) { free((char *)t - ALT_STACK_BYTES);
 // Each stack is mapped here, a page below it that no access is allowed to, and above it the alternate
 // one and a page for its `WeirThread`: glibc (2.44) keeps the stack of a thread the kernel refused for
 // good, and a program goes on after one. Mappings of threads that are over are kept for the threads to
-// come, the last given back the first taken, those of at most the size nobody asked: to make one anew
-// costs the kernel more than to start the thread, and larger ones would hold too much. Of all but the
-// first `SPARES_DEEP` it takes back what lies below the last `STACK_SHALLOW` bytes of the stack, which a
+// come, the last given back the first taken: to make one anew costs the kernel more than to start the
+// thread. The first `SPARES_DEEP` keep what their threads wrote, or the last `STACK_WARM` bytes of it where
+// more than the size nobody asked was asked for; of the others stay the last `STACK_SHALLOW` bytes, which a
 // thread that did little has touched.
-enum { SPARES = 64, SPARES_DEEP = 8, STACK_SHALLOW = 32 << 10 };
+enum { SPARES = 64, SPARES_DEEP = 8, STACK_WARM = 1 << 20, STACK_SHALLOW = 32 << 10, STACK_KEPT = 255 << 20 };
 static WeirThread *thread_spares[SPARES];
 static int thread_nspares = 0; // atomic
 // 1 while a thread changes those (atomic). None waits for it: another maps, or gives back.
 static int thread_spares_held = 0;
-static int thread_is_kept(size_t size) { return size <= STACK_BYTES + (1 << 20); }
+static int thread_is_kept(size_t size) { return size <= STACK_KEPT; }
 
 static size_t thread_whole(size_t size) { return size + ALT_STACK_BYTES + 2 * (size_t)getpagesize(); }
 
@@ -9970,7 +9970,8 @@ static WeirThread *thread_room(size_t size) {
 static void thread_give_back(WeirThread *t) {
     int n = __atomic_load_n(&thread_nspares, __ATOMIC_RELAXED);
     if (thread_is_kept(t->size) && n < SPARES) {
-        if (n >= SPARES_DEEP) madvise(t->lo, t->size - STACK_SHALLOW, MADV_DONTNEED);
+        size_t stays = n >= SPARES_DEEP ? STACK_SHALLOW : t->size > STACK_BYTES + (1 << 20) ? STACK_WARM : t->size;
+        if (stays < t->size) madvise(t->lo, t->size - stays, MADV_DONTNEED);
         if (!__atomic_exchange_n(&thread_spares_held, 1, __ATOMIC_ACQUIRE)) {
             n = thread_nspares;
             if (n < SPARES) {
