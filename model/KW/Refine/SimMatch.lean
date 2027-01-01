@@ -213,12 +213,16 @@ theorem post_withScopes {p : Program} {s s' : St} {Γ : W2.Ctx} {cm : Int} {mk :
 section pieces
 
 theorem qs_matchScrut {chk : Expr → Check.M Check.Info} {x : Expr} {s : St}
-    {P : CTy × Check.Eff × List Nat × Check.Owner × Bool → St → Prop} (hfr : Fr (chk x))
+    {P : CTy × Check.Eff × List Nat × Check.Owner × Bool → St → Prop}
+    (hum : Check.usesMut s.prog = false) (hfr : Fr (chk x))
     (h : QS (chk x) s fun si s' => P (si.ty, si.eff, si.origins, si.owner, false) s') :
     QS (Check.matchScrut chk none x) s P := by
   unfold Check.matchScrut
   simp only [Option.isSome_none, Bool.false_eq_true, ite_false]
-  exact qs_bind' hfr (fun _ => fr_pure _) (qs_mono h fun si s' hp _ _ => qs_pure hp)
+  refine qs_bind' hfr (fun _ => by fr_tac) (qs_mono h fun si s' hp _ hk => ?_)
+  qs_bindc; apply qs_prog; intro _ _
+  simp only [Check.noteScrut_free (hk.prog ▸ hum), pure_bind]
+  exact qs_pure hp
 
 /-- The variant an arm names: of the scrutinee's enum, else of any enum. -/
 def armVd (p : Program) (en? : Option EnumDecl) (pat : Pat) : Option VariantDecl :=
@@ -445,7 +449,8 @@ theorem withScopes_seqDecl (X : St) (ps : List (String × Binding))
 
 set_option maxHeartbeats 4000000 in
 theorem qs_matchBinders {vd? : Option VariantDecl} {sOs : List Nat} {o : Check.Owner}
-    {binders : List (String × Nat)} {s : St} (hm : s.mute = 0) :
+    {binders : List (String × Nat)} {s : St} (hm : s.mute = 0)
+    (hum : Check.usesMut s.prog = false) :
     QS (Check.matchBinders none vd? sOs o binders) s fun ids s' =>
       s' = withScopes (declsSt o (mbDecls s.prog vd? sOs 0 binders) s)
         (declsPs s.ctx.locals.size (mbDecls s.prog vd? sOs 0 binders) :: s.ctx.scopes) ∧
@@ -461,7 +466,9 @@ theorem qs_matchBinders {vd? : Option VariantDecl} {sOs : List Nat} {o : Check.O
       r.1 = locIds (declsPs s.ctx.locals.size (mbDecls s.prog vd? sOs 0 done)) ∧
       r.2.1 = (mbDecls s.prog vd? sOs 0 done).map (·.1) ∧ r.2.1.Nodup ∧ r.2.2 = done.length)
       (fun _ _ => by fr_tac) ?_ binders [] rfl ([], [], 0) _ ⟨rfl, rfl, rfl, List.nodup_nil, rfl⟩)
-      fun r st ⟨h1, h2, h3, h4, _⟩ _ _ => qs_pure ⟨h1, h2, h3 ▸ h4⟩)
+      fun r st ⟨h1, h2, h3, h4, _⟩ _ _ => by
+        simp only [Option.isNone_none, ↓reduceIte, Check.noteParts_free hum, pure_bind]
+        exact qs_pure ⟨h1, h2, h3 ▸ h4⟩)
   intro done a rest r st _ ⟨hst, hids, hnames, hnd, hj⟩
   obtain ⟨ids, names, j⟩ := r
   obtain ⟨b, bl⟩ := a
@@ -1536,7 +1543,7 @@ theorem arm_sim (hB : SimB p C n) (hGB : GoodB p C n) {cm : Int} {mk : List Bool
   have hlen := UnitF2.length hrel
   refine qs_bind' (by fr_tac)
     (fun _ => fr_bind (fr_chkBlock _ _) fun _ => fr_bind (by fr_tac) fun _ => hK _ _)
-    (qs_mono (qs_matchBinders hm) fun ids s1 ⟨hs1, hids, hnd⟩ hm1 _ => ?_)
+    (qs_mono (qs_matchBinders hm (hi.winv.prog ▸ hi.winv.mutFree.prog)) fun ids s1 ⟨hs1, hids, hnd⟩ hm1 _ => ?_)
   generalize hds : mbDecls a.prog (some vd) sOs 0 pat.binders = ds at *
   generalize hbs : (pat.binders.zip vd.payload).filterMap
     (fun ((b, _), t) => if b = "_" then none else some (b, t)) = bs at *
@@ -1968,7 +1975,7 @@ theorem arm_frame (hCB : CtlB p n) {vd? : Option VariantDecl}
       let bi ← Check.chkBlock n body
       let os ← Check.matchArmEnd ids bi body.line
       K bi os) a P :=
-  arm_frameB hCB (qs_matchBinders hwa.mute) (mbDecls_names _ _ _ _ 0) hK hwb hwa hgb hN hcont
+  arm_frameB hCB (qs_matchBinders hwa.mute (hwa.prog ▸ hwa.mutFree.prog)) (mbDecls_names _ _ _ _ 0) hK hwb hwa hgb hN hcont
 
 
 theorem mbDecls_ty (p : Program) (vd : VariantDecl) (sOs : List Nat) :
@@ -1994,7 +2001,7 @@ structure ArmB (sty : CTy) (en? : Option EnumDecl) (bw : Option Bool) (nu : Bool
   armPat : ∀ s, s.mute = 0 → QS (Check.matchArmPat sty en? bw nu pat) s fun vd? s' => s' = s ∧
     vd? = armVd s.prog en? pat ∧ ((en?.isSome = true ∨ sty = .never) → vd?.isSome = true) ∧
     ∀ vd, vd? = some vd → pat.binders.length = vd.payload.length
-  binders : ∀ vd? a, a.mute = 0 → MbSpec bw vd? sOs sOwner pat.binders (D vd? a) a
+  binders : ∀ vd? a, a.mute = 0 → Check.usesMut a.prog = false → MbSpec bw vd? sOs sOwner pat.binders (D vd? a) a
   names : ∀ vd? a, (D vd? a).map (·.1) = (pat.binders.map (·.1)).filter (· != "_")
   ty : ∀ vd a, pat.binders.length = vd.payload.length → ∀ d ∈ D (some vd) a, d.2.1.hasErr = false
 
@@ -2003,7 +2010,7 @@ theorem armB_none {sty : CTy} {en? : Option EnumDecl} {nu : Bool} {sOs : List Na
     {sOwner : Check.Owner} {pat : Pat} :
     ArmB sty en? none nu sOs sOwner pat fun vd? a => mbDecls a.prog vd? sOs 0 pat.binders where
   armPat _ hm := qs_matchArmPat hm
-  binders _ _ hm := qs_matchBinders hm
+  binders _ _ hm hum := qs_matchBinders hm hum
   names _ a := mbDecls_names a.prog _ sOs pat.binders 0
   ty vd a hl := mbDecls_ty a.prog vd sOs pat.binders 0 (by rw [Nat.zero_add]; exact hl)
 
@@ -2054,7 +2061,7 @@ theorem step_frameB (hCB : CtlB p n) {l : Nat} {sty : CTy}
     (qs_mono (hA.armPat _ hmst) fun vd? st1 ⟨hst1, hvd, hsome, hlen⟩ _ _ => ?_)
   subst st1
   qs_bindc; apply qs_modifyFlow; intro _ _
-  refine arm_frameB (C := C) (a := seqReset st s2.flow) (N := N) hCB (hA.binders _ _ hwa.mute)
+  refine arm_frameB (C := C) (a := seqReset st s2.flow) (N := N) hCB (hA.binders _ _ hwa.mute (hwa.prog ▸ hwa.mutFree.prog))
     (hA.names _ _) (fun _ _ => by fr_tac) hwb hwa
     (hgb.mv hca.guards) hN
     fun bi os sE hcE hwE hkE hgood => ?_
@@ -2223,7 +2230,7 @@ theorem arm_fr (hCB : CtlB p n) (hFB : FrB p n) {vd? : Option VariantDecl}
       let bi ← Check.chkBlock n body
       let os ← Check.matchArmEnd ids bi body.line
       K bi os) a P :=
-  arm_frB hCB hFB (qs_matchBinders hwa.mute) hK hwb hwa hgb hcont
+  arm_frB hCB hFB (qs_matchBinders hwa.mute (hwa.prog ▸ hwa.mutFree.prog)) hK hwb hwa hgb hcont
 
 /-- The arm loop's frame-ownership invariant from `s2`, after the scrutinee: before the first
 arm, nothing; after, the joined flow `jf` from `s2` keeps the frame node owned (decision 2482). -/
@@ -2265,7 +2272,7 @@ theorem step_frB (hCB : CtlB p n) (hFB : FrB p n) {l : Nat} {sty : CTy}
     (qs_mono (hA.armPat _ hmst) fun vd? st1 ⟨hst1, _⟩ _ _ => ?_)
   subst st1
   qs_bindc; apply qs_modifyFlow; intro _ _
-  refine arm_frB (a := seqReset st s2.flow) hCB hFB (hA.binders _ _ hwa.mute) (fun _ _ => by fr_tac) hwb hwa
+  refine arm_frB (a := seqReset st s2.flow) hCB hFB (hA.binders _ _ hwa.mute (hwa.prog ▸ hwa.mutFree.prog)) (fun _ _ => by fr_tac) hwb hwa
     (hgb.mv hca.guards) fun bi os sE hmE hfrE hfE => ?_
   have hfr2E : sE.ctx.frame = s2.ctx.frame := hfrE.trans hca.frame
   have h2E : FrLive s2 → FrLive sE := fun h => hfE (hfa h)
@@ -2427,7 +2434,7 @@ theorem arm_stk (hCB : CtlB p n) {vd? : Option VariantDecl}
       let bi ← Check.chkBlock n body
       let os ← Check.matchArmEnd ids bi body.line
       K bi os) a P :=
-  arm_stkB hCB (qs_matchBinders hwa.mute) hK hwb hab hwa hgb hq hcont
+  arm_stkB hCB (qs_matchBinders hwa.mute (hwa.prog ▸ hwa.mutFree.prog)) hK hwb hab hwa hgb hq hcont
 
 /-- The arm loop's dead-frame invariant from `s2`, after the scrutinee: after an arm, the joined
 flow `jf` from `s2` keeps the dead frame node (decision 1722). -/
@@ -2470,7 +2477,7 @@ theorem step_stkB (hCB : CtlB p n) {l : Nat} {sty : CTy}
     (qs_mono (hA.armPat _ hmst) fun vd? st1 ⟨hst1, _⟩ _ _ => ?_)
   subst st1
   qs_bindc; apply qs_modifyFlow; intro _ _
-  refine arm_stkB (a := seqReset st s2.flow) hCB (hA.binders _ _ hwa.mute) (fun _ _ => by fr_tac) hwb hab hwa
+  refine arm_stkB (a := seqReset st s2.flow) hCB (hA.binders _ _ hwa.mute (hwa.prog ▸ hwa.mutFree.prog)) (fun _ _ => by fr_tac) hwb hab hwa
     (hgb.mv hca.guards) (hq.ctl hca) fun bi os sE hmE hsE => ?_
   have h2E : StaleK s2 sE := hsa.trans hca hsE
   qs_bindc; apply qs_getFlow; intro _ _
@@ -2822,7 +2829,7 @@ theorem ctlK_match (hCE : CtlE p n) (hCB : CtlB p n) : ∀ (l : Nat) (x : Expr) 
     (qs_prog fun _ _ => ?_)
   unfold Check.chkMatch
   refine qs_bind' (fr_matchScrut _ (fr_chkExpr' n) _ _) (fun _ => by fr_tac)
-    (qs_matchScrut (fr_chkExpr' n x) (qs_mono (hCE x s (w2T hwx) hwi (hgs.sub rfl (by gpart) (by gpart)))
+    (qs_matchScrut (hwi.prog ▸ hwi.mutFree.prog) (fr_chkExpr' n x) (qs_mono (hCE x s (w2T hwx) hwi (hgs.sub rfl (by gpart) (by gpart)))
       fun ix s1 ⟨hc1, hw1, hk1, hst1⟩ => ?_))
   intro hm1 _
   dsimp only
@@ -2919,7 +2926,7 @@ theorem goodK_match (hCE : CtlE p n) (hGE : GoodE p C n) (hCB : CtlB p n) (hGB :
     (qs_prog fun _ _ => ?_)
   unfold Check.chkMatch
   refine qs_bind' (fr_matchScrut _ (fr_chkExpr' n) _ _) (fun _ => by fr_tac)
-    (qs_matchScrut (fr_chkExpr' n x) (qs_mono (qs_and (hCE x s (w2T hwx) hwi
+    (qs_matchScrut (hwi.prog ▸ hwi.mutFree.prog) (fr_chkExpr' n x) (qs_mono (qs_and (hCE x s (w2T hwx) hwi
         (hgs.sub rfl (by gpart) (by gpart)))
       (hGE x hkx s sc hwx hsynx hwi (hgs.sub rfl (by gpart) (by gpart)) hg hcs hbt))
       fun ix s1 ⟨⟨hc1, hw1, _, _⟩, hnx⟩ => ?_))
@@ -3034,7 +3041,7 @@ theorem simK_match (hE : SimE p C n) (hB : SimB p C n) (hCB : CtlB p n) (hGB : G
     (qs_prog fun _ _ => ?_)
   unfold Check.chkMatch
   refine qs_bind' (fr_matchScrut _ (fr_chkExpr' n) _ _) (fun _ => by fr_tac)
-    (qs_matchScrut (fr_chkExpr' n x) (qs_mono (qs_and (hE x hkx s Γ cm mk hwx hsynx hai.1
+    (qs_matchScrut (hi.winv.prog ▸ hi.winv.mutFree.prog) (fr_chkExpr' n x) (qs_mono (qs_and (hE x hkx s Γ cm mk hwx hsynx hai.1
       (hv.sub hfx) (hasg.sub fun y hy => by simp only [asgs, List.mem_append]; exact .inl hy)
       (hgi.sub (fun h => by simp [hasGuard, h])
         (fun h => by simp only [bfree, Bool.and_eq_true] at h; exact h.1)

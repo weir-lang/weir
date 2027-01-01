@@ -2236,9 +2236,28 @@ inductive Binding
   | cap (c : CapInfo)
   deriving Inhabited
 
+/-- How a place is reached by name from the value a local holds (`Route`, R-Loan clause 30): the
+local `of_`, the fields, payloads, boxes and borrows on the way `at_` (the last two a `*`), and the
+storage the borrows on the way lie in, `by_`. While nothing writes there, two places are apart where
+their routes part: each `&mut` in one value is alone in leading where it does. -/
+structure Route where
+  of_ : Nat
+  at_ : List String := []
+  by_ : List Nat := []
+  deriving BEq, Inhabited
+
+/-- Whether it says more than the last borrow on the way does: that lies at a field
+(`Route::tells`). -/
+def Route.tells (r : Route) : Bool :=
+  !r.by_.isEmpty && ((r.at_.zipIdx.filter (·.1 == "*")).getLast?.map (·.2)).getD 0 > 0
+
+/-- Whether a write of `written` may lead it elsewhere (`Route::is_lost`). -/
+def Route.lost (r : Route) (written : List Nat) : Bool :=
+  written.contains r.of_ || r.by_.any written.contains
+
 /-- A place as loans see it (`LoanPlace`): the storage it lies in, the part of it behind the
 `&mut`s held at the place (`Loan.behind`), its field path there, the loans it is reached
-through, and the borrows it lies below (`Loan.below`). -/
+through, the borrows it lies below (`Loan.below`), and how it is written, where that is asked. -/
 structure LoanPlace where
   base : List Nat := []
   path : List String := []
@@ -2248,6 +2267,7 @@ structure LoanPlace where
   /-- Where the borrow it was reached through may lend one of several places, the loans it holds
   that lend them (`LoanPlace::lent_by`): a use may go by any one of these alone. -/
   lentBy : List Nat := []
+  route : Option Route := none
 
 /-- An `on_abort` guard in force (weir's `GuardFrame`): an abort path that crosses it runs its
 block (`unwind`, `runGuard`) in its own lexical context (`LexMark`): the scopes, `with`s and
@@ -2500,6 +2520,12 @@ structure Flow where
   /-- The locals a join left unowned that one of its paths still owned (`Flow::maybe`), kept for a
   field drop glue stores to again and for an owner released where its scope ends. -/
   maybe : List Nat := []
+  /-- How each loan was reached from a local not written since (`Flow::routes`, `loanRoute`), and the
+  value a pattern moved into a local, from what it took apart (`noteParts`). -/
+  routes : List (Nat × Route) := []
+  /-- The place whose value the `match` being checked takes apart, which each of its arms starts
+  with (`noteScrut`). -/
+  scrut : Option Place := none
   deriving Inhabited
 
 def Flow.get (f : Flow) (i : Nat) : Bool := f.owned.getD i false
@@ -2542,9 +2568,12 @@ def Flow.storeSite (f : Flow) (holder origin : Nat) : Option Nat :=
     (f.stores.find? fun (h', o, _) => h' == h && o == origin).map (·.2.2)
 
 
-/-- A moved-from local `id` gets a new value: what borrowed the old one holds generation `g`. -/
+/-- A moved-from local `id` gets a new value: what borrowed the old one holds generation `g`, and no
+route from it is known. -/
 def renameOrigin (id g : Nat) (f : Flow) : Flow :=
-  { f with origins := f.origins.map fun os => if os.contains id then uniq (os.filter (· != id) ++ [g]) else os }
+  { f with
+    origins := f.origins.map fun os => if os.contains id then uniq (os.filter (· != id) ++ [g]) else os
+    routes := f.routes.filter (·.1 != id) }
 
 /-- `renameOrigin`, except for the holders in `keep` (`rename_but`). -/
 def renameOriginBut (id g : Nat) (keep : List Nat) (f : Flow) : Flow :=
@@ -3077,20 +3106,20 @@ def landing (p : Program) (c : Ctx) (f : Flow) (lp : LoanPlace) (ty : CTy) : Lan
 /-- What a value of type `t` holding `os` may write when the code it is handed to runs
 (`value_writes`, at atoms and places): what an `&mut` reaches, through `&mut`s only. A write
 lands on a frontier judged by the type written through (a handler instance given an `&mut` has
-type `&mut ()`, which describes nothing), and past it on `mutReach`. -/
+type `&mut ()`, which describes nothing), and past it on `mutReach`. A value holding an `&mut`
+beside a shared borrow writes nothing that only the borrow lends, but through a cell there. -/
 def valueWrites (p : Program) (c : Ctx) (f : Flow) (t : CTy) (os : List Nat) : List Nat :=
   let seen :=
-    if t == .refMut .unit then
+    let borrow := match t with
+      | .ref _ | .refMut _ => t != .refMut .unit
+      | _ => false
+    if borrow && hasMutBorrow p t then frontierBy p (some t) c f os true
+    else if t == .refMut .unit || hasMutBorrow p t then
       -- Storage only its shared loans lend (`frozen_storage`) it writes only through a cell there.
       let below := loanContents c f os
       let frozen := frozenStorage c (os.filter (!below.contains ·))
-      (frontier p c f os).filter fun x =>
+      (frontierBy p (if t == .refMut .unit then none else some t) c f os).filter fun x =>
         !frozen.contains x || (c.stoodTy x).all fun u => hasMutBorrow p (.ref u)
-    else if hasMutBorrow p t then
-      let borrow := match t with
-        | .ref _ | .refMut _ => true
-        | _ => false
-      frontierBy p (some t) c f os borrow
     else match t with
       | .ref _ => []
       | _ => (f.reach os).filter (holdsMut p c f)
@@ -3398,6 +3427,92 @@ callee's footprint names fields only (decision 3910). -/
 def pathsMeet (a b : List String) : Bool :=
   let fields (p : List String) := (knownPath p).filter (· != "*")
   ((fields a).zip (fields b)).all fun (x, y) => x == y
+
+/-- Whether two places these routes lead to share nothing (`Route::parts`, R-Loan clause 30): they
+start at one value, and one path is not on the way of the other. A box's dereference and a borrow's
+name no part, as in `pathsMeet`. -/
+def Route.parts (a b : Route) : Bool := a.of_ == b.of_ && !pathsMeet a.at_ b.at_
+
+/-- Whether loan `l` was reached from the value `r` starts at, not written since, by a route that
+parts from it (`Flow::parted`). -/
+def Flow.parted (f : Flow) (l : Nat) (r : Option Route) : Bool :=
+  match r, f.routes.lookup l with
+  | some a, some b => a.parts b
+  | _, _ => false
+
+/-- The route of the one loan local `x`, a borrow, holds, where it points nowhere else
+(`held_route`): of several, which two branches took, all have one route or none is known; and it
+holds nothing the unit received that no loan stands for, but what the route leads by. -/
+def heldRoute (c : Ctx) (f : Flow) (x : Nat) : Option Route := do
+  if f.routes.isEmpty then none
+  let held := f.orig x
+  let own := ownLoans c f held
+  let own := match directLoan c own with
+    | some l => [l]
+    | none => own
+  let r ← f.routes.lookup (← own.head?)
+  let lent (y : Nat) : Bool := (match (c.locals.getD y default).kind with
+      | .var | .variant | .generation | .loan => true
+      | _ => false) || r.by_.contains y ||
+    own.any fun l => ((c.loans.lookup l).map (·.base.contains y)).getD false
+  if own.all (fun l => f.routes.lookup l == some r) && held.all lent then some r else none
+
+/-- The route to what place `b`, which `r` leads to, leads to in turn (`route_past`): through one box
+or borrow, or (`all`, a field step's) through each up to the value holding the field. A borrow local
+holding one loan that has a route goes on from there (`heldRoute`); past any other borrow the route
+says where that borrow lies. None where no storage does. -/
+def routePast (p : Program) (c : Ctx) (f : Flow) (b : Place) (all : Bool) (r : Route) :
+    Option Route := do
+  go (← c.placeTyOf p b) true (← loanPlace p c f b) r
+where
+  borrowed (first : Bool) (lp : LoanPlace) (r : Route) : Option Route :=
+    let held := match first, b with
+      | true, .var x => (c.localOf x).bind (heldRoute c f)
+      | _, _ => none
+    match held with
+    | some h => some h
+    | none => if lp.base.isEmpty then none else
+      some { r with at_ := r.at_ ++ ["*"], by_ := uniq (r.by_ ++ lp.base) }
+  go : CTy → Bool → LoanPlace → Route → Option Route
+  | .box u, _, lp, r | .rbox _ u, _, lp, r =>
+    let r := { r with at_ := r.at_ ++ ["*"] }
+    if all then go u false { lp with path := lp.path ++ ["*"] } r else some r
+  | .ref u, first, lp, r => do
+    let r ← borrowed first lp r
+    if all then go u false (if first then borrowTarget p c f b lp
+      else targetOf p c f (uniq (lp.base.flatMap f.orig)) (some (.ref u)) lp.base lp.through) r
+    else some r
+  | .refMut u, first, lp, r => do
+    let r ← borrowed first lp r
+    if all then go u false (if first then borrowTarget p c f b lp
+      else targetOf p c f (uniq (lp.base.flatMap f.orig)) (some (.refMut u)) lp.base lp.through) r
+    else some r
+  | _, _, _, r => if all then some r else none
+
+/-- The route place `q` is written by (`route`): from the value a local holds, which a pattern may
+have moved out of another (`Flow.routes`). None from `self`, nor through a `Gen`. -/
+def routeOf (p : Program) (c : Ctx) (f : Flow) : Place → Option Route
+  | .var x => if x == "self" then none else
+    (c.localOf x).map fun id => (f.routes.lookup id).getD { of_ := id }
+  | .field b fld => do
+    let r ← routePast p c f b true (← routeOf p c f b)
+    some { r with at_ := r.at_ ++ [fld] }
+  | .deref b => do routePast p c f b false (← routeOf p c f b)
+  | .selfField _ | .gen .. => none
+
+/-- The route a borrow of place `q`, which lies at `lp`, is taken by (`place_loan`): asked where it
+may say more than `lp` does, past a field or a dereference below another, where `lp` names no one path
+of one storage, or where a route is known already. -/
+def loanRoute (p : Program) (c : Ctx) (f : Flow) (q : Place) (lp : LoanPlace) : Option Route :=
+  let deep : Place → Bool
+    | .field .. | .deref _ | .selfField _ => true
+    | _ => false
+  match q with
+  | .field b _ | .deref b =>
+    if lp.base.length != 1 || lp.path.contains ANY_STEP || !f.routes.isEmpty || deep b then
+      routeOf p c f q
+    else none
+  | _ => none
 
 /-- Whether two places, each with the borrows it lies below, are apart by their steps past one of
 those, wherever it points (`apart_below`, R-Loan clause 30): distinct fields of what one value
@@ -4355,6 +4470,14 @@ def droppedValue (t : CTy) (line : Nat) : M Unit := do
 
 /-! ## Joins -/
 
+/-- The routes known where paths `a` and `b` join (`merge`): those both say alike, and those of a loan
+one path alone took, or the other holds no more. -/
+def joinRoutes (c : Ctx) (a b : Flow) : List (Nat × Route) :=
+  let alone (o : Flow) (l : Nat) : Bool :=
+    (c.loans.lookup l).isSome && !o.origins.any (·.contains l)
+  let kept := a.routes.filter fun (l, r) => b.routes.lookup l == some r || alone b l
+  kept ++ b.routes.filter fun (l, _) => alone a l && (kept.lookup l).isNone
+
 def mergePaths (a b : Flow) (line : Nat) : M Flow := do
   if a.dead then return b
   if b.dead then return a
@@ -4376,7 +4499,7 @@ def mergePaths (a b : Flow) (line : Nat) : M Flow := do
   for id in List.range (max a.origins.size b.origins.size) do
     let j := uniq (a.orig id ++ b.orig id)
     if !j.isEmpty then out := out.setOrig id j
-  return out
+  return { out with routes := joinRoutes c a b }
 
 def mergeAborted (xs ys : List (Int × Flow)) (line : Nat) : M (List (Int × Flow)) := do
   let mut out := xs
@@ -4551,7 +4674,9 @@ crosses another: that one finds what the first left, and the nodes the first mad
 `.error (some rule)`: one names a value whose dependency is gone (`lostRule`). -/
 def unwind (blk : Expr → M Info) (t : Int) : M (Except (Option String) (Flow × List Nat)) := do
   let f ← getFlow
-  let mut state : Flow := { owned := f.owned, origins := f.origins, stores := f.stores, owners := f.owners }
+  let mut state : Flow :=
+    { owned := f.owned, origins := f.origins, stores := f.stores, owners := f.owners,
+      routes := f.routes }
   let mut ended : List Nat := []
   let c ← getCtx
   let sc ← inScope
@@ -5539,15 +5664,24 @@ def renewLoan (l line : Nat) : M Unit := do
   modifyFlow (renameOrigin l g)
 
 
+/-- A write of the storage `written` may lead elsewhere every route by it, and gives a local of it
+another value (`end_loans`' part of `Flow::routes`). -/
+def loseRoutes (written : List Nat) : M Unit :=
+  modifyFlow fun f =>
+    { f with routes := f.routes.filter fun (l, r) => !written.contains l && !r.lost written }
+
 /-- Ends at `line` every loan of a place overlapping `lp` but those in `keep` (`end_loans`,
 `ended_by`); one nothing holds ends nothing anyone can see. The write lands on `lp`'s storage but
 what only the shared loans it is reached through lend (`frozenStorage`). The `&mut`s it goes
 through (`excl_through`) are the exclusive loans it is reached through and those from outside this
 code, which no loan here stands for: held in a parameter's referent, they stand for the referent
-nodes the write lands on (`**x = v`, `x: &mut &mut Int`; decision 6724). -/
+nodes the write lands on (`**x = v`, `x: &mut &mut Int`; decision 6724). A loan reached by a route that
+parts from `lp`'s is apart from it wherever the two lead (R-Loan clause 30), and a route by what is
+written is known no more. -/
 def endLoans (lp : LoanPlace) (keep : List Nat) (line : Nat) : M Unit := do
   let c ← getCtx
   let f0 ← getFlow
+  loseRoutes lp.base
   let frozen := frozenStorage c lp.through
   let lp := { lp with base := lp.base.filter (!frozen.contains ·) }
   let exclThrough := goneThrough c lp.through ++
@@ -5558,8 +5692,8 @@ def endLoans (lp : LoanPlace) (keep : List Nat) (line : Nat) : M Unit := do
     (loanContents c f0 (loan.base.filter fun b => (c.locals.getD b default).kind != .frame)).any
       exclThrough.contains
   for (l, loan) in c.loans do
-    if keep.contains l ||
-        !(placesMeet c loan lp || (!loan.excl && freezes loan)) then continue
+    if keep.contains l || !(!f0.parted l lp.route && placesMeet c loan lp ||
+        (!loan.excl && freezes loan)) then continue
     if !(← getFlow).origins.any (·.contains l) then continue
     renewLoan l line
 
@@ -5616,9 +5750,10 @@ no loan. -/
 def sharedEndsExclusive (lp : LoanPlace) (l line : Nat) : M Unit := do
   let c ← getCtx
   if unfrozenState c lp then return
+  let f0 ← getFlow
   let keep := reachedThrough c lp l ++ c.twoPhase
   for (x, ln) in c.loans do
-    if keep.contains x || !ln.excl ||
+    if keep.contains x || !ln.excl || f0.parted x lp.route ||
         !placesMeet c ln lp then continue
     if !(← getFlow).origins.any (·.contains x) then continue
     renewLoan x line
@@ -5626,10 +5761,11 @@ def sharedEndsExclusive (lp : LoanPlace) (l line : Nat) : M Unit := do
 /-- R-Loan clause 14 (`moved_ends_reborrows`, decision 7181) [from Rust NLL, RFC 2094]: a value
 holding `os` is used at `line` other than by a read or a reborrow through it (copied or moved out
 of its place into a block, a struct, a `let`, a non-footed operand): every loan taken through an
-exclusive loan it holds ends but those the value holds itself. Through the exclusive loans other
+exclusive loan it holds ends but those the value holds itself, and those taken by another route from
+the value it was read out of (`route`, R-Loan clause 30). Through the exclusive loans other
 of them refine (a `match &mut s`'s, below a payload binder's) only reborrows of an overlapping
 path end. -/
-def movedEndsReborrows (os : List Nat) (line : Nat) : M Unit := do
+def movedEndsReborrows (os : List Nat) (route : Option Route) (line : Nat) : M Unit := do
   let c ← getCtx
   if c.loans.isEmpty then return
   let f ← getFlow
@@ -5641,7 +5777,7 @@ def movedEndsReborrows (os : List Nat) (line : Nat) : M Unit := do
     let d := (c.loans.lookup l).getD default
     { base := d.base, behind := d.behind, path := d.path, through := d.via, below := d.below }
   for (x, ln) in c.loans do
-    if reach.contains x then continue
+    if reach.contains x || f.parted x route then continue
     if !(← getFlow).origins.any (·.contains x) then continue
     if ln.via.any (fun v => excl.contains v && !above.contains v) ||
         (ln.via.any above.contains && direct.any (placesMeet c ln ·)) then
@@ -5666,20 +5802,24 @@ def receivedEndsReborrows (p : Program) (t : CTy) (os : List Nat) (line : Nat) :
   if base.isEmpty then return
   endLoans { base := base } (own ++ c.twoPhase) line
 
-/-- R-Loan clause 14 at a place read as a value (`value_use_ends_reborrows`): a value of type `t`
+/-- R-Loan clause 14 at a place `q` read as a value (`value_use_ends_reborrows`): a value of type `t`
 holding `os` that holds an `&mut` without being one ends the reborrows made through it
 (`movedEndsReborrows`, `receivedEndsReborrows`); a copy of an `&mut` is a reborrow through it
 instead (`copyReborrow`). A
 call operand the callee's footprint judges is not one (the caller takes `footed`). A program
 without `&mut` has no value holding one (`useEndsReborrows_free`). -/
-def useEndsReborrows (p : Program) (t : CTy) (os : List Nat) (line : Nat) : M Unit := do
+def useEndsReborrows (p : Program) (t : CTy) (q : Option Place) (os : List Nat) (line : Nat) :
+    M Unit := do
   if !usesMut p || !hasMutBorrow p t then return
   if let .refMut _ := t then return
-  movedEndsReborrows os line
+  let f ← getFlow
+  let c ← getCtx
+  let route := if f.routes.isEmpty then none else q.bind (routeOf p c f)
+  movedEndsReborrows os route line
   receivedEndsReborrows p t os line
 
-theorem useEndsReborrows_free {p : Program} (h : usesMut p = false) (t os line) :
-    useEndsReborrows p t os line = pure () := by
+theorem useEndsReborrows_free {p : Program} (h : usesMut p = false) (t q os line) :
+    useEndsReborrows p t q os line = pure () := by
   simp [useEndsReborrows, h]
 
 /-- The loans the operands `oss` hold (`handed_loans`). -/
@@ -5702,9 +5842,11 @@ them lends (a field path kept), and of `written`, what it may write (`valueWrite
 no such loan lends. Every loan of those places ends but those exclusive loans and `keep`. -/
 def writerEndsLoansAs (excl written keep : List Nat) (line : Nat) : M Unit := do
   let c ← getCtx
+  let f ← getFlow
   let keep := uniq (keep ++ excl)
   let lents : List LoanPlace := excl.filterMap fun l => (c.loans.lookup l).map fun ln =>
-    { base := ln.base, behind := ln.behind, path := ln.path, through := keep, below := ln.below }
+    { base := ln.base, behind := ln.behind, path := ln.path, through := keep, below := ln.below,
+      route := f.routes.lookup l }
   let lent := lents.flatMap (·.base)
   let rest := uniq (written.filter fun x =>
     !lent.contains x && (c.locals.getD x default).kind != .loan)
@@ -5764,6 +5906,35 @@ def heldMutStep (lp : LoanPlace) (keep : List Nat) (l : Nat) (excl : Bool) (line
     if unfrozenState c lp then return
     heldMutEndsLoans lp (reachedThrough c lp l ++ c.twoPhase) true line
 
+/-- Loan `l` of place `lp`, just taken, is known by the route it was taken by, where that says more
+than the place does (`place_loan`, R-Loan clause 30): the place is none one path of one storage names,
+or the last borrow on the way lies at a field. The fragment has no loop, so nothing holds the loan
+yet. A program without `&mut` writes nothing past a borrow, so no route is asked for
+(`noteRoute_free`). -/
+def noteRoute (p : Program) (l : Nat) (lp : LoanPlace) : M Unit := do
+  if !usesMut p then return
+  if let some r := lp.route then
+    let vague := lp.base.length != 1 || lp.path.contains ANY_STEP
+    if vague && !r.by_.isEmpty || r.tells then
+      modifyFlow fun f => { f with routes := f.routes ++ [(l, r)] }
+
+theorem noteRoute_free {p : Program} (h : usesMut p = false) (l lp) :
+    noteRoute p l lp = pure () := by
+  simp [noteRoute, h]
+
+/-- The result's loan `l`, taken below what one argument lends (`srcs`, no state), lies somewhere below
+where that argument's route leads (`result_loan`). -/
+def noteResultRoute (p : Program) (l : Nat) (srcs : List Nat) (state : Option Nat) : M Unit := do
+  if !usesMut p then return
+  if let ([s], none) := (srcs, state) then
+    if let some r := (← getFlow).routes.lookup s then
+      modifyFlow fun f =>
+        { f with routes := f.routes ++ [(l, { r with at_ := r.at_ ++ [ANY_STEP] })] }
+
+theorem noteResultRoute_free {p : Program} (h : usesMut p = false) (l srcs state) :
+    noteResultRoute p l srcs state = pure () := by
+  simp [noteResultRoute, h]
+
 /-- Borrow expression `&q` or `&mut q` (`excl`, also `match &mut q`) takes its loan of `q` at
 `line` (`take_loan`'s `place_loan`): returns the node the borrow's value holds. An exclusive one was
 taken through exclusive loans alone (R-Loan clause 28): what one holder holds beside the `&mut` it
@@ -5783,7 +5954,9 @@ def takeLoan (q : Place) (excl : Bool) (line : Nat) (reserved : Bool := false)
   let p ← prog
   let f ← getFlow
   let some lp := loanPlace p c f q | return none
+  let lp := { lp with route := loanRoute p c f q lp }
   let l ← newLocal ⟨"loan", .loan, .unit, c.level, line⟩ false []
+  noteRoute p l lp
   -- A shared loan freezes what the `&mut`s at its place point to (R-Loan clause 14), its
   -- `behind`, kept apart from the place (clause 21, decision 15420).
   let held := if behind && !excl then
@@ -5986,6 +6159,7 @@ def resultLoan (t : CTy) (os : List Nat) (line : Nat) : M (List Nat) := do
   let ln := resultLoanOf p c f excl srcs state
   let l ← newLocal ⟨"loan", .loan, .unit, c.level, line⟩ false []
   modifyCtx fun c => { c with loans := c.loans ++ [(l, ln)] }
+  noteResultRoute p l srcs state
   return uniq (os ++ [l])
 
 /-- Where the storage a unit receives lives (`Home`): the caller's (a function parameter's, whose
@@ -6101,7 +6275,8 @@ def writeEndsLoans (q : Place) (line : Nat) : M Unit := do
   let p ← prog
   let f ← getFlow
   if let some lp := loanPlace p c f q then
-    endLoans lp (goneThrough c lp.through) line
+    let route := if f.routes.isEmpty then none else routeOf p c f q
+    endLoans { lp with route } (goneThrough c lp.through) line
 
 /-- Moving a field out of `self`: only `finally` owns `self` (a clause's state outlives it). The
 move ends the loans of the field's place as a write does (`move_ends_loans`, R-Loan clauses 6, 15,
@@ -6278,7 +6453,10 @@ def noteMutRead (p : Program) (a : Expr) (i : Info) : M Info := do
   if !footed then
     if let .refMut _ := i.ty then noteHanded a i.ty os .all
     -- A value holding an `&mut` used other than as a footed operand ends its reborrows.
-    useEndsReborrows p i.ty os a.line
+    let q := match a with
+      | .read _ q => some q
+      | _ => none
+    useEndsReborrows p i.ty q os a.line
   match a with
   | .read l q => copyReborrow p q footed { i with origins := os } l
   | _ => return { i with origins := os }
@@ -6495,7 +6673,7 @@ def operandTarget (a : Expr) (t : CTy) (os : List Nat) : M (Option LoanPlace) :=
       if ln.excl && !ln.base.isEmpty then
         some { base := ln.base, behind := ln.behind, path := ln.path,
                through := uniq (ln.via ++ [own]), below := ln.below,
-               lentBy := lending p c ln (some t) }
+               lentBy := lending p c ln (some t), route := f.routes.lookup own }
       else none
     | none => none
   let reserved : Option LoanPlace := match a with
@@ -6654,7 +6832,7 @@ def handedPlace (c : Ctx) (f : Flow) (t : CTy) (os : List Nat) : Option LoanPlac
     if c.loans.isEmpty then none else
     (directLoan c (ownLoans c f os)).bind fun l => (c.loans.lookup l).map fun ln =>
       { base := ln.base, path := ln.path, through := go (c.loans.length + 1) ln.via [],
-        behind := ln.behind, below := ln.below }
+        behind := ln.behind, below := ln.below, route := f.routes.lookup l }
   | _ => none
 where
   go : Nat → List Nat → List Nat → List Nat
@@ -6668,7 +6846,10 @@ where
 paths are apart (`places_apart`): the storage both lie in, its variant nodes, and the loans both
 are taken through. -/
 def placesApart (c : Ctx) (f : Flow) (a b : LoanPlace) : List Nat :=
-  if pathsMeet a.path b.path && !apartBelow a.below a.path b.below b.path then [] else
+  let parted := match a.route, b.route with
+    | some x, some y => x.parts y
+    | _, _ => false
+  if pathsMeet a.path b.path && !apartBelow a.below a.path b.below b.path && !parted then [] else
   let behind := loanContents c f (uniq (a.base ++ b.base))
   let storage := (a.base.filter b.base.contains).filter fun x =>
     (c.locals.getD x default).kind != .frame && !behind.contains x
@@ -7459,7 +7640,8 @@ def keptOperands (p : Program) (args : List Expr) (tys : List CTy) (oss : List (
   for l in uniq own do
     let some ln := (← getCtx).loans.lookup l | continue
     let lp : LoanPlace :=
-      { base := ln.base, behind := ln.behind, path := ln.path, through := ln.via, below := ln.below }
+      { base := ln.base, behind := ln.behind, path := ln.path, through := ln.via, below := ln.below,
+        route := (← getFlow).routes.lookup l }
     if lendsShared p t then sharedEndsExclusive lp l line
     else endLoans lp (uniq (goneThrough c lp.through ++ held)) line
 
@@ -10020,6 +10202,36 @@ def chkFieldLit (chk : Expr → M Info) (l : Nat) (s : String) (fs : List (Strin
   let ty := if homedStruct p s then .hstruct s (home.getD amb) else .struct s
   return { ty, eff, origins := uniq os, owner }
 
+/-- The place whose value a `match` on `x` takes apart, for its arms (`noteParts`). A program without
+`&mut` asks none (`noteScrut_free`). -/
+def noteScrut (p : Program) (x : Expr) : M Unit := do
+  if !usesMut p then return
+  modifyFlow fun f => { f with scrut := match x with
+    | .read _ q => some q
+    | _ => none }
+
+theorem noteScrut_free {p : Program} (h : usesMut p = false) (x) : noteScrut p x = pure () := by
+  simp [noteScrut, h]
+
+/-- Each value a pattern moved out into a binder of `ids` (each with its payload's index) is what lay
+at its payload (`check_match`, R-Loan clause 30): of the place the `match` takes apart
+(`Flow.scrut`), or, of a value no name has, of one that stands under the first of them. Asked where
+one holds an `&mut`. -/
+def noteParts (p : Program) (vd? : Option VariantDecl) (ids : List (Nat × Nat)) : M Unit := do
+  if !usesMut p then return
+  let c ← getCtx
+  let some vd := vd? | return
+  let some (first, _) := ids.head? | return
+  if !ids.any fun (id, _) => hasMutBorrow p (c.locals.getD id default).ty then return
+  let f ← getFlow
+  let whole := (f.scrut.bind (routeOf p c f)).getD { of_ := first }
+  let parts := ids.map fun (id, i) => (id, { whole with at_ := whole.at_ ++ [s!"{vd.name}.{i}"] })
+  modifyFlow fun f => { f with routes := f.routes ++ parts }
+
+theorem noteParts_free {p : Program} (h : usesMut p = false) (vd? ids) :
+    noteParts p vd? ids = pure () := by
+  simp [noteParts, h]
+
 /-- The scrutinee of a `match` (`check_match`), checked by `chk` when it is a value: its type,
 effect, origins and owner, and whether a borrowed place is reached through a non-unique path.
 A payload borrow depends on the variant of the storage it points into (R-ShapeStable). -/
@@ -10041,6 +10253,7 @@ def matchScrut (chk : Expr → M Info) (borrow : Option Bool) (x : Expr) :
   | b, _ => do
     if b.isSome then err "W-Type" x.line
     let si ← chk x
+    noteScrut (← prog) x
     pure (si.ty, si.eff, si.origins, si.owner, false)
 
 /-- The scrutinee's enum (W-Type when it is none), and W-Match: no variant twice, every variant
@@ -10120,6 +10333,9 @@ def matchBinders (borrow : Option Bool) (vd? : Option VariantDecl) (sOs : List N
       modifyFlow fun f => ((f.recordStores id bos bl true).setOrig id bos).setOwner id sOwner
       ids := ids ++ [id]
     j := j + 1
+  if borrow.isNone then
+    let at_ := (binders.zipIdx.filter (·.1.1 != "_")).map (·.2)
+    noteParts p vd? (ids.zip at_)
   return ids
 
 /-- The arm's scope ends with its binders `ids` (`leave_block`): neither its value `bi` nor a
@@ -10397,7 +10613,7 @@ def chkKind : Nat → Expr → M Info
       if !footed then
         if let .refMut _ := i.ty then noteHanded (.read l (.var x)) i.ty i.origins .all
         -- A value holding an `&mut` used other than as a footed operand ends its reborrows.
-        useEndsReborrows p i.ty i.origins l
+        useEndsReborrows p i.ty (some (.var x)) i.origins l
       -- The copy of an `&mut` it holds is a reborrow through it.
       copyReborrow p (.var x) footed i l
     | .read l (.selfField f) =>

@@ -107,7 +107,9 @@ theorem qs_matchBindersMR {vd? : Option VariantDecl} {sOs : List Nat} {o : Check
         UnitF2 (MJ vd? sOs) ds (mbIdx 0 done))
       (fun _ _ => by fr_tac) ?_ binders [] rfl ([], [], 0) _
       ⟨[], rfl, rfl, rfl, rfl, List.nodup_nil, rfl, .nil⟩)
-      fun r st ⟨ds, h1, h2, h3, h4, h5, _, h7⟩ _ _ => qs_pure ⟨ds, h1, h2, h3 ▸ h4, h3 ▸ h5, h7⟩)
+      fun r st ⟨ds, h1, h2, h3, h4, h5, _, h7⟩ _ _ => by
+        simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
+        exact qs_pure ⟨ds, h1, h2, h3 ▸ h4, h3 ▸ h5, h7⟩)
   intro done a rest r st _ ⟨ds, hst, hids, hnm, hnames, hnd, hj, hrel⟩
   obtain ⟨ids, names, j⟩ := r
   obtain ⟨b, bl⟩ := a

@@ -8119,7 +8119,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-loop-origin-backedge** ❌ R-Escape
 
-**R-loop-reborrow-own-loan** ❌ R-Loan, R-Escape: `s = &mut *q` in a loop takes its loan through the previous iteration's, the same loan node; the write `*q` still ends `w`'s loan `&y` whether the loop settles in two passes, three, or from a warm start
+**R-loop-reborrow-own-loan** ❌ R-Loan: `s = &mut *q` in a loop takes its loan through the previous iteration's, the same loan node; the write `*q` still ends `w`'s loan `&y` whether the loop settles in two passes, three, or from a warm start
 
 **R-loop-reinit-abort** ❌ W-ExplicitDrop
 
@@ -13104,6 +13104,12 @@ Borrows handed together whose place paths are apart meet only through what they 
 **A-loan-result-two-fields** ✅ R-Loan clause 30: `two(&mut r.v, &mut r.w)`, `r` a call's `&mut` result: two fields of what one borrow points to
 
 **R-loan-store-over-ended-elsewhere** ❌ R-Loan clause 28: `r` may point at `h` or `k`, so a store through it replaces neither's borrow for certain: `h.m` may still be the borrow of `h.n` the write ended
+
+**A-loan-two-muts-of-one-value** ✅ R-Loan clause 30: the two `&mut`s of one value are used in turn: read by field, behind an `&mut`, handed on together, moved out, joined from two branches and bound by a pattern (value 31)
+
+**R-loan-two-muts-of-one-value-that-may-be-one** ❌ R-Loan: one field twice; the other field once the first `&mut` was put there; a value of its own given to the name between; a branch that went by the other field (R-Loan clause 30)
+
+**A-loan-value-by-value-beside-a-shared-loan** ✅ R-Loan: a value made from the `&mut` of `s` is handed on by value: what only the shared borrow `s` holds beside it lends is not written, so that borrow lives on (value 9)
 
 #### S.4 Two-way exclusivity (R-Loan clause 14; decisions 7180-7196, 7200)
 
