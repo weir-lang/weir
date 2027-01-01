@@ -2083,7 +2083,9 @@ impl<'p> Checker<'p> {
         if lacks.is_empty() {
             return;
         }
-        let why = iface_why(&iface.why, |s| lacked.iter().any(|&l| s.covers(l)));
+        // What is asked of the answer is one thing, which each of its causes says a part of.
+        let asks = |s: IfaceStep, l: IfaceStep| s.covers(l) || s.is_answer() && l.is_answer();
+        let why = iface_why(&iface.why, |s| lacked.iter().any(|&l| asks(s, l)));
         notes.splice(0..0, iface_notes(&why, handler));
         let d = self.err_blamed(
             Rule::Bound,

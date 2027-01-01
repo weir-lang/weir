@@ -4327,7 +4327,7 @@ impl<'p> Checker<'p> {
 
     /// What a call's answer of type `ret` depends on of the shapes of the storage `own` and of what
     /// that reaches through its borrows (R-ShapeStable clause 7): those it can borrow into (clause
-    /// 10), each of the storage it lies in.
+    /// 10), each of the storage it lies in. A clause's frame is not among them.
     fn shape_lent(
         &mut self,
         ctx: &mut Ctx,
@@ -4337,7 +4337,8 @@ impl<'p> Checker<'p> {
     ) -> BTreeSet<usize> {
         let mut there = ctx.storage_reach(flow, own);
         there.retain(|&s| {
-            (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
+            ctx.locals[s].kind != LocalKind::Frame
+                && (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
         });
         self.shape_of(ctx, there, false)
     }
