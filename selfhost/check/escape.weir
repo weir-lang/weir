@@ -884,10 +884,22 @@ fn unlocked(cx: &Cx, s: &Nodes, l: LocalId) -> Buf<(Rule, Left)> with Alloc, Pan
                 let rule = if cx.local_of(h).depth == 0 { Rule::Store } else { Rule::Escape };
                 out.push((rule, x))
             },
+            // What is stored past a handle its region's owner has. One that no local here owns is told of at the
+            // store (R-Store clause 3).
+            Region(r) => if s.over(r).is_none() && let Some(h) = has_by_now(cx, s, r) && h.0 < l.0 {
+                out.push((Rule::Escape, Left { by: Node::Local(h), ..x }))
+            },
             _ => (),
         }
     };
     out
+}
+
+// The local that owns region `r`, or has its owner by now.
+fn has_by_now(cx: &Cx, s: &Nodes, r: Region) -> Option<LocalId> with Panic {
+    let l = owner_of(cx, r)?;
+    if !s.is_gone(l) { return Some(l) };
+    if let Some(Node::Local(m)) = s.carrier(r) && !s.is_gone(m) { Some(m) } else { None }
 }
 
 // Judges what a function whose value is `v` lends its caller of the storage that a handle it was given
@@ -1166,10 +1178,10 @@ fn gained(cx: &mut Cx, s: &Nodes, at: usize, told: &Buf<Region>) with Checking {
     let (inner, handed) = (cx.here.trace.in_body(at), cx.here.trace.in_code(at));
     for g in &gaining(cx, s, act, line) {
         let beyond = g.to is Node::Own | Node::Fields | Node::Answer;
-        // What it puts in the state is at fault as it is written, but for what a `resume` answered,
-        // which is its closure's (W-ClosureBorrow).
+        // What it puts in the state, or past the fields of a value that glue ends, is at fault as it is
+        // written, but for what a `resume` answered, which is its closure's (W-ClosureBorrow).
         let field = g.to is Node::Own | Node::Fields
-            && cx.here.self_ is Self_::State(_, _)
+            && cx.here.self_ is Self_::State(_, _) | Self_::Dropped(_)
             && !s.reached(cx, &g.of, ERROR).iter().any(|o| o.node is Node::Answer);
         if beyond && !(inner && field) && (inner || handed && !g.own) { continue };
         if let (Tasks(i), true) = (g.to, inner) && is_installed(cx, i) {

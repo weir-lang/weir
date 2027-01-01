@@ -193,6 +193,9 @@ pub struct Web {
     held: ListInterner<List<Held>, Held>,
     ends: Interner<EndId, End>,
     pub loans: BitSet<Dep>,
+    // The storage that each loan of some elements lies in: who has the loan has no other sign of it, so
+    // whatever asks what that leads to comes there by the loan.
+    parts: IdMap<Dep, List<Held>>,
 }
 
 impl Web {
@@ -206,6 +209,18 @@ impl Web {
             held: ListInterner::new(),
             ends,
             loans: BitSet::new(),
+            parts: IdMap::new(),
+        }
+    }
+
+    // Loan `d` is of some elements of the storage `of`, or of none.
+    pub fn lies_in(&mut self, d: Dep, of: &BitSet<Dep>) with Alloc, Panic {
+        let hs: Buf<Held> = Buf::new();
+        for x in of { hs.push(Held { of: x, end: LIVE }) };
+        if hs.is_empty() {
+            self.parts.remove(d);
+        } else {
+            self.parts.insert(d, self.held.id(&hs));
         }
     }
 
@@ -413,12 +428,31 @@ impl Web {
         let left: Buf<Dep> = Buf::new();
         for d in from { left.push(d) };
         while let Some(d) = left.pop() {
+            for h in self.of(p, d) { if h.end == LIVE && out.insert(h.of) { left.push(h.of) } };
+            for h in self.around(d) { if out.insert(h.of) { left.push(h.of) } }
+        };
+        out
+    }
+
+    // The same, but no further than a loan of some elements: what two values are apart by that have some of
+    // one storage each (R-Disjoint clause 1). For whoever asks if two meet, and for no other.
+    pub fn reach_apart(&self, p: &Path, from: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        let out = from.clone();
+        let left: Buf<Dep> = Buf::new();
+        for d in from { left.push(d) };
+        while let Some(d) = left.pop() {
             for h in self.of(p, d) { if h.end == LIVE && out.insert(h.of) { left.push(h.of) } }
         };
         out
     }
 
-    // All that a value holding `from` comes to, what ended included.
+    // The storage that `d` lies in, where it is a loan of some elements.
+    pub fn around(&self, d: Dep) -> &{self} [Held] with Panic {
+        self.held.at(self.parts.get(d).copied() ?? EMPTY)
+    }
+
+    // All that a value holding `from` comes to, what ended included; where that is some elements, what the
+    // storage they lie in holds, and not that storage, which the value has none of whole.
     pub fn whole(&self, p: &Path, from: &[Held]) -> Buf<Held> with Alloc, Panic {
         let out = Buf::from_slice(from);
         let i = 0usize;
@@ -426,6 +460,26 @@ impl Web {
             let h = out[i];
             i += 1;
             if h.end != LIVE { continue };
+            if self.parts.contains_key(h.of) {
+                for s in self.around(h.of) {
+                    for &k in self.of(p, s.of) { if !out.contains(&k) { out.push(k) } }
+                };
+                continue
+            };
+            for &k in self.of(p, h.of) { if !out.contains(&k) { out.push(k) } }
+        };
+        out
+    }
+
+    // The same, but no further than a loan of some elements: what it holds itself, by which two that have
+    // some of one storage are apart (R-Disjoint).
+    pub fn whole_apart(&self, p: &Path, from: &[Held]) -> Buf<Held> with Alloc, Panic {
+        let out = Buf::from_slice(from);
+        let i = 0usize;
+        while i < out.len() {
+            let h = out[i];
+            i += 1;
+            if h.end != LIVE || self.parts.contains_key(h.of) { continue };
             for &k in self.of(p, h.of) { if !out.contains(&k) { out.push(k) } }
         };
         out
