@@ -12491,7 +12491,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-op-clause-puts-its-fields** ❌ R-Loan: what a clause may put through an `&mut` its op is handed is what its handler's fields borrow, whether or not it does
 
-**R-loan-param-mut-buf-elem-write** ❌ R-Loan: R-loan-param-mut-elem-write over a `Buf`, the element lent by `Buf::get_mut_checked` (hole 9090)
+**R-loan-param-mut-buf-elem-write** ❌ R-Loan: R-loan-param-mut-elem-write over a `Buf`, the element lent by `Buf::index_mut_checked` (hole 9090)
 
 **A-loan-param-mut-elem-borrow-after** ✅ value 22: R-loan-param-mut-elem-write's neighbour, `v = &r` taken after the write through the element range
 
@@ -12519,7 +12519,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-param-mut-elem-write-replace** ❌ R-Loan: R-loan-param-mut-elem-write with the write made by `replace(e, 22)` (hole 9090)
 
-**R-loan-param-mut-elem-write-subrange** ❌ R-Loan: R-loan-param-mut-elem-write with the element lent from a range of the view, `get_mut_checked(range_mut(h, 0, 1), 0)` (hole 9090)
+**R-loan-param-mut-elem-write-subrange** ❌ R-Loan: R-loan-param-mut-elem-write with the element lent from a range of the view, `index_mut_checked(range_mut(h, 0, 1), 0)` (hole 9090)
 
 **A-loan-param-mut-mut-read-before** ✅ value 0: R-loan-param-mut-mut-reborrow-write's neighbour, `**v` read before the write through `**x`
 
@@ -13551,7 +13551,7 @@ A shared borrow into an `Rc` or `Arc` payload lends, shared, the place holding t
 
 **A-noalias-param-range-elem-callee** ✅ value 22: an element of a subview `range_mut` makes of a marked `&mut` array's view is written by a callee, and the array is then read through the parameter (decision 9130)
 
-**A-noalias-param-slice-elem-then-replace-at** ✅ value 22: a marked `&mut` slice's element is written through the `&mut` `get_mut_checked` makes, then replaced by `replace_at_checked`, whose `ptr_write` goes through a raw pointer (decision 9130)
+**A-noalias-param-slice-elem-then-replace-at** ✅ value 22: a marked `&mut` slice's element is written through the `&mut` `index_mut_checked` makes, then replaced by `replace_at_checked`, whose `ptr_write` goes through a raw pointer (decision 9130)
 
 **R-noalias-raw-byte-view** ❌ R-Loan: an `&mut Slice` of `Buf` bytes 1 to 3 handed beside a closure writing byte 2 through another view (decision 7973)
 
@@ -16157,7 +16157,7 @@ A `const`'s initialiser is checked as a body under the compile-time root (`Alloc
 
 **A-const-in-const** ✅ W-Const: one `const`'s initialiser reads another
 
-**A-const-mark-std** ✅ R-Comptime: a `const` runs a function of another package that its interface declares `const fn`, std's `is_ascii_alphanumeric` and `is_ascii_digit` here, directly and through the file's own functions; within the file's package nothing needs the mark (R-Comptime clause 8, decision 92)
+**A-const-mark-std** ✅ R-Comptime: a `const` runs a function of another package that its interface declares `const fn`, std's `Ipv4Addr::from_bits`, `is_loopback` and `is_private` here, directly and through the file's own functions; within the file's package nothing needs the mark (R-Comptime clause 8, decision 92)
 
 **R-const-mark-std-unmarked** ❌ R-Comptime
 

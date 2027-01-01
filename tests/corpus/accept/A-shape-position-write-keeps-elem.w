@@ -1,7 +1,7 @@
 // corpus.md §5.T A-shape-position-write-keeps-elem ✅ R-ShapeStable clause 11: a function writing the `Option` position of a holder whose `&List` field it borrowed an element through keeps the element borrow
 // `it.at = n.next` writes an `Option<usize>` place: `n: &Node` can borrow into none of its shapes, so the write keeps `n`'s dependence on the shapes of `*it`'s storage and of what it borrows (decision 9980).
 //~ OUTCOME value 12
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Node: forget { val: Int, next: Option<usize> }
 struct List: destruct { nodes: Buf<Node> }
 struct Iter: forget { list: &List, at: Option<usize> }

@@ -1,7 +1,7 @@
 // corpus.md §5.W.6 A-disjoint-facts-ne-at-cap ✅ R-Disjoint: sixteen disequalities `x − y ≠ c`, the cap, are all kept, the last keeping elements `x` and `y + 15` apart
 // A term keeps up to sixteen disequalities with other terms (R-OverflowFact clause 3); only a seventeenth drops one. Run, `noalias` sees two distinct elements.
 //~ OUTCOME value 9
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut_checked as buf_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut_checked as buf_mut};
 fn both(x: &mut Int, y: &mut Int) -> Unit { *x = *x +% *y; *y = 2 }
 fn pair[p: Panic](v: &mut Buf<Int>, x: usize, y: usize) -> Unit {
     if x == add[p](y, 0usize) { return () } else { () };

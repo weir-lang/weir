@@ -8,19 +8,25 @@
 //! `db.weir`, `server.weir` is the network and `aof.weir` the append-only file.
 //!
 //! Left out: databases other than 0, streams, blocking pops, scripts, replication, access control
-//! and the third version of the protocol. There is no way to hear a signal, so `SHUTDOWN` is the
-//! clean stop. Under `--fsync always` a change that a client was told of is kept, whether the server
-//! is killed or the machine stops. Under `every-second` it is kept when the server is killed, and
-//! when the machine stops about a second later or more; but a disk that refuses it in that second
-//! may drop it, and it is then lost if the server is killed before it has written it again.
+//! and the third version of the protocol.
+//!
+//! `SHUTDOWN`, a Ctrl-C and a `kill` stop it alike: it takes no more clients or commands, answers
+//! those it has begun, which a client that does not read may hold up for `--patience`, and has the
+//! file on disk before it ends.
+//!
+//! Under `--fsync always` a change that a client was told of is kept, whether the server is killed or
+//! the machine stops. Under `every-second` it is kept when the server is killed, and when the machine
+//! stops about a second later or more; but a disk that refuses it in that second may drop it, and it
+//! is then lost if the server is killed before it has written it again.
 use std::buf::{Buf};
 use std::cli::{Args, DeriveArgs, Opt, Options, from_env, misuse, opt};
 use std::error::{ErrorKind};
-use std::fs::{Blocking, Dir, named};
+use std::fs::{Blocking, Dir, Fs, named};
 use std::ip::{IpAddr, SocketAddr};
 use std::log::{Info, ToStderr};
 use std::net::{Evented};
-use std::rand::{OsRandom, next_u64};
+use std::rand::{OsRandom, Random};
+use std::signal::{signals};
 use std::string::{eprintln};
 use std::time::{Duration, SystemClock};
 use resp::{Limits};
@@ -59,8 +65,7 @@ impl Options for Config {
     }
 }
 
-fn folder(path: &[u8]) -> Result<Dir, ErrorKind> with Sys {
-    with Blocking;
+fn folder(path: &[u8]) -> Result<Dir, ErrorKind> with Fs, Sys {
     let (at, name) = named(path)?;
     match at.mkdir(name) {
         Ok(_) | Err(AlreadyExists) => at.open_dir(name),
@@ -72,7 +77,7 @@ fn main() -> ExitCode with Alloc, Env, Exit, Lock, Panic, Reactor, Stderr, Stdou
     let c: Config = from_env("redis", "a server that speaks the Redis protocol");
     let ip = IpAddr::parse(&c.bind) ?? misuse(&c, "redis", "--bind needs an IP address");
     let addr = SocketAddr::new(ip, c.port);
-    let seed = with OsRandom([0; 256], 0) { next_u64() };
+    let seed = with OsRandom([0; 256], 0) { Random.next() };
     let settings = Settings {
         limits: Limits { command: c.max_command },
         clients: c.max_clients,
@@ -82,6 +87,7 @@ fn main() -> ExitCode with Alloc, Env, Exit, Lock, Panic, Reactor, Stderr, Stdou
         sync: c.fsync,
         seed,
     };
+    with Blocking;
     // The directory is made where it is not there yet.
     let dir = match c.dir.as_ref().map(|d| folder(d)) {
         Some(Err(e)) => {
@@ -91,9 +97,18 @@ fn main() -> ExitCode with Alloc, Env, Exit, Lock, Panic, Reactor, Stderr, Stdou
         Some(Ok(d)) => Some(d),
         None => None,
     };
+    let asked = match signals(&[Interrupt, Terminate]) {
+        Ok(asked) => asked,
+        Err(e) => {
+            eprintln(f"redis: signals: {e}");
+            return ExitCode::FAILURE
+        },
+    };
     with ToStderr(Info);
     with SystemClock;
-    let ended = with Evented(slots(), c.threads, atomic(false)) { run(addr, dir, settings) };
+    let ended = with Evented(slots(), c.threads, atomic(false)) {
+        run(addr, dir, settings, &asked)
+    };
     match ended {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {

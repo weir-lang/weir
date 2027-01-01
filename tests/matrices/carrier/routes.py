@@ -494,7 +494,7 @@ WRAP_TYPES = {
     "Wf<": "struct Wf<T>: destruct { c: T }",
     "We<": "enum We<T>: destruct { A(T), B }",
 }
-WRAP_USE = "use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut_checked as buf_mut_checked};\n"
+WRAP_USE = "use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_mut_checked as buf_mut_checked};\n"
 
 
 def wrap_ty(w, inner):

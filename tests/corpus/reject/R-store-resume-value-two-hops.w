@@ -1,7 +1,7 @@
 // corpus.md §5.K.155 R-store-resume-value-two-hops ❌ R-Store: a clause stores what `resume` gives it, a borrow the `with` body took, two dereferences past the state: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
 //~ ERROR R-Store @7
 //~ UNCHECKED violation frozen-referent
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_mut_checked as buf_mut, Buf::get_ref_checked as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_mut_checked as buf_mut, Buf::index_ref_checked as buf_ref};
 struct Tok: forget { x: Int, y: Int, a: Array[1] Int }
 effect F { linear op go() -> Unit; }
 handler H[al: Alloc](mut q: &mut Option<&mut &Tok>) for F { linear go() cont k { let v: &Tok = resume k(()); match &mut (*self.q) { Some(e4) => { let o1 = replace(&mut (*(*e4)), v); () }, None => () }; v }  }

@@ -1,0 +1,85 @@
+// `Random.next` answers 64 uniform bits under each handler std has: of 200 draws each bit is set in
+// about half, two neighbouring bits differ in about half, and so does a bit from the same one of the
+// draw before. A handler that answers 63 bits, or leaves a sign bit clear, or whose low bits
+// alternate, fails. A case of `std::prop` answers so at random; the simple ones come first.
+use std::buf::{Buf};
+use std::prop::{check};
+use std::rand::{LentXoshiro, OsRandom, Random, Xoshiro, XoshiroRandom};
+use std::sim::{SimRandom};
+use std::test::{assert, assert_eq};
+
+// How often each bit is set in 200 words: bit `8 * k + i` in the byte `k` of element `i`.
+struct Bits {
+    counts: [u64; 8] = [0; 8],
+}
+
+impl Bits {
+    fn add(&mut self, x: u64) {
+        for i in 0u64.., n in &mut self.counts { *n +%= x >> i & 0x0101010101010101 }
+    }
+    // Of 200 sides of a fair coin 100 are heads, give or take 7: 35 off is five deviations.
+    fn halves(&self) -> Bool with Panic {
+        for &n in &self.counts {
+            for k in 0..8u64 { if !(65 < (n >> k * 8 & 255) < 135) { return false } }
+        };
+        true
+    }
+}
+
+fn all_bits(draws: &[u64]) with Free, Panic {
+    assert_eq(draws.len(), 201);
+    let (set, beside, after) = (Bits {}, Bits {}, Bits {});
+    for &last in &draws[..200], &x in &draws[1..] {
+        set.add(x);
+        beside.add(x ^ x.rotate_left(1));
+        after.add(x ^ last)
+    };
+    assert(set.halves(), "each bit is set half the time");
+    assert(beside.halves(), "each is another than the next half the time");
+    assert(after.halves(), "each is another than in the draw before half the time")
+}
+
+fn drawn() -> [u64; 201] with Random {
+    let draws = [0; 201];
+    for x in &mut draws { *x = Random.next() };
+    draws
+}
+
+#[test]
+fn xoshiro() with Free, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    all_bits(&drawn())
+}
+
+#[test]
+fn a_lent_xoshiro() with Free, Panic {
+    let g = Xoshiro::seed(2);
+    with LentXoshiro(&mut g);
+    all_bits(&drawn())
+}
+
+#[test]
+fn the_simulation() with Free, Panic {
+    with SimRandom(atomic(3));
+    all_bits(&drawn())
+}
+
+#[test]
+fn the_system() with Free, Panic, Sys {
+    with OsRandom([0; 256], 0);
+    all_bits(&drawn())
+}
+
+// Of 140 cases the first 100 are the simple ones.
+#[test]
+fn a_random_case() with Alloc, Panic {
+    let (ran, draws) = (0, Buf::new());
+    check(|| {
+        ran += 1;
+        for _ in 0..6 {
+            let x = Random.next();
+            if ran > 100 && draws.len() < 201 { draws.push(x) }
+        }
+    });
+    all_bits(&draws[..])
+}

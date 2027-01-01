@@ -764,9 +764,17 @@ pub fn is_sorted_by_key<T, K: Ord + forget>(s: &[T], key: fn(&T) -> K) -> Bool {
     is_sorted_by(s, |a: &T, b: &T| key(a).cmp(&key(b)).is_le())
 }
 
-// Whether `less` puts `s[i]` before `s[j]`; `false` when either is out of bounds.
-fn lt<T>(s: &[T], i: usize, j: usize, less: fn(&T, &T) -> Bool) -> Bool {
-    if i < s.len && j < s.len { less(index_ref(s, i), index_ref(s, j)) } else { false }
+// Whether `cmp` puts `a` before `b`. The unstable sorts' loops ask it by this function: `is Less`
+// written in the loop leaves `weir build`'s own optimiser a branch more, and a closure that answers
+// a `Bool`, made once around `cmp`, is one clang does not inline. The merge sorts write `is Less`,
+// a call for each comparison less for the interpreter.
+fn before<T>(a: &T, b: &T, cmp: fn(&T, &T) -> Order) -> Bool {
+    cmp(a, b) is Less
+}
+
+// Whether `cmp` puts `s[i]` before `s[j]`; `false` when either is out of bounds.
+fn lt<T>(s: &[T], i: usize, j: usize, cmp: fn(&T, &T) -> Order) -> Bool {
+    if i < s.len && j < s.len { before(index_ref(s, i), index_ref(s, j), cmp) } else { false }
 }
 
 // Decision 4260 (moved from `Buf`, 10541). Runs of `RUN` are binary-insertion-sorted, then
@@ -777,13 +785,14 @@ fn lt<T>(s: &[T], i: usize, j: usize, less: fn(&T, &T) -> Bool) -> Bool {
 // the row, so the pending merges sit on three arrays: the larger half is pushed and the smaller
 // one merged next, so they hold at most 64 entries. No scratch buffer, so no `Alloc`: O(n log n)
 // comparisons, O(n log² n) moves.
-/// Sorts in place by `less`, `less(a, b)` answering whether `a` goes before `b`, stably (equal
-/// elements keep their order): a merge sort that merges in place, so it allocates nothing.
-/// O(n log n) calls of `less`, O(n log² n) moves.
+/// Sorts in place by `cmp`, `cmp(a, b)` answering how `a` compares to `b`, stably (equal elements
+/// keep their order): a merge sort that merges in place, so it allocates nothing. O(n log n)
+/// calls of `cmp`, O(n log² n) moves.
 ///
-/// Ties are broken inside `less`. As for every sort here, a `less` that is no order (`<=`, or
-/// one that answers the same question both ways) leaves the elements in some order, and one that
-/// panics leaves them as far as the sort had come; either way each is there once.
+/// `b.cmp(a)` sorts in descending order, and [`Order::then_with`] breaks a tie. All that a sort
+/// here asks of `cmp` is whether it answers `Less`. One that is no order (it answers `Less` both
+/// ways) leaves the elements in some order, and one that panics leaves them as far as the sort had
+/// come; either way each is there once.
 ///
 /// The longest word first, those of one length in the alphabet's order:
 ///
@@ -792,7 +801,7 @@ fn lt<T>(s: &[T], i: usize, j: usize, less: fn(&T, &T) -> Bool) -> Bool {
 ///
 /// fn main() with Stdout {
 ///     let words = ["fig", "banana", "date", "plum", "cherry"];
-///     words.sort_by(|a, b| if a.len() != b.len() { a.len() > b.len() } else { *a < *b });
+///     words.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 ///     println(f"{&words[..]:?}")
 /// }
 ///
@@ -800,13 +809,13 @@ fn lt<T>(s: &[T], i: usize, j: usize, less: fn(&T, &T) -> Bool) -> Bool {
 /// //> outcome: value ()
 /// //> trace:
 /// ```
-pub fn sort_by<T>(s: &mut [T], less: fn(&T, &T) -> Bool) {
+pub fn sort_by<T>(s: &mut [T], cmp: fn(&T, &T) -> Order) {
     let n = s.len;
     let runs = n / RUN +% 1;
     for k in 0..runs {
         let lo = k *% RUN;
         let hi = if n -% lo > RUN { lo +% RUN } else { n };
-        insertion_sort_by(&mut *s, lo, hi, less)
+        insertion_sort_by(&mut *s, lo, hi, cmp)
     };
     let width = RUN;
     for _pass in 0..64usize {
@@ -816,37 +825,25 @@ pub fn sort_by<T>(s: &mut [T], less: fn(&T, &T) -> Bool) {
             if n -% lo <= width { break };
             let mid = lo +% width;
             let hi = if n -% mid > width { mid +% width } else { n };
-            merge_by(&mut *s, lo, mid, hi, less);
+            merge_by(&mut *s, lo, mid, hi, cmp);
             lo = hi;
         };
         width = width.saturating_mul(2usize);
     }
 }
 
-/// Sorts in place by `Ord`, stably: [`sort_by`] with `a < b`, so O(n log n) comparisons,
-/// O(n log² n) moves and no allocation. To sort descending, `s.sort_by(|a, b| b < a)`. C's `qsort`,
-/// Go's `sort.Slice` and `slices.Sort`.
+/// Sorts in place by `Ord`, stably: [`sort_by`] with `a.cmp(b)`, so O(n log n) comparisons,
+/// O(n log² n) moves and no allocation. In descending order, `s.sort_by(|a, b| b.cmp(a))`. C's
+/// `qsort`, Go's `sort.Slice` and `slices.Sort`.
 pub fn sort<T: Ord>(s: &mut [T]) {
-    sort_by(
-        &mut *s,
-        |a: &T, b: &T| match a.cmp(b) {
-            Less => true,
-            Equal | Greater => false,
-        },
-    )
+    sort_by(&mut *s, |a: &T, b: &T| a.cmp(b))
 }
 
 /// Sorts in place by the key `key` gives each element, stably (Rust's `sort_by_key`): a
 /// [`sort_by`] comparing keys, so O(n log n) comparisons, each computing two keys. The key is a
 /// value (`forget`); a key that borrows the element is [`sort_by`]'s.
 pub fn sort_by_key<T, K: Ord + forget>(s: &mut [T], key: fn(&T) -> K) {
-    sort_by(
-        &mut *s,
-        |a: &T, b: &T| match key(a).cmp(&key(b)) {
-            Less => true,
-            Equal | Greater => false,
-        },
-    )
+    sort_by(&mut *s, |a: &T, b: &T| key(a).cmp(&key(b)))
 }
 
 /// Sorts in place by the key `key` gives each element, stably, computing each key once (Rust's
@@ -880,9 +877,8 @@ fn sort_keys<K: Ord>(keys: &mut [(K, usize)]) {
     sort_unstable_by(
         &mut *keys,
         |a: &(K, usize), b: &(K, usize)| match a.0.cmp(&b.0) {
-            Less => true,
-            Equal => a.1 < b.1,
-            Greater => false,
+            Equal => if a.1 < b.1 { Less } else { Greater },
+            c => c,
         },
     )
 }
@@ -902,7 +898,7 @@ fn sort_keys<K: Ord>(keys: &mut [(K, usize)]) {
 /// fn main() with Alloc, Stdout {
 ///     let words = ["pear", "fig", "apple", "kiwi", "plum"];
 ///     let room: Buf<Str> = Buf::with_capacity(words.len() / 2);
-///     words.sort_by_with_scratch(&mut room, |a, b| a.len() < b.len());
+///     words.sort_by_with_scratch(&mut room, |a, b| a.len().cmp(&b.len()));
 ///     println(f"{&words[..]:?}")
 /// }
 ///
@@ -910,15 +906,15 @@ fn sort_keys<K: Ord>(keys: &mut [(K, usize)]) {
 /// //> outcome: value ()
 /// //> trace:
 /// ```
-pub fn sort_by_with_scratch<T>(s: &mut [T], scratch: &mut Buf<T>, less: fn(&T, &T) -> Bool) {
+pub fn sort_by_with_scratch<T>(s: &mut [T], scratch: &mut Buf<T>, cmp: fn(&T, &T) -> Order) {
     let n = s.len;
     let used = scratch.len;
     let room = scratch.cap -% used;
-    if room == 0 { return sort_by(&mut *s, less) };
+    if room == 0 { return sort_by(&mut *s, cmp) };
     // Safety: `lo..hi` is inside the view, `q` is the scratch's first free slot, in another
     // allocation, and is given at most `room` elements, which `scratch.len` never counts. While
     // elements are out of the view there is a hole in it as long as what waits in `q`; what
-    // waits is put back there when its place is found, and when `less` aborts, so each element
+    // waits is put back there when its place is found, and when `cmp` aborts, so each element
     // is in the view once at every exit. One body and no helper of two pointers: a call given
     // both would count as storing a borrow of `s` in `scratch` (R-Loan).
     for k in 0..n / RUN_THROUGH +% 1 {
@@ -928,15 +924,19 @@ pub fn sort_by_with_scratch<T>(s: &mut [T], scratch: &mut Buf<T>, less: fn(&T, &
             let p = slice_ptr(&*s);
             let q = ptr_offset(slice_ptr(scratch.as_slice()), used);
             for i in lo +% 1..hi {
-                if !less(ptr_ref(ptr_offset(p, i)), ptr_ref(ptr_offset(p, i -% 1))) { continue };
+                if !(cmp(ptr_ref(ptr_offset(p, i)), ptr_ref(ptr_offset(p, i -% 1))) is Less) {
+                    continue
+                };
                 // Slot `j` is the hole, the element from `i` waits in `q`.
                 ptr_copy(ptr_offset(p, i), q, 1usize);
                 let j = i;
                 for _t in lo..i {
-                    let goes = j == i || less(ptr_ref(q), ptr_ref(ptr_offset(p, j -% 1))) on_abort {
-                        ptr_copy(q, ptr_offset(p, j), 1usize)
+                    if j != i {
+                        let order = cmp(ptr_ref(q), ptr_ref(ptr_offset(p, j -% 1))) on_abort {
+                            ptr_copy(q, ptr_offset(p, j), 1usize)
+                        };
+                        if !(order is Less) { break }
                     };
-                    if !goes { break };
                     ptr_copy(ptr_offset(p, j -% 1), ptr_offset(p, j), 1usize);
                     j -%= 1
                 };
@@ -956,12 +956,12 @@ pub fn sort_by_with_scratch<T>(s: &mut [T], scratch: &mut Buf<T>, less: fn(&T, &
             next = hi;
             let right = hi -% mid;
             if width > room && right > room {
-                merge_by(&mut *s, lo, mid, hi, less);
+                merge_by(&mut *s, lo, mid, hi, cmp);
                 continue
             };
             // Already in order, or every element of `mid..hi` strictly before those of `lo..mid`.
-            if !lt(&*s, mid, mid -% 1, less) { continue };
-            if lt(&*s, hi -% 1, lo, less) {
+            if !lt(&*s, mid, mid -% 1, cmp) { continue };
+            if lt(&*s, hi -% 1, lo, cmp) {
                 rotate_range(&mut *s, lo, mid, hi);
                 continue
             };
@@ -969,7 +969,7 @@ pub fn sort_by_with_scratch<T>(s: &mut [T], scratch: &mut Buf<T>, less: fn(&T, &
                 let p = slice_ptr(&*s);
                 let q = ptr_offset(slice_ptr(scratch.as_slice()), used);
                 // One copy from a chosen slot, not a copy in each arm, compiles without a branch
-                // on `less`, which random keys mispredict half the time.
+                // on `cmp`, which random keys mispredict half the time.
                 if width <= right {
                     // `q[i..width]` and `s[j..hi]` are left; the hole is `s[k..j]`.
                     ptr_copy(ptr_offset(p, lo), q, width);
@@ -979,9 +979,10 @@ pub fn sort_by_with_scratch<T>(s: &mut [T], scratch: &mut Buf<T>, less: fn(&T, &
                     for _step in lo..hi {
                         if i >= width || j >= hi { break };
                         let (a, b) = (ptr_offset(q, i), ptr_offset(p, j));
-                        let later = less(ptr_ref(b), ptr_ref(a)) on_abort {
+                        let order = cmp(ptr_ref(b), ptr_ref(a)) on_abort {
                             ptr_copy(a, ptr_offset(p, k), width -% i)
                         };
+                        let later = order is Less;
                         ptr_copy(if later { b } else { a }, ptr_offset(p, k), 1usize);
                         j +%= if later { 1usize } else { 0usize };
                         i +%= if later { 0usize } else { 1usize };
@@ -996,9 +997,10 @@ pub fn sort_by_with_scratch<T>(s: &mut [T], scratch: &mut Buf<T>, less: fn(&T, &
                     for _step in lo..hi {
                         if i == 0 || j <= lo { break };
                         let (a, b) = (ptr_offset(p, j -% 1), ptr_offset(q, i -% 1));
-                        let earlier = less(ptr_ref(b), ptr_ref(a)) on_abort {
+                        let order = cmp(ptr_ref(b), ptr_ref(a)) on_abort {
                             ptr_copy(q, ptr_offset(p, j), i)
                         };
+                        let earlier = order is Less;
                         ptr_copy(if earlier { a } else { b }, ptr_offset(p, j +% i -% 1), 1usize);
                         j -%= if earlier { 1usize } else { 0usize };
                         i -%= if earlier { 0usize } else { 1usize }
@@ -1013,7 +1015,7 @@ pub fn sort_by_with_scratch<T>(s: &mut [T], scratch: &mut Buf<T>, less: fn(&T, &
 
 /// [`sort_by_with_scratch`] by `Ord`: [`sort`] with room to merge in.
 pub fn sort_with_scratch<T: Ord>(s: &mut [T], scratch: &mut Buf<T>) {
-    sort_by_with_scratch(&mut *s, scratch, |a: &T, b: &T| a.cmp(b).is_lt())
+    sort_by_with_scratch(&mut *s, scratch, |a: &T, b: &T| a.cmp(b))
 }
 
 // The length of the runs `sort_by_with_scratch` insertion-sorts before merging.
@@ -1021,20 +1023,20 @@ const RUN_THROUGH: usize = 16;
 
 // Insertion-sorts `lo..hi`: each element out of order is binary-searched into place. The hot
 // loops compare through `index_ref` themselves, not `lt`: the interpreter's fuel counts each call.
-// An element's borrow is not held across `less`'s next call.
-fn insertion_sort_by<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
+// An element's borrow is not held across `cmp`'s next call.
+fn insertion_sort_by<T>(s: &mut [T], lo: usize, hi: usize, cmp: fn(&T, &T) -> Order) {
     for i in lo..hi {
         let k = i -% 1;
         if lo < i < s.len && k < s.len {
-            if less(index_ref(&*s, i), index_ref(&*s, k)) {
-                let at = upper_bound_by(&*s, lo, k, i, 0usize, less);
+            if cmp(index_ref(&*s, i), index_ref(&*s, k)) is Less {
+                let at = upper_bound_by(&*s, lo, k, i, 0usize, cmp);
                 rotate_range(&mut *s, at, i, i +% 1)
             }
         }
     }
 }
 
-// The first index of `lo..hi` whose element `less` puts after `s[key]`, else `hi`: the first
+// The first index of `lo..hi` whose element `cmp` puts after `s[key]`, else `hi`: the first
 // `near` elements one by one, then a binary search.
 fn upper_bound_by<T>(
     s: &[T],
@@ -1042,14 +1044,14 @@ fn upper_bound_by<T>(
     hi: usize,
     key: usize,
     near: usize,
-    less: fn(&T, &T) -> Bool,
+    cmp: fn(&T, &T) -> Order,
 ) -> usize {
     let lo = lo;
     let hi = hi;
     if key < s.len {
         for _step in 0..near {
             if lo >= hi || lo >= s.len { break };
-            if less(index_ref(s, key), index_ref(s, lo)) { return lo };
+            if cmp(index_ref(s, key), index_ref(s, lo)) is Less { return lo };
             lo +%= 1;
         };
         // Each step halves `hi - lo`, so 64 steps reach an empty range.
@@ -1057,7 +1059,11 @@ fn upper_bound_by<T>(
             let w = hi -% lo;
             let mid = lo +% w / 2usize;
             if lo < hi && mid < s.len {
-                if less(index_ref(s, key), index_ref(s, mid)) { hi = mid } else { lo = mid +% 1 }
+                if cmp(index_ref(s, key), index_ref(s, mid)) is Less {
+                    hi = mid
+                } else {
+                    lo = mid +% 1
+                }
             } else {
                 break
             }
@@ -1066,7 +1072,7 @@ fn upper_bound_by<T>(
     lo
 }
 
-// The first index of `lo..hi` whose element `less` does not put before `s[key]`, else `hi`: the
+// The first index of `lo..hi` whose element `cmp` does not put before `s[key]`, else `hi`: the
 // first `near` elements one by one, then a binary search.
 fn lower_bound_by<T>(
     s: &[T],
@@ -1074,21 +1080,25 @@ fn lower_bound_by<T>(
     hi: usize,
     key: usize,
     near: usize,
-    less: fn(&T, &T) -> Bool,
+    cmp: fn(&T, &T) -> Order,
 ) -> usize {
     let lo = lo;
     let hi = hi;
     if key < s.len {
         for _step in 0..near {
             if lo >= hi || lo >= s.len { break };
-            if !less(index_ref(s, lo), index_ref(s, key)) { return lo };
+            if !(cmp(index_ref(s, lo), index_ref(s, key)) is Less) { return lo };
             lo +%= 1;
         };
         for _step in 0..64usize {
             let w = hi -% lo;
             let mid = lo +% w / 2usize;
             if lo < hi && mid < s.len {
-                if less(index_ref(s, mid), index_ref(s, key)) { lo = mid +% 1 } else { hi = mid }
+                if cmp(index_ref(s, mid), index_ref(s, key)) is Less {
+                    lo = mid +% 1
+                } else {
+                    hi = mid
+                }
             } else {
                 break
             }
@@ -1101,16 +1111,16 @@ fn lower_bound_by<T>(
 // `mid..hi` that goes before an element of `lo..mid` past it: each step places at least one
 // element of either run, so it suits a short run (O(short × long) moves). Blocks are short in
 // interleaved runs, so each search looks at `NEAR` elements before it bisects.
-fn merge_short_by<T>(s: &mut [T], lo: usize, mid: usize, hi: usize, less: fn(&T, &T) -> Bool) {
+fn merge_short_by<T>(s: &mut [T], lo: usize, mid: usize, hi: usize, cmp: fn(&T, &T) -> Order) {
     let first = lo;
     let middle = mid;
     let short = if mid -% lo < hi -% mid { mid -% lo } else { hi -% mid };
     for _step in 0..short +% 1 {
         if first >= middle || middle >= hi { break };
-        let cut = upper_bound_by(&*s, first, middle, middle, NEAR, less);
+        let cut = upper_bound_by(&*s, first, middle, middle, NEAR, cmp);
         if cut >= middle { break };
         // `s[middle]` goes before `s[cut]`.
-        let end = lower_bound_by(&*s, middle +% 1, hi, cut, NEAR, less);
+        let end = lower_bound_by(&*s, middle +% 1, hi, cut, NEAR, cmp);
         rotate_range(&mut *s, cut, middle, end);
         // `s[cut]`, moved to just before the new `first`, does not go after `s[end]`.
         first = cut +% (end -% middle) +% 1;
@@ -1120,11 +1130,11 @@ fn merge_short_by<T>(s: &mut [T], lo: usize, mid: usize, hi: usize, less: fn(&T,
 
 // Merges the sorted runs `lo..mid` and `mid..hi` stably in place. A merge that `splits` is
 // split in two smaller merges; the others go to `merge_short_by`.
-fn merge_by<T>(s: &mut [T], lo: usize, mid: usize, hi: usize, less: fn(&T, &T) -> Bool) {
+fn merge_by<T>(s: &mut [T], lo: usize, mid: usize, hi: usize, cmp: fn(&T, &T) -> Order) {
     // Already in order, or every element of `mid..hi` strictly before every one of `lo..mid`.
-    if mid < s.len && !lt(&*s, mid, mid -% 1, less) && 0usize < mid { return };
-    if lt(&*s, hi -% 1, lo, less) { return rotate_range(&mut *s, lo, mid, hi) };
-    if !splits(mid -% lo, hi -% mid) { return merge_short_by(&mut *s, lo, mid, hi, less) };
+    if mid < s.len && !lt(&*s, mid, mid -% 1, cmp) && 0usize < mid { return };
+    if lt(&*s, hi -% 1, lo, cmp) { return rotate_range(&mut *s, lo, mid, hi) };
+    if !splits(mid -% lo, hi -% mid) { return merge_short_by(&mut *s, lo, mid, hi, cmp) };
     // The split merges still to do.
     let firsts = [0usize; 64];
     let middles = [0usize; 64];
@@ -1140,21 +1150,17 @@ fn merge_by<T>(s: &mut [T], lo: usize, mid: usize, hi: usize, less: fn(&T, &T) -
         let len2 = end -% middle;
         let fc = if len1 > len2 { first +% len1 / 2usize } else { 0usize };
         let sc = if len1 > len2 {
-            lower_bound_by(&*s, middle, end, fc, 0usize, less)
+            lower_bound_by(&*s, middle, end, fc, 0usize, cmp)
         } else {
             middle +% len2 / 2usize
         };
-        let fc = if len1 > len2 {
-            fc
-        } else {
-            upper_bound_by(&*s, first, middle, sc, 0usize, less)
-        };
+        let fc = if len1 > len2 { fc } else { upper_bound_by(&*s, first, middle, sc, 0usize, cmp) };
         rotate_range(&mut *s, fc, middle, sc);
         let nm = fc +% (sc -% middle);
         let left_split = splits(fc -% first, nm -% fc);
         let right_split = splits(sc -% nm, end -% sc);
-        if !left_split { merge_short_by(&mut *s, first, fc, nm, less) };
-        if !right_split { merge_short_by(&mut *s, nm, sc, end, less) };
+        if !left_split { merge_short_by(&mut *s, first, fc, nm, cmp) };
+        if !right_split { merge_short_by(&mut *s, nm, sc, end, cmp) };
         if left_split && right_split {
             // Split the smaller half next and push the larger.
             let left_first = nm -% first <= end -% nm;
@@ -1218,10 +1224,10 @@ fn splits(a: usize, b: usize) -> Bool {
 // which are left in place (pdqsort's equal partition: O(n) on many equal elements). Each range
 // has a budget of `2 log2 n` partitions; one that spends it is heapsorted, so O(n log n)
 // comparisons on every input. No allocation, no recursion.
-/// Sorts in place by `less`, not keeping the order of equal elements (Rust's
-/// `sort_unstable_by`): an introsort, O(n log n) calls of `less` on every input, O(n) on many
+/// Sorts in place by `cmp`, not keeping the order of equal elements (Rust's
+/// `sort_unstable_by`): an introsort, O(n log n) calls of `cmp` on every input, O(n) on many
 /// equal elements, no allocation.
-pub fn sort_unstable_by<T>(s: &mut [T], less: fn(&T, &T) -> Bool) {
+pub fn sort_unstable_by<T>(s: &mut [T], cmp: fn(&T, &T) -> Order) {
     let n = s.len;
     // A view already in order, or in strictly descending order, is left or reversed: one scan,
     // n - 1 comparisons, where partitioning a descending run costs about 2 n log n.
@@ -1230,43 +1236,35 @@ pub fn sort_unstable_by<T>(s: &mut [T], less: fn(&T, &T) -> Bool) {
     for i in 1..n {
         let k = i -% 1;
         if i < s.len && k < s.len {
-            if less(index_ref(&*s, i), index_ref(&*s, k)) { up = false } else { down = false }
+            if before(index_ref(&*s, i), index_ref(&*s, k), cmp) {
+                up = false
+            } else {
+                down = false
+            }
         };
         if !up && !down { break }
     };
     if up { return };
     if down { return reverse(&mut *s) };
-    introsort(&mut *s, 0usize, n, n, less)
+    introsort(&mut *s, 0usize, n, n, cmp)
 }
 
 /// Sorts in place by `Ord`, not keeping the order of equal elements: [`sort_unstable_by`] with
-/// `a < b`. O(n log n) comparisons, no allocation.
+/// `a.cmp(b)`. O(n log n) comparisons, no allocation.
 pub fn sort_unstable<T: Ord>(s: &mut [T]) {
-    sort_unstable_by(
-        &mut *s,
-        |a: &T, b: &T| match a.cmp(b) {
-            Less => true,
-            Equal | Greater => false,
-        },
-    )
+    sort_unstable_by(&mut *s, |a: &T, b: &T| a.cmp(b))
 }
 
 /// Sorts in place by the key `key` gives each element, not keeping the order of equal ones
 /// (Rust's `sort_unstable_by_key`). O(n log n) comparisons, each computing two keys.
 pub fn sort_unstable_by_key<T, K: Ord + forget>(s: &mut [T], key: fn(&T) -> K) {
-    sort_unstable_by(
-        &mut *s,
-        |a: &T, b: &T| match key(a).cmp(&key(b)) {
-            Less => true,
-            Equal | Greater => false,
-        },
-    )
+    sort_unstable_by(&mut *s, |a: &T, b: &T| key(a).cmp(&key(b)))
 }
 
 // Reorders `lo..hi` so that its element `k` is the one a sort would put there, every one before
 // it at most it and every one after it at least it; `k` is `hi` (no such element) for a sort,
 // which then orders every range.
-fn introsort<T>(s: &mut [T], lo: usize, hi: usize, k: usize, less: fn(&T, &T) -> Bool) {
+fn introsort<T>(s: &mut [T], lo: usize, hi: usize, k: usize, cmp: fn(&T, &T) -> Order) {
     let sorting = k >= hi;
     let los = [0usize; 64];
     let his = [0usize; 64];
@@ -1279,18 +1277,18 @@ fn introsort<T>(s: &mut [T], lo: usize, hi: usize, k: usize, less: fn(&T, &T) ->
     for _step in 0..(hi -% lo).saturating_mul(2usize) +% 1 {
         let w = hi -% lo;
         let done = if w <= INSERT {
-            insertion_sort_unstable(&mut *s, lo, hi, less);
+            insertion_sort_unstable(&mut *s, lo, hi, cmp);
             true
         } else if budget == 0 {
-            heapsort(&mut *s, lo, hi, less);
+            heapsort(&mut *s, lo, hi, cmp);
             true
         } else {
             budget -%= 1;
-            choose_pivot(&mut *s, lo, hi, less);
-            if 0usize < lo && !lt(&*s, lo -% 1, lo, less) {
+            choose_pivot(&mut *s, lo, hi, cmp);
+            if 0usize < lo && !lt(&*s, lo -% 1, lo, cmp) {
                 // The pivot equals the element before the range: the elements equal to it go
                 // first and are done.
-                let eq = partition_equal(&mut *s, lo, hi, less);
+                let eq = partition_equal(&mut *s, lo, hi, cmp);
                 if sorting || k >= eq {
                     lo = eq;
                     false
@@ -1298,7 +1296,7 @@ fn introsort<T>(s: &mut [T], lo: usize, hi: usize, k: usize, less: fn(&T, &T) ->
                     true
                 }
             } else {
-                let p = partition(&mut *s, lo, hi, less);
+                let p = partition(&mut *s, lo, hi, cmp);
                 if sorting {
                     // The smaller side next; the larger waits.
                     let left_small = p -% lo <= hi -% p;
@@ -1351,13 +1349,13 @@ fn log2(n: usize) -> usize {
 }
 
 // Sorts `lo..hi` by moving each element back past the larger ones before it.
-fn insertion_sort_unstable<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
+fn insertion_sort_unstable<T>(s: &mut [T], lo: usize, hi: usize, cmp: fn(&T, &T) -> Order) {
     for i in lo..hi {
         let j = i;
         for _t in 0..i -% lo {
             let p = j -% 1;
             if !(j < s.len && p < s.len) { break };
-            if !less(index_ref(&*s, j), index_ref(&*s, p)) { break };
+            if !(before(index_ref(&*s, j), index_ref(&*s, p), cmp)) { break };
             exchange(&mut *s, j, j -% 1);
             j -%= 1;
         }
@@ -1365,51 +1363,51 @@ fn insertion_sort_unstable<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T
 }
 
 // Moves the index, of `a`, `b` and `c`, of the median of their elements into `b`.
-fn median3<T>(s: &mut [T], a: usize, b: usize, c: usize, less: fn(&T, &T) -> Bool) {
-    if lt(&*s, b, a, less) { exchange(&mut *s, a, b) };
-    if lt(&*s, c, b, less) {
+fn median3<T>(s: &mut [T], a: usize, b: usize, c: usize, cmp: fn(&T, &T) -> Order) {
+    if lt(&*s, b, a, cmp) { exchange(&mut *s, a, b) };
+    if lt(&*s, c, b, cmp) {
         exchange(&mut *s, b, c);
-        if lt(&*s, b, a, less) { exchange(&mut *s, a, b) }
+        if lt(&*s, b, a, cmp) { exchange(&mut *s, a, b) }
     }
 }
 
 // Moves the pivot of `lo..hi` (more than `INSERT` elements) to `lo`: the median of the first,
 // middle and last elements, or of three such medians above `NINTHER`.
-fn choose_pivot<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
+fn choose_pivot<T>(s: &mut [T], lo: usize, hi: usize, cmp: fn(&T, &T) -> Order) {
     let w = hi -% lo;
     let mid = lo +% w / 2usize;
     let last = hi -% 1;
     if w > NINTHER {
         let e = w / 8usize;
-        median3(&mut *s, lo, lo +% e, lo +% 2usize *% e, less);
-        median3(&mut *s, mid -% e, mid, mid +% e, less);
-        median3(&mut *s, last -% 2usize *% e, last -% e, last, less);
-        median3(&mut *s, lo +% e, mid, last -% e, less)
+        median3(&mut *s, lo, lo +% e, lo +% 2usize *% e, cmp);
+        median3(&mut *s, mid -% e, mid, mid +% e, cmp);
+        median3(&mut *s, last -% 2usize *% e, last -% e, last, cmp);
+        median3(&mut *s, lo +% e, mid, last -% e, cmp)
     } else {
-        median3(&mut *s, lo, mid, last, less)
+        median3(&mut *s, lo, mid, last, cmp)
     };
     exchange(&mut *s, lo, mid)
 }
 
-// Partitions `lo + 1..hi` around the pivot at `lo`, those `less` puts before it first, then
+// Partitions `lo + 1..hi` around the pivot at `lo`, those `cmp` puts before it first, then
 // moves the pivot between the two parts and answers its index.
-fn partition<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) -> usize {
+fn partition<T>(s: &mut [T], lo: usize, hi: usize, cmp: fn(&T, &T) -> Order) -> usize {
     let i = lo +% 1;
     let j = hi;
     // `lo + 1..i` holds elements before the pivot, `j..hi` the others.
     for _step in 0..hi -% lo {
         for _t in 0..j -% i {
             if !(i < s.len && lo < s.len) { break };
-            if !less(index_ref(&*s, i), index_ref(&*s, lo)) { break };
+            if !(before(index_ref(&*s, i), index_ref(&*s, lo), cmp)) { break };
             i +%= 1;
         };
         for _t in 0..j -% i {
             let q = j -% 1;
             if !(q < s.len && lo < s.len) { break };
-            if less(index_ref(&*s, q), index_ref(&*s, lo)) { break };
+            if before(index_ref(&*s, q), index_ref(&*s, lo), cmp) { break };
             j -%= 1;
         };
-        // One element left was answered both ways by a `less` that is no order; past it `i`
+        // One element left was answered both ways by a `cmp` that is no order; past it `i`
         // would pass `j`.
         if i +% 1 >= j { break };
         // `s[i]` is not before the pivot and `s[j - 1]` is.
@@ -1424,19 +1422,19 @@ fn partition<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) -> 
 
 // Moves the elements of `lo..hi` that the pivot at `lo` is not before (those equal to it, the
 // range holding none before it) to the front and answers where the rest begins.
-fn partition_equal<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) -> usize {
+fn partition_equal<T>(s: &mut [T], lo: usize, hi: usize, cmp: fn(&T, &T) -> Order) -> usize {
     let i = lo +% 1;
     let j = hi;
     for _step in 0..hi -% lo {
         for _t in 0..j -% i {
             if !(i < s.len && lo < s.len) { break };
-            if less(index_ref(&*s, lo), index_ref(&*s, i)) { break };
+            if before(index_ref(&*s, lo), index_ref(&*s, i), cmp) { break };
             i +%= 1;
         };
         for _t in 0..j -% i {
             let q = j -% 1;
             if !(q < s.len && lo < s.len) { break };
-            if !less(index_ref(&*s, lo), index_ref(&*s, q)) { break };
+            if !(before(index_ref(&*s, lo), index_ref(&*s, q), cmp)) { break };
             j -%= 1;
         };
         // As in `partition`.
@@ -1449,33 +1447,33 @@ fn partition_equal<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Boo
 }
 
 // Heapsorts `lo..hi`: a max-heap built bottom-up, then its root moved behind it one at a time.
-fn heapsort<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) {
+fn heapsort<T>(s: &mut [T], lo: usize, hi: usize, cmp: fn(&T, &T) -> Order) {
     let n = hi -% lo;
-    for t in 0..n / 2usize { sift_down(&mut *s, lo, n, n / 2usize -% 1 -% t, less) };
+    for t in 0..n / 2usize { sift_down(&mut *s, lo, n, n / 2usize -% 1 -% t, cmp) };
     for t in 0..n {
         let end = n -% 1 -% t;
         exchange(&mut *s, lo, lo +% end);
-        sift_down(&mut *s, lo, end, 0usize, less)
+        sift_down(&mut *s, lo, end, 0usize, cmp)
     }
 }
 
 // Moves heap element `root` of the heap of `n` elements from `base` down to its place.
-fn sift_down<T>(s: &mut [T], base: usize, n: usize, root: usize, less: fn(&T, &T) -> Bool) {
+fn sift_down<T>(s: &mut [T], base: usize, n: usize, root: usize, cmp: fn(&T, &T) -> Order) {
     let i = root;
     for _step in 0..64usize {
         let c = i *% 2usize +% 1;
         if c >= n { break };
-        if c +% 1 < n && lt(&*s, base +% c, base +% c +% 1, less) { c +%= 1 };
-        if !lt(&*s, base +% i, base +% c, less) { break };
+        if c +% 1 < n && lt(&*s, base +% c, base +% c +% 1, cmp) { c +%= 1 };
+        if !lt(&*s, base +% i, base +% c, cmp) { break };
         exchange(&mut *s, base +% i, base +% c);
         i = c;
     }
 }
 
 /// Reorders the slice so that element `k` is the one [`sort_unstable_by`] would put there,
-/// every element before it at most it and every one after it at least it by `less` (Rust's
+/// every element before it at most it and every one after it at least it by `cmp` (Rust's
 /// `select_nth_unstable_by`), and answers it; `k` must be below `s.len`. An introselect: O(n)
-/// calls of `less` expected, O(n log n) at worst, no allocation.
+/// calls of `cmp` expected, O(n log n) at worst, no allocation.
 ///
 /// The three best scores, in no order among themselves until they are sorted:
 ///
@@ -1484,7 +1482,7 @@ fn sift_down<T>(s: &mut [T], base: usize, n: usize, root: usize, less: fn(&T, &T
 ///
 /// fn main() with Panic, Stdout {
 ///     let scores = [31, 7, 88, 54, 62, 19];
-///     let third = *scores.select_nth_unstable_by(2, |a, b| *a > *b);
+///     let third = *scores.select_nth_unstable_by(2, |a, b| b.cmp(a));
 ///     scores[..3].sort();
 ///     println(f"{third} {&scores[..3]:?}")
 /// }
@@ -1496,10 +1494,10 @@ fn sift_down<T>(s: &mut [T], base: usize, n: usize, root: usize, less: fn(&T, &T
 pub fn select_nth_unstable_by<T>(
     s: &mut [T],
     k: usize,
-    less: fn(&T, &T) -> Bool,
+    cmp: fn(&T, &T) -> Order,
 ) -> &{s} mut T requires k < s.len {
     let n = s.len;
-    introsort(&mut *s, 0usize, n, k, less);
+    introsort(&mut *s, 0usize, n, k, cmp);
     index_mut(&mut *s, k)
 }
 
@@ -1507,7 +1505,7 @@ pub fn select_nth_unstable_by<T>(
 /// percentile is found alike.
 pub fn select_nth_unstable<T: Ord>(s: &mut [T], k: usize) -> &{s} mut T requires k < s.len {
     let n = s.len;
-    introsort(&mut *s, 0usize, n, k, |a: &T, b: &T| a.cmp(b).is_lt());
+    introsort(&mut *s, 0usize, n, k, |a: &T, b: &T| a.cmp(b));
     index_mut(&mut *s, k)
 }
 
@@ -1518,7 +1516,7 @@ pub fn select_nth_unstable_by_key<T, K: Ord + forget>(
     key: fn(&T) -> K,
 ) -> &{s} mut T requires k < s.len {
     let n = s.len;
-    introsort(&mut *s, 0usize, n, k, |a: &T, b: &T| key(a).cmp(&key(b)).is_lt());
+    introsort(&mut *s, 0usize, n, k, |a: &T, b: &T| key(a).cmp(&key(b)));
     index_mut(&mut *s, k)
 }
 
@@ -1526,9 +1524,9 @@ pub fn select_nth_unstable_by_key<T, K: Ord + forget>(
 pub fn select_nth_unstable_by_checked<T>(
     s: &mut [T],
     k: usize,
-    less: fn(&T, &T) -> Bool,
+    cmp: fn(&T, &T) -> Order,
 ) -> &{s} mut T with Panic {panic: raise} {
-    if k < s.len { select_nth_unstable_by(&mut *s, k, less) } else { panic_bounds(k, s.len) }
+    if k < s.len { select_nth_unstable_by(&mut *s, k, cmp) } else { panic_bounds(k, s.len) }
 }
 
 /// [`select_nth_unstable`], or a `panic` when `k` is not below `s.len`.

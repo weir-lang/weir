@@ -3,7 +3,7 @@
 //~ ERROR R-ShapeStable @9
 //~ ERROR R-Loan @26
 //~ UNCHECKED violation shape
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::get_mut as buf_mut, Buf::replace_at as buf_replace};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref, Buf::index_mut as buf_mut, Buf::replace_at as buf_replace};
 enum Slot<K, V>: destruct { Full(K, V), Empty }
 fn stash(d: &mut &Int, s: &Int) -> Unit { *d = s; }
 fn link(m: &mut Buf<Slot<Int, &Int>>[_]) -> Unit {

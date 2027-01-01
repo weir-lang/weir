@@ -49,7 +49,7 @@ use debug::{Debug, DeriveDebug};
 use time::{Clock, Duration, WallClock};
 use calendar::{Timestamp};
 use panic::{detail_since, details};
-use rand::{Random, Draw};
+use rand::{Random, Draw, range, range_inclusive};
 use task::{Tasks};
 use net::{Net, Shutdown};
 use ip::{IpAddr, SocketAddr};
@@ -117,68 +117,45 @@ pub handler SimWallClock(start: Timestamp): shared for WallClock with Clock {
 
 // The state is an atomic, so the token is portable and an executor that draws its schedule from
 // it (`world`'s) keeps a portable token of its own.
-/// SplitMix64 from `seed` [Steele, Lea and Flood, 2014]: 63 uniform bits a number, the low ones as
-/// good as the high, so `next() % n` is a fair pick. Install it as `with SimRandom(atomic(42)) { … }`;
-/// one seed, one sequence (where draws do not race, as on `world`'s one thread).
+/// SplitMix64 from `seed` [Steele, Lea and Flood, 2014]. Install it as `with SimRandom(atomic(42)) {
+/// … }`; one seed, one sequence (where draws do not race, as on `world`'s one thread).
 pub handler SimRandom(seed: Atomic<Int>): shared for Random {
     fn next() {
         let z = (self.seed.fetch_add(GAMMA, SeqCst) +% GAMMA).wrap::<u64>();
         let z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
         let z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
-        ((z ^ (z >> 31)) >> 1).wrap::<Int>()
+        z ^ (z >> 31)
     }
 }
 
 // SplitMix64's step, 0x9E3779B97F4A7C15: 2^64 divided by the golden ratio, odd.
 const GAMMA: Int = -7046029254386353131;
 
-/// [`std::rand::Draw`] sampled from `Random` (install inside a [`SimRandom`]): `pick(n)` is a
-/// draw modulo `n`, `delay(max)` one modulo `max + 1`, `fault(p)` whether one modulo 100 is below
-/// `p`, `part(n)` 1 plus one modulo `n - 1`. A draw is spent only where a choice exists, so a
+/// [`std::rand::Draw`] sampled from `Random` (install inside a [`SimRandom`]): `pick(n)` is
+/// one of `0..n`, `delay(max)` one of `0..=max`, `fault(p)` whether one of `0..100` is below `p`,
+/// `part(n)` one of `1..n`, each alike often. A draw is spent only where a choice exists, so a
 /// seed's history does not depend on choices it never had.
 pub handler Sampled: shared for Draw with Random {
     fn pick(n: Int) {
-        if n > 1 {
-            let x = Random.next();
-            x % n
-        } else {
-            0
-        }
+        one_of(n)
     }
     fn delay(max: Int) {
-        let m = max +% 1;
-        if max > 0 && m > 1 {
-            let x = Random.next();
-            x % m
-        } else {
-            0
-        }
+        if max > 0 { range_inclusive(0, max) ?? 0 } else { 0 }
     }
     fn fault(p: Int) {
-        if p > 0 {
-            let x = Random.next();
-            x % 100 < p
-        } else {
-            false
-        }
+        p > 0 && one_of(100) < p
     }
     fn part(n: Int) {
-        let m = n -% 1;
-        if m > 1 {
-            let x = Random.next();
-            1 +% x % m
-        } else {
-            1
-        }
+        1 +% one_of(n -| 1)
     }
     fn pause(p: Int) {
-        if p > 0 {
-            let x = Random.next();
-            x % 100 < p
-        } else {
-            false
-        }
+        p > 0 && one_of(100) < p
     }
+}
+
+// One of `0..n`; 0, and no draw, when `n` is 1 or less.
+fn one_of(n: Int) -> Int with Random {
+    if n > 1 { range(0, n) ?? 0 } else { 0 }
 }
 
 /// [`std::rand::Draw`] searched: each draw is a `weir explore` choice point.
@@ -3038,7 +3015,7 @@ pub fn crash_point(p: Int) with Draw, Crash migrates {
 ///     println(f"{crashes} crashes, {disk.load(SeqCst)} jobs")
 /// }
 ///
-/// //> 2 crashes, 3 jobs
+/// //> 3 crashes, 3 jobs
 /// //> outcome: value ()
 /// //> trace:
 /// ```

@@ -2,7 +2,7 @@
 // connection's bytes as they arrive (`Decoder`), and the replies encoded back; and the client
 // side, for the simulated clients of `search.weir` and the tests.
 use std::buf::{Buf};
-use std::bytes::{range, decimal_tail};
+use std::bytes::{decimal_tail};
 use std::default::{take};
 use std::scan::{find, find3};
 use std::test::{assert, assert_eq};
@@ -51,7 +51,7 @@ fn header(b: &[u8], at: usize) -> Header {
             if b[next] != b'\n' {
                 return Malformed;
             }
-            let Some(d) = range(b, start, i) else { return Malformed };
+            let Some(d) = b.get_range(start, i) else { return Malformed };
             let Ok(v) = d.parse_int() else { return Malformed };
             return Num(v, next +% 1);
         }
@@ -224,7 +224,7 @@ impl Decoder {
                         Num(len, next) => {
                             let Some(l) = bounded(len, BULK_MAX) else { return self.dead() };
                             let end = next +% l;
-                            match (range(b, next, end), crlf_at(b, end)) {
+                            match (b.get_range(next, end), crlf_at(b, end)) {
                                 (Some(arg), Some(crlf)) => {
                                     if !crlf { return self.dead() };
                                     self.args.push(copy_bytes(arg));
@@ -256,7 +256,7 @@ impl Decoder {
                 Body => {
                     let room = b.len() -% i;
                     let end = if self.need < room { i +% self.need } else { b.len() };
-                    let Some(part) = range(b, i, end) else { return self.dead() };
+                    let Some(part) = b.get_range(i, end) else { return self.dead() };
                     if let Some(a) = self.args.last_mut() { a.extend_from_slice(part) };
                     self.need -%= part.len();
                     i = end;
@@ -333,14 +333,14 @@ impl Decoder {
     // header is a decimal.
     fn number(&self, lf: u8) -> Option<Int> {
         if lf != b'\n' { return None };
-        range(&self.digits, 0, self.nd)?.parse_int().ok()
+        self.digits.get_range(0, self.nd)?.parse_int().ok()
     }
 
     // Appends the words of `b[lo..hi]`, a piece of an inline line, to the arguments: the runs of
     // bytes that are not blanks, the first going on with the line's last word when that one
     // reached the end of its piece.
     fn words(&mut self, b: &[u8], lo: usize, hi: usize) with Alloc {
-        let Some(part) = range(b, lo, hi) else { return };
+        let Some(part) = b.get_range(lo, hi) else { return };
         let n = part.len();
         let i = 0usize;
         while i < n {
@@ -349,7 +349,7 @@ impl Decoder {
                 i +%= 1
             } else {
                 let end = find3(part, i, b' ', b'\t', b'\r');
-                if let Some(w) = range(part, i, end) { self.word(w) };
+                if let Some(w) = part.get_range(i, end) { self.word(w) };
                 self.open = end >= n;
                 i = end
             }
@@ -393,7 +393,7 @@ pub enum Request {
 
 /// Whether `args` is `QUIT`, after which the connection answers `+OK` and closes.
 pub fn is_quit(args: &Buf<Buf<u8>>) -> Bool {
-    if 0 < args.len { args.get_ref(0).as_bytes().eq_ignore_ascii_case(b"quit") } else { false }
+    if 0 < args.len { args[0].as_bytes().eq_ignore_ascii_case(b"quit") } else { false }
 }
 
 fn local(s: Str) -> Request with Alloc {
@@ -417,7 +417,7 @@ fn unknown(args: &Buf<Buf<u8>>) -> Request with Alloc {
     let o: Buf<u8> = Buf::new();
     o.extend_from_str("-ERR unknown command '");
     if 0 < args.len {
-        put_clean(&mut o, args.get_ref(0).as_bytes(), 128);
+        put_clean(&mut o, args[0].as_bytes(), 128);
     }
     o.extend_from_str("', with args beginning with: ");
     let start = o.len;
@@ -427,7 +427,7 @@ fn unknown(args: &Buf<Buf<u8>>) -> Request with Alloc {
             break;
         }
         o.push(b'\'');
-        put_clean(&mut o, args.get_ref(i).as_bytes(), 128 -% shown);
+        put_clean(&mut o, args[i].as_bytes(), 128 -% shown);
         o.extend_from_str("' ");
     }
     o.extend_from_str("\r\n");
@@ -457,12 +457,12 @@ fn shift(args: &mut Buf<Buf<u8>>) -> Buf<u8> with Alloc {
 /// Classifies the arguments of a command.
 pub fn to_request(args: Buf<Buf<u8>>) -> Request with Alloc {
     let session = Session { client: 0, seq: 0 };
-    if 0 < args.len && args.get_ref(0).as_bytes().eq_ignore_ascii_case(b"seq") {
+    if 0 < args.len && args[0].as_bytes().eq_ignore_ascii_case(b"seq") {
         if args.len < 4 {
             return wrong_arity("seq");
         }
-        let client = arg_u64(args.get_ref(1));
-        let seq = arg_u64(args.get_ref(2));
+        let client = arg_u64(&args[1]);
+        let seq = arg_u64(&args[2]);
         let (Some(c), Some(s)) = (client, seq) else {
             return local("-ERR value is not an integer or out of range\r\n");
         };
@@ -480,7 +480,7 @@ fn classify(args: Buf<Buf<u8>>, session: Session) -> Request with Alloc {
     if args.len < 1 {
         return Local(Buf::new());
     }
-    let cmd = args.get_ref(0).as_bytes();
+    let cmd = args[0].as_bytes();
     if cmd.eq_ignore_ascii_case(b"get") {
         if n != 2 {
             return wrong_arity("get");
@@ -548,10 +548,10 @@ fn classify(args: Buf<Buf<u8>>, session: Session) -> Request with Alloc {
         if n < 2 {
             return wrong_arity("config");
         }
-        if !args.get_ref(1).as_bytes().eq_ignore_ascii_case(b"get") {
+        if !args[1].as_bytes().eq_ignore_ascii_case(b"get") {
             let o: Buf<u8> = Buf::new();
             o.extend_from_str("-ERR unknown subcommand '");
-            put_clean(&mut o, args.get_ref(1).as_bytes(), 128);
+            put_clean(&mut o, args[1].as_bytes(), 128);
             o.extend_from_str("'. Try CONFIG HELP.\r\n");
             return Local(o);
         }
@@ -568,7 +568,7 @@ fn classify(args: Buf<Buf<u8>>, session: Session) -> Request with Alloc {
         if n != 2 {
             return wrong_arity("select");
         }
-        match args.get_ref(1).as_bytes().parse_int() {
+        match args[1].as_bytes().parse_int() {
             Ok(0) => local("+OK\r\n"),
             Ok(_) => local("-ERR DB index is out of range\r\n"),
             Err(_) => local("-ERR value is not an integer or out of range\r\n"),
@@ -689,7 +689,7 @@ fn reply_at(b: &[u8], at: usize) -> ParsedReply with Alloc {
             Malformed => return Broken,
             Num(_, i) => i,
         };
-        let Some(text) = range(b, at +% 1, cr) else {
+        let Some(text) = b.get_range(at +% 1, cr) else {
             return Broken;
         };
         let v = copy_bytes(text);
@@ -710,7 +710,7 @@ fn reply_at(b: &[u8], at: usize) -> ParsedReply with Alloc {
             return Broken;
         };
         let end = next +% l;
-        let Some(body) = range(b, next, end) else {
+        let Some(body) = b.get_range(next, end) else {
             return More;
         };
         match crlf_at(b, end) {
@@ -909,7 +909,7 @@ fn same_commands(a: &Buf<Buf<Buf<u8>>>, b: &Buf<Buf<Buf<u8>>>) -> Bool {
 fn feed(d: &mut Decoder, b: &[u8], got: &mut Buf<Buf<Buf<u8>>>) -> Bool with Alloc {
     let at = 0usize;
     loop {
-        let Some(rest) = range(b, at, b.len()) else { return true };
+        let Some(rest) = b.get_range(at, b.len()) else { return true };
         match d.decode(rest) {
             Partial => return true,
             Bad => return false,
@@ -998,7 +998,7 @@ fn limits() with Panic, Alloc {
     let d = Decoder::new();
     let Partial = d.decode(b"*1\r\n$536870912\r\nabc") else { Panic.panic("the longest length") };
     assert_eq(d.args.len, 1);
-    assert_eq(d.args.get_ref_checked(0).cap, AHEAD);
+    assert_eq(d.args[0].cap, AHEAD);
 }
 
 #[test]
@@ -1015,7 +1015,7 @@ fn inline_limit_in_pieces() with Panic, Alloc {
     }
     let Command(1, got) = d.decode(b"\n") else { Panic.panic("the longest inline line") };
     assert_eq(got.len, 1);
-    assert_eq(got.get_ref_checked(0).len, INLINE_MAX);
+    assert_eq(got[0].len, INLINE_MAX);
     let Bad = e.decode(b"a") else { Panic.panic("an inline line past the longest") };
 }
 
@@ -1194,12 +1194,12 @@ fn client_replies() with Panic, Alloc {
     let b = copy_bytes(b"*3\r\n:5\r\n*2\r\n+OK\r\n$-1\r\n*-1\r\n-ERR no\r\n");
     let Got(end, Array(items)) = parse_reply(b.as_bytes()) else { Panic.panic("array reply") };
     assert_eq(items.len, 3);
-    assert(is_int(items.get_ref_checked(0), 5), "integer");
-    let Array(inner) = items.get_ref_checked(1) else { Panic.panic("nested array") };
+    assert(is_int(&items[0], 5), "integer");
+    let Array(inner) = &items[1] else { Panic.panic("nested array") };
     assert_eq(inner.len, 2);
-    assert(is_simple(inner.get_ref_checked(0), b"OK"), "simple");
-    let Bulk(None) = inner.get_ref_checked(1) else { Panic.panic("nil bulk") };
-    let NilArray = items.get_ref_checked(2) else { Panic.panic("nil array") };
+    assert(is_simple(&inner[0], b"OK"), "simple");
+    let Bulk(None) = &inner[1] else { Panic.panic("nil bulk") };
+    let NilArray = &items[2] else { Panic.panic("nil array") };
     assert_eq(end, 27);
     let all = b.as_bytes();
     let Got(n, Error(e)) = parse_reply(&all[end..]) else { Panic.panic("error reply") };
@@ -1215,7 +1215,7 @@ fn client_replies() with Panic, Alloc {
     let Got(_, Array(items)) = parse_reply(reply_bytes(&Reply::Bulks(vs)).as_bytes()) else {
         Panic.panic("bulks round trip")
     };
-    let Bulk(Some(v)) = items.get_ref_checked(0) else { Panic.panic("bulks item") };
+    let Bulk(Some(v)) = &items[0] else { Panic.panic("bulks item") };
     assert(v.as_bytes() == b"v", "bulks round trip");
 }
 

@@ -1,7 +1,7 @@
 // corpus.md §5.W.17 A-generic-sort-facts-trait-call ✅ R-OverflowFact × R-EntryFact: the proved element reads of a generic `is_sorted` after a trait op handed `&T` (decisions 830, 835; formerly R-EntryFact, a design limit of decision 652)
 // `less` is handed `&T`, which holds nothing to write through but values of `T`, so the perform writes all storage a handle may reach (R-OverflowFact clause 8): `v` borrows a `Buf`, which holds a shape, from a parameter no handle reaches (a borrow of it through a `Ref` would be `Shared`, R-ShapeStable at the caller), so `v.len` keeps `i < v.len`. Before decision 835 the loop's `ok = false` also forgot every field read through a borrow; before decision 830 the perform did. `[1, 2]` is sorted: value 1.
 //~ OUTCOME value 1
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 effect Less<Self_> {
     tail op less(__self: &Self_, other: &Self_) -> Bool;
 }

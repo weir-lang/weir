@@ -2,7 +2,7 @@
 // The element range `buf_mut` lends has its own exclusive loan; a write through it ends every loan of an overlapping place, `&v` among them (decision 644). Static only.
 //~ ERROR R-Loan @12
 //~ ERROR R-Loan @13
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut as buf_mut};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut as buf_mut};
 fn main[a: Alloc, f: Free]() -> Int {
     let v = buf_with_capacity<Int>[a](1usize);
     buf_push<Int>[a](&mut v, 1);

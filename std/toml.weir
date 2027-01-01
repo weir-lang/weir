@@ -61,9 +61,9 @@
 // before it builds). Errors are `Throw<Fail>` inside, a `Fail` being static text and a span, so
 // throwing allocates nothing; `read` catches the first and finds its place, a `TomlError`.
 use buf::{Buf};
-use bytes::{contains, decimal_tail, digit_value, find, find_byte, hex_digit, is_ascii_alphanumeric, is_ascii_digit, parse_f64};
+use bytes::{contains, decimal_tail, digit_value, find, find_byte, hex_digit, parse_f64};
 use clone::{Clone, DeriveClone};
-use cmp::{Eq, DeriveEq, Hasher, min};
+use cmp::{Eq, DeriveEq, Hasher, Order, min};
 use debug::{Debug, DeriveDebug};
 use json::{Json, Map, Number, Unexpected};
 use math::{};
@@ -305,7 +305,7 @@ impl Table {
     // Whether entry `i` is named `key`.
     fn key_is(&self, i: usize, key: &[u8]) -> Bool {
         if i < self.entries.len() {
-            let e = self.entries.get_ref(i);
+            let e = &self.entries[i];
             e.key.as_bytes() == key
         } else {
             false
@@ -323,7 +323,7 @@ impl Table {
         let s = key_hash(key) & mask;
         for _ in 0..n {
             if s < n {
-                let v = self.index.get(s);
+                let v = self.index[s];
                 if v == NONE { return None }
                 let i = usize::from(v);
                 if i < self.entries.len() && self.key_is(i, key) { return Some(i) }
@@ -336,7 +336,7 @@ impl Table {
     /// The value of `key`.
     pub fn get(&self, key: &[u8]) -> Option<&{self} Value> {
         match self.find(key) {
-            Some(i) => Some(&self.entries.get_ref(i).value),
+            Some(i) => Some(&self.entries[i].value),
             _ => None,
         }
     }
@@ -344,7 +344,7 @@ impl Table {
     /// The value of `key`, to change it.
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&{self} mut Value> {
         match self.find(key) {
-            Some(i) => Some(&mut self.entries.get_mut(i).value),
+            Some(i) => Some(&mut self.entries[i].value),
             _ => None,
         }
     }
@@ -352,7 +352,7 @@ impl Table {
     /// The entry of `key`: its value with the key's and the value's spans.
     pub fn get_entry(&self, key: &[u8]) -> Option<&{self} Entry> {
         match self.find(key) {
-            Some(i) => Some(self.entries.get_ref(i)),
+            Some(i) => Some(&self.entries[i]),
             _ => None,
         }
     }
@@ -367,25 +367,25 @@ impl Table {
     fn sorted<r>(&self) -> Buf<usize> in r with Alloc in r {
         let idx: Buf<usize> in r = Buf::with_capacity(self.entries.len());
         for i in 0..self.entries.len() { idx.push(i) }
-        idx.sort_by(|a, b| self.key_less(*a, *b));
+        idx.sort_by(|a, b| self.key_order(*a, *b));
         idx
     }
 
-    fn key_less(&self, a: usize, b: usize) -> Bool {
+    fn key_order(&self, a: usize, b: usize) -> Order {
         let n = self.entries.len();
         if a < n && b < n {
-            let x = self.entries.get_ref(a);
-            let y = self.entries.get_ref(b);
-            x.key.as_bytes() < y.key.as_bytes()
+            let x = &self.entries[a];
+            let y = &self.entries[b];
+            x.key.as_bytes().cmp(&y.key.as_bytes())
         } else {
-            false
+            Equal
         }
     }
 
     // Records every entry in an index of empty slots.
     fn refill(&mut self) {
         for i in 0..self.entries.len() {
-            let e = self.entries.get_ref(i);
+            let e = &self.entries[i];
             let h = key_hash(e.key.as_bytes());
             self.index_put(h, i);
         }
@@ -397,7 +397,7 @@ impl Table {
         let mask = n -% 1;
         let s = h & mask;
         for _ in 0..n {
-            if s < n && self.index.get(s) == NONE {
+            if s < n && self.index[s] == NONE {
                 self.index.replace_at(s, i.wrap::<u32>());
                 return
             }
@@ -452,7 +452,7 @@ impl<r> Table in r {
         Alloc in r,
     {
         match self.find(key.as_bytes()) {
-            Some(i) => { Some(replace(&mut self.entries.get_mut(i).value, value)) },
+            Some(i) => { Some(replace(&mut self.entries[i].value, value)) },
             _ => {
                 self.push_entry(Entry { key, key_span: Span::at(0), value, span: Span::at(0) });
                 None
@@ -467,7 +467,7 @@ impl<r> Table in r {
         key: String in r,
         value: Value in r,
     ) -> &{self} mut Value in r with Alloc in r {
-        if let Some(i) = self.find(key.as_bytes()) { return &mut self.entries.get_mut(i).value };
+        if let Some(i) = self.find(key.as_bytes()) { return &mut self.entries[i].value };
         &mut self.push_entry(Entry { key, key_span: Span::at(0), value, span: Span::at(0) }).value
     }
 
@@ -479,7 +479,7 @@ impl<r> Table in r {
         key: String in r,
         make: fn() -> Value in r,
     ) -> &{self} mut Value in r with Alloc in r {
-        if let Some(i) = self.find(key.as_bytes()) { return &mut self.entries.get_mut(i).value };
+        if let Some(i) = self.find(key.as_bytes()) { return &mut self.entries[i].value };
         let value = make();
         &mut self.push_entry(Entry { key, key_span: Span::at(0), value, span: Span::at(0) }).value
     }
@@ -495,7 +495,7 @@ impl<r> Table in r {
         key: Utf8View,
         make: fn() -> Value in r,
     ) -> &{self} mut Value in r with Alloc in r {
-        if let Some(i) = self.find(key.bytes()) { return &mut self.entries.get_mut(i).value };
+        if let Some(i) = self.find(key.bytes()) { return &mut self.entries[i].value };
         let value = make();
         let k: String in r = String::with_capacity(key.len());
         let _ = k.push_view(key, 0, key.len());
@@ -551,7 +551,7 @@ impl Array {
 
     /// Element `i`'s value.
     pub fn get(&self, i: usize) -> Option<&{self} Value> {
-        if i < self.items.len() { Some(&self.items.get_ref(i).value) } else { None }
+        if i < self.items.len() { Some(&self.items[i].value) } else { None }
     }
 }
 
@@ -1622,7 +1622,7 @@ impl P {
         let at = self.pos;
         if at < self.toks.len() {
             self.pos = at +% 1;
-            Some(self.toks.get(at))
+            Some(self.toks[at])
         } else {
             None
         }
@@ -1634,7 +1634,7 @@ impl P {
 
     fn peek_at(&self, k: usize) -> Option<Tok> {
         let at = self.pos +% k;
-        if at < self.toks.len() { Some(self.toks.get(at)) } else { None }
+        self.toks.get(at).copied()
     }
 
     fn next_if(&mut self, k: Tk) -> Option<Tok> {
@@ -1656,7 +1656,7 @@ impl P {
         while i > 0 {
             i -%= 1;
             if i < self.toks.len() {
-                let t = self.toks.get(i);
+                let t = self.toks[i];
                 match t.kind {
                     Tk::Ws | Tk::Comment | Tk::Newline | Tk::Eof => {},
                     _ => return t.span(),
@@ -1786,7 +1786,7 @@ fn on_table<r>(p: &mut P in r, src: &[u8], open: Tok) with Throw<Fail>, Alloc in
         while i > 0 {
             i -%= 1;
             if i < p.toks.len() {
-                let t = p.toks.get(i);
+                let t = p.toks[i];
                 if t.kind != Tk::Ws {
                     last = t.after();
                     break;
@@ -2162,7 +2162,7 @@ fn is_basic_unescaped(c: u8) -> Bool {
 }
 
 fn is_bare_key_byte(c: u8) -> Bool {
-    is_ascii_alphanumeric(c) || c == b'-' || c == b'_'
+    c.is_ascii_alphanumeric() || c == b'-' || c == b'_'
 }
 
 fn is_hex(c: u8) -> Bool {
@@ -2518,7 +2518,7 @@ fn decode_unquoted_scalar<r>(raw: &[u8], base: usize, out: &mut String in r) -> 
 {
     if raw.len() == 0 { decode_invalid(raw, base) }
     let first = byte(raw, 0);
-    if !is_ascii_digit(first) && has_from(raw, 0, b' ') { decode_invalid(raw, base) }
+    if !first.is_ascii_digit() && has_from(raw, 0, b' ') { decode_invalid(raw, base) }
     match first {
         b'+' | b'-' => decode_sign_prefix(raw, base, out),
         b'_' => decode_datetime_float_or_integer(raw, base, 0, out),
@@ -2625,7 +2625,7 @@ fn decode_datetime_float_or_integer<r>(
     out: &mut String in r,
 ) -> Sk with Throw<Fail>, Alloc in r {
     let d = v;
-    while d < raw.len() && is_ascii_digit(raw[d]) { d +%= 1 }
+    while d < raw.len() && raw[d].is_ascii_digit() { d +%= 1 }
     if d >= raw.len() {
         ensure_no_leading_zero(raw, base, v);
         return decode_float_or_integer(raw, base, 0, Sk::Integer(10), out)
@@ -2668,7 +2668,7 @@ fn ensure_dec_uint(raw: &[u8], base: usize, v: usize, zero_prefix: Bool, invalid
     let digits: usize = 0;
     while i < raw.len() {
         let c = raw[i];
-        if is_ascii_digit(c) {
+        if c.is_ascii_digit() {
             digits +%= 1;
         } else if c != b'_' {
             break;
@@ -2707,7 +2707,7 @@ fn ensure_radixed_value(raw: &[u8], base: usize, s: usize, radix: u32) with Thro
             16 => is_hex(c),
             8 => c in b'0'..=b'7',
             2 => c == b'0' || c == b'1',
-            _ => is_ascii_digit(c),
+            _ => c.is_ascii_digit(),
         };
         // A non-ASCII char is one error at its first byte, as the crate's (by char) is.
         if !ok && c != b'_' && (c < 0x80 || c >= 0xC0) {
@@ -2755,7 +2755,7 @@ fn decode_float_or_integer<r>(
 }
 
 fn is_any_digit(c: u8, float: Bool) -> Bool {
-    if float { is_ascii_digit(c) } else { is_hex(c) }
+    if float { c.is_ascii_digit() } else { is_hex(c) }
 }
 
 fn decode_symbol<r>(
@@ -2823,7 +2823,7 @@ impl B {
         let at = self.pos;
         if at < self.evs.len() {
             self.pos = at +% 1;
-            Some(self.evs.get(at))
+            Some(self.evs[at])
         } else {
             None
         }
@@ -2831,7 +2831,7 @@ impl B {
 
     fn kind_at(&self, k: usize) -> Option<Ek> {
         let at = self.pos +% k;
-        if at < self.evs.len() { Some(self.evs.get(at).kind) } else { None }
+        if at < self.evs.len() { Some(self.evs[at].kind) } else { None }
     }
 
     fn is_at(&self, k: usize, kind: Ek) -> Bool {
@@ -2873,7 +2873,7 @@ fn entry_or_table<r>(
     inline: Bool,
 ) -> &{t} mut Entry in r with Alloc in r {
     match t.find(key.name.as_bytes()) {
-        Some(x) => t.entries.get_mut(x),
+        Some(x) => &mut t.entries[x],
         _ => {
             let made: Table in r = Table::implicit(dotted, inline);
             let value = Value::Table(made);
@@ -2891,7 +2891,7 @@ fn descend<r>(
     dotted: Bool,
 ) -> &{t} mut Table in r with Throw<Fail>, Alloc in r {
     if i >= path.len() { return t }
-    let key = path.get_ref(i);
+    let key = &path[i];
     let e = entry_or_table(t, key, dotted, false);
     match &mut e.value {
         Value::Array(a) => {
@@ -2932,7 +2932,7 @@ fn descend_inline<r>(
     i: usize,
 ) -> &{t} mut Table in r with Throw<Fail>, Alloc in r {
     if i >= path.len() { return t }
-    let key = path.get_ref(i);
+    let key = &path[i];
     let e = entry_or_table(t, key, true, true);
     match &mut e.value {
         Value::Table(c) => {
@@ -3243,7 +3243,7 @@ fn finish_table<r>(st: &mut State in r) with Throw<Fail>, Alloc in r {
     let parent = descend(&mut st.root, &path, 0, false);
     match parent.find(name.as_bytes()) {
         Some(i) => {
-            let e = parent.entries.get_mut(i);
+            let e = &mut parent.entries[i];
             if is_array {
                 match &mut e.value {
                     Value::Array(a) if a.of_tables => a.items.push(Item {
@@ -3281,7 +3281,7 @@ fn start_table<r>(st: &mut State in r, h: Header in r) with Throw<Fail>, Alloc i
             let parent = descend(&mut st.root, &h.path, 0, false);
             match parent.find(key.name.as_bytes()) {
                 Some(i) => {
-                    let e = parent.entries.get_mut(i);
+                    let e = &mut parent.entries[i];
                     let reopen = match &e.value {
                         Value::Table(t) => t.implicit && !t.dotted,
                         _ => false,
@@ -3350,7 +3350,7 @@ fn build_document<r>(b: &mut B in r, src: &[u8]) -> Table in r with Throw<Fail>,
 fn overflow_at<r>(ov: &Buf<Overflow> in r, s: Span) -> Option<Overflow> {
     let at = |o: &Overflow| o.span.start.cmp(&s.start);
     match ov.binary_search_by(at) {
-        Ok(k) => Some(ov.get(k)),
+        Ok(k) => Some(ov[k]),
         _ => None,
     }
 }
@@ -3362,7 +3362,7 @@ fn first_overflow<r>(t: &Table, ov: &Buf<Overflow> in r) -> Option<Overflow> wit
     for i in &order {
         let j = *i;
         if j < t.entries.len() {
-            let e = t.entries.get_ref(j);
+            let e = &t.entries[j];
             if let Some(o) = value_overflow(&e.value, e.span, ov) { return Some(o) }
         }
     }
@@ -3694,7 +3694,7 @@ fn push_value_pretty<r>(out: &mut String in r, v: &Value) with Alloc in r {
             let order: Buf<usize> in r = t.sorted();
             for k in 0.., &j in &order {
                 if j < t.entries.len() {
-                    let e = t.entries.get_ref(j);
+                    let e = &t.entries[j];
                     if k > 0 { out.push(',') }
                     out.push(' ');
                     push_key(out, e.key.as_bytes());
@@ -3733,9 +3733,9 @@ fn write_section<r>(out: &mut String in r, t: &Table, path: &[u8], element: Bool
         out.push_str(if element { "]]\n" } else { "]\n" });
     }
     for k in 0..order.len() {
-        let j = order.get(k);
+        let j = order[k];
         if j < t.entries.len() {
-            let e = t.entries.get_ref(j);
+            let e = &t.entries[j];
             match place(&e.value) {
                 Place::Line => {
                     push_key(out, e.key.as_bytes());
@@ -3748,9 +3748,9 @@ fn write_section<r>(out: &mut String in r, t: &Table, path: &[u8], element: Bool
         }
     }
     for k in 0..order.len() {
-        let j = order.get(k);
+        let j = order[k];
         if j < t.entries.len() {
-            let e = t.entries.get_ref(j);
+            let e = &t.entries[j];
             let p = place(&e.value);
             match p {
                 Place::Line => {},
@@ -3824,7 +3824,7 @@ fn layout<r>(src: &[u8]) -> Buf<Line> in r with Alloc in r {
     let i: usize = 0;
     let n = evs.len();
     while i < n {
-        let e = evs.get(i);
+        let e = evs[i];
         let header = e.kind == Ek::StdTableOpen || e.kind == Ek::ArrayTableOpen;
         if e.kind != Ek::SimpleKey && !header {
             i +%= 1;
@@ -3841,8 +3841,8 @@ fn layout<r>(src: &[u8]) -> Buf<Line> in r with Alloc in r {
         let name = e;
         if header {
             let k = i +% 1;
-            while k < n && evs.get(k).kind != Ek::SimpleKey { k +%= 1 }
-            if k < n { name = evs.get(k) }
+            while k < n && evs[k].kind != Ek::SimpleKey { k +%= 1 }
+            if k < n { name = evs[k] }
         }
         // To the newline that ends the line (outside any array or inline table).
         let depth: usize = 0;
@@ -3850,7 +3850,7 @@ fn layout<r>(src: &[u8]) -> Buf<Line> in r with Alloc in r {
         let end: usize = 0;
         let found = false;
         while i < n {
-            let x = evs.get(i);
+            let x = evs[i];
             i +%= 1;
             match x.kind {
                 Ek::Newline => if depth == 0 {
@@ -3980,7 +3980,7 @@ impl<r> Document in r {
         let after_root: Option<Line> = None;
         let k: usize = 0;
         while k < lines.len() {
-            let l = lines.get(k);
+            let l = lines[k];
             k +%= 1;
             match l.kind {
                 LineKind::RootKeyValue => {
@@ -3993,8 +3993,8 @@ impl<r> Document in r {
                 LineKind::Header => if key_matches(src, l.name, key, &mut scratch) {
                     // The section runs to the end of its last line before the next header.
                     let end = l.end;
-                    while k < lines.len() && lines.get(k).kind == LineKind::BodyKeyValue {
-                        end = lines.get(k).end;
+                    while k < lines.len() && lines[k].kind == LineKind::BodyKeyValue {
+                        end = lines[k].end;
                         k +%= 1;
                     }
                     cuts.push(sp(l.decor, end));

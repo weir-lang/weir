@@ -20,7 +20,7 @@
 //   weir interface examples/core/kvd.w    what each function may do, inferred or declared
 
 // ── 1. Wire protocol: typed errors, fixed-width integers, panic sites ──────
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::get as buf_get, Buf::get_ref as buf_ref, Buf::get_mut as buf_mut, Buf::replace_at as buf_replace};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::index as buf_get, Buf::index_ref as buf_ref, Buf::index_mut as buf_mut, Buf::replace_at as buf_replace};
 enum Reject: forget copy { BadOp(u8), TooLarge, Busy }
 enum Outcome: forget copy { Found(u32), Missing, Done, Failed(Reject) }
 struct Frame: forget copy { op: u8, key: u8, val: u16 }

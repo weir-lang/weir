@@ -2,7 +2,7 @@
 // The boundary of decision 912: a write through a payload binder of an element borrow lies in element storage, which still forgets every term read through an element borrow, `v.len` among them. Unchecked, the callback empties `v` and `get`'s entry fact fails.
 //~ ERROR R-EntryFact @12
 //~ UNCHECKED violation fact
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut as buf_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_mut as buf_mut};
 struct V: forget { len: usize }
 enum Slot: forget { Full(V), Empty }
 fn get(v: &V, i: usize) -> usize requires i < v.len { i }
