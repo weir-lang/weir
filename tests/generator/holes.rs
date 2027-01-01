@@ -466,6 +466,7 @@ holes! { |o, d|
     element_leads_on 30 [Loan] (o);
     lock_payload_mut 30 [Loan] (o);
     handed_past_range 30 [Loan] (o);
+    closure_beside_view 30 [Loan] (o);
     told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
@@ -18322,6 +18323,45 @@ impl<S: Source> Gen<S> {
             "fn {name}[k: {kind}]() -> Int {{ let c = 1; let n = 2; let t = 3; {body} }}"
         ));
         let call = Val::int(format!("{name}[{cap}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17376 (R-Loan *Handing*): a borrow of what an element's `&mut` points to, reached
+    /// through a view, a struct or a box, is handed on beside a closure that writes that by its
+    /// name, itself or by a callee: R-Loan; unchecked, frozen-referent. The twin, one draw in
+    /// three, writes another local: accepted, quiet.
+    fn closure_beside_view(&mut self, out: &mut Vec<String>) {
+        let (Some(al), Some(pn)) = (self.root_cap(CapK::Alloc), self.root_cap(CapK::Panic)) else {
+            return;
+        };
+        let [s, f, g, name] = ["CbS", "cb_f", "cb_g", "closure_beside_view"].map(|n| self.fresh(n));
+        let at = self.rng.below(3);
+        let el = "slice_ref_mut_checked<&mut Int>[p](&mut *y, 0usize)";
+        let (made, read) = match at {
+            0 => (el.to_string(), "**w"),
+            1 => (format!("{s}<&mut &mut Int> {{ t: {el} }}"), "**w.t"),
+            _ => (format!("new[k] ({el})"), "***w"),
+        };
+        let to = if self.rng.below(3) == 0 { "m" } else { "n" };
+        let write = match self.rng.below(2) {
+            0 => format!("{to} = 9"),
+            _ => format!("{g}(&mut {to})"),
+        };
+        let (row, caps, end) = match at {
+            2 => ("k: Alloc, ", format!("{al}, "), "destroy w; "),
+            _ => ("", String::new(), ""),
+        };
+        self.items
+            .push(format!("struct {s}<T: forget>: forget {{ t: T }}"));
+        self.items
+            .push(format!("fn {g}(x: &mut Int) -> Unit {{ *x = 9 }}"));
+        self.items.push(format!(
+            "fn {f}(x: &Int, f: fn() -> Unit) -> Int {{ let a = *x; f(); a +% *x }}"
+        ));
+        self.items.push(format!(
+            "fn {name}[{row}p: Panic]() -> Int {{ let n = 1; let m = 2; let a = [&mut n]; let y = slice_sub_mut_checked<&mut Int>[p](array_view_mut(&mut a), 0usize, 1usize); let w = {made}; let r = {f}(&{read}, || -> Unit {{ {write} }}); {end}r +% m }}"
+        ));
+        let call = Val::int(format!("{name}[{caps}{pn}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

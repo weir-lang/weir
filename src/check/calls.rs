@@ -1961,27 +1961,47 @@ impl<'p> Checker<'p> {
             };
             // What an operand lends past a range of elements it reaches as that range alone
             // (`reach_atoms`), which keeps two ranges apart (R-Disjoint). Through one range, or two
-            // that may share an element, both get to what the one writes there.
+            // that may share an element, both get to what the one writes there; so they do where the
+            // one writes it through no range: by its name, as a closure may (decision 17376).
             let past_ranges = || {
                 let ranges = |f: &Foot| -> BTreeSet<usize> {
                     (f.reach.iter().copied())
                         .filter(|&x| ctx.is_element(x))
                         .collect()
                 };
-                let (from, to) = (ranges(w), ranges(g));
-                if from.is_empty() || to.is_empty() {
+                let to = ranges(g);
+                if to.is_empty() {
                     return false;
                 }
                 let lent = match pj {
                     Some(p) => p.base.clone(),
                     None => ctx.contents(flow, &to),
                 };
-                (lent.iter()).any(|x| {
-                    w.writes.contains(x)
-                        && !apart.contains(x)
-                        && !ctx.loan_marker(*x)
-                        && !ctx.is_element(*x)
-                }) && self.atoms_meet(ctx, flow, &to, &from)
+                let shared: Vec<usize> = (lent.iter().copied())
+                    .filter(|x| {
+                        w.writes.contains(x)
+                            && !apart.contains(x)
+                            && !ctx.loan_marker(*x)
+                            && !ctx.is_element(*x)
+                    })
+                    .collect();
+                if shared.is_empty() {
+                    return false;
+                }
+                let from = ranges(w);
+                let code = a.closures.get(i).and_then(Option::as_deref);
+                let by_name = |x: usize| {
+                    code.is_some_and(|c| {
+                        (c.captured.iter()).any(
+                            |(n, _)| matches!(ctx.lookup(n), Some(&Binding::Local(l)) if l == x),
+                        )
+                    })
+                };
+                let past = |x: usize| {
+                    (from.iter()).any(|&r| ctx.contents(flow, &BTreeSet::from([r])).contains(&x))
+                };
+                shared.iter().any(|&x| by_name(x) || !past(x))
+                    || self.atoms_meet(ctx, flow, &to, &from)
             };
             if past_ranges() {
                 return true;
