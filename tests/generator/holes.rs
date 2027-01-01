@@ -18355,13 +18355,12 @@ impl<S: Source> Gen<S> {
             (format!("{s} {{ p: &z }}"), s.clone(), f.clone())
         };
         let (row, caps, lend) = if locks {
-            ("lk: Lock, ", format!("{lk}, "), "&")
+            ("lk: Lock, ", format!("{lk}, "), "slice_ref_checked")
         } else {
-            ("", String::new(), "&mut ")
+            ("", String::new(), "slice_ref_mut_checked")
         };
-        let hand = |w: &str| {
-            format!("{call}({lend}*slice_ref_mut_checked<{el}>[p](&mut *v, 0usize), &mut {w})")
-        };
+        let of = if locks { "&*v" } else { "&mut *v" };
+        let hand = |w: &str| format!("{call}({lend}<{el}>[p]({of}, 0usize), &mut {w})");
         self.items.push(format!(
             "fn {name}[{row}p: Panic]() -> Int {{ let z = 1; let x = 2; let y = 3; let s = [{made}]; let v = slice_sub_mut_checked<{el}>[p](array_view_mut(&mut s), 0usize, 1usize); let a = {}; a +% {} }}",
             hand("x"),
