@@ -3,7 +3,7 @@
 use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::OWNER_UNSEEN;
 use super::holders::PosKind;
-use super::loanstate::{LoanPlace, Receiver};
+use super::loanstate::{LoanPlace, Receiver, Route};
 use super::places::{Landing, RegionStore};
 use super::raw::lent_msg;
 use super::targets::Taken;
@@ -9393,7 +9393,7 @@ impl<'p> Checker<'p> {
             };
             let (mut deps, mut copies, mut values) = (BTreeSet::new(), Vec::new(), Vec::new());
             for (o, ty) in &c.moved {
-                self.task_copy((ctx, flow), (o, ty), (&mut deps, &mut copies));
+                self.task_copy((ctx, flow), (o, ty, None), (&mut deps, &mut copies));
                 values.push(ty.clone());
             }
             // A `copy` capture is copied where the literal is written, before later arguments
@@ -9405,7 +9405,12 @@ impl<'p> Checker<'p> {
                     let origins = (at_literal.into_iter().flat_map(|l| &l.origins))
                         .find_map(|(x, o)| (*x == id).then_some(o))
                         .unwrap_or_else(|| flow.origins(id));
-                    self.task_copy((ctx, flow), (origins, l.ty()), (&mut deps, &mut copies));
+                    // By the way the local leads, if it holds still what the copy does.
+                    let way = (origins == flow.origins(id))
+                        .then(|| self.way_behind(ctx, flow, id))
+                        .flatten();
+                    let of = (origins, l.ty(), way);
+                    self.task_copy((ctx, flow), of, (&mut deps, &mut copies));
                     values.push(l.ty().clone());
                 } else {
                     deps.insert(id);
@@ -9474,8 +9479,8 @@ impl<'p> Checker<'p> {
     fn task_copy(
         &self,
         (ctx, flow): (&Ctx, &Flow),
-        (o, ty): (&BTreeSet<usize>, &Ty),
-        (deps, copies): (&mut BTreeSet<usize>, &mut Vec<(BTreeSet<usize>, Ty)>),
+        (o, ty, way): (&BTreeSet<usize>, &Ty, Option<Route>),
+        (deps, copies): (&mut BTreeSet<usize>, &mut Vec<TaskCopy>),
     ) {
         let mut named = Vec::new();
         ty.held_regions(&mut named);
@@ -9490,7 +9495,7 @@ impl<'p> Checker<'p> {
         });
         let held = o.iter().copied().chain(owners);
         if self.has_mut_borrow(ty) || !self.value_handles(ty).is_empty() {
-            copies.push((held.collect(), ty.clone()));
+            copies.push((held.collect(), ty.clone(), way));
         } else {
             deps.extend(held);
         }
@@ -9624,7 +9629,7 @@ impl<'p> Checker<'p> {
         let mut deps = &task.deps | &ctx.reentry_deps(&task.enters);
         if !ctx.withs.contains(&info.level) {
             // Its own instance outlives it, and what its bound has its `with` inside.
-            let all = (task.copies.iter().flat_map(|(o, _)| o))
+            let all = (task.copies.iter().flat_map(|(o, ..)| o))
                 .chain(&deps)
                 .copied()
                 .collect();
@@ -9687,7 +9692,7 @@ impl<'p> Checker<'p> {
             return None;
         }
         let span = task.span;
-        for (held, ty) in &task.copies {
+        for (held, ty, way) in &task.copies {
             let id = ctx.locals.len();
             ctx.locals.push(LocalInfo::new(
                 "task copy",
@@ -9698,6 +9703,9 @@ impl<'p> Checker<'p> {
             ));
             flow.set(id, true);
             flow.set_origins(&ctx.locals, id, held.clone());
+            if let Some(way) = way {
+                flow.routes.insert(id, way.clone());
+            }
             ctx.scopes[s].push(("<task copy>".into(), Binding::Local(id)));
             deps.insert(id);
         }
@@ -9841,9 +9849,11 @@ impl<'p> Checker<'p> {
                             }
                         }
                         let task = match self.has_mut_borrow(t) {
-                            true => {
-                                task(BTreeSet::new(), vec![(o.clone(), t.clone())], VecSet::new())
-                            }
+                            true => task(
+                                BTreeSet::new(),
+                                vec![(o.clone(), t.clone(), None)],
+                                VecSet::new(),
+                            ),
                             false => task(o.clone(), Vec::new(), VecSet::new()),
                         };
                         Task { backs, ..task }

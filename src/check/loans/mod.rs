@@ -1423,7 +1423,16 @@ impl Checker<'_> {
         }
         // Somewhere below what one argument lends.
         let route = match &srcs[..] {
-            [of] if state.is_none() && flow.origins.is_unheld(l) => flow.routes.get(of).cloned(),
+            [of] if state.is_none() && flow.origins.is_unheld(l) => {
+                let of = *of;
+                // Out of a local lent whole: in what that holds, or behind it.
+                let mut lent = ctx.nodes.loans[&of].base.iter().copied();
+                let holder = match (lent.next(), lent.next()) {
+                    (Some(x), None) if matches!(ctx.locals[x].kind, LocalKind::Var(_)) => Some(x),
+                    _ => None,
+                };
+                (flow.routes.get(&of).cloned()).or_else(|| self.way_behind(ctx, flow, holder?))
+            }
             _ => None,
         };
         match route {

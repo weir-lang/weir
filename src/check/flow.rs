@@ -3705,7 +3705,7 @@ pub(super) struct ClosureSig {
 pub(super) struct Task {
     pub(super) uid: usize,
     pub(super) deps: BTreeSet<usize>,
-    pub(super) copies: Vec<(BTreeSet<usize>, Ty)>,
+    pub(super) copies: Vec<TaskCopy>,
     pub(super) values: Vec<Ty>,
     pub(super) enters: VecSet<usize>,
     pub(super) backs: VecSet<usize>,
@@ -3713,6 +3713,10 @@ pub(super) struct Task {
     pub(super) of: Option<String>,
     pub(super) span: Span,
 }
+
+/// A value a task holds in its frame: what it holds, its type, and the way to all that leads to
+/// where one is known (`Checker::way_behind`).
+pub(super) type TaskCopy = (BTreeSet<usize>, Ty, Option<Route>);
 
 impl Task {
     /// The record the code a literal is written in inherits, its nodes renamed by `g` (those
@@ -3724,7 +3728,7 @@ impl Task {
             uid: self.uid,
             deps: names(&self.deps),
             copies: (self.copies.iter())
-                .map(|(o, t)| (names(o), t.clone()))
+                .map(|(o, t, _)| (names(o), t.clone(), None))
                 .collect(),
             values: self.values.clone(),
             enters: self.enters.clone(),
