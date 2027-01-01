@@ -377,6 +377,11 @@ impl CapBound {
     pub(super) fn satisfies(&self, n: &Narrowing) -> bool {
         self.narrow(n) == *self
     }
+    /// Whether this bound admits every capability `o`, one of the same effect at arguments of
+    /// its own, does.
+    pub(super) fn admits(&self, o: &CapBound) -> bool {
+        self.violations(&o.0, true, None).is_empty() && self.1.is_subset(&o.1)
+    }
     /// The components of this bound that `s` misses, each at the bound's value (R-Bound's
     /// component table, one comparison per row); the row only if `row`. The comparisons that
     /// read where `s` is supplied (`portable` of a token lent there, `inside`) ask `at`, which

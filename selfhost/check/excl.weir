@@ -1531,14 +1531,14 @@ impl Lending {
     }
 
     // What a copy of the value at `s` reborrows: somewhere in the storage where the `&mut`s held there lead,
-    // a local only as one of their loans lends it. No path says where each of them does.
+    // a local only as one of their loans lends it. Of the path only what all those have in common is known:
+    // nothing where some of it is lent by none, or by one that may lend another place.
     pub fn reborrowed(&mut self, cx: &mut Cx, s: &Spot) -> Spot with Alloc, Panic {
         let out = Spot {
             base: self.behind(cx, &s.base),
             through: s.through.clone(),
             ..Spot::new()
         };
-        out.path.push(At::Any);
         let lent: BitSet<Dep> = BitSet::new();
         let held = self.exclusive(&self.contents(&s.base));
         for d in &held {
@@ -1554,8 +1554,33 @@ impl Lending {
         for &d in &elsewhere {
             out.base.remove(d);
         };
+        out.path = self.shared_path(&out.through, &out.base);
         out.within = self.starts_of(cx, &held, &out.base, &s.base);
         out
+    }
+
+    // Where in `storage` the `&mut`s that the exclusive ones of `loans` lent may lead.
+    fn shared_path(&self, loans: &BitSet<Dep>, storage: &BitSet<Dep>) -> Buf<At> with Alloc, Panic {
+        let path: Buf<At> = Buf::new();
+        let left = storage.clone();
+        let first = true;
+        for d in loans {
+            let l = self.loan(d) ?? continue;
+            if !l.excl || !meets(&l.at.base, storage) { continue };
+            if l.holder || !l.at.also.is_empty() {
+                path.clear();
+                path.push(At::Any);
+                return path
+            };
+            let own = l.at.base.clone();
+            own.difference_with(&l.at.behind);
+            left.difference_with(&own);
+            if first { path = l.at.path.clone() } else { agrees(&mut path, &l.at.path) };
+            first = false
+        };
+        if !left.is_empty() { path.clear() };
+        if !(path.last() is Some(At::Any)) { path.push(At::Any) };
+        path
     }
 
     // What the storage that shared loans alone of `of` lend is, which no write through them lands on.
@@ -2396,7 +2421,8 @@ impl Lending {
     }
 
     // A loan of `s` lends too what the `&mut`s held there point to: it ends the loans of that but
-    // `keep` and what the storage holds itself, a shared one only the exclusive ones.
+    // `keep`, what the storage holds itself and what one of its own that leads to no other borrow was taken
+    // through, which who has that may use again after; a shared one only the exclusive ones.
     fn pierces(&mut self, cx: &mut Cx, s: &Spot, keep: &BitSet<Dep>, shared: Bool, e: End) with
         Alloc,
         Panic,
@@ -2431,6 +2457,12 @@ impl Lending {
         for d in &excl { if let Some(l) = self.loan(d) { direct.difference_with(&l.at.through) } };
         let keep = keep.clone();
         keep.union_with(&held);
+        for d in &own {
+            let l = self.loan(d) ?? continue;
+            if self.held(&l.at.base).is_empty() {
+                keep.union_with(&self.above(&only(d)));
+            }
+        };
         if shared {
             for d in &self.web.held_loans(&self.now) {
                 if !self.is_excl(d) {

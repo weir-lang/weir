@@ -1,0 +1,52 @@
+# A thread takes the stack that an ended one gave back: six branches each start a `par` of twenty and more, one
+# after another, each time of another width, and by turns on stacks of another size, so that one that is kept is
+# often not what is asked for, or too large to be kept (17880). No two threads have one.
+-- file kept.weir
+use std::string::{println};
+
+effect Many default cross {
+    fn run(n: usize, times: usize);
+}
+
+// Each branch writes 8 KiB of its stack and reads them again behind an atomic.
+fn wrote(i: usize, met: &Atomic<usize>) -> Bool {
+    let a = [0u8; 8192];
+    let v = i.wrap::<u8>() | 1;
+    for b in &mut a { *b = v };
+    met.fetch_add(1, Relaxed);
+    a.iter().all(|b| *b == v)
+}
+
+handler Starts(bad: &Atomic<usize>, met: &Atomic<usize>): shared cross for Many with th: Threads {
+    fn run(n, times) {
+        par[th] j in 0..6 {
+            for t in 0..times {
+                let w = n +% (t & 15);
+                par[th] i in 0..w {
+                    if !wrote(j *% 32 +% i, self.met) {
+                        self.bad.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() with Stdout, Threads {
+    let (bad, met) = (atomic(0usize), atomic(0usize));
+    with m = Starts(&bad, &met) {
+        // The sizes come and go, so a stack that is kept is often of another.
+        for bytes in [0usize, 1 << 20, 0, 64 << 20, 300 << 20, 1 << 20] {
+            stack_size(bytes);
+            m.run(20, 16)
+        }
+    };
+    println(f"{met.load(Relaxed)} {bad.load(Relaxed)} {threads_refused()}")
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" build -O -o kept kept.weir || exit 1
+timeout 60 ./kept
+-- run bash go.sh
+-- out
+15840 0 0

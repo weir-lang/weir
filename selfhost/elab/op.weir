@@ -9,8 +9,7 @@ use ast::{Lane, MatchMode, Mutability};
 use builtin;
 use builtin::{Bits, Convert, Float, Op};
 use diag::{Diagnostic, Edit, Fix, FixClass};
-use elab::call::{known_core, lowered};
-use elab::cap::{Need, lacks, panic_cap};
+use elab::cap::{Need, in_scope, lacks, panic_cap};
 use elab::core::{ArithOp, Arm, BlockId, Call, Callee, Cap, Node, NodeId, Pat, Stmt, Waiting};
 use elab::core::{Written};
 use elab::cx::{Cx};
@@ -18,14 +17,16 @@ use elab::fault::{Rule};
 use elab::hir::{BinOp, Expr, ExprId, UnOp};
 use elab::infer::{Lit};
 use elab::lower::{expr, scoped};
-use elab::name::{BITS, CMP, EQ, EQ_OP, INT as INT_NAME, MAX, MIN, Name, ORD, ORDER, PANIC};
+use elab::name::{BITS, CMP, CMP_SLICE, EQ, EQ_OP, EQ_SLICE, INT as INT_NAME, MAX, MIN, Name, ORD};
+use elab::name::{ORDER, PANIC};
 use elab::name::{SIMD};
 use elab::place::{one_borrow, one_deref};
 use elab::prog::{Item};
 use elab::show;
 use elab::show::{shown};
 use elab::trait_call;
-use elab::types::{BOOL, DataId, EffectId, INT, NO_TYS, Ty, TyId, U32, USIZE};
+use elab::types::{BOOL, DataId, EffectId, INT, NO_TYS, PARAMS, Ty, TyId, U32};
+use elab::types::{USIZE};
 use place::{Place};
 use refuse::{Refuse, Refusing};
 use table::{Span, put, rows};
@@ -832,38 +833,34 @@ fn is_borrow(cx: &Cx, n: NodeId) -> Bool with Panic {
 }
 
 // `l op r` through `std::cmp`'s impl for `t`, the operands `depth` borrows above it: `Eq::eq`, or
-// `Ord::cmp` against `Order`'s variants. A `&[T]` with no impl of its own compares by `T`'s, element
-// by element.
+// `Ord::cmp` against `Order`'s variants. Two `&[T]` have an impl where `T` names no type parameter; else,
+// and where a capability in scope serves `T`, they compare by that of `T`, as slices of it
+// (`Eq::eq_slice`, `Ord::cmp_slice`), so generic code needs no more than `T`'s bound.
 fn through_std(cx: &mut Cx, o: BinOp, l: NodeId, r: NodeId, t: TyId, depth: usize) -> NodeId with
     Refusing,
 {
     let equal = o == BinOp::Eq || o == BinOp::Ne;
     let by = std_trait(cx, if equal { EQ } else { ORD });
-    let served = trait_call::implements(cx, by, t);
-    let elements = !served && by_elements(cx, by, t);
-    if !served && !elements { return no_impl(cx, o, t) };
+    let of = element(cx, t);
+    if !trait_call::implements(cx, by, of ?? t) { return no_impl(cx, o, t) };
+    if let Some(u) = of {
+        let fixed = cx.infer.fixed(&mut cx.types, u);
+        if !cx.types.has(fixed, PARAMS) && !in_scope(cx, by, u) { of = None }
+    };
+    let this = of ?? t;
     let bind_r = needs_temporary(cx, r, depth);
     let bind_l = needs_temporary(cx, l, depth) || (bind_r && !cx.core.is_place(l));
     let l = lent(cx, l, t, depth, bind_l);
     let r = lent(cx, r, t, depth, bind_r);
-    let slices = if elements {
-        let l = through(cx, l, 1);
-        let r = through(cx, r, 1);
-        lowered(cx, &[l, r], Span::none())
-    } else {
-        Span::none()
-    };
+    let (l, r) = if of.is_some() { (through(cx, l, 1), through(cx, r, 1)) } else { (l, r) };
     if equal {
-        if elements { return known_core(cx, "eq_slices__std__cmp", slices, Some(BOOL)) };
-        return trait_call::on(cx, by, EQ_OP, t, &[l, r], Some(BOOL))
+        let method = if of.is_some() { EQ_SLICE } else { EQ_OP };
+        return trait_call::on(cx, by, method, this, &[l, r], Some(BOOL))
     };
     let Some(Item::Data(order)) = cx.prog.item(ORDER) else { cx.later("`std::cmp`'s `Order`") };
     let answer = cx.types.of(Ty::Named(order, None, NO_TYS));
-    let call = if elements {
-        known_core(cx, "cmp_slices__std__cmp", slices, Some(answer))
-    } else {
-        trait_call::on(cx, by, CMP, t, &[l, r], Some(answer))
-    };
+    let method = if of.is_some() { CMP_SLICE } else { CMP };
+    let call = trait_call::on(cx, by, method, this, &[l, r], Some(answer));
     let yes = answers(cx, order, o, true);
     let no = answers(cx, order, o, false);
     let arms = put(&mut cx.core.arms, &[yes, no]);
@@ -880,15 +877,10 @@ fn no_impl(cx: &mut Cx, o: BinOp, t: TyId) -> NodeId with Alloc, Panic {
     };
     let of = element(cx, t) ?? t;
     if of != t {
-        let alone = match cx.form_of(of) {
-            Ty::Float(_) => Some("a float"),
-            Ty::Borrow(_, s, _) if cx.form_of(s) is Ty::Slice(_) => Some("a slice"),
-            _ => None,
-        };
-        if let Some(what) = alone {
+        if cx.form_of(of) is Ty::Float(_) {
             return cx.wrong(
                 Rule::Type,
-                f"`{text}` on two slices compares their elements by the impl of `{by}` for the element type, which {what} has none of, though `{text}` takes two of them: compare the lengths, then the elements in a loop, `for x in a, y in b {{ … }}`",
+                f"`{text}` on two slices compares their elements by the impl of `{by}` for the element type, which a float has none of, though `{text}` takes two of them: compare the lengths, then the elements in a loop, `for x in a, y in b {{ … }}`",
             )
         }
     };
@@ -920,12 +912,6 @@ fn element(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
     let Ty::Borrow(_, s, _) = cx.form_of(t) else { return None };
     let Ty::Slice(u) = cx.form_of(s) else { return None };
     Some(u)
-}
-
-// Whether `t` is a `&[T]` whose `T` has an impl of `e`.
-fn by_elements(cx: &mut Cx, e: EffectId, t: TyId) -> Bool with Alloc, Panic {
-    let Some(u) = element(cx, t) else { return false };
-    trait_call::implements(cx, e, u)
 }
 
 fn std_trait(cx: &Cx, core: Name) -> EffectId with Panic, Refuse {

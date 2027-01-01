@@ -555,8 +555,8 @@ pub struct ConstDecl {
     pub eval: ConstEval,
 }
 
-/// `canon<σ̄> E<τ̄> = H<ā>;` (R-Canon): `H` at `ā` is the canonical handler of `E` at every
-/// instance of `τ̄`.
+/// `canon<σ̄> E<τ̄> = H<ā> { f = g, … };` (R-Canon): `H` at `ā` is the canonical handler of `E`
+/// at every instance of `τ̄`, where a call of each `f` runs its `g` (R-Override).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanonDecl {
     pub tparams: Vec<TypeParam>,
@@ -566,6 +566,16 @@ pub struct CanonDecl {
     pub handler: String,
     pub handler_span: Span,
     pub targs: Vec<(Ty, Span)>,
+    pub overrides: Vec<Override>,
+    pub span: Span,
+}
+
+/// `f = g` in a `canon` declaration's braces (R-Override): function `f`, generic in the trait's
+/// arguments, runs as `g` where the declaration serves them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Override {
+    pub provided: String,
+    pub by: String,
     pub span: Span,
 }
 
@@ -1466,6 +1476,7 @@ impl SpansMut for CanonDecl {
             handler: _,
             handler_span,
             targs,
+            overrides,
             span,
         } = self;
         tparams.spans_mut(f);
@@ -1473,6 +1484,7 @@ impl SpansMut for CanonDecl {
         effect_args.spans_mut(f);
         handler_span.spans_mut(f);
         targs.spans_mut(f);
+        overrides.iter_mut().for_each(|o| o.span.spans_mut(f));
         span.spans_mut(f);
     }
 }

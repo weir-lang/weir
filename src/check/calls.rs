@@ -3479,7 +3479,18 @@ impl<'p> Checker<'p> {
                                 self.idx.may_point_at_code(l.ty())
                             }
                             LocalKind::Var(_) | LocalKind::SelfField { .. } => {
-                                self.idx.may_borrow_into(l.ty(), t.ty())
+                                // No `&mut` leads into one that this item borrows so nowhere
+                                // (clause 7): what can hold no other borrow is not given it.
+                                let never = || {
+                                    let of = Box::new(t.ty().clone());
+                                    matches!(t.kind, LocalKind::Var(_))
+                                        && self.live.lent_mut(item, &t.name).is_empty()
+                                        && self.idx.borrows_unlike(
+                                            &Ty::Borrow(Mutability::Shared, of, None),
+                                            l.ty(),
+                                        )
+                                };
+                                self.idx.may_borrow_into(l.ty(), t.ty()) && !never()
                             }
                             LocalKind::Referent => true,
                             LocalKind::SelfState => {
@@ -4356,7 +4367,7 @@ impl<'p> Checker<'p> {
 
     /// What a call's answer of type `ret` depends on of the shapes of the storage `own` and of what
     /// that reaches through its borrows (R-ShapeStable clause 7): those it can borrow into (clause
-    /// 10), each of the storage it lies in.
+    /// 10), each of the storage it lies in. A clause's frame is not among them.
     fn shape_lent(
         &mut self,
         ctx: &mut Ctx,
@@ -4366,7 +4377,8 @@ impl<'p> Checker<'p> {
     ) -> BTreeSet<usize> {
         let mut there = ctx.storage_reach(flow, own);
         there.retain(|&s| {
-            (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
+            ctx.locals[s].kind != LocalKind::Frame
+                && (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
         });
         self.shape_of(ctx, there, false)
     }
@@ -4390,17 +4402,27 @@ impl<'p> Checker<'p> {
         let mut borrows = Vec::new();
         self.borrow_positions(ret, &mut borrows);
         let plain = !open(ret) && borrows.iter().all(|b| matches!(b, Ty::Borrow(..)));
-        let held = (origins.iter().enumerate())
+        // Nor of what lies further in, past the borrows that storage holds.
+        let raw = |x: usize| (ctx.stood_ty(x)).is_none_or(|t| open(t) || self.idx.holds_foreign(t));
+        let keeps = |x: &usize| {
+            self.may_hold(ctx, flow, Some(ret), *x)
+                || match ctx.nodes.loans.get(x) {
+                    Some(l) => l.base.union(&l.behind).any(|&b| raw(b)),
+                    None => raw(*x),
+                }
+        };
+        (origins.iter().enumerate())
             .flat_map(|(i, o)| match pts.get(i) {
                 Some(p @ Ty::Borrow(..))
                     if plain && !open(p) && self.lends_held_only(ret, Some(p), None) =>
                 {
-                    ctx.contents(flow, o)
+                    let mut held = ctx.reach_handed(flow, &ctx.contents(flow, o));
+                    held.retain(keeps);
+                    held
                 }
-                _ => o.clone(),
+                _ => ctx.reach_handed(flow, o),
             })
-            .collect();
-        ctx.reach_handed(flow, &held)
+            .collect()
     }
 
     /// R-Home for capability `c` supplied for `p` of `unit`: the slot of `p`'s region (`_`

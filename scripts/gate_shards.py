@@ -2,10 +2,12 @@
 """What a run of .github/workflows/gate.yml tests, and on which runner (docs/process.md §8).
 
 The binaries are those `just land` runs: cargo's, but for the sweeps scripts/land_dispatch.sh names in
-`later`, and the justfile's `selfhost_suites`. Both lists are read where they stand.
+`later`, and the justfile's `selfhost_suites`. Both lists are read where they stand. With them the
+gate in Weir (selfhost/gate.weir), as `just by=self quick` has it, in two of its parts.
 
   gate_shards.py plan <shards>                   the matrix, as JSON: a name and its suites each
-  gate_shards.py run <suite>[:<i>/<n>]…          runs them on the built tree, each one after another
+  gate_shards.py run <suite>[:<i>/<n>]…          runs them on the built tree, each one after another,
+                                                 `in-weir:<part>+<part>` being parts of the gate in Weir,
                                                  whatever failed before it, and exits 1 if any did
   gate_shards.py said <run id | gate/<name>>     what a run on GitHub found: its commit, then each red
                                                  job with the first case that failed; exits 1 unless
@@ -24,11 +26,19 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # What each spent at a landing, in CPU-seconds; one that is not here counts as SHORT.
 COSTS = ROOT / "scripts/gate_costs.txt"
 SHORT = 60.0
+LIBRARIES = ("/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib")
 # The suites longer than a runner's share, cut by case.
 CUT = {"native": 5, "selfhost_programs": 2}
 # Of these a landing judges every twentieth case (tests/common/selfhost.rs `sample`); this judges every
 # tenth, which holds the landing's and as many again.
 SAMPLED = {"selfhost_native", "selfhost_run", "selfhost_tool"}
+# The parts of the gate in Weir, a runner each: `std` is as long as the rest. `native` is the suites'.
+IN_WEIR = {
+    "the gate in Weir, std": ["std"],
+    "the gate in Weir, the rest": [
+        "corpus", "surface", "oracle", "fixes", "examples", "fmt", "printed", "spec", "cases", "lsp",
+    ],
+}
 CARGO = ["cargo", "test", "--locked", "--profile", "gate"]
 
 
@@ -64,7 +74,8 @@ def plan(shards: int) -> list[dict]:
         for _, names in held
         if names
     ]
-    return jobs + [{"name": f"{s} {i + 1} of {n}", "suites": f"{s}:{i}/{n}"} for s, n in CUT.items() for i in range(n)]
+    jobs += [{"name": f"{s} {i + 1} of {n}", "suites": f"{s}:{i}/{n}"} for s, n in CUT.items() for i in range(n)]
+    return jobs + [{"name": name, "suites": "in-weir:" + "+".join(parts)} for name, parts in IN_WEIR.items()]
 
 
 def target(suite: str) -> list[str]:
@@ -81,18 +92,37 @@ def cases(suite: str, i: int, n: int) -> list[str]:
     return names[i::n]
 
 
+def in_weir(parts: list[str]) -> int:
+    """The gate in Weir over `parts`, compiled by the compiler in Weir that the suites ran by, its
+    command lines answered by the `weir` beside it (tests/common/selfhost.rs)."""
+    made = max((ROOT / "target/tmp").glob("selfhost-*/weir"), key=lambda p: p.stat().st_mtime).parent
+    libraries = [next(filter(os.path.exists, (f"{d}/{l}" for d in LIBRARIES))) for l in ("libc.so.6", "libm.so.6")]
+    gate = made / "gate"
+    built = subprocess.run(
+        [made / "asm", "-O", "selfhost/gate.weir", made / "rt.o", made / "rt_dev.o", *libraries, "-o", gate], cwd=ROOT
+    )
+    if built.returncode != 0:
+        return built.returncode
+    only = [a for p in parts for a in ("--only", p)]
+    env = os.environ | {"WEIR_ROOT": str(ROOT)}
+    return subprocess.run([gate, *only, "--weir", made / "weir"], cwd=ROOT, env=env).returncode
+
+
 def run(args: list[str]) -> int:
     failed = []
     for arg in args:
         suite, _, part = arg.partition(":")
-        command = [*CARGO, "--no-fail-fast", *target(suite)]
-        if part:
-            i, n = map(int, part.split("/"))
-            command += ["--", "--exact", *cases(suite, i, n)]
         print(f"::group::{arg}", flush=True)
         began = time.monotonic()
-        env = os.environ | ({"WEIR_SELFHOST_STEP": "10"} if suite in SAMPLED else {})
-        status = subprocess.run(command, cwd=ROOT, env=env).returncode
+        if suite == "in-weir":
+            status = in_weir(part.split("+"))
+        else:
+            command = [*CARGO, "--no-fail-fast", *target(suite)]
+            if part:
+                i, n = map(int, part.split("/"))
+                command += ["--", "--exact", *cases(suite, i, n)]
+            env = os.environ | ({"WEIR_SELFHOST_STEP": "10"} if suite in SAMPLED else {})
+            status = subprocess.run(command, cwd=ROOT, env=env).returncode
         print("::endgroup::", flush=True)
         print(f"{arg}: exit {status}, {time.monotonic() - began:.0f} s", flush=True)
         if status != 0:

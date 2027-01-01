@@ -389,6 +389,12 @@ fn call_graph<'p>(idx: &Decls<'p>) -> CallGraph<'p> {
                 }
             });
         }
+        // Which of them a call runs is known only at instantiation (R-Override clause 6).
+        if let Unit::Fn(n) = unit {
+            let by = || idx.overrides_of(n).map(Unit::Fn);
+            out.extend(by());
+            frame_out.extend(by());
+        }
         // A trait bound's clause ends in `loop {}` only to take its op's type: whether it
         // diverges is what the trait declares, each op `terminates` or not (R-Canon clause 4).
         if let Unit::Handler(n) = unit

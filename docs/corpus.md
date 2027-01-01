@@ -13937,7 +13937,7 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 
 **R-shape-canon-other-param-borrow** ❌ R-Escape: R-ShapeStable clause 12, R-shape-canon-other-param with `T` not `owned` and instantiated at a struct holding a borrow: `T` is open by its own bound, so the result stays tied
 
-**R-shape-canon-other-param-in-unit** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, `K: canon(KRef2<U>)` lending its `&U` argument opens `U`, so `next`'s write of `it.at: Option<U>` may move what an `&T` item borrows inside a `U`; the cost of decision 13050's rule, noted at the loss naming `K`'s bound
+**R-shape-canon-other-param-in-unit** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, `K: canon(KRef2<U>)` lending its `&U` argument opens `U`, so `next`'s write of `it.at: Option<U>` may move what an `&T` item borrows inside a `U`, the list's cell keeping its `&` from freezing it (clause 4); the cost of decision 13050's rule, noted at the loss naming `K`'s bound
 
 **R-shape-canon-other-param-loop** ❌ R-Escape: R-ShapeStable clause 12, R-shape-canon-other-param with the pushes in a `loop`: the tie the call took before the loop holds through its passes, and its note with it
 
@@ -13977,11 +13977,11 @@ Enums, variant construction, by-value and by-borrow `match` (W-Match), R-ShapeSt
 
 **A-shape-generic-cursor-receiver** ✅ R-ShapeStable clause 12: a cursor holding an `&mut List<T>`, returned by a method generic over a closed `T: owned`, depends on no shape of the list, so a push through it keeps it
 
-**R-shape-generic-iter-not-owned** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, a type parameter not `owned` is not closed in the code that names it, so an iterator's position write still retires the item it borrowed behind its `&List<T>` field
+**R-shape-generic-iter-not-owned** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, a type parameter not `owned` is not closed in the code that names it, so an iterator's position write still retires the item it borrowed behind its `&List<T>` field, which a cell in the list keeps from being frozen (clause 4)
 
 **A-shape-generic-iter-position-write** ✅ R-ShapeStable clause 12: an iterator generic over a closed `T: owned` writes its own `Option` position while its item borrows an element behind its `&List<T>` field
 
-**R-shape-generic-open-phantom** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, a type parameter not closed may be any type even where no field stores it, so a `Tag<U>` may be a `Tag<T>` or a `Tag<Int>`
+**R-shape-generic-open-phantom** ❌ R-Escape, R-ShapeStable: R-ShapeStable clause 12, a type parameter not closed may be any type even where no field stores it, so a `Tag<U>` may be a `Tag<T>` or a `Tag<Int>`; the list's cell keeps its `&` from freezing it (clause 4)
 
 **A-shape-generic-two-closed-params** ✅ R-ShapeStable clause 12: two closed type parameters are two types, so a function writing its `Option<U>` position keeps its item `&T`
 
@@ -16630,6 +16630,48 @@ A trait effect's `canon` table names the one handler serving it at a type, and `
 **A-lend-bytes-clause-item** ✅ R-Spawn, R-Loan: a generic adapter's clause hands its closure `&mut __self.f` beside `x`, a byte view its inner cursor lent (`Option<&{__self} Slice u8>` of `&mut __self.inner`): a byte view holds no borrow and no code, so in a generic handler's clause it lends its one loan's place, the field `inner`, as a type-parameter value does, and of `*__self` reaches only `type I`, not the closure's `type F` (R-Loan clause 20, R-Spawn clause 15; decision 5360). Before, compared by node, it reached all of `Map<I, F>`'s regions: R-Spawn, `call` writes `type F`
 
 **R-lend-bytes-clause-item-two-loans** ❌ R-Spawn: A-lend-bytes-clause-item with the item pulled from `__self.inner` or `__self.spare` by turns, so the view holds two loans, neither taken through the other: it lends no one place, and reaches the regions of all of `*__self`, `type F` included (R-Loan clause 20, R-Spawn clause 15; decision 5360; a precision limit this case pins, formerly R-Loan too)
+
+**R-override-answers-a-borrow** ❌ R-Override: a function that answers its trait's `Self` may, at a type that holds a borrow, answer one of another argument
+
+**A-override-answers-self** ✅ R-Override: a function answers its trait's `Self` at a type that holds a borrow in a value of the declaration's parameter alone
+
+**R-override-bounds-more** ❌ R-Override: a function that runs for another asks `copy` of a parameter that the declaration serves at any type
+
+**R-override-calls-itself** ❌ R-Residual × R-NoAmbient: a function that runs for another calls it at its own type, which runs it again, so the other may diverge
+
+**A-override-cells-in-tasks** ✅ R-Override: a function counts in an `Atomic` and under a `Mutex` of the type it runs at, through a shared borrow, in two tasks at once
+
+**A-override-copies-where-it-may** ✅ R-Override: a function that runs for one bounded `copy`, at a struct that is `copy` where its argument is, asks what the declaration does
+
+**R-override-destroys-what-writes** ❌ R-Override: a function that runs for another destroys what the other hands back, whose glue writes the storage of a region
+
+**R-override-fixed-region** ❌ R-Override: a function that runs for another fixes the region of `Self`, where a caller's is any
+
+**A-override-generic-impl** ✅ R-Override: a function that runs for another is generic in the declaration's parameters and in the regions of `Self`, and asks for the parameters' traits by `canon` bounds
+
+**R-override-keeps-a-capability-s-borrow** ❌ R-Override: a function that runs at a type that holds a borrow stores in it what an op of another capability lends
+
+**R-override-knows-what-no-op-meets** ❌ R-Override: a function that runs for one bounded by a trait knows an argument of the trait's that none of its ops takes, and lends out of it
+
+**R-override-less-ensures** ❌ R-Override: a function that runs for another does not ensure what the other tells its callers
+
+**R-override-more-requires** ❌ R-Override: a function that runs for another requires what the other does not ask of a caller
+
+**R-override-of-no-trait** ❌ R-Override: a declaration names, for a function generic in no canonical trait, one to run for it
+
+**R-override-other-origin** ❌ R-Override: a function that runs for another hands out a borrow of another argument than the other declares
+
+**A-override-runs-everywhere** ✅ R-Override: what a `canon` declaration's braces name runs in a direct call, through a generic caller, from another function of the trait's and at a nested type; a type with none runs the trait's
+
+**R-override-stores-a-borrow** ❌ R-Override: a type that holds a borrow may keep in itself another argument's, which the declaration of what it runs for does not say
+
+**R-override-stores-in-a-cell** ❌ R-Override: a type whose mutex holds a borrow may keep in it another argument's, through a shared borrow, which no interface says
+
+**R-override-wider-row** ❌ R-Override: a function that runs for another takes a capability it does not: a caller supplies what the other declares
+
+**A-override-writes-an-enum** ✅ R-Override: a function that writes the whole of what an `&mut` points to runs for one that says it writes everything there, at a type whose shape that changes
+
+**R-override-writes-more** ❌ R-Override: a function that runs for another writes through a parameter the other's interface says is only read
 
 **R-reflect-abstract-not-copy** ❌ W-Move, R-Forget
 

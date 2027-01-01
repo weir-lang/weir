@@ -197,10 +197,37 @@ fn const_clause(name: &ast::Ident, ty: &ast::Ty, value: &ast::Expr) -> ast::Fn {
     }
 }
 
+/// The parameters of method `m` that trait `tr` (its Core W name) provides, by name; `None` where
+/// it provides none so named. `traits` are those being lowered; an earlier set's are declared.
+fn provided_params(
+    env: &Env,
+    traits: &HashMap<String, &ast::Trait>,
+    tr: &str,
+    m: &str,
+) -> Option<Vec<String>> {
+    if let Some(t) = traits.get(tr) {
+        let p = t.provided.iter().find(|p| p.name.name == m)?;
+        return Some(p.params.iter().map(|p| p.name.name.clone()).collect());
+    }
+    let p = env.decls.provided(m)?.iter().find(|p| p.trait_ == tr)?;
+    let sig = env.decls.fn_sig(&p.core_fn)?;
+    let own = sig.params.iter().skip(usize::from(p.recv.is_some()));
+    Some(own.map(|p| p.name.clone()).collect())
+}
+
+/// Leaves out of `imp` its methods at `own`'s indices, which its trait provides, as `overrides`.
+fn take_out(imp: &mut ast::Impl, own: &[(usize, Vec<String>)], overrides: Vec<ast::Fn>) {
+    for (i, _) in own.iter().rev() {
+        imp.methods.remove(*i);
+    }
+    imp.overrides = overrides;
+}
+
 /// The trait impls of `items` (each by its file and item index) whose clauses differ from what
-/// they write, by that index: each associated const a clause, written or the trait's default.
-/// `S-Name` for an impl writing a provided method or a const its trait does not declare, for
-/// associated items in an inherent impl, and for a `const _` in a trait or an impl.
+/// they write, by that index: each associated const a clause, written or the trait's default,
+/// and each method the trait provides apart (`ast::Impl::overrides`). `S-Name` for a named impl
+/// writing a provided method, for a const its trait does not declare, for associated items in an
+/// inherent impl, and for a `const _` in a trait or an impl.
 pub fn expand_impls<'a>(
     env: &mut Env,
     items: impl Iterator<Item = ((usize, usize), FileId, &'a ast::Item)> + Clone,
@@ -241,22 +268,56 @@ pub fn expand_impls<'a>(
             }
             continue;
         };
-        let Some(tr) = env
-            .scope
-            .peek_item(file, tr_id)
-            .and_then(|c| traits.get(&c).copied())
-        else {
+        let Some(tr_core) = env.scope.peek_item(file, tr_id) else {
             continue;
         };
-        for (_, m) in &imp.methods {
-            if tr.provided.iter().any(|p| p.name.name == m.name.name) {
-                let msg = format!(
-                    "`{}` is a provided method of `{}`, which no impl overrides",
-                    m.name.name, tr.name.name
-                );
+        let given = |m: &ast::Fn| provided_params(env, &traits, &tr_core, &m.name.name);
+        let own: Vec<(usize, Vec<String>)> = (imp.methods.iter().enumerate())
+            .filter_map(|(i, (_, m))| Some((i, given(m)?)))
+            .collect();
+        let mut overrides = Vec::new();
+        let rowful =
+            (traits.get(&tr_core)).map_or(env.rows.has_row(&tr_core), |t| !t.rows.is_empty());
+        for (i, names) in &own {
+            let m = &imp.methods[*i].1;
+            let why = match () {
+                _ if imp.name.is_some() => Some(format!(
+                    "and a named impl writes none: it serves many types, so write the method in an `impl {tr_id} for T` of the type"
+                )),
+                // One copy of it a row would run for one copy of the provided one (`lower::rows`).
+                _ if rowful => Some(
+                    "a trait with an associated row, whose provided methods no impl writes".into(),
+                ),
+                _ => None,
+            };
+            if let Some(why) = why {
+                let msg = format!("`{}` is a provided method of `{tr_id}`, {why}", m.name.name);
                 env.err(SRule::Name, m.name.span, msg);
+                continue;
             }
+            let mut m = m.clone();
+            for (p, name) in m.params.iter_mut().zip(names) {
+                let written = &p.name.name;
+                if written == "_" || written.strip_prefix('_') == Some(name) {
+                    p.name.name.clone_from(name);
+                } else if written != name {
+                    let msg = format!(
+                        "`{tr_id}` calls this parameter of `{}` `{name}`: its `requires`, its `ensures` and its interface speak of it by that name, and hold of this body",
+                        m.name.name
+                    );
+                    env.err(SRule::Name, p.name.span, msg);
+                }
+            }
+            overrides.push(m);
         }
+        let Some(tr) = traits.get(&tr_core).copied() else {
+            if !own.is_empty() {
+                let mut e = imp.clone();
+                take_out(&mut e, &own, overrides);
+                out.insert((fi, ii), e);
+            }
+            continue;
+        };
         let mut extra = Vec::new();
         for (_, c) in imp.consts.iter().filter(|(_, c)| !is_check(c)) {
             if tr.consts.iter().any(|k| k.name.name == c.name.name) {
@@ -282,8 +343,9 @@ pub fn expand_impls<'a>(
                 }
             }
         }
-        if !extra.is_empty() {
+        if !extra.is_empty() || !own.is_empty() {
             let mut e = imp.clone();
+            take_out(&mut e, &own, overrides);
             e.methods.extend(extra.into_iter().map(|m| (false, m)));
             out.insert((fi, ii), e);
         }
