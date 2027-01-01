@@ -197,6 +197,22 @@ pub fn case_files_ext(root: &Path, dir: &str, ext: &str) -> Vec<PathBuf> {
     files
 }
 
+/// Every `.weir` and `.w` file under `dir`, recursively, sorted.
+pub fn programs_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.map(|e| e.expect("entry").path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            programs_under(&p, out);
+        } else if p.extension().is_some_and(|x| x == "weir" || x == "w") {
+            out.push(p);
+        }
+    }
+}
+
 /// The case file `root/<name>` when `name` is `dir/<file>.<ext>` for one of `dirs` and it is a
 /// file there: what `case_files_ext` would have listed under that name, found without listing
 /// the directory.
@@ -240,13 +256,16 @@ pub fn example_files(ext: &str) -> Vec<PathBuf> {
             "examples",
             "examples/archive",
             "examples/bugs",
+            "examples/build",
             "examples/http",
             "examples/bank",
             "examples/kvstore",
             "examples/durable",
             "examples/find",
+            "examples/git",
             "examples/markdown",
             "examples/raft",
+            "examples/redis",
             "examples/ffi/sqlite",
             "examples/sql",
             "tests/sql",

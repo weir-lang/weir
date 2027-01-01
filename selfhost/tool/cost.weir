@@ -2,6 +2,7 @@
 // (native/cost.weir), by the names and lines its author wrote. The text is a fact a line, each after its
 // function's name; the JSON has the same facts.
 use std::buf::{Buf};
+use std::cmp::{Order};
 use std::map::{HashMap};
 use std::string::{Display, Fmt, String};
 use ast;
@@ -26,19 +27,13 @@ impl Display for Line {
     }
 }
 
-// Whether `a` is told before `b`, no line first; `None` where they are the same.
-fn order(a: &Option<Line>, b: &Option<Line>) -> Option<Bool> {
+// In which order `a` and `b` are told, no line first.
+fn order(a: &Option<Line>, b: &Option<Line>) -> Order {
     match (a, b) {
-        (Some(a), Some(b)) => if a.file.as_bytes() != b.file.as_bytes() {
-            Some(a.file.as_bytes() < b.file.as_bytes())
-        } else if a.line != b.line {
-            Some(a.line < b.line)
-        } else {
-            None
-        },
-        (None, None) => None,
-        (None, Some(_)) => Some(true),
-        (Some(_), None) => Some(false),
+        (Some(a), Some(b)) => (a.file.as_bytes(), a.line).cmp(&(b.file.as_bytes(), b.line)),
+        (None, None) => Equal,
+        (None, Some(_)) => Less,
+        (Some(_), None) => Greater,
     }
 }
 
@@ -131,16 +126,12 @@ fn rank(at: &Option<Line>) -> u32 {
     }
 }
 
-fn before(a: &Named, b: &Named) -> Bool {
-    let (x, y) = (rank(&a.at), rank(&b.at));
-    if x != y { return x < y };
-    if let (Some(p), Some(q)) = (&a.at, &b.at) {
-        if p.file.as_bytes() != q.file.as_bytes() { return p.file.as_bytes() < q.file.as_bytes() };
-        if p.line != q.line { return p.line < q.line }
-    };
-    if a.base.as_bytes() != b.base.as_bytes() { return a.base.as_bytes() < b.base.as_bytes() };
-    if a.spec.as_bytes() != b.spec.as_bytes() { return a.spec.as_bytes() < b.spec.as_bytes() };
-    a.row < b.row
+fn listing(a: &Named, b: &Named) -> Order {
+    rank(&a.at).cmp(&rank(&b.at)).then_with(|| order(&a.at, &b.at)).then_with(
+        || (a.base.as_bytes(), a.spec.as_bytes(), a.row).cmp(
+            &(b.base.as_bytes(), b.spec.as_bytes(), b.row),
+        ),
+    )
 }
 
 // Each function's names, in the order they are told, and by its row in `Facts::costs` its place there.
@@ -182,7 +173,7 @@ fn named(l: &Loaded, core: &ast::Program, facts: &Facts) -> (Buf<Named>, Buf<usi
             name: String::new(),
         })
     };
-    out.sort_by(|a, b| before(a, b));
+    out.sort_by(|a, b| listing(a, b));
     let of_base: HashMap<String, (u32, u32)> = HashMap::new();
     for n in &out { of_base.get_or_insert(n.base.clone(), (0, 0)).0 += 1 };
     let by_row: Buf<usize> = Buf::new();
@@ -370,7 +361,7 @@ impl Report {
                 count: a.count,
             };
             let same = out.iter().position(|o| {
-                order(&o.at, &s.at) is None
+                order(&o.at, &s.at) is Equal
                     && o.what.as_bytes() == s.what.as_bytes()
                     && o.by.as_bytes() == s.by.as_bytes()
             });
@@ -380,11 +371,9 @@ impl Report {
             }
         };
         out.sort_by(
-            |a, b| match order(&a.at, &b.at) {
-                Some(before) => before,
-                None => a.what.as_bytes() < b.what.as_bytes()
-                    || a.what.as_bytes() == b.what.as_bytes() && a.by.as_bytes() < b.by.as_bytes(),
-            },
+            |a, b| order(&a.at, &b.at).then_with(
+                || (a.what.as_bytes(), a.by.as_bytes()).cmp(&(b.what.as_bytes(), b.by.as_bytes())),
+            ),
         );
         out
     }
@@ -394,13 +383,13 @@ impl Report {
         let out: Buf<(Option<Line>, u32)> = Buf::new();
         for &at in of {
             let at = self.at(at);
-            let same = out.iter().position(|(o, _)| order(o, &at) is None);
+            let same = out.iter().position(|(o, _)| order(o, &at) is Equal);
             match same {
                 Some(k) => out[k].1 += 1,
                 None => out.push((at, 1)),
             }
         };
-        out.sort_by(|a, b| order(&a.0, &b.0) ?? false);
+        out.sort_by(|a, b| order(&a.0, &b.0));
         out
     }
 

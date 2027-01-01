@@ -1,7 +1,7 @@
 // corpus.md §5.W.3 A-entry-fact-payload-callback-for ✅ R-EntryFact: a counted `for` over a `Buf` of enums hands a callback `&mut V` of each payload, and `buf_mut`'s `i < v.len` holds at every pass (decision 912; formerly R-EntryFact)
 // A-payload-callback-mut without the re-test, as the surface's `for s in &mut v` lowers. `v`'s origins are its element's node, its loans and the variant node it depends on: the shape is no storage, so a write through `v` lies in element storage and forgets no field read through `m` (R-Disjoint). Value 30.
 //~ OUTCOME value 30
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::get_mut as buf_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref, Buf::index_mut as buf_mut};
 enum Slot<K, V>: destruct { Full(K, V), Empty }
 fn values_mut<K, V>(m: &mut Buf<Slot<K, V>>[_], f: fn(&mut V) -> Unit) -> Unit {
     for i in 0usize..m.len {

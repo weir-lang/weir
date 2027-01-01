@@ -7,11 +7,12 @@ use std::error::{ErrorKind};
 use std::fs::{Dir, Fs};
 use std::io::{SharedBufWrite};
 use std::net::{Net};
+use std::signal::{InTasks, signals};
 use std::sim::{Draws, Network, disk_root, net_world};
 use std::string::{String, append_fmt};
+use std::task::{Scope};
 use std::test::{assert, assert_contains, assert_eq};
 use std::time::{BlockingClock, Clock, Duration, Instant, sleep};
-use interrupts::{Interrupts};
 use make::{make};
 use run::{End, How};
 use screen::{Screen};
@@ -109,24 +110,12 @@ fn work(
     Ok(Code(0))
 }
 
-// A signal that comes a while after the first look.
-handler After(wait: Int, signal: u8, since: Atomic<Int>): shared for Interrupts with Clock {
-    fn hold() {}
-    fn raised() {
-        let t = now();
-        match self.since.compare_exchange(0, t, SeqCst, SeqCst) {
-            Err(first) if first +% self.wait <= t => self.signal,
-            _ => 0,
-        }
-    }
-}
-
-const NEVER: Int = Int::MAX / 2;
+const NEVER: Duration = Duration::MAX;
 
 const TWO: How = How { jobs: 2 };
 
 // A run of the tool: `build.ninja` read, and `targets` made. A Ctrl-C comes `wait` after its start.
-fn tool(targets: &[&[u8]], how: How, wait: Int) -> Came with
+fn tool(targets: &[&[u8]], how: How, wait: Duration) -> Came with
     Alloc {alloc: tail} portable,
     Lock portable,
     Loopback portable,
@@ -143,11 +132,21 @@ fn tool(targets: &[&[u8]], how: How, wait: Int) -> Came with
     let names: Buf<Buf<u8>> = targets.iter().map(|t| t.to_buf()).collect();
     let end = {
         with SharedBufWrite(&said);
-        with After(wait, 2, atomic(0));
+        let asked = signals(&[Interrupt]).expect("signals");
+        with Scope(open());
+        fork(|| {
+            sleep(wait);
+            asked.raise(Interrupt).expect("one of them")
+        });
         let screen = Screen::new(None);
-        make(b"build.ninja", &names, &tree, how, &mut screen, &stop, |job| {
-            play(tree.dir(), job, &c, &stop)
-        })
+        let end = {
+            with InTasks;
+            make(b"build.ninja", &names, &tree, how, &mut screen, &asked, &stop, |job| {
+                play(tree.dir(), job, &c, &stop)
+            })
+        };
+        cancel_scope();
+        end
     };
     let ran = c.ran.with_lock(|r| r.clone());
     Came { end, ran, said: said.with_lock(|s| s.clone()), most: c.most.load(SeqCst) }
@@ -272,9 +271,9 @@ build z: cat y src
     })
 }
 
-#[test]
-fn what_a_depfile_names_is_an_input() with Alloc, Lock, Loopback, Panic, Sys {
-    let text: &[u8] = b"rule cc
+// `a.o` needs what its compiler says it read, one that is made and one that nobody may look at among
+// them.
+const TRACED: &[u8] = b"rule cc
   command = trace $out $out.d $in ./inc/../h.h /home/k.h /usr/far.h
   depfile = $out.d
   deps = gcc
@@ -283,7 +282,10 @@ rule cat
 build a.o: cc a.c || k.h
 build k.h: cat k
 ";
-    let files = [(&b"build.ninja"[..], text), (b"a.c", b""), (b"h.h", b""), (b"k", b"")];
+
+#[test]
+fn what_a_depfile_names_is_an_input() with Alloc, Lock, Loopback, Panic, Sys {
+    let files = [(&b"build.ninja"[..], TRACED), (b"a.c", b""), (b"h.h", b""), (b"k", b"")];
     net_world(0, Draws::Seed(1), CALM, || {
         let dir = laid(&files);
         let first = tool(&[b"a.o"], TWO, NEVER);
@@ -292,14 +294,23 @@ build k.h: cat k
         assert(!(dir.try_exists(b"a.o.d") is Ok(true)), "its depfile is read and gone");
         assert(tool(&[b"a.o"], TWO, NEVER).end is Ok(Nothing), "nothing changed");
         touch(&dir, b"h.h", b"x");
-        let how = How { jobs: 1, explain: true };
-        let again = tool(&[b"a.o"], how, NEVER);
-        assert_contains(&again.said, b"a.o is older than h.h");
+        let again = tool(&[b"a.o"], How { jobs: 1, explain: true }, NEVER);
+        assert_contains(&again.said, b"a.o is older than h.h")
+    })
+}
+
+#[test]
+fn what_a_depfile_names_is_made_and_missed() with Alloc, Lock, Loopback, Panic, Sys {
+    let files = [(&b"build.ninja"[..], TRACED), (b"a.c", b""), (b"h.h", b""), (b"k", b"")];
+    net_world(0, Draws::Seed(1), CALM, || {
+        let dir = laid(&files);
+        tool(&[b"a.o"], TWO, NEVER);
         // Made by a command itself, and known to be needed since the first build.
         touch(&dir, b"k", b"x");
         let line = b"cat k.h k\ntrace a.o a.o.d a.c ./inc/../h.h /home/k.h /usr/far.h\n";
         assert_eq(&tool(&[b"a.o"], TWO, NEVER).ran[..], &line[..]);
         dir.remove(b"h.h").expect("a header removed");
+        let how = How { jobs: 1, explain: true };
         assert_contains(&tool(&[b"a.o"], how, NEVER).said, b"h.h is not there")
     })
 }
@@ -350,13 +361,29 @@ build after: sh quick slow
 ";
     net_world(0, Draws::Seed(1), CALM, || {
         let dir = laid(&[(b"build.ninja", text)]);
-        let came = tool(&[], TWO, 300_000_000);
-        assert(came.end is Ok(Interrupted(2)), "interrupted");
+        let came = tool(&[], TWO, Duration::from_millis(300));
+        assert(came.end is Ok(Interrupted(Interrupt)), "interrupted");
         assert_eq(dir.try_exists(b"slow"), Ok(false));
         assert_eq(dir.try_exists(b"after"), Ok(false));
         assert(!contains(&came.said, b"FAILED"), "nothing is said to have failed");
         assert(tool(&[b"quick"], TWO, NEVER).end is Ok(Nothing), "what was made is made")
     })
+}
+
+// Whenever it comes, what is left is what was made whole, and the next build does the rest.
+#[test]
+fn a_build_goes_on_where_an_interrupt_ended_it() with Alloc, Lock, Loopback, Panic, Sys {
+    let files = [(&b"build.ninja"[..], CHAIN), (b"a", b"A"), (b"b", b"B"), (b"c", b"C")];
+    for (wait, ran) in [(0, 0), (50, 1)] {
+        net_world(0, Draws::Seed(1), CALM, || {
+            let dir = laid(&files);
+            let came = tool(&[], TWO, Duration::from_millis(wait));
+            assert(came.end is Ok(Interrupted(Interrupt)), "interrupted");
+            assert_eq(came.ran.as_slice().lines().count(), ran);
+            assert_eq(tool(&[], TWO, NEVER).ran.as_slice().lines().count(), 2 - ran);
+            assert_eq(&dir.read_all(b"end").expect("the end")[..], b"ABC")
+        })
+    }
 }
 
 #[test]

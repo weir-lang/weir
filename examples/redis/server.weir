@@ -11,6 +11,7 @@ use std::fs::{Dir, Writer};
 use std::ip::{SocketAddr};
 use std::log::{Log, info, warn};
 use std::net::{Listener, Net, Socket};
+use std::signal::{InTasks, Signals};
 use std::string::{Display, Fmt, String};
 use std::sync::{Notify, Semaphore, Watch};
 use std::task::{Scope};
@@ -99,8 +100,13 @@ impl Display for Failure {
 }
 
 /// Reads the keys that `dir` holds, where there is one, and serves clients at `addr` until one of
-/// them ends it.
-pub fn run(addr: SocketAddr, dir: Option<Dir>, settings: Settings) -> Result<Unit, Failure> with
+/// them ends it or one of the signals `asked` for comes.
+pub fn run(
+    addr: SocketAddr,
+    dir: Option<Dir>,
+    settings: Settings,
+    asked: &Signals,
+) -> Result<Unit, Failure> with
     Alloc {alloc: tail} portable,
     Lock portable,
     Log portable,
@@ -135,7 +141,7 @@ pub fn run(addr: SocketAddr, dir: Option<Dir>, settings: Settings) -> Result<Uni
         Ok(at) => info(f"listening on {at}"),
         Err(_) => (),
     };
-    if !server.serve(&l, log) { return Err(Unwritten) };
+    if !server.serve(&l, log, asked) { return Err(Unwritten) };
     info("stopped");
     Ok(())
 }
@@ -166,9 +172,9 @@ impl Server {
         }
     }
 
-    // Serves clients until one sends `SHUTDOWN`, the changes logged to `log` where there is one:
-    // whether all of them are on disk at the end.
-    fn serve(&self, l: &Listener, log: Option<Files>) -> Bool with
+    // Serves clients until one sends `SHUTDOWN` or a signal `asked` for comes, the changes logged to
+    // `log` where there is one: whether all of them are on disk at the end.
+    fn serve(&self, l: &Listener, log: Option<Files>, asked: &Signals) -> Bool with
         Alloc {alloc: tail} portable,
         Lock portable,
         Log portable,
@@ -180,6 +186,13 @@ impl Server {
             if let Some(files) = log { fork(move(files) || self.keep_log(l, files)) };
             fork(|| self.tick());
             with Scope(open()) {
+                fork(|| {
+                    with InTasks;
+                    if let Ok(kind) = asked.next(None) {
+                        info(f"{kind}: stopping");
+                        let _ = l.shutdown();
+                    }
+                });
                 while let Ok(socket) = l.accept_retrying(None) {
                     fork(move(socket) || self.attend(l, &socket))
                 };
@@ -266,7 +279,8 @@ impl Server {
                 if !(d.fill(|b| socket.recv(b, until)) is Ok(1..)) { break };
                 let before = session.commands;
                 if delivers { turn.acquire() };
-                if !self.answer(l, socket, session, &mut d) { break };
+                // A server that stops ends the wait for a command, not one that is run and not answered.
+                if !(shield { self.answer(l, socket, session, &mut d) }) { break };
                 if delivers { turn.release() };
                 // The command that is begun now is another.
                 if session.commands != before { due = None };

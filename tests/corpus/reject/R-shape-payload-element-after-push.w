@@ -2,7 +2,7 @@
 // A-shape-payload-push-in-place's neighbour: `w` keeps its variant node across `buf_push`, but `e`, an element borrow taken through it, depends on the same node and is no writer of the push, so the push retires it (R-ShapeStable clauses 5 and 7). Its loan refines `&*w`, whose place the push writes, so the push ends it and R-Loan reports the read first (decision 10050). Run unchecked, the push moves the storage and `*e` reads the freed allocation.
 //~ ERROR R-Loan @15
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref_checked as buf_ref_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref_checked as buf_ref_checked};
 enum State: destruct { Idle, InWord(Buf<u8>[home]) }
 fn main[Alloc: Alloc, Free: Free, p: Panic]() -> u8 {
     let st = InWord(buf_with_capacity<u8>[Alloc](1usize));

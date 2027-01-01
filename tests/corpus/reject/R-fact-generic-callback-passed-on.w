@@ -3,7 +3,7 @@
 //~ ERROR R-EntryFact @20
 //~ ERROR R-Spawn @29
 //~ UNCHECKED violation fact
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct V: forget {
     len: usize,
 }

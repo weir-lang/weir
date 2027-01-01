@@ -133,6 +133,8 @@ struct Change {
     moved: Buf<(NodeId, NodeId)>,
     // The directories the moved ones went beneath, up to the root.
     over: Buf<NodeId>,
+    // The directory it removed, or put another in the place of, which had to be empty.
+    gone: Option<NodeId>,
     // Of a rename: that the two names swapped.
     swaps: Bool,
     // As a write's; a later change that stands on it revives it.
@@ -146,10 +148,12 @@ impl Change {
         self.edits.iter().any(|e| e.dir == d)
     }
 
-    // Whether it stands on `on`, made before it: they changed entries of one directory, or it moved a
-    // directory beneath one that `on` moved, which would be beneath itself were `on` alone taken back.
+    // Whether it stands on `on`, made before it: they changed entries of one directory, or it removed a
+    // directory that `on` changed an entry of, which would not be empty were `on` alone taken back, or
+    // it moved a directory beneath one that `on` moved, which would be beneath itself.
     fn stands_on(&self, on: &Change) -> Bool {
         for e in &self.edits { if on.changed(e.dir) { return true } };
+        if let Some(d) = self.gone && on.changed(d) { return true };
         for m in &on.moved { if self.over.contains(&m.0) { return true } };
         false
     }
@@ -575,14 +579,39 @@ impl Tree {
         self.reclaim(n)
     }
 
-    // A file's bytes go once nothing links it, holds it open or could link it again.
+    // Whether no directory has `n`, and no crash could give it to one again.
+    fn is_lost(&self, n: NodeId) -> Bool with Panic {
+        self.rows.at(n).names == 0
+            && !self.changes.iter().any(|c| c.edits.iter().any(|e| e.was == Some(n)))
+    }
+
+    // What `n` holds goes once nothing links it, holds it open or could link it again: a file's bytes,
+    // or a directory's entries, with what no other directory has and with the unsynced changes of
+    // them, of which no crash can show anything.
     fn reclaim(&mut self, n: NodeId) with Alloc, Panic {
-        let r = self.rows.at_mut(n);
-        if r.names != 0 { return };
-        let Node::File(f) = &mut r.node else { return };
-        if f.opens != 0 { return };
-        for c in &self.changes { for e in &c.edits { if e.was == Some(n) { return } } };
-        f.empty()
+        let todo: Buf<NodeId> = Buf::new();
+        loop {
+            if self.is_lost(n) {
+                match &mut self.rows.at_mut(n).node {
+                    File(f) => if f.opens == 0 { f.empty() },
+                    Dir { entries, .. } => {
+                        let from = todo.len();
+                        while let Some(e) = entries.pop() { todo.push(e.node) };
+                        for &m in &todo[from..] { self.rows.at_mut(m).names -= 1 };
+                        for c in &mut self.changes {
+                            if !c.changed(n) { continue };
+                            for e in &c.edits {
+                                if e.dir == n && let Some(m) = e.was { todo.push(m) }
+                            };
+                            c.edits.retain(|e| e.dir != n)
+                        };
+                        self.changes.retain(|c| !c.edits.is_empty())
+                    },
+                    Link(_) => (),
+                }
+            };
+            n = todo.pop() ?? return
+        }
     }
 
     // Records a change of names. The directories it changes are written again, and with them what a
@@ -592,6 +621,12 @@ impl Tree {
         Alloc,
         Panic,
     {
+        let gone = None;
+        for e in &edits {
+            if let Some(n) = e.was && self.is_dir(n) && !moved.iter().any(|m| m.0 == n) {
+                gone = Some(n)
+            }
+        };
         let over: Buf<NodeId> = Buf::new();
         for m in &moved {
             // It went where the other edit is.
@@ -602,7 +637,7 @@ impl Tree {
                 over.push(d)
             }
         };
-        self.changes.push(Change { edits, moved, over, swaps, doomed: false, by: self.by });
+        self.changes.push(Change { edits, moved, over, gone, swaps, doomed: false, by: self.by });
         if self.changes.iter().any(|c| c.doomed) {
             let mark: Buf<Bool> = Buf::new();
             mark.resize(self.changes.len(), false);

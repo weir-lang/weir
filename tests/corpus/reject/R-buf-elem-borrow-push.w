@@ -2,7 +2,7 @@
 // `buf_push`'s `&mut v` retires `v`'s shape node, so `e` from `first(&v)` is dead; run unchecked, the push reallocated and `*e` reads freed storage.
 //~ ERROR R-Loan @15
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 fn first(v: &Buf<Int>) -> &{v} Int requires 0 < v.len {
     buf_ref<Int>(v, 0usize)
 }

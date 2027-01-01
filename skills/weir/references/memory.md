@@ -75,12 +75,12 @@ struct Parser {
 
 impl Parser {
     fn peek(&self) -> Option<Kind> {
-        Some(self.tokens.as_slice().get(self.next)?.kind)
+        Some(self.tokens.get(self.next)?.kind)
     }
 
     // A mistake is thrown as a place; `read` catches it once.
     fn item(&mut self) -> Item with Alloc, Panic, Throw<usize> {
-        let t = self.tokens.as_slice().get(self.next).copied() ?? throw(self.end());
+        let t = self.tokens.get(self.next).copied() ?? throw(self.end());
         self.next += 1;
         match t.kind {
             Word => Name { at: t.at, len: t.text.len() },
@@ -305,6 +305,6 @@ The checker keeps two fields apart in a loop and in the arguments of one call, n
 | `let l = &mut self.rows[i]; l.a.extend_from_slice(&l.b)` | R-Loan |
 | `for &x in self.view() { … }`, a method that answers `&self.bag` | R-Loan at a write of any field: name the field |
 
-Instead, in this order: a `for` loop; a free function given the two fields, with the closure inside it, `fn sort(order: &mut Buf<usize>, by: &[u32]) with Panic { order.sort_by(|a, b| by[*b] < by[*a]) }`; a method of the element, `self.rows[i].join()`; a count in a local, stored after the call; `let bag = take(&mut self.bag);` (`std::default`), the work, `self.bag = bag`.
+Instead, in this order: a `for` loop; a free function given the two fields, with the closure inside it, `fn sort(order: &mut Buf<usize>, by: &[u32]) with Panic { order.sort_by(|a, b| by[*b].cmp(&by[*a])) }`; a method of the element, `self.rows[i].join()`; a count in a local, stored after the call; `let bag = take(&mut self.bag);` (`std::default`), the work, `self.bag = bag`.
 
 A function given two references that answers one is taken to borrow both. `fn word(text: &[u8], at: &mut usize) -> &{text} [u8]` borrows `text` alone, so a second call leaves the first word usable; in a method write `&{self} T`. A field leaves a struct you own by a pattern, `let Lexer { tokens, .. } = lexer;`, not by `lexer.tokens`.

@@ -35,12 +35,10 @@
 //!
 //! Text need not be UTF-8 for any of it. What appends a number to a `Buf<u8>` is a function to
 //! import, as [`put_int`] and [`put_hex`] are. Nothing here panics: a bad range is `None`; only the
-//! functions that fill a `Buf` allocate. A byte's classes and case mappings are `u8`'s methods too,
-//! `c.is_ascii_digit()`, with no `use`; both are `pub const fn`, as Rust's are, so another
-//! package's `const` may call them.
+//! functions that fill a `Buf` allocate. A byte's classes and case mappings are `u8`'s methods,
+//! `c.is_ascii_digit()` and `c.to_ascii_lowercase()`, in [`std::num`], with no `use`.
 // Byte strings (decision 4035): searching, splitting (decision 4845), trimming and checked
-// ranges over `&[u8]`, the ASCII classes and case mappings of a byte and of `&[u8]` (decision
-// 4233), and integer parsing and formatting (decision 4846). Text is bytes until validated
+// ranges over `&[u8]`, the ASCII case mappings of `&[u8]` (decision 4233), and integer parsing and formatting (decision 4846). Text is bytes until validated
 // (`std::string::String::from_utf8_bytes`), so paths, protocol fields and a `String`'s own
 // bytes (`as_bytes`) all take these. Equality, order and hashing are `std::cmp`'s impls for
 // `&[u8]`. No row here has `Panic`: a range out of bounds is `None`, never a trap.
@@ -775,55 +773,18 @@ fn matches_at(b: &[u8], at: usize, needle: &[u8]) -> Bool {
     true
 }
 
-/// Whether `c` is ASCII whitespace: space, tab, line feed, form feed or carriage return, as
-/// Rust's `u8::is_ascii_whitespace` (no vertical tab).
-pub const fn is_ascii_whitespace(c: u8) -> Bool {
-    c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+// The classes and cases of one byte are `u8`'s methods, in `std::num`, which a program that only
+// searches or splits does not load: hence what is here again of them.
+fn is_space(c: u8) -> Bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\x0c' || c == b'\r'
 }
 
-/// Whether `c` is `0` through `9`.
-pub const fn is_ascii_digit(c: u8) -> Bool {
-    c in b'0'..=b'9'
+fn lowered(c: u8) -> u8 {
+    if c in b'A'..=b'Z' { c +% 32 } else { c }
 }
 
-/// Whether `c` is `A` through `Z`.
-pub const fn is_ascii_uppercase(c: u8) -> Bool {
-    c in b'A'..=b'Z'
-}
-
-/// Whether `c` is `a` through `z`.
-pub const fn is_ascii_lowercase(c: u8) -> Bool {
-    c in b'a'..=b'z'
-}
-
-/// Whether `c` is an ASCII letter of either case.
-pub const fn is_ascii_alphabetic(c: u8) -> Bool {
-    is_ascii_uppercase(c) || is_ascii_lowercase(c)
-}
-
-/// Whether `c` is an ASCII letter or digit.
-pub const fn is_ascii_alphanumeric(c: u8) -> Bool {
-    is_ascii_alphabetic(c) || is_ascii_digit(c)
-}
-
-/// Whether `c` is `0`–`9`, `a`–`f` or `A`–`F`; its value is [`hex_digit`]'s.
-pub const fn is_ascii_hexdigit(c: u8) -> Bool {
-    is_ascii_digit(c) || c in b'a'..=b'f' || c in b'A'..=b'F'
-}
-
-/// Whether `c` is ASCII punctuation: `!`–`/`, `:`–`@`, `[`–`` ` `` or `{`–`~`.
-pub const fn is_ascii_punctuation(c: u8) -> Bool {
-    is_ascii_graphic(c) && !is_ascii_alphanumeric(c)
-}
-
-/// Whether `c` is a visible ASCII character, `!`–`~`.
-pub const fn is_ascii_graphic(c: u8) -> Bool {
-    c in b'!'..=b'~'
-}
-
-/// Whether `c` is an ASCII control character: below 32, or 127.
-pub const fn is_ascii_control(c: u8) -> Bool {
-    c < 32 || c == 127
+fn raised(c: u8) -> u8 {
+    if c in b'a'..=b'z' { c -% 32 } else { c }
 }
 
 /// Whether every byte of `b` is printable ASCII, a space to `~`: text of one line with no control
@@ -857,27 +818,17 @@ pub fn is_ascii(b: &[u8]) -> Bool {
     true
 }
 
-/// `c` with `A`–`Z` mapped to `a`–`z`; every other byte as it is.
-pub const fn ascii_lower(c: u8) -> u8 {
-    if is_ascii_uppercase(c) { c +% 32 } else { c }
-}
-
-/// `c` with `a`–`z` mapped to `A`–`Z`; every other byte as it is.
-pub const fn ascii_upper(c: u8) -> u8 {
-    if is_ascii_lowercase(c) { c -% 32 } else { c }
-}
-
 /// Lowercases the ASCII letters of `b` in place; every other byte, a UTF-8 sequence's among
 /// them, stays as it is, so UTF-8 text stays UTF-8. No allocation.
 pub fn make_ascii_lowercase(b: &mut [u8]) {
     let n = b.len();
-    for i in 0..n { b[i] = ascii_lower(b[i]) }
+    for i in 0..n { b[i] = lowered(b[i]) }
 }
 
 /// Uppercases the ASCII letters of `b` in place; every other byte stays as it is.
 pub fn make_ascii_uppercase(b: &mut [u8]) {
     let n = b.len();
-    for i in 0..n { b[i] = ascii_upper(b[i]) }
+    for i in 0..n { b[i] = raised(b[i]) }
 }
 
 /// A lowercased copy of `b` in a new buffer, hence `Alloc`; [`make_ascii_lowercase`] changes
@@ -885,7 +836,7 @@ pub fn make_ascii_uppercase(b: &mut [u8]) {
 pub fn to_ascii_lowercase<r>(b: &[u8]) -> Buf<u8> in r with Alloc in r {
     if b.len() >= 8 { return Long { b }.lower() };
     let out: Buf<u8> in r = Buf::with_capacity(b.len());
-    for i in 0..b.len() { out.push(ascii_lower(b[i])) };
+    for i in 0..b.len() { out.push(lowered(b[i])) };
     out
 }
 
@@ -893,7 +844,7 @@ pub fn to_ascii_lowercase<r>(b: &[u8]) -> Buf<u8> in r with Alloc in r {
 pub fn to_ascii_uppercase<r>(b: &[u8]) -> Buf<u8> in r with Alloc in r {
     if b.len() >= 8 { return Long { b }.upper() };
     let out: Buf<u8> in r = Buf::with_capacity(b.len());
-    for i in 0..b.len() { out.push(ascii_upper(b[i])) };
+    for i in 0..b.len() { out.push(raised(b[i])) };
     out
 }
 
@@ -923,27 +874,28 @@ impl Long {
 /// that is case insensitive beyond ASCII folds each character first, [`std::ucd::simple_fold`].
 pub fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> Bool {
     if a.len() != b.len() { return false };
-    for &x in a, &y in b { if ascii_lower(x) != ascii_lower(y) { return false } };
+    for &x in a, &y in b { if lowered(x) != lowered(y) { return false } };
     true
 }
 
-/// Bytes `lo..hi` of `b`, or `None` unless `lo <= hi <= b.len()`; the non-panicking `&b[lo..hi]`.
-pub fn range(b: &[u8], lo: usize, hi: usize) -> Option<&[u8]> {
+// A slice's `get_range`, which would load `std::slice` here.
+fn part(b: &[u8], lo: usize, hi: usize) -> Option<&[u8]> {
     if lo <= hi <= b.len() { Some(&b[lo..hi]) } else { None }
 }
 
-/// `b` without its leading ASCII whitespace (see [`is_ascii_whitespace`]); a view, no copy.
+/// `b` without its leading ASCII whitespace: space, tab, line feed, form feed and carriage return;
+/// a view, no copy.
 pub fn trim_start(b: &[u8]) -> &[u8] {
     let n = b.len();
     let i = 0usize;
-    while i < n && is_ascii_whitespace(b[i]) { i = i + 1 };
+    while i < n && is_space(b[i]) { i = i + 1 };
     &b[i..]
 }
 
 /// `b` without its trailing ASCII whitespace; a view, no copy. Python's `rstrip`.
 pub fn trim_end(b: &[u8]) -> &[u8] {
     let e = b.len();
-    while 0 < e && is_ascii_whitespace(b[e - 1]) { e = e - 1 };
+    while 0 < e && is_space(b[e - 1]) { e = e - 1 };
     &b[..e]
 }
 
@@ -1200,7 +1152,7 @@ impl Iterator for SplitInclusive {
             Some(e) => e +% 1,
             None => b.len(),
         };
-        range(b, at, self.at)
+        part(b, at, self.at)
     }
 }
 
@@ -1210,8 +1162,8 @@ pub struct Words: copy forget {
     rest: &[u8],
 }
 
-/// The runs of `b` between ASCII whitespace ([`is_ascii_whitespace`]), none of them empty
-/// (Rust's `str::split_ascii_whitespace`): `b" a  b\n"` has two, and `b"  "` none. O(n).
+/// The runs of `b` between ASCII whitespace, none of them empty (Rust's
+/// `str::split_ascii_whitespace`): `b" a  b\n"` has two, and `b"  "` none. O(n).
 pub fn split_ascii_whitespace(b: &[u8]) -> Words {
     Words { rest: b }
 }
@@ -1223,11 +1175,11 @@ impl Iterator for Words {
     fn next(&mut self) -> Option<&[u8]> {
         let b = self.rest;
         let at = 0usize;
-        while at < b.len() && is_ascii_whitespace(b[at]) { at += 1 };
+        while at < b.len() && is_space(b[at]) { at += 1 };
         let end = at;
-        while end < b.len() && !is_ascii_whitespace(b[end]) { end += 1 };
+        while end < b.len() && !is_space(b[end]) { end += 1 };
         self.rest = if end <= b.len() { &b[end..] } else { b"" };
-        if at == end { None } else { range(b, at, end) }
+        if at == end { None } else { part(b, at, end) }
     }
 }
 
@@ -1260,12 +1212,12 @@ impl Iterator for Lines {
         let at = self.at;
         if b.len() <= at { return None };
         match self.nl.next() {
-            // A `\n` at or after `at` and inside `b`, so `range` answers `Some`: its test, not
+            // A `\n` at or after `at` and inside `b`, so `part` answers `Some`: its test, not
             // facts relating `e`, `at` and `b.len()`, keeps `weir check` of a program pulling
             // lines as cheap as the cursor of one `split_once` a line was.
             Some(e) => {
                 self.at = e +% 1;
-                let Some(line) = range(b, at, e) else { return None };
+                let Some(line) = part(b, at, e) else { return None };
                 let w = line.len();
                 if 0 < w && line[w - 1] == b'\r' { Some(&line[..w - 1]) } else { Some(line) }
             },
@@ -1551,14 +1503,11 @@ pub fn replace<r>(b: &[u8], from: &[u8], to: &[u8]) -> Buf<u8> in r with Alloc i
 /// 35; `None` when it is none there or `radix` is not in `2..=36` (Rust's `char::to_digit`
 /// on a byte; `hex_digit` is base 16).
 pub fn digit_value(c: u8, radix: u32) -> Option<u32> {
-    let d = if is_ascii_digit(c) {
-        c -% b'0'
-    } else if is_ascii_lowercase(c) {
-        c -% b'a' +% 10
-    } else if is_ascii_uppercase(c) {
-        c -% b'A' +% 10
-    } else {
-        return None
+    let d = match c {
+        b'0'..=b'9' => c -% b'0',
+        b'a'..=b'z' => c -% b'a' +% 10,
+        b'A'..=b'Z' => c -% b'A' +% 10,
+        _ => return None,
     };
     let v = u32::from(d);
     if radix in 2..=36 && v < radix { Some(v) } else { None }
@@ -1781,7 +1730,7 @@ fn scan(b: &[u8], start: usize) -> Option<Number> {
 
 // 0 unless `b[start..]` is `inf` or `infinity` (1) or `nan` (2), in any case.
 fn special(b: &[u8], start: usize) -> u8 {
-    let Some(t) = range(b, start, b.len()) else { return 0 };
+    let Some(t) = part(b, start, b.len()) else { return 0 };
     if eq_ignore_ascii_case(t, b"inf") || eq_ignore_ascii_case(t, b"infinity") {
         1
     } else if eq_ignore_ascii_case(t, b"nan") {

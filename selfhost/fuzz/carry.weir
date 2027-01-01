@@ -11,7 +11,6 @@
 // Rust checker. Core W writes a generic's type arguments out, so there a carrier is an array, which needs
 // none, or a struct where the program says the type.
 use std::buf::{Buf};
-use std::bytes::{is_ascii_alphabetic, is_ascii_digit, is_ascii_lowercase};
 use std::cmp::{DeriveEq, Eq};
 use std::rand::{Random, chance, coin, index};
 use std::string::{String};
@@ -211,7 +210,7 @@ const NO_NAMES: [Str; 24] = [
 fn is_name(t: &Toks, k: usize) -> Bool with Panic {
     let w = t.at(k);
     t.is_word(k)
-        && w.first().is_some_and(|&c| is_ascii_lowercase(c) || c == b'_')
+        && w.first().is_some_and(|&c| c.is_ascii_lowercase() || c == b'_')
         && !NO_NAMES.iter().any(|n| n.as_bytes() == w)
 }
 
@@ -455,7 +454,7 @@ impl Edit {
     fn done(self, after: &String) -> Option<Toks> with Alloc, Panic {
         let Edit { t, puts, .. } = self;
         let out = Toks { text: t.text.clone(), all: Buf::new(), uses: t.uses.clone() };
-        puts.sort_by(|a, b| a.lo < b.lo || a.lo == b.lo && a.hi < b.hi);
+        puts.sort_by(|a, b| (a.lo, a.hi).cmp(&(b.lo, b.hi)));
         // Up to where it is taken over, and whether something was put there.
         let (from, apart) = (0usize, false);
         for p in &puts {
@@ -601,7 +600,7 @@ pub fn constant(t: &mut Toks, s: &Shape, surface: Bool) -> Option<Unit> with Ran
     let n = fresh(t, "CY_K");
     let (made, read) = one(&CONSTS)?;
     let at: Buf<usize> = Buf::new();
-    for k in from..to { if t.at(k).ends_with(b"u8") && is_ascii_digit(t.at(k)[0]) { at.push(k) } };
+    for k in from..to { if t.at(k).ends_with(b"u8") && t.at(k)[0].is_ascii_digit() { at.push(k) } };
     let of = made.split_once("@");
     let head = String::from_fmt(f"const {n}: ");
     match (of, one(&at)) {
@@ -856,7 +855,7 @@ pub fn param(t: &mut Toks, s: &Shape, surface: Bool) -> Option<Unit> with Random
 // to say something else for.
 fn is_generic(t: &Toks, f: Fun, at: Range) -> Bool with Panic {
     for j in at.lo + 2..at.hi {
-        if !t.at(j).first().is_some_and(|&c| is_ascii_alphabetic(c)) { continue };
+        if !t.at(j).first().is_some_and(|&c| c.is_ascii_alphabetic()) { continue };
         for k in f.name + 1..f.params { if t.at(k) == t.at(j) { return true } }
     };
     false
@@ -889,7 +888,7 @@ fn param_in(t: &Toks, s: &Shape, surface: Bool) -> Option<Toks> with Random, All
     let shares = |r: Range| t.is(r.lo, "&") && !t.is(r.lo + 1, "mut");
     let ty_at = Range { lo: at.lo + 2, hi: at.hi };
     let args: Buf<Range> = Buf::new();
-    for &o in &called { args.push(parts(t, s, o).as_slice().get(nth).copied()?) };
+    for &o in &called { args.push(parts(t, s, o).get(nth).copied()?) };
     let held = shares(ty_at)
         && args.iter().all(|a| shares(*a))
         && !t.is(ty_at.lo + 1, "{")

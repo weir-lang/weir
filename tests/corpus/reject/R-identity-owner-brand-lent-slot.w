@@ -2,7 +2,7 @@
 // Decision 13019: R-home-owner-arg-buf-slot's route with a branded callee. Unchecked, the handle is used after its pool was released.
 //~ ERROR W-Name @11
 //~ UNCHECKED violation region-liveness
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::get_mut_checked as buf_mut_checked};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::index_mut_checked as buf_mut_checked};
 struct Node: forget copy { key: Int, hits: Int }
 fn mk<r: region>(p: &mut Pool[r; Node]) -> Gen[r] Node { gen_new(*p, Node { key: 3, hits: 0 }) }
 fn main[al: Alloc, pn: Panic]() -> Int {

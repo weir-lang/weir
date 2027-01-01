@@ -5,9 +5,9 @@ use std::filelock::{Exclusive, try_lock};
 use std::fs::{Fs};
 use std::io::{Write};
 use std::path::{Path};
+use std::signal::{Signals};
 use std::string::{String};
 use std::task::{Tasks};
-use interrupts::{Interrupts};
 use manifest::{Manifest, NodeId};
 use plan::{Plan};
 use record::{Record};
@@ -31,11 +31,14 @@ pub fn make(
     tree: &Tree,
     how: How,
     screen: &mut Screen,
+    asked: &Signals,
     stop: &Atomic<u8>,
     run: fn(&Job) -> Ran portable,
 ) -> Result<End, String> with Work, Tasks portable migrates cross inside(Alloc) {
     for _ in 0..REMAKES {
-        if let Some(end) = round(file, targets, tree, how, screen, stop, run)? { return Ok(end) }
+        if let Some(end) = round(file, targets, tree, how, screen, asked, stop, run)? {
+            return Ok(end)
+        }
     }
     Err(String::from_fmt(f"{file} is out of date however often it is made"))
 }
@@ -66,6 +69,7 @@ fn round(
     tree: &Tree,
     how: How,
     screen: &mut Screen,
+    asked: &Signals,
     stop: &Atomic<u8>,
     run: fn(&Job) -> Ran portable,
 ) -> Result<Option<End>, String> with Work, Tasks portable migrates cross inside(Alloc) {
@@ -99,7 +103,8 @@ fn round(
 
     told(&path, r.renew(&m, tree.dir(), &path))?;
     let log = told(&path, tree.dir().append(&path))?;
-    let end = build(m, r, p, how, Files { tree, log: &log, log_path: &path }, screen, stop, run);
+    let files = Files { tree, log: &log, log_path: &path };
+    let end = build(m, r, p, how, files, screen, asked, stop, run);
     told(&path, log.close())?;
     let end = end?;
     Ok(if remake && end is Built { None } else { Some(end) })

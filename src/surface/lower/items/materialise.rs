@@ -33,9 +33,6 @@ const SUGAR: &[(&str, &[&str])] = &[
         "[",
         &[
             "Buf",
-            "get",
-            "get_ref",
-            "get_mut",
             "index",
             "index_ref",
             "index_mut",
