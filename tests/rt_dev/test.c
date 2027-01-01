@@ -1023,9 +1023,10 @@ static void deadline_checks(void) {
     static uint8_t big[1 << 16];
     s.buf = big;
     s.len = sizeof big;
-    s.x = 0;
-    while (run_way(way, &s, &v) == 1) {
-    }
+    /* Each with time for what was sent to move on into the peer's. */
+    do {
+      s.x = weir_dev_now() + 50 * 1000 * 1000;
+    } while (run_way(way, &s, &v) == 1);
     CHECK(v == ETIMEDOUT, "%s, send into full buffers: errno %ld", way_name[way], (long)v);
     s.len = 1 << 16;
     times_out(way, s, "send");
