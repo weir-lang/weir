@@ -468,6 +468,7 @@ holes! { |o, d|
     handed_past_range 30 [Loan] (o);
     closure_beside_view 30 [Loan] (o);
     payload_past_view 30 [Loan] (o);
+    clause_keeps_past_range 30 [HandOut] (o);
     closure_moves_handed 40 [Migrate] (o);
     told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
@@ -18383,6 +18384,32 @@ impl<S: Source> Gen<S> {
             "fn {name}[k: Alloc]() -> Int {{ let n = 2; let q = rc[k](1); let v = {call}; destroy q; v +% n }}"
         ));
         let call = Val::int(format!("{name}[{al}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17378 (R-HandOut): a clause stores, through one argument, a borrow of what an
+    /// `&mut` in a slice points to that another lends, with no `keep` on its op: R-HandOut;
+    /// unchecked, frozen-referent. The twin, one draw in three, declares it `keep`, and what it
+    /// kept is read before the referent is written: accepted, quiet.
+    fn clause_keeps_past_range(&mut self, out: &mut Vec<String>) {
+        let Some(pn) = self.root_cap(CapK::Panic) else {
+            return;
+        };
+        let [e, h, name] = ["CkE", "CkH", "clause_keeps_past_range"].map(|n| self.fresh(n));
+        let (keep, end) = match self.rng.below(3) {
+            0 => ("keep ", "let r = *c; x = 7; r +% x"),
+            _ => ("", "x = 7; *c"),
+        };
+        self.items.push(format!(
+            "effect {e} {{ tail op put(o: &mut &Int, ps: {keep}&mut Slice &mut Int) -> Unit; }}"
+        ));
+        self.items.push(format!(
+            "handler {h}[p: Panic] for {e} {{ tail put(o: &mut &Int, ps: &mut Slice &mut Int) {{ let e = slice_ref_checked<&mut Int>[p](&*ps, 0usize); *o = &**e }} }}"
+        ));
+        self.items.push(format!(
+            "fn {name}[p: Panic]() -> Int {{ let z = 0; let x = 4; let c = &z; let a = [&mut x]; with h = {h}[p] {{ h.put(&mut c, array_view_mut(&mut a)) }}; {end} }}"
+        ));
+        let call = Val::int(format!("{name}[{pn}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
