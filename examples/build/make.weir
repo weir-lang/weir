@@ -1,0 +1,106 @@
+// A whole run of the tool: the build file is read, made anew first if it is out of date itself, and
+// what is wanted is made. All it does goes through its row, so that a test runs it in memory.
+use std::buf::{Buf};
+use std::filelock::{Exclusive, try_lock};
+use std::fs::{Fs};
+use std::io::{Write};
+use std::path::{Path};
+use std::string::{String};
+use std::task::{Tasks};
+use interrupts::{Interrupts};
+use manifest::{Manifest, NodeId};
+use plan::{Plan};
+use record::{Record};
+use run::{End, Files, How, Work, build, rehearse, told};
+use screen::{Screen};
+use shell::{Job, Ran};
+use tree::{Tree};
+
+const LOG: Str = ".build_log";
+
+// Beside the log: whoever has its lock is the one build that writes there.
+const LOCK: Str = ".build_lock";
+
+// How often a build file may be made anew before the build goes on by it.
+const REMAKES: usize = 10;
+
+// Makes `targets`, or what the build file says where there are none.
+pub fn make(
+    file: &[u8],
+    targets: &[Buf<u8>],
+    tree: &Tree,
+    how: How,
+    screen: &mut Screen,
+    stop: &Atomic<u8>,
+    run: fn(&Job) -> Ran portable,
+) -> Result<End, String> with Work, Tasks portable migrates cross inside(Alloc) {
+    for _ in 0..REMAKES {
+        if let Some(end) = round(file, targets, tree, how, screen, stop, run)? { return Ok(end) }
+    }
+    Err(String::from_fmt(f"{file} is out of date however often it is made"))
+}
+
+fn beneath(dir: &[u8], name: Str) -> Buf<u8> with Alloc {
+    Path::new(dir).join(name.as_bytes()).as_path().clean().into_buf()
+}
+
+fn wanted(m: &Manifest, names: &[Buf<u8>]) -> Result<Buf<NodeId>, String> with Alloc, Panic {
+    if names.is_empty() { return Ok(m.targets()) };
+    let all: Buf<NodeId> = Buf::new();
+    for name in names {
+        let path = Path::new(name).clean();
+        all.push(
+            m.node_named(path.as_bytes()) ?? return Err(
+                String::from_fmt(f"unknown target `{name}`"),
+            ),
+        )
+    }
+    Ok(all)
+}
+
+// Makes the build file, if it is one that is made and out of date, and answers `None`; otherwise what
+// is wanted.
+fn round(
+    file: &[u8],
+    targets: &[Buf<u8>],
+    tree: &Tree,
+    how: How,
+    screen: &mut Screen,
+    stop: &Atomic<u8>,
+    run: fn(&Job) -> Ran portable,
+) -> Result<Option<End>, String> with Work, Tasks portable migrates cross inside(Alloc) {
+    let m = Manifest::load(tree, file).map_err(|e| String::from_fmt(&e))?;
+    let dir = m.variable(b"builddir");
+    let path = beneath(&dir, LOG);
+    // Held to the end of the round.
+    let lock = None;
+    if !how.dry_run {
+        if !dir.is_empty() { told(&dir, tree.reach(&dir, |top, name| top.create_dir_all(name)))? };
+        let name = beneath(&dir, LOCK);
+        lock = told(&name, tree.reach(&name, |top, name| try_lock(top, name, Exclusive)))?;
+        if lock.is_none() { return Err(String::from_str("another build runs in this directory")) }
+    };
+    let r = told(&path, Record::load(&mut m, tree.dir(), &path))?;
+
+    let first = match m.node_named(Path::new(file).clean().as_bytes()) {
+        Some(n) if m.maker(n).is_some() && !how.dry_run => Some(Plan::new(&m, &r, tree, &[n])?),
+        _ => None,
+    };
+    let remake = first.as_ref().is_some_and(|p| 0 < p.total);
+    let p = match first {
+        Some(p) if remake => p,
+        _ => Plan::new(&m, &r, tree, &wanted(&m, targets)?)?,
+    };
+    if p.total == 0 { return Ok(Some(Nothing)) };
+    if how.dry_run {
+        rehearse(&m, &r, p, how, screen);
+        return Ok(Some(Built))
+    };
+
+    told(&path, r.renew(&m, tree.dir(), &path))?;
+    let log = told(&path, tree.dir().append(&path))?;
+    let end = build(m, r, p, how, Files { tree, log: &log, log_path: &path }, screen, stop, run);
+    told(&path, log.close())?;
+    let end = end?;
+    Ok(if remake && end is Built { None } else { Some(end) })
+}

@@ -91,6 +91,7 @@ mod row;
 mod run;
 mod sched;
 mod shared;
+mod signals;
 mod simd;
 mod slots;
 mod statics;
@@ -3923,6 +3924,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 // The run's streams are captured, so none is a terminal (W-Root clause 5).
                 RootEffect::Terminal => match op {
                     "stdin" | "stdout" | "stderr" => Ok(Mode::Ret(Value::Bool(false))),
+                    "columns" | "rows" => Ok(Mode::Ret(bytes::usize_val(0))),
                     _ => ill(format!("`Terminal` has no op `{op}`")),
                 },
                 RootEffect::Cpu => match Feature::of_op(op) {

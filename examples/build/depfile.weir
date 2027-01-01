@@ -1,0 +1,118 @@
+// The files a compiler says it read: a makefile's rule, as `cc -MD -MF a.o.d` writes it.
+//
+//     out/a.o: src/a.c \
+//      include/my\ lib.h
+//     include/my\ lib.h:
+//
+// A backslash keeps a space, a `#` or a `:` in the name, two before a space or a `#` are one, and one
+// at the end of a line joins the next to it; any other is itself. `$$` is a `$`. The rules with nothing after their colon,
+// which `-MP` writes so that make forgives a header that went, say nothing.
+use std::buf::{Buf};
+use std::test::{assert_eq};
+
+// Calls `each` with every name after a colon, in order. `None` where a line names files and has no
+// colon: that is no depfile.
+pub fn needs(text: &[u8], each: fn(&[u8])) -> Option<Unit> with Alloc, Panic {
+    let name: Buf<u8> = Buf::new();
+    let i = 0;
+    // Whether the rule's colon was passed.
+    let right = false;
+    loop {
+        name.clear();
+        // Whether its last byte is a colon that a backslash made a part of it.
+        let quoted = false;
+        while i < text.len() {
+            let c = text[i];
+            match &text[i..] {
+                [b'\\', ..] => {
+                    let n = 1;
+                    while i + n < text.len() && text[i + n] == b'\\' { n += 1 };
+                    i += n;
+                    match &text[i..] {
+                        [q @ (b' ' | b'#'), ..] => {
+                            name.resize(name.len() + n / 2, b'\\');
+                            if n % 2 == 1 {
+                                name.push(*q);
+                                i += 1
+                            }
+                        },
+                        [b':', ..] => {
+                            name.resize(name.len() + n - 1, b'\\');
+                            name.push(b':');
+                            quoted = true;
+                            i += 1
+                        },
+                        [b'\n', ..] | [b'\r', b'\n', ..] => {
+                            name.resize(name.len() + n - 1, b'\\');
+                            i -= 1;
+                            break
+                        },
+                        _ => name.resize(name.len() + n, b'\\'),
+                    }
+                },
+                [b'$', b'$', ..] => {
+                    name.push(b'$');
+                    i += 2
+                },
+                _ if c is b' ' | b'\t' | b'\n' | b'\r' => break,
+                _ => {
+                    name.push(c);
+                    quoted = false;
+                    i += 1
+                },
+            }
+        }
+        // A colon ends the targets where it ends a word, so `c:/a` is a name.
+        if !right && !quoted && name.as_slice() is [.., b':'] {
+            right = true
+        } else if right && !name.is_empty() {
+            each(&name)
+        } else if !name.is_empty() && (i == text.len() || text[i] is b'\n' | b'\r') {
+            return None
+        };
+        // What stands between two names, and the ends of lines.
+        loop {
+            match &text[i..] {
+                [] => return Some(()),
+                [b'\\', b'\n', ..] => i += 2,
+                [b'\\', b'\r', b'\n', ..] => i += 3,
+                [b'\n', ..] => {
+                    right = false;
+                    i += 1
+                },
+                [b' ' | b'\t' | b'\r', ..] => i += 1,
+                _ => break,
+            }
+        }
+    }
+}
+
+fn read(text: &[u8]) -> Option<Buf<Buf<u8>>> with Alloc, Panic {
+    let all: Buf<Buf<u8>> = Buf::new();
+    needs(text, |name| all.push(name.to_buf()))?;
+    Some(all)
+}
+
+#[test]
+fn a_compilers_depfile_is_read() with Alloc, Panic {
+    let cases: [(&[u8], &[&[u8]]); 11] = [
+        (b"a.o: a.c a.h\n", &[b"a.c", b"a.h"]),
+        (b"a.o: a.c \\\n a.h \\\r\n  b.h", &[b"a.c", b"a.h", b"b.h"]),
+        (b"a.o : a.c\n", &[b"a.c"]),
+        (b"a.o b.o: a.c\n\na.h:\nb.h:\n", &[b"a.c"]),
+        (b"a.o: my\\ lib.h c\\#.h $$x.h\n", &[b"my lib.h", b"c#.h", b"$x.h"]),
+        (b"a.o: dir\\sub.h a\\\\\\ b.h\n", &[b"dir\\sub.h", b"a\\ b.h"]),
+        (b"c:/a.o: c:/a.c\n", &[b"c:/a.c"]),
+        (b"a\\:b.o: x\\:y.c\n", &[b"x:y.c"]),
+        (b"a.o:\n", &[]),
+        (b"", &[]),
+        (b"\n  \n", &[]),
+    ];
+    for (text, want) in &cases {
+        let got = read(*text).expect("a depfile");
+        assert_eq(got.len(), want.len());
+        for g in &got, w in *want { assert_eq(&g[..], *w) }
+    }
+    assert_eq(read(b"no colon\n").is_some(), false);
+    assert_eq(read(b"no colon").is_some(), false)
+}

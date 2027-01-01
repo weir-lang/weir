@@ -1,0 +1,440 @@
+// `std::hash::Hmac` and `hmac`: RFC 2202's cases for HMAC-SHA-1, RFC 4231's for HMAC-SHA-256 and
+// HMAC-SHA-512 (the fifth's tag cut to 128 bits), keys of the lengths about each digest's block, a
+// message in pieces and a keyed state copied for each of many, and what a check must refuse: every
+// bit of a tag, and the damages of Wycheproof's `ModifiedTag` cases. RFC 4226's one-time passwords
+// are a program over `Hmac<Sha1>`. `Md5` (RFC 1321) stands for a digest that a program brings: with
+// `impl Digest` it has its HMAC, which RFC 2202's other seven cases check.
+use std::buf::{Buf};
+use std::hash::{Digest, Hmac, Sha1, Sha256, Sha512, eq_ct, hmac};
+use std::hex::{Lower};
+use std::test::{assert, assert_eq};
+
+// `d` is what the hexadecimal text `want` spells.
+fn is(d: &[u8], want: Str) with Panic, Alloc {
+    let text: Buf<u8> = Buf::new();
+    Lower.encode(d, &mut text);
+    assert_eq(&text[..], want.as_bytes())
+}
+
+// The key of the fourth cases: 1 to 25.
+fn counting() -> [u8; 25] {
+    let k = [0u8; 25];
+    for x in &mut k, i in 1.. { *x = i.wrap::<u8>() };
+    k
+}
+
+const LONG: &[u8] = b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
+
+// RFC 2202 §3.
+#[test]
+fn rfc_2202_sha1() with Panic, Alloc {
+    is(&hmac::<Sha1>(&[0x0b; 20], b"Hi There"), "b617318655057264e28bc0b6fb378c8ef146be00");
+    is(
+        &hmac::<Sha1>(b"Jefe", b"what do ya want for nothing?"),
+        "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79",
+    );
+    is(&hmac::<Sha1>(&[0xaa; 20], &[0xdd; 50]), "125d7342b9ac11cd91a39af48aa17b4f63f175d3");
+    is(&hmac::<Sha1>(&counting(), &[0xcd; 50]), "4c9007f4026250c6bc8414f9bf50c86c2d7235da");
+    is(
+        &hmac::<Sha1>(&[0x0c; 20], b"Test With Truncation"),
+        "4c1a03424b55e07fe7f27be1d58bb9324a9a5a04",
+    );
+    is(
+        &hmac::<Sha1>(&[0xaa; 80], b"Test Using Larger Than Block-Size Key - Hash Key First"),
+        "aa4ae5e15272d00e95705637ce8a3b55ed402112",
+    );
+    is(
+        &hmac::<Sha1>(
+            &[0xaa; 80],
+            b"Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data",
+        ),
+        "e8e99d0f45237d786d6bbaa7965c7808bbff1a91",
+    )
+}
+
+// RFC 4231 §4.2 to §4.8.
+#[test]
+fn rfc_4231_sha256() with Panic, Alloc {
+    is(
+        &hmac::<Sha256>(&[0x0b; 20], b"Hi There"),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    );
+    is(
+        &hmac::<Sha256>(b"Jefe", b"what do ya want for nothing?"),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    );
+    is(
+        &hmac::<Sha256>(&[0xaa; 20], &[0xdd; 50]),
+        "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+    );
+    is(
+        &hmac::<Sha256>(&counting(), &[0xcd; 50]),
+        "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+    );
+    is(
+        &hmac::<Sha256>(&[0x0c; 20], b"Test With Truncation")[..16],
+        "a3b6167473100ee06e0c796c2955552b",
+    );
+    is(
+        &hmac::<Sha256>(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First"),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+    );
+    is(
+        &hmac::<Sha256>(&[0xaa; 131], LONG),
+        "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+    )
+}
+
+// RFC 4231 §4.2 to §4.8.
+#[test]
+fn rfc_4231_sha512() with Panic, Alloc {
+    is(
+        &hmac::<Sha512>(&[0x0b; 20], b"Hi There"),
+        "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+    );
+    is(
+        &hmac::<Sha512>(b"Jefe", b"what do ya want for nothing?"),
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+    );
+    is(
+        &hmac::<Sha512>(&[0xaa; 20], &[0xdd; 50]),
+        "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb",
+    );
+    is(
+        &hmac::<Sha512>(&counting(), &[0xcd; 50]),
+        "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd",
+    );
+    is(
+        &hmac::<Sha512>(&[0x0c; 20], b"Test With Truncation")[..16],
+        "415fad6271580a531d4179bc891d87a6",
+    );
+    is(
+        &hmac::<Sha512>(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First"),
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598",
+    );
+    is(
+        &hmac::<Sha512>(&[0xaa; 131], LONG),
+        "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58",
+    )
+}
+
+// RFC 2202 §2.
+#[test]
+fn rfc_2202_md5() with Panic, Alloc {
+    is(&hmac::<Md5>(&[0x0b; 16], b"Hi There"), "9294727a3638bb1c13f48ef8158bfc9d");
+    is(&hmac::<Md5>(b"Jefe", b"what do ya want for nothing?"), "750c783e6ab0b503eaa86e310a5db738");
+    is(&hmac::<Md5>(&[0xaa; 16], &[0xdd; 50]), "56be34521d144c88dbb8c733f0e8b3f6");
+    is(&hmac::<Md5>(&counting(), &[0xcd; 50]), "697eaf0aca3a3aea3a75164746ffaa79");
+    is(&hmac::<Md5>(&[0x0c; 16], b"Test With Truncation"), "56461ef2342edc00f9bab995690efd4c");
+    is(
+        &hmac::<Md5>(&[0xaa; 80], b"Test Using Larger Than Block-Size Key - Hash Key First"),
+        "6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd",
+    );
+    is(
+        &hmac::<Md5>(
+            &[0xaa; 80],
+            b"Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data",
+        ),
+        "6f630fad67cda0ee1fb1f562db3aa53e",
+    )
+}
+
+// Keys of no bytes, of a block less one, a block, and one more: past a block a key is hashed.
+#[test]
+fn keys_about_a_block() with Panic, Alloc {
+    let k = [0x4bu8; 129];
+    is(&hmac::<Sha1>(&k[..0], b"message"), "d5d1ed05121417247616cfc8378f360a39da7cfa");
+    is(&hmac::<Sha1>(&k[..63], b"message"), "a14e85e925c79aed6417d440d6076ec344b04ef4");
+    is(&hmac::<Sha1>(&k[..64], b"message"), "b93510716e0bcb86c93882ca7777f7ea9d5b636d");
+    is(&hmac::<Sha1>(&k[..65], b"message"), "4c69eb8df1d5889f4f99b68425852010a43a315c");
+    is(
+        &hmac::<Sha256>(&k[..0], b"message"),
+        "eb08c1f56d5ddee07f7bdf80468083da06b64cf4fac64fe3a90883df5feacae4",
+    );
+    is(
+        &hmac::<Sha256>(&k[..63], b"message"),
+        "6d385cc19d1ad09a87c67adb6f2ab7b615b5ad1b0e2d6b3a3a81978fe77e358f",
+    );
+    is(
+        &hmac::<Sha256>(&k[..64], b"message"),
+        "75aee2933fc51ce6263375aa2c28cd48e3e1be0efefd4c922a1c5b62fb5fa0fd",
+    );
+    is(
+        &hmac::<Sha256>(&k[..65], b"message"),
+        "f9f904da10675692da4c64ba1f660ec845fbcfb21add3076f4fb9e462023d549",
+    );
+    is(
+        &hmac::<Sha512>(&k[..0], b"message"),
+        "08fce52f6395d59c2a3fb8abb281d74ad6f112b9a9c787bcea290d94dadbc82b2ca3e5e12bf2277c7fedbb0154d5493e41bb7459f63c8e39554ea3651b812492",
+    );
+    is(
+        &hmac::<Sha512>(&k[..127], b"message"),
+        "ccb57da4991198b086a55210c8b572ff5f84063f1a68e1056078252ebeb3750b345c9e34f49da1fbf49e8efd39f2e0eb08be01c6b83c801171f7b74b05fbaf94",
+    );
+    is(
+        &hmac::<Sha512>(&k[..128], b"message"),
+        "bf36792913b375935ed9fc7f964884c2be30461306bc36d9bd1321586e72db57c85e599a4604a72f8220830dcc21de99f75a7f15accfbce92a16d1ec408f703f",
+    );
+    is(
+        &hmac::<Sha512>(&k[..129], b"message"),
+        "00bafe54987418353ba7e1a568812c20effca4c7efa206481bac61c11d25ddf6c146884e72d4dc89d1ffdc8ab4acd92c6bb45cd8d316383e3241f5056a690344",
+    )
+}
+
+// A tag made of pieces, one read in the middle, and a keyed state copied for each message.
+#[test]
+fn pieces_and_copies() with Panic, Alloc {
+    let keyed: Hmac<Sha256> = Hmac::new(b"key");
+    let mac = keyed;
+    mac.update(b"the first ");
+    let half = mac.finish();
+    mac.update(b"message");
+    assert_eq(&half[..], &hmac::<Sha256>(b"key", b"the first ")[..]);
+    assert_eq(&mac.finish()[..], &hmac::<Sha256>(b"key", b"the first message")[..]);
+    let next = keyed;
+    next.update(b"another");
+    assert_eq(&next.finish()[..], &hmac::<Sha256>(b"key", b"another")[..]);
+    assert_eq(&keyed.finish()[..], &hmac::<Sha256>(b"key", b"")[..])
+}
+
+// Wycheproof's first case of HMAC-SHA-256, its tag as it is and damaged: any bit, a byte's or all
+// of its bits, zeros, ones, cut, longer, none.
+#[test]
+fn a_damaged_tag_is_refused() with Panic, Alloc {
+    let key = [
+        0x1eu8,
+        0x22,
+        0x5c,
+        0xaf,
+        0xb9,
+        0x03,
+        0x39,
+        0xbb,
+        0xa1,
+        0xb2,
+        0x40,
+        0x76,
+        0xd4,
+        0x20,
+        0x6c,
+        0x3e,
+        0x79,
+        0xc3,
+        0x55,
+        0x80,
+        0x5d,
+        0x85,
+        0x16,
+        0x82,
+        0xbc,
+        0x81,
+        0x8b,
+        0xaa,
+        0x4f,
+        0x5a,
+        0x77,
+        0x79,
+    ];
+    let mac: Hmac<Sha256> = Hmac::new(&key);
+    let tag = mac.finish();
+    is(&tag, "b175b57d89ea6cb606fb3363f2538abd73a4c00b4a1386905bac809004cf1933");
+    // A check of the tag costs four blocks; `eq_ct`, which is what `verify` answers, none.
+    for bit in 0..256usize {
+        let bad = tag;
+        bad[bit / 8] ^= 1 << (bit % 8).wrap::<u8>();
+        assert(!eq_ct(&tag, &bad), "a bit apart")
+    };
+    assert(mac.verify(&tag), "the tag itself");
+    for (at, x) in [(0usize, 0x01u8), (0, 0x80), (1, 0x01), (15, 0x80), (31, 0x80), (31, 0xff)] {
+        let bad = tag;
+        bad[at] ^= x;
+        assert(!mac.verify(&bad), "a byte apart")
+    };
+    let flipped = tag;
+    for b in &mut flipped { *b = !*b };
+    assert(!mac.verify(&flipped), "every bit");
+    assert(!mac.verify(&[0; 32]), "zeros");
+    assert(!mac.verify(&[0xff; 32]), "ones");
+    let longer = [0u8; 33];
+    longer[..32].copy_from_slice(&tag);
+    assert(!mac.verify(&longer), "a byte more")
+}
+
+// No prefix of a tag passes for it, the empty one least of all.
+#[test]
+fn a_cut_tag_is_refused() with Panic {
+    let mac: Hmac<Sha256> = Hmac::new(b"key");
+    let tag = mac.finish();
+    for n in 0..32usize { assert(!mac.verify(&tag[..n]), "cut") };
+    assert(mac.verify(&tag), "whole")
+}
+
+// RFC 4226 §5.3: the six digits of the count `c` under `key`.
+fn hotp(key: &[u8], c: u64) -> u32 {
+    let count = [0u8; 8];
+    store_be(&mut count, 0, c);
+    let tag = hmac::<Sha1>(key, &count);
+    let at = usize::from(tag[19] & 15);
+    (load_be::<u32>(&tag, at) & 0x7fffffff) % 1000000
+}
+
+// RFC 4226, appendix D.
+#[test]
+fn rfc_4226_one_time_passwords() with Panic, Alloc {
+    let got: Buf<u32> = Buf::new();
+    for c in 0..10u64 { got.push(hotp(b"12345678901234567890", c)) };
+    let want: Buf<u32> = Buf::from_slice(
+        &[755224, 287082, 359152, 969429, 338314, 254676, 287922, 162583, 399871, 520489],
+    );
+    assert_eq(got, want)
+}
+
+// MD5 (RFC 1321), a digest that std has not. Broken: here as a digest from outside.
+struct Md5: copy {
+    h: [u32; 4],
+    pending: [u8; 64],
+    len: usize,
+}
+
+const TURNS: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+
+// The first 32 bits of the fractional parts of the sines of 1 to 64.
+const SINES: [u32; 64] = [
+    0xd76aa478,
+    0xe8c7b756,
+    0x242070db,
+    0xc1bdceee,
+    0xf57c0faf,
+    0x4787c62a,
+    0xa8304613,
+    0xfd469501,
+    0x698098d8,
+    0x8b44f7af,
+    0xffff5bb1,
+    0x895cd7be,
+    0x6b901122,
+    0xfd987193,
+    0xa679438e,
+    0x49b40821,
+    0xf61e2562,
+    0xc040b340,
+    0x265e5a51,
+    0xe9b6c7aa,
+    0xd62f105d,
+    0x02441453,
+    0xd8a1e681,
+    0xe7d3fbc8,
+    0x21e1cde6,
+    0xc33707d6,
+    0xf4d50d87,
+    0x455a14ed,
+    0xa9e3e905,
+    0xfcefa3f8,
+    0x676f02d9,
+    0x8d2a4c8a,
+    0xfffa3942,
+    0x8771f681,
+    0x6d9d6122,
+    0xfde5380c,
+    0xa4beea44,
+    0x4bdecfa9,
+    0xf6bb4b60,
+    0xbebfbc70,
+    0x289b7ec6,
+    0xeaa127fa,
+    0xd4ef3085,
+    0x04881d05,
+    0xd9d4d039,
+    0xe6db99e5,
+    0x1fa27cf8,
+    0xc4ac5665,
+    0xf4292244,
+    0x432aff97,
+    0xab9423a7,
+    0xfc93a039,
+    0x655b59c3,
+    0x8f0ccc92,
+    0xffeff47d,
+    0x85845dd1,
+    0x6fa87e4f,
+    0xfe2ce6e0,
+    0xa3014314,
+    0x4e0811a1,
+    0xf7537e82,
+    0xbd3af235,
+    0x2ad7d2bb,
+    0xeb86d391,
+];
+
+fn block(h: &mut [u32; 4], m: &[u8; 64]) {
+    let [a, b, c, d] = *h;
+    for i in 0..64usize {
+        let (f, g) = if i < 16 {
+            ((b & c) | (!b & d), i)
+        } else if i < 32 {
+            ((d & b) | (!d & c), i *% 5 +% 1)
+        } else if i < 48 {
+            (b ^ c ^ d, i *% 3 +% 5)
+        } else {
+            (c ^ (b | !d), i *% 7)
+        };
+        let g = g & 15;
+        let word = u32::from(m[g *% 4 & 63]) | u32::from(m[(g *% 4 +% 1) & 63]) << 8 | u32::from(
+            m[(g *% 4 +% 2) & 63],
+        ) << 16 | u32::from(m[(g *% 4 +% 3) & 63]) << 24;
+        let turn = TURNS[(i / 16 *% 4 +% i % 4) & 15];
+        let x = a +% f +% SINES[i] +% word;
+        a = d;
+        d = c;
+        c = b;
+        b = b +% x.rotate_left(turn)
+    };
+    h[0] +%= a;
+    h[1] +%= b;
+    h[2] +%= c;
+    h[3] +%= d
+}
+
+impl Digest for Md5 {
+    type Out = [u8; 16];
+    const BLOCK: usize = 64;
+
+    fn start() -> Md5 {
+        Md5 { h: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476], pending: [0; 64], len: 0 }
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        for &x in b {
+            self.pending[self.len & 63] = x;
+            self.len +%= 1;
+            if self.len & 63 == 0 { block(&mut self.h, &self.pending) }
+        }
+    }
+
+    fn finish(&self) -> [u8; 16] {
+        let last = *self;
+        let bits = (self.len *% 8).wrap::<u64>();
+        last.update(b"\x80");
+        while last.len & 63 != 56 { last.update(b"\x00") };
+        let len = [0u8; 8];
+        store_le(&mut len, 0, bits);
+        last.update(&len);
+        let out = [0u8; 16];
+        store_le(&mut out, 0, last.h[0]);
+        store_le(&mut out, 4, last.h[1]);
+        store_le(&mut out, 8, last.h[2]);
+        store_le(&mut out, 12, last.h[3]);
+        out
+    }
+
+    fn bytes(d: &[u8; 16]) -> &{d} [u8] {
+        d.as_slice()
+    }
+}
+
+fn main() -> u32 {
+    hotp(b"12345678901234567890", 0)
+}
+
+//> outcome: value 755224
+//> trace:

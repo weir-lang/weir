@@ -1,0 +1,562 @@
+// A database: one statement at a time, each a transaction of its own unless `BEGIN` opened one,
+// and each whole or absent whatever stops it.
+use ast::{Expr, Key, Kind, Name, Node, Rows, Select, Statement};
+use bind::{Binder, Grouping};
+use btree::{Cursor, Tree};
+use code::{Code};
+use error::{Error, refuse, wrong};
+use pager::{Setup, PageId, Pager, Store};
+use parse::{Parser};
+use plan::{plan};
+use query::{Answer, explain, run};
+use schema::{Index, SCHEMA, Schema, Table, entry_record, key_columns, new_table, rowid_key, rowid_of};
+use std::buf::{Buf};
+use std::fs::{Dir, Fs};
+use std::id::{BitSet};
+use std::result::{catch};
+use std::string::{String};
+use value::{Row, Value, put_column};
+use walk::{Walk};
+
+pub struct Database {
+    pager: Pager,
+    schema: Schema,
+}
+
+impl Database {
+    pub fn open(dir: &Dir, name: &[u8], setup: Setup) -> Database with Store {
+        let pager = Pager::open(dir, name, setup);
+        let (pages, _) = pager.census();
+        if pages == 1 {
+            // A new file: the tree of its schema is page 1.
+            pager.start_statement();
+            Tree::new(&mut pager);
+            pager.commit()
+        };
+        let schema = Schema::read(&mut pager);
+        Database { pager, schema }
+    }
+
+    // Leaves all of the database in its one file.
+    pub fn settle(&mut self) with Alloc, Fs local portable, Panic {
+        self.pager.settle()
+    }
+
+    // Runs every statement of `sql` up to the first that fails, which is as if it had not been.
+    pub fn execute(&mut self, sql: &[u8]) with Store, Answer {
+        let at: usize = 0;
+        while self.next(sql, &mut at) {}
+    }
+
+    // `execute`, with the error that stopped it as a value.
+    pub fn answers(&mut self, sql: &[u8]) -> Result<Unit, Error> with
+        Alloc {alloc: tail},
+        Answer,
+        Fs local portable,
+        Panic,
+    {
+        catch(|| self.execute(sql))
+    }
+
+    // Runs the statement at byte `at` of `sql`, or answers `false` where there is none. `at` goes on
+    // to the next, after an error too.
+    pub fn next(&mut self, sql: &[u8], at: &mut usize) -> Bool with Store, Answer {
+        let parser = Parser::at(sql, *at);
+        let read: Result<Option<Statement>, Error> = catch(|| parser.statement());
+        if read is Err(_) { parser.skip() };
+        *at = parser.place();
+        let s = read? ?? return false;
+        self.statement(&s, sql);
+        true
+    }
+
+    fn statement(&mut self, s: &Statement, sql: &[u8]) with Store, Answer {
+        self.pager.start_statement();
+        match s {
+            Query(q) => {
+                let q = plan(&mut self.pager, q, sql, &self.schema);
+                return run(&mut self.pager, &self.schema, &q)
+            },
+            Explain(q) => {
+                let q = plan(&mut self.pager, q, sql, &self.schema);
+                return explain(&self.schema, &q)
+            },
+            Check => return self.check(),
+            Begin => {
+                if self.pager.in_transaction() { refuse("a transaction is open already") };
+                return self.pager.begin()
+            },
+            Rollback => {
+                if !self.pager.in_transaction() { refuse("no transaction is open") };
+                self.pager.rollback();
+                self.schema = Schema::read(&mut self.pager);
+                return
+            },
+            Commit => if !self.pager.in_transaction() { refuse("no transaction is open") },
+            _ => (),
+        };
+        let done: Result<Unit, Error> = catch(|| {
+            self.change(s, sql);
+            if s is Commit || !self.pager.in_transaction() { self.pager.commit() }
+        });
+        if let Err(e) = done {
+            self.pager.undo();
+            // A sync that failed ends all reading, the schema's too.
+            let read: Result<Schema, Error> = catch(|| Schema::read(&mut self.pager));
+            if let Ok(schema) = read { self.schema = schema };
+            throw(e)
+        }
+    }
+
+    fn change(&mut self, s: &Statement, sql: &[u8]) with Store {
+        match s {
+            CreateTable { name, unless, columns, keys, text } => {
+                self.create_table(sql, *name, *unless, columns, keys, *text)
+            },
+            CreateIndex { name, unless, table, key, text } => {
+                self.create_index(sql, *name, *unless, *table, key, *text)
+            },
+            DropTable { name, unless } => match self.schema.find(name.of(sql)) {
+                Some(i) => {
+                    let t = self.schema.tables.remove_checked(i);
+                    for x in &t.indexes { self.drop_tree(x.tree, x.entry) };
+                    self.drop_tree(t.tree, t.entry)
+                },
+                None => if !*unless { wrong(name.at, f"no table {name.of(sql)}") },
+            },
+            DropIndex { name, unless } => match self.schema.find_index(name.of(sql)) {
+                Some((i, j)) => {
+                    let x = self.schema.tables[i].indexes.remove_checked(j);
+                    if x.own { refuse("an index of a table's own goes with it") };
+                    self.drop_tree(x.tree, x.entry)
+                },
+                None => if !*unless { wrong(name.at, f"no index {name.of(sql)}") },
+            },
+            Insert { table, columns, source } => self.insert(sql, *table, columns, source),
+            Update { table, sets, rows } => self.update(sql, *table, sets, rows),
+            Delete { table, rows } => {
+                let i = self.table(sql, *table);
+                let old = Row::new();
+                for rowid in &self.chosen(sql, rows) {
+                    let t = &self.schema.tables[i];
+                    // Only an index asks what was in the row.
+                    if !t.indexes.is_empty() { read_row(&mut self.pager, t, *rowid, &mut old) };
+                    remove_row(&mut self.pager, t, *rowid, &old)
+                };
+                self.schema.tables[i].last = None
+            },
+            _ => (),
+        }
+    }
+
+    fn table(&self, sql: &[u8], name: Name) -> usize with Alloc, Throw<Error> {
+        self.schema.find(name.of(sql)) ?? wrong(name.at, f"no table {name.of(sql)}")
+    }
+
+    fn drop_tree(&mut self, tree: Tree, entry: i64) with Store {
+        tree.destroy_all(&mut self.pager);
+        SCHEMA.remove(&mut self.pager, &rowid_key(entry));
+    }
+
+    // Adds an entry to the schema's tree: its key.
+    fn enter(&mut self, record: &Buf<u8>) -> i64 with Store {
+        let key: Buf<u8> = Buf::new();
+        let entry = if SCHEMA.last_key(&mut self.pager, &mut key) {
+            rowid_of(&key).checked_add(1) ?? throw(Corrupt("an entry of the schema"))
+        } else {
+            1
+        };
+        SCHEMA.insert(&mut self.pager, &rowid_key(entry), record);
+        entry
+    }
+
+    fn create_table(
+        &mut self,
+        sql: &[u8],
+        name: Name,
+        unless: Bool,
+        columns: &Buf<ast::Column>,
+        keys: &Buf<Key>,
+        text: Name,
+    ) with Store {
+        if self.schema.find(name.of(sql)).is_some() {
+            if unless { return };
+            wrong(name.at, f"there is a table {name.of(sql)} already")
+        };
+        let own = String::from_utf8_lossy(name.of(sql));
+        let tree = Tree::new(&mut self.pager);
+        let entry = self.enter(&entry_record(b"table", &own, &own, tree, Some(text.of(sql))));
+        let t = new_table(own, tree, columns, keys, sql, entry);
+        for i in 0..t.indexes.len() {
+            let tree = Tree::new(&mut self.pager);
+            t.indexes[i].tree = tree;
+            t.indexes[i].entry = self.enter(
+                &entry_record(b"index", &t.indexes[i].name, &t.name, tree, None),
+            )
+        };
+        self.schema.tables.push(t)
+    }
+
+    fn create_index(
+        &mut self,
+        sql: &[u8],
+        name: Name,
+        unless: Bool,
+        table: Name,
+        key: &Key,
+        text: Name,
+    ) with Store {
+        if self.schema.find_index(name.of(sql)).is_some() {
+            if unless { return };
+            wrong(name.at, f"there is an index {name.of(sql)} already")
+        };
+        let i = self.table(sql, table);
+        let columns = key_columns(&self.schema.tables[i], key, sql);
+        let own = String::from_utf8_lossy(name.of(sql));
+        let tree = Tree::new(&mut self.pager);
+        let record = entry_record(
+            b"index",
+            &own,
+            &self.schema.tables[i].name,
+            tree,
+            Some(text.of(sql)),
+        );
+        let entry = self.enter(&record);
+        let x = Index { name: own, tree, columns, unique: key.unique, own: false, entry };
+        fill(&mut self.pager, &self.schema.tables[i], &x);
+        self.schema.tables[i].indexes.push(x)
+    }
+
+    fn insert(&mut self, sql: &[u8], table: Name, columns: &Buf<Name>, source: &Rows) with Store {
+        let i = self.table(sql, table);
+        // Where in a row given each column of the table is.
+        let places: Buf<Option<usize>> = Buf::new();
+        let t = &self.schema.tables[i];
+        let given = if columns.is_empty() { t.columns.len() } else { columns.len() };
+        for j in 0..t.columns.len() {
+            places.push(if columns.is_empty() { Some(j) } else { None })
+        };
+        for name in columns, k in 0.. {
+            let j = t.column(name.of(sql)) ?? wrong(
+                name.at,
+                f"{t.name} has no column {name.of(sql)}",
+            );
+            if places[j].is_some() { wrong(name.at, f"{name.of(sql)} is named twice") };
+            places[j] = Some(k)
+        };
+        let (row, fresh) = (Row::new(), Row::new());
+        match source {
+            Values(rows) => for values in rows {
+                if values.len() != given { refuse(f"{values.len()} values for {given} columns") };
+                row.clear();
+                for e in values { self.put_constant(sql, e, &mut row) };
+                self.add(i, &row, &places, &mut fresh)
+            },
+            Selected(q) => {
+                let q = plan(&mut self.pager, q, sql, &self.schema);
+                if q.output.len() != given {
+                    refuse(f"{q.output.len()} values for {given} columns")
+                };
+                // The rows are all read before the first is written: the query may read this table.
+                let kept: Buf<u8> = Buf::new();
+                let ends: Buf<usize> = Buf::new();
+                with Keep(&mut kept, &mut ends) { run(&mut self.pager, &self.schema, &q) };
+                let at: usize = 0;
+                for end in &ends {
+                    row.load(&kept[at..*end], given);
+                    at = *end;
+                    self.add(i, &row, &places, &mut fresh)
+                }
+            },
+        }
+    }
+
+    // Appends to `row` the value of an expression that no table is behind.
+    fn put_constant(&mut self, sql: &[u8], e: &Expr, row: &mut Row) with Alloc, Throw<Error> {
+        match &e.node {
+            Nothing => row.push(&Value::Null),
+            Node::Integer(n) => row.push(&Value::Integer(*n)),
+            Node::Real(x) => row.push(&Value::Real(*x)),
+            Node::Text(b) => row.push(&Value::Text(b)),
+            _ => {
+                let code = Binder::new(sql, &self.schema).any(&mut Grouping::new(), e);
+                row.push(&code.value(&[]))
+            },
+        }
+    }
+
+    // Adds a row to table `i`: `given` has its values, each column's at its place, `NULL` where it
+    // has none.
+    fn add(&mut self, i: usize, given: &Row, places: &Buf<Option<usize>>, fresh: &mut Row) with
+        Store,
+    {
+        let t = &self.schema.tables[i];
+        fresh.clear();
+        for place in places, j in 0.. {
+            let v = if let Some(k) = place { given.at(*k) } else { Value::Null };
+            put_checked(t, j, &v, fresh)
+        };
+        let last = t.last;
+        if last is None {
+            let key: Buf<u8> = Buf::new();
+            if t.tree.last_key(&mut self.pager, &mut key) { last = Some(rowid_of(&key)) }
+        };
+        let named = if let Some(j) = t.rowid && let Value::Integer(n) = fresh.at(j) {
+            Some(n)
+        } else {
+            None
+        };
+        let rowid = named ?? match last {
+            Some(n) => n.checked_add(1) ?? refuse(f"{t.name} has no key left"),
+            None => 1,
+        };
+        put_row(&mut self.pager, t, rowid, fresh);
+        self.schema.tables[i].last = Some(rowid.max(last ?? rowid))
+    }
+
+    // The keys of the rows of a table that meet a condition: all, before the first is changed.
+    fn chosen(&mut self, sql: &[u8], rows: &Select) -> Buf<i64> with Store {
+        let q = plan(&mut self.pager, rows, sql, &self.schema);
+        let (w, rowids): (Walk, Buf<i64>) = (Walk::new(&q), Buf::new());
+        while w.next(&mut self.pager, &self.schema, &q) { rowids.push(w.rowid()) };
+        rowids
+    }
+
+    fn update(&mut self, sql: &[u8], table: Name, sets: &Buf<(Name, Expr)>, chosen: &Select) with
+        Store,
+    {
+        let i = self.table(sql, table);
+        let codes = self.new_values(sql, table, i, sets);
+        let rows: Buf<Row> = Buf::new();
+        rows.push(Row::new());
+        let fresh = Row::new();
+        for old in &self.chosen(sql, chosen) {
+            let t = &self.schema.tables[i];
+            read_row(&mut self.pager, t, *old, &mut rows[0]);
+            fresh.clear();
+            for code in &codes, j in 0.. {
+                match code {
+                    Some(code) => put_checked(t, j, &code.value(&rows), &mut fresh),
+                    None => fresh.push(&rows[0].at(j)),
+                }
+            };
+            let named = if let Some(j) = t.rowid {
+                match fresh.at(j) {
+                    Value::Integer(n) => n,
+                    _ => refuse(f"{t.name}.{t.columns[j].name} may not be NULL"),
+                }
+            } else {
+                *old
+            };
+            if named == *old {
+                replace_row(&mut self.pager, t, named, &rows[0], &fresh)
+            } else {
+                remove_row(&mut self.pager, t, *old, &rows[0]);
+                put_row(&mut self.pager, t, named, &mut fresh)
+            }
+        };
+        self.schema.tables[i].last = None
+    }
+
+    // What `SET` gives each column of table `i`, `None` for one it does not name.
+    fn new_values(
+        &self,
+        sql: &[u8],
+        table: Name,
+        i: usize,
+        sets: &Buf<(Name, Expr)>,
+    ) -> Buf<Option<Code>> with Alloc, Panic, Throw<Error> {
+        let t = &self.schema.tables[i];
+        let b = Binder::new(sql, &self.schema);
+        b.add_table(table, None);
+        let codes: Buf<Option<Code>> = Buf::new();
+        for _ in &t.columns { codes.push(None) };
+        for (name, e) in sets {
+            let j = t.column(name.of(sql)) ?? wrong(
+                name.at,
+                f"{t.name} has no column {name.of(sql)}",
+            );
+            if codes[j].is_some() { wrong(name.at, f"{name.of(sql)} is set twice") };
+            codes[j] = Some(b.any(&mut Grouping::new(), e))
+        };
+        codes
+    }
+
+    // `PRAGMA integrity_check`: every page has one use, every index the rows of its table.
+    fn check(&mut self) with Store, Answer {
+        let pages: BitSet<PageId> = BitSet::new();
+        pages.insert(PageId(0));
+        SCHEMA.walk(&mut self.pager, &mut pages);
+        let (row, key) = (Row::new(), Buf::new());
+        for t in &self.schema.tables {
+            t.tree.walk(&mut self.pager, &mut pages);
+            let count = count_of(&mut self.pager, t.tree);
+            for x in &t.indexes {
+                x.tree.walk(&mut self.pager, &mut pages);
+                if count_of(&mut self.pager, x.tree) != count {
+                    throw(Corrupt("an index has not as many entries as its table has rows"))
+                };
+                let c = Cursor::new();
+                c.seek(&mut self.pager, t.tree, b"");
+                while let Some((k, record)) = c.next(&mut self.pager) {
+                    let rowid = rowid_of(k);
+                    t.load(&mut row, record, rowid, t.columns.len());
+                    x.put_columns(&mut key, &row);
+                    key.extend_from_slice(&rowid_key(rowid));
+                    if !x.tree.contains(&mut self.pager, &key) {
+                        throw(Corrupt("an index lacks a row"))
+                    }
+                }
+            }
+        };
+        let (all, free) = self.pager.census();
+        for id in &free {
+            if !pages.insert(*id) { throw(Corrupt("a page is both free and in use")) }
+        };
+        if pages.len() != all { throw(Corrupt("a page is neither free nor in use")) };
+        row.clear();
+        row.push(&Value::Text(b"ok"));
+        Answer.row(&row)
+    }
+}
+
+fn count_of(p: &mut Pager, tree: Tree) -> usize with Store {
+    let c = Cursor::new();
+    c.seek(p, tree, b"");
+    let n: usize = 0;
+    while c.next(p).is_some() { n += 1 };
+    n
+}
+
+// The rows of an answer as records one after the other, and where each ends.
+handler Keep(out: &mut Buf<u8>, ends: &mut Buf<usize>) for Answer with Alloc {
+    fn headings(_names) {}
+    fn row(row) {
+        for i in 0..row.len() { put_column(self.out, &row.at(i)) };
+        self.ends.push(self.out.len())
+    }
+}
+
+// Column `j` of a row of `t`, as the column keeps it: a whole real is an integer where one belongs.
+fn put_checked(t: &Table, j: usize, v: &Value, row: &mut Row) with Alloc, Panic, Throw<Error> {
+    let c = &t.columns[j];
+    match (c.kind, v) {
+        (_, Null) => {
+            if c.required && t.rowid != Some(j) { refuse(f"{t.name}.{c.name} may not be NULL") };
+            row.push(v)
+        },
+        (Whole, Value::Real(x)) => {
+            let n = i64::try_from(*x) ?? refuse(f"{t.name}.{c.name} is INTEGER, {v} is not");
+            row.push(&Value::Integer(n))
+        },
+        (Number, Value::Integer(n)) => row.push(&Value::Real(n.nearest::<f64>())),
+        (Whole, Value::Integer(_)) | (Number, Value::Real(_)) => row.push(v),
+        (Words, Value::Text(_) | Made(_)) => row.push(v),
+        (Whole, _) => refuse(f"{t.name}.{c.name} is INTEGER, '{v}' is not"),
+        (Number, _) => refuse(f"{t.name}.{c.name} is REAL, '{v}' is not"),
+        (Words, _) => refuse(f"{t.name}.{c.name} is TEXT, {v} is not"),
+    }
+}
+
+fn read_row(p: &mut Pager, t: &Table, rowid: i64, row: &mut Row) with Store {
+    let record: Buf<u8> = Buf::new();
+    if !t.tree.get(p, &rowid_key(rowid), &mut record) { throw(Corrupt("a row is gone")) };
+    t.load(row, &record, rowid, t.columns.len())
+}
+
+// A row as its table's tree keeps it, without what its key says.
+fn record_of(t: &Table, row: &Row) -> Buf<u8> with Alloc {
+    let record: Buf<u8> = Buf::new();
+    for j in 0..t.columns.len() {
+        put_column(&mut record, &if t.rowid == Some(j) { Value::Null } else { row.at(j) })
+    };
+    record
+}
+
+// Writes `row` in the place of `old`, and changes the entries of the indexes that show it.
+fn replace_row(p: &mut Pager, t: &Table, rowid: i64, old: &Row, row: &Row) with Store {
+    t.tree.replace(p, &rowid_key(rowid), &record_of(t, row));
+    let (before, after): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    for x in &t.indexes {
+        x.put_columns(&mut before, old);
+        x.put_columns(&mut after, row);
+        if before == after { continue };
+        if x.unique && !has_null(x, row) { refuse_twin(p, t, x, &after) };
+        before.extend_from_slice(&rowid_key(rowid));
+        after.extend_from_slice(&rowid_key(rowid));
+        x.tree.remove(p, &before);
+        x.tree.insert(p, &after, b"");
+    }
+}
+
+// Writes a row and its entry in each index, which no other row may have where it is unique.
+fn put_row(p: &mut Pager, t: &Table, rowid: i64, row: &mut Row) with Store {
+    let record = record_of(t, row);
+    if let Some(j) = t.rowid { row.set_integer(j, rowid) };
+    if !t.tree.insert(p, &rowid_key(rowid), &record) {
+        let name = if let Some(j) = t.rowid { t.columns[j].name.as_bytes() } else { b"rowid" };
+        refuse(f"{t.name}.{name} has the value {rowid} already")
+    };
+    let key: Buf<u8> = Buf::new();
+    for x in &t.indexes {
+        x.put_columns(&mut key, row);
+        if x.unique && !has_null(x, row) { refuse_twin(p, t, x, &key) };
+        key.extend_from_slice(&rowid_key(rowid));
+        x.tree.insert(p, &key, b"");
+    }
+}
+
+// Whether the row is `NULL` in a column of the index: no two such rows are twins.
+fn has_null(x: &Index, row: &Row) -> Bool {
+    x.columns.iter().any(|(j, _)| row.is_null(*j))
+}
+
+// Refuses `key` where an entry of the index starts with it.
+fn refuse_twin(p: &mut Pager, t: &Table, x: &Index, key: &Buf<u8>) with Store {
+    let c = Cursor::new();
+    c.seek(p, x.tree, key);
+    let Some((k, _)) = c.next(p) else { return };
+    if !k.starts_with(key) { return };
+    let names = String::new();
+    for (j, _) in &x.columns {
+        if !names.is_empty() { names.push_str(", ") };
+        names.push_fmt(f"{t.name}.{t.columns[*j].name}")
+    };
+    refuse(f"{names} must be unique")
+}
+
+fn remove_row(p: &mut Pager, t: &Table, rowid: i64, row: &Row) with Store {
+    let key: Buf<u8> = Buf::new();
+    for x in &t.indexes {
+        x.put_columns(&mut key, row);
+        key.extend_from_slice(&rowid_key(rowid));
+        x.tree.remove(p, &key);
+    };
+    t.tree.remove(p, &rowid_key(rowid));
+}
+
+// Fills a new index of `t`, its keys in order, so that its pages are full.
+fn fill(p: &mut Pager, t: &Table, x: &Index) with Store {
+    let (keys, nulls): (Buf<Buf<u8>>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    let (c, row) = (Cursor::new(), Row::new());
+    c.seek(p, t.tree, b"");
+    while let Some((k, record)) = c.next(p) {
+        let rowid = rowid_of(k);
+        t.load(&mut row, record, rowid, t.columns.len());
+        let key: Buf<u8> = Buf::new();
+        x.put_columns(&mut key, &row);
+        key.extend_from_slice(&rowid_key(rowid));
+        if x.unique && has_null(x, &row) { nulls.push(key) } else { keys.push(key) }
+    };
+    keys.sort_unstable();
+    for key in &keys, i in 0.. {
+        if x.unique && 0 < i {
+            let columns = &key[..key.len() - 8];
+            if keys[i - 1].starts_with(columns) { refuse_twin(p, t, x, &columns.to_buf()) }
+        };
+        x.tree.insert(p, key, b"");
+    };
+    for key in &nulls {
+        x.tree.insert(p, key, b"");
+    }
+}

@@ -1,0 +1,182 @@
+//! Publish and subscribe: who listens to what, and the messages each listener is still to be sent.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::sync::{Notify};
+use glob::{matches};
+use key::{Key};
+use resp::{Reply};
+
+/// The messages that wait for a client. What it is answered to its own commands is never here.
+struct Outbox {
+    bytes: Buf<u8>,
+    // How far the log must be written before they are sent: who published them had seen that much.
+    needs: u64,
+    // Told when `bytes` stops being empty.
+    filled: Arc<Notify>,
+    // Whether its client is to be let go, since it takes less than it is sent.
+    behind: Bool,
+}
+
+/// What `Hub::take` answers.
+pub enum Taken {
+    /// The messages to send, none when there are none yet, and how far the log must be written
+    /// first.
+    Messages { bytes: Buf<u8>, needs: u64 },
+    /// The client is let go.
+    Gone,
+}
+
+pub struct Hub {
+    // The clients that listen to each channel, and to each pattern of channels.
+    channels: HashMap<Key, HashSet<u64>>,
+    patterns: HashMap<Key, HashSet<u64>>,
+    outboxes: HashMap<u64, Outbox>,
+    // Those to be told that their outbox is no longer empty, once the lock around this is free.
+    woken: Buf<Arc<Notify>>,
+    // The most bytes an outbox holds.
+    most: usize,
+}
+
+/// The two ways to name what is listened to.
+pub enum Name: copy {
+    Channel,
+    Pattern,
+}
+
+impl Hub {
+    pub fn new(seed: u64, most: usize) -> Hub with Alloc {
+        Hub {
+            channels: HashMap::with_seed(seed),
+            patterns: HashMap::with_seed(seed),
+            outboxes: HashMap::new(),
+            woken: Buf::new(),
+            most,
+        }
+    }
+
+    fn table(&mut self, by: Name) -> &mut HashMap<Key, HashSet<u64>> {
+        match by {
+            Channel => &mut self.channels,
+            Pattern => &mut self.patterns,
+        }
+    }
+
+    /// Has the client `id` listen to `name`.
+    pub fn join(&mut self, by: Name, name: &[u8], id: u64) with Alloc {
+        self.table(by).get_or_insert_view(name, |k| (Key::new(k), HashSet::new())).insert(id);
+        self.outboxes.get_or_insert_with(id, || {
+            Outbox { bytes: Buf::new(), needs: 0, filled: arc(Notify::new()), behind: false }
+        });
+    }
+
+    pub fn leave(&mut self, by: Name, name: &[u8], id: u64) with Alloc {
+        let table = self.table(by);
+        let Some(ids) = table.get_mut_view(name) else { return };
+        ids.remove(&id);
+        if ids.is_empty() {
+            table.remove_view(name);
+        }
+    }
+
+    /// Forgets the outbox of a client that has gone.
+    pub fn close(&mut self, id: u64) with Alloc {
+        self.outboxes.remove(&id);
+    }
+
+    /// Sends `message` to all who listen to `channel`, once the log is written up to `needs`: how
+    /// many times.
+    pub fn publish(&mut self, channel: &[u8], message: &[u8], needs: u64) -> usize with
+        Alloc,
+        Panic,
+    {
+        let n = 0usize;
+        let text = Reply::new();
+        if let Some(ids) = self.channels.get_view(channel) {
+            text.bulks(&[b"message", channel, message]);
+            for id in ids {
+                if let Some(o) = self.outboxes.get_mut(id) {
+                    o.push(&text.bytes, needs, self.most, &mut self.woken)
+                }
+            };
+            n = ids.len()
+        };
+        for (pattern, ids) in self.patterns.iter() {
+            if !matches(pattern.bytes(), channel) { continue };
+            text.bytes.clear();
+            text.bulks(&[b"pmessage", pattern.bytes(), channel, message]);
+            for id in ids {
+                if let Some(o) = self.outboxes.get_mut(id) {
+                    o.push(&text.bytes, needs, self.most, &mut self.woken)
+                }
+            };
+            n += ids.len()
+        };
+        n
+    }
+
+    /// What tells of an outbox's first bytes, for the task that sends them.
+    pub fn filled(&self, id: u64) -> Option<Arc<Notify>> {
+        Some(arc_clone(&self.outboxes.get(&id)?.filled))
+    }
+
+    /// Takes the messages that wait for the client `id`.
+    pub fn take(&mut self, id: u64) -> Taken with Alloc {
+        match self.outboxes.get_mut(&id) {
+            Some(o) if !o.behind => Messages {
+                bytes: replace(&mut o.bytes, Buf::new()),
+                needs: o.needs,
+            },
+            _ => Gone,
+        }
+    }
+
+    /// Takes those to be told that there is something for them.
+    pub fn take_woken(&mut self) -> Buf<Arc<Notify>> with Alloc {
+        if self.woken.is_empty() { return Buf::new() };
+        replace(&mut self.woken, Buf::new())
+    }
+
+    /// The channels somebody listens to, those that match `pattern` where there is one.
+    pub fn channels(&self, pattern: Option<&[u8]>, out: &mut Reply) with Alloc {
+        let found: Buf<&[u8]> = Buf::new();
+        for k in self.channels.keys() {
+            let wanted = match pattern {
+                Some(p) => matches(p, k.bytes()),
+                None => true,
+            };
+            if wanted { found.push(k.bytes()) }
+        };
+        out.bulks(&found)
+    }
+
+    /// How many listen to `channel` by its name.
+    pub fn listeners(&self, channel: &[u8]) -> usize {
+        match self.channels.get_view(channel) {
+            Some(ids) => ids.len(),
+            None => 0,
+        }
+    }
+
+    /// How many patterns are listened to.
+    pub fn patterns(&self) -> usize {
+        self.patterns.len()
+    }
+}
+
+impl Outbox {
+    fn push(&mut self, bytes: &[u8], needs: u64, most: usize, woken: &mut Buf<Arc<Notify>>) with
+        Alloc,
+        Panic,
+    {
+        if self.behind { return };
+        if self.bytes.is_empty() { woken.push(arc_clone(&self.filled)) };
+        if self.needs < needs { self.needs = needs };
+        if most < self.bytes.len() + bytes.len() {
+            self.behind = true;
+            self.bytes = Buf::new()
+        } else {
+            self.bytes.extend_from_slice(bytes)
+        }
+    }
+}

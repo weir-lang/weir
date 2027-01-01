@@ -1,7 +1,8 @@
-//! UTF-16 beside UTF-8: the 16-bit units of a text, one for a character below U+10000 and a
-//! surrogate pair for another. JavaScript, Java, Windows and the language server protocol count text
-//! in them. [`encode_utf16`] and [`decode_utf16`] go over text and units one at a time, with no
-//! allocation; [`utf16_len`] and [`utf16_offset`] turn an offset in bytes into one in units and back.
+//! UTF-16 beside UTF-8: reading and writing it, and offsets counted in its units. JavaScript, Java,
+//! Windows and the language server protocol count text in 16-bit units, one for a character below
+//! U+10000 and a surrogate pair for another. [`encode_utf16`] and [`decode_utf16`] go over text and
+//! units one at a time, with no allocation; [`utf16_len`] and [`utf16_offset`] turn an offset in
+//! bytes into one in units and back.
 //!
 //! A column of the language server protocol is the units before a place on its line, so it is
 //! `utf16_len` of the line's text up to there; [`std::text::LineIndex`] finds the line, and counts in
@@ -48,7 +49,7 @@
 //! [`std::utf8::chars_lossy`] reads them. Units in a file or a packet are read from its bytes in the
 //! order it has them, [`std::wire`]'s `u16`s.
 use iter::{Iterator};
-use utf8::{CharsLossy, chars_lossy, seq_at, subpart_at, valid_up_to};
+use utf8::{CharsLossy, chars_lossy, seq_at, seq_len, subpart_at, valid_up_to};
 
 // The units of the character that byte `lead` begins, none for a byte inside one.
 fn units_of(lead: u8) -> usize {
@@ -67,7 +68,12 @@ pub fn utf16_len(b: &[u8]) -> usize {
         n +%= 1;
         let next = ok +% subpart_at(rest, ok);
         if rest.len() < next { return n };
-        rest = &rest[next..]
+        rest = &rest[next..];
+        // Errors side by side: a byte that starts no sequence needs no call to say so.
+        while ok == 0 && 0 < rest.len() && seq_len(rest[0]) == 0 {
+            n +%= 1;
+            rest = &rest[1..]
+        }
     }
 }
 

@@ -12,7 +12,8 @@
 // stops the executor before the acceptor runs, whose first `accept` then answers
 // `Err(Cancelled)` without waiting. The outcome is the same whichever worker runs what and
 // whether an `accept` completes before the cancel request.
-use std::net::{Addr, Net, Socket, Evented, Blocking, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Evented, Blocking, Listener};
 
 const PORT: u16 = 18481;
 
@@ -21,7 +22,7 @@ fn acceptor(l: &Listener, hits: &Atomic<Int>) with Net {
     {
         let open = true;
         while open {
-            match l.accept() {
+            match l.accept(None) {
                 Ok(_s) => (),
                 Err(Cancelled) => {
                     event("accept stopped");
@@ -40,7 +41,7 @@ fn acceptor(l: &Listener, hits: &Atomic<Int>) with Net {
 
 // Connects to `port` and closes the connection.
 fn client(port: u16) with Net {
-    match Socket::connect(Addr::loopback(port)) {
+    match Socket::connect(SocketAddr::loopback(port), None) {
         Ok(_s) => (),
         Err(_) => event("connect failed"),
     }
@@ -50,16 +51,16 @@ fn client(port: u16) with Net {
 // closes as its entry is destroyed (`weir test`).
 #[test]
 fn blocking_stops_before_start() with Alloc, Reactor, Sys, Threads {
-    with Blocking(slots(), atomic(false));
-    if let Ok(l) = Listener::bind(Addr::loopback(PORT), 8) {
+    with Blocking(slots(), 256, atomic(false));
+    if let Ok(l) = Listener::bind(SocketAddr::loopback(PORT), 8) {
         stop();
-        spawn(move(l) || -> Unit { if let Ok(_s) = l.accept() { event("accepted") } })
+        spawn(move(l) || -> Unit { if let Ok(_s) = l.accept(None) { event("accepted") } })
     }
 }
 
 // The listener on `PORT`, moved into the acceptor's task.
 fn start_acceptor(hits: &Atomic<Int>) with Net {
-    match Listener::bind(Addr::loopback(PORT), 8) {
+    match Listener::bind(SocketAddr::loopback(PORT), 8) {
         Ok(l) => spawn(move(l) || acceptor(&l, hits)),
         Err(_) => event("bind failed"),
     }
@@ -79,7 +80,7 @@ fn main() -> Int with Alloc, Reactor, Sys, Threads {
         })
     };
     event("evented done");
-    with Blocking(slots(), atomic(false)) {
+    with Blocking(slots(), 256, atomic(false)) {
         spawn(|| -> Unit {
             client(PORT);
             sleep(50000000);

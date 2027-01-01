@@ -1,4 +1,6 @@
-# Memory: parsers, trees, containers, arenas, allocators
+# Memory: parsers, trees, graphs, containers, arenas, allocators
+
+Parts: a parser, its tree, a container and an allocator in one program; "Rules this program rests on"; "Links, cycles, depth"; "Two fields at once".
 
 Every `Box`, `Buf`, `String`, map and struct that holds one lives in a region. A type that names none is in its caller's region, and `Alloc` in a row serves that one region: with a plain `with Alloc` a function allocates wherever its caller chose. That is enough for most functions.
 
@@ -215,3 +217,94 @@ fn a_refused_name_is_not_added() with Alloc, Panic {
 - Dropping a value that owns memory needs `Free` in the row; `Alloc` includes it. A method that drops a `T` has it too, and `T: drops {Free}`; one that also allocates has `Alloc` and `T: drops {Alloc}`. A bound may name only what the row holds.
 - A handler of `Alloc` answers `alloc`, `free` and `resize`, by a clause each or by `..up` for the rest. To count, write through `mut live: &mut Int` and add `Panic` to its row: `for Alloc in up with up: Alloc, Panic`.
 - Code that must not touch the heap is `fn mix(…) within realtime`; `std::alloc::FixedBuffer(&mut bytes, 0)` serves it from an array.
+
+## Links, cycles, depth
+
+| The objects | Write |
+|---|---|
+| a tree built, read and dropped, its depth bounded | an `enum` of `Box` and `Buf`, as above |
+| a tree only read in order, such as a document | one `Buf` of nodes in the order they open, each with the index after its last descendant: a pass is a loop |
+| links up, across or round: a graph, a DOM, the objects of an interpreter | a `Table<NodeId, Node>` of `std::id` that owns the nodes; a link is a `NodeId`, which is `copy` |
+| parts shared and never changed | `rc(x)`; a cycle of them is never freed |
+
+A walk of a `Box` tree is a recursion, and a hundred thousand levels can end the stack, `halt "stack overflow"`. Where input decides the depth, refuse more than some hundreds of levels in the parser, or keep places and a list of what is still to visit, as `size` does.
+
+A node taken out leaves its row: assign an empty node there, which drops what the old one owned, and give the row out again from a `Buf` of free ones. A link kept from before then names another node, and the checker cannot tell: take links out with the node, or count each row's uses beside the row and in the link.
+
+```weir
+use std::buf::{Buf};
+use std::id::{DeriveId, Id, Table};
+use std::string::{String, println};
+
+// A place in `Tree::nodes`: `copy`, so links may go up, down and round.
+struct NodeId(pub u32): copy;
+
+impl Id for NodeId = DeriveId;
+
+struct Node {
+    name: String,
+    parent: Option<NodeId>,
+    children: Buf<NodeId>,
+}
+
+struct Tree {
+    nodes: Table<NodeId, Node>,
+}
+
+impl Tree {
+    fn add(&mut self, parent: Option<NodeId>, name: Str) -> NodeId with Alloc, Panic {
+        let node = Node { name: String::from_str(name), parent, children: Buf::new() };
+        let id = self.nodes.push(node);
+        if let Some(p) = parent { self.nodes.at_mut(p).children.push(id) };
+        id
+    }
+
+    // The names from the root down to `id`.
+    fn path(&self, id: NodeId) -> String with Alloc, Panic {
+        let node = self.nodes.at(id);
+        let text = node.parent.map(|p| self.path(p)) ?? String::new();
+        text.push_fmt(f"/{node.name}");
+        text
+    }
+
+    // How many nodes are beneath `id`, itself among them. No depth of tree can end the stack.
+    fn size(&self, id: NodeId) -> usize with Alloc, Panic {
+        let todo = Buf::from_slice(&[id]);
+        let n = 0;
+        while let Some(id) = todo.pop() {
+            n += 1;
+            todo.extend_from_slice(&self.nodes.at(id).children)
+        };
+        n
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let tree = Tree { nodes: Table::new() };
+    let root = tree.add(None, "src");
+    let check = tree.add(Some(root), "check");
+    let loans = tree.add(Some(check), "loans");
+    tree.add(Some(root), "main");
+    println(f"{tree.path(loans)} {tree.size(root)}")
+}
+
+//> /src/check/loans 4
+//> outcome: value ()
+//> trace:
+```
+
+## Two fields at once
+
+The checker keeps two fields apart in a loop and in the arguments of one call, not through a closure, nor through a `let` that borrows an element.
+
+| | |
+|---|---|
+| `for &x in &self.bag { self.seen.add(x) }`; `self.note(x)` there, where `note` writes other fields | accepted |
+| `join(&self.bag, &mut self.seen)` | accepted |
+| `each(&self.bag, \|x\| self.seen.add(x))`, `self.bag.retain(\|x\| self.seen.has(*x))` | R-Loan, a `let` for each field or not |
+| `let l = &mut self.rows[i]; l.a.extend_from_slice(&l.b)` | R-Loan |
+| `for &x in self.view() { … }`, a method that answers `&self.bag` | R-Loan at a write of any field: name the field |
+
+Instead, in this order: a `for` loop; a free function given the two fields, with the closure inside it, `fn sort(order: &mut Buf<usize>, by: &[u32]) with Panic { order.sort_by(|a, b| by[*b] < by[*a]) }`; a method of the element, `self.rows[i].join()`; a count in a local, stored after the call; `let bag = take(&mut self.bag);` (`std::default`), the work, `self.bag = bag`.
+
+A function given two references that answers one is taken to borrow both. `fn word(text: &[u8], at: &mut usize) -> &{text} [u8]` borrows `text` alone, so a second call leaves the first word usable; in a method write `&{self} T`. A field leaves a struct you own by a pattern, `let Lexer { tokens, .. } = lexer;`, not by `lexer.tokens`.

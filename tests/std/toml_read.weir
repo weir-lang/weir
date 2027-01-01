@@ -4,18 +4,19 @@
 // texts are the `toml` 1.2.1 and `toml_edit` 0.25.19 crates' answers for the same inputs
 // (recorded with the crates; the corpus of 178 texts is tests/std/toml_corpus.weir).
 use std::buf::{Buf};
+use std::debug::{debug_string};
 use std::string::{String, println};
-use std::test::{assert_eq};
-use std::toml::{Datetime, Document, Table, TomlError, Value, parse};
+use std::test::{assert, assert_eq};
+use std::toml::{Datetime, Document, ReadError, Span, Table, TomlError, Value, parse};
 
-// What `src` parses to: `OK`, or the error as `Display` writes it.
+// What `src` parses to: `OK`, or the error beside `src`.
 fn answer(src: &[u8]) -> String with Alloc {
     let got: Result<Table, TomlError> = parse(src);
     match got {
         Ok(_) => String::from_str("OK"),
         Err(e) => {
             let s = String::new();
-            s.push_fmt(&e);
+            s.push_fmt(&e.show(src));
             s
         },
     }
@@ -51,6 +52,48 @@ fn main() -> usize with Alloc, Panic, Stdout {
     let e = answer(b"a = 1\nb = = 2\n");
     println(&e);
     t.len()
+}
+
+enum Refused: copy {
+    from Syntax(TomlError),
+    from Wrong(ReadError<Str>),
+}
+
+fn count(text: &[u8]) -> Result<i64, Refused> with Alloc {
+    let t = parse(text)?;
+    let whole = Span { start: 0, end: text.len() };
+    let Some(e) = t.get_entry(b"n") else {
+        return Err(Wrong(ReadError::new("missing field `n`", Some(whole), text)))
+    };
+    let Some(n) = e.value.as_integer() else {
+        return Err(Wrong(ReadError::new("n is a number", Some(e.span), text)))
+    };
+    Ok(n)
+}
+
+// Both errors own nothing: `expect`, `ok`, and `?` into a program's `copy` error take them, and
+// one line says what and where.
+#[test]
+fn an_error_is_a_value() with Alloc, Panic {
+    assert_eq(parse(b"a = 1").expect("a table").len(), 1);
+    assert(parse(b"a = ").ok().is_none(), "a table");
+    assert(count(b"n = 3") is Ok(3), "3");
+    let Err(Syntax(e)) = count("s = 'é'\nn = 1\nn = 2".as_bytes()) else { panic("a table") };
+    assert_eq(String::from_fmt(f"{e}").as_bytes(), b"duplicate key at line 3 column 1");
+    assert_eq(debug_string(&e).as_bytes(), b"Error(\"duplicate key\", line: 3, column: 1)");
+    let text = "s = 1\n\"é\".n = 2\nn = [\n1]".as_bytes();
+    let Err(Wrong(e)) = count(text) else { panic("a number") };
+    assert_eq((e.line(), e.column()), (3, 5));
+    assert_eq(String::from_fmt(f"{e}").as_bytes(), b"n is a number at line 3 column 5");
+    assert_eq(debug_string(&e).as_bytes(), b"Error(\"n is a number\", line: 3, column: 5)");
+    assert_eq(
+        String::from_fmt(f"{e.show(text)}").as_bytes(),
+        b"TOML parse error at line 3, column 5\n  |\n3 | n = [\n  |     ^\nn is a number\n",
+    );
+    // Of no place: the message alone, as the crate writes it.
+    let e = ReadError::new(7, None, text);
+    assert_eq((e.line(), e.column()), (0, 0));
+    assert_eq(String::from_fmt(f"{e}|{e.show(text)}").as_bytes(), b"7|7\n")
 }
 
 #[test]
@@ -145,7 +188,7 @@ fn edit_answer(src: &[u8]) -> String with Alloc {
         Ok(_) => String::from_str("OK"),
         Err(e) => {
             let s = String::new();
-            s.push_fmt(&e);
+            s.push_fmt(&e.show(src));
             s
         },
     }
@@ -207,7 +250,7 @@ fn datetimes_read_and_write_as_toml_datetime() with Alloc, Panic {
 
 // A table read into the region `r`, whatever it is.
 fn read_into<r>(src: &[u8]) -> Option<Table in r> with Alloc in r {
-    let got: Result<Table in r, TomlError in r> = parse(src);
+    let got: Result<Table in r, TomlError> = parse(src);
     match got {
         Ok(t) => Some(t),
         Err(_) => None,
@@ -230,7 +273,7 @@ fn a_table_is_read_into_the_region_it_is_asked_for() with al: Alloc, hp: Alloc i
         let e: Result<Table, TomlError> = parse(b"x = ");
         let m = match e {
             Ok(_) => 0,
-            Err(e) => e.message().byte_len(),
+            Err(e) => String::from_fmt(f"{e.message()}").byte_len(),
         };
         y + m
     };

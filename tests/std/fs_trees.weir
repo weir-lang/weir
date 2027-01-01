@@ -7,7 +7,7 @@ use std::buf::{Buf};
 use std::error::{ErrorKind};
 use std::fs::{Dir, Fs, NEAR_DIRS, Walk};
 use std::memfs::{MemFs, root};
-use std::sim::{failing};
+use std::sim::{Disk, disk_faults, each_fault};
 use std::string::{String, println};
 use std::tempdir::{TempDir};
 use std::test::{assert, assert_eq};
@@ -91,28 +91,18 @@ fn a_removal_leaves_the_rest() with Alloc, Loopback, Panic {
 fn a_removal_that_failed_is_made_again() with Alloc, Loopback, Panic {
     with MemFs(slots());
     let dir = root().expect("a root");
-    let n = 0;
-    loop {
+    let n = each_fault(|fault| {
         dir.create_dir_all(b"t/a/b").expect("a tree");
         dir.write_all(b"t/a/f", b"1").expect("a file");
         dir.write_all(b"kept", b"2").expect("beside it");
         dir.symlink(b"../kept", b"t/l").expect("a link to it");
-        let (got, failed) = failing(n, 5, || dir.remove_dir_all(b"t"));
-        if !failed {
-            assert_eq(got, Ok(()));
-            break
-        };
-        // A close that fails has nothing to say of a directory only listed.
-        if got.is_ok() {
-            assert_eq(dir.try_exists(b"t"), Ok(false))
-        } else {
-            assert_eq(got, Err(InputOutputError));
-            assert_eq(dir.remove_dir_all(b"t"), Ok(()))
-        };
-        n += 1
-    };
+        let r = disk_faults(Disk { fail: 1, names: 1 }, || dir.remove_dir_all(b"t"));
+        assert_eq(r, if fault.struck() { Err(InputOutputError) } else { Ok(()) });
+        if r.is_err() { assert_eq(dir.remove_dir_all(b"t"), Ok(())) };
+        assert_eq(dir.try_exists(b"t"), Ok(false))
+    });
     assert_eq(listed(&dir, b"").expect("walked"), String::from_str("kept:f1 "));
-    assert(12 < n, "it was tried")
+    assert_eq(n, 14)
 }
 
 // Puts a link to `kept` in the place of `t/a` once `after` operations have passed.
@@ -337,15 +327,19 @@ fn long(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
 fn a_copy_that_fails_leaves_its_source() with Alloc, Loopback, Panic {
     with MemFs(slots());
     let dir = root().expect("a root");
-    // Longer than one read of a copy.
-    long(&dir).expect("f");
-    dir.symlink(b"f", b"l").expect("l");
-    for n in 0..8 {
-        let (got, failed) = failing(n, 5, || dir.copy(b"f", &dir, b"l"));
+    let n = each_fault(|fault| {
+        // Longer than one read of a copy.
+        long(&dir).expect("f");
+        dir.symlink(b"f", b"l").expect("l");
+        let got = disk_faults(Disk { fail: 1, names: 1 }, || dir.copy(b"f", &dir, b"l"));
         // The close of the target is last, its error of no account.
-        assert(got == Err(InvalidInput) || failed && got == Err(InputOutputError), "no copy");
+        assert(
+            got == Err(InvalidInput) || fault.struck() && got == Err(InputOutputError),
+            "no copy",
+        );
         assert_eq(dir.metadata(b"f").expect("f").len(), 70000)
-    }
+    });
+    assert(3 < n, "it was tried")
 }
 
 // The walk is in `t/a/x` when a link to `private` takes the place of `t/a`: the names left to it, `y`

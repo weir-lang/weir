@@ -1,14 +1,38 @@
-//! Percent-encoding (RFC 3986 §2.1): a byte outside a set of ASCII bytes left as they are
-//! becomes `%` and its two hexadecimal digits, upper case. An [`AsciiSet`] names the bytes kept;
-//! the presets are [`UNRESERVED`] (§2.3), [`PATH_SEGMENT`] (§3.3's `pchar`), [`QUERY_COMPONENT`]
-//! (a key or value of a query, whose `&`, `=`, `+` and `;` are escaped) and [`FORM`]
-//! (`application/x-www-form-urlencoded`, WHATWG URL §5.2, a space written `+`). `set.encode(b,
-//! &mut out)` appends to a `Buf<u8>` in any region and `set.decode(t, &mut out)` appends the bytes
-//! back, strict about escapes: a `%` not followed by two hexadecimal digits is a [`DecodeError`]
-//! naming its index. `encode_slice`, `decode_slice` and `decode_in_place` need no `Alloc`, and a
-//! [`Decoder`] takes a text that comes in pieces; encoding needs no such state, since the encodings
-//! of two pieces are the encoding of both. Bytes from 0x80 up are always escaped. Nothing here
-//! panics.
+//! Percent-encoding: the `%20` of URLs and web forms, written and read. An [`AsciiSet`] names the
+//! bytes left as they are, and there is one for each part of a URL: [`QUERY_COMPONENT`] for a key
+//! or a value of a query, [`PATH_SEGMENT`] for a name in a path, [`FORM`] for a form's body
+//! (`application/x-www-form-urlencoded`, a space written `+`), [`UNRESERVED`] where nothing is
+//! known of the place. Std parses no URL as a whole.
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::percent::{FORM, QUERY_COMPONENT};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Stdout {
+//!     let url: Buf<u8> = Buf::from_slice(b"/find?q=");
+//!     QUERY_COMPONENT.encode(b"fish & chips", &mut url);
+//!     println(&url);
+//!     let text: Buf<u8> = Buf::new();
+//!     println(f"{FORM.decode(b"fish+%26+chips", &mut text):?} {text}");
+//!     println(f"{QUERY_COMPONENT.decode(b"50%", &mut text):?}")
+//! }
+//!
+//! //> /find?q=fish%20%26%20chips
+//! //> Ok(()) fish & chips
+//! //> Err(InvalidEscape(2))
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! `set.encode(b, &mut out)` appends to a `Buf<u8>` in any region: a byte outside the set becomes
+//! `%` and its two hexadecimal digits, upper case, and bytes from 0x80 up always do. `set.decode(t,
+//! &mut out)` appends the bytes back, strict about escapes: a `%` not followed by two hexadecimal
+//! digits is a [`DecodeError`] naming its index.
+//!
+//! `encode_slice`, `decode_slice` and `decode_in_place` need no `Alloc`, and a [`Decoder`] takes a
+//! text that comes in pieces; encoding needs no such state, since the encodings of two pieces are
+//! the encoding of both. Nothing here panics.
 // Decision 10516. Rust's `percent-encoding` crate names the set of bytes *escaped*, which reads
 // backwards at every preset ("CONTROLS.add(b' ')"); this one names the bytes kept, as RFC 3986
 // does, and decoding rejects a malformed escape where the crate passes it through.
@@ -18,7 +42,34 @@ use debug::{Debug, DeriveDebug};
 use hex::{Upper, value};
 use string::{Display, Fmt, put_str};
 
-/// A set of ASCII bytes left unescaped, a bit per byte, and whether a space is written `+`.
+/// A set of ASCII bytes left unescaped, a bit per byte, and whether a space is written `+`. Start
+/// from the preset nearest what the text is a part of.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::percent::{AsciiSet, PATH_SEGMENT, QUERY_COMPONENT};
+/// use std::string::{println};
+///
+/// // A whole path: its segments' bytes, and the `/` between them.
+/// const PATH: AsciiSet = PATH_SEGMENT.add(b'/');
+///
+/// fn main() with Alloc, Stdout {
+///     let url: Buf<u8> = Buf::new();
+///     PATH.encode(b"/a b/c?", &mut url);
+///     url.extend_from_slice(b"?q=");
+///     QUERY_COMPONENT.encode("x=1 & é".as_bytes(), &mut url);
+///     println(f"{url}");
+///     let q: Buf<u8> = Buf::new();
+///     println(f"{QUERY_COMPONENT.decode(b"x%3D1%20%26%20%C3%A9", &mut q):?} {q}");
+///     println(f"{QUERY_COMPONENT.decode(b"50%", &mut q):?}");
+/// }
+///
+/// //> /a%20b/c%3F?q=x%3D1%20%26%20%C3%A9
+/// //> Ok(()) x=1 & é
+/// //> Err(InvalidEscape(2))
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct AsciiSet: copy forget {
     lo: u64,
     hi: u64,
@@ -52,7 +103,9 @@ pub const FORM: AsciiSet = AsciiSet { lo: 0, hi: 0, plus: true }.add_range(b'A',
 ).add_range(b'0', b'9').add_all(b"*-._");
 
 impl AsciiSet {
-    /// The set with `c` kept too; a byte from 0x80 up is always escaped, so it changes nothing.
+    /// The set with `c` kept too; a byte from 0x80 up is always escaped, so it changes nothing. A
+    /// set that keeps `%`, or `+` where a space is written so ([`FORM`]), encodes some texts to
+    /// what decodes to others.
     pub const fn add(self, c: u8) -> AsciiSet {
         let s = self;
         if c < 64 { s.lo |= 1u64 << c } else if c < 128 { s.hi |= 1u64 << (c - 64) };
@@ -107,7 +160,7 @@ impl AsciiSet {
     }
 
     /// Appends the encoding of `src` to `out`, in any region: one reservation of the exact
-    /// length, then a byte or an escape per byte. O(n).
+    /// length, then a byte or an escape per byte. O(n). Python's `urllib.parse.quote`.
     pub fn encode<r>(self, src: &[u8], out: &mut Buf<u8> in r) with Alloc in r {
         let m = self.encoded_len(src) ?? usize::MAX;
         self.escape(src, out.extend_zeroed(m))
@@ -248,7 +301,7 @@ impl AsciiSet {
         for i in 0..src.len() {
             let c = src[i];
             if self.keeps(c) {
-                if j < d.len() { d[j] = if c == b' ' { b'+' } else { c } };
+                if j < d.len() { d[j] = if self.plus && c == b' ' { b'+' } else { c } };
                 j +%= 1;
             } else {
                 if 3 <= d.len() && j <= d.len() - 3 {

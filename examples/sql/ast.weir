@@ -1,0 +1,132 @@
+// A statement as it is written. A name is its place in the statement's text, which the reader of
+// the tree has too; `Expr` knows where it stands, for a message and for a column's heading.
+use std::buf::{Buf};
+
+pub struct Name: copy {
+    pub at: usize,
+    pub end: usize,
+}
+
+impl Name {
+    pub fn of(self, text: &[u8]) -> &{text} [u8] {
+        text.get_range(self.at, self.end) ?? b""
+    }
+}
+
+pub enum Statement {
+    CreateTable { name: Name, unless: Bool, columns: Buf<Column>, keys: Buf<Key>, text: Name },
+    CreateIndex { name: Name, unless: Bool, table: Name, key: Key, text: Name },
+    DropTable { name: Name, unless: Bool },
+    DropIndex { name: Name, unless: Bool },
+    Insert { table: Name, columns: Buf<Name>, source: Rows },
+    // `rows` selects nothing from the table: it says which rows.
+    Update { table: Name, sets: Buf<(Name, Expr)>, rows: Select },
+    Delete { table: Name, rows: Select },
+    Query(Select),
+    Explain(Select),
+    Begin,
+    Commit,
+    Rollback,
+    Check,
+}
+
+pub enum Kind: copy {
+    Whole,
+    Number,
+    Words,
+}
+
+pub struct Column {
+    pub name: Name,
+    pub kind: Kind,
+    pub required: Bool,
+}
+
+// The columns of an index, or of a table's `UNIQUE` or `PRIMARY KEY`, and which go downwards.
+pub struct Key {
+    pub columns: Buf<(Name, Bool)>,
+    pub unique: Bool,
+    pub primary: Bool,
+}
+
+pub enum Rows {
+    Values(Buf<Buf<Expr>>),
+    Selected(Select),
+}
+
+pub struct Select {
+    pub at: usize,
+    pub distinct: Bool,
+    pub items: Buf<Item>,
+    pub from: Buf<Source>,
+    pub filter: Option<Expr>,
+    pub group: Buf<Expr>,
+    pub having: Option<Expr>,
+    // What to sort by, and whether downwards.
+    pub order: Buf<(Expr, Bool)>,
+    pub limit: Option<Expr>,
+    pub offset: Option<Expr>,
+}
+
+pub enum Item {
+    // `*`, or `t.*`.
+    All(Option<Name>),
+    One(Expr, Option<Name>),
+}
+
+pub struct Source {
+    pub table: Name,
+    pub alias: Option<Name>,
+    pub left: Bool,
+    pub on: Option<Expr>,
+}
+
+pub struct Expr {
+    pub place: Name,
+    // The nodes on the longest way down, itself included.
+    pub height: usize,
+    pub node: Node,
+}
+
+pub enum Node {
+    Nothing,
+    Integer(i64),
+    Real(f64),
+    Text(Buf<u8>),
+    Column { table: Option<Name>, name: Name },
+    Unary(Unary, Box<Expr>),
+    Binary(Binary, Box<Expr>, Box<Expr>),
+    Between { x: Box<Expr>, low: Box<Expr>, high: Box<Expr>, not: Bool },
+    In { x: Box<Expr>, list: Buf<Expr>, not: Bool },
+    Case { x: Option<Box<Expr>>, arms: Buf<(Expr, Expr)>, otherwise: Option<Box<Expr>> },
+    // `count(*)` has no argument and a star.
+    Call { name: Name, args: Buf<Expr>, star: Bool, distinct: Bool },
+}
+
+pub enum Unary: copy {
+    Minus,
+    Not,
+    IsNull,
+    NotNull,
+}
+
+pub enum Binary: copy {
+    Or,
+    And,
+    Equal,
+    Differs,
+    Is,
+    IsNot,
+    Below,
+    AtMost,
+    Above,
+    AtLeast,
+    Like,
+    NotLike,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Join,
+}

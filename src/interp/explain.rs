@@ -18,7 +18,8 @@ const CRASH_POINT: &str = "crash_point__std__sim";
 /// `std::sim`'s handlers whose draws decide the op being performed, not a later completion: the
 /// simulated disk's (`disk_world`'s, `disk_faults`'s) and a node's crash (`node`'s). A draw in
 /// one of their clauses is explained at the program's perform of that op.
-const AT_THE_OP: [&str; 3] = [
+const AT_THE_OP: [&str; 4] = [
+    "Crashing__std__sim",
     "DiskWorld__std__sim",
     "DiskFaults__std__sim",
     "Reboot__std__sim",

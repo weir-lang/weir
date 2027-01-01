@@ -18,10 +18,10 @@ use check::cx::{CapId, Cx, LocalId, Source};
 use check::decl::{Admits, FnId, Held, Op};
 use check::edge::{broken};
 use check::limit::{breaking, narrowed};
-use check::nature::{Nature, says, schedules_in};
+use check::nature::{Nature, is_so, says, schedules_in};
 use check::origin;
 use check::origin::{InstId, number};
-use check::report::{Checking, Rule, told};
+use check::report::{Checking, Rule, Told, told};
 use check::rerun::{Rerun};
 use check::say_bound::{because};
 use check::show;
@@ -666,6 +666,32 @@ fn schedules(cx: &mut Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Alloc, P
     false
 }
 
+// Asks the bounds of the capability parameters that closure `c` of unit `u`, which runs under a lock,
+// enters to be `quiet`, for `t`. Of a handler in view `schedules` tells, op by op.
+fn rests(
+    cx: &mut Cx,
+    f: &Follow,
+    (u, c, line): (usize, CodeId, u32),
+    t: &Told,
+    asked: &mut Buf<(usize, Need)>,
+) with Alloc, Panic {
+    let asks: Buf<(u32, Nature)> = Buf::new();
+    for &a in f.acts_of(u, c) {
+        for &(b, _) in &f.ops_of(cx, a, false) {
+            let more: Buf<(u32, Nature)> = Buf::new();
+            if is_so(cx, f, u, b, Nature::Quiet, &mut more) { asks.append(&mut more) }
+        };
+        for &i in &f.ended_by(cx, u, a) {
+            is_so(cx, f, u, By::Param(i), Nature::Quiet, &mut asks);
+        }
+    };
+    for &(of, is) in &asks {
+        let n = Need { of, is: What::Is(is) };
+        asked.push((u, n));
+        because(cx, u, n, Rule::Envelope, line, t)
+    }
+}
+
 // Judges the closure that the act at a place of unit `u` gives, if it does, against what it is given
 // for.
 fn given(
@@ -701,6 +727,10 @@ fn given(
             if by.locked && schedules(cx, f, u, c) {
                 tells(Rule::Envelope, line, || say_envelope::schedules_in(cx, g, i))
             } else {
+                if by.locked {
+                    let t = say_envelope::schedules_in(cx, g, i);
+                    rests(cx, f, (u, c, line), &t, asked)
+                };
                 holds(cx, f, (u, c, line), by.takes, For::Param(g, i), asked);
                 if cx.prog.fun(g).foreign.is_some_and(|x| !x.unwinds) {
                     let needs: Buf<Need> = Buf::new();
@@ -736,6 +766,8 @@ fn given(
             if !waits && schedules(cx, f, u, c) {
                 tells(Rule::Envelope, line, || say_envelope::schedules(cx, f, u, b))
             } else {
+                let t = say_envelope::schedules(cx, f, u, b);
+                rests(cx, f, (u, c, line), &t, asked);
                 holds(cx, f, (u, c, line), Edges { a: true, s: false }, For::Lock(b), asked)
             }
         },

@@ -626,8 +626,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let Some(Value::Int(i)) = vals.pop() else {
                     return ill("`slot_until_at` takes an integer operand");
                 };
-                let timed = self.timed_loopback(t);
-                match usize::try_from(i).ok().and_then(|i| timed.get(i).copied()) {
+                match usize::try_from(i).ok().and_then(|i| self.nth_timed(t, i)) {
                     Some(j) => self.loopback_until(t, j),
                     None => Value::Int(i64::MAX),
                 }

@@ -1,0 +1,92 @@
+// `std::calendar` against other calendars: Go's `time` tests (a moment each way with its weekday,
+// days of the year), Python's `datetime` for the dates, shifted by whole cycles of 400 years
+// outside its years 1 to 9999; and a span whose whole seconds alone would leave `Duration`.
+use std::calendar::{Date, DateTime, Friday, Monday, Saturday, Sunday, Thursday, Time, Timestamp, Tuesday, Wednesday, Weekday};
+use std::test::{assert_eq, assert_none, assert_some};
+use std::time::{Duration};
+
+fn is(y: Int, m: u8, d: u8, of_year: u16, unix: Int, w: Weekday) with Alloc, Panic {
+    let date = Date::new(y, m, d).expect("a date");
+    assert_eq(date.unix_days(), unix);
+    assert_eq(Date::from_unix_days(unix), Some(date));
+    assert_eq(date.day_of_year(), of_year);
+    assert_eq(date.weekday(), w)
+}
+
+#[test]
+fn dates() with Alloc, Panic {
+    is(2007, 1, 1, 1, 13514, Monday);
+    is(2007, 2, 1, 32, 13545, Thursday);
+    is(2007, 3, 1, 60, 13573, Thursday);
+    is(2007, 12, 31, 365, 13878, Monday);
+    is(2008, 3, 1, 61, 13939, Saturday);
+    is(2008, 12, 31, 366, 14244, Wednesday);
+    is(1900, 3, 1, 60, -25508, Thursday);
+    is(1900, 12, 31, 365, -25203, Monday);
+    is(2000, 3, 1, 61, 11017, Wednesday);
+    is(1600, 12, 31, 366, -134775, Sunday);
+    // Proleptic: Rome's last Julian day and first Gregorian one, London's first.
+    is(1582, 10, 4, 277, -141438, Monday);
+    is(1582, 10, 15, 288, -141427, Friday);
+    is(1752, 9, 14, 258, -79366, Thursday);
+    is(1901, 12, 13, 347, -24856, Friday);
+    is(2038, 1, 19, 19, 24855, Tuesday);
+    is(2400, 2, 29, 60, 157113, Tuesday);
+    is(10000, 1, 1, 1, 2932897, Saturday);
+    is(1, 3, 1, 60, -719103, Thursday);
+    is(0, 2, 29, 60, -719469, Tuesday);
+    is(-1, 1, 1, 1, -719893, Friday);
+    is(-4, 2, 29, 60, -720930, Thursday);
+    is(-100, 3, 1, 60, -755993, Thursday);
+    is(-400, 2, 29, 60, -865566, Tuesday);
+    is(-4800, 3, 1, 61, -2472632, Wednesday);
+    is(-292277022656, 2, 29, 60, -106751991166903, Saturday);
+    is(-292277022657, 12, 31, 365, -106751991166963, Tuesday);
+    is(292277026596, 2, 29, 60, 106751991167021, Monday);
+    is(292277026595, 12, 31, 365, 106751991166961, Thursday);
+    // The first day of the first year is before `Date::MIN`, and its days still count from there.
+    assert_eq(Date::MIN.day_of_year(), 28)
+}
+
+fn moment(secs: Int, y: Int, m: u8, d: u8, hms: (u8, u8, u8), w: Weekday) with Alloc, Panic {
+    let (h, min, s) = hms;
+    let civil = DateTime::new(
+        Date::new(y, m, d).expect("a date"),
+        Time::new(h, min, s, 0).expect("a time"),
+    );
+    let t = Timestamp::from_secs(secs).expect("in range");
+    assert_eq(t.to_date_time(), civil);
+    assert_eq(civil.to_timestamp(), t);
+    assert_eq(civil.date().weekday(), w)
+}
+
+#[test]
+fn moments() with Alloc, Panic {
+    moment(0, 1970, 1, 1, (0, 0, 0), Thursday);
+    moment(1221681866, 2008, 9, 17, (20, 4, 26), Wednesday);
+    moment(-1221681866, 1931, 4, 16, (3, 55, 34), Thursday);
+    moment(-11644473600, 1601, 1, 1, (0, 0, 0), Monday);
+    moment(599529660, 1988, 12, 31, (0, 1, 0), Saturday);
+    moment(978220860, 2000, 12, 31, (0, 1, 0), Sunday)
+}
+
+// 2^63 nanoseconds are 9223372036 seconds and a part: a second more, less a part, is in range.
+#[test]
+fn spans_at_the_end_of_duration() with Alloc, Panic {
+    let epoch = Timestamp::UNIX_EPOCH;
+    for ns in [Int::MAX, Int::MAX - 1, -Int::MAX, 1 - Int::MAX, -9223372036500000000] {
+        let t = Timestamp::from_nanos(ns);
+        assert_eq(t.checked_duration_since(epoch), Some(Duration::from_nanos(ns)));
+        assert_eq(epoch.checked_duration_since(t), Some(Duration::from_nanos(-ns)));
+        assert_eq(epoch.checked_add(Duration::from_nanos(ns)), Some(t))
+    };
+    let late = assert_some(Timestamp::new(9223372037, 100000000));
+    let half = assert_some(Timestamp::new(0, 500000000));
+    assert_eq(late.duration_since(half), Duration::from_nanos(9223372036600000000));
+    assert_none(late.checked_duration_since(epoch));
+    assert_eq(late.duration_since(epoch), Duration::MAX);
+    // `Int::MIN` nanoseconds is a moment, but no `Duration`.
+    let first = Timestamp::from_nanos(Int::MIN);
+    assert_none(first.checked_duration_since(epoch));
+    assert_eq(first.duration_since(epoch), Duration::MIN)
+}

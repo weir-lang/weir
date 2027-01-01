@@ -1,0 +1,228 @@
+// The tables and indexes of a database. Each has an entry in the tree at page 1, `[kind, name,
+// table, first page, the statement that made it]`, and opening a database reads those statements
+// again. The index of a `UNIQUE` has no statement: its table's says what it is.
+use ast::{Key, Kind, Statement};
+use btree::{Cursor, Tree};
+use error::{Error, wrong};
+use pager::{PageId, Pager, Store};
+use parse::{Parser};
+use std::buf::{Buf};
+use std::string::{String};
+use value::{Row, Value, put_column, put_key};
+
+pub const SCHEMA: Tree = Tree(PageId(1));
+
+pub struct Column {
+    pub name: String,
+    pub kind: Kind,
+    pub required: Bool,
+}
+
+pub struct Table {
+    pub name: String,
+    pub tree: Tree,
+    pub columns: Buf<Column>,
+    // The `INTEGER PRIMARY KEY`, which is the key of a row in `tree`; else its number is.
+    pub rowid: Option<usize>,
+    pub indexes: Buf<Index>,
+    // The key of its entry.
+    pub entry: i64,
+    // The greatest key of `tree`, while it is known.
+    pub last: Option<i64>,
+}
+
+// A tree whose keys are a row's values at `columns` and then the row's own key.
+pub struct Index {
+    pub name: String,
+    pub tree: Tree,
+    // Each with whether it goes downwards.
+    pub columns: Buf<(usize, Bool)>,
+    pub unique: Bool,
+    // Whether the table's own statement asks for it.
+    pub own: Bool,
+    pub entry: i64,
+}
+
+pub struct Schema {
+    pub tables: Buf<Table>,
+}
+
+// A row's key in its table's tree: keys compare as the numbers do.
+pub fn rowid_key(n: i64) -> [u8; 8] {
+    (n.wrap::<u64>() ^ 1 << 63).to_be_bytes()
+}
+
+// The number that `rowid_key` made the last 8 bytes of `key` of.
+pub fn rowid_of(key: &[u8]) -> i64 with Panic, Throw<Error> {
+    if key.len() < 8 { throw(Corrupt("a key of a row is cut short")) };
+    (load_be::<u64>(key, key.len() - 8) ^ 1 << 63).wrap::<i64>()
+}
+
+impl Table {
+    pub fn column(&self, name: &[u8]) -> Option<usize> {
+        self.columns.position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    // Reads the first `n` columns of the row kept as `record` at `rowid`.
+    pub fn load(&self, row: &mut Row, record: &[u8], rowid: i64, n: usize) with
+        Alloc,
+        Throw<Error>,
+    {
+        if !row.load(record, n) { throw(Corrupt("a row lacks a column")) };
+        if let Some(i) = self.rowid { row.set_integer(i, rowid) }
+    }
+}
+
+impl Index {
+    // The key of the entry for the row `row`, in `key`, without the row's own.
+    pub fn put_columns(&self, key: &mut Buf<u8>, row: &Row) with Alloc {
+        key.clear();
+        for (i, down) in &self.columns { put_key(key, &row.at(*i), *down) }
+    }
+}
+
+impl Schema {
+    // The place of the table `name` among `tables`.
+    pub fn find(&self, name: &[u8]) -> Option<usize> {
+        self.tables.position(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    // The table, and the place among its indexes, of the index `name`.
+    pub fn find_index(&self, name: &[u8]) -> Option<(usize, usize)> {
+        for t in &self.tables, i in 0.. {
+            if let Some(j) = t.indexes.position(|x| x.name.eq_ignore_ascii_case(name)) {
+                return Some((i, j))
+            }
+        };
+        None
+    }
+
+    // Reads the schema of a database that has one.
+    pub fn read(p: &mut Pager) -> Schema with Store {
+        let schema = Schema { tables: Buf::new() };
+        let (c, row) = (Cursor::new(), Row::new());
+        c.seek(p, SCHEMA, b"");
+        while let Some((key, record)) = c.next(p) {
+            let entry = rowid_of(key);
+            if !row.load(record, 5) { throw(Corrupt("an entry of the schema")) };
+            schema.add(&row, entry)
+        };
+        schema
+    }
+
+    fn add(&mut self, row: &Row, entry: i64) with Alloc {alloc: tail}, Panic, Throw<Error> {
+        let (name, table) = (text_at(row, 1), text_at(row, 2));
+        let tree = match row.at(3) {
+            Integer(n) => Tree(PageId(u32::try_from(n) ?? throw(Corrupt("an entry's page")))),
+            _ => throw(Corrupt("an entry of the schema")),
+        };
+        let made = match row.at(4) {
+            Text(sql) => Parser::at(sql, 0).statement(),
+            _ => None,
+        };
+        let sql = text_at(row, 4);
+        match made {
+            Some(CreateTable { columns, keys, .. }) => {
+                self.tables.push(new_table(name, tree, &columns, &keys, sql.as_bytes(), entry))
+            },
+            Some(CreateIndex { key, .. }) => {
+                let t = &mut self.tables[self.find(table.as_bytes()) ?? throw(
+                    Corrupt("an index of no table"),
+                )];
+                let columns = key_columns(t, &key, sql.as_bytes());
+                t.indexes.push(Index { name, tree, columns, unique: key.unique, own: false, entry })
+            },
+            // The indexes that a table's statement asks for follow it in their order there.
+            None => {
+                let t = &mut self.tables[self.find(table.as_bytes()) ?? throw(
+                    Corrupt("an index of no table"),
+                )];
+                let next = t.indexes.position(|x| x.entry == 0);
+                let index = &mut t.indexes[next ?? throw(Corrupt("an index too many"))];
+                (index.name, index.tree, index.entry) = (name, tree, entry)
+            },
+            _ => throw(Corrupt("an entry of the schema")),
+        }
+    }
+}
+
+fn text_at(row: &Row, i: usize) -> String with Alloc {
+    match row.at(i) {
+        Text(b) => String::from_utf8_lossy(b),
+        _ => String::new(),
+    }
+}
+
+// The table that a statement describes. Its indexes have no tree yet, and the entry 0.
+pub fn new_table(
+    name: String,
+    tree: Tree,
+    columns: &[ast::Column],
+    keys: &[Key],
+    sql: &[u8],
+    entry: i64,
+) -> Table with Alloc {alloc: tail}, Panic, Throw<Error> {
+    let t = Table {
+        name,
+        tree,
+        columns: Buf::new(),
+        rowid: None,
+        indexes: Buf::new(),
+        entry,
+        last: None,
+    };
+    for c in columns {
+        let name = c.name.of(sql);
+        if t.column(name).is_some() { wrong(c.name.at, f"two columns named {name}") };
+        let required = c.required;
+        t.columns.push(Column { name: String::from_utf8_lossy(name), kind: c.kind, required })
+    };
+    let primary = false;
+    for key in keys {
+        let columns = key_columns(&t, key, sql);
+        if key.primary {
+            if primary { wrong(key.columns[0].0.at, "two primary keys") };
+            primary = true;
+            if let [(i, false)] = &columns[..] && t.columns[*i].kind is Whole {
+                t.rowid = Some(*i);
+                continue
+            }
+        };
+        let name = String::from_fmt(f"{t.name} unique {t.indexes.len() + 1}");
+        t.indexes.push(Index { name, tree: tree, columns, unique: true, own: true, entry: 0 })
+    };
+    t
+}
+
+// The columns that `key` names in the statement `sql`.
+pub fn key_columns(t: &Table, key: &Key, sql: &[u8]) -> Buf<(usize, Bool)> with
+    Alloc {alloc: tail},
+    Throw<Error>,
+{
+    let columns: Buf<(usize, Bool)> = Buf::new();
+    for (name, down) in &key.columns {
+        let i = t.column(name.of(sql)) ?? wrong(name.at, f"{t.name} has no column {name.of(sql)}");
+        if columns.iter().any(|(j, _)| *j == i) {
+            wrong(name.at, f"{name.of(sql)} is named twice")
+        };
+        columns.push((i, *down))
+    };
+    columns
+}
+
+// An entry's record.
+pub fn entry_record(
+    kind: &[u8],
+    name: &String,
+    table: &String,
+    tree: Tree,
+    sql: Option<&[u8]>,
+) -> Buf<u8> with Alloc {
+    let record: Buf<u8> = Buf::new();
+    put_column(&mut record, &Text(kind));
+    put_column(&mut record, &Text(name.as_bytes()));
+    put_column(&mut record, &Text(table.as_bytes()));
+    put_column(&mut record, &Integer(i64::from(tree.0.0)));
+    put_column(&mut record, &if let Some(b) = sql { Text(b) } else { Null });
+    record
+}

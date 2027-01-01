@@ -1,0 +1,215 @@
+// Crash recovery, tried two ways on the disk of `std::sim`. Many machines add rows on disks that
+// fail, tear and crash at random, where a sync that failed loses what it was to keep although a
+// later one succeeds: no row is lost that was ever answered or read. And a few transactions are run
+// with the power cut at each file operation in turn, once for each thing the disk may have made of
+// what was not synced, then with each operation failing: the database opens again, is sound, and
+// holds the transactions that were answered, whole, and at most the one that was under way.
+//
+// Then `damage` harms as many files as the fourth argument says.
+//
+//   weir build -O examples/sql/crash.weir -o crash && ./crash 500 7 0 1500
+//
+// Each sync of `pager` is asked for here: without any one of them a run fails, some only among the
+// first 500 machines. A real disk may do more than this one, which of the writes to a file that no
+// sync came between loses the last ones, tears the last or loses the oldest: it may keep any of them,
+// and any sectors of each.
+use damage::{harmed, make};
+use db::{Database};
+use error::{Error};
+use pager::{Setup, Store};
+use query::{Answer};
+use std::args::{parse_arg_or};
+use std::buf::{Buf};
+use std::bytes::{parse_usize};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, MemTree, root};
+use std::result::{catch};
+use std::sim::{Disk, Draws, disk_faults, disk_world, each_fault, every_cut};
+use std::string::{append_fmt, println};
+use std::test::{assert, assert_ok};
+
+const UNITS: [Str; 7] = [
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n INTEGER UNIQUE)",
+    "INSERT INTO t VALUES (1, 'ada', 10), (2, 'bob', 20), (3, 'cy', NULL)",
+    "BEGIN; INSERT INTO t (name, n) VALUES ('dee', 40); UPDATE t SET n = n + 1; COMMIT",
+    "CREATE INDEX t_name ON t (name)",
+    "BEGIN; DELETE FROM t WHERE id = 2; ROLLBACK; DELETE FROM t WHERE id = 1",
+    "INSERT INTO t SELECT id + 10, name || name, n + 100 FROM t",
+    "DROP INDEX t_name; UPDATE t SET name = 'eve' WHERE n > 100",
+];
+
+// So small a cache and a log that pages are read again and the log is copied within the script.
+const SMALL: Setup = Setup { cache: 2, log: 9 };
+
+// In a directory of its own, whose sync is then what keeps the files.
+const NAME: &[u8] = b"k/d";
+
+handler Text(out: &mut Buf<u8>) for Answer with Alloc {
+    fn headings(_names) {}
+    fn row(row) {
+        for i in 0..row.len() { append_fmt(self.out, f"{row.at(i)}|") };
+        self.out.push(b'\n')
+    }
+}
+
+// All that the database holds.
+fn contents(db: &mut Database) -> Buf<u8> with Store {
+    let out: Buf<u8> = Buf::new();
+    with Text(&mut out) {
+        db.execute(b"PRAGMA integrity_check");
+        // Before the first transaction there is no table.
+        let _ = db.answers(b"SELECT * FROM t ORDER BY id");
+    };
+    out
+}
+
+// Runs the first `n` units, and counts in `done` those that were answered.
+fn run(dir: &Dir, n: usize, done: &Atomic<usize>) with Alloc {alloc: tail}, Fs local, Panic {
+    let _: Result<Unit, Error> = catch(|| {
+        let db = Database::open(dir, NAME, SMALL);
+        let ignored: Buf<u8> = Buf::new();
+        with Text(&mut ignored);
+        for unit in &UNITS[..n] {
+            db.execute(unit.as_bytes());
+            done.store(done.load(SeqCst) + 1, SeqCst)
+        }
+    });
+}
+
+fn read(dir: &Dir) -> Buf<u8> with Alloc {alloc: tail}, Fs local, Panic {
+    assert_ok(catch(|| contents(&mut Database::open(dir, NAME, SMALL))))
+}
+
+// What the database holds is what it held after the units answered, or after one more.
+fn check(dir: &Dir, states: &Buf<Buf<u8>>, done: usize) with Alloc {alloc: tail}, Fs local, Panic {
+    let now = read(dir);
+    assert(
+        states[done..].iter().take(2).any(|s| *s == now),
+        "whole transactions, all that were answered",
+    )
+}
+
+fn clear(dir: &Dir) with Fs local {
+    let _ = dir.remove(NAME);
+    let _ = dir.remove(b"k/d-wal");
+}
+
+// What the database holds after each number of units, from none on.
+fn all_states(dir: &Dir, n: usize) -> Buf<Buf<u8>> with Alloc {alloc: tail}, Fs local, Panic {
+    let states: Buf<Buf<u8>> = Buf::new();
+    for k in 0..n + 1 {
+        run(dir, k, &atomic(0));
+        states.push(read(dir));
+        clear(dir)
+    };
+    states
+}
+
+// Runs the script once for each fault that `disk` has in it, that one alone: how many there are. Each
+// run begins on an empty disk.
+fn every_failure(dir: &Dir, states: &Buf<Buf<u8>>, n: usize, disk: Disk) -> usize with
+    Alloc {alloc: tail} portable,
+    Fs any portable cross,
+    Loopback portable,
+    Panic,
+{
+    each_fault(|_| {
+        dir.mkdir(b"k").expect("the database's directory");
+        let done = atomic(0usize);
+        disk_faults(disk, || run(dir, n, &done));
+        check(dir, states, done.load(SeqCst));
+        clear(dir)
+    })
+}
+
+// The rows that a machine of the storm adds, each a transaction.
+const ROWS: i64 = 12;
+
+// What a machine's count of rows is set to once one was lost.
+const LOST: i64 = i64::MAX;
+
+// Takes the one number of an answer.
+handler Number(mut n: &mut i64) for Answer with Free {
+    fn headings(_names) {}
+    fn row(row) {
+        if let Integer(x) = row.at(0) { *self.n = x }
+    }
+}
+
+// One start of the machine: the rows are at least the `known` that were ever answered or read, and
+// the rest are added. An error of the disk ends the run and is no fault.
+fn boot(known: &Atomic<i64>) with Alloc {alloc: tail}, MemTree local, Panic {
+    let Ok(dir) = root() else { return };
+    let end: Result<Unit, Error> = catch(|| {
+        let db = Database::open(&dir, b"d", SMALL);
+        let n: i64 = 0;
+        with Number(&mut n);
+        db.execute(b"CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, x TEXT UNIQUE)");
+        db.execute(b"SELECT count(*) FROM t");
+        if n < known.load(SeqCst) { throw(Corrupt("a row is lost")) };
+        known.store(n, SeqCst);
+        let insert: Buf<u8> = Buf::new();
+        for i in n + 1..ROWS + 1 {
+            insert.clear();
+            append_fmt(&mut insert, f"INSERT INTO t VALUES ({i}, 'row {i}')");
+            db.execute(&insert);
+            known.store(i, SeqCst)
+        };
+        db.execute(b"PRAGMA integrity_check")
+    });
+    match end {
+        Ok(_) | Err(Disk(_)) => (),
+        Err(_) => known.store(LOST, SeqCst),
+    }
+}
+
+fn main() with Alloc, Env, Loopback, Panic, Stdout {
+    let machines = parse_arg_or(0, parse_usize, 1);
+    let n = parse_arg_or(1, parse_usize, 0).min(UNITS.len());
+    let first = parse_arg_or(2, parse_usize, 3);
+    let files = parse_arg_or(3, parse_usize, 0);
+    for seed in first..first + machines {
+        let known = atomic(0i64);
+        let disk = Disk { fail: 2, short: 5, full: 1, crash: 5 };
+        // An error ends the program, which is started again as after a crash.
+        disk_world(Draws::Seed(seed.wrap::<Int>()), disk, || { for _ in 0..6 { boot(&known) } });
+        if known.load(SeqCst) == LOST { println(f"lost on machine {seed}: ./crash 1 0 {seed}") };
+        assert(known.load(SeqCst) != LOST, "a row that was answered or read is there ever after")
+    };
+    println(f"rows lost on 0 of {machines} machines");
+    with MemFs(slots());
+    let dir = root().expect("the simulated disk");
+    dir.mkdir(b"k").expect("the database's directory");
+    if n != 0 {
+        let states = all_states(&dir, n);
+        let done = atomic(0usize);
+        every_cut(
+            |dir| {
+                dir.mkdir(b"k").expect("the database's directory");
+                done.store(0, SeqCst)
+            },
+            |dir| run(dir, n, &done),
+            |dir, _| check(dir, &states, done.load(SeqCst)),
+        );
+        println(f"transactions that survive a cut at every file operation: {n}");
+        clear(&dir);
+        let failing = Disk { fail: 1, names: 1 };
+        println(f"and EIO at each of {every_failure(&dir, &states, n, failing)}");
+        println(f"and a full disk at each of {every_failure(&dir, &states, n, Disk { full: 1 })}")
+    };
+    if files != 0 {
+        let made: Result<Unit, Error> = catch(|| make(&dir, b"k/good", 40));
+        assert_ok(made);
+        let good = dir.read_all(b"k/good").expect("the database to damage");
+        let met: usize = 0;
+        for seed in 0..files {
+            let _ = dir.remove(b"k/d-wal");
+            if harmed(&dir, NAME, &good, seed.wrap::<u64>(), 5) { met += 1 }
+        };
+        println(f"errors, and no halt, on {met} of {files} damaged files")
+    }
+}
+
+//> rows lost on 0 of 1 machines
+//> outcome: value ()
+//> trace:

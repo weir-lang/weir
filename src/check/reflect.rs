@@ -1357,8 +1357,9 @@ impl<'p> Checker<'p> {
             marks: _,
             puts,
             // A `tail` or `fallible` clause resumes no body and is at no `with` but by its
-            // `abort` value, which `results` bounds; its A edges are its kinds' (`mine`).
-            esc: _,
+            // `abort` value, which `results` bounds; its A edges are its kinds' (`mine`). What
+            // it holds of one Δ_inst capability where it enters another is below.
+            esc,
             returned: _,
             resumed: _,
             cancel_nests: _,
@@ -1524,7 +1525,8 @@ impl<'p> Checker<'p> {
                 }
                 CanonCap::Trait(x, args) => self.trait_cap_sig(x, args.clone()),
             };
-            let lacks = got.violations(&assumed, false, None);
+            // Its clause row too: the bound asks none, so an installation supplies any.
+            let lacks = got.violations(&assumed, true, None);
             if lacks.is_empty() {
                 continue;
             }
@@ -1585,6 +1587,36 @@ impl<'p> Checker<'p> {
             }
             why.push(msg);
         }
+        // An installer is told what a clause holds of one row capability where it enters another
+        // by the bound's (`canon_bound_loans`). A nested trait capability holds no state, and
+        // enters what its own trait's row names.
+        let kinds = self.idx.canon_caps(h, &params);
+        let at = |x: &str| row.iter().position(|r| *r == x);
+        for &(a, b, hold) in &esc.loans.caps {
+            let Some(CanonCap::Row(x, _)) = kinds.get(a) else {
+                continue;
+            };
+            let Some(i) = at(x) else { continue };
+            let entered: Vec<&str> = match kinds.get(b) {
+                Some(CanonCap::Row(y, _)) => vec![y.as_str()],
+                Some(CanonCap::Trait(y, _)) => self.idx.trait_row(y),
+                None => continue,
+            };
+            let told = |j: usize| {
+                let held = &bi.facts.esc.loans.caps;
+                held.contains(&(i, j, hold)) || held.contains(&(i, j, Hold::new(hold.of, true)))
+            };
+            // Entering its own effect's capability, or one the bound's clauses do not hold it at.
+            if entered.iter().filter_map(|y| at(y)).all(told) {
+                continue;
+            }
+            let (a, b) = (&h.caps[a].name, &h.caps[b].name);
+            asked.push(format!("`{a}` to be no handler that `{b}` runs"));
+            why.push(format!(
+                "its clauses hold {} `{a}` where they enter `{b}`, and the trait bound's do not",
+                hold.what()
+            ));
+        }
         if why.is_empty() {
             return;
         }
@@ -1608,6 +1640,37 @@ impl<'p> Checker<'p> {
                 self.diags[i].surface.clone_from(&surface);
             }
         }
+    }
+
+    /// What the clauses of trait bound `b` hold of each row capability where they enter another
+    /// (R-Canon clause 4), as `Loans::caps` records it: its receiver where an op of it runs code
+    /// it is handed, and a borrow of its state where one lends it. No clause of a canonical
+    /// handler takes an S edge, so none performs an op that suspends.
+    pub(super) fn canon_bound_loans(&self, b: &HandlerDecl) -> Vec<(usize, usize, Hold)> {
+        let mut out = Vec::new();
+        for (i, p) in b.caps.iter().enumerate() {
+            let mut holds = BTreeSet::new();
+            // `with_lock` runs its callback under the lock, in any mode.
+            if self.idx.role(&p.effect) == Role::Lock {
+                holds.insert(Hold::new(LoanOf::Receiver, true));
+            }
+            let runs = |o: &&OpDecl| {
+                let handed = |q: &Param| matches!(q.ty, Ty::Fn(..)) && !q.held;
+                !o.kind.suspends() && o.params.iter().any(handed)
+            };
+            let ops = self.idx.effect_decl(&p.effect).map_or(&[][..], |e| &e.ops);
+            for o in ops.iter().filter(runs) {
+                let elsewhere = !matches!(o.kind, Kind::Tail | Kind::Fallible);
+                holds.insert(Hold::new(LoanOf::Receiver, elsewhere));
+            }
+            if self.effect_lends(&p.effect, &self.effect_args(&p.effect, Vec::new())) {
+                holds.insert(Hold::new(LoanOf::Lent, true));
+            }
+            for j in (0..b.caps.len()).filter(|&j| j != i) {
+                out.extend(holds.iter().map(|&h| (i, j, h)));
+            }
+        }
+        out
     }
 
     /// R-TypeBound clauses 6–11 at each canonical declaration naming `h`, which instantiates

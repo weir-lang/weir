@@ -12,15 +12,16 @@
 //   accept is parked cannot be written: the parked task borrows it, so a drop or `close` before
 //   the task's end is R-Escape, and stopping it is how another task ends an accept.
 // - A connection whose handler task panics closes as the task unwinds.
-use std::net::{Addr, Evented, Listener, Net, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Evented, Listener, Net, Socket};
 use std::task::{Scope};
 use std::device::{NO_DEADLINE, op_close, op_connect, op_listen, op_recv, sys_run};
 
 const PORT: u16 = 18611;
 
 // The address record (std::device) of `127.0.0.1:PORT`.
-fn here() -> [u8; 8] {
-    Addr::loopback(PORT).record()
+fn here() -> [u8; 24] {
+    SocketAddr::loopback(PORT).to_record()
 }
 
 // What `fd`'s next read answers: 0 at end of stream, 1 for a byte, else its errno.
@@ -48,7 +49,7 @@ fn connect_answer() -> Int with Sys {
 fn serve(s: Socket) with Net {
     event("serve ran");
     let b = [0u8; 1];
-    let _ = s.recv(&mut b);
+    let _ = s.recv(&mut b, None);
 }
 
 // A handler's own `Panic`: unwinds the task.
@@ -70,7 +71,7 @@ fn never_started(l: Fd, c: &Fd) -> Int with Alloc, Reactor, Sys, Threads {
     with Evented(slots(), 0, atomic(false)) {
         let l = Listener::from_fd(l);
         spawn(move(l) || -> Unit {
-            match l.accept() {
+            match l.accept(None) {
                 Ok(s) => {
                     stop();
                     spawn(move(s) || serve(s))
@@ -89,7 +90,7 @@ fn cancelled_in_accept(l: Fd) -> Int with Alloc, Reactor, Sys, Threads {
         let l = Listener::from_fd(l);
         spawn(move(l) || -> Unit {
             {
-                let _ = l.accept();
+                let _ = l.accept(None);
             } on_abort { event("accept cancelled") }
         });
         spawn(|| -> Unit {
@@ -109,7 +110,7 @@ fn stopped_in_accept(l: Fd) -> Int with Alloc, Reactor, Sys, Threads {
         spawn(move(l) || -> Unit {
             with Scope(open()) {
                 fork(|| {
-                    match l.accept() {
+                    match l.accept(None) {
                         Err(InvalidInput) => woke.store(1, SeqCst),
                         Err(_) => woke.store(2, SeqCst),
                         Ok(_s) => woke.store(3, SeqCst),
@@ -130,7 +131,7 @@ fn panicked(l: Fd, c: &Fd) -> Int with Alloc, Reactor, Sys, Threads {
     with Evented(slots(), 0, atomic(false)) {
         let l = Listener::from_fd(l);
         spawn(move(l) || -> Unit {
-            match l.accept() {
+            match l.accept(None) {
                 Ok(s) => spawn(move(s) || -> Unit { with ConnPanic { serve_then_panic(s) } }),
                 Err(_) => event("accept failed"),
             }

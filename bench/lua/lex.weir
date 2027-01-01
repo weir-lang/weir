@@ -1,0 +1,449 @@
+// The words of a chunk. Names and strings are the heap's from here on, so a token is a few numbers
+// and nothing after the lexer reads the source but a syntax error's message.
+use std::buf::{Buf};
+use std::bytes::{hex_digit, is_ascii_alphanumeric, is_ascii_digit, is_ascii_hexdigit};
+use std::result::{catch};
+use std::string::{append_fmt};
+use heap::{Heap};
+use number;
+use value::{StrId, Value};
+
+pub enum Tok: copy {
+    Name(StrId),
+    Text(StrId),
+    Number(Value),
+    // A keyword or a sign, by its spelling.
+    Sign(Str),
+    End,
+}
+
+impl Tok {
+    pub fn is_sign(self, s: Str) -> Bool {
+        match self {
+            Sign(t) => t == s,
+            _ => false,
+        }
+    }
+}
+
+pub struct Token: copy {
+    pub tok: Tok,
+    pub line: u32,
+    // Its bytes in the source.
+    pub at: usize,
+    pub end: usize,
+}
+
+// Why a chunk is refused. `near` is the token where that was seen, for the message to quote.
+pub struct SyntaxError: copy {
+    pub line: u32,
+    pub why: Why,
+    pub near: Option<(usize, usize)>,
+}
+
+pub enum Why: copy {
+    Plain(Str),
+    Expected(Str),
+    // `end` for the `if` of a line above, say.
+    ToClose { want: Str, open: Str, line: u32 },
+    // A long string or comment, and the line it starts on.
+    Unfinished(Str, u32),
+    NoLoop(u32),
+    NoLabel(StrId, u32),
+    SecondLabel(StrId, u32),
+    IntoScope { label: StrId, line: u32, local: StrId },
+    ToConstant(StrId),
+    Attribute(StrId),
+}
+
+impl SyntaxError {
+    // `script.lua:3: 'end' expected (to close 'if' at line 1) near <eof>`
+    pub fn message(&self, name: &[u8], source: &[u8], heap: &Heap) -> Buf<u8> with Alloc, Panic {
+        let out: Buf<u8> = Buf::new();
+        append_fmt(&mut out, f"{name}:{self.line}: ");
+        match self.why {
+            Plain(m) => append_fmt(&mut out, m),
+            Expected(s) => append_fmt(&mut out, f"'{s}' expected"),
+            ToClose { want, open, line } => {
+                append_fmt(&mut out, f"'{want}' expected (to close '{open}' at line {line})")
+            },
+            Unfinished(what, line) => {
+                append_fmt(&mut out, f"unfinished {what} (starting at line {line})")
+            },
+            NoLoop(line) => append_fmt(&mut out, f"break outside loop at line {line}"),
+            NoLabel(name, line) => {
+                let name = heap.bytes(name);
+                append_fmt(&mut out, f"no visible label '{name}' for <goto> at line {line}")
+            },
+            SecondLabel(name, line) => {
+                let name = heap.bytes(name);
+                append_fmt(&mut out, f"label '{name}' already defined on line {line}")
+            },
+            IntoScope { label, line, local } => {
+                let (label, local) = (heap.bytes(label), heap.bytes(local));
+                append_fmt(
+                    &mut out,
+                    f"<goto {label}> at line {line} jumps into the scope of local '{local}'",
+                )
+            },
+            ToConstant(name) => {
+                append_fmt(&mut out, f"attempt to assign to const variable '{heap.bytes(name)}'")
+            },
+            Attribute(name) => append_fmt(&mut out, f"unknown attribute '{heap.bytes(name)}'"),
+        };
+        match self.near {
+            Some((at, end)) if at < source.len() => {
+                out.extend_from_slice(b" near '");
+                out.extend_from_slice(source.get_range(at, end) ?? b"");
+                out.push(b'\'')
+            },
+            Some(_) => out.extend_from_slice(b" near <eof>"),
+            None => {},
+        };
+        out
+    }
+}
+
+// The keyword that `word` is.
+fn keyword(word: &[u8]) -> Option<Str> {
+    Some(match word {
+        b"and" => "and",
+        b"break" => "break",
+        b"do" => "do",
+        b"else" => "else",
+        b"elseif" => "elseif",
+        b"end" => "end",
+        b"false" => "false",
+        b"for" => "for",
+        b"function" => "function",
+        b"goto" => "goto",
+        b"if" => "if",
+        b"in" => "in",
+        b"local" => "local",
+        b"nil" => "nil",
+        b"not" => "not",
+        b"or" => "or",
+        b"repeat" => "repeat",
+        b"return" => "return",
+        b"then" => "then",
+        b"true" => "true",
+        b"until" => "until",
+        b"while" => "while",
+        _ => return None,
+    })
+}
+
+// The sign that `rest` begins with, the longest there is.
+fn sign(rest: &[u8]) -> Option<Str> {
+    Some(match rest {
+        [b'.', b'.', b'.', ..] => "...",
+        [b'<', b'<', ..] => "<<",
+        [b'>', b'>', ..] => ">>",
+        [b'/', b'/', ..] => "//",
+        [b'=', b'=', ..] => "==",
+        [b'~', b'=', ..] => "~=",
+        [b'<', b'=', ..] => "<=",
+        [b'>', b'=', ..] => ">=",
+        [b':', b':', ..] => "::",
+        [b'.', b'.', ..] => "..",
+        [b'+', ..] => "+",
+        [b'-', ..] => "-",
+        [b'*', ..] => "*",
+        [b'/', ..] => "/",
+        [b'%', ..] => "%",
+        [b'^', ..] => "^",
+        [b'#', ..] => "#",
+        [b'&', ..] => "&",
+        [b'~', ..] => "~",
+        [b'|', ..] => "|",
+        [b'<', ..] => "<",
+        [b'>', ..] => ">",
+        [b'=', ..] => "=",
+        [b'(', ..] => "(",
+        [b')', ..] => ")",
+        [b'{', ..] => "{",
+        [b'}', ..] => "}",
+        [b'[', ..] => "[",
+        [b']', ..] => "]",
+        [b';', ..] => ";",
+        [b':', ..] => ":",
+        [b',', ..] => ",",
+        [b'.', ..] => ".",
+        _ => return None,
+    })
+}
+
+struct Lexer {
+    at: usize,
+    line: u32,
+    tokens: Buf<Token>,
+}
+
+pub fn lex(source: &[u8], heap: &mut Heap) -> Result<Buf<Token>, SyntaxError> with Alloc, Panic {
+    let l = Lexer { at: 0, line: 1, tokens: Buf::new() };
+    // A first line that begins with `#` is the shell's.
+    if source.first() is Some(&b'#') { l.to_line_end(source) };
+    catch(|| l.all(source, heap))?;
+    let Lexer { tokens, .. } = l;
+    Ok(tokens)
+}
+
+fn is_name_byte(c: u8) -> Bool {
+    is_ascii_alphanumeric(c) || c == b'_'
+}
+
+impl Lexer {
+    fn all(&mut self, source: &[u8], heap: &mut Heap) with Alloc, Panic, Throw<SyntaxError> {
+        loop {
+            self.blank(source);
+            let start = self.at;
+            let line = self.line;
+            let c = source.get(start).copied() ?? break;
+            let tok = match c {
+                b'0'..=b'9' => Number(self.number(source)),
+                b'.' if source.get(start + 1).copied() is Some(b'0'..=b'9') => {
+                    Number(self.number(source))
+                },
+                b'"' | b'\'' => {
+                    let s = heap.string_from(self.quoted(source, c));
+                    Text(if s.long { heap.long_key(s) } else { s })
+                },
+                b'[' if self.long_open(source).is_some() => {
+                    let s = heap.string(self.long_text(source, "long string"));
+                    Text(if s.long { heap.long_key(s) } else { s })
+                },
+                c if is_name_byte(c) => self.name(source, heap),
+                _ => {
+                    let Some(s) = sign(&source[start..]) else {
+                        self.at += 1;
+                        self.fail("unexpected symbol", start)
+                    };
+                    self.at += s.len();
+                    Sign(s)
+                },
+            };
+            // A long string ends on a later line than it starts; Lua names the later one.
+            let line = if tok is Text(_) { self.line } else { line };
+            self.tokens.push(Token { tok, line, at: start, end: self.at })
+        };
+        self.tokens.push(Token { tok: End, line: self.line, at: source.len(), end: source.len() })
+    }
+
+    fn fail(&self, m: Str, start: usize) -> ! with Throw<SyntaxError> {
+        throw(SyntaxError { line: self.line, why: Plain(m), near: Some((start, self.at)) })
+    }
+
+    fn peek(&self, source: &[u8]) -> Option<u8> {
+        source.get(self.at).copied()
+    }
+
+    fn to_line_end(&mut self, source: &[u8]) {
+        while let Some(c) = self.peek(source) && c != b'\n' { self.at +%= 1 }
+    }
+
+    // Past spaces and comments.
+    fn blank(&mut self, source: &[u8]) with Panic, Throw<SyntaxError> {
+        loop {
+            match self.peek(source) {
+                Some(b'\n') => {
+                    self.line += 1;
+                    self.at += 1
+                },
+                Some(b' ' | b'\t' | b'\r' | 0x0b | 0x0c) => self.at += 1,
+                Some(b'-') if source.get(self.at + 1).copied() is Some(b'-') => {
+                    self.at += 2;
+                    if self.long_open(source).is_some() {
+                        self.long_text(source, "long comment");
+                    } else {
+                        self.to_line_end(source)
+                    }
+                },
+                _ => return,
+            }
+        }
+    }
+
+    fn name(&mut self, source: &[u8], heap: &mut Heap) -> Tok with Alloc, Panic {
+        let start = self.at;
+        while let Some(c) = self.peek(source) && is_name_byte(c) { self.at += 1 };
+        let word = &source[start..self.at];
+        match keyword(word) {
+            Some(k) => Sign(k),
+            None => {
+                let s = heap.string(word);
+                Name(if s.long { heap.long_key(s) } else { s })
+            },
+        }
+    }
+
+    fn number(&mut self, source: &[u8]) -> Value with Panic, Throw<SyntaxError> {
+        let start = self.at;
+        let hex = source[start..] is [b'0', b'x' | b'X', ..];
+        if hex { self.at += 2 };
+        while let Some(c) = self.peek(source) {
+            self.at += 1;
+            match c {
+                b'e' | b'E' if !hex => self.exponent_sign(source),
+                b'p' | b'P' if hex => self.exponent_sign(source),
+                _ if is_name_byte(c) || c == b'.' => {},
+                _ => {
+                    self.at -= 1;
+                    break
+                },
+            }
+        };
+        number::parse(&source[start..self.at]) ?? self.fail("malformed number", start)
+    }
+
+    fn exponent_sign(&mut self, source: &[u8]) with Panic {
+        if self.peek(source) is Some(b'+' | b'-') { self.at += 1 }
+    }
+
+    // The level of the long bracket here, `[[` or `[==[`.
+    fn long_open(&self, source: &[u8]) -> Option<usize> {
+        let [b'[', rest @ ..] = source.get_range(self.at, source.len())? else { return None };
+        let level = rest.iter().take_while(|c| **c == b'=').count();
+        if rest.get(level).copied() is Some(b'[') { Some(level) } else { None }
+    }
+
+    // What the long bracket here holds, the lexer left after its end. Its first newline is no part.
+    fn long_text(&mut self, source: &[u8], what: Str) -> &{source} [u8] with
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let first = self.line;
+        let level = self.long_open(source) ?? 0;
+        self.at += level + 2;
+        if source.get_range(self.at, source.len()) is Some([b'\r', b'\n', ..]) { self.at += 1 };
+        if self.peek(source) is Some(b'\n') {
+            self.at += 1;
+            self.line += 1
+        };
+        let start = self.at;
+        while let Some(c) = self.peek(source) {
+            self.at += 1;
+            match c {
+                b'\n' => self.line += 1,
+                b']' => {
+                    let rest = &source[self.at..];
+                    let n = rest.iter().take_while(|c| **c == b'=').count();
+                    if n == level && rest.get(n).copied() is Some(b']') {
+                        let end = self.at - 1;
+                        self.at += level + 1;
+                        return &source[start..end]
+                    }
+                },
+                _ => {},
+            }
+        };
+        throw(SyntaxError {
+            line: self.line,
+            why: Unfinished(what, first),
+            near: Some((source.len(), source.len())),
+        })
+    }
+
+    fn quoted(&mut self, source: &[u8], quote: u8) -> Buf<u8> with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let start = self.at;
+        self.at += 1;
+        let out: Buf<u8> = Buf::new();
+        loop {
+            let c = self.peek(source) ?? self.fail("unfinished string", source.len());
+            self.at += 1;
+            match c {
+                _ if c == quote => return out,
+                b'\n' => {
+                    self.at -= 1;
+                    self.fail("unfinished string", start)
+                },
+                b'\\' => self.escape(source, start, &mut out),
+                _ => out.push(c),
+            }
+        }
+    }
+
+    fn escape(&mut self, source: &[u8], start: usize, out: &mut Buf<u8>) with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        let c = self.peek(source) ?? self.fail("unfinished string", source.len());
+        self.at += 1;
+        match c {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'a' => out.push(7),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'v' => out.push(11),
+            b'\\' | b'"' | b'\'' => out.push(c),
+            b'\n' => {
+                self.line += 1;
+                out.push(b'\n')
+            },
+            b'x' => {
+                let code: u32 = 0;
+                for _ in 0..2 {
+                    let d = self.peek(source).and_then(|c| hex_digit(c)) ?? self.fail(
+                        "hexadecimal digit expected",
+                        start,
+                    );
+                    self.at += 1;
+                    code = code *% 16 +% d
+                };
+                out.push(code.wrap())
+            },
+            b'z' => while let Some(c) = self.peek(source) {
+                if !(c is b' ' | b'\t'..=b'\r') { break };
+                if c == b'\n' { self.line += 1 };
+                self.at += 1
+            },
+            b'0'..=b'9' => {
+                let code = u32::from(c -% b'0');
+                for _ in 0..2 {
+                    if let Some(c) = self.peek(source) && is_ascii_digit(c) {
+                        self.at += 1;
+                        code = code *% 10 +% u32::from(c -% b'0')
+                    }
+                };
+                out.push(u8::try_from(code) ?? self.fail("decimal escape too large", start))
+            },
+            b'u' => self.code_point(source, start, out),
+            _ => self.fail("invalid escape sequence", start),
+        }
+    }
+
+    // `{XXX}` after `\u`, a number below 2^31, as UTF-8 writes it: past the last character it goes
+    // on as it began, to six bytes.
+    fn code_point(&mut self, source: &[u8], start: usize, out: &mut Buf<u8>) with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        if !(self.peek(source) is Some(b'{')) { self.fail("missing '{' in \\u{xxxx}", start) };
+        self.at += 1;
+        let first = self.at;
+        while let Some(c) = self.peek(source) && is_ascii_hexdigit(c) { self.at += 1 };
+        let digits = &source[first..self.at];
+        if !(self.peek(source) is Some(b'}')) { self.fail("missing '}' in \\u{xxxx}", start) };
+        self.at += 1;
+        let code = match digits.parse_uint_radix(16) {
+            Ok(n) if n < 1 << 31 => n.wrap::<u32>(),
+            _ => self.fail("UTF-8 value too large", start),
+        };
+        if code < 0x80 { return out.push(code.wrap()) };
+        // `more` bytes of six bits after the first, which says how many there are.
+        let more: u32 = 1;
+        while more < 5 && 1 << 5 *% more +% 6 <= code { more += 1 };
+        out.push((0xFF80 >> more | code >> 6 *% more).wrap());
+        while 0 < more {
+            more -= 1;
+            out.push((0x80 | code >> 6 *% more & 0x3F).wrap())
+        }
+    }
+}

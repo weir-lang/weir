@@ -1,0 +1,146 @@
+// One command of a build, run by `sh` as a child process: what it wrote and how it ended.
+use std::buf::{Buf};
+use std::command::{Blocking, Command, ExitStatus, Processes, Program, SIGKILL, SIGTERM};
+use std::device::{OPEN_CREATE, OPEN_TRUNC, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+use std::env::{GivenEnv};
+use std::error::{ErrorKind};
+use std::fs;
+use std::fs::{Dir, Fs, cwd};
+use std::id::{Id};
+use std::test::{assert, assert_eq};
+use std::time::{BlockingClock, Clock, Duration, Instant};
+use manifest::{EdgeId};
+
+pub struct Job {
+    pub edge: EdgeId,
+    pub text: Buf<u8>,
+    // Whether it has the terminal, and nothing of what it writes is kept.
+    pub console: Bool,
+}
+
+pub struct Ran {
+    pub edge: EdgeId,
+    // `Err` for one that did not start.
+    pub end: Result<ExitStatus, ErrorKind>,
+    // What it wrote, its output and its errors as they came.
+    pub text: Buf<u8>,
+    pub took: Duration,
+}
+
+// How often a command that runs is looked at for a reason to end it.
+const TICK: Duration = Duration::from_millis(50);
+
+// What a command has to end in once it was sent a signal, before it is killed.
+const GRACE: Duration = Duration::from_secs(5);
+
+// The shell, for every command of a build: it wants the command alone.
+pub struct Shell {
+    prog: Program,
+    given: Command,
+}
+
+impl Shell {
+    // With this program's variables as they are now.
+    pub fn new(sh: Program) -> Shell with Alloc portable, Env portable, Fs {
+        Shell { prog: sh, given: Command::new(b"sh").arg(b"-c").inherit_vars(&[]) }
+    }
+}
+
+// Runs `job` in `dir`. Once `stop` holds a signal, the command and all that it started are sent it.
+pub fn run(sh: &Shell, dir: &Dir, job: &Job, stop: &Atomic<u8>) -> Ran with
+    Alloc portable,
+    Clock portable migrates,
+    Fs,
+    Processes,
+{
+    let start = Instant::now();
+    let text: Buf<u8> = Buf::new();
+    let end = follow(sh, dir, job, stop, &mut text);
+    Ran { edge: job.edge, end, text, took: start.elapsed() }
+}
+
+fn follow(
+    sh: &Shell,
+    dir: &Dir,
+    job: &Job,
+    stop: &Atomic<u8>,
+    text: &mut Buf<u8>,
+) -> Result<ExitStatus, ErrorKind> with Alloc portable, Clock portable migrates, Fs, Processes {
+    let command = sh.given.clone().arg(&job.text);
+    if !job.console { command = command.stdin(Null).stdout(Piped).errors_to_output().own_group() };
+    let child = command.spawn(&sh.prog, dir)?;
+    let room: Buf<u8> = Buf::new();
+    room.resize(65537, 0);
+    let last: Option<Instant> = None;
+    loop {
+        match child.next(&mut room, Some(Instant::after(TICK))) {
+            Ok(Stdout(b) | Stderr(b)) => text.extend_from_slice(b),
+            Ok(Ended(status)) => return Ok(status),
+            Err(TimedOut) => (),
+            Err(e) => return Err(e),
+        };
+        let signal = stop.load(Acquire);
+        if signal == 0 { continue };
+        // `Err` where it ended meanwhile, which the next look answers.
+        match last {
+            None => {
+                let _ = child.signal(signal);
+                last = Some(Instant::after(GRACE))
+            },
+            Some(t) => if t.left().is_none() {
+                let _ = child.signal(SIGKILL);
+            },
+        }
+    }
+}
+
+// A program of the simulated system that does `steps` (`std::device::op_spawn`), as the shell.
+fn sim(dir: &Dir, steps: &[u8]) -> Shell with
+    Alloc portable,
+    Env portable,
+    Fs,
+    Panic portable,
+    Sys,
+{
+    let text = Buf::from_slice(b"#!sim\n");
+    text.extend_from_slice(steps);
+    let how = OPEN_WRITE | OPEN_CREATE | OPEN_TRUNC;
+    if let Ok(file) = sys_run(op_openat(dir.fd(), b"sh", how, 0o755)) {
+        let _ = sys_run(op_write_at(&file, &text, 0));
+        let _ = sys_run(op_close(file));
+    };
+    Shell::new(Program::open(dir, b"sh").expect("a program"))
+}
+
+// What came of a command that the simulated shell plays by `steps`, `signal` sent to it.
+fn played(steps: &[u8], signal: u8) -> Ran with Alloc portable, Panic portable, Sys {
+    with GivenEnv(b"", &[], &[]);
+    with fs::Blocking;
+    with Blocking;
+    with BlockingClock;
+    let dir = cwd().expect("a directory");
+    let edge = EdgeId::of(0).expect("an id");
+    let job = Job { edge, text: Buf::from_slice(b"make it"), console: false };
+    run(&sim(&dir, steps), &dir, &job, &atomic(signal))
+}
+
+#[test]
+fn a_command_is_the_shells_and_all_it_says_is_kept() with Alloc, Panic, Sys {
+    let ran = played(b"args\nerr a warning\nexit 3\n", 0);
+    assert_eq(ran.end, Ok(Code(3)));
+    assert_eq(&ran.text[..], b"sh\n-c\nmake it\na warning\n")
+}
+
+#[test]
+fn a_command_ends_by_a_signal() with Alloc, Panic, Sys {
+    let ran = played(b"out half\nhang\n", SIGTERM);
+    assert_eq(ran.end, Ok(ExitStatus::Signal { signal: SIGTERM, core: false }));
+    assert_eq(&ran.text[..], b"half\n")
+}
+
+#[test]
+fn one_that_ignores_it_is_killed_once_its_time_is_up() with Alloc, Panic, Sys {
+    let ran = played(b"trap\nhang\n", SIGTERM);
+    assert_eq(ran.end, Ok(ExitStatus::Signal { signal: SIGKILL, core: false }));
+    assert(GRACE <= ran.took, "killed before its time")
+}

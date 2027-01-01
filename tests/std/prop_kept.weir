@@ -1,0 +1,99 @@
+// `std::prop::kept`: a case is told by its text, runs as it did, and says so when the property no
+// longer asks what it answers. `find` answers the same text every time, tries all there are of
+// few cases, and lets go of what a failed case held.
+use std::buf::{Buf};
+use std::prop::{Case, Failure, any, any_in, check, check_n, find, kept};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_some};
+
+// Too long, and it holds memory when it fails.
+fn short(held: &Atomic<Int>, runs: &Atomic<Int>) with Alloc, Case, Panic {
+    let _ = runs.fetch_add(1, SeqCst);
+    let words: Buf<String> = Buf::new();
+    while more() {
+        words.push(any());
+        let _ = held.fetch_add(1, SeqCst);
+    };
+    assert(words.len() < 3, "too long")
+}
+
+#[test]
+fn the_text_is_the_same_each_time() with Alloc, Panic {
+    let (held, runs) = (atomic(0), atomic(0));
+    let first = assert_some(find(140, || short(&held, &runs)));
+    let Failure { why, kept: text, case, runs: made } = first;
+    assert_eq(why, "too long");
+    // Three rounds of an empty word.
+    assert_eq(text.as_bytes(), b"1.0.1.0.1");
+    assert_eq(runs.load(SeqCst), case.wrap::<Int>() + 1);
+    assert_eq(made, 0);
+    let again = assert_some(find(140, || short(&held, &runs)));
+    assert_eq((again.case, again.why), (case, "too long"))
+}
+
+// Four cases, and none is run twice.
+#[test]
+fn few_cases_are_all_tried() with Alloc, Panic {
+    let seen = [0; 4];
+    check_n(1000, || {
+        let (a, b): (usize, usize) = (any_in(0..2), any_in(0..2));
+        seen[2 * a + b] += 1
+    });
+    assert_eq(&seen[..], &[1, 1, 1, 1][..]);
+    // Of a wide draw the ends and the middle come first, and still each once.
+    for n in [17usize, 18, 40] {
+        let seen: Buf<Int> = Buf::new();
+        seen.resize(n, 0);
+        check_n(100, || {
+            let k = any_in(0..n);
+            seen[k] = seen[k] + 1
+        });
+        for k in &seen { assert_eq(*k, 1) }
+    }
+}
+
+// Found at random only, so made simpler: the answers left are the least that fail.
+#[test]
+fn a_large_case_is_made_small() with Alloc, Panic {
+    let f = assert_some(
+        find(140, || {
+            let xs: Buf<u16> = any();
+            let (n, big) = (0, 0);
+            for &x in &xs {
+                n += 1;
+                if x > 40_000 { big += 1 }
+            };
+            assert(big < 2 || n < 4, "two large ones of four")
+        }),
+    );
+    let Failure { kept, runs, .. } = f;
+    assert(runs > 0, "it was not among the simplest");
+    let sum = 0u64;
+    for part in kept.as_bytes().split(b'.') { sum += part.parse_u64().ok() ?? 0 };
+    // The rounds, and two numbers of 40,001.
+    assert_eq(sum, 4 + 2 * 40_001)
+}
+
+#[test]
+fn a_kept_case_that_passes() with Alloc, Panic {
+    let (held, runs) = (atomic(0), atomic(0));
+    kept("1.0.1", || short(&held, &runs));
+    kept("", || short(&held, &runs));
+    assert_eq((held.load(SeqCst), runs.load(SeqCst)), (2, 2));
+    // One of the random ones, by its number.
+    kept("#120", || {
+        let _: u8 = any();
+    });
+    check(|| ())
+}
+
+fn main() with Alloc, Panic, Stdout {
+    println("a list that was, and is a number now");
+    kept("1.7.1", || {
+        let _: u8 = any();
+    })
+}
+
+//> a list that was, and is a number now
+//> outcome: halt "kept: the property draws something else now" at 92:5
+//> trace: fatal:kept: the property draws something else now

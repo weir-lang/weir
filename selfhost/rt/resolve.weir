@@ -1,0 +1,405 @@
+// The addresses of a host's name, as op RESOLVE asks for them: an address as text is its own and
+// `localhost` this host, /etc/hosts comes next, and then the servers of /etc/resolv.conf, asked for both
+// families at once by UDP, and by TCP for what a datagram has no room for (RFC 1035, 7766).
+//
+// Anybody may send a datagram, so an answer is one only where it comes from the server, to the port
+// that asked, under the number drawn for the question, and repeats the question. A server that says
+// it cannot tell, or says what is not well built, is passed over for the next. Where none says
+// anything the look-up is over: no other name is tried. It is over in any case once its time is.
+//
+// It is an object of its own, linked with the programs that look names up.
+use std::buf::{Buf};
+use std::bytes::{range, trim};
+use std::raw::{fn_addr, ptr_addr, slice_ptr};
+use rt::futex::{Futex};
+use rt::names::{A, AAAA, Config, DATAGRAM, Ip, NOENT, Server, Told, configured, is_local, listed, local};
+use rt::names::{number, numeric, question, told, undotted, word};
+use rt::net::{IN, OUT, STREAM, Sockets, made};
+use rt::op::{Address, EAGAIN, EINPROGRESS, EINTR, ENOSYS, ERANGE, ETIMEDOUT, Lent, Op};
+use rt::paths::{CLOEXEC, Files, HERE, Name};
+use rt::sys::{At, bytes};
+
+// What a look-up asks of the system.
+pub effect Names {
+    // The bytes of the file of the system's at `path`, none where there is none; `path` ends in a NUL.
+    fn file(path: &[u8], to: &mut Buf<u8>);
+    // A number nobody can guess, where the system has one.
+    fn draw() -> Option<u64>;
+    // A socket that sends to `server` and hears it alone, or an errno below 0.
+    fn open(server: &Address, kind: i32) -> i64;
+    // What it sends, and what it received by `until`: how many bytes, 0 at the end, below 0 for none.
+    fn send(fd: i32, b: &[u8], until: i64) -> i64;
+    fn recv(fd: i32, to: &mut [u8], until: i64) -> i64;
+    fn close(fd: i32);
+    fn now() -> i64;
+}
+
+extern "C" fn c_getrandom(to: &mut u64, n: usize, flags: u32) -> i64 with {block} link "getrandom";
+
+effect Entropy {
+    fn random(to: &mut u64) -> i64;
+}
+
+handler CEntropy: link shared for Entropy {
+    fn random(to) {
+        c_getrandom(to, 8, 0)
+    }
+}
+
+handler System for Names with Alloc, Entropy, Files, Futex, Sockets {
+    fn file(path, to) {
+        let Ok(fd) = Files.openat(HERE, Name::of(path), CLOEXEC, 0) else { return };
+        let part = [0u8; 4096];
+        loop {
+            match Files.read(fd, &mut part) {
+                Ok(0) => break,
+                Ok(n) => to.extend_from_slice(range(&part, 0, n) ?? break),
+                Err(e) => if e.0 != EINTR { break },
+            }
+        };
+        Files.close(fd);
+    }
+    fn draw() {
+        let n = 0u64;
+        if random(&mut n) == 8 { Some(n) } else { None }
+    }
+    fn open(server, kind) {
+        let fd = made(server.family(), kind);
+        if fd < 0 { return fd };
+        let e = Sockets.connect(fd.wrap(), server);
+        if e == 0 || e == 0 -% i64::from(EINPROGRESS) { return fd };
+        Sockets.close(fd.wrap());
+        e
+    }
+    fn send(fd, b, until) {
+        let at = 0usize;
+        while at < b.len() {
+            let rest = range(b, at, b.len()) ?? b;
+            let n = tried(fd, OUT, until, || Sockets.send(fd, lent(rest)));
+            if n < 0 { return n };
+            at +%= n.wrap::<usize>()
+        };
+        at.wrap()
+    }
+    fn recv(fd, to, until) {
+        tried(fd, IN, until, || Sockets.recv(fd, lent(to)))
+    }
+    fn close(fd) {
+        Sockets.close(fd);
+    }
+    fn now() {
+        Futex.now()
+    }
+}
+
+fn lent(b: &[u8]) -> Lent {
+    Lent { at: ptr_addr(slice_ptr(b)), len: b.len() }
+}
+
+// What `call` answers once `fd` is ready for it, an errno below 0 when it is not by `until`.
+fn tried<F: Fn() -> i64>(fd: i32, events: u32, until: i64, call: F) -> i64 with
+    Futex,
+    Sockets,
+    F::E,
+{
+    loop {
+        let r = call();
+        if r != 0 -% i64::from(EAGAIN) && r != 0 -% i64::from(EINTR) { return r };
+        let left = until -| Futex.now();
+        if left <= 0 { return 0 -% i64::from(EAGAIN) };
+        Sockets.poll(&mut [fd, events.wrap(), -1, 0], Some(left));
+    }
+}
+
+// ── Asking ──
+
+// Asks `server` for both families of `name` until `until`.
+fn exchange(server: &Ip, name: &[u8], until: i64) -> Told with Alloc, Names {
+    let to = Address::read(&at_port(server, 53).0).ok() ?? return Failed;
+    let drawn = draw() ?? return Failed;
+    let first: u16 = drawn.wrap();
+    let second: u16 = (drawn >> 16).wrap();
+    // One question is told from the other by its number too.
+    if first == second { second = first ^ 1 };
+    let asked: Buf<Asked> = Buf::new();
+    asked.push(Asked { kind: A, id: first, told: Other });
+    asked.push(Asked { kind: AAAA, id: second, told: Other });
+    let fd = Names.open(&to, UDP);
+    if fd < 0 { return Failed };
+    let fd: i32 = fd.wrap();
+    for a in &asked {
+        if let Some(q) = question(name, a.kind, a.id) {
+            Names.send(fd, &q, until);
+        }
+    };
+    let m = [0u8; DATAGRAM];
+    // The clock is asked too, or one that sends without end would be heard without end.
+    while asked.iter().any(|a| a.told is Other) && now() < until {
+        let n = Names.recv(fd, &mut m, until);
+        if n < 0 { break };
+        let m = range(&m, 0, n.wrap()) ?? &m;
+        for a in &mut asked {
+            if !(a.told is Other) { continue };
+            a.told = told(m, name, a.kind, a.id);
+            if a.told is Cut { a.told = by_stream(&to, name, a.kind, a.id, until) }
+        }
+    };
+    Names.close(fd);
+    let Some(Asked { told: second, .. }) = asked.pop() else { return Failed };
+    let Some(Asked { told: first, .. }) = asked.pop() else { return Failed };
+    both(first, second)
+}
+
+// One question of the two.
+struct Asked {
+    kind: u16,
+    id: u16,
+    told: Told,
+}
+
+const UDP: i32 = 2;
+
+fn at_port(r: &Ip, port: u16) -> Ip {
+    let r = *r;
+    store_le(&mut r.0, 2, port);
+    r
+}
+
+// The same for one family by TCP, where a message has its length before it.
+fn by_stream(to: &Address, name: &[u8], kind: u16, id: u16, until: i64) -> Told with Alloc, Names {
+    let q = question(name, kind, id) ?? return Unknown;
+    let fd = Names.open(to, STREAM);
+    if fd < 0 { return Failed };
+    let fd: i32 = fd.wrap();
+    let whole: Buf<u8> = Buf::new();
+    whole.extend_from_slice(&[(q.len() >> 8).wrap(), q.len().wrap()]);
+    whole.extend_from_slice(&q);
+    let m: Buf<u8> = Buf::new();
+    let sent = Names.send(fd, &whole, until) == whole.len().wrap::<i64>();
+    let is = if sent && filled(fd, &mut m, 2, until) {
+        let n = usize::from(word(&m, 0) ?? 0);
+        m.clear();
+        if filled(fd, &mut m, n, until) { told(&m, name, kind, id) } else { Failed }
+    } else {
+        Failed
+    };
+    Names.close(fd);
+    // Neither is an answer by this way.
+    if is is Cut | Other { Failed } else { is }
+}
+
+// Receives `n` bytes into `to`, whether they came by `until`.
+fn filled(fd: i32, to: &mut Buf<u8>, n: usize, until: i64) -> Bool with Alloc, Names {
+    to.resize(n, 0);
+    let at = 0usize;
+    while at < to.len() {
+        let k = Names.recv(fd, &mut to[at..], until);
+        if k <= 0 { return false };
+        at +%= k.wrap::<usize>()
+    };
+    true
+}
+
+// What the answers for the two families tell of the name. One alone is told of where the other found
+// nothing it could say.
+fn both(a: Told, b: Told) -> Told with Alloc {
+    match (a, b) {
+        // One not answered by the end.
+        (Other, Other) => Silent,
+        (Found(x), Found(y)) => {
+            x.extend_from_slice(&y);
+            Found(x)
+        },
+        (Found(x), other) | (other, Found(x)) => if x.is_empty() && !(other is Unknown) {
+            if other is Other { Silent } else { Failed }
+        } else {
+            Found(x)
+        },
+        (Unknown, _) | (_, Unknown) => Unknown,
+        _ => Failed,
+    }
+}
+
+// Asks the servers in turn, each as often as it is said to, until `due`.
+fn ask(c: &Config, name: &[u8], due: i64) -> Told with Alloc, Names {
+    // No host has a name that no question has room for.
+    if question(name, A, 0) is None { return Unknown };
+    let heard = false;
+    for _ in 0..c.attempts {
+        for s in &c.servers {
+            let left = now();
+            if due <= left { return Silent };
+            match exchange(&s.ip, name, due.min(left +| c.timeout)) {
+                Silent => (),
+                Failed => heard = true,
+                t => return t,
+            }
+        }
+    };
+    if heard { Failed } else { Silent }
+}
+
+// Gives a server's link-local address the number of its interface, which it is reached by.
+fn place(s: &mut Server) with Alloc, Names {
+    if s.zone.is_empty() { return };
+    let n = number(&s.zone) ?? {
+        let path: Buf<u8> = Buf::from_slice(b"/sys/class/net/");
+        // A name holds no `/`.
+        for &c in &s.zone { if c != b'/' { path.push(c) } };
+        path.extend_from_slice(b"/ifindex\0");
+        let text: Buf<u8> = Buf::new();
+        file(&path, &mut text);
+        number(trim(&text)) ?? 0
+    };
+    store_le(&mut s.ip.0, 20, n)
+}
+
+// The addresses that the servers have for `name`, tried as it is and under each domain searched.
+fn served(name: &[u8], due: i64, to: &mut Buf<Ip>) -> Result<Unit, i32> with Alloc, Names {
+    let text: Buf<u8> = Buf::new();
+    file(b"/etc/resolv.conf\0", &mut text);
+    let c = configured(&text);
+    for s in &mut c.servers { place(s) };
+    let bare = undotted(name);
+    let whole = bare.len() != name.len();
+    let as_is = whole || c.dots <= bare.iter().filter(|b| **b == b'.').count();
+    let tries: Buf<Buf<u8>> = Buf::new();
+    if as_is { tries.push(Buf::from_slice(bare)) };
+    if !whole {
+        for s in &c.search {
+            let under: Buf<u8> = Buf::from_slice(bare);
+            under.push(b'.');
+            under.extend_from_slice(s);
+            tries.push(under)
+        };
+        if !as_is { tries.push(Buf::from_slice(bare)) }
+    };
+    let failed = false;
+    for t in &tries {
+        match ask(&c, t, due) {
+            Found(all) => if !all.is_empty() {
+                to.extend_from_slice(&all);
+                return Ok(())
+            },
+            Unknown => (),
+            // The others would be silent as long.
+            Silent => return Err(EAGAIN),
+            _ => failed = true,
+        }
+    };
+    Err(if failed { EAGAIN } else { NOENT })
+}
+
+// ── The order ──
+
+// How far up RFC 6724's table of policies the address of `r` stands.
+fn precedence(r: &Ip) -> u32 {
+    if r.0[0] == 4 { return 35 };
+    match &r.0[4..20] {
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] => 50,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, ..] => 35,
+        [0x20, 0x02, ..] => 30,
+        [0x20, 0x01, 0, 0, ..] => 5,
+        [0xFC | 0xFD, ..] => 3,
+        [0x3F, 0xFE, ..] => 1,
+        _ => 40,
+    }
+}
+
+// Puts those a socket finds a way to first, and of them the higher in the table (RFC 6724, rules 1
+// and 6); the rest stays as it came.
+fn ordered(all: &mut Buf<Ip>) with Alloc, Names {
+    if all.len() < 2 { return };
+    let ranked: Buf<(u32, Ip)> = Buf::new();
+    for r in &*all {
+        let fd = match Address::read(&at_port(r, 9).0) {
+            Ok(to) => Names.open(&to, UDP),
+            Err(_) => -1,
+        };
+        let found = if 0 <= fd { 100u32 } else { 0 };
+        ranked.push((precedence(r) +% found, *r));
+        if 0 <= fd { Names.close(fd.wrap()) }
+    };
+    all.clear();
+    for lower in 0..=150u32 {
+        for (rank, r) in &ranked { if *rank == 150 -% lower { all.push(*r) } }
+    }
+}
+
+// ── The whole ──
+
+// The addresses of `name` into `to`, found by `due`, or the errno of why there is none. A program that
+// is `confined` reaches none of what the system has.
+pub fn resolve(name: &[u8], confined: Bool, due: i64, to: &mut Buf<Ip>) -> Result<Unit, i32> with
+    Alloc,
+    Names,
+{
+    if numeric(name, to)? { return Ok(()) };
+    let bare = undotted(name);
+    if is_local(bare) {
+        local(to);
+        return Ok(())
+    };
+    if confined { return Err(ENOSYS) };
+    let hosts: Buf<u8> = Buf::new();
+    file(b"/etc/hosts\0", &mut hosts);
+    listed(&hosts, bare, to);
+    if to.is_empty() { served(name, due, to)? };
+    ordered(to);
+    Ok(())
+}
+
+// Op RESOLVE until its `x`: 1 and how many addresses in `val`, or 0 and an errno.
+export "C" fn weir_dev_look_up(op: &Op, val: &mut i64) -> i32 with
+    Alloc,
+    Confined,
+    Entropy,
+    Files,
+    Futex,
+    Sockets,
+{
+    with System;
+    let all: Buf<Ip> = Buf::new();
+    let e = match resolve(bytes(op.buf, op.len), is_confined(), op.x, &mut all) {
+        // At its `until`, and not at the end of every look-up (`rt::pool`).
+        Err(e) => if e == EAGAIN && op.y != 0 && op.x <= Futex.now() { ETIMEDOUT } else { e },
+        Ok(_) => if op.len2 / 24 < all.len() { ERANGE } else { 0 },
+    };
+    if e != 0 {
+        *val = i64::from(e);
+        return 0
+    };
+    let to: At<Ip> = At(op.buf2);
+    for r in &all, i in 0usize.. { *to.nth(i).get() = *r };
+    *val = all.len().wrap();
+    1
+}
+
+effect Confined {
+    fn is_confined() -> Bool;
+}
+
+extern "C" fn c_confined() -> i32 with {block} link "weir_dev_confined";
+
+extern "C" fn c_resolver(at: usize) with {block} link "weir_dev_resolver";
+
+handler CConfined: link shared for Confined {
+    fn is_confined() {
+        c_confined() != 0
+    }
+}
+
+effect Known {
+    fn resolver(at: usize);
+}
+
+handler CKnown: link shared for Known {
+    fn resolver(at) {
+        c_resolver(at)
+    }
+}
+
+// Called by a program before it looks a name up, so that no other mentions the resolver.
+export "C" fn weir_rt_resolves() with Known {
+    resolver(ptr_addr(fn_addr(weir_dev_look_up)))
+}

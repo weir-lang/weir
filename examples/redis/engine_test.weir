@@ -1,0 +1,316 @@
+//! What a table of commands and replies cannot say: keys that expire as time goes on, what is
+//! logged, and what clients do to one another.
+use std::buf::{Buf};
+use std::error::{StorageFull};
+use std::io::{read_slice};
+use std::test::{assert, assert_eq};
+use engine::{All, Engine, Session, Trouble};
+use hub::{Gone, Messages};
+use resp::{Decoder, Limits, Reply};
+
+const NOW: Int = 1_700_000_000_000;
+
+fn fresh() -> Engine with Alloc {
+    let e = Engine::new(1, 100, NOW);
+    e.db.start_log();
+    e
+}
+
+// What `s` is answered to `lines`, commands typed as a person would.
+fn say(e: &mut Engine, s: &mut Session, lines: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let (d, out, at) = (Decoder::new(Limits { room: 64 }), Reply::new(), 0);
+    let text = Buf::from_slice(lines);
+    text.push(b'\n');
+    while at < text.len() {
+        d.fill(|b| read_slice(&text, &mut at, b)).expect("bytes in memory");
+        while !(e.serve(s, &mut d, &mut out) is All) {}
+    };
+    let Reply { bytes, .. } = out;
+    bytes
+}
+
+// As a client library sends it, with lengths.
+fn sent_as(args: &[&[u8]]) -> Decoder with Alloc {
+    let r = Reply::new();
+    r.bulks(args);
+    let Reply { bytes, .. } = r;
+    Decoder::holding(Limits {}, bytes)
+}
+
+// What was logged since it was last asked, a command to a line and a blank between arguments.
+fn logged(e: &mut Engine) -> Buf<u8> with Alloc, Panic {
+    let text = e.db.take_log(Buf::new());
+    let (d, at) = (Decoder::new(Limits { room: 64 }), 0);
+    let out: Buf<u8> = Buf::new();
+    loop {
+        while let Some(r) = d.next().expect("commands") {
+            for i in 0..r.len() {
+                if 0 < i { out.push(b' ') };
+                out.extend_from_slice(r.arg(i))
+            };
+            out.push(b'\n')
+        };
+        if d.fill(|b| read_slice(&text, &mut at, b)).expect("bytes in memory") == 0 { return out }
+    }
+}
+
+#[test]
+fn a_key_goes_when_its_time_comes() with Alloc, Panic {
+    let e = fresh();
+    let s = e.enter();
+    say(&mut e, &mut s, b"set a 1 px 50\nset b 2 px 100\nset c 3\nrpush l x\npexpire l 50");
+    logged(&mut e);
+    e.db.now = NOW + 49;
+    assert_eq(&say(&mut e, &mut s, b"exists a b c l\npttl a")[..], b":4\r\n:1\r\n");
+    // None is there any more, whether or not anything has taken them out.
+    e.db.now = NOW + 50;
+    assert_eq(
+        &say(&mut e, &mut s, b"exists a b c l\nget a\nkeys a\nttl a")[..],
+        b":2\r\n$-1\r\n*0\r\n:-2\r\n",
+    );
+    // Whoever meets one takes it out, and the log says so before anything else is done to it.
+    assert_eq(&logged(&mut e)[..], b"DEL a\nDEL l\n");
+    say(&mut e, &mut s, b"append a new\nrpush l y");
+    assert_eq(&logged(&mut e)[..], b"append a new\nrpush l y\n");
+    assert_eq(
+        &say(&mut e, &mut s, b"get a\nlrange l 0 -1\nttl a")[..],
+        b"$3\r\nnew\r\n*1\r\n$1\r\ny\r\n:-1\r\n",
+    );
+    e.db.now = NOW + 100;
+    assert(!e.db.reap(10), "more are said to be due");
+    assert_eq((e.db.len(), e.db.leaving()), (3, 0));
+    assert_eq(&logged(&mut e)[..], b"DEL b\n")
+}
+
+#[test]
+fn few_are_taken_out_at_a_time() with Alloc, Panic {
+    let e = fresh();
+    let s = e.enter();
+    say(&mut e, &mut s, b"set a 1 px 1\nset b 1 px 2\nset c 1 px 3");
+    e.db.now = NOW + 10;
+    assert(e.db.reap(2), "the third is due");
+    assert_eq(e.db.len(), 1);
+    assert_eq(&say(&mut e, &mut s, b"get c")[..], b"$-1\r\n");
+    assert(!e.db.reap(2), "none is left")
+}
+
+// Each command, and what the log holds for it: what would do the same at another time.
+#[test]
+fn the_log_does_not_depend_on_the_time() with Alloc, Panic {
+    let rows: [(&[u8], &[u8]); 19] = [
+        (b"set a 1", b"SET a 1\n"),
+        (b"set a 1 ex 10", b"SET a 1 PXAT 1700000010000\n"),
+        (b"set a 2 nx", b""),
+        (b"set a 2 keepttl", b"SET a 2 PXAT 1700000010000\n"),
+        (b"getex a persist", b"PERSIST a\n"),
+        (b"expire a 5", b"PEXPIREAT a 1700000005000\n"),
+        (b"expire a 6 lt", b""),
+        (b"incr a", b"incr a\n"),
+        (b"expire a -1", b"DEL a\n"),
+        (b"get a", b""),
+        (b"del a", b""),
+        (b"sadd s x", b"sadd s x\n"),
+        (b"sadd s x", b""),
+        (b"spop s", b"SREM s x\n"),
+        (b"hset h f 1", b"hset h f 1\n"),
+        (b"zincrby z 2 m", b"zincrby z 2 m\n"),
+        (b"lpush h x", b""),
+        (b"zadd z xx 1 nobody", b""),
+        (b"publish c x", b""),
+    ];
+    let e = fresh();
+    let s = e.enter();
+    for (command, want) in &rows {
+        say(&mut e, &mut s, *command);
+        assert_eq((*command, &logged(&mut e)[..]), (*command, *want))
+    }
+}
+
+// Its piece of the log is what one call of `serve` made, however many replies there are.
+#[test]
+fn a_transaction_is_logged_at_once() with Alloc, Panic {
+    let e = fresh();
+    let s = e.enter();
+    say(&mut e, &mut s, b"multi\nset a 1\nget a\nincr a");
+    let out = Reply::new();
+    e.serve(&mut s, &mut sent_as(&[b"EXEC"]), &mut out);
+    assert_eq(&logged(&mut e)[..], b"SET a 1\nincr a\n");
+    say(&mut e, &mut s, b"multi\nget a\nexec\nmulti\nset a 2\ndiscard");
+    assert_eq(&logged(&mut e)[..], b"")
+}
+
+// A client waits for the log up to the last change it can have seen, and not for what time does.
+#[test]
+fn who_reads_a_change_waits_for_it() with Alloc, Panic {
+    let e = fresh();
+    let (one, two) = (e.enter(), e.enter());
+    say(&mut e, &mut one, b"set a 1 px 10");
+    let end = e.db.log_end();
+    assert_eq((one.needs, two.needs), (end, 0));
+    say(&mut e, &mut two, b"ping\ninfo");
+    assert_eq(two.needs, 0);
+    say(&mut e, &mut two, b"get other");
+    assert_eq(two.needs, end);
+    e.db.now = NOW + 10;
+    say(&mut e, &mut two, b"get a");
+    assert(end < e.db.log_end(), "that its time came is not logged");
+    assert_eq(two.needs, end)
+}
+
+// A few bytes may ask for any number of copies of a long value.
+#[test]
+fn a_reply_too_long_ends_the_connection() with Alloc, Panic {
+    let e = fresh();
+    let s = e.enter();
+    say(&mut e, &mut s, b"sadd s abcdefgh");
+    let out = Reply::up_to(100);
+    e.serve(&mut s, &mut sent_as(&[b"SRANDMEMBER", b"s", b"-1000"]), &mut out);
+    assert_eq((s.closing, out.is_over(), out.bytes.len() < 120), (true, true, true))
+}
+
+// What a page in a browser can have it send: nothing in it is run.
+#[test]
+fn a_web_request_is_not_commands() with Alloc, Panic {
+    let e = fresh();
+    let (one, two) = (e.enter(), e.enter());
+    say(&mut e, &mut one, b"set a 1");
+    assert_eq(&say(&mut e, &mut two, b"POST / HTTP/1.1\nflushall")[..], b"");
+    assert_eq((two.closing, e.db.len()), (true, 1));
+    let three = e.enter();
+    say(&mut e, &mut three, b"Host: here\nflushall");
+    assert_eq((three.closing, e.db.len()), (true, 1))
+}
+
+#[test]
+fn a_watched_key_that_changes_stops_a_transaction() with Alloc, Panic {
+    let e = fresh();
+    let (one, two) = (e.enter(), e.enter());
+    // What the other client does, and whether the transaction runs after it.
+    let rows: [(&[u8], Bool); 8] = [
+        (b"get a", true),
+        (b"set other 1", true),
+        (b"set a 5", false),
+        (b"del nobody", true),
+        (b"hset h f 2", false),
+        (b"rename a c", false),
+        (b"set a 1 px 5", false),
+        (b"flushall", false),
+    ];
+    for &(change, runs) in &rows {
+        say(&mut e, &mut two, b"set a 1\nhset h f 1");
+        say(&mut e, &mut one, b"watch a h\nmulti\nset done 1");
+        say(&mut e, &mut two, change);
+        let want: &[u8] = if runs { b"*1\r\n+OK\r\n" } else { b"*-1\r\n" };
+        assert_eq((change, &say(&mut e, &mut one, b"exec")[..]), (change, want))
+    };
+    // A key whose time comes has changed as well.
+    say(&mut e, &mut two, b"set a 1 px 5");
+    say(&mut e, &mut one, b"watch a\nmulti\nset done 1");
+    e.db.now = NOW + 5;
+    e.db.reap(10);
+    assert_eq(&say(&mut e, &mut one, b"exec")[..], b"*-1\r\n")
+}
+
+#[test]
+fn nothing_changes_while_the_log_cannot_be_written() with Alloc, Panic {
+    let e = fresh();
+    let s = e.enter();
+    say(&mut e, &mut s, b"set a 1");
+    e.trouble = Some(Trouble { why: StorageFull, written: e.db.log_end() });
+    let no = b"-MISCONF Errors writing to the AOF file: No space left on device\r\n";
+    let want = Buf::from_slice(b"$1\r\n1\r\n");
+    want.extend_from_slice(no);
+    want.extend_from_slice(b"$1\r\n1\r\n");
+    assert_eq(&say(&mut e, &mut s, b"get a\nset a 2\nget a")[..], &want[..]);
+    // What is there and not in the log is nothing to tell a client of.
+    e.trouble = Some(Trouble { why: StorageFull, written: 0 });
+    assert_eq(&say(&mut e, &mut s, b"get a")[..], no);
+    assert_eq(&say(&mut e, &mut s, b"ping")[..], b"+PONG\r\n");
+    e.trouble = None;
+    assert_eq(&say(&mut e, &mut s, b"set a 2")[..], b"+OK\r\n")
+}
+
+// The messages that wait for the client `s`.
+fn sent(e: &mut Engine, s: &Session) -> Buf<u8> with Alloc, Panic {
+    match e.hub.take(s.id) {
+        Messages { bytes, .. } => bytes,
+        Gone => panic("it was let go"),
+    }
+}
+
+#[test]
+fn messages_come_among_replies_in_order() with Alloc, Panic {
+    let e = fresh();
+    let (one, two) = (e.enter(), e.enter());
+    assert(
+        say(&mut e, &mut one, b"get a\nsubscribe c\npsubscribe c*").starts_with(
+            b"$-1\r\n*3\r\n$9\r\nsubscribe\r\n",
+        ),
+        "it is not answered",
+    );
+    assert_eq(&say(&mut e, &mut two, b"publish c hi\npublish d no")[..], b":2\r\n:0\r\n");
+    assert_eq(e.hub.take_woken().len(), 1);
+    assert_eq(
+        &say(&mut e, &mut one, b"ping")[..],
+        b"*3\r\n$7\r\nmessage\r\n$1\r\nc\r\n$2\r\nhi\r\n*4\r\n$8\r\npmessage\r\n$2\r\nc*\r\n$1\r\nc\r\n$2\r\nhi\r\n*2\r\n$4\r\npong\r\n$0\r\n\r\n",
+    );
+    // What it is answered is its own, whatever it listened to before.
+    assert_eq(
+        &say(&mut e, &mut one, b"punsubscribe\nunsubscribe c\nping\nget a")[..],
+        b"*3\r\n$12\r\npunsubscribe\r\n$2\r\nc*\r\n:1\r\n*3\r\n$11\r\nunsubscribe\r\n$1\r\nc\r\n:0\r\n+PONG\r\n$-1\r\n",
+    );
+    assert(sent(&mut e, &one).is_empty(), "a reply waits among the messages");
+    e.leave(&mut one);
+    assert_eq(&say(&mut e, &mut two, b"publish c hi\npubsub numpat")[..], b":0\r\n:0\r\n")
+}
+
+#[test]
+fn a_listener_too_far_behind_is_let_go() with Alloc, Panic {
+    let e = fresh();
+    let (one, two) = (e.enter(), e.enter());
+    say(&mut e, &mut one, b"subscribe c");
+    // Three messages of 29 bytes are within its 100; the fourth is not.
+    say(&mut e, &mut two, b"publish c aa\npublish c aa\npublish c aa");
+    assert(!sent(&mut e, &one).is_empty(), "three wait");
+    say(&mut e, &mut two, b"publish c aa\npublish c aa\npublish c aa\npublish c aa");
+    assert(e.hub.take(one.id) is Gone, "four are too many")
+}
+
+// A walk in steps meets every key that is there all along, whatever goes and comes meanwhile.
+#[test]
+fn a_scan_misses_nothing_that_stays() with Alloc, Panic {
+    let e = fresh();
+    let (s, met) = (e.enter(), [false; 10]);
+    say(&mut e, &mut s, b"mset 0 x 1 x 2 x 3 x 4 x 5 x 6 x 7 x 8 x 9 x");
+    let cursor = Buf::from_slice(b"0");
+    for gone in 0..10 {
+        let ask = Buf::from_slice(b"scan ");
+        ask.extend_from_slice(&cursor);
+        ask.extend_from_slice(b" count 2");
+        let got = say(&mut e, &mut s, &ask);
+        // `*2`, `$n`, the cursor, `*n`, then `$1` and the key for each.
+        let lines: Buf<&[u8]> = got.lines().collect();
+        cursor = Buf::from_slice(lines[2]);
+        for i in (5..lines.len()).iter().step_by(2) {
+            if let Ok(k) = lines[i].parse_usize() && k < 10 { met[k] = true }
+        };
+        if cursor.as_bytes() == b"0" { break };
+        assert(gone < 9, "the walk does not end");
+        // One of the even keys goes, and another comes.
+        let change = Buf::from_slice(b"del 0\nset 10 x");
+        change[4] = b'0' + (2 * gone).wrap::<u8>();
+        say(&mut e, &mut s, &change);
+    };
+    for k in [1, 3, 5, 7, 9] { assert(met[k], "a key that stayed was not met") }
+}
+
+#[test]
+fn a_command_that_is_none_ends_the_connection() with Alloc, Panic {
+    let e = fresh();
+    let s = e.enter();
+    assert_eq(
+        &say(&mut e, &mut s, b"ping\n*1\n:1\nping")[..],
+        b"+PONG\r\n-ERR Protocol error: expected '$', got ':'\r\n",
+    );
+    assert(s.closing, "the connection goes on")
+}

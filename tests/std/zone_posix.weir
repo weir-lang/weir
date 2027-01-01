@@ -1,0 +1,267 @@
+// `TimeZone::from_posix`: the two changes of a year under rules of every form, a second before and
+// at each (from Python's zoneinfo, and by hand where it counts day 0 to 365 a day off); summer time
+// all year in both spellings of RFC 8536 and RFC 9636; days 29 February moves and does not; one rule
+// far from today; and the texts it refuses, each at its byte.
+use std::calendar::{Timestamp};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_err, assert_ok};
+use std::zone::{BadRule, TimeZone};
+
+fn at(t: Str) -> Timestamp with Panic {
+    Timestamp::parse_rfc3339(t.as_bytes()).expect("a moment")
+}
+
+fn zone(rule: Str) -> TimeZone with Alloc, Panic {
+    assert_ok(TimeZone::from_posix(rule.as_bytes()))
+}
+
+// What the clocks show at `t` and the second before.
+fn change(zone: &TimeZone, t: Str, before: Str, after: Str) with Alloc, Panic {
+    let t = at(t);
+    let was = Timestamp::from_secs(t.as_secs() - 1).expect("in range");
+    let text = String::from_fmt(
+        f"{zone.at(was)} {zone.period(was).name}, {zone.at(t)} {zone.period(t).name}",
+    );
+    let want = String::from_fmt(f"{before}, {after}");
+    assert_eq(text.as_bytes(), want.as_bytes())
+}
+
+fn main() with Alloc, Panic {
+    let z = zone("EST5EDT,M3.2.0,M11.1.0");
+    change(
+        &z,
+        "2026-03-08T07:00:00Z",
+        "2026-03-08T01:59:59-05:00 EST",
+        "2026-03-08T03:00:00-04:00 EDT",
+    );
+    change(
+        &z,
+        "2026-11-01T06:00:00Z",
+        "2026-11-01T01:59:59-04:00 EDT",
+        "2026-11-01T01:00:00-05:00 EST",
+    );
+    // South of the equator summer goes over the new year, here by half an hour.
+    let z = zone("<+1030>-10:30<+11>-11,M10.1.0,M4.1.0");
+    change(
+        &z,
+        "2026-04-04T15:00:00Z",
+        "2026-04-05T01:59:59+11:00 +11",
+        "2026-04-05T01:30:00+10:30 +1030",
+    );
+    change(
+        &z,
+        "2026-10-03T15:30:00Z",
+        "2026-10-04T01:59:59+10:30 +1030",
+        "2026-10-04T02:30:00+11:00 +11",
+    );
+    assert(z.period(at("2026-12-31T23:59:59Z")).dst, "summer at the end of the year");
+    assert(z.period(at("2027-01-01T00:00:00Z")).dst, "summer at its start");
+    // Ireland's standard time is the summer's, so its other time is behind.
+    let z = zone("IST-1GMT0,M10.5.0,M3.5.0/1");
+    change(
+        &z,
+        "2026-03-29T01:00:00Z",
+        "2026-03-29T00:59:59+00:00 GMT",
+        "2026-03-29T02:00:00+01:00 IST",
+    );
+    change(
+        &z,
+        "2026-10-25T01:00:00Z",
+        "2026-10-25T01:59:59+01:00 IST",
+        "2026-10-25T01:00:00+00:00 GMT",
+    );
+    assert(z.period(at("2026-01-01T00:00:00Z")).dst, "the winter is the exception");
+    // Hours before the day and after it.
+    let z = zone("<-02>2<-01>,M3.5.0/-1,M10.5.0/0");
+    change(
+        &z,
+        "2026-03-29T01:00:00Z",
+        "2026-03-28T22:59:59-02:00 -02",
+        "2026-03-29T00:00:00-01:00 -01",
+    );
+    change(
+        &z,
+        "2026-10-25T01:00:00Z",
+        "2026-10-24T23:59:59-01:00 -01",
+        "2026-10-24T23:00:00-02:00 -02",
+    );
+    let z = zone("IST-2IDT,M3.4.4/26,M10.5.0");
+    change(
+        &z,
+        "2026-03-27T00:00:00Z",
+        "2026-03-27T01:59:59+02:00 IST",
+        "2026-03-27T03:00:00+03:00 IDT",
+    );
+    let z = zone("<-04>4<-03>,M9.1.6/24,M4.1.6/24");
+    change(
+        &z,
+        "2026-09-06T04:00:00Z",
+        "2026-09-05T23:59:59-04:00 -04",
+        "2026-09-06T01:00:00-03:00 -03",
+    );
+    // The Gregorian calendar's 400 years on, and back.
+    let z = zone("EET-2EEST,M4.5.5/0,M10.5.4/24");
+    change(
+        &z,
+        "2026-04-23T22:00:00Z",
+        "2026-04-23T23:59:59+02:00 EET",
+        "2026-04-24T01:00:00+03:00 EEST",
+    );
+    change(
+        &z,
+        "9626-04-23T22:00:00Z",
+        "9626-04-23T23:59:59+02:00 EET",
+        "9626-04-24T01:00:00+03:00 EEST",
+    );
+    change(
+        &z,
+        "0026-04-23T22:00:00Z",
+        "0026-04-23T23:59:59+02:00 EET",
+        "0026-04-24T01:00:00+03:00 EEST",
+    )
+}
+
+// `J60` is 1 March in every year and `59` the day after 28 February.
+#[test]
+fn days_of_the_year() with Alloc, Panic {
+    let z = zone("AAA0BBB,J60/0,J61/0");
+    change(
+        &z,
+        "2023-03-01T00:00:00Z",
+        "2023-02-28T23:59:59+00:00 AAA",
+        "2023-03-01T01:00:00+01:00 BBB",
+    );
+    change(
+        &z,
+        "2024-03-01T00:00:00Z",
+        "2024-02-29T23:59:59+00:00 AAA",
+        "2024-03-01T01:00:00+01:00 BBB",
+    );
+    let z = zone("AAA0BBB,59/0,60/0");
+    change(
+        &z,
+        "2023-03-01T00:00:00Z",
+        "2023-02-28T23:59:59+00:00 AAA",
+        "2023-03-01T01:00:00+01:00 BBB",
+    );
+    change(
+        &z,
+        "2024-02-29T00:00:00Z",
+        "2024-02-28T23:59:59+00:00 AAA",
+        "2024-02-29T01:00:00+01:00 BBB",
+    );
+    change(
+        &z,
+        "2024-02-29T23:00:00Z",
+        "2024-02-29T23:59:59+01:00 BBB",
+        "2024-02-29T23:00:00+00:00 AAA",
+    );
+    // Day 365 is 1 January of the next year but in a leap year.
+    let z = zone("AAA0BBB,0/0,365/0");
+    change(
+        &z,
+        "2024-12-30T23:00:00Z",
+        "2024-12-30T23:59:59+01:00 BBB",
+        "2024-12-30T23:00:00+00:00 AAA",
+    )
+}
+
+// The last Saturday and the fifth week, in a February of 28 days and of 29.
+#[test]
+fn the_last_of_a_month() with Alloc, Panic {
+    let z = zone("AAA0BBB,M2.5.6/0,M12.5.0/0");
+    change(
+        &z,
+        "2025-02-22T00:00:00Z",
+        "2025-02-21T23:59:59+00:00 AAA",
+        "2025-02-22T01:00:00+01:00 BBB",
+    );
+    change(
+        &z,
+        "2020-02-29T00:00:00Z",
+        "2020-02-28T23:59:59+00:00 AAA",
+        "2020-02-29T01:00:00+01:00 BBB",
+    );
+    change(
+        &z,
+        "2023-12-30T23:00:00Z",
+        "2023-12-30T23:59:59+01:00 BBB",
+        "2023-12-30T23:00:00+00:00 AAA",
+    )
+}
+
+// No second of winter between one summer and the next, whatever the year's length.
+#[test]
+fn summer_time_all_year() with Alloc, Panic {
+    for (rule, offset) in [("EST5EDT,0/0,J365/25", "-04:00"), ("XXX3EDT4,0/0,J365/23", "-04:00")] {
+        let z = zone(rule);
+        for y in 2023..=2025 {
+            for t in [
+                f"{y}-01-01T02:59:59Z",
+                f"{y}-01-01T03:00:00Z",
+                f"{y}-01-01T04:59:59Z",
+                f"{y}-01-01T05:00:00Z",
+                f"{y}-07-01T00:00:00Z",
+            ] {
+                let text = String::from_fmt(t);
+                let p = z.period(Timestamp::parse_rfc3339(text.as_bytes()).expect("a moment"));
+                assert(p.dst && p.name == b"EDT", "winter in between");
+                assert_eq(String::from_fmt(f"{p.offset}").as_bytes(), offset.as_bytes())
+            }
+        }
+    }
+}
+
+fn refuses(rule: Str, at: usize) with Alloc, Panic {
+    assert_eq(assert_err(TimeZone::from_posix(rule.as_bytes())), BadRule(at))
+}
+
+#[test]
+fn what_is_no_rule() with Alloc, Panic {
+    refuses("", 0);
+    refuses("EST", 3);
+    refuses("Europe/Paris", 6);
+    refuses("ES5", 2);
+    refuses("<-3>3", 3);
+    refuses("<-03 3", 4);
+    refuses("<+0_0>0", 3);
+    refuses("E\u{301}ST5", 1);
+    refuses("EST5:", 5);
+    refuses("EST5:60", 5);
+    refuses("EST5:00:60", 8);
+    refuses("EST25", 3);
+    refuses("EST99999999999999999999999999", 3);
+    refuses("EST--5", 4);
+    refuses("EST5 ", 4);
+    refuses("EST5\0", 4);
+    // No dates: the United States' are not supposed.
+    refuses("CET-1CEST", 9);
+    refuses("CET-1CEST-2", 11);
+    refuses("CET-1CEST,", 10);
+    refuses("CET-1CEST,M3.5.0", 16);
+    refuses("CET-1CEST,M3.5.0,M10.5.0/3,", 26);
+    refuses("CET-1CEST,M0.5.0,M10.5.0", 11);
+    refuses("CET-1CEST,M13.5.0,M10.5.0", 11);
+    refuses("CET-1CEST,M3.0.0,M10.5.0", 13);
+    refuses("CET-1CEST,M3.6.0,M10.5.0", 13);
+    refuses("CET-1CEST,M3.5.7,M10.5.0", 15);
+    refuses("CET-1CEST,M3-5.0,M10.5.0", 12);
+    refuses("CET-1CEST,J0,J365", 11);
+    refuses("CET-1CEST,J1,J366", 14);
+    refuses("CET-1CEST,0,366", 12);
+    refuses("CET-1CEST,J1/168,J365", 13);
+    refuses("CET-1CEST,J1/,J365", 13);
+    refuses(";CET-1", 0);
+}
+
+// A clock is at most 25:59:59 from Greenwich: 24:59:59, and the hour of its summer.
+#[test]
+fn the_farthest_clocks() with Alloc, Panic {
+    let z = zone("AAA-24:59:59BBB,J1/0,J100/167:59:59");
+    assert_eq(z.period(at("2026-02-01T00:00:00Z")).offset.as_secs(), 93599);
+    let z = zone("AAA0BBB24:59:59,J1/0,J100/0");
+    assert_eq(z.period(at("2026-02-01T00:00:00Z")).offset.as_secs(), -89999)
+}
+
+//> outcome: value ()
+//> trace:

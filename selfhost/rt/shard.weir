@@ -9,6 +9,7 @@ use rt::flags::{at_once};
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
+use rt::crew::{hire};
 use rt::due::{is_unkept, untell};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{Host, Working};
@@ -226,10 +227,23 @@ pub fn ready(t: At<Table>, k: At<Frame>, done: i32) with Working {
 #[inline]
 pub fn ready_on(t: At<Table>, me: At<Shard>, k: At<Frame>, done: i32) with Futex, Heap, Host {
     let was = push(me, k, done);
-    if was == 0 && me.get().idle.load(Relaxed) != 0 { return };
-    if is_slept(t) && (was != 0 || !is_watched(t, me)) {
-        let _ = choose(t, me, At(0), choice_of(me));
-    }
+    if !is_told(t, me, was) { hire(t, was +% 1) }
+}
+
+// After a push behind `was` others on this thread's shard: whether an idle owner takes it, a sleeper was
+// chosen for it or watches.
+#[inline]
+fn is_told(t: At<Table>, me: At<Shard>, was: i64) -> Bool with Futex, Heap, Host {
+    if was == 0 && me.get().idle.load(Relaxed) != 0 { return true };
+    is_slept(t) && (was == 0 && is_watched(t, me) || choose(t, me, At(0), choice_of(me)))
+}
+
+// `ready` by a thread that goes on to its next `slot_next` at once, so that it hires nobody: what was
+// behind `k` had a worker hired as it was queued.
+#[inline]
+pub fn ready_next(t: At<Table>, me: At<Shard>, k: At<Frame>) with Futex, Heap, Host {
+    let was = push(me, k, 0);
+    let _ = is_told(t, me, was);
 }
 
 fn pop(at: At<Shard>) -> At<Frame> with Futex {
@@ -713,7 +727,10 @@ pub fn notify(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool wi
     Heap,
     Host,
 {
-    if is_slept(t) { choose(t, me, k, choice) } else { false }
+    if is_slept(t) && choose(t, me, k, choice) { return true };
+    // One that is not told of a continuation to come is told as it is queued.
+    if choice != QUIET && k.is_none() { hire(t, 1) };
+    false
 }
 
 #[inline(never)]
