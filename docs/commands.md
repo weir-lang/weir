@@ -1190,6 +1190,7 @@ Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (s
 - 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
 - AFL smoke;
 - playground smoke (the page's engine = `weir`, both of selfhost/);
+- `just broken-loans`: a read of a borrow that a write ended, put into every function of std/ and selfhost/, which both checkers must tell (a function either does not judge fails it; 17801);
 - `just rt-jitter 24` (a lost wake of either native scheduler);
 - `just land-reads` (what the suites open, against the tables by which a landing keeps their verdicts);
 - native and model differentials.
@@ -1422,6 +1423,7 @@ Generator failures are minimised (Hegel choice-sequence shrinking, then the muta
 | `just fuzz <target> [secs] [jobs]` | AFL campaign of one target (full, io, kernel, full-accepted, io-accepted, kernel-accepted, weir, w) on jobs cores (default all) for secs (default 0: until interrupted); findings in target/afl/<target>/out/*/crashes |
 | `just fuzz-smoke [secs]` | every AFL target for secs (default 60) side by side; fails on a crash, a target that ran nothing, or a hang that still exceeds 10 s replayed alone on the uninstrumented build (`fuzz/afl.sh replay <target> <file>…`); every hang is listed; `WEIR_ALLOW_NO_AFL=1` skips it without cargo-afl |
 | `just mutate [secs]` | mutation fuzzer ([below](#just-mutate)) |
+| `just broken-loans [flags]` | a broken loan in every function of std/ and selfhost/, held to both checkers (`scripts/broken_loans.py`; `--files <glob>…` for some, `--alone <n>` of each file one at a time too); a step of `just deep` |
 | `just mutate-carriers [secs]`, `just self-fuzz [secs] [flags]` | the carriers of the Rust checker and of the one written in Weir, an hour by default ([below](#carriers)) |
 | `just mutate-set [n] [seed]` | `just check`'s fixed mutant set: mutants 0..n (default 130000) of seed (default 1) in release, about 7 min on 20 cores; exported `WEIR_MUT_SEED`/`WEIR_MUT_SECS` do not reach it (decision 3280). Workers are processes (`WEIR_MUT_JOBS`; by default one per core, as many as free memory holds at 1.5 GiB each); each is replaced once it holds more than 1 GiB after a mutant, so 20 workers peak at 19 GiB (decision 6640). Its last line is the run's "Fuzzer exposure" row, as `mutate`'s |
 

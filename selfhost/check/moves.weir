@@ -8,6 +8,7 @@
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
+use std::set::{HashSet};
 use check::carry;
 use check::carry::{NOTHING};
 use check::numbers::{Carry, Plain, Way};
@@ -448,6 +449,9 @@ struct Known {
     at: Buf<usize>,
     // The capabilities that a row's acts use unnamed.
     uses: Buf<(usize, CapId)>,
+    // The same by capability, each's rows in their order, and by row and capability.
+    used: Buf<Buf<usize>>,
+    met: HashSet<(usize, u32)>,
     // Which of those are used by the storage of a value given back.
     frees: Buf<(usize, CapId)>,
     // The rows that a call by name runs its closure's body in again, and its operands.
@@ -584,6 +588,13 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
         }
     };
     let (names, ends) = by_local(cx);
+    let (used, met): (Buf<Buf<usize>>, HashSet<(usize, u32)>) = (Buf::new(), HashSet::new());
+    for &(r, c) in &caps {
+        let c = usize::from(c.0);
+        while used.len() <= c { used.push(Buf::new()) };
+        used[c].push(r);
+        met.insert((r, c.wrap::<u32>()));
+    };
     let known = Known {
         lives,
         frees,
@@ -599,6 +610,8 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
         ends,
         settled: settling(cx),
         uses: caps,
+        used,
+        met,
     };
     let rows: Buf<(usize, usize)> = Buf::with_capacity(wants.len());
     for w in &wants, k in 0usize.. { rows.push((w.row, k)) };
@@ -950,6 +963,7 @@ fn carries(cx: &mut Cx, f: &Follow, s: &Nodes, lo: usize, hi: usize) -> Buf<(Hol
             _ => (),
         }
     };
+    let inside = installed_in(cx, lo, hi);
     for r in lo..hi {
         out.now.made = cx.here.trace.rows[r].line;
         match cx.here.trace.rows[r].act {
@@ -967,7 +981,7 @@ fn carries(cx: &mut Cx, f: &Follow, s: &Nodes, lo: usize, hi: usize) -> Buf<(Hol
                 Callee::Unseen(l) => if let Some(p) = callback(cx, s, l) {
                     out.add(Hold::Throws(p))
                 },
-                Callee::Fn(_) | Callee::Op(_, _) => for &t in &raised(cx, f, k, (lo, hi)) {
+                Callee::Fn(_) | Callee::Op(_, _) => for &t in &raised(cx, f, k, &inside) {
                     typed(cx, t, &mut out)
                 },
                 _ => (),
@@ -978,9 +992,20 @@ fn carries(cx: &mut Cx, f: &Follow, s: &Nodes, lo: usize, hi: usize) -> Buf<(Hol
     out.done()
 }
 
-// The types of what the `raise` ops that call `k` may perform hand their clauses, which are of `with`s
-// around the rows of `at`.
-fn raised(cx: &mut Cx, f: &Follow, k: u32, at: (usize, usize)) -> Buf<TyId> with Alloc, Panic {
+// The instances that rows `lo..hi` install.
+fn installed_in(cx: &Cx, lo: usize, hi: usize) -> BitSet<u32> with Alloc, Panic {
+    let out: BitSet<u32> = BitSet::new();
+    for r in &cx.here.trace.rows[lo..hi.max(lo)] {
+        if let Act::Installs(j, _) = r.act {
+            out.insert(j.0);
+        }
+    };
+    out
+}
+
+// The types of what the `raise` ops that call `k` may perform hand their clauses, which are of `with`s around
+// the rows that install those `inside`.
+fn raised(cx: &mut Cx, f: &Follow, k: u32, inside: &BitSet<u32>) -> Buf<TyId> with Alloc, Panic {
     let out: Buf<TyId> = Buf::new();
     let c = cx.here.trace.calls[k];
     let (given, only) = match c.what {
@@ -993,12 +1018,6 @@ fn raised(cx: &mut Cx, f: &Follow, k: u32, at: (usize, usize)) -> Buf<TyId> with
     };
     let caps = f.caps_of(cx, cx.here.row);
     if given.is_empty() { return out };
-    let inside: BitSet<u32> = BitSet::new();
-    for r in &cx.here.trace.rows[at.0..at.1.max(at.0)] {
-        if let Act::Installs(j, _) = r.act {
-            inside.insert(j.0);
-        }
-    };
     for &i in &given {
         let of = cx.here.trace.insts[i.0].of ?? continue;
         if inside.contains(i.0) { continue };
@@ -1980,8 +1999,8 @@ fn names_later(known: &Known, l: LocalId, row: usize) -> Bool with Panic {
 fn unnamed(cx: &Cx, known: &Known, c: CapId, b: By, at: usize, row: usize) -> Keeper with Panic {
     let t = &cx.here.trace;
     let out = Keeper::Used(b);
-    for &(r, d) in &known.uses {
-        if c != d { continue };
+    let Some(rs) = known.used[..].get(usize::from(c.0)) else { return out };
+    for &r in rs {
         for g in &t.on_aborts {
             if g.0 <= r && r < g.1 && g.1 <= row && row < g.2 { out = Keeper::Guard(b) }
         };
@@ -2063,9 +2082,10 @@ fn usage(cx: &Cx, known: &Known, i: InstId, row: usize) -> Option<(u32, Usage)> 
                 return Some((u.at, Usage::Aborted(l)))
             },
             Ends(l, caps) if origin::is_local(l) => {
-                let here = known.uses.iter().any(|u| {
-                    (k == u.0 + 1 || k + 1 == u.0) && t.insts[i.0].cap == Some(u.1)
-                });
+                let here = t.insts[i.0].cap.is_some_and(
+                    |c| known.met.contains(&(k + 1, c.0))
+                        || 0 < k && known.met.contains(&(k - 1, c.0)),
+                );
                 if !here && !rows(&t.deps, caps).contains(&i) { continue };
                 Usage::Destroy(l)
             },
@@ -2073,8 +2093,8 @@ fn usage(cx: &Cx, known: &Known, i: InstId, row: usize) -> Option<(u32, Usage)> 
             Does(_, _) => {
                 let ends = |j: usize| j < t.rows.len() && t.rows[j].act is Ends(_, _) | Gone(_, _);
                 if ends(k + 1) || 0 < k && ends(k - 1) { continue };
-                let c = t.insts[i.0].cap;
-                if !known.uses.iter().any(|u| k == u.0 && c == Some(u.1)) { continue };
+                let c = t.insts[i.0].cap ?? continue;
+                if !known.met.contains(&(k, c.0)) { continue };
                 Usage::Argument
             },
             Calls(c) => match t.calls[c].what {

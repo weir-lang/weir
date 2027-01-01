@@ -51,6 +51,7 @@
 #define report rt_report
 #define par_threads rt_par_threads
 #define dev_real rt_dev_real
+#define sim_children rt_sim_children
 #define stress_drain_us rt_stress_drain_us
 #define stress_threads rt_stress_threads
 #define threads_refused rt_refused
@@ -228,9 +229,11 @@ void rt_leave(void) { weir_rt_leave(); }
 #define rt_exit_begin weir_rt_end
 #define par_threads rt_par_threads
 #define dev_real rt_dev_real
+#define sim_children rt_sim_children
 int par_threads = 1;
 _Thread_local int par_mode = 0;
 int dev_real = 0;
+int sim_children = 0;
 _Thread_local void *my_waiter = NULL;
 #define RT_SPIN_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
 #else
@@ -2737,6 +2740,13 @@ static struct {
     int64_t table, n, at;
 } timed_last;
 
+// How many waits have a deadline of the table whose id is `table`, which each change of its list keeps
+// right. Under the runtime lock.
+static struct {
+    int64_t table, n;
+} timed_count;
+static int slot_timed(const WeirSlot *s);
+
 // A block of `size` bytes through table `t`'s backing pair, or `p` given back through it: the
 // table's storage (src/layout.rs `SLOTS_STATE`, `slot_chunk`). A user handler's trampoline runs
 // its clause, so the runtime lock is never held across it.
@@ -3594,6 +3604,8 @@ static int64_t slot_key(WeirSlotsRt *rt, const WeirWaker *w) {
 // reaches a key since reused. The key array grows and the cancel list changes under it too. It
 // nests inside the runtime lock, and nothing is taken while it is held.
 RT_SHARED int dev_real = 0;
+// Whether the simulated world ever started a program: until then no wait is for one.
+RT_SHARED int sim_children = 0;
 // Keys in flight on every worker (atomic): while any is live, a stalled round waits for a completion.
 static int64_t dev_live_total = 0;
 // Threads in `slot_reap`'s wait (atomic): a pump that applied completions without the runtime lock
@@ -4067,6 +4079,12 @@ static void dev_poll(void) {
 uint8_t weir_rt_sim_enabled(const WeirPending *p);
 int64_t weir_rt_sim_comes(const WeirPending *p);
 static int listed_ready(WeirSlotsRt *rt);
+RT_SHARED int sim_children;
+
+// `weir_rt_sim_comes`, which every look at a wait asks: nothing is asked where there is no child.
+static inline int64_t sim_comes(const WeirPending *p) {
+    return sim_children ? weir_rt_sim_comes(p) : INT64_MAX;
+}
 
 static int waiter_ready(const WeirWaiter *w) {
     switch (w->kind) {
@@ -4111,7 +4129,7 @@ static int waiter_ready(const WeirWaiter *w) {
 // When time ends the wait `z`, INT64_MAX for never: at its deadline, or as the simulated child it
 // waits for does something before, which may change while it waits.
 static int64_t sleep_ends(const WeirSleep *z) {
-    int64_t comes = z->p ? weir_rt_sim_comes(z->p) : INT64_MAX;
+    int64_t comes = z->p ? sim_comes(z->p) : INT64_MAX;
     return comes < z->until ? comes : z->until;
 }
 
@@ -7387,6 +7405,7 @@ static int sim_spawn(int64_t prog, int64_t cwd, const uint8_t *b, size_t len, in
     procs[nprocs] = c;
     *v = desc_new(DESC_CHILD);
     desc_of(*v)->proc = nprocs++;
+    sim_children = 1;
     return 0;
 }
 
@@ -7562,11 +7581,24 @@ static int64_t sim_polled(const WeirDesc *d, int64_t mask) {
     return has & (mask | WEIR_DEV_POLL_UNASKED);
 }
 
+__attribute__((noinline)) static int sim_poll_enabled(const WeirPending *p) {
+    const WeirDesc *d = desc_open(pending_fd(p));
+    return !d || sim_operand_err(p) || sim_polled(d, p->x);
+}
+
+// Of a recv `p` from `c`, no connection.
+__attribute__((noinline)) static int sim_other_enabled(const WeirPending *p, const WeirDesc *c) {
+    if (c->kind == DESC_CHILD || (c->kind == DESC_PIPE && c->stream != 0)) return child_comes(c, p->x) <= sim_clock;
+    return c->kind != DESC_SIGNALS || c->came || p->len == 0;
+}
+
 // Whether `p` completes now, its deadline aside (the interpreter's `enabled_on`): an accept needs a
 // queued server half, a recv inbox bytes or a closed peer, a poll an event it asks for, and any
 // other op is enabled. An fd naming no open descriptor counts as enabled, so its completion is the
 // ill case, and so does an operand the device refuses.
 uint8_t weir_rt_sim_enabled(const WeirPending *p) {
+    // Apart from the rest, which every scan of what is in flight asks: these call others.
+    if (p->op == WEIR_DEV_POLL) return sim_poll_enabled(p);
     switch (p->op) {
     case WEIR_DEV_ACCEPT: {
         const WeirDesc *l = desc_open(pending_fd(p));
@@ -7574,17 +7606,11 @@ uint8_t weir_rt_sim_enabled(const WeirPending *p) {
     }
     case WEIR_DEV_RECV: {
         const WeirDesc *c = desc_open(pending_fd(p));
-        if (c && (c->kind == DESC_CHILD || (c->kind == DESC_PIPE && c->stream != 0))) return child_comes(c, p->x) <= sim_clock;
-        if (c && c->kind == DESC_SIGNALS) return c->came || p->len == 0;
-        return !c || c->kind != DESC_CONN || sim_receives(c);
+        return !c || (c->kind == DESC_CONN ? sim_receives(c) : sim_other_enabled(p, c));
     }
     case WEIR_DEV_RECV_FROM: {
         const WeirDesc *s = desc_open(pending_fd(p));
         return !s || s->kind != DESC_UDP || s->ngrams > 0 || sim_operand_err(p);
-    }
-    case WEIR_DEV_POLL: {
-        const WeirDesc *d = desc_open(pending_fd(p));
-        return !d || sim_operand_err(p) || sim_polled(d, p->x);
     }
     default:
         return 1;
@@ -8121,6 +8147,7 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
             else __atomic_store_n(&rt->inflight_head, i + 1, __ATOMIC_RELAXED);
             rt->inflight_tail = i + 1;
             timed_last.table = 0;
+            if (timed_count.table == rt->id) timed_count.n += slot_timed(s);
             listed_wake(); // a reaper's `listed_ready` may hold now
         }
         rt_leave();
@@ -8159,13 +8186,8 @@ static int slot_timed(const WeirSlot *s) {
            weir_dev_until(s->pend.op, s->pend.x, s->pend.y) != INT64_MAX;
 }
 
-// The deadline that orders simulated entry `s` on the device clock (the interpreter's
-// `deadline_of`): its timer's, or that of a wait for what is not there yet; -1 for an entry due now
-// (no timer, a timed park a wake completed, a wait whose op is enabled or its cancel requested) and
-// for one that no time completes (a wait with no deadline, or a `Loopback` one's, whose time is the
-// program's). A simulated child does what it does next at an instant of its own, on either. A timer
-// whose cancel was requested ends by it, now, so no later timer goes before it and moves the clock.
-static int64_t slot_due(const WeirSlot *s) {
+// `slot_due` of an entry whose op, a timer's aside, is not enabled.
+__attribute__((noinline)) static int64_t slot_due_unready(const WeirSlot *s) {
     if (dev_timer(s->pend.op)) {
         if (s->woken) return -1;
         return s->once && s->cancel && sim_clock < s->pend.y ? sim_clock : s->pend.y;
@@ -8173,10 +8195,20 @@ static int64_t slot_due(const WeirSlot *s) {
     int64_t until = __atomic_load_n(&s->loopback, __ATOMIC_RELAXED)
                         ? INT64_MAX
                         : weir_dev_until(s->pend.op, s->pend.x, s->pend.y);
-    int64_t comes = weir_rt_sim_comes(&s->pend);
+    int64_t comes = sim_comes(&s->pend);
     if (comes < until) until = comes;
-    if (until == INT64_MAX || (s->once && s->cancel) || weir_rt_sim_enabled(&s->pend)) return -1;
-    return until;
+    return until == INT64_MAX || (s->once && s->cancel) ? -1 : until;
+}
+
+// The deadline that orders simulated entry `s` on the device clock (the interpreter's
+// `deadline_of`): its timer's, or that of a wait for what is not there yet; -1 for an entry due now
+// (no timer, a timed park a wake completed, a wait whose op is enabled or its cancel requested) and
+// for one that no time completes (a wait with no deadline, or a `Loopback` one's, whose time is the
+// program's). A simulated child does what it does next at an instant of its own, on either. A timer
+// whose cancel was requested ends by it, now, so no later timer goes before it and moves the clock.
+static int64_t slot_due(const WeirSlot *s) {
+    int64_t due = slot_due_unready(s);
+    return due < 0 || dev_timer(s->pend.op) || !weir_rt_sim_enabled(&s->pend) ? due : -1;
 }
 
 // The interpreter's `ready_at`: a `once` op whose cancel was requested completes at once; any
@@ -8185,8 +8217,11 @@ static int64_t slot_due(const WeirSlot *s) {
 // and timers fall due in one order (decision 11797).
 static int slot_completes(const WeirSlot *s, int64_t wake) {
     if (s->once && s->cancel) return 1;
-    int64_t due = slot_due(s);
-    return due < 0 ? weir_rt_sim_enabled(&s->pend) : wake < 0 || due <= wake;
+    if (weir_rt_sim_enabled(&s->pend)) return !dev_timer(s->pend.op) || wake < 0 || s->woken || s->pend.y <= wake;
+    // Most waits that are looked at are not over and have no deadline.
+    if (!sim_children && pending_until(&s->pend) == INT64_MAX) return 0;
+    int64_t due = slot_due_unready(s);
+    return due >= 0 && (wake < 0 || due <= wake);
 }
 
 // A listed entry is the simulator's (every entry on the simulated backend, a `Loopback` one on
@@ -8239,6 +8274,7 @@ static void inflight_unlink(WeirSlotsRt *rt, int64_t prev, int64_t j) {
     else __atomic_store_n(&rt->inflight_head, s->next_free, __ATOMIC_RELAXED);
     if (rt->inflight_tail == j) rt->inflight_tail = prev;
     timed_last.table = 0;
+    if (timed_count.table == rt->id) timed_count.n -= slot_timed(s);
 }
 
 // Unlinks the `n`th (from 0, in submission order) listed `Loopback` entry that completes now
@@ -8338,7 +8374,7 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
     __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
     int64_t full;
     // The child it waits for does something before its deadline: that is now.
-    int64_t comes = weir_rt_sim_comes(&s->pend);
+    int64_t comes = sim_comes(&s->pend);
     if (comes != INT64_MAX && finish != FINISH_END && !(s->once && s->cancel) &&
         (__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) ||
          comes <= weir_dev_until(s->pend.op, s->pend.x, s->pend.y))) {
@@ -8717,12 +8753,16 @@ int64_t weir_rt_slot_bytes_at(WeirSlots *t, int64_t n) {
 }
 
 // `slot_timed[lb](self.s)`: how many `Loopback` waits in flight have a deadline, enabled or not
-// (R-Device clause 11).
+// (R-Device clause 11). A world asks at every step, so they are counted once and the count kept.
 int64_t weir_rt_slot_timed(WeirSlots *t) {
     WeirSlotsRt *rt = rt_of(t);
     rt_enter();
-    int64_t n = 0;
-    for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) n += slot_timed(slot_at(rt, j - 1));
+    if (timed_count.table != rt->id) {
+        timed_count.table = rt->id;
+        timed_count.n = 0;
+        for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) timed_count.n += slot_timed(slot_at(rt, j - 1));
+    }
+    int64_t n = timed_count.n;
     rt_leave();
     return n;
 }
