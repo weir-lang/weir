@@ -1,0 +1,331 @@
+//! Making the index and the work tree what a commit holds. All that could stand in the way is looked
+//! for before the first file is touched, and no file is written or removed through a link.
+use error::{Error, Files, Objects, at, if_there};
+use index::{Index, IndexEntry, Stat, is_harmless};
+use object::{Blob, Id, MODE_COMMIT, MODE_LINK, MODE_RUNS, hash};
+use show::{put_path};
+use std::buf::{Buf};
+use std::fs::{Create, Dir, Metadata, Permissions};
+use std::path::{Path};
+use std::set::{HashSet};
+use std::string::{String};
+use worktree::{Change, Repo, Side, between_trees, index_to_work, is_same, tree_to_index};
+
+/// From which tree to which, `None` for an empty one.
+pub struct Move: copy {
+    pub from: Option<Id>,
+    pub to: Option<Id>,
+    /// Whether changes that are in no commit are overwritten.
+    pub force: Bool,
+}
+
+// What a merge, a cherry-pick or a revert leaves in `.git` until it ends.
+const UNDER_WAY: [&[u8]; 3] = [b"MERGE_HEAD", b"CHERRY_PICK_HEAD", b"REVERT_HEAD"];
+
+/// Forgets the merge, cherry-pick or revert that is under way in `git`.
+pub fn clear(git: &Dir) -> Result<Unit, Error> with Files {
+    for name in &UNDER_WAY {
+        if_there(*name, git.remove(*name))?;
+    };
+    for name in &[b"MERGE_MSG", b"MERGE_MODE", b"MERGE_RR", b"AUTO_MERGE"] {
+        if_there(*name, git.remove(*name))?;
+    };
+    Ok(())
+}
+
+/// Makes the index, whose lock the caller has, and the work tree what `to` says. An error before a
+/// file was touched leaves everything as it was.
+pub fn move_files(repo: &Repo, to: Move) -> Result<Unit, Error> with Objects {
+    let index = Index::read(&repo.git)?;
+    if index.entries().iter().any(|e| e.is_skipped()) {
+        return Err(
+            Refused(String::from_str("the work tree is a sparse one, which this program has not")),
+        )
+    };
+    if !to.force {
+        for name in &UNDER_WAY {
+            if at(*name, repo.git.try_exists(*name))? {
+                return Err(Refused(String::from_fmt(f"a merge or the like is under way ({*name})")))
+            }
+        };
+        if let Some(e) = index.entries().iter().find(|e| e.stage != 0) {
+            return Err(Refused(String::from_fmt(f"{e.path} has a merge that did not end")))
+        }
+    };
+    let changes = changes(repo, &mut index, to)?;
+    refuse_harm(repo, &index, &changes, to.force)?;
+
+    // What goes, goes first: a file may be in the way of a directory.
+    let dirs = Dirs { real: Buf::new() };
+    for c in &changes {
+        if c.after.is_none() && index.get(&c.path).is_some() {
+            if dirs.find(repo, &c.path)? is There(_) { remove(repo, &c.path)? };
+            index.remove(&c.path)
+        }
+    };
+    // Those that went may have been links, with directories in their places now.
+    dirs.real.clear();
+    for c in &changes {
+        if let Some(side) = c.after { index.set(make(repo, &mut dirs, &c.path, side)?) }
+    };
+    index.write(&repo.git)
+}
+
+// The files to change, by their paths' order: `before` what the index has, or is to have.
+fn changes(repo: &Repo, index: &mut Index, to: Move) -> Result<Buf<Change>, Error> with Objects {
+    // With no index nothing was ever checked out: every file is made.
+    if !to.force && !index.entries().is_empty() {
+        return between_trees(&repo.store, to.from, to.to)
+    };
+    let changes = tree_to_index(&repo.store, to.to, index)?;
+    // From the index to the tree: the other way round than it was compared.
+    for c in &mut changes {
+        let before = c.before;
+        c.before = c.after;
+        c.after = before
+    };
+    if !to.force { return Ok(changes) };
+    let known: HashSet<Buf<u8>> = HashSet::new();
+    for c in &changes {
+        known.insert(c.path.clone());
+    };
+    // A file of a merge that did not end: it goes, unless the tree has it.
+    for e in index.entries() {
+        if e.stage != 0 && !known.contains(&e.path) {
+            known.insert(e.path.clone());
+            let before = Some(Side { mode: e.mode, id: e.id });
+            changes.push(Change { path: e.path.clone(), before, after: None })
+        }
+    };
+    // A file that is not as the index has it is made anew.
+    let refreshed = 0usize;
+    for w in &index_to_work(repo, index, &mut refreshed)? {
+        if w.before.is_none() || known.contains(&w.path) { continue };
+        changes.push(Change { path: w.path.clone(), before: w.after, after: w.before })
+    };
+    changes.sort_by(|a, b| a.path < b.path);
+    Ok(changes)
+}
+
+// Refuses `changes` that cannot be made: of a commit made to harm or one whose files are not here,
+// and, unless with `force`, where they would undo work that is in no commit, a file that is in the
+// index or the work tree neither as it was nor as it is to be.
+fn refuse_harm(
+    repo: &Repo,
+    index: &Index,
+    changes: &Buf<Change>,
+    force: Bool,
+) -> Result<Unit, Error> with Objects {
+    let goes: HashSet<&[u8]> = HashSet::new();
+    let comes: HashSet<&[u8]> = HashSet::new();
+    for c in changes {
+        let path = &c.path[..];
+        let side = c.after ?? {
+            goes.insert(path);
+            continue
+        };
+        if !is_harmless(path) {
+            return Err(
+                Refused(String::from_fmt(f"the commit has a file no work tree may have: {path}")),
+            )
+        };
+        if !comes.insert(path) {
+            return Err(Refused(String::from_fmt(f"the commit has {path} twice")))
+        };
+        if side.mode == MODE_COMMIT { continue };
+        if !repo.store.has(side.id)? { return Err(NoObject(side.id)) };
+        if side.mode == MODE_LINK && repo.store.read_as(side.id, Blob)?.starts_with(b"/") {
+            return Err(
+                Refused(
+                    String::from_fmt(
+                        f"the commit has {path}, a link to an absolute path, which this program cannot make",
+                    ),
+                ),
+            )
+        }
+    };
+    let lost: Buf<u8> = Buf::new();
+    let dirs = Dirs { real: Buf::new() };
+    for c in changes {
+        let path = &c.path[..];
+        let ups = || Path::new(path).ancestors().skip(1).map(|p| p.as_bytes());
+        // A file of the index stays above it or beneath it, or one comes above it.
+        let blocked = c.after.is_some()
+            && (ups().any(
+                |up| comes.contains(&up) || index.get(up).is_some() && !goes.contains(&up),
+            )
+                || index.beneath(path).iter().any(|e| {
+                    let there = &e.path[..];
+                    !goes.contains(&there)
+                }));
+        let staged = index.get(path);
+        let has = staged.map(|e| Side { mode: e.mode, id: e.id });
+        let known = force || is_same(has, c.before) || is_same(has, c.after);
+        let safe = !blocked
+            && known
+            && match dirs.find(repo, path)? {
+                Nothing => true,
+                // Nothing is there to lose, but what is in its place must go for it to come.
+                Below(up) => {
+                    let up = &path[..min_len(up, path)];
+                    force && c.after.is_none() || goes.contains(&up)
+                },
+                There(now) => match (staged, c.after) {
+                    _ if now.is_dir() => match c.after {
+                        None => true,
+                        // A submodule's directory: it is left as it is.
+                        Some(side) if side.mode == MODE_COMMIT => true,
+                        Some(_) => empties(repo, &goes, path)?,
+                    },
+                    _ if force => true,
+                    (Some(e), _) => e.mode != MODE_COMMIT && is_as_staged(repo, index, e, now)?,
+                    (None, _) => false,
+                },
+            };
+        if !safe {
+            lost.extend_from_slice(b"\n\t");
+            put_path(&mut lost, "", path)
+        }
+    };
+    if lost.is_empty() { return Ok(()) };
+    Err(
+        Refused(
+            if force {
+                String::from_fmt(f"other files are in the place of these:{&lost[..]}")
+            } else {
+                String::from_fmt(
+                    f"these files have changes that are in no commit and would be overwritten:{&lost[..]}",
+                )
+            },
+        ),
+    )
+}
+
+fn min_len(n: usize, path: &[u8]) -> usize ensures result <= path.len {
+    if n <= path.len() { n } else { path.len() }
+}
+
+fn is_as_staged(
+    repo: &Repo,
+    index: &Index,
+    e: &IndexEntry,
+    now: Metadata,
+) -> Result<Bool, Error> with Files {
+    if index.is_unchanged(e, now) { return Ok(true) };
+    let mode = e.mode_now(now, repo.runs) ?? return Ok(false);
+    Ok(mode == e.mode && hash(Blob, &repo.content(&e.path, mode)?) == e.id)
+}
+
+// Whether the directory `path` is gone once the files `goes` are: nothing else is in it.
+fn empties(repo: &Repo, goes: &HashSet<&[u8]>, path: &[u8]) -> Result<Bool, Error> with Objects {
+    let held = at(path, repo.work.open_dir(path).and_then(|d| d.read_dir()))?;
+    for e in &held {
+        let inner = Buf::from_slice(path);
+        inner.push(b'/');
+        inner.extend_from_slice(e.file_name());
+        let inner = &inner[..];
+        let gone = if e.file_type().is_dir() {
+            // An empty one is no file's directory, and nothing removes it.
+            has_files(repo, inner)? && empties(repo, goes, inner)?
+        } else {
+            goes.contains(&inner)
+        };
+        if !gone { return Ok(false) }
+    };
+    Ok(true)
+}
+
+fn has_files(repo: &Repo, path: &[u8]) -> Result<Bool, Error> with Files {
+    Ok(!at(path, repo.work.open_dir(path).and_then(|d| d.names()))?.is_empty())
+}
+
+// What stands at a path of the work tree.
+enum Found: copy {
+    There(Metadata),
+    // A file or a link is in the place of a directory above it: how long that one's path is.
+    Below(usize),
+    Nothing,
+}
+
+// Looks at the directories above a path one by one, since the system would follow a link there to
+// another directory, whose files are not the commit's.
+struct Dirs {
+    // The last directory known to be one, and those above it. The paths asked for come in order, so
+    // most are in it.
+    real: Buf<u8>,
+}
+
+impl Dirs {
+    fn find(&mut self, repo: &Repo, path: &[u8]) -> Result<Found, Error> with Files {
+        let up = match path.rsplit_once(b'/') {
+            Some((up, _)) => up,
+            None => b"",
+        };
+        if up != &self.real[..] {
+            for i in 0..up.len() {
+                if i + 1 < up.len() && up[i + 1] != b'/' { continue };
+                match if_there(path, repo.work.symlink_metadata(&up[..i + 1]))? {
+                    None => return Ok(Nothing),
+                    Some(m) if m.is_dir() => (),
+                    Some(_) => return Ok(Below(i + 1)),
+                }
+            };
+            self.real.clear();
+            self.real.extend_from_slice(up)
+        };
+        Ok(match if_there(path, repo.work.symlink_metadata(path))? {
+            Some(m) => There(m),
+            None => Nothing,
+        })
+    }
+}
+
+// Removes the file `path` of the work tree, and the directories that leaves empty.
+fn remove(repo: &Repo, path: &[u8]) -> Result<Unit, Error> with Files {
+    match repo.work.remove(path) {
+        // A submodule's directory with something in it stays.
+        Ok(()) | Err(NotFound | DirectoryNotEmpty) => (),
+        Err(why) => return Err(File(Buf::from_slice(path), why)),
+    };
+    let up = Path::new(path).parent();
+    while let Some(dir) = up && !dir.is_empty() {
+        if repo.work.remove(dir.as_bytes()).is_err() { break };
+        up = dir.parent()
+    };
+    Ok(())
+}
+
+// Makes the file `path` of the work tree what `side` says, and answers it for the index.
+fn make(repo: &Repo, dirs: &mut Dirs, path: &[u8], side: Side) -> Result<IndexEntry, Error> with
+    Objects,
+{
+    let old = dirs.find(repo, path)?;
+    if old is Below(_) { return Err(File(Buf::from_slice(path), NotADirectory)) };
+    if let Some(dir) = Path::new(path).parent() && old is Nothing {
+        at(path, repo.work.create_dir_all(dir.as_bytes()))?
+    };
+    let owned = Buf::from_slice(path);
+    // A new file, not the old one written over: that one may be a link, or running.
+    if let There(m) = old && !(m.is_dir() && side.mode == MODE_COMMIT) {
+        if_there(path, repo.work.remove(path))?;
+    };
+    if side.mode == MODE_COMMIT {
+        // A submodule's place is an empty directory until it is fetched.
+        at(path, repo.work.create_dir_all(path))?;
+        return Ok(IndexEntry::new(owned, side.mode, side.id, Stat::NONE))
+    };
+    let data = repo.store.read_as(side.id, Blob)?;
+    if side.mode == MODE_LINK {
+        at(path, repo.work.symlink(&data, path))?
+    } else {
+        // Less what the user's umask takes away.
+        let permissions = Permissions::from_mode(
+            if side.mode == MODE_RUNS { 0o777 } else { 0o666 },
+        );
+        let w = at(path, repo.work.create_with(path, Create { permissions, existing: Refuse }))?;
+        let written = w.write_all(&data);
+        at(path, written.and(w.close()))?
+    };
+    let now = at(path, repo.work.symlink_metadata(path))?;
+    Ok(IndexEntry::new(owned, side.mode, side.id, Stat::of(now)))
+}

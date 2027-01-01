@@ -16,6 +16,8 @@ fn rt_dev_backends() {
     let bin = dir.join("rt_dev_test");
     let st = Command::new(weir::native::clang())
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-pthread"])
+        // A look-up ends in 0.4 s: the harness has a resolver of its own, which hangs.
+        .arg("-DWEIR_DEV_LOOK_NS=INT64_C(400000000)")
         .arg(root.join("src/native/rt_dev.c"))
         .arg(root.join("tests/rt_dev/test.c"))
         .arg("-o")

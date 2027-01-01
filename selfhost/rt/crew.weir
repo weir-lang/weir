@@ -1,0 +1,77 @@
+// The workers of an executor, started as there is work. A `par` whose branches are all one loop over what
+// is ready in one table (`ast::Block::is_worker`) runs the first, and another once a thread that works
+// there would else leave something waiting: `hire`. A worker that never starts is one that began as the
+// table went quiet, and found nothing.
+//
+// What waits needs a thread that sleeps, or one that is coming, or no more workers. A push that finds no
+// sleeper queues first and then hires (`shard::ready_on`), which reads `coming` under the runtime's lock;
+// a thread that came counts itself out under that lock and then owes a look at every shard, as one
+// chosen for `ANY` does (`shard::Duty`), whose last step is to hire again. So where a push hires nobody
+// as one is coming, that one sees what it pushed. A timer whose owner goes on with a task hires too
+// (`due::tell`).
+use rt::flags::{refused};
+use rt::flight::{wake_all};
+use rt::futex::{Futex};
+use rt::host::{Host};
+use rt::shard::{any};
+use rt::slots::{Crew, Shard, Table, mine, shared};
+use rt::sys::{At};
+use rt::threads::{begin};
+use rt::wait::{enter, leave};
+
+// This thread leaves `n` continuations of `t` that no sleeper was told of: starts a worker, unless so
+// many are coming.
+#[inline]
+pub fn hire(t: At<Table>, n: i64) with Futex, Host {
+    if t.get().crew.load(SeqCst) != 0 { hire_one(t, n) }
+}
+
+#[inline(never)]
+fn hire_one(t: At<Table>, n: i64) with Futex, Host {
+    enter();
+    let at: At<Crew> = At(t.get().crew.load(Relaxed));
+    if at.is_none() || n <= at.get().coming {
+        leave();
+        return
+    };
+    let c = at.get();
+    let i = c.next;
+    c.next +%= 1;
+    c.coming +%= 1;
+    shared().live +%= 1;
+    if c.next == c.width { t.get().crew.store(0, SeqCst) };
+    leave();
+    let thread = begin(at, i);
+    enter();
+    let asked: i64 = c.width.wrap::<i64>() -% 1;
+    let first = false;
+    c.ended +%= 1;
+    if thread < 0 {
+        // A limit that refused it refuses the next: those there are do the work.
+        t.get().crew.store(0, SeqCst);
+        c.coming -%= 1;
+        c.ended +%= 1;
+        shared().live -%= 1;
+        first = refused().fetch_add(1, Relaxed) == 0
+    };
+    if c.over { wake_all() };
+    // The crew may be gone from here on.
+    leave();
+    if first { tell_refused((0 -% thread).wrap(), i.wrap::<i64>() -% 1, asked) }
+}
+
+// The first `slot_next` of a thread of crew `mine().crew`, on `t`, whose shard `s` is.
+#[inline(never)]
+pub fn arrive(t: At<Table>, s: &mut Shard) with Futex {
+    let at = replace(&mut mine().crew, At(0));
+    enter();
+    let c = at.get();
+    if c.table.is_none() {
+        c.table = t;
+        if c.next < c.width { t.get().crew.store(at.0, SeqCst) }
+    } else {
+        c.coming -%= 1
+    };
+    leave();
+    any().keep(s)
+}

@@ -1,0 +1,359 @@
+// SQL's values: how they compare and print, and the two forms they are kept in as bytes, the
+// record a table's row is and the key an index, a sort and a group order by.
+use std::buf::{Buf};
+use std::cmp::{Order};
+use std::string::{Display, Fmt, String, fit, put_utf8_lossy};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, put_bytes, put_f64_le, put_u16_be, put_u64_be, put_u8, put_zigzag};
+
+// A value: a column's text is borrowed from its row, a computed one is owned.
+pub enum Value {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(&[u8]),
+    Made(Buf<u8>),
+}
+
+impl Value {
+    pub fn is_null(&self) -> Bool {
+        self is Null
+    }
+
+    pub fn text(&self) -> Option<&[u8]> {
+        match self {
+            Text(b) => Some(*b),
+            Made(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+// How SQL's `<` and `=` see two values: `None` where either is `NULL`. Numbers go before text.
+pub fn compare(a: &Value, b: &Value) -> Option<Order> {
+    let by_place = |x: &Value| if x is Integer(_) | Real(_) { 1 } else { 2 };
+    Some(match (a, b) {
+        (Null, _) | (_, Null) => return None,
+        (Integer(x), Integer(y)) => x.cmp(y),
+        (Integer(_) | Real(_), Integer(_) | Real(_)) => {
+            let (x, dx) = place(a);
+            let (y, dy) = place(b);
+            if x < y { Less } else if y < x { Greater } else { dx.cmp(&dy) }
+        },
+        _ => match (a.text(), b.text()) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => by_place(a).cmp(&by_place(b)),
+        },
+    })
+}
+
+// Where a number stands among all integers and reals: the nearest real, then how far the integer
+// is from it. An `i64` past 2^53 has no real of its own, and two of them may share one.
+fn place(v: &Value) -> (f64, i64) {
+    match v {
+        Integer(i) => {
+            let near: f64 = i.nearest::<f64>();
+            // The last integers round up to 2^63, which is no `i64`: they stand below it.
+            if near >= 9223372036854775808.0 {
+                (near, *i -% i64::MAX -% 1)
+            } else {
+                (near, *i -% near.sat::<i64>())
+            }
+        },
+        // -0.0 + 0.0 is 0.0: one zero, one place.
+        Real(x) => (*x + 0.0, 0),
+        _ => (0.0, 0),
+    }
+}
+
+impl Display for Value {
+    // As `sqlite3` prints it: nothing for `NULL`.
+    fn fmt(&self) with Fmt {
+        match self {
+            Null => (),
+            Integer(i) => i.fmt(),
+            Real(x) => put_real(*x),
+            Text(b) => put_utf8_lossy(*b),
+            Made(b) => put_utf8_lossy(b),
+        }
+    }
+}
+
+// The shortest digits that read back as `x`, always with a point. `sqlite3` prints up to 17 where
+// 16 would do, and the last of them is not always right.
+fn put_real(x: f64) with Fmt {
+    if x.abs() == f64::INFINITY { return if x < 0.0 { "-Inf".fmt() } else { "Inf".fmt() } };
+    if x < 0.0 { "-".fmt() };
+    let digits = [b'0'; 24];
+    let (n, e) = scientific(f"{x.abs():e}", &mut digits);
+    // Where the point goes among the digits, `None` for `1.5e+20`.
+    let point = if -5 < e < 17 { Some(e) } else { None };
+    let first = point ?? 0;
+    if first < 0 {
+        "0.".fmt();
+        for _ in first + 1..0 { "0".fmt() }
+    };
+    for i in 0..Int::max(n, first +| 2) {
+        put_utf8_lossy(&[digits.get(i.wrap::<usize>()).copied() ?? b'0']);
+        if i == first { ".".fmt() }
+    };
+    if point is None { f"e{if e < 0 { '-' } else { '+' }}{e.unsigned_abs():02}".fmt() }
+}
+
+// The digits of `text`, a number such as `1.5e300`, without the zeros that end them, into
+// `digits`: how many, and the exponent.
+fn scientific<T: Display>(text: &T, digits: &mut [u8; 24]) -> (Int, Int) {
+    let buf = [0u8; 32];
+    let written = fit(text, &mut buf);
+    let all = buf.as_slice().get_range(0, written) ?? b"0e0";
+    let (mantissa, exponent) = all.split_once(b'e') ?? (all, b"0");
+    let (n, last) = (0, 0);
+    *digits = [b'0'; 24];
+    for &c in mantissa {
+        if c == b'.' { continue };
+        digits.set(n.wrap::<usize>(), c);
+        n +%= 1;
+        if c != b'0' { last = n }
+    };
+    (last, exponent.parse_int().ok() ?? 0)
+}
+
+// A number's tag in a key puts it after `NULL` and before text.
+const NULL_KEY: u8 = 5;
+const NUMBER_KEY: u8 = 16;
+const TEXT_KEY: u8 = 32;
+
+// Appends `v` so that the keys of two lists of values compare, byte by byte, as the lists do: a
+// `NULL` first, numbers by value whatever their type, then text; the other way round where `down`.
+pub fn put_key(out: &mut Buf<u8>, v: &Value, down: Bool) with Alloc {
+    let start = out.len();
+    match v {
+        Null => out.push(NULL_KEY),
+        Integer(_) | Real(_) => {
+            let (near, off) = place(v);
+            out.push(NUMBER_KEY);
+            let bits = near.to_bits();
+            // The bits of a positive real grow with it, a negative one's shrink.
+            put_u64_be(out, if bits >> 63 == 0 { bits | 1 << 63 } else { !bits });
+            put_u16_be(out, (off +% 0x8000).wrap::<u16>())
+        },
+        Text(b) => put_text_key(out, *b),
+        Made(b) => put_text_key(out, b),
+    };
+    if down {
+        let end = out.len();
+        if let Some(key) = out.as_mut_slice().get_range_mut(start, end) {
+            for b in key { *b = !*b }
+        }
+    }
+}
+
+// A zero byte ends the text, so one within it is followed by 255: `a` goes before `a\0`.
+fn put_text_key(out: &mut Buf<u8>, b: &[u8]) with Alloc {
+    out.push(TEXT_KEY);
+    let rest = b;
+    while let Some((before, after)) = rest.split_once(0) {
+        out.extend_from_slice(before);
+        out.extend_from_slice(&[0, 255]);
+        rest = after
+    };
+    out.extend_from_slice(rest);
+    out.extend_from_slice(&[0, 0])
+}
+
+// The tags of a record's columns.
+const NULL_COLUMN: u8 = 0;
+const REAL_COLUMN: u8 = 1;
+const TEXT_COLUMN: u8 = 2;
+const INTEGER_COLUMN: u8 = 3;
+
+// Appends `v` as a column of a record, which `Row::load` reads back.
+pub fn put_column(out: &mut Buf<u8>, v: &Value) with Alloc {
+    match v {
+        Null => put_u8(out, NULL_COLUMN),
+        Integer(i) => {
+            put_u8(out, INTEGER_COLUMN);
+            put_zigzag(out, *i)
+        },
+        Real(x) => {
+            put_u8(out, REAL_COLUMN);
+            put_f64_le(out, *x)
+        },
+        Text(b) => {
+            put_u8(out, TEXT_COLUMN);
+            put_bytes(out, *b)
+        },
+        Made(b) => {
+            put_u8(out, TEXT_COLUMN);
+            put_bytes(out, b)
+        },
+    }
+}
+
+enum Cell: copy {
+    Empty,
+    Whole(i64),
+    Float(f64),
+    Span(usize, usize),
+}
+
+// A record read: its columns' values and its texts, in storage one record after another reuses.
+pub struct Row {
+    cells: Buf<Cell>,
+    texts: Buf<u8>,
+}
+
+impl Row {
+    pub fn new() -> Row with Alloc {
+        Row { cells: Buf::new(), texts: Buf::new() }
+    }
+
+    pub fn clear(&mut self) with Alloc {
+        self.cells.clear();
+        self.texts.clear()
+    }
+
+    // Column `i`; `NULL` past the last.
+    pub fn at(&self, i: usize) -> Value {
+        match self.cells.as_slice().get(i) {
+            None | Some(Empty) => Null,
+            Some(Whole(n)) => Integer(*n),
+            Some(Float(x)) => Real(*x),
+            Some(Span(lo, hi)) => Text(self.texts.as_slice().get_range(*lo, *hi) ?? b""),
+        }
+    }
+
+    pub fn push(&mut self, v: &Value) with Alloc {
+        let cell = match v {
+            Null => Empty,
+            Integer(i) => Whole(*i),
+            Real(x) => Float(*x),
+            Text(b) => self.span(*b),
+            Made(b) => self.span(b),
+        };
+        self.cells.push(cell)
+    }
+
+    fn span(&mut self, b: &[u8]) -> Cell with Alloc {
+        let lo = self.texts.len();
+        self.texts.extend_from_slice(b);
+        Span(lo, self.texts.len())
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn is_null(&self, i: usize) -> Bool {
+        self.cells.as_slice().get(i).copied() is None | Some(Empty)
+    }
+
+    // Replaces column `i` by an integer, whether it was read or not.
+    pub fn set_integer(&mut self, i: usize, n: i64) with Alloc {
+        while self.cells.len() <= i { self.cells.push(Empty) };
+        if let Some(c) = self.cells.as_mut_slice().get_mut(i) { *c = Whole(n) }
+    }
+
+    // Reads the first `n` columns of `record`, or answers `false` where it does not hold them.
+    pub fn load(&mut self, record: &[u8], n: usize) -> Bool with Alloc {
+        self.clear();
+        let c = Cursor::new(record);
+        for _ in 0..n {
+            let cell = match c.get_u8() ?? return false {
+                NULL_COLUMN => Empty,
+                INTEGER_COLUMN => Whole(c.get_zigzag().ok() ?? return false),
+                REAL_COLUMN => Float(c.get_f64_le() ?? return false),
+                TEXT_COLUMN => self.span(c.get_bytes().ok() ?? return false),
+                _ => return false,
+            };
+            self.cells.push(cell)
+        }
+        true
+    }
+}
+
+#[test]
+fn reals_print_as_sqlite_prints_them() with Alloc, Panic {
+    let cases: [(f64, Str); 14] = [
+        (0.0, "0.0"),
+        (1.0, "1.0"),
+        (-2.5, "-2.5"),
+        (0.0001, "0.0001"),
+        (0.00012345, "0.00012345"),
+        (0.00001, "1.0e-05"),
+        (10.0 / 3.0, "3.3333333333333335"),
+        (0.1 + 0.2, "0.30000000000000004"),
+        (100.0, "100.0"),
+        (123456.7890123456, "123456.7890123456"),
+        (1e16, "10000000000000000.0"),
+        (1e17, "1.0e+17"),
+        (-1.5e300, "-1.5e+300"),
+        (1.0 / 0.0, "Inf"),
+    ];
+    for (x, want) in &cases {
+        assert_eq(String::from_fmt(f"{Real(*x)}").as_bytes(), want.as_bytes())
+    }
+}
+
+// Keys and `compare` are two forms of one order: each value of the list against each other.
+#[test]
+fn keys_order_as_values_do() with Alloc, Panic {
+    let rising: [Value; 16] = [
+        Null,
+        Real(-1e300),
+        Integer(i64::MIN),
+        Integer(-3),
+        Real(-2.5),
+        Integer(0),
+        Real(0.5),
+        Integer(1),
+        // 2^53 + 1 has no real of its own: it stands after the real it rounds to.
+        Real(9007199254740992.0),
+        Integer(9007199254740993),
+        Integer(i64::MAX),
+        Real(9223372036854775808.0),
+        Text(b""),
+        Text(b"a"),
+        Text(b"a\0"),
+        Text(b"a\0b"),
+    ];
+    for a in &rising, i in 0.. {
+        for b in &rising, j in 0.. {
+            let want = i.cmp(&j);
+            if i != 0 && j != 0 { assert_eq(compare(a, b), Some(want)) };
+            assert_eq(key_order(a, b, false), want);
+            assert_eq(key_order(a, b, true), want.reverse())
+        }
+    };
+    assert_eq(compare(&Null, &Null), None);
+    assert_eq(key_order(&Real(-0.0), &Integer(0), false), Equal);
+    assert_eq(key_order(&Real(7.0), &Integer(7), false), Equal)
+}
+
+fn key_order(a: &Value, b: &Value, down: Bool) -> Order with Alloc {
+    let (x, y): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    put_key(&mut x, a, down);
+    put_key(&mut y, b, down);
+    // What follows a column in a key must not change which comes first.
+    x.push(255);
+    y.push(0);
+    if x.as_slice().strip_suffix(b"\xff") == y.as_slice().strip_suffix(b"\0") { return Equal };
+    x.as_slice().cmp(&y.as_slice())
+}
+
+#[test]
+fn a_record_reads_back() with Alloc, Panic {
+    let record: Buf<u8> = Buf::new();
+    let columns: [Value; 5] = [Integer(-70000), Null, Text(b"caf\xc3\xa9"), Real(0.1), Text(b"")];
+    for v in &columns { put_column(&mut record, v) };
+    let row = Row::new();
+    assert(row.load(&record, 5), "five columns");
+    for v in &columns, i in 0.. {
+        assert_eq(String::from_fmt(f"{row.at(i)}"), String::from_fmt(v))
+    };
+    let no_sixth = row.at(5) is Null;
+    assert(no_sixth, "`NULL` past the last");
+    assert(row.load(&record, 2), "a prefix");
+    // Cut anywhere, it is refused, never read past its end.
+    for n in 0..record.len() { assert(!row.load(&record[..n], 5), "a cut record") }
+}

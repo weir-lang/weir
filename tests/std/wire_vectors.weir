@@ -1,0 +1,83 @@
+// `std::wire`'s varints on the bytes others publish: protobuf's encoding guide and its
+// conformance values, the DWARF 5 standard's figures C.1 and C.2 (table of LEB128 examples), and
+// WebAssembly's. Each is written so, read back, and refused when a byte longer.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, put_sleb128, put_varint, put_zigzag, varint_len};
+
+#[test]
+fn unsigned() with Alloc, Panic {
+    for (v, b) in [
+        (1u64, &b"\x01"[..]),
+        (150, b"\x96\x01"),
+        (127, b"\x7f"),
+        (128, b"\x80\x01"),
+        (129, b"\x81\x01"),
+        (12857, b"\xb9\x64"),
+        (86942, b"\x9e\xa7\x05"),
+        (624485, b"\xe5\x8e\x26"),
+        (4294967295, b"\xff\xff\xff\xff\x0f"),
+        // A negative `int32` of protobuf, sign-extended.
+        (18446744073709551614, b"\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01"),
+        (u64::MAX, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"),
+    ] {
+        let out: Buf<u8> = Buf::new();
+        put_varint(&mut out, v);
+        assert_eq(&out[..], b);
+        assert_eq(varint_len(v), b.len());
+        let c = Cursor::new(b);
+        assert_eq(c.get_varint(), Ok(v));
+        assert(c.is_empty(), "all of it");
+        // The same value a byte longer is another spelling of it.
+        let last = out.len() - 1;
+        out[last] |= 0x80;
+        out.push(0);
+        assert(Cursor::new(&out[..]).get_varint().is_err(), "a second spelling")
+    }
+}
+
+#[test]
+fn zigzag() with Alloc, Panic {
+    for (v, b) in [
+        (0i64, &b"\x00"[..]),
+        (-1, b"\x01"),
+        (1, b"\x02"),
+        (-2, b"\x03"),
+        (2147483647, b"\xfe\xff\xff\xff\x0f"),
+        (-2147483648, b"\xff\xff\xff\xff\x0f"),
+        (i64::MAX, b"\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01"),
+        (i64::MIN, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"),
+    ] {
+        let out: Buf<u8> = Buf::new();
+        put_zigzag(&mut out, v);
+        assert_eq(&out[..], b);
+        assert_eq(Cursor::new(b).get_zigzag(), Ok(v))
+    }
+}
+
+#[test]
+fn signed() with Alloc, Panic {
+    for (v, b) in [
+        (2i64, &b"\x02"[..]),
+        (-2, b"\x7e"),
+        (127, b"\xff\x00"),
+        (-127, b"\x81\x7f"),
+        (128, b"\x80\x01"),
+        (-128, b"\x80\x7f"),
+        (129, b"\x81\x01"),
+        (-129, b"\xff\x7e"),
+        (-123456, b"\xc0\xbb\x78"),
+        (i64::MAX, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00"),
+        (i64::MIN, b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7f"),
+    ] {
+        let out: Buf<u8> = Buf::new();
+        put_sleb128(&mut out, v);
+        assert_eq(&out[..], b);
+        assert_eq(Cursor::new(b).get_sleb128(), Ok(v))
+    }
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

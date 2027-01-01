@@ -25,6 +25,8 @@ fn finds[sy: Sys](path: &Fd, d: &Fd) -> Unit {
         Ok(p) => {
             let b: Array[4] u8 = array_repeat(0u8, 4);
             check(match sys_run[sy](op_read_at(&p, array_view_mut(&mut b), 0usize)) { Ok(n) => 0, Err(e) => e }, 9, "read");
+            check(match sys_run[sy](op_get_option(&p, 1)) { Ok(v) => 0, Err(e) => e }, 9, "an option");
+            check(match sys_run[sy](op_send_to(&p, b"x", b"\x04\x00\x01\x00\x7f\x00\x00\x01", 9223372036854775807)) { Ok(n) => 0, Err(e) => e }, 9, "a datagram");
             check(made[sy](sys_run[sy](op_spawn(&p, d, b"\x00\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00p\x00"))), 0, "run");
             sys_run[sy](op_close(p));
             ()

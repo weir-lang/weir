@@ -5,6 +5,7 @@
 use std::task::{Tasks};
 use std::sync::{Channel};
 use std::sim::{world, Draws};
+use std::test::{assert_eq};
 
 // Receives until `None`: the values, as decimal digits in order.
 fn drain(c: &Channel<Int>) -> Int with Tasks, Lock, Alloc {
@@ -18,10 +19,10 @@ fn drain(c: &Channel<Int>) -> Int with Tasks, Lock, Alloc {
     got
 }
 
-fn main() -> Int with Alloc, Lock, Panic {
+fn closes(seed: Int) -> Int with Alloc, Lock, Panic {
     // Buffered values outlive the close; a late send is refused.
     let a: Channel<Int> = Channel::new(3);
-    let r = world(0, Draws::Seed(1), || {
+    let r = world(0, Draws::Seed(seed), || {
         let _ = a.send(1);
         let _ = a.send(2);
         a.close();
@@ -40,38 +41,38 @@ fn main() -> Int with Alloc, Lock, Panic {
     // Parked on empty: the receivers wait until the close, then end.
     let b: Channel<Int> = Channel::new(1);
     let ended = atomic(0);
-    world(0, Draws::Seed(1), || {
+    world(0, Draws::Seed(seed), || {
         spawn(|| {
             let got = drain(&b);
-            event("receiver ended");
             let _ = ended.fetch_add(got +% 1, SeqCst);
         });
         spawn(|| {
             let got = drain(&b);
-            event("receiver ended");
             let _ = ended.fetch_add(got +% 1, SeqCst);
         });
         yield_now();
-        event("closing");
         b.close()
     });
     // Parked on full: the second send waits until the close, then gets its value back.
     let c: Channel<Int> = Channel::new(1);
     let refused = atomic(0);
-    world(0, Draws::Seed(1), || {
+    world(0, Draws::Seed(seed), || {
         spawn(|| {
             let _ = c.send(5);
             if let Err(v) = c.send(6) {
-                event("send refused");
                 let _ = refused.store(v, SeqCst);
             }
         });
         yield_now();
-        event("closing");
         c.close()
     });
     r *% 100 +% ended.load(SeqCst) *% 10 +% refused.load(SeqCst)
 }
 
-//> outcome: value 123026
-//> trace: closing, receiver ended, receiver ended, closing, send refused
+// Under eight orders of the tasks: one alone may close before anyone waits.
+fn main() with Alloc, Lock, Panic {
+    for seed in 0..8 { assert_eq(closes(seed), 123026) }
+}
+
+//> outcome: value ()
+//> trace:

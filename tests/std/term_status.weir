@@ -1,0 +1,216 @@
+// `std::term::StatusLine` as a terminal shows it: a small one below obeys what is written, with the
+// last column's habits of xterm (a character there leaves the cursor on it, and erasing to the end of
+// the line then takes it away).
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{BufWrite, FailingWrite, Write, write_all};
+use std::string::{String, println};
+use std::term::{Color, StatusLine, Style};
+use std::test::{assert, assert_eq};
+
+// The rows of a window of `columns` columns once `text` was written to it, each ended by `|`, and the
+// end of the last as `^`. A character of three bytes is a `~`, a sequence it does not know a `?`.
+fn screen(text: &[u8], columns: usize) -> Buf<u8> with Alloc, Panic {
+    let rows: Buf<u8> = Buf::new();
+    let row: Buf<u8> = Buf::new();
+    // `full` is whether the next character goes to the next row.
+    let (at, full, wraps) = (0usize, false, true);
+    let rest = text;
+    loop {
+        rest = match rest {
+            [] => break,
+            [b'\r', r @ ..] => {
+                at = 0;
+                full = false;
+                r
+            },
+            [b'\n', r @ ..] => {
+                rows.extend_from_slice(&row);
+                rows.push(b'|');
+                row.clear();
+                at = 0;
+                full = false;
+                r
+            },
+            [0x1b, b'[', b'K', r @ ..] => {
+                row.truncate(at);
+                r
+            },
+            [0x1b, b'[', b'?', b'7', c, r @ ..] => {
+                wraps = *c == b'h';
+                full = false;
+                r
+            },
+            [c, r @ ..] => {
+                let c = if *c == 0xe2 { b'~' } else if *c < b' ' { b'?' } else { *c };
+                if c == b'~' { r = &r[2..] };
+                if full {
+                    rows.extend_from_slice(&row);
+                    rows.push(b'|');
+                    row.clear();
+                    at = 0;
+                    full = false
+                };
+                row.resize(if row.len() < at { at } else { row.len() }, b' ');
+                if at < row.len() { row[at] = c } else { row.push(c) };
+                if at + 1 < columns { at += 1 } else { full = wraps };
+                r
+            },
+        }
+    };
+    rows.extend_from_slice(&row);
+    rows.push(b'^');
+    rows
+}
+
+// What a terminal of `window` columns shows after `f`, told that it has `columns`.
+fn seen(
+    columns: usize,
+    window: usize,
+    f: fn(&mut StatusLine) -> Result<Unit, ErrorKind> with Alloc, Write any,
+) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let line = StatusLine::new(Some(columns));
+    let r = with BufWrite(&mut out) { f(&mut line) };
+    assert_eq(r, Ok(()));
+    screen(&out, window)
+}
+
+fn build(line: &mut StatusLine) -> Result<Unit, ErrorKind> with Alloc, Write any {
+    line.set("[1/3] cc main.c")?;
+    line.set("[2/3] cc b.c")?;
+    line.clear()?;
+    write_all(b"b.c: a warning\n")?;
+    line.set("[3/3] link")
+}
+
+#[test]
+fn a_line_is_written_over() with Alloc, Panic {
+    assert_eq(&seen(80, 80, |l| build(l))[..], b"b.c: a warning|[3/3] link^");
+    assert_eq(
+        &seen(80, 80, |l| {
+            build(l)?;
+            l.keep()?;
+            write_all(b"done")
+        })[..],
+        b"b.c: a warning|[3/3] link|done^",
+    );
+    assert_eq(
+        &seen(80, 80, |l| {
+            build(l)?;
+            l.clear()?;
+            // There is nothing left to take away or to keep.
+            l.clear()?;
+            l.keep()
+        })[..],
+        b"b.c: a warning|^",
+    )
+}
+
+// It is one row at every width, and at every width that the window has when it is told another.
+#[test]
+fn a_line_is_one_row() with Alloc, Panic {
+    let red = Style::new().fg(Red);
+    for &columns in &[1usize, 2, 9] {
+        for &window in &[1usize, 2, 8] {
+            let got = seen(columns, window, |l| {
+                l.set(f"{red.paint("abcdefgh")}")?;
+                l.set("a\nb\x1b[2Jc")?;
+                l.set("ab")?;
+                l.set("abcdefgh")
+            });
+            assert(got.find_byte(b'|') is None, "one row");
+            assert(got.len() <= window + 1, "no wider than the window")
+        }
+    };
+    assert_eq(&seen(80, 8, |l| l.set("abcdefgh"))[..], b"abcdefg^")
+}
+
+// With no terminal nothing is written, so nothing can fail; with one the error is answered.
+#[test]
+fn a_write_that_fails_is_told() with Alloc, Panic {
+    with FailingWrite(BrokenPipe);
+    let none = StatusLine::new(None);
+    assert_eq((none.set("a"), none.clear(), none.keep()), (Ok(()), Ok(()), Ok(())));
+    let line = StatusLine::new(Some(80));
+    assert_eq(line.clear(), Ok(()));
+    assert_eq(line.set("a"), Err(BrokenPipe));
+    assert_eq(line.keep(), Err(BrokenPipe));
+    // It is no longer there.
+    assert_eq(line.clear(), Ok(()))
+}
+
+// Takes `left` bytes, then fails once.
+handler Short(out: &mut Buf<u8>, mut left: Option<usize>) for Write with Alloc {
+    fn write(b) {
+        let Some(n) = self.left else {
+            self.out.extend_from_slice(b);
+            return Ok(b.len())
+        };
+        if n == 0 || b.len() < n {
+            self.left = None;
+            return Err(StorageFull)
+        };
+        self.out.extend_from_slice(b.get_range(0, n) ?? b"");
+        self.left = Some(0);
+        Ok(n)
+    }
+    fn flush() {
+        Ok(())
+    }
+}
+
+// A write that stops partway leaves the terminal going on in a second line, as it was before.
+#[test]
+fn a_write_cut_short_leaves_the_terminal_whole() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let line = StatusLine::new(Some(80));
+    with Short(&mut out, Some(12)) { assert_eq(line.set("0123456789"), Err(StorageFull)) };
+    assert_eq(&out[..], b"\r\x1b[?7l012345\x1b[?7h")
+}
+
+handler Writes(mut n: &mut usize, mut longest: &mut usize) for Write {
+    fn write(b) {
+        *self.n +%= 1;
+        if *self.longest < b.len() { *self.longest = b.len() };
+        Ok(b.len())
+    }
+    fn flush() {
+        Ok(())
+    }
+}
+
+// One write whatever the text, so that no other thread's lands inside it, and no longer than its
+// columns make it.
+#[test]
+fn a_line_is_one_write() with Alloc, Panic {
+    let (writes, longest) = (0usize, 0usize);
+    let long: Buf<u8> = Buf::new();
+    long.resize(1100, b'a');
+    let line = StatusLine::new(Some(1050));
+    with Writes(&mut writes, &mut longest) { assert_eq(line.set(&long), Ok(())) };
+    assert_eq((writes, longest), (1, 6 + 1048 + 3 + 8));
+    let pile = String::from_str("e");
+    for _ in 0..200 { pile.push('\u{301}') };
+    (writes, longest) = (0, 0);
+    with Writes(&mut writes, &mut longest) { assert_eq(line.set(&pile), Ok(())) };
+    assert_eq((writes, longest), (1, 6 + 3 + 8))
+}
+
+// A text of more than is formatted at once is cut in its middle too.
+#[test]
+fn a_long_text_keeps_its_end() with Alloc, Panic {
+    let long: Buf<u8> = Buf::new();
+    long.extend_from_str("ld ");
+    long.resize(1100, b'x');
+    long.extend_from_str(" -o app");
+    assert_eq(&seen(22, 80, |l| l.set(&long))[..], b"ld xxxxxxx~xxx -o app^")
+}
+
+fn main() with Alloc, Panic, Stdout {
+    println(&seen(80, 80, |l| build(l)))
+}
+
+//> b.c: a warning|[3/3] link^
+//> outcome: value ()
+//> trace:

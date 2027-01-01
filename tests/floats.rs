@@ -189,8 +189,9 @@ impl Ord for Big {
 // ---------------------------------------------------------------------------------------------
 // The tables.
 
-/// The top 128 bits of `5^q`, `q` in `-342..=308`, as Rust's `src/etc/dec2flt_table.py` makes
-/// them: a negative power's reciprocal rounded up by one unit, a positive power truncated.
+/// The top 128 bits of `5^q`, `q` in `-342..=324`, as Rust's `src/etc/dec2flt_table.py` makes
+/// them: a negative power's reciprocal rounded up by one unit, a positive power truncated. Past
+/// 308, where reading stops, they are for writing the subnormals.
 fn pow5_128(q: i32) -> u128 {
     if q < 0 {
         // `5^|q|` is never a power of two, so `2^z >= 5^|q|` first at its bit length.
@@ -218,7 +219,7 @@ fn pow5_128(q: i32) -> u128 {
 
 fn pow5_table() -> Vec<u8> {
     let mut out = Vec::new();
-    for q in -342..=308 {
+    for q in -342..=324 {
         let v = pow5_128(q);
         out.extend_from_slice(&((v >> 64) as u64).to_le_bytes());
         out.extend_from_slice(&(v as u64).to_le_bytes());
@@ -283,7 +284,7 @@ fn module(src: &str) -> String {
     out.push('\n');
     table(
         &mut out,
-        "The top 128 bits of `5^q` for `q` in `-342..=308`, 16 bytes each: high word, low word.",
+        "The top 128 bits of `5^q` for `q` in `-342..=324`, 16 bytes each: high word, low word.",
         "pow5_table",
         &pow5_table(),
     );

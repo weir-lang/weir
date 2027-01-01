@@ -1,0 +1,389 @@
+// Properties of functions from values to values (`std::prop`): what a parser reads back, a sort, a
+// codec on hostile bytes, a calendar, a merge, a diff. Each function under test has a mistake
+// behind `wrong`, and a test that a `check` finds it and how small it makes the case.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::prop::{Arbitrary, DeriveArbitrary, Failure, any, any_in, check, check_n, find};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_some};
+
+// ---- parser and printer ----
+
+enum Expr {
+    Num(u8),
+    Neg(Box<Expr>),
+    Add(Box<Expr>, Box<Expr>),
+    Mul(Box<Expr>, Box<Expr>),
+}
+
+impl Eq for Expr = DeriveEq;
+impl Debug for Expr = DeriveDebug;
+impl Arbitrary for Expr = DeriveArbitrary;
+
+// `level`: 0 in a sum, 1 in a product, 2 under a sign.
+fn put(out: &mut Buf<u8>, e: &Expr, level: u8, wrong: Bool) with Alloc {
+    match e {
+        Num(n) => out.extend_from_slice(String::from_fmt(f"{n}").as_bytes()),
+        Neg(x) => {
+            out.push(b'-');
+            put(out, x, 2, wrong)
+        },
+        Expr::Add(a, b) => {
+            if level > 0 { out.push(b'(') };
+            put(out, a, 0, wrong);
+            out.push(b'+');
+            put(out, b, if wrong { 0 } else { 1 }, wrong);
+            if level > 0 { out.push(b')') }
+        },
+        Mul(a, b) => {
+            if level > 1 { out.push(b'(') };
+            put(out, a, 1, wrong);
+            out.push(b'*');
+            put(out, b, 2, wrong);
+            if level > 1 { out.push(b')') }
+        },
+    }
+}
+
+fn next_is(t: &[u8], at: usize, c: u8) -> Bool {
+    if let Some(&x) = t.get(at) { x == c } else { false }
+}
+
+fn sum(t: &[u8], at: &mut usize) -> Option<Expr> with Alloc {
+    let e = product(t, at)?;
+    while next_is(t, *at, b'+') {
+        *at +|= 1;
+        e = Expr::Add(Box::new(e), Box::new(product(t, at)?))
+    };
+    Some(e)
+}
+
+fn product(t: &[u8], at: &mut usize) -> Option<Expr> with Alloc {
+    let e = factor(t, at)?;
+    while next_is(t, *at, b'*') {
+        *at +|= 1;
+        e = Mul(Box::new(e), Box::new(factor(t, at)?))
+    };
+    Some(e)
+}
+
+fn factor(t: &[u8], at: &mut usize) -> Option<Expr> with Alloc {
+    let c = *t.get(*at)?;
+    if c == b'-' {
+        *at +|= 1;
+        return Some(Neg(Box::new(factor(t, at)?)))
+    };
+    if c == b'(' {
+        *at +|= 1;
+        let e = sum(t, at)?;
+        if !next_is(t, *at, b')') { return None };
+        *at +|= 1;
+        return Some(e)
+    };
+    let n: Option<u8> = None;
+    while let Some(&d) = t.get(*at) {
+        if !(d in b'0'..=b'9') { break };
+        n = Some((n ?? 0).checked_mul(10)?.checked_add(d -% b'0')?);
+        *at +|= 1
+    };
+    Some(Num(n?))
+}
+
+fn parses(e: Expr, wrong: Bool) with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    put(&mut text, &e, 0, wrong);
+    let at = 0;
+    assert_eq(sum(&text[..], &mut at), Some(e))
+}
+
+#[test]
+fn reads_back_what_it_prints() with Alloc, Panic {
+    check_n(120, || parses(any(), false))
+}
+
+#[test]
+fn a_sum_in_a_sum_loses_its_parentheses() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || parses(any(), true)));
+    assert_eq(kept.as_bytes(), b"2.0.0.2")
+}
+
+// ---- a sort ----
+
+fn sift(v: &mut [u8], at: usize, n: usize, wrong: Bool) with Panic {
+    loop {
+        let l = 2 * at + 1;
+        if l >= n { return };
+        let r = l + 1;
+        let big = if (if wrong { r + 1 < n } else { r < n }) && v[r] > v[l] { r } else { l };
+        if v[big] <= v[at] { return };
+        let x = v[at];
+        v[at] = v[big];
+        v[big] = x;
+        at = big
+    }
+}
+
+fn heap_sort(v: &mut [u8], wrong: Bool) with Panic {
+    let n = v.len();
+    for i in (0..n / 2).iter().rev() { sift(v, i, n, wrong) };
+    while n > 1 {
+        n -= 1;
+        let x = v[0];
+        v[0] = v[n];
+        v[n] = x;
+        sift(v, 0, n, wrong)
+    }
+}
+
+fn sorts(xs: Buf<u8>, wrong: Bool) with Alloc, Panic {
+    let want = xs.clone();
+    want.sort_by(|a, b| a < b);
+    heap_sort(&mut xs[..], wrong);
+    assert_eq(xs, want)
+}
+
+#[test]
+fn sorts_any_bytes() with Alloc, Panic {
+    check(|| sorts(any(), false))
+}
+
+#[test]
+fn a_heap_forgets_its_last_leaf() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || sorts(any(), true)));
+    assert_eq(kept.as_bytes(), b"1.0.1.0.1.1")
+}
+
+// ---- a codec on hostile bytes ----
+
+struct Frame {
+    kind: u8,
+    body: Buf<u8>,
+}
+
+// `1`, a kind below 4, the body's length as a varint, the body.
+fn encode(f: &Frame) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::from_slice(&[1, f.kind]);
+    let n = f.body.len();
+    while n >= 128 {
+        out.push((n % 128).wrap::<u8>() | 128);
+        n = n / 128
+    };
+    out.push(n.wrap::<u8>());
+    out.extend_from_slice(&f.body[..]);
+    out
+}
+
+fn decode(b: &[u8], wrong: Bool) -> Option<Frame> with Alloc {
+    let [1, kind, rest @ ..] = b else { return None };
+    if *kind >= 4 { return None };
+    let (n, shift) = (0usize, 0u32);
+    loop {
+        let [x, after @ ..] = rest else { return None };
+        rest = after;
+        n = n | usize::from(*x & 127) << (shift & 31);
+        if *x < 128 {
+            if *x == 0 && shift > 0 && !wrong { return None };
+            break
+        };
+        shift +%= 7;
+        if shift >= 28 { return None }
+    };
+    if rest.len() != n { return None };
+    Some(Frame { kind: *kind, body: Buf::from_slice(rest) })
+}
+
+fn takes_one_form(b: Buf<u8>, wrong: Bool) with Alloc, Panic {
+    if let Some(f) = decode(&b[..], wrong) { assert_eq(encode(&f), b) }
+}
+
+#[test]
+fn takes_only_what_it_writes() with Alloc, Panic {
+    let taken = 0;
+    check(|| {
+        // Bytes at random are hardly ever a frame: most of one, then what comes.
+        let b: Buf<u8> = Buf::from_slice(&[1, any_in(0..5)]);
+        b.extend_from_slice(&any::<Buf<u8>>()[..]);
+        if decode(&b[..], false).is_some() { taken += 1 };
+        takes_one_form(b, false)
+    });
+    assert(taken > 10, "too few were frames")
+}
+
+// Of bytes alone, the 353 simplest cases have it: natively a moment, here too many steps.
+#[test]
+fn a_length_written_long_is_taken() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(
+        find(140, || {
+            let b: Buf<u8> = Buf::from_slice(&[1, 0]);
+            b.extend_from_slice(&any::<Buf<u8>>()[..]);
+            takes_one_form(b, true)
+        }),
+    );
+    assert_eq(kept.as_bytes(), b"1.128.1")
+}
+
+// ---- a date library ----
+
+struct Date: copy {
+    year: Int,
+    month: Int,
+    day: Int,
+}
+
+impl Eq for Date = DeriveEq;
+impl Debug for Date = DeriveDebug;
+
+fn leap(y: Int) -> Bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn days_in(d: Date, wrong: Bool) -> Int {
+    match d.month {
+        2 => if leap(d.year) || (wrong && d.year % 4 == 0) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn tomorrow(d: Date, wrong: Bool) -> Date with Panic {
+    if d.day < days_in(d, wrong) { return Date { day: d.day + 1, ..d } };
+    if d.month < 12 { return Date { month: d.month + 1, day: 1, ..d } };
+    Date { year: d.year + 1, month: 1, day: 1 }
+}
+
+// Days since 1600-01-01, `n >= 0` (Hinnant's `civil_from_days`, its era of 400 years from March).
+fn date(n: Int) -> Date with Panic {
+    let z = n + 146037;
+    let (era, doe) = (z / 146097, z % 146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = 1200 + yoe + era * 400 + (if month <= 2 { 1 } else { 0 });
+    Date { year, month, day: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+fn follows(n: Int, wrong: Bool) with Panic, Free {
+    assert_eq(tomorrow(date(n), wrong), date(n + 1))
+}
+
+#[test]
+fn each_day_follows_the_one_before() with Alloc, Panic {
+    check(|| follows(any_in(0..300_000), false))
+}
+
+// One day in 146,097 is wrong three times: chance does not find it, a range that says where the
+// rule is does.
+#[test]
+fn no_leap_day_in_1700() with Alloc, Panic {
+    let f = assert_some(find(140, || follows(36_524 * any_in(0..=8) + any_in(0..=60), true)));
+    assert_eq(f.why, "assert_eq failed")
+}
+
+// ---- a config merge ----
+
+enum Tag: copy {
+    Add(u8),
+    Drop(u8),
+}
+
+struct Config {
+    port: Option<u16>,
+    tags: Buf<Tag>,
+}
+
+impl Eq for Tag = DeriveEq;
+impl Debug for Tag = DeriveDebug;
+impl Arbitrary for Tag = DeriveArbitrary;
+impl Eq for Config = DeriveEq;
+impl Debug for Config = DeriveDebug;
+impl Arbitrary for Config = DeriveArbitrary;
+
+// `b` over `a`: its last word on a tag stands.
+fn merge(a: &Config, b: &Config, wrong: Bool) -> Config with Alloc {
+    let tags: Buf<Tag> = Buf::new();
+    for list in [&a.tags, &b.tags] {
+        for &t in list {
+            let (Add(n) | Drop(n)) = t;
+            tags.retain(
+                |x| match x {
+                    Add(m) | Drop(m) => *m != n,
+                },
+            );
+            if !(wrong && t is Drop(_)) { tags.push(t) }
+        }
+    };
+    Config { port: b.port.or(a.port), tags }
+}
+
+fn associates(a: Config, b: Config, c: Config, wrong: Bool) with Alloc, Panic {
+    let left = merge(&merge(&a, &b, wrong), &c, wrong);
+    let right = merge(&a, &merge(&b, &c, wrong), wrong);
+    assert_eq(left, right)
+}
+
+#[test]
+fn grouping_does_not_matter() with Alloc, Panic {
+    check(|| associates(any(), any(), any(), false))
+}
+
+#[test]
+fn a_tag_taken_away_comes_back() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || associates(any(), any(), any(), true)));
+    assert_eq(kept.as_bytes(), b"0.1.*4.1.1")
+}
+
+// ---- a diff that applies ----
+
+struct Hunk {
+    keep: usize,
+    put: Buf<u8>,
+    last: usize,
+}
+
+fn diff(a: &[u8], b: &[u8], wrong: Bool) -> Hunk with Alloc {
+    let most = if a.len() < b.len() { a.len() } else { b.len() };
+    let keep = 0;
+    while keep < most && keep < a.len() && keep < b.len() && a[keep] == b[keep] { keep += 1 };
+    let last = 0;
+    let room = if wrong { most } else { most -| keep };
+    while last < room
+        && last < a.len()
+        && last < b.len()
+        && a[a.len() - 1 - last] == b[b.len() - 1 - last]
+    {
+        last += 1
+    };
+    Hunk { keep, put: Buf::from_slice(b.get_range(keep, b.len() -| last) ?? b""), last }
+}
+
+fn apply(a: &[u8], h: &Hunk) -> Buf<u8> with Alloc, Panic {
+    let out = Buf::from_slice(&a[..h.keep]);
+    out.extend_from_slice(&h.put[..]);
+    out.extend_from_slice(&a[a.len() - h.last..]);
+    out
+}
+
+fn applies(a: Buf<u8>, b: Buf<u8>, wrong: Bool) with Alloc, Panic {
+    assert_eq(apply(&a[..], &diff(&a[..], &b[..], wrong)), b)
+}
+
+#[test]
+fn a_diff_applies() with Alloc, Panic {
+    check(|| applies(any(), any(), false))
+}
+
+#[test]
+fn the_same_byte_is_kept_twice() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || applies(any(), any(), true)));
+    assert_eq(kept.as_bytes(), b"1.0.0.1")
+}
+
+fn main() with Stdout {
+    println("see the tests")
+}
+
+//> see the tests
+//> outcome: value ()
+//> trace:

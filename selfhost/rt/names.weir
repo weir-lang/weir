@@ -1,0 +1,419 @@
+// What is known of a host's name without asking anybody, and how a name server is asked for the rest
+// (RFC 1035): addresses as text, the tables of the system, and the messages.
+//
+// What a message holds is read within its bounds: a pointer of a name goes backwards alone, so none
+// goes round, and of the records those count that belong to the name or to what an alias of it leads
+// to. A message that is not so built tells nothing.
+use std::buf::{Buf};
+use std::bytes::{ends_with, eq_ignore_ascii_case, lines, range, split, split_ascii_whitespace};
+use std::bytes::{split_once, starts_with, to_ascii_lowercase};
+
+// Of its own, so that the interpreter, which has these names too, holds nothing of the runtime.
+const EINVAL: i32 = 22;
+
+pub const NOENT: i32 = 2;
+
+// An address record (docs/systems.md §27.2), its port 0.
+pub struct Ip(pub [u8; 24]): forget copy;
+
+// ── Addresses as text ──
+
+// The octets of a dotted quad: four decimal numbers with no needless zero.
+fn quad(text: &[u8]) -> Option<[u8; 4]> {
+    let ip = [0u8; 4];
+    let n = 0usize;
+    for part in split(text, b'.') {
+        if 4 <= n || part.is_empty() || 3 < part.len() || 1 < part.len() && part[0] == b'0' {
+            return None
+        };
+        let v = 0u32;
+        for &c in part {
+            if !(b'0' <= c <= b'9') { return None };
+            v = v *% 10 +% u32::from(c -% b'0')
+        };
+        if 255 < v { return None };
+        ip[n] = v.wrap();
+        n +%= 1
+    };
+    if n == 4 { Some(ip) } else { None }
+}
+
+fn hex(c: u8) -> Option<u32> {
+    match c {
+        b'0'..=b'9' => Some(u32::from(c -% b'0')),
+        b'a'..=b'f' => Some(u32::from(c -% b'a') +% 10),
+        b'A'..=b'F' => Some(u32::from(c -% b'A') +% 10),
+        _ => None,
+    }
+}
+
+// The octets of an IPv6 address: eight groups of up to four digits, one row of zero groups left out as
+// `::`, the last two perhaps a dotted quad. None with a scope, whose name is an interface's.
+fn groups(text: &[u8]) -> Option<[u8; 16]> {
+    let ip = [0u8; 16];
+    // How many octets are read, and how many were before the `::`.
+    let (n, gap): (usize, Option<usize>) = (0, None);
+    let i = 0usize;
+    if starts_with(text, b"::") {
+        gap = Some(0);
+        i = 2;
+        if text.len() == 2 { return Some(ip) }
+    };
+    loop {
+        let rest = range(text, i, text.len())?;
+        let end = rest.iter().position(|c| *c == b':') ?? rest.len();
+        let part = range(rest, 0, end)?;
+        if end == rest.len() && part.contains(&b'.') {
+            let last = quad(part)?;
+            if 12 < n { return None };
+            for j in 0..4usize { ip[n + j] = last[j] };
+            n +%= 4;
+            break
+        };
+        if part.is_empty() || 4 < part.len() || 14 < n { return None };
+        let v = 0u32;
+        for &c in part { v = v *% 16 +% hex(c)? };
+        ip[n] = (v >> 8).wrap();
+        ip[n + 1] = v.wrap();
+        n +%= 2;
+        if end == rest.len() { break };
+        i +%= end +% 1;
+        if text.get(i).copied() == Some(b':') {
+            if gap.is_some() { return None };
+            gap = Some(n);
+            i +%= 1;
+            if i == text.len() { break }
+        }
+    };
+    let Some(g) = gap else { return if n == 16 { Some(ip) } else { None } };
+    if 14 < n { return None };
+    // What stood after the gap goes to the end.
+    let all = [0u8; 16];
+    for j in 0..n {
+        let to = if j < g { j } else { 16 - n + j };
+        if to < 16 { all[to] = ip[j] }
+    };
+    Some(all)
+}
+
+fn four(ip: &[u8]) -> Ip {
+    let r = [0u8; 24];
+    r[0] = 4;
+    for i in 0..4usize { r[i + 4] = ip.get(i).copied() ?? 0 };
+    Ip(r)
+}
+
+fn six(ip: &[u8]) -> Ip {
+    let r = [0u8; 24];
+    r[0] = 6;
+    for i in 0..16usize { r[i + 4] = ip.get(i).copied() ?? 0 };
+    Ip(r)
+}
+
+// The record of the address that `text` is.
+pub fn read(text: &[u8]) -> Option<Ip> {
+    if let Some(ip) = quad(text) { return Some(four(&ip)) };
+    groups(text).map(|ip| six(&ip))
+}
+
+// ── The host's own names ──
+
+// The addresses that the table `hosts`, /etc/hosts, gives `name`.
+pub fn listed(hosts: &[u8], name: &[u8], to: &mut Buf<Ip>) with Alloc {
+    for line in lines(hosts) {
+        let words = split_ascii_whitespace(uncommented(line, b"#"));
+        let Some(ip) = words.next() else { continue };
+        if !words.any(|w| eq_ignore_ascii_case(w, name)) { continue };
+        if let Some(r) = read(ip) && !to.iter().any(|t| &t.0[..] == &r.0[..]) { to.push(r) }
+    }
+}
+
+// `line` up to the first of `marks`.
+fn uncommented(line: &[u8], marks: &[u8]) -> &{line} [u8] {
+    let end = line.iter().position(|c| marks.contains(c)) ?? line.len();
+    range(line, 0, end) ?? line
+}
+
+// Whether `name`, with no dot at its end, is the host itself's, of which nobody is asked (RFC 6761 6.3).
+pub fn is_local(name: &[u8]) -> Bool with Alloc {
+    let small: Buf<u8> = to_ascii_lowercase(name);
+    &small[..] == b"localhost" || ends_with(&small, b".localhost")
+}
+
+pub fn local(to: &mut Buf<Ip>) with Alloc {
+    to.push(six(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+    to.push(four(&[127, 0, 0, 1]))
+}
+
+// Whether `name` is an address as text, which is then in `to`; or an errno: one that is none and yet
+// looks like one, by a colon or a number at its end, is no host's, nor is one with nothing between two
+// dots or before the first.
+pub fn numeric(name: &[u8], to: &mut Buf<Ip>) -> Result<Bool, i32> with Alloc {
+    if name.contains(&0) { return Err(EINVAL) };
+    if let Some(ip) = read(name) {
+        to.push(ip);
+        return Ok(true)
+    };
+    let (last, empty): (&[u8], Bool) = (b"", false);
+    for label in split(undotted(name), b'.') {
+        last = label;
+        empty = empty || label.is_empty()
+    };
+    let number = last.iter().all(|c| b'0' <= *c <= b'9')
+        || (starts_with(last, b"0x") || starts_with(last, b"0X"))
+            && last.iter().skip(2).all(|c| hex(*c) is Some(_));
+    if empty || name.contains(&b':') || number { Err(NOENT) } else { Ok(false) }
+}
+
+// The addresses of `name` on the simulated network, whose one host is the program's.
+pub fn simulated(name: &[u8], to: &mut Buf<Ip>) -> Result<Unit, i32> with Alloc {
+    if numeric(name, to)? { return Ok(()) };
+    if !is_local(undotted(name)) { return Err(NOENT) };
+    local(to);
+    Ok(())
+}
+
+// ── The servers ──
+
+// What /etc/resolv.conf says (resolv.conf(5)).
+pub struct Config {
+    pub servers: Buf<Server>,
+    // What a name with few dots is looked for under.
+    pub search: Buf<Buf<u8>>,
+    // With how many dots a name is tried as it is first.
+    pub dots: usize,
+    pub timeout: i64,
+    pub attempts: usize,
+}
+
+// A name server, and what follows the `%` of a link-local one: its interface, by name or number.
+pub struct Server {
+    pub ip: Ip,
+    pub zone: Buf<u8>,
+}
+
+// The server that `text` is the address of.
+fn server(text: &[u8]) -> Option<Server> with Alloc {
+    let (ip, zone) = split_once(text, b'%') ?? (text, &b""[..]);
+    let ip = read(ip)?;
+    if zone.is_empty() == text.contains(&b'%') || ip.0[0] == 4 && !zone.is_empty() { return None };
+    Some(Server { ip, zone: Buf::from_slice(zone) })
+}
+
+// The number `text` is, in digits alone.
+pub fn number(text: &[u8]) -> Option<u32> {
+    if text.is_empty() || 9 < text.len() { return None };
+    let n = 0u32;
+    for &c in text {
+        if !(b'0' <= c <= b'9') { return None };
+        n = n *% 10 +% u32::from(c -% b'0')
+    };
+    Some(n)
+}
+
+const SECOND: i64 = 1_000_000_000;
+
+pub fn configured(text: &[u8]) -> Config with Alloc {
+    let c = Config {
+        servers: Buf::new(),
+        search: Buf::new(),
+        dots: 1,
+        timeout: 5 *% SECOND,
+        attempts: 2,
+    };
+    for line in lines(text) {
+        let words = split_ascii_whitespace(uncommented(line, b"#;"));
+        let Some(first) = words.next() else { continue };
+        if first == b"nameserver" {
+            if let Some(w) = words.next() && c.servers.len() < 3 && let Some(s) = server(w) {
+                c.servers.push(s)
+            }
+        } else if first == b"search" || first == b"domain" {
+            // The last such line holds.
+            c.search.clear();
+            for w in words {
+                if c.search.len() < 6 { c.search.push(to_ascii_lowercase(undotted(w))) }
+            }
+        } else if first == b"options" {
+            for w in words {
+                if let Some(n) = valued(w, b"ndots:") { c.dots = n.min(15) };
+                if let Some(n) = valued(w, b"timeout:") {
+                    c.timeout = n.max(1).min(30).wrap::<i64>() *% SECOND
+                };
+                if let Some(n) = valued(w, b"attempts:") { c.attempts = n.max(1).min(5) }
+            }
+        }
+    };
+    if c.servers.is_empty() {
+        c.servers.push(Server { ip: four(&[127, 0, 0, 1]), zone: Buf::new() })
+    };
+    c
+}
+
+// The number after `name` in `w`.
+fn valued(w: &[u8], name: &[u8]) -> Option<usize> {
+    if !starts_with(w, name) { return None };
+    let n = 0usize;
+    for &c in range(w, name.len(), w.len())? {
+        if !(b'0' <= c <= b'9') { return None };
+        n = (n *% 10 +% usize::from(c -% b'0')).min(1000)
+    };
+    Some(n)
+}
+
+// `name` without the dot at its end that says it is whole.
+pub fn undotted(name: &[u8]) -> &{name} [u8] {
+    match name {
+        [rest @ .., b'.'] => rest,
+        _ => name,
+    }
+}
+
+// ── Messages ──
+
+pub const A: u16 = 1;
+
+pub const AAAA: u16 = 28;
+
+const CNAME: u16 = 5;
+
+const INTERNET: u16 = 1;
+
+// The most a message has by UDP, and a name.
+pub const DATAGRAM: usize = 512;
+
+const NAME: usize = 253;
+
+// The question for the addresses of family `kind` of `name`, numbered `id`; `None` for a name that no
+// question has room for.
+pub fn question(name: &[u8], kind: u16, id: u16) -> Option<Buf<u8>> with Alloc {
+    if name.is_empty() || NAME < name.len() { return None };
+    let q: Buf<u8> = Buf::new();
+    let put = |v: u16| q.extend_from_slice(&[(v >> 8).wrap(), v.wrap()]);
+    put(id);
+    // Asks the server to ask on; one question.
+    put(0x0100);
+    put(1);
+    for _ in 0..3 { put(0) };
+    for label in split(name, b'.') {
+        if label.is_empty() || 63 < label.len() { return None };
+        q.push(label.len().wrap());
+        q.extend_from_slice(label)
+    };
+    q.push(0);
+    q.extend_from_slice(&[(kind >> 8).wrap(), kind.wrap(), 0, INTERNET.wrap()]);
+    Some(q)
+}
+
+// The big-endian number at `at` in `m`.
+pub fn word(m: &[u8], at: usize) -> Option<u16> {
+    let b = range(m, at, at +| 2)?;
+    if b.len() < 2 { None } else { Some(load_be(b, 0)) }
+}
+
+// Reads the name at `at` in `m` into `to`, in small letters and with dots between its labels; where
+// what follows it starts. `None` for one that is not well built, or has a label no host's has.
+fn named(m: &[u8], at: usize, to: &mut Buf<u8>) -> Option<usize> with Alloc {
+    to.clear();
+    // Where what follows the name starts, once a pointer led away; and what a pointer must be under.
+    let (after, under): (Option<usize>, usize) = (None, at);
+    loop {
+        let n = usize::from(*m.get(at)?);
+        if n == 0 { return Some(after ?? at +% 1) };
+        match n >> 6 {
+            0 => {
+                let label = range(m, at +% 1, at +% 1 +% n)?;
+                if label.contains(&b'.') || label.contains(&0) { return None };
+                if !to.is_empty() { to.push(b'.') };
+                for &c in label { to.push(if b'A' <= c <= b'Z' { c | 0x20 } else { c }) };
+                if NAME < to.len() { return None };
+                at +%= 1 +% n
+            },
+            3 => {
+                let goal = usize::from(word(m, at)? & 0x3FFF);
+                if under <= goal { return None };
+                after = Some(after ?? at +% 2);
+                (at, under) = (goal, goal)
+            },
+            _ => return None,
+        }
+    }
+}
+
+// What a message is to a question.
+pub enum Told {
+    // No answer to it.
+    Other,
+    // It had no room: the question goes by TCP.
+    Cut,
+    // The server could not say, or what it said is not well built.
+    Failed,
+    // Nothing was said in the time there was.
+    Silent,
+    // There is no such name.
+    Unknown,
+    // The addresses, none where the name has none of the family.
+    Found(Buf<Ip>),
+}
+
+struct Entry {
+    owner: Buf<u8>,
+    kind: u16,
+    at: usize,
+    len: usize,
+}
+
+// What `m` tells of the addresses of family `kind` of `name`, asked for under `id`.
+pub fn told(m: &[u8], name: &[u8], kind: u16, id: u16) -> Told with Alloc {
+    let Some((bits, count, at)) = answers(m, name, kind, id) else { return Other };
+    if bits & 0x0200 != 0 { return Cut };
+    match bits & 0xF {
+        0 => found(m, at, count, name, kind).map(|f| Found(f)) ?? Failed,
+        3 => Unknown,
+        _ => Failed,
+    }
+}
+
+// The bits of `m`'s head, how many answers it has and where they start, if it answers the question.
+fn answers(m: &[u8], name: &[u8], kind: u16, id: u16) -> Option<(u16, u16, usize)> with Alloc {
+    let bits = word(m, 2)?;
+    // An answer, to a question of the plain sort.
+    if word(m, 0)? != id || bits & 0xF800 != 0x8000 || word(m, 4)? != 1 { return None };
+    let asked: Buf<u8> = Buf::new();
+    let at = named(m, 12, &mut asked)?;
+    if !eq_ignore_ascii_case(&asked, name) { return None };
+    if word(m, at)? != kind || word(m, at +% 2)? != INTERNET { return None };
+    Some((bits, word(m, 6)?, at +% 4))
+}
+
+fn found(m: &[u8], at: usize, count: u16, name: &[u8], kind: u16) -> Option<Buf<Ip>> with Alloc {
+    let all: Buf<Entry> = Buf::new();
+    for _ in 0..count {
+        let owner: Buf<u8> = Buf::new();
+        let head = named(m, at, &mut owner)?;
+        let (sort, class, len) = (word(m, head)?, word(m, head +% 2)?, word(m, head +% 8)?);
+        let e = Entry { owner, kind: sort, at: head +% 10, len: usize::from(len) };
+        range(m, e.at, e.at +% e.len)?;
+        at = e.at +% e.len;
+        if class == INTERNET { all.push(e) }
+    };
+    let out: Buf<Ip> = Buf::new();
+    let of: Buf<u8> = to_ascii_lowercase(name);
+    // More aliases than this in a row go round.
+    for _ in 0..16 {
+        for e in &all {
+            if e.kind != kind || e.owner != of { continue };
+            let ip = range(m, e.at, e.at +% e.len)?;
+            if ip.len() != (if kind == A { 4usize } else { 16 }) { return None };
+            out.push(if kind == A { four(ip) } else { six(ip) })
+        };
+        if !out.is_empty() { return Some(out) };
+        let Some(e) = all.iter().find(|e| e.kind == CNAME && e.owner == of) else {
+            return Some(out)
+        };
+        let goal: Buf<u8> = Buf::new();
+        if named(m, e.at, &mut goal)? != e.at +% e.len { return None };
+        of = goal
+    };
+    None
+}

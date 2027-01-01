@@ -1,0 +1,155 @@
+// Cancellation and deadlines as trio's and tokio's own tests put them, each under `Pool` and under
+// `std::sim::world`: nested limits, of which the outer ends the inner; a limit of nothing, which
+// still takes what is there; a cancel before a task has run, twice, after every task has ended, and
+// through scopes three deep; and a contender that sleeps for ever, `Duration::MAX`.
+use std::sim::{Draws, world};
+use std::sync::{Channel};
+use std::task::{Join, Pool, Scope, Tasks, race_within};
+use std::test::{assert, assert_eq, assert_none};
+use std::time::{Clock, Duration, sleep};
+
+// What `f` does under `limit`, `None` once it has passed.
+fn within(limit: Duration, wait: Duration) -> Option<Int> with Alloc, Lock, Tasks {
+    let js: [Join<Int>; 1] = [Join::new()];
+    let j = &js[0];
+    with Scope(open());
+    fork(|| {
+        sleep(wait);
+        j.set(1)
+    });
+    race_within(limit, &js[..]).map(|(_, v)| v)
+}
+
+const FOREVER: Duration = Duration::MAX;
+
+fn limits() with Alloc, Lock, Panic, Tasks {
+    // A sleep for ever that starts once the clock has moved.
+    sleep(Duration::MILLISECOND);
+    assert_none(within(Duration::from_millis(5), FOREVER));
+    assert_eq(within(FOREVER, Duration::from_millis(5)), Some(1));
+    // The outer limit is the shorter, then the longer.
+    let js: [Join<Bool>; 1] = [Join::new()];
+    let j = &js[0];
+    let outer = with Scope(open()) {
+        fork(|| j.set(within(FOREVER, FOREVER).is_none()));
+        race_within(Duration::from_millis(5), &js[..]).is_none()
+    };
+    assert(outer, "the outer limit ends the inner wait");
+    let inner = with Scope(open()) {
+        fork(|| j.set(within(Duration::from_millis(5), FOREVER).is_none()));
+        race_within(FOREVER, &js[..]).map(|(_, v)| v)
+    };
+    assert_eq(inner, Some(true));
+    // No time at all, or less: what is there is taken, and nothing is waited for.
+    let ready: [Join<Int>; 1] = [Join::new()];
+    ready[0].set(7);
+    for ns in [0, -1, -Int::MAX] {
+        let d = Duration::from_nanos(ns);
+        let got = with Scope(open()) { race_within(d, &ready[..]) };
+        assert_eq(got, if ns == 0 { Some((0, 7)) } else { None });
+        assert_none(with Scope(open()) { race_within(d, &ready[..]) })
+    }
+}
+
+#[test]
+fn limits_on_a_pool() with Alloc, Lock, Panic, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) { limits() }
+}
+
+#[test]
+fn limits_in_a_world() with Alloc, Lock, Panic {
+    for seed in 0..4 { world(0, Draws::Seed(seed), || limits()) }
+}
+
+// Counts itself in, and out where it is cancelled.
+fn waits(started: &Atomic<Int>, ended: &Atomic<Int>, finished: &Atomic<Int>) with Tasks {
+    let _ = started.fetch_add(1, SeqCst);
+    {
+        sleep(FOREVER);
+        let _ = finished.fetch_add(1, SeqCst);
+    } on_abort {
+        let _ = ended.fetch_add(1, SeqCst);
+    }
+}
+
+fn cancels(started: &Atomic<Int>, ended: &Atomic<Int>, finished: &Atomic<Int>) with
+    Alloc,
+    Lock,
+    Tasks,
+{
+    // Before a task has run, and twice: each runs to its first wait.
+    with Scope(open()) {
+        for _ in 0..3 { fork(|| waits(started, ended, finished)) };
+        cancel_scope();
+        cancel_scope()
+    };
+    // Once every task has ended.
+    let gone: Channel<Int> = Channel::new(1);
+    with Scope(open()) {
+        fork(|| {
+            let _ = gone.send(1);
+        });
+        let _ = gone.recv();
+        yield_now();
+        cancel_scope()
+    };
+    // Through scopes three deep, from the top, once the deepest wait.
+    with Scope(open()) {
+        fork(|| {
+            with Scope(open());
+            fork(|| {
+                with Scope(open());
+                fork(|| waits(started, ended, finished));
+                fork(|| waits(started, ended, finished))
+            });
+            fork(|| waits(started, ended, finished))
+        });
+        while started.load(SeqCst) < 6 { yield_now() };
+        cancel_scope()
+    }
+}
+
+fn counts(started: &Atomic<Int>, ended: &Atomic<Int>, finished: &Atomic<Int>) with Free, Panic {
+    assert_eq(started.load(SeqCst), 6);
+    assert_eq(ended.load(SeqCst), 6);
+    assert_eq(finished.load(SeqCst), 0)
+}
+
+#[test]
+fn cancels_on_a_pool() with Alloc, Lock, Panic, Reactor, Sys, Threads {
+    let (s, e, f) = (atomic(0), atomic(0), atomic(0));
+    with Pool(slots(), 2, atomic(false)) { cancels(&s, &e, &f) };
+    counts(&s, &e, &f)
+}
+
+#[test]
+fn cancels_in_a_world() with Alloc, Lock, Panic {
+    for seed in 0..8 {
+        let (s, e, f) = (atomic(0), atomic(0), atomic(0));
+        world(0, Draws::Seed(seed), || cancels(&s, &e, &f));
+        counts(&s, &e, &f)
+    }
+}
+
+// Tasks wake in the order of their deadlines, whatever the order they slept in, and each at its own.
+#[test]
+fn sleepers_wake_in_order() with Alloc, Panic {
+    for seed in 0..4 {
+        let (last, late) = (atomic(0), atomic(0));
+        world(5, Draws::Seed(seed), || {
+            with Scope(open());
+            for i in 0..20 {
+                let d = i *% 7919 % 101;
+                fork(|| {
+                    sleep(Duration::from_nanos(d));
+                    let t = Clock.now();
+                    if t != 5 +% d || t < last.swap(t, SeqCst) {
+                        let _ = late.fetch_add(1, SeqCst);
+                    }
+                })
+            }
+        });
+        assert_eq(late.load(SeqCst), 0);
+        assert_eq(last.load(SeqCst), 96)
+    }
+}

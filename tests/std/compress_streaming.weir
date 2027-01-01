@@ -1,0 +1,292 @@
+// `std::compress` in pieces: what is written comes back whatever the sizes of the pieces, a flush
+// brings the reader all there was, a source or a sink that fails is answered, and the limit holds.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::bytes::{put_uint};
+use std::compress::{Compressor, DecompressError, Decompressor, Deflate, Format, Gzip, Level, Zlib, compress, decompress};
+use std::error::{ErrorKind};
+use std::io::{read_slice};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+use std::wire::{put_u32_le};
+
+// The squares of the first `n` numbers, spaces between them.
+fn squares(n: u64) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    for i in 0..n {
+        put_uint(&mut out, i * i);
+        out.push(b' ')
+    };
+    out
+}
+
+fn random(n: usize) -> Buf<u8> with Alloc {
+    let (x, out): (u64, Buf<u8>) = (1, Buf::new());
+    while out.len() < n {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        put_u32_le(&mut out, (x >> 33).wrap::<u32>())
+    };
+    out
+}
+
+// `text` through a stream of `format`, written and read in pieces.
+fn there_and_back(format: Format, level: Level, text: &[u8], written: usize, read: usize) with
+    Alloc,
+    Panic,
+{
+    let (c, z): (Compressor, Buf<u8>) = (Compressor::new(format, level), Buf::new());
+    // A sink that takes less than it is offered.
+    let to = |b: &[u8]| {
+        let n = b.len().min(1000);
+        z.extend_from_slice(&b[..n]);
+        Ok(n)
+    };
+    for part in text.chunks(written) { c.write_all(part, to).expect("written") };
+    c.finish(to).expect("finished");
+    let (d, out, at) = (Decompressor::new(format), Buf::new(), 0usize);
+    loop {
+        let b = [0u8; 100];
+        let n = d.read(&mut b, |b| read_slice(&z, &mut at, &mut b[..b.len().min(read)])).expect(
+            "a stream",
+        );
+        if n == 0 { break };
+        out.extend_from_slice(&b[..n])
+    };
+    assert_eq(out, text.to_buf())
+}
+
+#[test]
+fn text_comes_back_fast_or_small() with Alloc, Panic {
+    let text = squares(60);
+    there_and_back(Gzip, Level::FAST, &text, 100, 40);
+    there_and_back(Zlib, Level::BEST, &text, 7, 1000)
+}
+
+#[test]
+fn the_smallest_texts_come_back() with Alloc, Panic {
+    for text in [b"", b"a", b"aaaa"] { there_and_back(Deflate, Level::DEFAULT, text, 1, 1) }
+}
+
+// Where the window was left by the streams before is nothing to the next one.
+#[test]
+fn a_compressor_makes_the_same_of_the_same_bytes() with Alloc, Panic {
+    let (c, z): (Compressor, Buf<u8>) = (Compressor::new(Zlib, Level::DEFAULT), Buf::new());
+    c.write_all(b"given up, given up", |b| Ok(b.len())).expect("held");
+    c.compress(b"up, up and given", &mut z);
+    assert_eq(z, compress(Zlib, b"up, up and given"))
+}
+
+// What no code makes shorter is stored: five bytes a block, and the member's 18.
+#[test]
+fn noise_is_stored() with Alloc, Panic {
+    let noise = random(400);
+    assert_eq(compress(Gzip, &noise).len(), 400 + 5 + 18);
+    there_and_back(Gzip, Level::BEST, &noise, 150, 90)
+}
+
+// The checksum is taken with the stream's last bytes and given back, though the source broke off
+// there: more than a block's header reads ahead.
+#[test]
+fn a_trailer_is_found_wherever_a_read_ends() with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    for x in &random(450) { text.push(b'0' + (*x & 63)) };
+    let z = compress(Gzip, &text);
+    assert(300 < z.len(), "the stream is long enough");
+    there_and_back(Gzip, Level::DEFAULT, &text, 450, z.len() - 9)
+}
+
+// The lengths of this text's codes are themselves worth a code of eight bits, one more than the
+// format has for them: the seed was searched for. Symbols from 2^0 to 2^7 times, shuffled.
+#[test]
+fn no_code_is_longer_than_the_format_has() with Alloc, Panic {
+    let (x, text, s): (u64, Buf<u8>, u8) = (28964, Buf::new(), 0);
+    let next = || {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        (x >> 33).wrap::<usize>()
+    };
+    for times in 0..8usize {
+        let symbols = if next() % 40 < 25 { next() % 5 } else { next() % 45 };
+        for _ in 0..symbols {
+            s = s +% 1 +% (if next() % 7 == 0 { (next() % 6).wrap::<u8>() } else { 0 });
+            for _ in 0..1usize << times { text.push(s) }
+        }
+    };
+    let n = text.len();
+    for i in 0..n { text.swap(i, next() % n) };
+    let z: Buf<u8> = Buf::new();
+    Compressor::new(Deflate, Level::FAST).compress(&text, &mut z);
+    assert_eq(z.len(), 860);
+    assert_eq(decompress(Deflate, &z, n), Ok(text))
+}
+
+// A reader who has what a flush sent has every byte that was written, and is not asked to wait.
+#[test]
+fn a_flush_brings_all_there_was() with Alloc, Panic {
+    let (c, z): (Compressor, Buf<u8>) = (Compressor::new(Zlib, Level::DEFAULT), Buf::new());
+    let d = Decompressor::new(Zlib);
+    let at = 0usize;
+    for line in [b"one\n", b"one two\n", b"one two three\n"] {
+        c.write_all(line, |b| {
+            z.extend_from_slice(b);
+            Ok(b.len())
+        }).expect("written");
+        c.flush(|b| {
+            z.extend_from_slice(b);
+            Ok(b.len())
+        }).expect("sent");
+        let got: Buf<u8> = Buf::new();
+        while got.len() < line.len() {
+            let b = d.fill(
+                |b| if at < z.len() { read_slice(&z, &mut at, b) } else { Err(WouldBlock) },
+            ).expect("it is there");
+            got.extend_from_slice(b);
+            let n = b.len();
+            d.consume(n)
+        };
+        assert_eq(&got[..], line)
+    };
+    c.finish(|b| {
+        z.extend_from_slice(b);
+        Ok(b.len())
+    }).expect("finished");
+    assert_eq(d.fill(|b| read_slice(&z, &mut at, b)), Ok(&[]));
+    assert_eq(decompress(Zlib, &z, 100), Ok(Buf::from_slice(b"one\none two\none two three\n")))
+}
+
+// A source's error loses nothing: the same call goes on.
+#[test]
+fn goes_on_after_a_source_that_failed() with Alloc, Panic {
+    let text = squares(60);
+    let (z, d, out) = (compress(Gzip, &text), Decompressor::new(Gzip), Buf::new());
+    let (at, calls) = (0usize, 0);
+    loop {
+        let b = [0u8; 64];
+        let r = d.read(&mut b, |b| {
+            calls += 1;
+            if calls % 2 == 1 { return Err(TimedOut) };
+            read_slice(&z, &mut at, &mut b[..b.len().min(31)])
+        });
+        match r {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&b[..n]),
+            Err(e) => assert_eq(e, Source(TimedOut)),
+        }
+    };
+    assert_eq(out, text)
+}
+
+// What was decoded before a fault is handed on, and then the fault: whoever unpacks files knows by it
+// which of them came whole.
+#[test]
+fn what_is_right_comes_before_what_is_wrong() with Alloc, Panic {
+    // "right" in a stored block and in the fixed codes, then the code of a length that there is none of.
+    let z = b"\0\x05\0\xfa\xffright\x2a\xca\x4c\xcf\x28\x19\x03\0\0\0\0\0\0\0\0\0";
+    let (d, at) = (Decompressor::new(Deflate), 0usize);
+    let got: Buf<u8> = Buf::new();
+    let e = loop {
+        match d.fill(|b| read_slice(z, &mut at, b)) {
+            Ok(b) => {
+                got.extend_from_slice(b);
+                let n = b.len();
+                d.consume(n)
+            },
+            Err(e) => break e,
+        }
+    };
+    assert_eq(&got[..], b"rightright");
+    assert_eq(e, Corrupt("a code that stands for nothing"))
+}
+
+#[test]
+fn a_sink_that_fails_ends_the_stream() with Alloc, Panic {
+    let c = Compressor::new(Gzip, Level::DEFAULT);
+    c.write_all(b"some text", |b| Ok(b.len())).expect("it is held");
+    assert_eq(c.finish(|_| Err(StorageFull)), Err(StorageFull));
+    // Nothing of it is in the next.
+    let z: Buf<u8> = Buf::new();
+    c.compress(b"another", &mut z);
+    assert_eq(decompress(Gzip, &z, 7), Ok(Buf::from_slice(b"another")));
+    let d = Decompressor::new(Gzip);
+    assert_eq(d.push(&z, |_| Err(BrokenPipe)), Err(Sink(BrokenPipe)));
+    assert_eq(d.push(&z, |b| Ok(b.len())), Err(Sink(BrokenPipe)))
+}
+
+#[test]
+fn push_says_where_a_stream_ends() with Alloc, Panic {
+    let (one, two) = (compress(Zlib, b"one"), compress(Zlib, b"two"));
+    let all = [&one[..], &two[..]].concat_views();
+    let (d, out): (Decompressor, Buf<u8>) = (Decompressor::new(Zlib), Buf::new());
+    let to = |b: &[u8]| {
+        out.extend_from_slice(b);
+        Ok(b.len())
+    };
+    // The end lies in the second piece, some of whose bytes are the next stream's.
+    assert_eq(d.push(&all[..5], to), Ok(5));
+    assert_eq(d.push(&all[5..], to), Ok(one.len() - 5));
+    assert_eq(d.push(&two, to), Ok(0));
+    assert_eq(d.finish(), Ok(()));
+    assert_eq(d.push(&all[one.len()..all.len() - 1], to), Ok(two.len() - 1));
+    assert_eq(d.finish(), Err(CutShort));
+    assert_eq(&out[..], b"onetwo")
+}
+
+// No more is made than is allowed, and nothing is left of it.
+#[test]
+fn the_limit_holds() with Alloc, Panic {
+    let zeros: Buf<u8> = Buf::new();
+    zeros.resize(1000, 0);
+    let z = compress(Zlib, &zeros);
+    assert(z.len() < 200, "it is small");
+    assert_eq(decompress(Zlib, &z, 999), Err(TooLarge));
+    let out = Buf::from_slice(b"kept");
+    let d = Decompressor::new(Zlib);
+    assert_eq(d.decompress(&z, &mut out, 0), Err(TooLarge));
+    assert_eq(&out[..], b"kept");
+    assert_eq(d.decompress(&z, &mut out, 1000), Ok(z.len()));
+    assert_eq(out.len(), 1004)
+}
+
+// A buffer of an arena's, while the compressor is in the heap; and an allocator that refuses.
+fn into_a_region<r>(c: &mut Compressor, d: &mut Decompressor, out: &mut Buf<u8> in r) -> Bool with
+    Alloc in r,
+{
+    let z: Buf<u8> in r = Buf::new();
+    c.compress(b"in an arena", &mut z);
+    d.decompress(&z, out, 100).is_ok()
+}
+
+#[test]
+fn output_goes_to_any_region() with Alloc, Panic {
+    let (c, d) = (Compressor::new(Deflate, Level::FAST), Decompressor::new(Deflate));
+    let own = arena();
+    with own {
+        let out: Buf<u8> = Buf::new();
+        assert(into_a_region(&mut c, &mut d, &mut out), "it decompresses");
+        assert_eq(&out[..], b"in an arena")
+    }
+}
+
+#[test]
+fn a_refused_allocation_leaves_both_of_use() with Alloc, Panic {
+    let (c, d) = (Compressor::new(Zlib, Level::FAST), Decompressor::new(Zlib));
+    let refused = 0;
+    for k in 0..4 {
+        let done = with FailAfter(k) {
+            let out: Buf<u8> = Buf::new();
+            Some(into_a_region(&mut c, &mut d, &mut out))
+        };
+        if !(done is Some(true)) { refused += 1 }
+    };
+    assert(0 < refused, "an allocation was refused");
+    let out: Buf<u8> = Buf::new();
+    assert(into_a_region(&mut c, &mut d, &mut out), "both serve again");
+    assert_eq(&out[..], b"in an arena")
+}
+
+fn main() with Stdout {
+    println("see the tests")
+}
+
+//> see the tests
+//> outcome: value ()
+//> trace:

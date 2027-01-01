@@ -97,7 +97,8 @@ fn torn_tail(d: &Dir, w: Workflow, b: &[u8]) -> Bool with
     run(d, w) == 1
 }
 
-// Workflow 1's journal and workflow 2's, each of three records, 114 bytes.
+// Workflow 1's journal and workflow 2's, each of three records, 114 bytes, without the mark of 8 that
+// closing wrote after them.
 fn journals(d: &Dir) -> Option<(Buf<u8>, Buf<u8>)> with
     Fs,
     Alloc {alloc: tail} portable,
@@ -107,7 +108,10 @@ fn journals(d: &Dir) -> Option<(Buf<u8>, Buf<u8>)> with
     let _ = run(d, Workflow { id: 2 });
     let j = d.read_all(&Workflow { id: 1 }.name()).ok()?;
     let other = d.read_all(&Workflow { id: 2 }.name()).ok()?;
-    if j.len() == 114 && other.len() == 114 { Some((j, other)) } else { None }
+    if j.len() != 122 || other.len() != 122 { return None };
+    j.truncate(114);
+    other.truncate(114);
+    Some((j, other))
 }
 
 fn misc(d: &Dir, j: &[u8], other: &[u8]) with Fs, Alloc {alloc: tail} portable, Panic portable {
@@ -172,19 +176,25 @@ fn a_flip_in_the_second_record_is_corrupt() with Alloc, Loopback, Panic {
     }
 }
 
-#[test]
-fn a_flip_in_the_last_record_is_a_torn_tail() with Alloc, Loopback, Panic {
+// Whether each flip of a byte from `lo` to `hi` of the last record is read as a torn tail.
+fn torn_flips(lo: usize, hi: usize) -> Bool with Alloc, Loopback, Panic {
     with MemFs(slots());
     let d = root().expect("a root");
     let (j, _other) = journals(&d).expect("two journals");
     let w = Workflow { id: 1 };
-    let hits = 0;
-    for i in 84..114usize {
-        if torn_tail(&d, w, flipped(j.as_bytes(), i).as_bytes()) { hits += 1 }
-    };
-    if run(&d, w) != 0 || hits != 30 {
-        Panic.panic("a flip in the last record was not read as a torn tail")
-    }
+    let all = true;
+    for i in lo..hi { if !torn_tail(&d, w, flipped(j.as_bytes(), i).as_bytes()) { all = false } };
+    all && run(&d, w) == 0
+}
+
+#[test]
+fn a_flip_in_the_last_record_is_a_torn_tail() with Alloc, Loopback, Panic {
+    if !torn_flips(84, 99) { Panic.panic("a flip in the last record was not read as a torn tail") }
+}
+
+#[test]
+fn a_flip_in_its_second_half_is_too() with Alloc, Loopback, Panic {
+    if !torn_flips(99, 114) { Panic.panic("a flip in the last record was not read as a torn tail") }
 }
 
 #[test]

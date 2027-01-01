@@ -1,0 +1,100 @@
+//! Redis's patterns, for `KEYS`, `SCAN … MATCH` and `PSUBSCRIBE`: `*`, `?`, `[a-c]`, `[^a]` and
+//! `\` before a byte that stands for itself.
+use std::test::{assert_eq};
+
+/// Whether the whole of `text` matches `pattern`. It takes `O(pattern · text)` steps at most,
+/// whatever the pattern: of the `*`s met only the last is ever tried again, since what an
+/// earlier one could take instead, the last could too.
+pub fn matches(pattern: &[u8], text: &[u8]) -> Bool {
+    // What follows the last `*`, and the text it may begin at.
+    let retry: Option<(&[u8], &[u8])> = None;
+    loop {
+        if let [b'*', rest @ ..] = pattern {
+            pattern = rest;
+            retry = Some((pattern, text));
+            continue
+        };
+        if text.is_empty() && pattern.is_empty() { return true };
+        if let [c, more @ ..] = text && let Some(rest) = one(pattern, *c) {
+            pattern = rest;
+            text = more;
+            continue
+        };
+        let (after, from) = retry ?? return false;
+        let [_, more @ ..] = from else { return false };
+        pattern = after;
+        text = more;
+        retry = Some((after, more))
+    }
+}
+
+// Whether the first part of `pattern` matches the byte `c`: what follows that part.
+fn one(pattern: &[u8], c: u8) -> Option<&{pattern} [u8]> {
+    let (yes, rest) = match pattern {
+        [] => return None,
+        [b'?', rest @ ..] => (true, rest),
+        [b'[', rest @ ..] => class(rest, c),
+        [b'\\', x, rest @ ..] => (*x == c, rest),
+        [x, rest @ ..] => (*x == c, rest),
+    };
+    if yes { Some(rest) } else { None }
+}
+
+// Whether `c` is in the class that begins `pattern`, and what follows its `]`. One that never closes
+// ends where the pattern does.
+fn class(pattern: &[u8], c: u8) -> (Bool, &{pattern} [u8]) {
+    let (not, rest) = match pattern {
+        [b'^', rest @ ..] => (true, rest),
+        _ => (false, pattern),
+    };
+    let found = false;
+    loop {
+        rest = match rest {
+            [] => return (found != not, rest),
+            [b']', after @ ..] => return (found != not, after),
+            [b'\\', x, after @ ..] => {
+                found |= *x == c;
+                after
+            },
+            [a, b'-', b, after @ ..] => {
+                found |= if *a <= *b { *a <= c <= *b } else { *b <= c <= *a };
+                after
+            },
+            [x, after @ ..] => {
+                found |= *x == c;
+                after
+            },
+        }
+    }
+}
+
+#[test]
+fn matches_as_redis_does() with Alloc, Panic {
+    // The pattern, a text that matches it and one that does not.
+    let cases: [(&[u8], &[u8], &[u8]); 14] = [
+        (b"", b"", b"a"),
+        (b"*", b"", b""),
+        (b"a*", b"a", b"ba"),
+        (b"*a*b", b"xaxbab", b"xaxba"),
+        (b"h?llo", b"hello", b"hllo"),
+        (b"h[ae]llo", b"hallo", b"hillo"),
+        (b"h[^e]llo", b"hallo", b"hello"),
+        (b"h[a-c]llo", b"hbllo", b"hdllo"),
+        (b"h[c-a]llo", b"hbllo", b"hdllo"),
+        (b"[a\\]b]", b"]", b"\\"),
+        (b"\\*a", b"*a", b"ba"),
+        (b"a\\", b"a\\", b"a"),
+        (b"[ab", b"a", b"c"),
+        (b"news.*.[0-9]", b"news.art.7", b"news.art.77"),
+    ];
+    for (pattern, yes, no) in &cases {
+        assert_eq((*pattern, matches(*pattern, *yes)), (*pattern, true));
+        if !no.is_empty() { assert_eq((*pattern, matches(*pattern, *no)), (*pattern, false)) }
+    }
+}
+
+#[test]
+fn many_stars_take_no_longer() with Alloc, Panic {
+    let text = b"a".repeat(400) ?? return;
+    assert_eq(matches(b"a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", &text), false)
+}

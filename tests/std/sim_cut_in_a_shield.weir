@@ -1,0 +1,84 @@
+// A cut or a crash that meets an operation inside a `shield` cannot stop the code there: the
+// operation answers `EIO` and the code ends at its next one outside. So `Dir::write_atomic`, which
+// shields two, is tried at every operation (`std::sim::every_cut`) and on a disk that crashes at
+// random (`disk_world`): the file is the old one or the new one, whole, and the new one once told.
+use std::fs::{Dir};
+use std::memfs::{MemFs, root};
+use std::sim::{Cut, Disk, Draws, disk_world, every_cut, power_cut};
+use std::test::{assert, assert_eq};
+
+#[test]
+fn an_atomic_write_is_whole_at_every_cut() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let told = atomic(false);
+    every_cut(
+        |dir| {
+            told.store(false, SeqCst);
+            dir.write_all(b"f", b"old").expect("made")
+        },
+        |dir| told.store(dir.write_atomic(b"f", b"newer").is_ok(), SeqCst),
+        |dir, ended| {
+            let b = dir.read_all(b"f").expect("one of them");
+            let newer = &b[..] == b"newer";
+            assert(newer || &b[..] == b"old", "whole");
+            if ended || told.load(SeqCst) { assert(newer, "what was told durable") }
+        },
+    )
+}
+
+struct Leaves {
+    said: &Atomic<Int>,
+} drop {
+    self.said.store(self.said.load(SeqCst) *% 10 +% 3, SeqCst);
+}
+
+// Two shielded operations are told, the code after them runs, and the first unshielded ends it.
+#[test]
+fn a_shielded_operation_is_told_and_the_next_ends_it() with Alloc, Loopback, Panic {
+    with MemFs(slots()) {
+        let dir = root().expect("a root");
+        let said = atomic(0);
+        let cut = power_cut(0, 0, || {
+            let _held = Leaves { said: &said };
+            let told = shield { dir.mkdir(b"a").is_err() && dir.mkdir(b"b").is_err() };
+            if told { said.store(1, SeqCst) };
+            let _ = dir.mkdir(b"c");
+            said.store(2, SeqCst)
+        });
+        assert(cut is Cut::Off { .. }, "off");
+        assert_eq(said.load(SeqCst), 13);
+        assert_eq(dir.try_exists(b"a"), Ok(false))
+    }
+}
+
+#[test]
+fn an_atomic_write_survives_crashes() with Alloc, Loopback, Panic {
+    let crashes = atomic(0);
+    for seed in 0..6 {
+        let boots = atomic(0);
+        let told = atomic(0);
+        disk_world(Draws::Seed(seed), Disk { fail: 0, short: 0, full: 0, crash: 8 }, || {
+            let _ = boots.fetch_add(1, SeqCst);
+            let dir = root().expect("a root");
+            let at = match dir.read_all(b"f") {
+                Ok(b) => {
+                    assert(b.len() == 2 && b[0] == b[1], "whole");
+                    b[0].wrap::<Int>()
+                },
+                Err(_) => 0,
+            };
+            assert(told.load(SeqCst) <= at, "what was told durable");
+            for n in at +% 1..=4 {
+                let d = n.wrap::<u8>();
+                if dir.write_atomic(b"f", &[d, d]).is_ok() { told.store(n, SeqCst) }
+            }
+        });
+        let _ = crashes.fetch_add(boots.load(SeqCst) -% 1, SeqCst);
+    };
+    assert(crashes.load(SeqCst) > 0, "a crash met one")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

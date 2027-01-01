@@ -1,0 +1,162 @@
+//! What a command's arguments say, and numbers written as Redis writes them.
+use std::buf::{Buf};
+use std::bytes::{put_int};
+use std::cmp::{min};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use db::{NOT_FLOAT, NOT_INTEGER, NOT_POSITIVE, Refusal};
+use resp::{Reply, Request};
+
+/// The integer that `b` is the text of, written the one way: no `+`, no zero ahead.
+pub fn integer(b: &[u8]) -> Option<Int> {
+    match b {
+        [b'0'] => Some(0),
+        [b'1'..=b'9', ..] | [b'-', b'1'..=b'9', ..] => b.parse_int().ok(),
+        _ => None,
+    }
+}
+
+/// The number that `b` is the text of: an infinity where it is called one, and none where its
+/// digits are of a number too large.
+pub fn number(b: &[u8]) -> Option<f64> {
+    let x = b.parse_f64().ok()?;
+    let named = !b.iter().any(|c| *c is b'0'..=b'9');
+    if x.is_finite() || (named && !x.is_nan()) { Some(x) } else { None }
+}
+
+/// Argument `i` as an integer.
+pub fn int(r: Request, i: usize) -> Int with Throw<Refusal> {
+    integer(r.arg(i)) ?? throw(NOT_INTEGER)
+}
+
+/// Argument `i` as an integer not below 0.
+pub fn count(r: Request, i: usize) -> usize with Throw<Refusal> {
+    usize::try_from(integer(r.arg(i)) ?? throw(NOT_POSITIVE)) ?? throw(NOT_POSITIVE)
+}
+
+/// Argument `i` as a number.
+pub fn float(r: Request, i: usize) -> f64 with Throw<Refusal> {
+    number(r.arg(i)) ?? throw(NOT_FLOAT)
+}
+
+/// Whether argument `i` is this word, in either case.
+pub fn is(r: Request, i: usize, word: Str) -> Bool {
+    r.arg(i).eq_ignore_ascii_case(word.as_bytes())
+}
+
+/// The places `lo..hi` that the ends `from` and `to` name in a sequence of `len`: both are taken
+/// in, and one below 0 counts from the end.
+pub fn places(from: Int, to: Int, len: usize) -> (usize, usize) {
+    let n = len.wrap::<Int>();
+    let lo = usize::try_from(if from < 0 { from +% n } else { from }) ?? 0;
+    // The end itself is in, so it is of what comes before the next one; the largest has no next.
+    let hi = usize::try_from(if to < 0 { to +% n } else { to } +| 1) ?? 0;
+    let hi = min(hi, len);
+    if lo < hi { (lo, hi) } else { (0, 0) }
+}
+
+/// Appends `x` as Redis writes a score: the fewest digits that read back as `x`, with a power of ten
+/// where they would lie far from the point.
+pub fn put_float(out: &mut Buf<u8>, x: f64) with Alloc, Panic {
+    if x.abs() < 9e18 && x.trunc() == x { return put_int(out, x.sat::<Int>()) };
+    if !x.is_finite() { return out.extend_from_slice(if 0.0 < x { b"inf" } else { b"-inf" }) };
+    if x < 0.0 { out.push(b'-') };
+    // One digit, the others after a point, and the power of ten of the first.
+    let text = String::from_fmt(f"{x.abs():e}");
+    let (digits, power) = text.as_bytes().split_once(b'e') ?? (text.as_bytes(), b"0");
+    let power = integer(power) ?? 0;
+    let (first, rest) = digits.split_once(b'.') ?? (digits, b"");
+    // The power of ten of the last.
+    let last = power - rest.len().wrap::<Int>();
+    let far = power.unsigned_abs().sat::<usize>();
+    if 0 <= last && far < rest.len() + 8 {
+        out.extend_from_slice(first);
+        out.extend_from_slice(rest);
+        for _ in 0..last { out.push(b'0') }
+    } else if last < 0 && (-7 < last || far < 4) {
+        if power < 0 {
+            out.extend_from_slice(b"0.");
+            for _ in 1..far { out.push(b'0') };
+            out.extend_from_slice(first);
+            out.extend_from_slice(rest)
+        } else {
+            let (whole, part) = rest.try_split_at(far) ?? (rest, b"");
+            out.extend_from_slice(first);
+            out.extend_from_slice(whole);
+            out.push(b'.');
+            out.extend_from_slice(part)
+        }
+    } else {
+        out.extend_from_slice(digits);
+        out.extend_from_slice(if power < 0 { b"e-" } else { b"e+" });
+        put_int(out, power.unsigned_abs().sat::<Int>())
+    }
+}
+
+/// Replies with a number, as its text.
+pub fn reply_float(out: &mut Reply, x: f64) with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    put_float(&mut text, x);
+    out.bulk(&text)
+}
+
+#[test]
+fn an_integer_is_written_one_way() with Alloc, Panic {
+    let cases: [(&[u8], Option<Int>); 9] = [
+        (b"0", Some(0)),
+        (b"-12", Some(-12)),
+        (b"9223372036854775807", Some(Int::MAX)),
+        (b"9223372036854775808", None),
+        (b"", None),
+        (b"+1", None),
+        (b"01", None),
+        (b"-0", None),
+        (b"1 ", None),
+    ];
+    for (text, want) in &cases { assert_eq((*text, integer(*text)), (*text, *want)) }
+}
+
+#[test]
+fn ends_name_places() with Alloc, Panic {
+    let cases: [(Int, Int, (usize, usize)); 8] = [
+        (0, -1, (0, 5)),
+        (-2, -1, (3, 5)),
+        (-100, 100, (0, 5)),
+        (3, 1, (0, 0)),
+        (5, 9, (0, 0)),
+        (0, -6, (0, 0)),
+        (Int::MIN, Int::MAX, (0, 5)),
+        (4, 4, (4, 5)),
+    ];
+    for &(from, to, want) in &cases { assert_eq((from, to, places(from, to, 5)), (from, to, want)) }
+}
+
+// Each number and what redis-server 8.8 answers for it.
+#[test]
+fn numbers_are_written_as_redis_does() with Alloc, Panic {
+    let cases: [(f64, &[u8]); 15] = [
+        (3.0, b"3"),
+        (3.1, b"3.1"),
+        (-0.0, b"0"),
+        (1e17, b"100000000000000000"),
+        (1e20, b"1e+20"),
+        (1.5e300, b"1.5e+300"),
+        (0.0001, b"0.0001"),
+        (0.00001, b"0.00001"),
+        (0.000001, b"0.000001"),
+        (-0.0000025, b"-2.5e-6"),
+        (-12345678.9, b"-12345678.9"),
+        (123456789012345680000.0, b"123456789012345680000"),
+        (1.5e-9, b"1.5e-9"),
+        (1e-7, b"1e-7"),
+        (0.1 + 0.2, b"0.30000000000000004"),
+    ];
+    for (x, want) in &cases {
+        let text: Buf<u8> = Buf::new();
+        put_float(&mut text, *x);
+        assert_eq(&text[..], *want)
+    };
+    assert(number(b"nan").is_none(), "no score is not a number");
+    assert(number(b"1e400").is_none(), "a number too large is not infinity");
+    assert(number(b"-inf").is_some(), "an infinity is one")
+}

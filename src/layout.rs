@@ -62,7 +62,7 @@ pub const SLOTS: [(&str, Word); 3] = [
 /// The `Layout` of a `Slots` table's runtime state, rt.c's `WeirSlotsRt` (rt.c asserts it): one
 /// block through the table's backing, taken at `slots[c]()` and given back at `slot_drop`
 /// (R-FrameAlloc clause 1), in the interpreter and natively alike.
-pub const SLOTS_STATE: (usize, usize) = (9016, 8);
+pub const SLOTS_STATE: (usize, usize) = (9024, 8);
 /// One slot of a table's slot array, rt.c's `WeirSlot` (rt.c asserts it).
 pub const SLOT_BYTES: usize = 160;
 

@@ -1,0 +1,154 @@
+// `TimeZone::from_tzif` on bytes nobody should send: each field of a small file set wrong, the
+// refusal at its byte; every prefix; every byte changed twice, where what is still
+// taken must answer each moment and find it again; and an allocation refused at each place.
+use std::buf::{Buf};
+use std::calendar::{Timestamp};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_err, assert_ok, each_alloc_refused};
+use std::zone::{Invalid, LeapSeconds, TimeZone, ZoneError};
+
+// Two changes, two clocks (`AA` and `B`), a rule: a first table with nothing in it, a header at 51, times at
+// 95, their clocks at 111, the clocks at 113, the names at 125, the rule's line at 130.
+const SMALL: [&[u8]; 5] = [
+    b"TZif2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\0\0\0\0",
+    b"TZif2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\x02\0\0\0\x05",
+    b"\0\0\0\0\0\0\x10\0\0\0\0\0\0\0\x20\0\x01\0",
+    b"\0\0\0\0\0\0\0\0\x0E\x10\x01\x03AA\0B\0",
+    b"\nAAA0BBB,M3.5.0,M10.5.0\n",
+];
+
+fn small() -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for &p in &SMALL { b.extend_from_slice(p) };
+    b
+}
+
+// The file with `with` in place of the bytes at `at`.
+fn refuses(at: usize, by: &[u8], e: ZoneError) with Alloc, Panic {
+    let b = small();
+    for i in 0.., &c in by { b[at + i] = c };
+    assert_eq(assert_err(TimeZone::from_tzif(&b)), e)
+}
+
+fn takes(at: usize, by: &[u8]) with Alloc, Panic {
+    let b = small();
+    for i in 0.., &c in by { b[at + i] = c };
+    assert_ok(TimeZone::from_tzif(&b));
+}
+
+fn main() with Alloc, Panic {
+    takes(0, b"T");
+    assert_eq(assert_err(TimeZone::from_tzif(b"")), Invalid(0));
+    assert_eq(assert_err(TimeZone::from_tzif(b"TZi")), Invalid(3));
+    assert_eq(assert_err(TimeZone::from_tzif(b"Tzif")), Invalid(1));
+    refuses(4, b"1", Invalid(4));
+    refuses(4, b"\x01", Invalid(4));
+    // A first table that says it is longer than the file, up to the most four bytes can.
+    refuses(32, b"\xFF\xFF\xFF\xFF", Invalid(154));
+    for at in [20, 24, 28, 32, 36, 40] { refuses(at, b"\xFF\xFF\xFF\xFF", Invalid(154)) };
+    // One byte longer, and the second header is not where it should be.
+    refuses(43, b"\x02", Invalid(52));
+    refuses(53, b"I", Invalid(53));
+    // Each count of the second.
+    refuses(74, b"\x01", Invalid(71));
+    refuses(78, b"\x01", Invalid(75));
+    refuses(82, b"\x01", LeapSeconds);
+    refuses(83, b"\xFF\xFF\xFF\xFF", Invalid(154));
+    refuses(90, b"\0", Invalid(87));
+    refuses(89, b"\x01\x01", Invalid(87));
+    refuses(94, b"\0", Invalid(91));
+    refuses(93, b"\x02\x01", Invalid(91));
+    // Times that do not rise; the least there is may come first.
+    refuses(109, b"\x10", Invalid(103));
+    refuses(103, b"\xFF", Invalid(103));
+    takes(95, b"\x80\0\0\0\0\0\0\0");
+    // A clock past the two there are, offsets one second too far, a flag of 2.
+    refuses(112, b"\x02", Invalid(112));
+    takes(113, b"\0\x01\x6D\x9F");
+    refuses(113, b"\0\x01\x6D\xA0", Invalid(113));
+    takes(113, b"\xFF\xFE\x92\x61");
+    refuses(113, b"\xFF\xFE\x92\x60", Invalid(113));
+    refuses(113, b"\x80\0\0\0", Invalid(113));
+    refuses(117, b"\x02", Invalid(117));
+    // Names: past the end, an escape sequence's start, with no end.
+    refuses(118, b"\x05", Invalid(118));
+    refuses(125, b"\x1B", Invalid(125));
+    refuses(129, b"B", Invalid(124));
+    // An empty one is allowed.
+    takes(118, b"\x02");
+    // The rule's line.
+    refuses(130, b" ", Invalid(130));
+    refuses(131, b"1", Invalid(131));
+    refuses(153, b" ", Invalid(154));
+    refuses(140, b"M0", Invalid(140));
+    // Without a rule the last clock stays, and what follows the line is another's.
+    let b = small();
+    b[131] = b'\n';
+    let zone = assert_ok(TimeZone::from_tzif(&b));
+    let late = Timestamp::from_secs(4102444800).expect("in range");
+    assert_eq(
+        String::from_fmt(f"{zone.at(late)} {zone.period(late).name}").as_bytes(),
+        b"2100-01-01T00:00:00+00:00 AA",
+    )
+}
+
+#[test]
+fn every_prefix_is_refused_at_its_end() with Alloc, Panic {
+    let b = small();
+    for n in 0..b.len() { assert_eq(assert_err(TimeZone::from_tzif(&b[..n])), Invalid(n)) }
+}
+
+// Each byte of `lo..hi` set to 255, and with its lowest bit changed.
+fn mutated(lo: usize, hi: usize) with Alloc, Panic {
+    let good = small();
+    for i in lo..hi {
+        for c in [255, good[i] ^ 1] {
+            let b = small();
+            b[i] = c;
+            let Ok(zone) = TimeZone::from_tzif(&b) else { continue };
+            for secs in [-1, 4096, 1774746000] {
+                let t = Timestamp::from_secs(secs).expect("in range");
+                let there = zone.at(t);
+                assert_eq(zone.period(t).offset, there.offset());
+                let found = match zone.resolve(there.date(), there.time()) {
+                    Once(u) => u == t,
+                    Twice { earlier, later } => earlier <= t && t <= later,
+                    Skipped { .. } => false,
+                };
+                assert(found, "a moment's own reading does not find it")
+            }
+        }
+    }
+}
+
+#[test]
+fn a_byte_of_the_headers_changed() with Alloc, Panic {
+    mutated(0, 95)
+}
+
+#[test]
+fn a_byte_of_the_table_changed() with Alloc, Panic {
+    mutated(95, 130)
+}
+
+#[test]
+fn a_byte_of_the_rule_changed() with Alloc, Panic {
+    mutated(130, 154)
+}
+
+// The table and the names are freed where a later part is refused its memory.
+#[test]
+fn an_allocation_refused() with Alloc, Panic {
+    let b = small();
+    let n = each_alloc_refused(
+        || (),
+        |_| {
+            assert_ok(TimeZone::from_tzif(&b));
+        },
+        |_| (),
+    );
+    assert(2 <= n, "the names and the changes")
+}
+
+//> outcome: value ()
+//> trace:

@@ -13,7 +13,7 @@ use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{ACCEPT, CLOSE, EAGAIN, EMFILE, ENFILE, ENOMEM, FSTAT, Host, LIST, MKDIRAT, OPENAT};
 use rt::host::{CHILD_PIPE, FIND_PROGRAM, GET_OPTION, KILL, LINKAT, LOCK, RECV_FROM, SEND_TO, SET_OPTION, SET_SIZE, SPAWN};
 use rt::host::{POLL, READLINKAT, READ_AT, RECV, REMOVEAT, RENAMEAT, SEND, SHUTDOWN, SIZE, SOCKNAME};
-use rt::host::{STATAT, SYMLINKAT, SYNC, TRUNCATED, WORKERS, WRITE_AT, WRITING};
+use rt::host::{STATAT, SYMLINKAT, SYNC, TRUNCATED, UNSYNCED, WORKERS, WRITE_AT, WRITING};
 use rt::slots::{DevOp, Pending, Ran, Table, mine, own_op, shared};
 use rt::sys::{At, Heap, copy, halt, out_of_memory};
 
@@ -270,6 +270,8 @@ pub fn pass_cancels() with Free, Futex, Host {
 struct Synced: copy {
     wrote: u64,
     synced: u64,
+    // Opened so that its close brings nothing there.
+    never: Bool,
 }
 
 struct Descriptors {
@@ -287,7 +289,7 @@ fn with_synced(fd: i64, f: fn(&mut Synced)) with Alloc, Futex {
     lock(Word::new(at));
     let d: At<Descriptors> = At(at);
     let of = &mut d.get().of;
-    while of.len() <= i { of.push(Synced { wrote: 0, synced: 0 }) };
+    while of.len() <= i { of.push(Synced { wrote: 0, synced: 0, never: false }) };
     if i < of.len() { f(&mut of[i]) };
     unlock(Word::new(at))
 }
@@ -314,7 +316,8 @@ fn note_written(p: &Pending, val: i64) with Alloc, Futex {
     match p.op {
         OPENAT if p.x & WRITING != 0 => {
             let wrote = if p.x & TRUNCATED != 0 { 1u64 } else { 0 };
-            with_synced(val, |s| { *s = Synced { wrote, synced: 0 } })
+            let never = p.x & UNSYNCED != 0;
+            with_synced(val, |s| { *s = Synced { wrote, synced: 0, never } })
         },
         WRITE_AT | SET_SIZE => with_synced(p.fd(), |s| { s.wrote +%= 1 }),
         SYNC => with_synced(p.fd(), |s| if s.synced < p.seen { s.synced = p.seen }),
@@ -327,49 +330,63 @@ fn note_written(p: &Pending, val: i64) with Alloc, Futex {
 fn owes(fd: i64) -> Bool with Alloc, Futex {
     let owes = false;
     with_synced(fd, |s| {
-        owes = s.wrote != s.synced;
-        *s = Synced { wrote: 0, synced: 0 }
+        owes = !s.never && s.wrote != s.synced;
+        *s = Synced { wrote: 0, synced: 0, never: false }
     });
     owes
 }
 
 // ── What crosses ──
 
-// The ops whose first operand is a descriptor, a bit for the code of each: RECV to ACCEPT, OPENAT, POLL,
-// MKDIRAT to LIST, SYNC, STATAT to SOCKNAME, LINKAT to LOCK, SEND_TO to GET_OPTION, CHILD_PIPE, KILL,
-// FIND_PROGRAM.
-const ON_FD: u64 = 0x1F | 1 << 6 | 1 << 8 | 0x1F << 13 | 1 << 20 | 0x3F << 22 | 7 << 29 | 0xF << 33 | 3 << 39 | 1 << 42;
-
 // `p` for the real device, at an address of this thread's.
 #[inline(always)]
 pub fn crossing(p: &Pending) -> usize with Alloc, Futex {
-    if p.op == SPAWN { return of_spawn(p) };
     let to = own_op();
-    let (fd, y) = if p.op == CLOSE {
-        (p.x, if owes(p.x) { 1i64 } else { 0 })
-    } else {
-        (if ON_FD >> (p.op.wrap::<u64>() & 63) & 1 == 1 { p.fd() } else { -1 }, p.y)
+    let (fd, y) = match p.op {
+        // The ops whose descriptor is their first operand.
+        RECV
+        | SEND
+        | READ_AT
+        | WRITE_AT
+        | ACCEPT
+        | POLL
+        | OPENAT
+        | MKDIRAT
+        | REMOVEAT
+        | RENAMEAT
+        | SIZE
+        | LIST
+        | SYNC
+        | STATAT
+        | FSTAT
+        | READLINKAT
+        | SYMLINKAT
+        | LINKAT
+        | SET_SIZE
+        | LOCK
+        | SEND_TO
+        | RECV_FROM
+        | SET_OPTION
+        | GET_OPTION
+        | SPAWN
+        | CHILD_PIPE
+        | KILL
+        | FIND_PROGRAM
+        | SHUTDOWN
+        | SOCKNAME => (p.fd(), p.y),
+        CLOSE => (p.x, if owes(p.x) { 1 } else { 0 }),
+        _ => (-1, p.y),
     };
     *to.get() = DevOp { op: p.op, fd, buf: p.b, len: p.len, x: p.x, y, buf2: p.b2, len2: p.len2 };
+    if p.op == SPAWN { from_directory(p, to.get()) };
     to.0
 }
 
+// The directory of a SPAWN, its second descriptor, came where a first buffer does.
 #[inline(never)]
-fn of_spawn(p: &Pending) -> usize {
-    let to = own_op();
-    // The directory, its second descriptor, came where a first buffer does.
+fn from_directory(p: &Pending, to: &mut DevOp) {
     let dir = *At::<i64>(p.b).get();
-    *to.get() = DevOp {
-        op: SPAWN,
-        fd: p.fd(),
-        buf: p.b2,
-        len: p.len2,
-        x: dir,
-        y: 0,
-        buf2: 0,
-        len2: 0,
-    };
-    to.0
+    *to = DevOp { op: SPAWN, fd: p.fd(), buf: p.b2, len: p.len2, x: dir, y: 0, buf2: 0, len2: 0 }
 }
 
 // Submits `p` on this thread's worker.

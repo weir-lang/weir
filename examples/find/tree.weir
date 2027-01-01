@@ -1,0 +1,285 @@
+// The files beneath a directory, in the order of their names, less those its `.gitignore` files
+// and the like leave out.
+//
+//   weir test examples/find/tree.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, FileType, Fs, Listing};
+use std::memfs::{MemFs, root};
+use std::test::{assert_eq};
+use ignore::{Ignore, Keep, Rules};
+
+// A directory the walk is inside of.
+struct Level {
+    dir: Dir,
+    entries: Listing,
+    next: usize,
+    // How much of the walk's path names the directory, its last `/` included.
+    len: usize,
+    git: Rules,
+    // What an `.ignore` file says, which goes before any `.gitignore`.
+    other: Rules,
+    // A repository of its own: no `.gitignore` above it speaks of what is in it.
+    top: Bool,
+    // The directory it is in.
+    up: Option<Box<Level>>,
+}
+
+// What a walk leaves out.
+pub struct Filter {
+    // The patterns of the command line, which go before every file's.
+    globs: Rules,
+    only_globs: Bool,
+    hidden: Bool,
+    ignore_files: Bool,
+}
+
+impl Filter {
+    // `hidden`: hidden files are walked. `ignore_files`: `.gitignore` and `.ignore` are read.
+    pub fn new(hidden: Bool, ignore_files: Bool) -> Filter with Alloc {
+        Filter { globs: Rules::new(0), only_globs: false, hidden, ignore_files }
+    }
+
+    // Only files that match `pattern`, or none that do after a `!`: a line of a `.gitignore` the
+    // other way about.
+    pub fn glob(&mut self, pattern: &[u8]) with Alloc {
+        match pattern {
+            [b'!', rest @ ..] => self.globs.add(rest),
+            _ => {
+                let line = Buf::from_slice(b"!");
+                line.extend_from_slice(pattern);
+                self.globs.add(&line);
+                self.only_globs = true
+            },
+        }
+    }
+}
+
+pub struct Tree {
+    filter: &Filter,
+    path: Buf<u8>,
+    level: Option<Box<Level>>,
+}
+
+impl Tree {
+    // A walk of nothing: `enter` gives it a directory.
+    pub fn new(filter: &Filter) -> Tree with Alloc {
+        Tree { filter, path: Buf::new(), level: None }
+    }
+
+    // The path answered last, or the one an error is about.
+    pub fn path(&self) -> &[u8] {
+        &self.path
+    }
+
+    // Goes into the directory `path` beneath `dir`, `dir` itself when it is empty. The rules of the
+    // directories on the way to it hold in it too.
+    pub fn enter(&mut self, dir: &Dir, path: &[u8]) -> Result<Unit, ErrorKind> with
+        Alloc portable,
+        Fs,
+    {
+        self.level = None;
+        self.path.clear();
+        if path.is_empty() { return self.list(dir.open_dir(b".")?) };
+        // One of them that cannot be read has no rules to give.
+        let _ = self.above(dir, b".");
+        for part in path.split_inclusive(b'/') {
+            self.path.extend_from_slice(part);
+            if self.path.len() < path.len() {
+                let _ = self.above(dir, &path[..self.path.len()]);
+            }
+        };
+        if !path.ends_with(b"/") { self.path.push(b'/') };
+        self.list(dir.open_dir(path)?)
+    }
+
+    // Goes into a directory for its rules alone.
+    fn above(&mut self, dir: &Dir, path: &[u8]) -> Result<Unit, ErrorKind> with Alloc portable, Fs {
+        let r = self.list(dir.open_dir(path)?);
+        if let Some(level) = &mut self.level { level.next = level.entries.len() };
+        r
+    }
+
+    // The next file. After an error, which `path` is about, the walk goes on.
+    pub fn next(&mut self) -> Result<Option<&[u8]>, ErrorKind> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        loop {
+            let Some(level) = &mut self.level else { return Ok(None) };
+            let at = level.len;
+            self.path.truncate(at);
+            let Some((name, kind)) = level.entries.get(level.next) else {
+                let Level { up, .. } = Box::into_inner(self.level.take() ?? return Ok(None));
+                self.level = up;
+                continue
+            };
+            self.path.extend_from_slice(name);
+            level.next += 1;
+            if self.left_out(at, kind.is_dir()) { continue };
+            match kind {
+                Directory => self.down(at)?,
+                File => return Ok(Some(self.path.as_slice())),
+                _ => (),
+            }
+        }
+    }
+
+    // Goes into the directory whose name begins at `at` in `path`. It is opened by its name alone: a
+    // long path costs the system more.
+    fn down(&mut self, at: usize) -> Result<Unit, ErrorKind> with
+        Alloc portable,
+        Fs,
+        Panic portable,
+    {
+        let Some(level) = &self.level else { return Ok(()) };
+        let dir = level.dir.open_dir(&self.path[at..])?;
+        self.path.push(b'/');
+        self.list(dir)
+    }
+
+    // Lists `dir`, the directory `path`, and reads its rules.
+    fn list(&mut self, dir: Dir) -> Result<Unit, ErrorKind> with Alloc portable, Fs {
+        let entries = Listing::new();
+        dir.list(&mut entries)?;
+        let (git, other, top) = (false, false, false);
+        if self.filter.ignore_files {
+            for i in 0..entries.len() {
+                match entries.get(i) {
+                    Some((b".git", _)) => top = true,
+                    Some((b".gitignore", kind)) => git = !kind.is_dir(),
+                    Some((b".ignore", kind)) => other = !kind.is_dir(),
+                    _ => (),
+                }
+            }
+        };
+        let len = self.path.len();
+        let level = Level {
+            dir,
+            entries,
+            next: 0,
+            len,
+            git: Rules::new(len),
+            other: Rules::new(len),
+            top,
+            up: self.level.take(),
+        };
+        self.level = Some(Box::new(level));
+        if git {
+            let rules = self.rules(b".gitignore")?;
+            if let Some(level) = &mut self.level { level.git = rules }
+        };
+        if other {
+            let rules = self.rules(b".ignore")?;
+            if let Some(level) = &mut self.level { level.other = rules }
+        };
+        Ok(())
+    }
+
+    // The rules in the file `name` of the directory the walk is in.
+    fn rules(&mut self, name: &[u8]) -> Result<Rules, ErrorKind> with Alloc portable, Fs {
+        let base = self.path.len();
+        let Some(level) = &self.level else { return Ok(Rules::new(base)) };
+        self.path.extend_from_slice(name);
+        let text = level.dir.read_all(name)?;
+        self.path.truncate(base);
+        Ok(Rules::parse(&text, base))
+    }
+
+    // Whether the walk passes over `path`, whose last component begins at `at`.
+    fn left_out(&self, at: usize, is_dir: Bool) -> Bool with Panic {
+        let path = &self.path;
+        let name = &path[at..];
+        match self.filter.globs.verdict(path, name, is_dir) {
+            Some(Ignore) => return true,
+            Some(Keep) => return false,
+            None => if self.filter.only_globs && !is_dir { return true },
+        };
+        let above = &self.level;
+        while let Some(level) = above {
+            match level.other.verdict(path, name, is_dir) {
+                Some(Ignore) => return true,
+                Some(Keep) => return false,
+                None => above = &level.up,
+            }
+        };
+        let above = &self.level;
+        while let Some(level) = above {
+            match level.git.verdict(path, name, is_dir) {
+                Some(Ignore) => return true,
+                Some(Keep) => return false,
+                None => if level.top { break } else { above = &level.up },
+            }
+        };
+        !self.filter.hidden && name.starts_with(b".")
+    }
+}
+
+// The files of a tree made of `files`, a path and a text each, that a walk of `start` finds.
+fn found(filter: &Filter, start: &[u8], files: &[(&[u8], &[u8])]) -> Buf<Buf<u8>> with
+    Alloc,
+    Loopback,
+    Panic,
+{
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    for (path, text) in files {
+        if let Some((parent, _)) = path.rsplit_once(b'/') {
+            dir.create_dir_all(parent).expect("a directory")
+        };
+        dir.write_all(*path, *text).expect("a file")
+    };
+    let out: Buf<Buf<u8>> = Buf::new();
+    let tree = Tree::new(filter);
+    tree.enter(&dir, start).expect("a start");
+    while let Some(path) = tree.next().expect("a walk") { out.push(Buf::from_slice(path)) };
+    out
+}
+
+const TREE: [(&[u8], &[u8]); 12] = [
+    (b".gitignore", b"*.o\n/build/\n!.keep\n"),
+    (b".keep", b""),
+    (b".hidden", b""),
+    (b"a.o", b""),
+    (b"b", b""),
+    (b"build/x", b""),
+    (b"src/.gitignore", b"!main.o\nsecret\n"),
+    (b"src/build/x", b""),
+    (b"src/lib/other.o", b""),
+    (b"src/lib/secret", b""),
+    (b"src/main.o", b""),
+    (b"src.c", b""),
+];
+
+fn expect(filter: &Filter, start: &[u8], want: &[&[u8]]) with Alloc, Loopback, Panic {
+    let got = found(filter, start, &TREE);
+    assert_eq(got.len(), want.len());
+    for g in &got, &w in want { assert_eq(g.as_bytes(), w) }
+}
+
+#[test]
+fn files_come_in_order_and_rules_hold_below_their_directory() with Alloc, Loopback, Panic {
+    let want = [&b".keep"[..], b"b", b"src/build/x", b"src/main.o", b"src.c"];
+    expect(&Filter::new(false, true), b"", &want)
+}
+
+#[test]
+fn a_walk_that_starts_below_keeps_the_rules_above() with Alloc, Loopback, Panic {
+    expect(&Filter::new(false, true), b"src", &[b"src/build/x", b"src/main.o"]);
+    expect(&Filter::new(false, true), b"./src/", &[b"./src/build/x", b"./src/main.o"])
+}
+
+#[test]
+fn globs_go_before_files() with Alloc, Loopback, Panic {
+    let filter = Filter::new(false, true);
+    filter.glob(b"*.o");
+    filter.glob(b"!main.o");
+    expect(&filter, b"", &[b"a.o", b"src/lib/other.o"])
+}
+
+#[test]
+fn ignore_files_may_be_left_unread() with Alloc, Loopback, Panic {
+    let filter = Filter::new(true, false);
+    assert_eq(found(&filter, b"", &TREE).len(), TREE.len())
+}

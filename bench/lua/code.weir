@@ -1,0 +1,262 @@
+// The code a function is compiled to: instructions over a frame of registers, as Lua's own machine
+// has. A register is a place on the stack counted from the function's base, so an operand is read
+// with one addition, and a call's arguments are its callee's first registers, moved by nobody.
+//
+// An instruction is 8 bytes: a tag, and operands that the enum's variants name.
+use std::buf::{Buf};
+use number::{BinOp};
+use value::{StrId, Value};
+
+// As a count of arguments or results: as many as there are, up to the top the last call or `...`
+// left.
+pub const OPEN: u8 = 255;
+
+// The items of a constructor that are held in registers before they are stored.
+pub const BATCH: usize = 50;
+
+pub enum Op: forget copy {
+    Move { to: u8, from: u8 },
+    // `count` registers from `to` on.
+    LoadNil { to: u8, count: u8 },
+    LoadBoolean { to: u8, value: Bool },
+    LoadInteger { to: u8, value: i16 },
+    // A constant by its place, of which `high` is the third byte.
+    Load { to: u8, high: u8, low: u16 },
+
+    // Shared variables. `Share` puts the value of a register in a new cell, and the cell there.
+    Share { at: u8 },
+    ReadCell { to: u8, cell: u8 },
+    WriteCell { cell: u8, from: u8 },
+    Upvalue { to: u8, up: u8 },
+    ReadUpCell { to: u8, up: u8 },
+    WriteUpCell { up: u8, from: u8 },
+
+    ReadGlobal { to: u8, name: u16 },
+    WriteGlobal { from: u8, name: u16 },
+    Get { to: u8, object: u8, key: u8 },
+    GetField { to: u8, object: u8, name: u16 },
+    Set { object: u8, key: u8, from: u8 },
+    SetField { object: u8, from: u8, name: u16 },
+    // The method in `to` and its object after it, a call's first two registers.
+    Method { to: u8, object: u8, name: u16 },
+    NewTable { to: u8, items: u8, fields: u16 },
+    // The registers after `table` are its items after the first `batch * BATCH`.
+    SetItems { table: u8, count: u8, batch: u16 },
+    NewClosure { to: u8, function: u16 },
+
+    Add { to: u8, left: u8, right: u8 },
+    Sub { to: u8, left: u8, right: u8 },
+    Mul { to: u8, left: u8, right: u8 },
+    Div { to: u8, left: u8, right: u8 },
+    Mod { to: u8, left: u8, right: u8 },
+    IDiv { to: u8, left: u8, right: u8 },
+    Arith { op: BinOp, to: u8, left: u8, right: u8 },
+    // The right operand a constant, a number.
+    AddK { to: u8, left: u8, right: u16 },
+    SubK { to: u8, left: u8, right: u16 },
+    MulK { to: u8, left: u8, right: u16 },
+    DivK { to: u8, left: u8, right: u16 },
+    ModK { to: u8, left: u8, right: u16 },
+    IDivK { to: u8, left: u8, right: u16 },
+    Neg { to: u8, from: u8 },
+    BitNot { to: u8, from: u8 },
+    Not { to: u8, from: u8 },
+    Len { to: u8, from: u8 },
+    // Of `count` registers from `first` on.
+    Concat { to: u8, first: u8, count: u8 },
+
+    Jump { target: u16 },
+    // To `target` when the test's answer is `when`.
+    JumpIf { when: Bool, test: u8, target: u16 },
+    JumpEqual { when: Bool, left: u8, right: u8, target: u16 },
+    JumpLess { when: Bool, left: u8, right: u8, target: u16 },
+    JumpAtMost { when: Bool, left: u8, right: u8, target: u16 },
+    // The right operand a constant: of any type for equality, else a number.
+    JumpEqualK { when: Bool, left: u8, right: u16, target: u16 },
+    JumpLessK { when: Bool, left: u8, right: u16, target: u16 },
+    JumpAtMostK { when: Bool, left: u8, right: u16, target: u16 },
+    JumpGreaterK { when: Bool, left: u8, right: u16, target: u16 },
+    JumpAtLeastK { when: Bool, left: u8, right: u16, target: u16 },
+
+    // The function in `at`, its arguments after it; the results from `at` on.
+    Call { at: u8, args: u8, results: u8 },
+    TailCall { at: u8, args: u8 },
+    Return { first: u8, count: u8 },
+    ReturnOne { from: u8 },
+    ReturnNone,
+    Varargs { to: u8, count: u8 },
+
+    // A numeric loop's index, count of rounds left (or limit, of floats) and step are in `at` and
+    // the two after it, its variable in the third after it.
+    ForStart { at: u8, target: u16 },
+    ForNext { at: u8, target: u16 },
+    // A generic loop's function, state and control are in `at` and the two after it, its variables
+    // after those. `ForTest` goes on to `target` unless the first is nil.
+    ForCall { at: u8, results: u8 },
+    ForTest { at: u8, target: u16 },
+}
+
+pub struct Proto {
+    pub code: Buf<Op>,
+    pub constants: Buf<Value>,
+    // The registers it uses: its parameters, then its other variables and what it works on.
+    pub registers: usize,
+    pub params: usize,
+    pub vararg: Bool,
+    // Where a closure of it takes each upvalue from, in the function around it.
+    pub captures: Buf<Capture>,
+
+    // For messages: the line of each instruction, the line it starts on, and its names.
+    pub lines: Buf<u32>,
+    pub line: u32,
+    pub names: Buf<LocalName>,
+    pub upvalues: Buf<StrId>,
+}
+
+pub enum Capture: copy {
+    Register(u8),
+    Upvalue(u8),
+}
+
+// A variable is in a register from one instruction to another.
+pub struct LocalName: copy {
+    pub name: StrId,
+    pub register: u8,
+    pub from: u32,
+    pub to: u32,
+}
+
+#[inline]
+pub fn wide(high: u8, low: u16) -> usize {
+    usize::from(high) << 16 | usize::from(low)
+}
+
+const _: Unit = eight_bytes();
+
+fn eight_bytes() with Panic {
+    if size_of::<Op>() != 8 { Panic.panic("an instruction is 8 bytes") }
+}
+
+impl Proto {
+    pub fn new() -> Proto with Alloc {
+        Proto {
+            code: Buf::new(),
+            constants: Buf::new(),
+            registers: 0,
+            params: 0,
+            vararg: false,
+            captures: Buf::new(),
+            lines: Buf::new(),
+            line: 0,
+            names: Buf::new(),
+            upvalues: Buf::new(),
+        }
+    }
+
+    // A function that calls its first upvalue with its second: how the library hands out a function
+    // of its own that has a state.
+    pub fn bound() -> Proto with Alloc {
+        let p = Proto::new();
+        p.registers = 2;
+        for op in [
+            Op::Upvalue { to: 0, up: 0 },
+            Op::Upvalue { to: 1, up: 1 },
+            Call { at: 0, args: 1, results: OPEN },
+            Return { first: 0, count: OPEN },
+        ] {
+            p.code.push(op);
+            p.lines.push(0)
+        };
+        p
+    }
+
+    // What the program calls the value that `register` holds at instruction `at`: what kind of name
+    // it is, and the name.
+    pub fn describe(&self, at: usize, register: u8) -> Option<(Str, StrId)> with Panic {
+        for n in self.names.iter().rev() {
+            if n.register == register && u32::try_from(at)? in n.from..n.to {
+                return Some(("local", n.name))
+            }
+        };
+        // The instruction that put it there: the last before `at`, as nothing between jumps.
+        for i in (0..at).iter().rev() {
+            let (to, kind, name) = match self.code[i] {
+                ReadGlobal { to, name } => (to, "global", self.text(usize::from(name))),
+                GetField { to, name, .. } => (to, "field", self.text(usize::from(name))),
+                Method { to, name, .. } => (to, "method", self.text(usize::from(name))),
+                Load { to, high, low } => (to, "constant", self.text(wide(high, low))),
+                Op::Upvalue { to, up } | ReadUpCell { to, up } => {
+                    (to, "upvalue", Some(self.upvalues[up]))
+                },
+                ReadCell { to, cell } if to == register => return self.describe(i, cell),
+                op => {
+                    if op.writes(register) { return None };
+                    continue
+                },
+            };
+            if to == register {
+                // Unless a jump may have gone past it, as over the `b` of `a and b`.
+                let skipped = self.code[..i].iter().any(|op| op.target() in i + 1..=at);
+                return if skipped { None } else { Some((kind, name?)) }
+            }
+        };
+        None
+    }
+
+    fn text(&self, constant: usize) -> Option<StrId> with Panic {
+        if let String(s) = self.constants[constant] { Some(s) } else { None }
+    }
+}
+
+impl Op {
+    // Where it may jump to; 0, where no jump goes, for an instruction that does not.
+    fn target(self) -> usize {
+        match self {
+            Jump { target }
+            | JumpIf { target, .. }
+            | JumpEqual { target, .. }
+            | JumpLess { target, .. }
+            | JumpAtMost { target, .. }
+            | JumpEqualK { target, .. }
+            | JumpLessK { target, .. }
+            | JumpAtMostK { target, .. }
+            | JumpGreaterK { target, .. }
+            | JumpAtLeastK { target, .. }
+            | ForStart { target, .. } => usize::from(target),
+            _ => 0,
+        }
+    }
+
+    fn writes(self, register: u8) -> Bool {
+        match self {
+            Move { to, .. }
+            | LoadInteger { to, .. }
+            | LoadBoolean { to, .. }
+            | Get { to, .. }
+            | NewTable { to, .. }
+            | NewClosure { to, .. }
+            | Add { to, .. }
+            | Sub { to, .. }
+            | Mul { to, .. }
+            | Div { to, .. }
+            | Mod { to, .. }
+            | IDiv { to, .. }
+            | Arith { to, .. }
+            | AddK { to, .. }
+            | SubK { to, .. }
+            | MulK { to, .. }
+            | DivK { to, .. }
+            | ModK { to, .. }
+            | IDivK { to, .. }
+            | Neg { to, .. }
+            | BitNot { to, .. }
+            | Not { to, .. }
+            | Len { to, .. }
+            | Concat { to, .. } => to == register,
+            LoadNil { to, .. } | Varargs { to, .. } => to <= register,
+            // A call leaves its results from there on.
+            Call { at, .. } => at <= register,
+            _ => false,
+        }
+    }
+}

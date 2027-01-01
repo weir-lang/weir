@@ -7,7 +7,7 @@ use std::error::{ErrorKind};
 use std::filelock::{Exclusive, FileLock, Shared, try_lock};
 use std::fs::{Dir, Fs};
 use std::memfs::{MemFs, root};
-use std::sim::{failing};
+use std::sim::{Disk, disk_faults, each_fault};
 use std::test::{assert, assert_eq};
 
 fn is_free(dir: &Dir) -> Result<Bool, ErrorKind> with Fs {
@@ -73,12 +73,18 @@ fn written(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic 
 fn a_failed_operation_leaves_no_lock() with Alloc, Loopback, Panic {
     with MemFs(slots());
     let dir = root().expect("a root");
-    for n in 0..4 {
-        let (got, failed) = failing(n, 5, || is_free(&dir));
-        assert_eq(failed, n < 3);
-        assert_eq(got, if n < 2 { Err(InputOutputError) } else { Ok(true) });
+    let errors = 0;
+    let n = each_fault(|fault| {
+        let got = disk_faults(Disk { fail: 1, names: 1 }, || is_free(&dir));
+        if got.is_err() {
+            assert(fault.struck(), "an error of no fault");
+            errors += 1
+        };
+        assert_eq(got, if got.is_err() { Err(InputOutputError) } else { Ok(true) });
         assert_eq(is_free(&dir), Ok(true))
-    }
+    });
+    // The open, the lock, and a close whose error nothing hears.
+    assert_eq((n, errors), (3, 2))
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
