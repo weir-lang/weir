@@ -1,0 +1,93 @@
+// std::grapheme's table: what each code point is to the rules of UAX #29's extended grapheme clusters,
+// the Grapheme_Cluster_Break, Extended_Pictographic and Indic_Conjunct_Break of it as one number.
+use std::buf::{Buf};
+use std::string::{String};
+use unicode::data::{N, Ucd};
+use unicode::tables::{row_of, table};
+
+// The numbers, as std/grapheme.weir's constants name them.
+const OTHER: u16 = 0;
+const CONTROL: u16 = 1;
+const EXTEND: u16 = 2;
+const EXTEND_ALONE: u16 = 3;
+const LINKER: u16 = 4;
+const LINKER_BASE: u16 = 5;
+const JOINER: u16 = 6;
+const REGIONAL: u16 = 7;
+const PREPEND: u16 = 8;
+const SPACING: u16 = 9;
+const LEADING: u16 = 10;
+const VOWEL: u16 = 11;
+const TRAILING: u16 = 12;
+const PICTOGRAPH: u16 = 13;
+const CONSONANT: u16 = 14;
+
+// The number of each code point. A Hangul syllable's is `OTHER`: std::grapheme tells one by arithmetic.
+fn classes(u: &Ucd) -> Buf<u16> with Alloc, Panic {
+    let of = u.values(
+        "GraphemeBreakProperty.txt",
+        OTHER,
+        |v| match v {
+            b"Control" | b"CR" | b"LF" => CONTROL,
+            // Until its Indic_Conjunct_Break is read, below.
+            b"Extend" => EXTEND_ALONE,
+            b"ZWJ" => JOINER,
+            b"Regional_Indicator" => REGIONAL,
+            b"Prepend" => PREPEND,
+            b"SpacingMark" => SPACING,
+            b"L" => LEADING,
+            b"V" => VOWEL,
+            b"T" => TRAILING,
+            b"LV" | b"LVT" => OTHER,
+            _ => panic("a Grapheme_Cluster_Break the rules have no number for"),
+        },
+    );
+    for r in u.rows("emoji-data.txt") {
+        if r.field(1) != b"Extended_Pictographic" { continue };
+        for c in r.points() { of[usize::from(c)] = both(of[usize::from(c)], PICTOGRAPH) }
+    };
+    for r in u.rows("DerivedCoreProperties.txt") {
+        if r.field(1) != b"InCB" { continue };
+        for c in r.points() {
+            let was = of[usize::from(c)];
+            of[usize::from(c)] = match r.field(2) {
+                b"Consonant" => both(was, CONSONANT),
+                b"Linker" => if was == EXTEND_ALONE { LINKER } else { both(was, LINKER_BASE) },
+                _ => match was {
+                    JOINER => JOINER,
+                    EXTEND_ALONE => EXTEND,
+                    _ => panic("what extends a conjunct extends a cluster"),
+                },
+            }
+        }
+    };
+    of
+}
+
+fn both(was: u16, now: u16) -> u16 with Panic {
+    if was != OTHER { panic("a code point of two numbers") };
+    now
+}
+
+// Three levels, as std::width's: `cluster_root[u >> 13]` numbers 64 bytes of `cluster_middle`, whose byte
+// `(u >> 7) & 63` numbers 64 of `cluster_leaves`, which have the number of `u` in the half `u & 1` of byte
+// `(u >> 1) & 63`.
+pub fn write_clusters(u: &Ucd, out: &mut String) with Alloc, Panic {
+    let of = classes(u);
+    let (root, middle, leaves): (Buf<u8>, Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new(), Buf::new());
+    for top in 0..N >> 13 {
+        let row = [0u8; 64];
+        for m in 0u32..64 {
+            let leaf = [0u8; 64];
+            for i in 0u32..128 {
+                let v = of[usize::from(top << 13 | m << 7 | i)].wrap::<u8>();
+                leaf[usize::from(i >> 1)] |= v << (4 * (i.wrap::<u8>() & 1))
+            };
+            row[usize::from(m)] = row_of(&mut leaves, &leaf)
+        };
+        root.push(row_of(&mut middle, &row))
+    };
+    table(out, b"cluster_root", &root);
+    table(out, b"cluster_middle", &middle);
+    table(out, b"cluster_leaves", &leaves)
+}

@@ -394,10 +394,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Some(TimerEnd::Due | TimerEnd::Woken(_)) => false,
             None => e.once && e.cancel,
         };
-        // A sleep's completion carries nothing a cancel would lose, so the request wins.
+        // A sleep's completion carries nothing a cancel would lose, so the request wins; so it
+        // does over a timed park whose time has not passed.
+        let runs = timer.is_some() && e.due.is_some_and(|d| self.device_clock[0] < d);
         let cancelled = requested
             && (!enabled
                 || e.op == DeviceOp::Timeout
+                || runs
                 || (!e.loopback && self.choose(Choice::DeviceCancel)));
         let fault = match finish {
             _ if cancelled => None,

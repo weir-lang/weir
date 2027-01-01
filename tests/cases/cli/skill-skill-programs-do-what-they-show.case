@@ -499,7 +499,7 @@ trace:
 -- file main.weir
 use std::buf::{Buf};
 use std::error::{ErrorKind};
-use std::io::{LineReader};
+use std::io::{ReadBuffer};
 use std::log::{Discard, Info, Log, ToStderr, info};
 use std::net::{Addr, Evented, Listener, Net, Shutdown, Socket};
 use std::sim::{Draws, Network, net_world};
@@ -543,17 +543,16 @@ impl Server {
         r
     }
 
-    // A `recv` may bring half a line or several; `LineReader` keeps what is not yet read.
+    // A `recv` may bring half a line or several; `ReadBuffer` keeps what is not yet read. A line of
+    // more than 4096 bytes is `Err(TooLong)`.
     fn answer(&self, socket: &Socket) -> Result<Unit, ErrorKind> with Alloc, Net {
-        let reader = LineReader::new();
-        let line: Buf<u8> = Buf::new();
-        while reader.read_line(&mut line, |b| socket.recv(b))? {
-            let text = line.as_slice().trim();
+        let reader = ReadBuffer::new();
+        while let Some(line) = reader.next_line(|b| socket.recv(b))? {
+            let text = line.trim();
             if text == b"quit" { return self.listener.shutdown() };
             let count = text.split(b' ').filter(|w| !w.is_empty()).count();
             let _ = self.words.fetch_add(u64::from(count), SeqCst);
-            socket.send_all(String::from_fmt(f"{count}\n").as_bytes())?;
-            line.clear()
+            socket.send_all(String::from_fmt(f"{count}\n").as_bytes())?
         }
         Ok(())
     }

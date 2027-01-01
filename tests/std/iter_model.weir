@@ -1,0 +1,173 @@
+// Each adapter against a loop, for every input of up to four items: those with a back end pulled
+// from both ends in every order of front and back; the others from the front; and each over items
+// that own memory, left after every number of pulls (a leak or a second drop ends the run).
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String};
+use std::test::{assert_eq};
+
+// Pulls from the back where the bit of `turns` is 1, until the end: what is met stands where it
+// would in `want`, and nothing is left over.
+fn either_end(turns: u32, want: &Buf<Int>, pull: fn(Bool) -> Option<Int>) with Alloc, Panic {
+    let (lo, hi) = (0usize, want.len());
+    let t = turns;
+    loop {
+        let back = t & 1 == 1;
+        t >>= 1;
+        let x = pull(back);
+        if lo == hi {
+            assert_eq(x, None);
+            return
+        };
+        if back {
+            hi -= 1;
+            assert_eq(x, Some(want[hi]))
+        } else {
+            assert_eq(x, Some(want[lo]));
+            lo += 1
+        }
+    }
+}
+
+fn odd(x: Int) -> Bool {
+    x & 1 == 1
+}
+
+#[test]
+fn from_either_end() with Alloc, Panic {
+    for n in 0..5 {
+        let xs: Buf<Int> = (0..n).iter().collect();
+        let (odds, times, placed): (
+            Buf<Int>,
+            Buf<Int>,
+            Buf<Int>,
+        ) = (Buf::new(), Buf::new(), Buf::new());
+        for &x in &xs {
+            if odd(x) { odds.push(x) };
+            times.push(x * 10);
+            placed.push(x * 11)
+        };
+        for turns in 0u32..32 {
+            let it = (0..n).iter();
+            either_end(turns, &xs, |back| if back { it.next_back() } else { it.next() });
+            let it = xs.iter().copied();
+            either_end(turns, &xs, |back| if back { it.next_back() } else { it.next() });
+            let it = xs.iter().map(|x| *x * 10);
+            either_end(turns, &times, |back| if back { it.next_back() } else { it.next() });
+            let it = xs.iter().copied().filter(|x| odd(*x));
+            either_end(turns, &odds, |back| if back { it.next_back() } else { it.next() });
+            let it = xs.iter().filter_map(|x| if odd(*x) { Some(*x) } else { None });
+            either_end(turns, &odds, |back| if back { it.next_back() } else { it.next() });
+            let it = xs.iter().copied().inspect(|_| ());
+            either_end(turns, &xs, |back| if back { it.next_back() } else { it.next() });
+            let it = xs.iter().enumerate().map(|p| *p.1 * 10 + p.0.wrap::<Int>());
+            either_end(turns, &placed, |back| if back { it.next_back() } else { it.next() });
+            let it = xs.iter().copied().rev();
+            either_end(
+                turns,
+                &xs.iter().rev().copied().collect(),
+                |back| if back { it.next_back() } else { it.next() },
+            );
+        }
+    }
+}
+
+#[test]
+fn chained_from_either_end() with Alloc, Panic {
+    for n in 0..3 {
+        for m in 0..3 {
+            let both: Buf<Int> = (0..n).iter().collect();
+            for x in 7..7 + m { both.push(x) };
+            for turns in 0u32..32 {
+                let it = (0..n).iter().chain((7..7 + m).iter());
+                either_end(turns, &both, |back| if back { it.next_back() } else { it.next() })
+            }
+        }
+    }
+}
+
+fn same(got: Buf<Int>, want: &Buf<Int>) with Alloc, Panic {
+    assert_eq(got, want.clone())
+}
+
+#[test]
+fn from_the_front() with Alloc, Panic {
+    for n in 0..5 {
+        let xs: Buf<Int> = (0..n).iter().collect();
+        for k in 0..5 {
+            let (before, after, steps, sums): (
+                Buf<Int>,
+                Buf<Int>,
+                Buf<Int>,
+                Buf<Int>,
+            ) = (Buf::new(), Buf::new(), Buf::new(), Buf::new());
+            let (flat, pairs): (Buf<Int>, Buf<Int>) = (Buf::new(), Buf::new());
+            let total = 0;
+            for &x in &xs {
+                if x < k { before.push(x) } else { after.push(x) };
+                if x % (k + 1) == 0 { steps.push(x) };
+                total += x;
+                if total <= k { sums.push(total) };
+                for y in 0..x { flat.push(y) };
+                if x < k { pairs.push(x * 10 + x) }
+            };
+            same(xs.iter().copied().take_while(|x| *x < k).collect(), &before);
+            same(xs.iter().copied().skip_while(|x| *x < k).collect(), &after);
+            same(xs.iter().map_while(|x| if *x < k { Some(*x) } else { None }).collect(), &before);
+            let step = k.wrap::<usize>() + 1;
+            if 0 < step { same(xs.iter().copied().step_by(step).collect(), &steps) };
+            same(
+                xs.iter().scan(0, |t, x| {
+                    *t +%= *x;
+                    if *t <= k { Some(*t) } else { None }
+                }).collect(),
+                &sums,
+            );
+            same(xs.iter().flat_map(|x| (0..*x).iter()).collect(), &flat);
+            same(xs.iter().map(|x| (0..*x).iter()).flatten().collect(), &flat);
+            same(xs.iter().zip((0..k).iter()).map(|p| *p.0 * 10 + p.1).collect(), &pairs);
+            same(xs.iter().copied().peekable().fuse().collect(), &xs)
+        }
+    }
+}
+
+fn words(n: Int) -> Buf<String> with Alloc {
+    (0..n).iter().map(|i| String::from_fmt(f"word {i}")).collect()
+}
+
+// Pulls `k` items at most and leaves the rest to the end of `it`.
+fn left_after<I: Iterator<Item = A> + drops {Alloc}, A: owned + drops {Alloc}>(it: I, k: usize) with
+    I::E,
+    Alloc,
+{
+    let held: Buf<A> = Buf::new();
+    for _ in 0..k { if let Some(x) = it.next() { held.push(x) } };
+}
+
+#[test]
+fn owned_items_left() with Alloc {
+    for n in 0..4 {
+        for k in 0usize..5 {
+            let w = || words(n).into_iter();
+            left_after(w(), k);
+            left_after(w().filter(|s| s.as_bytes() != b"word 1"), k);
+            left_after(w().zip(words(2).into_iter()), k);
+            left_after(w().chain(words(2).into_iter()), k);
+            left_after(w().enumerate(), k);
+            left_after(w().skip(1), k);
+            left_after(w().take(2), k);
+            left_after(w().step_by(2), k);
+            left_after(w().take_while(|s| s.as_bytes() != b"word 1"), k);
+            left_after(w().skip_while(|s| s.as_bytes() != b"word 1"), k);
+            left_after(w().peekable(), k);
+            left_after(w().inspect(|_| ()), k);
+            left_after(w().map(|s| (s.byte_len(), s)), k);
+            left_after(w().flat_map(|s| words(s.byte_len().wrap::<Int>() -% 4).into_iter()), k)
+        }
+    }
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

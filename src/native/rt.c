@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #if !defined(__APPLE__)
 #include <malloc.h>
@@ -47,6 +48,8 @@
 #define par_threads rt_par_threads
 #define dev_real rt_dev_real
 #define stress_drain_us rt_stress_drain_us
+#define stress_threads rt_stress_threads
+#define threads_refused rt_refused
 #include <sys/syscall.h>
 int64_t rt_futex_call(void) { return SYS_futex; }
 #else
@@ -274,7 +277,8 @@ void weir_rt_stream_err(const char *p, size_t n);
 __attribute__((noreturn)) void weir_rt_halt_by(const char *s, size_t n);
 __attribute__((noreturn)) void weir_rt_inconclusive(const char *s, size_t n);
 uint8_t weir_rt_coin_next(void);
-void weir_rt_guard_thread(void *alt);
+void weir_rt_guard_thread(void *alt, void *lo);
+void weir_rt_tell_refused(int32_t e, int64_t started, int64_t asked);
 #define out_flush_locked weir_rt_out_flush
 #define out_flush weir_rt_out_flush_waiting
 #define coin_answer weir_rt_coin_next
@@ -506,6 +510,9 @@ RT_SHARED _Thread_local int par_mode = 0;
 static _Thread_local int par_spawned = 0;
 // Threads inside threaded `par`s (branch 0 included) and the ones blocked in `block_on`.
 static int64_t live_threads = 0;
+// The branches that have not begun, as the system refused them a thread (`par_go_without`). Added to
+// under the runtime lock, and taken from with none by the thread that is about to run one.
+static int64_t par_missing = 0;
 
 // Serialised `par` (`--sequential-par`, decision 2540): the threads of threadable `par`s run one at
 // a time, the one holding the run token. The holder runs until it would wait (`block_on` with its
@@ -813,6 +820,9 @@ static void out_sep(void) {
     if (out_last >= 0 && out_last != '\n') fputc('\n', stdout);
 }
 
+// How many branches the system refused a thread so far (`par_go_without`).
+RT_SHARED int64_t threads_refused = 0;
+
 #if !defined(WEIR_RT_TRACE)
 static void print_trace(void) {
     fputs("trace: ", stdout);
@@ -821,6 +831,8 @@ static void print_trace(void) {
         fwrite(trace_buf[i].p, 1, trace_buf[i].n, stdout);
     }
     fputc('\n', stdout);
+    int64_t missed = __atomic_load_n(&threads_refused, __ATOMIC_SEQ_CST);
+    if (missed) fprintf(stdout, "threads refused: %lld\n", (long long)missed);
 }
 #endif
 
@@ -980,6 +992,15 @@ __attribute__((noreturn)) static void exit_inconclusive(const char *what) {
     char line[64];
     snprintf(line, sizeof line, "inconclusive (%s)", what);
     exit_with(line, NULL, NULL, STATUS_INCONCLUSIVE);
+}
+
+// The system had a thread for `started` of the `asked` of a `par`, and refused the next for error `e`.
+// In one write, whatever stdout holds.
+void weir_rt_tell_refused(int32_t e, int64_t started, int64_t asked) {
+    char line[160];
+    int n = snprintf(line, sizeof line, "weir: the system refused a thread: %s (%lld of %lld started)\n",
+                     strerror(e), (long long)started, (long long)asked);
+    if (n > 0 && (size_t)n < sizeof line && write(2, line, (size_t)n) < 0) return;
 }
 #if defined(WEIR_RT_SIM) && !defined(WEIR_RT_REPORT)
 __attribute__((noreturn)) void weir_rt_inconclusive(const char *s, size_t n) {
@@ -4087,6 +4108,26 @@ static int deadlock_check(void) {
     return 0;
 }
 
+// Under the runtime lock, on a real backend, where a branch has no thread (`par_missing`): ends the run
+// once every thread waits for one that only such a branch might still let go on. A lock's holder may
+// be a thread of C's, and a device's op ends by itself, so a wait for either is none.
+static void starved_check(void) {
+    if (!__atomic_load_n(&par_missing, __ATOMIC_SEQ_CST) || __atomic_load_n(&dev_live_total, __ATOMIC_SEQ_CST)) return;
+    int64_t n = 0;
+    for (WeirWaiter *w = waiters; w; w = w->next) {
+        if ((w->kind != WAIT_NEXT && w->kind != WAIT_JOIN) || waiter_ready(w)) return;
+        n++;
+    }
+    if (n != live_threads) return;
+    for (WeirSlotsRt *rt = live_tables; rt; rt = rt->live_next) {
+        if (__atomic_load_n(&rt->inflight, __ATOMIC_SEQ_CST)) return;
+        for (WeirShard *s = shards_of(rt); s; s = shard_next(s)) {
+            if (shard_len(s)) return;
+        }
+    }
+    weir_rt_deadlock();
+}
+
 // Under the runtime lock, on a real backend: the earliest deadline (monotonic ns) of a timer in
 // flight that reached no worker and is neither woken nor cancelled, which only time completes, kept
 // in its `pend.y` (`dev_submit_unattached`); INT64_MAX when none waits. One already past, reached
@@ -4150,6 +4191,7 @@ static uint64_t block_giving(WeirWait kind, void *p, int64_t need, WeirSerial *t
             break;
         }
         if (until != INT64_MAX && weir_dev_now() >= until) break;
+        if (dev_real) starved_check();
         if (dev_w >= 0) {
             dev_pump(until); // a thread with a worker waits in the kernel, and its completions wake it
         } else {
@@ -4657,14 +4699,19 @@ static int64_t next_until(WeirSlotsRt *rt, WeirShard *me, WeirWatch *w, int left
     return keep < on ? keep : on;
 }
 
+static WeirFrame *next_locked(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight);
+
 // `slot_next`'s sleep on a thread that owns a device worker (decision 1240), with no lock: the
 // thread's word is open and its bit set in its table's `napping` bitmap before each scan, so a push the scan misses
 // finds it there (`next_notify`), and it pumps its own worker between scans (`dev_pump_idle`). Only
 // `next_notify` and its own completions can make it ready: its queue grows by its own pushes and
 // by what a `slot_push_ready` hands it, which notifies it. A waker gives it a
 // choice, which the thread takes up before it may be chosen again and looks. The continuation it took,
-// or null when the table is quiet, with the in-flight count read with that answer in `inflight`.
+// or null when the table is quiet, with the in-flight count read with that answer in `inflight`. While a
+// branch has no thread it waits as `next_locked` does, where `starved_check` counts it: who says so
+// then chooses each that naps, and one that lies down since reads it.
 static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
+    int missing = 0;
     WeirFrame *k = NULL;
     WeirWatch watch = {0, 0, 0};
     nap_begin(rt, me);
@@ -4674,6 +4721,8 @@ static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
         // Asked though it left one, whose owner may have run it since: the finisher of a table gone
         // quiet wakes every thread but itself, and a steal that found nothing makes this one that.
         if (k || table_quiet(rt, inflight)) break;
+        missing = __atomic_load_n(&par_missing, __ATOMIC_SEQ_CST) != 0;
+        if (missing) break;
         int64_t until = next_until(rt, me, &watch, left);
         if (until) {
             dev_pump_idle(me, until);
@@ -4684,7 +4733,7 @@ static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
     nap_end(rt, me);
     if (watch.on) watch_end(rt, me);
     keep_end(rt, me, &watch);
-    return k;
+    return missing ? next_locked(rt, me, inflight) : k;
 }
 
 // `next_nap` for a thread of a real backend's threaded `par` with no device worker, which waits on
@@ -7116,8 +7165,8 @@ int64_t weir_rt_sim_full(const WeirPending *p) {
 // an op not enabled cancels it; else `finish` with `x` fails a faultable op with errno `x`
 // (FINISH_FAIL) or moves `1 + x mod (m - 1)` of the `m > 1` bytes a byte op would move
 // (FINISH_SHORT). On an enabled `Reactor` op the next `--coins` answer picks the request or the
-// completion, the interpreter's `device-cancel` choice, so by default the completion wins. Under
-// the runtime lock.
+// completion, the interpreter's `device-cancel` choice, so by default the completion wins; a timed
+// park before its deadline is not enabled. Under the runtime lock.
 static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x) {
     WeirSlot *s = slot_at(rt, i);
     __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
@@ -7125,6 +7174,7 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
     // A wake that answered `true` is never undone by a cancel (R-Device clause 6).
     if (s->once && s->cancel && !s->woken &&
         (s->pend.op == WEIR_DEV_TIMEOUT || !weir_rt_sim_enabled(&s->pend) ||
+         (s->pend.op == WEIR_DEV_PARK_TIMEOUT && weir_rt_sim_now() < s->pend.y) ||
          (!__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && coin_answer()))) {
         // A cancelled op, or any cancelled sleep, is not run; its continuation is cancelled. A close
         // still closes its descriptor (the interpreter's `device_io` on cancel).
@@ -8173,9 +8223,15 @@ int64_t weir_rt_slot_inflight(WeirSlots *t) {
 }
 #endif
 
-// `slot_next` would wait with no other thread to run: the interpreter's `inconclusive deadlock`.
+#define STARVED "deadlock: the system refused a thread"
+
+// No thread can go on: the interpreter's `inconclusive deadlock`. It says so where a branch without
+// a thread might have let one.
 __attribute__((noreturn))
 void weir_rt_deadlock(void) {
+#if !defined(WEIR_RT_SCHED)
+    if (__atomic_load_n(&par_missing, __ATOMIC_SEQ_CST)) exit_inconclusive(STARVED);
+#endif
     exit_inconclusive("deadlock");
 }
 
@@ -8193,6 +8249,7 @@ void weir_rt_wake_waiter(void *w);
 void rt_lock_park(int64_t *word) { weir_rt_lock_park(word); }
 void rt_waiter_wake(void *w) { weir_rt_wake_waiter(w); }
 void rt_deadlock(void) { weir_rt_deadlock(); }
+void rt_starved(void) { exit_inconclusive(STARVED); }
 void rt_threads_limit(void) { exit_inconclusive("threads limit exhausted"); }
 void rt_out_flush(void) { out_flush(); }
 uint8_t rt_coin(void) { return coin_answer(); }
@@ -8219,8 +8276,9 @@ static int lock_parked_others(const int64_t *word) {
 }
 
 __attribute__((noinline)) static void lock_contended(int64_t *word, int64_t mine) {
-    // Same-strand re-entry, or a held word off a threaded `par`: no other thread can release it.
-    if (__atomic_load_n(word, __ATOMIC_RELAXED) >> 1 == mine >> 1 || !par_mode) weir_rt_deadlock();
+    // Same-strand re-entry, or a held word off a threaded `par`: no other thread can release it, a
+    // branch without one of its own included.
+    if (__atomic_load_n(word, __ATOMIC_RELAXED) >> 1 == mine >> 1 || !par_mode) exit_inconclusive("deadlock");
     for (int i = 0; i < LOCK_SPIN; i++) {
         cpu_relax();
         if (__atomic_load_n(word, __ATOMIC_RELAXED) == 0 && lock_try(word, mine)) return;
@@ -8424,24 +8482,18 @@ static void stack_alt(void *alt) {
 }
 
 // Arms a started thread: its alternate stack `alt`, and its guard, mapped below its stack's `lo`.
-static void stack_guard_arm(void *alt) {
+static void stack_guard_arm(void *alt, void *lo) {
     if (!STACK_GUARD) return;
     stack_alt(alt);
 #if defined(__APPLE__)
     // Darwin reports the high end. Resolve both bounds before a fault, outside the handler.
+    (void)lo;
     pthread_t me = pthread_self();
     guard_hi = (uintptr_t)pthread_get_stackaddr_np(me) - pthread_get_stacksize_np(me);
     guard_lo = guard_hi - (uintptr_t)getpagesize();
 #else
-    pthread_attr_t attr;
-    if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
-    void *lo;
-    size_t size, guard;
-    if (pthread_attr_getstack(&attr, &lo, &size) == 0 && pthread_attr_getguardsize(&attr, &guard) == 0) {
-        guard_lo = (uintptr_t)lo - guard;
-        guard_hi = (uintptr_t)lo;
-    }
-    pthread_attr_destroy(&attr);
+    guard_hi = (uintptr_t)lo;
+    guard_lo = guard_hi - (uintptr_t)getpagesize();
 #endif
 }
 
@@ -8457,7 +8509,7 @@ static void stack_guard_init(void) {
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
 #if defined(__APPLE__)
-    stack_guard_arm(alt);
+    stack_guard_arm(alt, NULL);
 #else
     stack_alt(alt);
     main_stack_at = (uintptr_t)__builtin_frame_address(0);
@@ -8467,33 +8519,108 @@ static void stack_guard_init(void) {
 
 #endif
 
+// A thread of a `par`, kept past its stack's top.
+typedef struct WeirThread {
+    pthread_t id;
+    void (*run)(void *);
+    void *with;
+    void *lo; // its stack's lowest address
+} WeirThread;
+
+// Deep step chains: a resumed task runs on the branch's own stack.
+#define THREAD_STACK ((size_t)8 << 20)
+
+static void *thread_main(void *arg) {
+    WeirThread *t = (WeirThread *)arg;
+    // The alternate stack sits at this stack's top, which an overflow at its other end leaves whole.
+    char alt[ALT_STACK_BYTES];
+    stack_guard_arm(alt, t->lo);
+    t->run(t->with);
+    return NULL;
+}
+
+#if defined(__APPLE__)
+static WeirThread *thread_room(void) { return (WeirThread *)calloc(1, sizeof(WeirThread)); }
+static void thread_give_back(WeirThread *t) { free(t); }
+#else
+// Each stack is mapped here, a page below it that no access is allowed to and one above it for its
+// `WeirThread`: glibc (2.44) keeps the stack of a thread the kernel refused for good, and a program
+// goes on after one. Mappings of threads that are over are kept: to start one takes the kernel less.
+static WeirThread *thread_spares[8]; // atomic
+
+static WeirThread *thread_room(void) {
+    for (int i = 0; i < 8; i++) {
+        WeirThread *t = __atomic_exchange_n(&thread_spares[i], NULL, __ATOMIC_ACQUIRE);
+        if (t) return t;
+    }
+    size_t page = (size_t)getpagesize();
+    char *at = (char *)mmap(NULL, THREAD_STACK + 2 * page, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+    if (at == (char *)MAP_FAILED) return NULL;
+    if (mprotect(at, page, PROT_NONE) != 0) {
+        munmap(at, THREAD_STACK + 2 * page);
+        return NULL;
+    }
+    WeirThread *t = (WeirThread *)(at + page + THREAD_STACK);
+    t->lo = at + page;
+    return t;
+}
+
+static void thread_give_back(WeirThread *t) {
+    for (int i = 0; i < 8; i++) {
+        WeirThread *none = NULL;
+        if (__atomic_compare_exchange_n(&thread_spares[i], &none, t, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    }
+    size_t page = (size_t)getpagesize();
+    munmap((char *)t->lo - page, THREAD_STACK + 2 * page);
+}
+#endif
+
+// Starts a thread that runs `run(with)`: 0, or the errno for which there is none to have.
+static int thread_start(WeirThread **to, void (*run)(void *), void *with) {
+    WeirThread *t = thread_room();
+    if (!t) return ENOMEM;
+    t->run = run;
+    t->with = with;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+#if defined(__APPLE__)
+    int e = pthread_attr_setstacksize(&attr, THREAD_STACK);
+#else
+    int e = pthread_attr_setstack(&attr, t->lo, THREAD_STACK);
+#endif
+    if (e == 0) e = pthread_create(&t->id, &attr, thread_main, t);
+    pthread_attr_destroy(&attr);
+    if (e != 0) {
+        thread_give_back(t);
+        return e;
+    }
+    *to = t;
+    return 0;
+}
+
+static void thread_join(WeirThread *t) {
+    pthread_join(t->id, NULL);
+    thread_give_back(t);
+}
+
 #if defined(WEIR_RT_SCHED)
 // The threads of a `par`, whose branches rt/threads.weir runs.
 void weir_rt_branch(void *b);
 
-static void *branch_thread(void *b) {
-    // The alternate stack sits at this stack's top, which an overflow at its other end leaves whole.
-    char alt[ALT_STACK_BYTES];
-    stack_guard_arm(alt);
-    weir_rt_branch(b);
-    return NULL;
+int64_t rt_thread_start(void *b) {
+    WeirThread *t;
+    int e = thread_start(&t, weir_rt_branch, b);
+    return e == 0 ? (int64_t)(uintptr_t)t : -e;
 }
 
-uint64_t rt_thread_start(void *b) {
-    pthread_attr_t attr;
-    pthread_t t = 0;
-    pthread_attr_init(&attr);
-    // Deep step chains: a resumed task runs on the branch's own stack.
-    pthread_attr_setstacksize(&attr, 8u << 20);
-    int r = pthread_create(&t, &attr, branch_thread, b);
-    pthread_attr_destroy(&attr);
-    return r == 0 ? (uint64_t)t : 0;
-}
-
-void rt_thread_join(uint64_t t) { pthread_join((pthread_t)t, NULL); }
+void rt_thread_join(uint64_t t) { thread_join((WeirThread *)(uintptr_t)t); }
 
 // As `dev_drain_apply` has it below.
 RT_SHARED int64_t stress_drain_us = 0;
+
+// As `thread_for` has it below.
+RT_SHARED int64_t stress_threads = 0;
 
 void rt_stress_pause(void) {
     if (stress_drain_us > 0) usleep((useconds_t)stress_drain_us);
@@ -8527,11 +8654,13 @@ static void run_branch(WeirBranch *b) {
     }
 }
 
-static void *branch_thread(void *arg) {
+// Test-only (`WEIR_RT=--stress-threads <n>`): one more than the threads branches may have at once, 0
+// for as many as the system gives; and how many they have, counted only then.
+static int64_t stress_threads = 0;
+static int64_t stress_started = 0;
+
+static void branch_thread(void *arg) {
     WeirBranch *b = (WeirBranch *)arg;
-    // The alternate stack sits at this stack's top, which an overflow at its other end leaves whole.
-    char alt[ALT_STACK_BYTES];
-    stack_guard_arm(alt);
     WeirProgress progress = {0, NULL};
     rt_enter();
     progress.next = progress_list;
@@ -8567,6 +8696,7 @@ static void *branch_thread(void *arg) {
     *at = progress.next;
     progress_retired += progress.n;
     live_threads--;
+    if (stress_threads) __atomic_sub_fetch(&stress_started, 1, __ATOMIC_SEQ_CST);
     ++*b->done;
     if (serial_me) {
         serial_unlink(serial_me);
@@ -8575,9 +8705,9 @@ static void *branch_thread(void *arg) {
     } else if (!dev_real) {
         deadlock_check(); // the last thread running ending: a sleep falls due, or none can go on
     }
+    if (dev_real) starved_check();
     rt_wake();
     rt_leave();
-    return NULL;
 }
 
 // The descriptor table (decision 14280). A process starts with the table its parent's highest open
@@ -8640,15 +8770,46 @@ static void *par_block(int64_t n, size_t size) {
     return p;
 }
 
-// Threaded `par`: branches 1..n-1 on OS threads, branch 0 on the caller, then a join; the
-// lowest-index unwind is returned. Branch `b`'s frame is `stride` bytes past `b - 1`'s at
+// Starts a thread for branch `b`: 0, or the errno for which there is none to have.
+static int thread_for(WeirThread **t, WeirBranch *b) {
+    if (stress_threads && __atomic_add_fetch(&stress_started, 1, __ATOMIC_SEQ_CST) >= stress_threads) {
+        __atomic_sub_fetch(&stress_started, 1, __ATOMIC_SEQ_CST);
+        return EAGAIN;
+    }
+    int e = thread_start(t, branch_thread, b);
+    if (stress_threads && e != 0) __atomic_sub_fetch(&stress_started, 1, __ATOMIC_SEQ_CST);
+    return e;
+}
+
+// The branches from `from` on get no thread, for error `e`: the caller runs them once its own has
+// ended. That is a schedule of the `par` as any is, for each begins when it does. None is asked for
+// after the first refused: a limit that refused it refuses the next, at some calls of the kernel's
+// each. The next `par` asks again, for as much, as the limit may be over by then.
+static void par_go_without(int e, const WeirBranch *bs, int64_t from, int64_t n) {
+    rt_enter();
+    live_threads -= n - from;
+    __atomic_add_fetch(&par_missing, n - from, __ATOMIC_SEQ_CST);
+    int first = __atomic_fetch_add(&threads_refused, n - from, __ATOMIC_RELAXED) == 0;
+    for (int64_t b = from; b < n; b++) {
+        if (bs[b].serial) serial_unlink(bs[b].serial); // the token is the caller's, so none of theirs
+    }
+    // Whoever naps goes to wait where `starved_check` counts it.
+    for (WeirSlotsRt *rt = dev_real ? live_tables : NULL; rt; rt = rt->live_next) next_notify(rt, NULL, NULL, CHOICE_QUIET);
+    rt_leave();
+    // Once: a program short of threads may answer nobody and be up, and nothing else would say why.
+    if (first) weir_rt_tell_refused(e, from - 1, n - 1);
+}
+
+// Threaded `par`: branches 1..n-1 on OS threads, branch 0 on the caller, then those the system
+// refused a thread, in order (core.md R-Par clause 12), then a join; the lowest-index unwind is
+// returned. Branch `b`'s frame is `stride` bytes past `b - 1`'s at
 // `frames`, or none when `frames` is null. Under `--sequential-par` the threads are serialised
 // (`WeirSerial`): the caller holds the run token through branch 0, the started threads take it
 // in turn, and the caller's first `par` makes it the first thread in creation order.
 static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned char *frames,
                           int64_t stride, int asks) {
     WeirBranch *bs = (WeirBranch *)par_block(n, sizeof(WeirBranch));
-    pthread_t *tids = (pthread_t *)par_block(n, sizeof(pthread_t));
+    WeirThread **threads = (WeirThread **)par_block(n, sizeof(WeirThread *));
     WeirSerial *serial = par_threads ? NULL : (WeirSerial *)par_block(n, sizeof(WeirSerial));
     WeirSerial own;
     int64_t done = 0;
@@ -8674,19 +8835,22 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
     // The descriptor table grown while no thread shares it (decision 14280): a `par` inside a branch
     // runs beside its siblings.
     if (dev_real && !outer) fds_reserve(n);
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    // Deep step chains: a resumed task runs on the branch's own stack.
-    pthread_attr_setstacksize(&attr, 8u << 20);
-    for (int64_t b = 1; b < n; b++) {
-        if (pthread_create(&tids[b], &attr, branch_thread, &bs[b]) != 0) rt_halt("thread start failed");
-    }
-    pthread_attr_destroy(&attr);
+    // How many run on a thread of their own, the caller's first.
+    int64_t own_threads = 1;
+    int e = 0;
+    while (own_threads < n && (e = thread_for(&threads[own_threads], &bs[own_threads])) == 0) own_threads++;
+    if (own_threads < n) par_go_without(e, bs, own_threads, n);
     par_mode = 1;
     run_branch(&bs[0]);
+    for (int64_t b = own_threads, parent = cur_thread; b < n; b++) {
+        __atomic_sub_fetch(&par_missing, 1, __ATOMIC_SEQ_CST);
+        cur_thread = bs[b].id;
+        run_branch(&bs[b]);
+        cur_thread = parent;
+    }
     rt_enter();
     // As a thread of the `par` still: where none can go on, it looks at who sleeps (`sleep_next`).
-    block_on(WAIT_JOIN, &done, n - 1);
+    block_on(WAIT_JOIN, &done, own_threads - 1);
     par_mode = outer;
     // Each started thread left `live_threads` as it ended; the caller leaves it here.
     if (!outer) live_threads--;
@@ -8696,10 +8860,10 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
         serial_token = NULL;
     }
     rt_leave();
-    for (int64_t b = 1; b < n; b++) pthread_join(tids[b], NULL);
+    for (int64_t b = 1; b < own_threads; b++) thread_join(threads[b]);
     void *u = NULL;
     for (int64_t b = 0; b < n && !u; b++) u = bs[b].unw;
-    free(tids);
+    free(threads);
     free(bs);
     free(serial);
     return u;
@@ -9102,7 +9266,7 @@ static void preopen_flag(const char *spec) {
 static void rt_flag(const char *flag, const char *arg) {
     int takes = strcmp(flag, "--coins") == 0 || strcmp(flag, "--coins-file") == 0 ||
                 strcmp(flag, "--alloc-count-file") == 0 || strcmp(flag, "--dir") == 0 ||
-                strcmp(flag, "--stress-drain-us") == 0;
+                strcmp(flag, "--stress-drain-us") == 0 || strcmp(flag, "--stress-threads") == 0;
     int known = takes || strcmp(flag, "--report") == 0 || strcmp(flag, "--sequential-par") == 0;
     if (!known || (takes != (arg != NULL))) {
         fprintf(stderr, "weir: WEIR_RT: `%s` %s\n", flag,
@@ -9133,6 +9297,14 @@ static void rt_flag(const char *flag, const char *arg) {
             exit(2);
         }
         stress_drain_us = us;
+    } else if (strcmp(flag, "--stress-threads") == 0) {
+        char *end;
+        long most = strtol(arg, &end, 10);
+        if (*arg < '0' || *arg > '9' || *end || most > WEIR_DEV_MAX_WORKERS) {
+            fprintf(stderr, "weir: WEIR_RT: `--stress-threads %s`: not a number of threads 0..256\n", arg);
+            exit(2);
+        }
+        stress_threads = most + 1;
     } else {
         // `--coins-file`: a path longer than a variable may hold (the OS caps it near 128 KiB).
         FILE *f = fopen(arg, "rb");

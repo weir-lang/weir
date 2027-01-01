@@ -457,14 +457,16 @@ impl<'p> Driver<'p> {
     /// instance's in discovery order. An item whose reach names a `const` without a value
     /// reports nothing but W-Const and R-Comptime: its checks may read the missing value
     /// (R-Comptime clause 2). A name declared twice is always reported: it is why no `const`
-    /// was evaluated.
+    /// was evaluated. Where nothing says why such a `const` has no value, all is reported: what
+    /// is found wrong is never left out of a report that is then empty (decision 17304).
     fn finish(&self, decls: DeclCheck<'p>) -> Vec<Diag> {
         let DeclCheck {
             diags: mut out,
             twice,
             ..
         } = decls;
-        for e in self.insts.iter().filter_map(|i| i.last.as_ref()) {
+        for i in &self.insts {
+            let e = i.last.as_ref().expect("every instance was checked");
             out.extend(e.diags.iter().cloned());
         }
         // A failure that a `pub` default of an unpublished function causes is that function's
@@ -492,7 +494,10 @@ impl<'p> Driver<'p> {
             .then(|| self.c.const_graph.as_ref().map(ConstGraph::silenced))
             .flatten();
         if let Some(silenced) = silenced {
-            out.retain(|d| kept(d) || !silenced.contains(&d.span.item));
+            let told = |d: &Diag| kept(d) || !silenced.contains(&d.span.item);
+            if out.iter().any(told) {
+                out.retain(told);
+            }
         }
         out
     }

@@ -277,7 +277,7 @@ theorem scovK_call (hP : CovP p K) (hCA : CtlA p n) (hA : SCovA p K n) :
     fun ok s1 ⟨hs1, hok, hcl, hce⟩ _ _ => ?_)
   subst hs1 hok
   have hprog : Check.usesMut s1.prog = false := hw.prog ▸ hw.mutFree.prog
-  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callInst_free hprog,
+  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callStores_free hprog, Check.callInst_free hprog,
     Check.callResultOrigins_free hprog, Check.callOwners_free hprog, Check.callAfterArgs_free hprog,
     Check.callTypes_free hprog, Check.entryEnds_free hprog, List.append_nil, CTy.subst_nil, Bool.or_false, bind_assoc, pure_bind]
   have hgsA : GSynL s1 args := hgs.subL rfl (by gpart) (by gpart)

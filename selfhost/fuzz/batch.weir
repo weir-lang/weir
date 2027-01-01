@@ -16,7 +16,7 @@ use elab::alone::{Judged};
 use elab::heads::{Heads};
 use front::{parsed, placed_after};
 use fuzz::shelf::{Read, Shelf, elaborated};
-use fuzz::verdict::{Fell, SEARCH, Silent, Verdict, came_to};
+use fuzz::verdict::{Fell, SEARCH, Silent, Verdict, again, came_to, read};
 use interp::compile::{compile_tests};
 use interp::explore::{Search, explore};
 use interp::trees::{Trees};
@@ -241,7 +241,12 @@ pub fn broken(
     texts: &[Buf<u8>],
     uses: &[Buf<u8>],
     std: Option<&Shelf>,
-) -> Buf<Option<Buf<usize>>> with Lock portable, Alloc {alloc: tail} portable, Panic portable {
+) -> Buf<Option<Buf<usize>>> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
+    Panic portable,
+{
     let said: Buf<Option<Verdict>> = Buf::with_capacity(texts.len());
     for _ in texts { said.push(None) };
     let out: Buf<Option<Buf<usize>>> = Buf::new();
@@ -255,28 +260,65 @@ pub fn broken(
     };
     let found = faults(&mut j, texts.len());
     for v in said.iter(), k in 0usize.. {
-        out.push(
-            if v.is_some()
-                || (match &found {
-                    None => true,
-                    Some((_, alone)) => alone[k],
-                })
-            {
-                None
-            } else {
-                Some(Buf::new())
-            },
-        )
+        out.push(match &found {
+            None => None,
+            _ if v.is_some() => None,
+            Some((_, alone)) if alone[k] => in_rounds(texts, uses, k, std),
+            Some(_) => Some(Buf::new()),
+        })
     };
-    let Some((faults, _)) = found else { return out };
+    let Some((faults, alone)) = found else { return out };
     for (rule, at) in &faults {
         let k = j.whose(*at) ?? continue;
+        if alone[k] { continue };
         let Some(all) = &mut out[k] else { continue };
         let r = rule.ordinal();
         if !all.contains(&r) { all.push(r) }
     };
     for r in &mut out { if let Some(all) = r { all.sort() } };
     out
+}
+
+// The same of the `k`th alone, whose `const`s are run between the rounds that it is judged in.
+fn in_rounds(
+    texts: &[Buf<u8>],
+    uses: &[Buf<u8>],
+    k: usize,
+    std: Option<&Shelf>,
+) -> Option<Buf<usize>> with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
+    Panic portable,
+{
+    let (p, _) = if std.is_some() {
+        let (all, _) = joined(texts, uses, |j| j == k);
+        read(&all, std)?
+    } else {
+        read(&texts[k], std)?
+    };
+    entered(&mut p);
+    let (faults, names, gaps, lost) = (Buf::new(), Buf::new(), Buf::new(), false);
+    let went = with Fell {
+        with Gaps(&mut gaps, &mut lost) {
+            with Faults(&mut faults, &mut names, false);
+            with PanicIsFatal;
+            again(&mut p);
+            true
+        };
+        Ok(())
+    };
+    if went.is_err() || lost || !gaps.is_empty() { return None };
+    let out: Buf<usize> = Buf::new();
+    for (rule, at) in &faults {
+        // That a `main` which stands as a test answers something is no fault.
+        let answers = *rule == Rule::Root
+            && p.items.iter().any(
+                |i| if let Item::Fn(d) = i { d.test && d.ret_line == *at } else { false },
+            );
+        if !answers && !out.contains(&rule.ordinal()) { out.push(rule.ordinal()) }
+    };
+    Some(out)
 }
 
 // What becomes of each of `texts`, the `k`th written as the `k`th; `None` where that takes a run of it
@@ -298,6 +340,8 @@ pub fn together(
     for &(rule, at) in &faults {
         if Some(rule) == blind { continue };
         let k = j.whose(at) ?? return said;
+        // One whose `const`s are run is judged in rounds, and a fault of the first may be told in no other.
+        if alone[k] { continue };
         let lo = j.prog.places.get(at).map(|p| p.lo) ?? 0;
         let from = j.starts.as_slice().get(k).copied() ?? 0;
         if said[k].is_none() { said[k] = Some(Verdict::Refused(rule, lo -% from)) }

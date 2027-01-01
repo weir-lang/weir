@@ -1,11 +1,8 @@
-// Every allocation of std's collections refused in turn: `FailAfter(k)` grants `k` allocations
-// and refuses the next, and each workload runs under `FailAfter(0)`, `FailAfter(1)`, … until one
-// completes.
+// Every allocation of std's collections refused in turn (`std::test::each_alloc_refused`).
 // The root `Alloc` never fails, so only such a handler drives std's `unsafe` code down its refusal
 // paths mid-update; the monitors (raw, linear, explicit-drop) and, natively, the differential's
 // live-block count check that every owned element and block is given back. 7169: each of the 7
 // workloads was refused at least once (7000), then completed with its result (169).
-use std::alloc::{FailAfter};
 use std::buf::{Buf};
 use std::bytes::{to_ascii_lowercase};
 use std::cell::{OnceCell};
@@ -14,6 +11,7 @@ use std::heap::{BinaryHeap};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
+use std::test::{each_alloc_refused};
 
 // An owned element, so a refused growth has elements of its own to keep or give back.
 fn bytes(i: Int) -> Buf<u8> with Alloc {
@@ -121,15 +119,11 @@ fn work(which: Int) -> usize with Alloc {
     }
 }
 
-// Grants 0, 1, … allocations until a run completes; its result, plus 1000 when some run was refused.
+// Its result, plus 1000 when some run was refused.
 fn sweep(which: Int) -> usize with Alloc {
-    let k = 0;
-    loop {
-        if let Some(r) = with FailAfter(k) { Some(work(which)) } {
-            return if k > 0 { r +% 1000 } else { r }
-        };
-        k +%= 1;
-    }
+    let r = 0usize;
+    let refused = each_alloc_refused(|| (), |_| { r = work(which) }, |_| ());
+    if refused > 0 { r +% 1000 } else { r }
 }
 
 fn main() -> Int with Alloc {

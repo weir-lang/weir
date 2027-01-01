@@ -6,7 +6,7 @@ use std::json::{Json, Error, from_slice, from_value, to_string, to_string_pretty
 use std::buf::{Buf};
 use std::codec::{Encode, Decode, Encoder, DeriveEncode, DeriveDecode};
 use std::debug::{Debug, DeriveDebug};
-use std::string::{String, println};
+use std::string::{Display, String, println};
 use std::test::{assert, assert_eq, assert_err, assert_ok};
 
 enum Shape {
@@ -110,7 +110,7 @@ impl Encode for Keys {
     }
 }
 
-fn text_of_err(e: &Error) -> String with Alloc {
+fn text_of_err<E: Display>(e: &E) -> String with Alloc {
     let s = String::new();
     s.push_fmt(e);
     s
@@ -134,6 +134,23 @@ fn map_keys_are_strings_or_errors() with Alloc, Free, Panic {
     assert_eq(text_of_err(&e4).as_bytes(), b"float key must be finite (got NaN or +/-inf)");
     let t = assert_ok(to_string(&(0.0 / 0.0, 1e16, -0.0, 1.5f32)));
     assert_eq(t.as_bytes(), b"[null,1e+16,-0.0,1.5]");
+}
+
+// A text read and a type taken from it, each fault by `?`.
+fn point_of(b: &[u8]) -> Result<Point, Error> with Alloc {
+    let v = from_slice(b)?;
+    from_value(&v)
+}
+
+#[test]
+fn one_error_for_text_and_type() with Alloc, Free, Panic {
+    let e = assert_err(point_of(b"[1,]"));
+    assert(e is Error::Syntax(_), "no JSON");
+    assert_eq(text_of_err(&e).as_bytes(), b"trailing comma at line 1 column 4");
+    assert(assert_err(point_of(b"3")) is Error::Data(_), "no point");
+    // A syntax error owns nothing, so `ok` and `expect` take the result.
+    assert(from_slice(b"[1,]").ok().is_none(), "no value");
+    assert_eq(from_slice(b" 3 ").expect("a number").as_u64(), Some(3))
 }
 
 // The error `from_value::<Point>` gives for the text `src`.

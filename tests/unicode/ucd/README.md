@@ -1,6 +1,6 @@
 # Unicode Character Database 18.0.0, as selfhost/unicode reads it
 
-The files beside this one are from the Unicode Character Database 18.0.0. `just unicode --write` derives the tables of std/unicode.weir, std/debug.weir, std/ucd.weir and std/width.weir from them, and `just unicode` fails when a committed table differs from what they give. tests/unicode.rs computes the same tables a second way, and fails when the Rust toolchain's Unicode version (`char::UNICODE_VERSION`) is not the one named here.
+The files beside this one are from the Unicode Character Database 18.0.0. `just unicode --write` derives the tables of std/unicode.weir, std/debug.weir, std/ucd.weir, std/grapheme.weir and std/width.weir from them, and `just unicode` fails when a committed table differs from what they give. tests/unicode.rs computes the same tables but std/grapheme.weir's a second way, and fails when the Rust toolchain's Unicode version (`char::UNICODE_VERSION`) is not the one named here.
 
 They are used under the Unicode License v3, [LICENSE-UNICODE](LICENSE-UNICODE) (from <https://www.unicode.org/license.txt>), Copyright © 1991-2026 Unicode, Inc.
 

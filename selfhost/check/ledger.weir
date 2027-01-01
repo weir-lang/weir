@@ -1,0 +1,103 @@
+// That every body of the program was gone over. Each pass over the code says which it judged; here they are
+// counted against the text, so that code left out on any way ends in an error and never in silence.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use ast;
+use ast::{Program};
+use check::cx::{Cx};
+use check::decl::{Item};
+use check::kind::{MOST, parts_of};
+use check::report::{Checking, left_out};
+use check::row::{Follow, Unit_};
+use check::types::{DataId, Ty, TyId};
+use check::unit::{itself};
+use std::set::{HashSet};
+use table::{count};
+
+const WHY: Str = "a body that no pass went over";
+
+// Tells of each body of `p` that is no unit of `all`, or one that `whole` has not.
+pub fn all_judged(cx: &mut Cx, p: &Program, all: &Follow, whole: &BitSet<usize>) with Checking {
+    // The `const`s are told apart by their number alone.
+    let (consts, judged): (usize, usize) = (0, 0);
+    for u in &all.units, k in 0usize.. {
+        if u.is is Unit_::Other && whole.contains(k) { judged += 1 }
+    };
+    let last = 0u32;
+    for i in &p.items {
+        let n = cx.names.of((i.name() ?? continue).as_bytes());
+        unit(cx.names.text(n));
+        // One that what it reaches silences was told of there (`unit::item`).
+        if cx.silent.contains(&n) { continue };
+        let is_judged = |u: Option<usize>| u.is_some_and(|u| whole.contains(u));
+        match (i, cx.item(n)) {
+            (ast::Item::Const(d), _) => {
+                consts += 1;
+                last = d.line
+            },
+            (ast::Item::Fn(d), Some(Item::Fn(f))) => {
+                if !is_judged(all.unit_of(f)) { left_out(d.line, WHY) }
+            },
+            (ast::Item::Extern(d), Some(Item::Fn(f))) => {
+                if d.body.is_some() && !is_judged(all.unit_of(f)) { left_out(d.line, WHY) }
+            },
+            (ast::Item::Struct(d), Some(Item::Data(s))) => {
+                if d.drop.is_some() && !is_judged(all.glue(s)) { left_out(d.line, WHY) }
+            },
+            (ast::Item::Handler(d), Some(Item::Handler(h))) => {
+                let of = all.units_of(h);
+                let had: Buf<Unit_> = Buf::new();
+                for u in usize::from(of.at)..usize::from(of.at + of.len) {
+                    if whole.contains(u) { had.push(all.units[u].is) }
+                };
+                for c in &d.clauses, k in 0u32.. {
+                    let is = had.iter().any(
+                        |u| if let Unit_::Clause(_, j) = *u { j == k } else { false },
+                    );
+                    if !is { left_out(c.line, WHY) }
+                };
+                if d.finally.is_some() && !had.iter().any(|u| *u is Unit_::Finally(_)) {
+                    left_out(d.line, WHY)
+                }
+            },
+            // Of these no code is written.
+            (ast::Item::Enum(_) | ast::Item::Effect(_) | ast::Item::Canon(_) | ast::Item::Limit(_), _) => (),
+            // One whose name is of another kind of item.
+            _ => left_out(i.line(), WHY),
+        }
+    };
+    if judged < consts { left_out(last, WHY) };
+    all_walked(cx)
+}
+
+// Tells of a type that holds or leads to more others than the walks over types follow: they stop at that
+// many, and what is past it no rule saw. One without end is told where it is declared (W-Type clause 13).
+fn all_walked(cx: &mut Cx) with Checking {
+    for d in 0u32..count(cx.prog.datas.len()) {
+        let of = itself(cx, DataId(d));
+        let (met, left): (HashSet<TyId>, Buf<TyId>) = (HashSet::new(), Buf::new());
+        left.push(of);
+        while let Some(t) = left.pop() {
+            if !met.insert(t) { continue };
+            // Some fewer: a value may be of an instance that holds a few others beside.
+            if met.len() > MOST - MOST / 8 {
+                let at = cx.prog.data(DataId(d));
+                unit(cx.names.text(at.name));
+                left_out(at.site.line, "a type that holds so many others");
+                break
+            };
+            match cx.ty(t) {
+                Borrow(_, u)
+                | Boxed(_, u)
+                | Ref(_, u)
+                | Ptr(_, u)
+                | Slice(u)
+                | Gen(_, u) => left.push(u),
+                Rc(_, _, u) | Mutex(u) | Array(_, u) => left.push(u),
+                Owner(_, _, us) => left.extend_from_slice(cx.types.tys(us)),
+                Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
+                _ => (),
+            }
+        }
+    }
+}

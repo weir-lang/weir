@@ -1,0 +1,68 @@
+// `BinaryHeap::try_push` within the buffer's room, with no `Alloc` in its row: the heap it makes
+// pops in order, a full one hands the element back and is as it was. Then `append` of heaps of
+// every size to 5, each allocation refused once (`FailAfter`): a refusal leaves both heaps as they
+// were, and the merged heap pops as the sorted elements of both. Elements own storage.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::heap::{BinaryHeap};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+// Pushes what fits, and answers how many did not.
+fn offer(h: &mut BinaryHeap<Int>, xs: &[Int]) -> usize with Panic {
+    let refused = 0;
+    for &x in xs {
+        if let Err(back) = h.try_push(x) {
+            assert(back == x, "another element handed back");
+            refused += 1
+        }
+    };
+    refused
+}
+
+fn heap(n: usize, from: usize) -> BinaryHeap<String> with Alloc {
+    let h = BinaryHeap::new();
+    for i in 0..n { h.push(String::from_fmt(&(from +% i *% 7 % 5))) };
+    h
+}
+
+fn all(h: &BinaryHeap<String>) -> Buf<String> with Alloc {
+    h.clone().into_sorted_buf()
+}
+
+fn main() -> usize with Alloc, Panic {
+    let xs = [3, 1, 4, 1, 5, 9, 2, 6];
+    for n in 0..9usize {
+        let h: BinaryHeap<Int> = BinaryHeap::with_capacity(n);
+        assert_eq(offer(&mut h, &xs), 8 - n);
+        assert_eq(h.capacity(), n);
+        let want: Buf<Int> = Buf::from_slice(&xs[..n]);
+        want.sort();
+        assert(h.peek().copied() == want.last().copied(), "the greatest");
+        assert(h.into_sorted_buf() == want, "what fitted")
+    };
+    let words: BinaryHeap<String> = BinaryHeap::with_capacity(1);
+    assert(words.try_push(String::from_str("a")).is_ok(), "room for one");
+    assert(words.try_push(String::from_str("b")) is Err(_), "no room");
+
+    let refused = 0;
+    for n in 0..6usize {
+        for m in 0..6usize {
+            let (a, b) = (heap(n, 10), heap(m, 12));
+            let (was_a, was_b) = (all(&a), all(&b));
+            for k in 0..2usize {
+                if (with FailAfter(k) { Some(a.append(&mut b)) }).is_some() { break };
+                refused += 1;
+                assert(all(&a) == was_a && all(&b) == was_b, "a refusal moved something")
+            };
+            assert(b.is_empty(), "the other keeps some");
+            was_a.append(&mut was_b);
+            was_a.sort();
+            assert(all(&a) == was_a, "not both heaps' elements")
+        }
+    };
+    refused
+}
+
+//> outcome: value 13
+//> trace:
