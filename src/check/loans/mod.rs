@@ -1804,7 +1804,7 @@ impl Checker<'_> {
     }
 
     /// `places_meet` of two places given by storage and path.
-    pub(in crate::check) fn spots_meet(
+    fn spots_meet(
         &self,
         ctx: &Ctx,
         flow: &Flow,

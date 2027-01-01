@@ -1,7 +1,8 @@
-// corpus.md §5.K.152 R-loan-hand-struct-overlap ❌ R-Loan: `&mut x.a` handed beside a value one of whose loans lends `x.a` or all of `x`: a struct's second field, a struct behind a borrow, and a borrow an `&mut` parameter's storage was given of itself; a struct holding an `&mut` of `x.b` is apart
-//~ ERROR R-Loan @11
-//~ ERROR R-Loan @15
-//~ ERROR R-Loan @19
+// corpus.md §5.K.152 R-loan-hand-struct-overlap ❌ R-Loan: `&mut x.a` handed beside a value one of whose loans lends `x.a` or all of `x`: a struct's second field, a struct behind a borrow, a borrow an `&mut` parameter's storage was given of itself, and a struct holding an `&mut`, which reaches its storage whole
+//~ ERROR R-Loan @12
+//~ ERROR R-Loan @16
+//~ ERROR R-Loan @17
+//~ ERROR R-Loan @20
 struct X: forget { a: Int, b: Int }
 struct P: forget copy { r: &Int, s: &Int }
 struct M: forget { r: &mut Int }

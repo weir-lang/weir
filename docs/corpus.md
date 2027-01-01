@@ -5824,7 +5824,7 @@ Each case kills survivors of the work-package gate's `cargo mutants` run over de
 
 **A-loan-hand-struct-field-borrow** ✅ R-Loan: `&mut x.a` handed beside a struct holding `&x.b` and beside a borrow of one, and an `&mut` parameter beside a borrow read out of what it points to: each value meets what is written only where a loan it holds lends (formerly R-Loan)
 
-**R-loan-hand-struct-overlap** ❌ R-Loan: `&mut x.a` handed beside a value one of whose loans lends `x.a` or all of `x`: a struct's second field, a struct behind a borrow, and a borrow an `&mut` parameter's storage was given of itself; a struct holding an `&mut` of `x.b` is apart
+**R-loan-hand-struct-overlap** ❌ R-Loan: `&mut x.a` handed beside a value one of whose loans lends `x.a` or all of `x`: a struct's second field, a struct behind a borrow, a borrow an `&mut` parameter's storage was given of itself, and a struct holding an `&mut`, which reaches its storage whole
 
 **R-loan-loop-binder-reborrow-kept** ❌ R-Loan: the former A-loan-loop-binder-reborrow-kept, a loop re-taking `&mut x` for a `match` while `r` holds a copy of the previous iteration's payload binder, written through on the `N` path (decision 7943)
 

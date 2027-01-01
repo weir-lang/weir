@@ -1165,20 +1165,6 @@ where
   | .box t | .rbox _ t | .rref _ t | .gen _ t => isInstTy t
   | _ => false
 
-/-- Whether code handed a value of type `t` may run what it carries (`may_carry`): it is, holds or
-borrows a region owner, through any number of borrows and handles, or names a type parameter or `R`. -/
-def mayCarry (t : CTy) : Bool :=
-  go (walkFuel p t) t
-where
-  go : Nat → CTy → Bool
-  | 0, _ => true
-  | _, .owner _ | _, .tracked .. | _, .pool .. | _, .param _ | _, .answer _ | _, .fresh => true
-  | k + 1, .ref u | k + 1, .refMut u | k + 1, .box u | k + 1, .rbox _ u | k + 1, .rref _ u
-  | k + 1, .gen _ u | k + 1, .cont u _ | k + 1, .queue u _ => go k u
-  | k + 1, .struct n | k + 1, .enum n | k + 1, .hstruct n _ =>
-    ((namedParts p n).getD []).any (go k ∘ CTy.of)
-  | _, _ => false
-
 /-- Whether destroying a value of the type destroys a type parameter's (`drop_row`'s `params`). -/
 def CTy.dropsParam : CTy → Bool
   | .param _ => true
@@ -6907,61 +6893,6 @@ than a frame. -/
 def atomsMeet (c : Ctx) (a b : List Nat) : Bool :=
   a.any fun x => b.contains x && (c.locals.getD x default).kind != .frame
 
-/-- A place an operand leads to (`operands.rs`'s `Place`): its storage and path, the route it was
-reached by, if one is known, and whether the operand may write it. -/
-structure LentPlace where
-  base : List Nat
-  path : List String
-  route : Option Route
-  written : Bool
-
-/-- What an operand reaches, where every way there is known (`operands.rs`'s `Lent`): the places the
-loans it holds lend, the storage `rest` it reaches behind those, and whether it may write that. -/
-structure Lent where
-  places : List LentPlace
-  rest : List Nat
-  writesRest : Bool
-
-/-- What an operand of type `t` holding `os` reaches (`lent`, R-Loan clause 17); `none` where some way
-there is not known, and it counts for all its origins lead to: in handler code, where it holds an
-ended loan, and where its type lets code run or write what no place says (an `&mut` past a shared
-borrow, an owner, a type parameter). A borrow leads to its own loan's place, any other value to those
-of each loan it holds, if nothing else it holds leads elsewhere. The fragment has no closure. -/
-def lentOf (p : Program) (c : Ctx) (f : Flow) (t : CTy) (os : List Nat) : Option Lent :=
-  let hidden (u : CTy) : Bool := hasMutBorrow p (.ref u) || mayCarry p u
-  if c.clause.isSome || c.selfState.isSome || (f.reach os).any (c.endedLoan · |>.isSome) then none
-  else
-    let to (u : CTy) (excl : Bool) : Option Lent :=
-      (handedPlace c f t os).bind fun lp =>
-        if hidden u || lp.base.isEmpty then none else
-        some { places := [⟨lp.base, lp.path, lp.route, excl⟩]
-               rest := lp.behind ++ if carriesBorrow p u then loanContents c f lp.base else []
-               writesRest := excl }
-    match t with
-    | .ref u => to u false
-    | .refMut u => to u true
-    | t =>
-      let own := (ownLoans c f os).filterMap fun l => (c.loans.lookup l).map (l, ·)
-      if hidden t || own.any (·.2.base.isEmpty) then none else
-      let bases := own.flatMap (·.2.base)
-      if os.all fun x => c.loanMarker x || bases.contains x then
-        some { places := own.map fun (l, ln) => ⟨ln.base, ln.path, f.routes.lookup l, ln.excl⟩
-               rest := own.flatMap fun (_, ln) => ln.behind ++ loanContents c f ln.base
-               writesRest := own.any (·.2.excl) }
-      else none
-
-/-- Whether what the operand `w` writes meets what `g` reaches (`Lent::meets`): two places meet where
-they share storage on paths one of which covers the other, unless their routes part. -/
-def Lent.meets (c : Ctx) (w g : Lent) : Bool :=
-  let storage (xs : List Nat) := xs.filter (!c.loanMarker ·)
-  let meet (a b : LentPlace) : Bool :=
-    !((a.route.bind fun r => b.route.map r.parts).getD false) &&
-      atomsMeet c a.base b.base && pathsMeet a.path b.path
-  (w.places.filter (·.written)).any (fun a =>
-      atomsMeet c a.base g.rest || g.places.any (meet a ·)) ||
-    w.writesRest &&
-      (atomsMeet c (storage w.rest) (storage g.rest) || g.places.any (atomsMeet c ·.base w.rest))
-
 /-- The `&mut` local an argument writes through, when what it points to holds no borrow
 (`own_writer`): a variable of that type, or the root of a place reborrowed through it; with the
 holders `writerKeep` names beside it, as `placeWriter`. -/
@@ -6984,8 +6915,7 @@ the instance nodes `held` of the capabilities it runs: what each operand lets th
 parameter (`keeps`); a capability's instance writes what it was given an `&mut` to, changing the
 shapes there; and no writer may be handed beside a borrow of what it writes, but where two
 handed borrows lend places whose paths are apart, or the loans a value holds are apart from it
-(`heldApart`), or each loan the one holds is apart from each of the other's (`lentOf`, decision
-17345). -/
+(`heldApart`). -/
 def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (held : List Nat)
     (foots : List Footprint) (keeps : List Bool) (line : Nat) : M Unit := do
   let p ← prog
@@ -7051,12 +6981,8 @@ def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (he
           | _ => none
         meets (apart ++ heldApart p c f lent (g.2.filter w.1.contains) os)
       | _, _ => true
-  let lent := (tys.zip oss).map fun (t, o) => lentOf p c f t o
-  let apart (i j : Nat) : Bool := match lent[i]?, lent[j]? with
-    | some (some a), some (some b) => !a.meets c b
-    | _, _ => false
   let borrowed := all.zipIdx.any fun (w, i) =>
-    !w.1.isEmpty && all.zipIdx.any fun (g, j) => i != j && meet i j w g && !apart i j
+    !w.1.isEmpty && all.zipIdx.any fun (g, j) => i != j && meet i j w g
   if borrowed then err "R-Loan" line
 
 /-- A call's or perform's operands that may write (`check_args_footed`, `cross_args`): an argument
