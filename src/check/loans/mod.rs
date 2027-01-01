@@ -1602,6 +1602,15 @@ impl Checker<'_> {
             true => BTreeSet::new(),
             false => self.behind_mut(ctx, flow, &base),
         };
+        // Somewhere below what the one loan it refines lends, as a call's result.
+        let srcs = ctx.result_sources(&via.iter().copied().collect::<Vec<_>>());
+        let route = match &srcs[..] {
+            [of] => flow.routes.get(of).cloned().map(|mut r| {
+                r.at.push(Step::Any);
+                r
+            }),
+            _ => None,
+        };
         let lp = LoanPlace {
             base,
             behind,
@@ -1609,7 +1618,7 @@ impl Checker<'_> {
             depth: None,
             may: ctx.given_whole(&via),
             below: Vec::new(),
-            route: None,
+            route: route.clone(),
             through: via,
             lent_by: Vec::new(),
         };
@@ -1618,6 +1627,9 @@ impl Checker<'_> {
             keep.insert(l);
             let cause = (format!("`{what}`"), span);
             self.end_loans(ctx, flow, &lp, &keep, cause);
+        }
+        if let Some(r) = route {
+            flow.routes.insert(l, r);
         }
         ctx.nodes.loans.insert(l, lp.loan(excl, what, span, None));
         Some(l)
