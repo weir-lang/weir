@@ -1,0 +1,257 @@
+// `Decoder::reset` puts a reader back where the mark was made, inside a container too: which
+// element or member is next there, what is left of a container read to its end or left since, and
+// a field the object lacks. `from_json` and `from_value` read each type here alike.
+use std::buf::{Buf};
+use std::codec::{Decode, Decoder, DeriveDecode, from_json};
+use std::debug::{Debug, DeriveDebug};
+use std::json::{from_slice, from_value};
+use std::string::{String};
+use std::test::{assert_eq, assert_ok};
+
+fn both<T: Decode + Debug + owned + drops {Alloc}>(text: Str, want: T) with Alloc, Panic {
+    let t = text.as_bytes();
+    let show = String::from_fmt(f"{text}: {want:?}");
+    let a = assert_ok(from_json::<T>(t));
+    assert_eq(String::from_fmt(f"{text}: {a:?}").as_bytes(), show.as_bytes());
+    let v = from_slice(t).expect("JSON");
+    let b = assert_ok(from_value::<T>(&v));
+    assert_eq(String::from_fmt(f"{text}: {b:?}").as_bytes(), show.as_bytes())
+}
+
+fn numbers(xs: &[u8]) -> Buf<u8> with Alloc {
+    Buf::from_slice(xs)
+}
+
+// The first element of a pair read twice.
+struct Twice: copy {
+    a: u8,
+    b: u8,
+    c: u8,
+}
+
+impl Debug for Twice = DeriveDebug;
+
+impl Decode for Twice {
+    fn decode() -> Twice with Decoder, Alloc {
+        Decoder.read_tuple(2);
+        let m = Decoder.mark();
+        Decoder.read_element();
+        let a = u8::decode();
+        Decoder.reset(m);
+        Decoder.read_element();
+        let b = u8::decode();
+        Decoder.read_element();
+        let c = u8::decode();
+        Decoder.read_tuple_end();
+        Twice { a, b, c }
+    }
+}
+
+#[test]
+fn in_a_tuple() with Alloc, Panic {
+    both("[1,2]", Twice { a: 1, b: 1, c: 2 });
+    both("[[1,2],7]", (Twice { a: 1, b: 1, c: 2 }, 7u8))
+}
+
+// The elements of the sequence begun, at most `most` of them, `n` what `read_seq` answered.
+fn elements(n: Option<usize>, most: usize) -> Buf<u8> with Decoder, Alloc {
+    let xs: Buf<u8> = Buf::new();
+    match n {
+        Some(n) => for i in 0..n {
+            if i < most {
+                Decoder.read_element();
+                xs.push(u8::decode())
+            }
+        },
+        None => while xs.len() < most && Decoder.next_element() { xs.push(u8::decode()) },
+    };
+    xs
+}
+
+// A sequence whose first element, then the whole of it, is looked at before it is read.
+struct Head {
+    first: Buf<u8>,
+    once: Buf<u8>,
+    all: Buf<u8>,
+}
+
+impl Debug for Head = DeriveDebug;
+
+impl Decode for Head {
+    fn decode() -> Head with Decoder, Alloc {
+        let n = Decoder.read_seq();
+        let m = Decoder.mark();
+        let first = elements(n, 1);
+        Decoder.reset(m);
+        let once = elements(n, usize::MAX);
+        Decoder.reset(m);
+        Head { first, once, all: elements(n, usize::MAX) }
+    }
+}
+
+fn head(first: &[u8], all: &[u8]) -> Head with Alloc {
+    Head { first: numbers(first), once: numbers(all), all: numbers(all) }
+}
+
+#[test]
+fn in_a_sequence() with Alloc, Panic {
+    both("[1,2,3]", head(&[1], &[1, 2, 3]));
+    // Its last element is its first.
+    both("[1]", head(&[1], &[1]));
+    both("[]", head(&[], &[]));
+    both("[[5,6],7]", (head(&[5], &[5, 6]), 7u8));
+    both("[[5],7]", (head(&[5], &[5]), 7u8))
+}
+
+// A map summed twice from its start.
+struct Bag: copy {
+    n: usize,
+    sum: u32,
+}
+
+impl Debug for Bag = DeriveDebug;
+
+fn member() -> u32 with Decoder, Alloc {
+    let _ = String::decode();
+    Decoder.read_value();
+    u32::decode()
+}
+
+fn members(n: Option<usize>) -> Bag with Decoder, Alloc {
+    let b = Bag { n: 0, sum: 0 };
+    match n {
+        Some(n) => for _ in 0..n {
+            Decoder.read_key();
+            b = Bag { n: b.n +% 1, sum: b.sum +% member() }
+        },
+        None => while Decoder.next_key() { b = Bag { n: b.n +% 1, sum: b.sum +% member() } },
+    };
+    b
+}
+
+impl Decode for Bag {
+    fn decode() -> Bag with Decoder, Alloc {
+        let n = Decoder.read_map();
+        let m = Decoder.mark();
+        let once = members(n);
+        Decoder.reset(m);
+        let b = members(n);
+        Decoder.read_map_end();
+        Bag { n: once.n, sum: b.sum }
+    }
+}
+
+#[test]
+fn in_a_map() with Alloc, Panic {
+    both("{\"a\":1,\"b\":2}", Bag { n: 2, sum: 3 });
+    both("[{\"a\":1,\"b\":2},7]", (Bag { n: 2, sum: 3 }, 7u8));
+    both("[{},7]", (Bag { n: 0, sum: 0 }, 7u8))
+}
+
+fn value<T: Decode>() -> T with Decoder, Alloc {
+    T::decode()
+}
+
+// A field looked at, whether it is there or not.
+struct Maybe: copy {
+    v: Option<u32>,
+}
+
+impl Debug for Maybe = DeriveDebug;
+
+impl Decode for Maybe {
+    fn decode() -> Maybe with Decoder, Alloc {
+        let m = Decoder.mark();
+        let _ = Decoder.read_option();
+        Decoder.reset(m);
+        let _ = Decoder.read_option();
+        Decoder.reset(m);
+        Maybe { v: value() }
+    }
+}
+
+struct Row: copy {
+    a: u32,
+    m: Maybe,
+    z: u32,
+}
+
+impl Debug for Row = DeriveDebug;
+
+impl Decode for Row = DeriveDecode;
+
+fn row(v: Option<u32>) -> Row {
+    Row { a: 1, m: Maybe { v }, z: 2 }
+}
+
+#[test]
+fn at_a_missing_field() with Alloc, Panic {
+    both("{\"a\":1,\"m\":5,\"z\":2}", row(Some(5)));
+    both("{\"a\":1,\"z\":2}", row(None));
+    both("{\"z\":2,\"a\":1}", row(None));
+    both("{\"a\":1,\"m\":null,\"z\":2}", row(None));
+    both("{\"z\":2,\"m\":null,\"a\":1}", row(None))
+}
+
+// Out of the container the mark is in, and of the one around it, and back; then forward to a
+// second mark.
+struct Far {
+    seen: Buf<u8>,
+    again: Buf<u8>,
+}
+
+impl Debug for Far = DeriveDebug;
+
+impl Decode for Far {
+    fn decode() -> Far with Decoder, Alloc {
+        let seen: Buf<u8> = Buf::new();
+        let again: Buf<u8> = Buf::new();
+        Decoder.read_tuple(3);
+        Decoder.read_element();
+        let n = Decoder.read_seq();
+        let m = Decoder.mark();
+        seen.extend_from_slice(elements(n, usize::MAX).as_slice());
+        Decoder.read_element();
+        let k = Decoder.mark();
+        Decoder.read_tuple(1);
+        Decoder.read_element();
+        seen.push(u8::decode());
+        Decoder.read_tuple_end();
+        Decoder.read_element();
+        seen.push(u8::decode());
+        Decoder.read_tuple_end();
+        Decoder.reset(m);
+        again.extend_from_slice(elements(n, usize::MAX).as_slice());
+        Decoder.reset(k);
+        Decoder.read_tuple(1);
+        Decoder.read_element();
+        again.push(u8::decode());
+        Decoder.read_tuple_end();
+        Decoder.read_element();
+        again.push(u8::decode());
+        Decoder.reset(m);
+        let _ = elements(n, usize::MAX);
+        Decoder.read_element();
+        Decoder.read_tuple(1);
+        Decoder.read_element();
+        let _ = u8::decode();
+        Decoder.read_tuple_end();
+        Decoder.read_element();
+        again.push(u8::decode());
+        Decoder.read_tuple_end();
+        Far { seen, again }
+    }
+}
+
+#[test]
+fn from_outside() with Alloc, Panic {
+    let far = Far { seen: numbers(&[1, 2, 3, 4]), again: numbers(&[1, 2, 3, 4, 4]) };
+    both("[[1,2],[3],4]", far);
+    let far = Far { seen: numbers(&[1, 2, 3, 4]), again: numbers(&[1, 2, 3, 4, 4]) };
+    both("[[[1,2],[3],4],9]", (far, 9u8))
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

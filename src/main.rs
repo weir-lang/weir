@@ -1434,18 +1434,19 @@ fn give_host(
         }
         dirs.push((name, path));
     }
-    // Each path an argument names, or gives after its first `=`, hands its directory part. One
-    // that is no directory is not handed, so its `op_preopen` is `ENOENT`.
+    // Each path an argument names, or gives after its first `=`, hands its directory part. The
+    // `op_preopen` of one that is no directory is `ENOENT`, of a name no argument gives `EACCES`.
+    let mut missing: Vec<Vec<u8>> = Vec::new();
     for arg in limits.args {
         let value = arg.iter().position(|&b| b == b'=').map(|i| &arg[i + 1..]);
         for part in [Some(&arg[..]), value].into_iter().flatten() {
             let name = directory_part(part);
-            if !name.is_empty()
-                && dirs.iter().all(|(n, _)| n != name)
-                && let Ok(abs) = std::fs::canonicalize(os_path(name))
-                && abs.is_dir()
-            {
-                dirs.push((name.to_vec(), abs));
+            if name.is_empty() || dirs.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            match std::fs::canonicalize(os_path(name)) {
+                Ok(abs) if abs.is_dir() => dirs.push((name.to_vec(), abs)),
+                _ => missing.push(name.to_vec()),
             }
         }
     }
@@ -1454,6 +1455,7 @@ fn give_host(
         program: path.as_bytes().to_vec(),
         cwd,
         dirs,
+        missing,
         overlay: overlay.then(Snapshot::default),
     }));
     Ok(())

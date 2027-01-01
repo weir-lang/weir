@@ -1,0 +1,155 @@
+// `std::compress`: what stands around a deflate stream. The gzip and zlib files are those of Go's
+// `compress/gzip` and `compress/zlib` tests, with the answers those tests want, but that a second
+// thing after a zlib stream is an error for `decompress`, which takes one stream from end to end.
+use std::buf::{Buf};
+use std::compress::{DecompressError, Decompressor, Gzip, Zlib, compress, decompress};
+use std::string::{println};
+use std::test::{assert_eq};
+
+const HELLO: &[u8] = b"\x1f\x8b\x08\x08\xc8\x58\x13\x4a\0\x03hello.txt\0\xcb\x48\xcd\xc9\xc9\x57\x28\xcf\x2f\xca\x49\xe1\x02\0\x2d\x3b\x08\xaf\x0c\0\0\0";
+
+fn gunzipped(b: &[u8]) -> Result<Buf<u8>, DecompressError> with Alloc {
+    decompress(Gzip, b, 1000)
+}
+
+fn text(s: Str) -> Result<Buf<u8>, DecompressError> with Alloc {
+    Ok(Buf::from_slice(s.as_bytes()))
+}
+
+#[test]
+fn gzip_files_of_gos_tests() with Alloc, Panic {
+    assert_eq(
+        gunzipped(b"\x1f\x8b\x08\x08\xf7\x5e\x14\x4a\0\x03empty.txt\0\x03\0\0\0\0\0\0\0\0\0"),
+        text(""),
+    );
+    // A stored block with nothing in it.
+    assert_eq(
+        gunzipped(b"\x1f\x8b\x08\0\0\x09\x6e\x88\0\xff\x01\0\0\xff\xff\0\0\0\0\0\0\0\0"),
+        text(""),
+    );
+    assert_eq(gunzipped(HELLO), text("hello world\n"));
+    let twice = [HELLO, HELLO].concat_views();
+    assert_eq(gunzipped(&twice), text("hello world\nhello world\n"));
+    // An extra field, and the header's own checksum.
+    let extra = b"\x1f\x8b\x08\x04\0\x09\x6e\x88\0\xff\x07\0foo bar\xcb\x48\xcd\xc9\xc9\xd7\x51\x28\xcf\x2f\xca\x49\x01\x04\x3a\x72\xab\xff\x0c\0\0\0";
+    assert_eq(gunzipped(extra), text("hello, world"))
+}
+
+#[test]
+fn every_field_of_a_gzip_header_is_passed_over() with Alloc, Panic {
+    // An extra field, a name, a comment and the checksum of it all.
+    let file = Buf::from_slice(b"\x1f\x8b\x08\x1e\0\0\0\0\0\x03\x02\0EXname\0a comment\0\x3d\x1b");
+    file.extend_from_slice(&compress(Gzip, b"text")[10..]);
+    assert_eq(gunzipped(&file), text("text"));
+    file[14] = b'N';
+    assert_eq(gunzipped(&file), Err(Checksum));
+    file[3] = 0x3e;
+    assert_eq(gunzipped(&file), Err(Corrupt("a flag of its header is reserved")))
+}
+
+#[test]
+fn a_long_field_of_a_header_is_passed_over_in_pieces() with Alloc, Panic {
+    let (d, out): (Decompressor, Buf<u8>) = (Decompressor::new(Gzip), Buf::new());
+    let to = |b: &[u8]| {
+        out.extend_from_slice(b);
+        Ok(b.len())
+    };
+    d.push(b"\x1f\x8b\x08\x04\0\0\0\0\0\x03\xe8\x03", to).expect("a header");
+    for _ in 0..4 { assert_eq(d.push(&[7; 250], to), Ok(250)) };
+    d.push(&HELLO[20..], to).expect("the member");
+    assert_eq(d.finish(), Ok(()));
+    assert_eq(&out[..], b"hello world\n")
+}
+
+#[test]
+fn a_gzip_file_that_is_wrong() with Alloc, Panic {
+    let file = Buf::from_slice(HELLO);
+    let n = file.len();
+    file[n - 1] = 1;
+    assert_eq(gunzipped(&file), Err(Checksum));
+    file[n - 1] = 0;
+    file[n - 5] ^= 1;
+    assert_eq(gunzipped(&file), Err(Checksum));
+    for bad in [b"hello", b"\x1f\x8c", b"\x1f\x8b\x07", b"PK\x03\x04"] {
+        assert_eq(gunzipped(bad), Err(NotFormat))
+    };
+    // Zeros may fill a file up; anything else after a member starts one or is none.
+    file[n - 5] ^= 1;
+    file.extend_zeroed(600);
+    assert_eq(gunzipped(&file), text("hello world\n"));
+    file.push(1);
+    assert_eq(gunzipped(&file), Err(Trailing));
+    assert_eq(gunzipped(&[HELLO, b"junk"].concat_views()), Err(Trailing))
+}
+
+#[test]
+fn a_gzip_file_cut_anywhere() with Alloc, Panic {
+    let (d, twice) = (Decompressor::new(Gzip), [HELLO, HELLO].concat_views());
+    let out: Buf<u8> = Buf::new();
+    for n in 0..HELLO.len() { assert_eq(d.decompress(&HELLO[..n], &mut out, 100), Err(CutShort)) };
+    assert_eq(d.decompress(&twice[..HELLO.len() + 1], &mut out, 100), Err(CutShort));
+    assert_eq(out.len(), 0)
+}
+
+// Go took a member with nothing in it for a call of itself: CVE-2022-30631.
+#[test]
+fn many_empty_members() with Alloc, Panic {
+    let empty = b"\x1f\x8b\x08\0\xa7\x8f\x43\x62\0\x03\x03\0\0\0\0\0\0\0\0\0";
+    let many = empty.repeat(12).expect("a file");
+    assert_eq(gunzipped(&many), text(""))
+}
+
+#[test]
+fn zlib_streams_of_gos_tests() with Alloc, Panic {
+    let read = |b: &[u8]| decompress(Zlib, b, 1000);
+    assert_eq(read(b""), Err(CutShort));
+    assert_eq(read(b"\x78\x9c\x03\0\0\0\0\x01"), text(""));
+    assert_eq(
+        read(
+            b"\x78\x9c\x4b\xcf\xcf\x4f\x49\xaa\x4c\xd5\x51\x28\xcf\x2f\xca\x49\x01\0\x28\xa5\x05\x5e",
+        ),
+        text("goodbye, world"),
+    );
+    assert_eq(read(b"\x88\x98\x03\0\0\0\0\x01"), Err(NotFormat));
+    assert_eq(read(b"\x78\x9f\x03\0\0\0\0\x01"), Err(NotFormat));
+    assert_eq(read(b"\x78\x9c\x03\0\0\0\0\xff"), Err(Checksum));
+    assert_eq(read(b"\x78\x9c\x03\0\0\0"), Err(CutShort));
+    assert_eq(read(b"\x78\x9c\x03\0\0\0\0\x01\x78\x9c\xff"), Err(Trailing));
+    assert_eq(
+        read(b"\x78\xbb\x1c\x32\x04\x27\xf3\0\xb1\x75\x20"),
+        Err(Corrupt("it needs a dictionary")),
+    );
+    // Cut in a stored block, then in one of the fixed codes.
+    assert_eq(read(b"\x78\x9c\0\x0c\0\xf3\xffhello"), Err(CutShort));
+    assert_eq(read(b"\x78\x9c\xf2\x48\xcd"), Err(CutShort))
+}
+
+// A copy may not reach into the member before: Go's decoder and zlib's forget it too.
+#[test]
+fn a_member_copies_from_itself_alone() with Alloc, Panic {
+    // In the fixed codes, a match of length 3 at distance 1.
+    let reaches = [
+        HELLO,
+        b"\x1f\x8b\x08\0\0\0\0\0\0\xff\x03\x02\0\0\0\0\0\0\x03\0\0\0",
+    ].concat_views();
+    assert_eq(gunzipped(&reaches), Err(Corrupt("a copy from before the first byte")))
+}
+
+#[test]
+fn an_error_is_answered_until_reset() with Alloc, Panic {
+    let d = Decompressor::new(Zlib);
+    let ignore = |b: &[u8]| Ok(b.len());
+    assert_eq(d.push(b"no zlib", ignore), Err(NotFormat));
+    assert_eq(d.push(b"\x78\x9c\x03\0\0\0\0\x01", ignore), Err(NotFormat));
+    d.reset();
+    assert_eq(d.push(b"\x78\x9c\x03\0\0\0\0\x01", ignore), Ok(8));
+    assert_eq(d.finish(), Ok(()))
+}
+
+fn main() with Stdout {
+    println("see the tests")
+}
+
+//> see the tests
+//> outcome: value ()
+//> trace:

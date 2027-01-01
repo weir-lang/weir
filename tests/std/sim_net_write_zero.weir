@@ -1,18 +1,27 @@
+// What a real network answers and the simulated one never does, given by `Odd`, which forwards
+// every op of `Net` to the world's but two.
+//
 // `Socket::send_all`'s `WriteZero`: a send that writes nothing would make the loop spin, so
-// it answers `Err(WriteZero)`, the kind no errno has (`errno()` is `None`). No simulated network
-// answers a send with 0, so `ZeroSend` forwards every op of `Net` to the world's but answers
-// each send so; an empty view sends nothing and is `Ok` under it all the same. One path.
-use std::error::{WriteZero};
-use std::net::{Addr, Net, Shutdown, Socket, Listener};
+// it answers `Err(WriteZero)`, the kind no errno has (`errno()` is `None`); an empty view sends
+// nothing and is `Ok` all the same.
+//
+// `Listener::accept_retrying` where the process is out of descriptors, and what ends it.
+use std::error::{ErrorKind, WriteZero};
+use std::ip::{SocketAddr};
+use std::net::{Net, Shutdown, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
-use std::time::{Duration};
+use std::test::{assert, assert_eq};
+use std::time::{Duration, Instant};
 use std::sched::{slot_drop, slot_group, slot_group_cancel, slot_group_close, slot_group_join, slot_new, slot_park, slot_parked, slot_take_parked, task, task_in};
 
 const PORT: u16 = 18481;
 
-// Forwards every op of `Net` to the one outside, but answers each send with 0 bytes written. A
-// task spawned under it is parked and cancelled at its end: the test spawns none.
-handler ZeroSend(s: Slots<Unit, once>): shared strict cross for Net with Net portable {
+// Forwards every op of `Net` to the one outside, but answers each send with 0 bytes written, and
+// `EMFILE` to the first `full` accepts. A task spawned under it is parked and cancelled at its
+// end: the test spawns none.
+handler Odd(s: Slots<Unit, once>, full: Atomic<Int>): shared strict cross for Net with
+    Net portable,
+{
     fn now() {
         now()
     }
@@ -77,31 +86,35 @@ handler ZeroSend(s: Slots<Unit, once>): shared strict cross for Net with Net por
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
-    once fn listen_errno(addr: &[u8], backlog: Int) cont k {
-        let r = listen_errno(addr, backlog) on_abort {
+    once fn listen_errno(addr: &[u8], backlog: Int, flags: Int) cont k {
+        let r = listen_errno(addr, backlog, flags) on_abort {
             cancel k;
         };
         resume k(r)
     }
-    once fn accept_errno(l: &Fd) cont k {
-        let r = accept_errno(l) on_abort {
+    once fn accept_errno(l: &Fd, until: Int) cont k {
+        let r = if self.full.fetch_sub(1, SeqCst) > 0 {
+            Err(24)
+        } else {
+            accept_errno(l, until) on_abort {
+                cancel k;
+            }
+        };
+        resume k(r)
+    }
+    once fn connect_errno(addr: &[u8], until: Int) cont k {
+        let r = connect_errno(addr, until) on_abort {
             cancel k;
         };
         resume k(r)
     }
-    once fn connect_errno(addr: &[u8]) cont k {
-        let r = connect_errno(addr) on_abort {
+    once fn recv_errno(fd: &Fd, b: &mut [u8], until: Int) cont k {
+        let r = recv_errno(fd, b, until) on_abort {
             cancel k;
         };
         resume k(r)
     }
-    once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k {
-        let r = recv_errno(fd, b) on_abort {
-            cancel k;
-        };
-        resume k(r)
-    }
-    once fn send_errno(_fd: &Fd, _b: &[u8]) cont k {
+    once fn send_errno(_fd: &Fd, _b: &[u8], _until: Int) cont k {
         resume k(Ok(0usize))
     }
     once fn shutdown_errno(s: &Fd, how: Shutdown) cont k {
@@ -110,14 +123,44 @@ handler ZeroSend(s: Slots<Unit, once>): shared strict cross for Net with Net por
         };
         resume k(r)
     }
-    once fn local_addr_errno(s: &Fd, b: &mut [u8]) cont k {
-        let r = local_addr_errno(s, b) on_abort {
+    once fn addr_errno(s: &Fd, peer: Bool, b: &mut [u8]) cont k {
+        let r = addr_errno(s, peer, b) on_abort {
             cancel k;
         };
         resume k(r)
     }
-    once fn peer_addr_errno(s: &Fd, b: &mut [u8]) cont k {
-        let r = peer_addr_errno(s, b) on_abort {
+    once fn set_option_errno(s: &Fd, opt: Int, v: Int) cont k {
+        let r = set_option_errno(s, opt, v) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn option_errno(s: &Fd, opt: Int) cont k {
+        let r = option_errno(s, opt) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn bind_errno(addr: &[u8]) cont k {
+        let r = bind_errno(addr) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn send_to_errno(s: &Fd, b: &[u8], to: &[u8], until: Int) cont k {
+        let r = send_to_errno(s, b, to, until) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn recv_from_errno(s: &Fd, b: &mut [u8], from: &mut [u8], until: Int) cont k {
+        let r = recv_from_errno(s, b, from, until) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn resolve_errno(name: &[u8], b: &mut [u8], until: Int) cont k {
+        let r = resolve_errno(name, b, until) on_abort {
             cancel k;
         };
         resume k(r)
@@ -235,15 +278,60 @@ handler ZeroSend(s: Slots<Unit, once>): shared strict cross for Net with Net por
 
 fn main() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        let Ok(_l) = Listener::bind(Addr::loopback(PORT), 8) else { return -1 };
-        let Ok(s) = Socket::connect(Addr::loopback(PORT)) else { return -2 };
-        let r = with ZeroSend(slots()) { s.send_all(b"ping") };
-        let e = with ZeroSend(slots()) { s.send_all(b"") };
+        let Ok(_l) = Listener::bind(SocketAddr::loopback(PORT), 8) else { return -1 };
+        let Ok(s) = Socket::connect(SocketAddr::loopback(PORT), None) else { return -2 };
+        let r = with Odd(slots(), atomic(0)) { s.send_all(b"ping", None) };
+        let e = with Odd(slots(), atomic(0)) { s.send_all(b"", None) };
         match (r, e) {
             (Err(WriteZero), Ok(_)) => if WriteZero.errno().is_none() { 1 } else { 2 },
             _ => 0,
         }
     })
+}
+
+// Out of descriptors three times: 5, 10 and 20 ms later the connection that waited is taken.
+#[test]
+fn accept_retrying_outlives_emfile() with Alloc, Loopback, Panic {
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        let l = Listener::bind(SocketAddr::loopback(PORT), 8).expect("a listener");
+        let _c = Socket::connect(SocketAddr::loopback(PORT), None).expect("a connection");
+        let start = Instant::now();
+        with Odd(slots(), atomic(3)) {
+            let _s = l.accept_retrying(None).expect("a socket");
+        };
+        assert_eq(start.elapsed(), Duration::from_millis(35));
+        // The last try is at the deadline, and its error the answer.
+        let start = Instant::now();
+        let until = Some(Instant::after(Duration::from_millis(12)));
+        let r = with Odd(slots(), atomic(9)) { failure(&l, until) };
+        assert_eq(r, Some(TooManyOpenFiles));
+        assert_eq(start.elapsed(), Duration::from_millis(12));
+        // A wait in vain is not tried again, nor is a listener that was shut down.
+        assert_eq(failure(&l, Some(Instant::after(Duration::SECOND))), Some(TimedOut));
+        l.shutdown().expect("shut down");
+        assert_eq(failure(&l, None), Some(InvalidInput))
+    })
+}
+
+fn failure(l: &Listener, until: Option<Instant>) -> Option<ErrorKind> with Net {
+    match l.accept_retrying(until) {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+// Every second accept fails for the connection itself, and all are served.
+#[test]
+fn accept_retrying_outlives_resets() with Alloc, Loopback, Panic {
+    for seed in 0..20 {
+        net_world(0, Draws::Seed(seed), Network { fail: 50, short: 0, latency: 0, cut: 0 }, || {
+            let l = Listener::bind(SocketAddr::loopback(PORT), 8).expect("a listener");
+            for _ in 0..4 {
+                let c = Socket::connect(SocketAddr::loopback(PORT), None);
+                if c.is_ok() { assert(l.accept_retrying(None).is_ok(), "accepted") }
+            }
+        })
+    }
 }
 
 //> outcome: value 1

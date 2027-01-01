@@ -1,6 +1,7 @@
 // What `DeriveId` numbers, and a table whose id type has run out: the row that would need the 257th
 // `u8` is destroyed by the panic, and the table and its ids stay as they were.
-use std::id::{BitSet, DeriveId, Id, Interner, Table};
+use std::alloc::{FailAfter};
+use std::id::{BitSet, DeriveId, DeriveVariantId, Id, IdMap, Interner, Table};
 use std::string::{String};
 use std::test::{assert, assert_eq, expect_panic};
 
@@ -23,12 +24,17 @@ enum Side: forget copy {
     Right,
 }
 
-impl Id for Side = DeriveId;
+impl Id for Side = DeriveVariantId;
 
 // Of no shape an id has.
 struct Two(u8, u8): forget copy;
 
 impl Id for Two = DeriveId;
+
+// Of no field, and so of one value.
+struct Only: forget copy {}
+
+impl Id for Only = DeriveId;
 
 fn main() -> usize with Alloc, Panic {
     assert_eq(Small::of(255).map(|i| i.index()), Some(255));
@@ -40,6 +46,8 @@ fn main() -> usize with Alloc, Panic {
     assert(Side::of(1) is Some(Side::Middle), "a variant by its place");
     assert(Side::of(3).is_none(), "past the last variant");
     assert(Two::of(0).is_none(), "two fields name no row");
+    assert(Only::of(0).is_some() && Only::of(1).is_none(), "one value, one number");
+    assert_eq((Only {}).index(), 0);
 
     let sides: BitSet<Side> = BitSet::new();
     sides.insert(Side::Right);
@@ -71,6 +79,61 @@ fn main() -> usize with Alloc, Panic {
         t.at(Small(3));
     });
     t.len()
+}
+
+// An id from outside, for which there may be no value.
+#[test]
+fn an_id_from_outside() with Alloc, Panic {
+    let met: Interner<Small, String> = Interner::new();
+    assert(met.get(Small(0)).is_none(), "it has met nothing");
+    for w in ["a", "b", "a"] {
+        met.id(String::from_str(w));
+    };
+    assert_eq(met.get(Small(1)).map(|s| s.as_bytes()[0]), Some(b'b'));
+    assert(met.get(Small(2)).is_none() && met.get(Small(255)).is_none(), "past the last")
+}
+
+// A struct of two fields is no id: no table takes one value of it for another.
+#[test]
+fn no_id() with Alloc, Panic {
+    let (a, b) = (Two(1, 2), Two(1, 3));
+    let s: BitSet<Two> = BitSet::new();
+    let m: IdMap<Two, usize> = IdMap::new();
+    assert(!s.contains(a) && !s.remove(b), "none is a member");
+    assert(m.get(a).is_none() && m.remove(b).is_none(), "nor maps to anything");
+    let t: Table<Two, usize> = Table::new();
+    expect_panic(|| {
+        t.push(1);
+    });
+    assert(t.get(a).is_none() && t.is_empty(), "nor names a row");
+    expect_panic(|| {
+        t.at(b);
+    });
+}
+
+// A copy refused its memory leaves an empty table, which serves on.
+#[test]
+fn a_refused_copy() with Alloc, Panic {
+    let (few, many): (Table<u32, u64>, Table<u32, u64>) = (Table::new(), Table::new());
+    let (one, more): (IdMap<u32, u64>, IdMap<u32, u64>) = (IdMap::new(), IdMap::new());
+    few.push(7);
+    one.insert(0, 7);
+    for n in 0..100 {
+        many.push(n);
+        more.insert(u32::try_from(n).unwrap(), n)
+    };
+    assert(with FailAfter(0) { Some(few.copy_from(&many)) }.is_none(), "it has not the room");
+    assert_eq(few.len(), 0);
+    assert(with FailAfter(0) { Some(one.copy_from(&more)) }.is_none(), "it has not the room");
+    assert_eq((one.len(), one.get(0).copied(), one.iter().count()), (0, None, 0));
+    few.copy_from(&many);
+    one.copy_from(&more);
+    assert(few == many, "a copy differs");
+    assert_eq((one.len(), one.get(99).copied()), (100, Some(99)));
+    // Within the room it has, none is asked for.
+    many.truncate(50);
+    assert(with FailAfter(0) { Some(few.copy_from(&many)) }.is_some(), "it has the room");
+    assert_eq(few.len(), 50)
 }
 
 //> outcome: value 3

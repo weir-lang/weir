@@ -1,0 +1,44 @@
+// A thread waits for two signals while another sends them, small enough for `weir explore` to run every
+// interleaving (`tests/std.rs`): each comes once, `SIGTERM` (15) first where the wait was over before
+// `SIGINT` (2) was sent, else the lower number first. Never a wait that has no end.
+use std::fs;
+use std::signal::{Blocking, Interrupts, Signals, signals};
+
+fn told(s: &Signals) -> Int with Interrupts {
+    match s.next(None) {
+        Ok(kind) => Int::from(kind.number()),
+        Err(_) => 99,
+    }
+}
+
+effect Race {
+    fn race(s: &Signals) -> Int;
+}
+
+handler Two: shared cross for Race with th: Threads, Sys {
+    fn race(s) {
+        let (came, sent) = (atomic(0), atomic(0));
+        par[th] i in 0..2 {
+            with Blocking;
+            if i == 0 {
+                let first = told(s);
+                came.store(first *% 100 +% told(s), SeqCst)
+            } else {
+                let _ = s.raise(Terminate);
+                // A step another thread may come after, as a device op alone is none (core.md §4).
+                sent.store(1, SeqCst);
+                let _ = s.raise(Interrupt);
+            }
+        }
+        came.load(SeqCst)
+    }
+}
+
+fn main() -> Int with Panic, Sys, Threads {
+    with fs::Blocking;
+    let s = signals(&[Interrupt, Terminate]).expect("signals");
+    with Two { race(&s) }
+}
+
+//> outcome: value 215
+//> trace:

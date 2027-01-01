@@ -1,0 +1,159 @@
+//! The commands of a list.
+use std::buf::{Buf};
+use std::cmp::{min};
+use args::{count, int, is, places};
+use db::{Db, NO_KEY, OUTSIDE, Refusal, SYNTAX};
+use resp::{Reply, Request};
+
+/// `LPUSH`, `RPUSH`, `LPUSHX` and `RPUSHX`: at the front or the back, the last two only where
+/// there is a list.
+pub fn push(db: &mut Db, r: Request, out: &mut Reply, front: Bool, there: Bool) with
+    Alloc,
+    Throw<Refusal>,
+{
+    let key = r.arg(1);
+    if there && db.list(key).is_none() { return out.count(0) };
+    let list = db.list_or_new(key);
+    for i in 2..r.len() {
+        let x = Buf::from_slice(r.arg(i));
+        if front { list.push_front(x) } else { list.push_back(x) }
+    };
+    out.count(list.len());
+    db.touch(key)
+}
+
+/// `LPOP` and `RPOP`: `key [count]`.
+pub fn pop(db: &mut Db, r: Request, out: &mut Reply, front: Bool) with Alloc, Throw<Refusal> {
+    let key = r.arg(1);
+    let many = if 2 < r.len() { Some(count(r, 2)) } else { None };
+    let len = match db.list(key) {
+        Some(l) => l.len(),
+        None => return if many is Some(_) { out.nil_array() } else { out.nil() },
+    };
+    let n = many ?? 1;
+    if n == 0 { return out.array(0) };
+    if many is Some(_) { out.array(if n < len { n } else { len }) };
+    let list = db.list_or_new(key);
+    for _ in 0..n {
+        let x = (if front { list.pop_front() } else { list.pop_back() }) ?? break;
+        out.bulk(&x)
+    };
+    db.shrunk(key)
+}
+
+pub fn llen(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    out.count(match db.list(r.arg(1)) {
+        Some(l) => l.len(),
+        None => 0,
+    })
+}
+
+pub fn lrange(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let (from, to) = (int(r, 2), int(r, 3));
+    let Some(l) = db.list(r.arg(1)) else { return out.array(0) };
+    let (lo, hi) = places(from, to, l.len());
+    out.array(hi - lo);
+    if lo <= hi <= l.len() { for x in l.range(lo, hi) { out.bulk(x) } }
+}
+
+// The place that the index `i` names among `len`, one below 0 from the end.
+fn place(i: Int, len: usize) -> Option<usize> with Panic {
+    let at = usize::try_from(if i < 0 { i + len.wrap::<Int>() } else { i })?;
+    if at < len { Some(at) } else { None }
+}
+
+pub fn lindex(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let i = int(r, 2);
+    let Some(l) = db.list(r.arg(1)) else { return out.nil() };
+    match l.get(place(i, l.len()) ?? return out.nil()) {
+        Some(x) => out.bulk(x),
+        None => out.nil(),
+    }
+}
+
+pub fn lset(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let key = r.arg(1);
+    let i = int(r, 2);
+    if db.list(key).is_none() { throw(NO_KEY) };
+    let list = db.list_or_new(key);
+    let slot = list.get_mut(place(i, list.len()) ?? throw(OUTSIDE)) ?? throw(OUTSIDE);
+    *slot = Buf::from_slice(r.arg(3));
+    db.touch(key);
+    out.ok()
+}
+
+pub fn ltrim(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    let key = r.arg(1);
+    let (from, to) = (int(r, 2), int(r, 3));
+    if db.list(key).is_none() { return out.ok() };
+    let list = db.list_or_new(key);
+    let (lo, hi) = places(from, to, list.len());
+    list.truncate(hi);
+    if lo <= list.len() { list.remove_range(0, lo) };
+    db.shrunk(key);
+    out.ok()
+}
+
+/// `LREM key count element`: the first `count`, the last where it is below 0, all where it is 0.
+pub fn lrem(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let key = r.arg(1);
+    let (n, x) = (int(r, 2), r.arg(3));
+    if db.list(key).is_none() { return out.count(0) };
+    let list = db.list_or_new(key);
+    let all = list.iter().filter(|e| e.as_bytes() == x).count();
+    let gone = if n == 0 { all } else { min(all, n.unsigned_abs().sat::<usize>()) };
+    if gone == 0 { return out.count(0) };
+    // Those to go are the first `gone` met, or the ones after the first `all - gone`.
+    let (kept, met) = (if n < 0 { all - gone } else { 0 }, 0);
+    list.retain(|e| {
+        if e.as_bytes() != x { return true };
+        met += 1;
+        met <= kept || kept + gone < met
+    });
+    db.shrunk(key);
+    out.count(gone)
+}
+
+/// `LINSERT key BEFORE|AFTER pivot element`.
+pub fn linsert(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let key = r.arg(1);
+    let after = if is(r, 2, "AFTER") { 1 } else if is(r, 2, "BEFORE") { 0 } else { throw(SYNTAX) };
+    if db.list(key).is_none() { return out.count(0) };
+    let list = db.list_or_new(key);
+    let Some((i, _)) = list.iter().enumerate().find(|(_, e)| e.as_bytes() == r.arg(3)) else {
+        return out.int(-1)
+    };
+    let i = i + after;
+    let x = Buf::from_slice(r.arg(4));
+    if i <= list.len() { list.insert(i, x) };
+    out.count(list.len());
+    db.touch(key)
+}
+
+/// `LMOVE from to LEFT|RIGHT LEFT|RIGHT`.
+pub fn lmove(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    shift(db, r, out, end(r, 3), end(r, 4))
+}
+
+// Whether argument `i` names the front of a list.
+fn end(r: Request, i: usize) -> Bool with Throw<Refusal> {
+    if is(r, i, "LEFT") { true } else if is(r, i, "RIGHT") { false } else { throw(SYNTAX) }
+}
+
+/// Moves an element from one end of a list to an end of another, or of the same.
+pub fn shift(db: &mut Db, r: Request, out: &mut Reply, front: Bool, to_front: Bool) with
+    Alloc,
+    Throw<Refusal>,
+{
+    let (from, to) = (r.arg(1), r.arg(2));
+    if db.list(from).is_none() { return out.nil() };
+    // The one it goes to is judged before anything moves.
+    db.list(to);
+    let list = db.list_or_new(from);
+    let x = (if front { list.pop_front() } else { list.pop_back() }) ?? return out.nil();
+    out.bulk(&x);
+    let list = db.list_or_new(to);
+    if to_front { list.push_front(x) } else { list.push_back(x) };
+    db.touch(to);
+    db.shrunk(from)
+}

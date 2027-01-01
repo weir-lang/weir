@@ -786,6 +786,45 @@ impl Block {
             },
         }
     }
+
+    // Whether it is an executor's worker and no more: `loop { if slot_next(self.s) { … } else if
+    // slot_inflight(self.s) > 0 { … } else { break } }`, on one table of the handler's. Begun where that
+    // has nothing ready, running or in flight it does nothing, so a `par` of such branches that do not
+    // read which they are may start one once there is work for it (selfhost/rt/crew.weir).
+    pub fn is_worker(&self) -> Bool {
+        let Some(Expr::Loop(l)) = self.only() else { return false };
+        if l.label.is_some() { return false };
+        let Some(Expr::If(ready)) = l.body.only() else { return false };
+        let Some(Expr::If(flying)) = ready.otherwise.only() else { return false };
+        let Expr::Binary(BinOp::Gt, n, zero) = bare(&flying.cond) else { return false };
+        let (Some(a), Some(b)) = (table_of(&ready.cond, b"slot_next"), table_of(
+            n,
+            b"slot_inflight",
+        )) else { return false };
+        a == b
+            && bare(zero) is Expr::Int(0) | Expr::IntLit(0, _)
+            && flying.otherwise.only() is Some(Expr::Break(None, None))
+    }
+
+    // Its one expression, if that is all it has.
+    fn only(&self) -> Option<&Expr> {
+        if let Some(e) = &self.tail {
+            return if self.stmts.is_empty() { Some(bare(e)) } else { None }
+        };
+        if let [Stmt::Expr(e)] = self.stmts.as_slice() { Some(bare(e)) } else { None }
+    }
+}
+
+// The field `s` where `e` is `f(self.s)`.
+fn table_of(e: &Expr, f: &[u8]) -> Option<&[u8]> {
+    let Expr::Call(c) = bare(e) else { return None };
+    if c.callee.as_bytes() != f { return None };
+    let [table] = c.args.as_slice() else { return None };
+    let Expr::Field(of, name) = bare(table) else { return None };
+    match bare(of) {
+        Expr::Var(s) if s.as_bytes() == b"self" => Some(name.as_bytes()),
+        _ => None,
+    }
 }
 
 fn at_next(e: &Expr) -> Bool {

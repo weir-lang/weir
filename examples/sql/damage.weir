@@ -1,0 +1,115 @@
+// Databases damaged at random, to see that each is refused or read, and none stops the program.
+// Most are given right checksums again, which is worse than any accident: what is wrong is then met
+// where it is followed, a branch that leads to the first page or to itself.
+use db::{Database};
+use error::{Error};
+use page::{BRANCH, END, PAGE, Page};
+use pager::{Setup};
+use query::{Answer};
+use std::buf::{Buf};
+use std::fs::{Dir, Fs};
+use std::rand::{Random, Xoshiro, XoshiroRandom, index};
+use std::result::{catch};
+use std::string::{append_fmt};
+
+// Discards the rows.
+handler Nobody for Answer {
+    fn headings(_names) {}
+    fn row(_row) {}
+}
+
+// The tables a damaged database had, some of them of several pages and with long values.
+pub fn make(dir: &Dir, name: &[u8], rows: usize) with
+    Alloc {alloc: tail},
+    Fs local portable,
+    Panic,
+    Throw<Error>,
+{
+    let sql: Buf<u8> = Buf::from_slice(
+        b"BEGIN; CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, c TEXT);
+          CREATE INDEX ta ON t (a, c); CREATE TABLE s (y TEXT);",
+    );
+    let long = |n: usize| {
+        let b: Buf<u8> = Buf::new();
+        b.resize(n, b'x');
+        b
+    };
+    for i in 0..rows {
+        append_fmt(&mut sql, f"INSERT INTO t VALUES ({i}, {i * 7 % 50}, '{i} {long(900)}');")
+    };
+    // The pages of the second are free afterwards.
+    append_fmt(&mut sql, f"INSERT INTO s VALUES ('{long(9000)}'), ('{long(5000)}');");
+    append_fmt(&mut sql, f"DELETE FROM s WHERE length(y) = 5000; COMMIT");
+    with Nobody;
+    let db = Database::open(dir, name, Setup {});
+    db.execute(&sql);
+    db.settle()
+}
+
+fn pick(n: usize) -> usize with Random {
+    index(n) ?? 0
+}
+
+fn page_at(file: &Buf<u8>, id: usize) -> Page with Panic {
+    let p = Page([0; PAGE]);
+    p.0.copy_from_slice(&file[id * PAGE..(id + 1) * PAGE]);
+    p
+}
+
+// Harms one page of `file`, or cuts it short.
+fn damage(file: &mut Buf<u8>) with Free, Panic, Random {
+    let n = file.len() / PAGE;
+    if pick(10) == 0 { return file.truncate(pick(file.len())) };
+    let id = pick(n);
+    let p = page_at(file, id);
+    match pick(4) {
+        0 => for _ in 0..pick(8) + 1 { p.0[pick(END)] ^= 1 << pick(8).wrap::<u8>() },
+        1 => for _ in 0..2 { p.0[pick(40)] = [0u8, 1, 2, 3, 128, 255][pick(6)] },
+        2 => p = page_at(file, pick(n)),
+        // A page that leads elsewhere: to the first, itself, any, or one past the end.
+        _ => {
+            let to = [0, id, pick(n), n][pick(4)].wrap::<u32>();
+            if id != 0 && p.kind() == BRANCH {
+                p.set_child(pick(p.len() + 1), to)
+            } else {
+                store_le(&mut p.0, [4, 8, 16, 20][pick(4)], to)
+            }
+        },
+    };
+    if pick(4) != 0 { p.seal(id.wrap::<u32>()) };
+    file[id * PAGE..(id + 1) * PAGE].copy_from_slice(&p.0)
+}
+
+const USES: [&[u8]; 10] = [
+    b"SELECT count(*), sum(a), max(c) FROM t",
+    b"SELECT c FROM t WHERE id = 3",
+    b"SELECT id FROM t WHERE a = 7 ORDER BY c",
+    b"SELECT count(*) FROM t WHERE a > 2",
+    b"SELECT length(y) FROM s",
+    b"INSERT INTO t (a, c) VALUES (3, 'new')",
+    b"UPDATE t SET a = a + 1 WHERE id > 5",
+    b"DELETE FROM t WHERE id < 6",
+    b"PRAGMA integrity_check",
+    b"DROP TABLE t; DROP TABLE s",
+];
+
+// Damages `good` as `seed` says, writes it to `name` and puts it to `uses` of the uses, from a
+// drawn one on: whether an error was met. What this shows is that it returns.
+pub fn harmed(dir: &Dir, name: &[u8], good: &Buf<u8>, seed: u64, uses: usize) -> Bool with
+    Alloc {alloc: tail},
+    Fs local portable,
+    Panic,
+{
+    with XoshiroRandom(Xoshiro::seed(seed));
+    let file: Buf<u8> = Buf::from_slice(good);
+    damage(&mut file);
+    dir.write_all(name, &file).expect("the damaged file");
+    with Nobody;
+    let first = pick(USES.len());
+    let met = false;
+    let opened: Result<Unit, Error> = catch(|| {
+        let db = Database::open(dir, name, Setup { cache: 8 });
+        for i in 0..uses { if db.answers(USES[(first + i) % USES.len()]) is Err(_) { met = true } }
+    });
+    met || opened is Err(_)
+}

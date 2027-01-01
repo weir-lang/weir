@@ -1,7 +1,7 @@
 // `std::env::vars` and `program` under `GivenEnv`, as a
 // process's `environ` and `argv[0]` would hold it: entries in their order, a name that begins with
 // `=` (split at the next `=`), an empty value, a value of 300 bytes (past the first read's 256,
-// so read again), bytes that are not UTF-8 (kept as they are, where Rust's `env::vars` panics),
+// so read again), a name as long, bytes that are not UTF-8 (kept as they are, where Rust's `env::vars` panics),
 // and an entry with no `=`, which is left out; a program name of 300 bytes, read again too.
 use std::buf::{Buf};
 use std::debug::{debug_str};
@@ -15,13 +15,21 @@ fn main() -> usize with Alloc, Panic {
     t[0] = b'/';
     t[1] = b'b';
     t[2] = b'/';
-    let entries: [&[u8]; 6] = [
+    // A name past the first read, `nn…nm=vw`.
+    let long = [b'n'; 303];
+    long[299] = b'm';
+    long[300] = b'=';
+    long[301] = b'v';
+    long[302] = b'w';
+    let entries: [&[u8]; 8] = [
         b"HOME=/home/ada",
         b"=C:=C:\\work",
         b"NOEQUALS",
         b"EMPTY=",
         &l[..],
         b"RAW=\xff\xfe",
+        &long[..],
+        &t[..],
     ];
     with GivenEnv(&t, &[], &entries);
     // `var` finds by name what `vars` lists.
@@ -31,7 +39,8 @@ fn main() -> usize with Alloc, Panic {
     let absent: [&[u8]; 4] = [b"NOEQUALS", b"HOM", b"HOME=", b""];
     for none in absent { assert_none(var(none)) };
     let vs = vars();
-    assert_eq(vs.len(), 5);
+    // The last has no `=`.
+    assert_eq(vs.len(), 6);
     assert_eq(debug_str(vs[0].0.as_bytes()), debug_str(b"HOME"));
     assert_eq(debug_str(vs[0].1.as_bytes()), debug_str(b"/home/ada"));
     assert_eq(debug_str(vs[1].0.as_bytes()), debug_str(b"=C:"));
@@ -39,8 +48,10 @@ fn main() -> usize with Alloc, Panic {
     assert_eq(debug_str(vs[2].0.as_bytes()), debug_str(b"EMPTY"));
     assert_eq(vs[2].1.len(), 0);
     assert_eq(debug_str(vs[3].0.as_bytes()), debug_str(b"L"));
-    assert_eq(vs[3].1.len(), 300);
+    assert_eq(vs[3].1.as_bytes(), &[b'x'; 300]);
     assert_eq(vs[4].1.as_bytes(), b"\xff\xfe");
+    assert_eq(vs[5].0.as_bytes(), &long[..300]);
+    assert_eq(vs[5].1.as_bytes(), b"vw");
     let name: Buf<u8> = assert_some(program());
     assert_eq(name.len(), 300);
     assert_eq(&name.as_bytes()[..4], b"/b/t");
@@ -48,5 +59,5 @@ fn main() -> usize with Alloc, Panic {
     vs.len()
 }
 
-//> outcome: value 5
+//> outcome: value 6
 //> trace:

@@ -1,0 +1,291 @@
+//! Where a repository keeps its objects: `.git/objects`, each in a file of its own ("loose") or many
+//! to a pack.
+use error::{Error, Files, Objects, at, if_there};
+use lock::{temporary};
+use object::{Blob, Id, Kind, Object, Short, hash};
+use pack::{Pack, Unpacker};
+use std::buf::{Buf};
+use std::cmp::{max};
+use std::compress::{Compressor, Level, Zlib};
+use std::fs::{Dir};
+use std::hash::{adler32};
+use std::memfs::{MemFs, root};
+use std::set::{HashSet};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_eq, assert_ok};
+use std::wire::{put_u16_le, put_u32_be};
+
+/// The objects of a repository.
+pub struct Store {
+    dir: Dir,
+    packs: Option<Box<Packs>>,
+    compressor: Compressor,
+    // One for all who read: a new one for each object would take longer than most objects.
+    unpacker: Mutex<Unpacker>,
+    // The commits whose parents were left out when the repository was fetched (`--depth`).
+    ends: HashSet<Id>,
+}
+
+// A list, since a value that closes files when it is dropped cannot be in a `Buf`.
+struct Packs {
+    pack: Pack,
+    rest: Option<Box<Packs>>,
+}
+
+impl Store {
+    /// The store in the directory `git`, a repository's `.git`.
+    pub fn open(git: &Dir) -> Result<Store, Error> with Files {
+        // As git by default, an object of its own is not waited for until it is on the disk.
+        let dir = at(b"objects", git.open_dir(b"objects"))?.unsynced();
+        let packs: Option<Box<Packs>> = None;
+        if let Some(held) = if_there(b"objects/pack", dir.open_dir(b"pack"))? {
+            for name in &at(b"objects/pack", held.names())?, number in 0.. {
+                if !name.ends_with(b".idx") { continue };
+                let pack = Pack::open(&held, name, number)?;
+                packs = Some(Box::new(Packs { pack, rest: packs }))
+            }
+        };
+        let ends: HashSet<Id> = HashSet::new();
+        if let Some(text) = if_there(b"shallow", git.read_all(b"shallow"))? {
+            for line in text.lines() {
+                if let Some(id) = Id::parse(line) {
+                    ends.insert(id);
+                }
+            }
+        };
+        let compressor = Compressor::new(Zlib, Level::FAST);
+        Ok(Store { dir, packs, compressor, unpacker: mutex(Unpacker::new()), ends })
+    }
+
+    /// Whether the history was cut when it was fetched, right before the commit `id`.
+    pub fn is_end(&self, id: Id) -> Bool {
+        self.ends.contains(&id)
+    }
+
+    /// The names of the packs this store reads, `pack-…`.
+    pub fn packs(&self) -> Buf<Buf<u8>> with Alloc {
+        let found: Buf<Buf<u8>> = Buf::new();
+        let list = &self.packs;
+        while let Some(p) = list {
+            found.push(Buf::from_slice(p.pack.name()));
+            list = &p.rest
+        };
+        found
+    }
+
+    /// The object `id`.
+    pub fn read(&self, id: Id) -> Result<Object, Error> with Objects {
+        let list = &self.packs;
+        while let Some(p) = list {
+            if let Some(place) = p.pack.find(id) {
+                return self.unpacker.with_lock(|u| p.pack.read(place, u)).map_err(
+                    |why| Unusable(id, why),
+                )
+            };
+            list = &p.rest
+        };
+        match self.dir.read_all(&loose(id)) {
+            Ok(z) => match read_loose(self.unpacker.with_lock(|u| u.whole(&z))) {
+                Some(object) => Ok(object),
+                None => Err(Unusable(id, "damaged")),
+            },
+            Err(NotFound) => Err(NoObject(id)),
+            Err(why) => Err(File(loose(id), why)),
+        }
+    }
+
+    /// The bytes of the object `id`, which must be of kind `kind`.
+    pub fn read_as(&self, id: Id, kind: Kind) -> Result<Buf<u8>, Error> with Objects {
+        let Object { kind: is, data } = self.read(id)?;
+        if is == kind { return Ok(data) };
+        Err(
+            Unusable(id, match kind {
+                Commit => "not a commit",
+                Tree => "not a tree",
+                Blob => "not a file",
+                Tag => "not a tag",
+            }),
+        )
+    }
+
+    /// Whether the store has the object `id`.
+    pub fn has(&self, id: Id) -> Result<Bool, Error> with Files {
+        if self.is_packed(id) { return Ok(true) };
+        let path = loose(id);
+        at(&path, self.dir.try_exists(&path))
+    }
+
+    /// Keeps `data` as an object of kind `kind`, unless it is there already, and answers its name.
+    pub fn write(&mut self, kind: Kind, data: &[u8]) -> Result<Id, Error> with Files {
+        let id = hash(kind, data);
+        if self.has(id)? { return Ok(id) };
+        let plain: Buf<u8> = Buf::with_capacity(data.len() +| 32);
+        append_fmt(&mut plain, f"{kind} {data.len()}\0");
+        plain.extend_from_slice(data);
+        let z: Buf<u8> = Buf::new();
+        self.compressor.compress(&plain, &mut z);
+        let path = loose(id);
+        let first = path.clone();
+        first.truncate(2);
+        at(&first, self.dir.create_dir_all(&first))?;
+        let (name, w) = temporary(&self.dir, "tmp_obj_")?;
+        let written = w.write_all(&z);
+        let done = written.and(w.close()).and_then(|_| self.dir.rename(&name, &path));
+        if done.is_err() {
+            let _ = self.dir.remove(&name);
+        };
+        at(&path, done)?;
+        Ok(id)
+    }
+
+    /// The first digits of `id`, seven at least, that no other object's name starts with.
+    pub fn short(&self, id: Id) -> Result<Short, Error> with Files {
+        let alike: usize = 6;
+        let list = &self.packs;
+        while let Some(p) = list {
+            alike = max(alike, p.pack.alike(id));
+            list = &p.rest
+        };
+        let dir = loose(id);
+        dir.truncate(2);
+        if let Some(d) = if_there(&dir, self.dir.open_dir(&dir))? {
+            for name in &at(&dir, d.names())? {
+                let whole = dir.clone();
+                whole.extend_from_slice(name);
+                if let Some(other) = Id::parse(&whole) && other != id {
+                    alike = max(alike, id.alike(other))
+                }
+            }
+        };
+        Ok(id.short(alike +% 1))
+    }
+
+    /// The names that start with the hexadecimal digits `digits`, two at least.
+    pub fn starting(&self, digits: &[u8]) -> Result<Buf<Id>, Error> with Files {
+        let found: Buf<Id> = Buf::new();
+        let (low, high) = Id::range(digits) ?? return Ok(found);
+        let list = &self.packs;
+        while let Some(p) = list {
+            p.pack.names(low, high, &mut found);
+            list = &p.rest
+        };
+        let first = loose(low);
+        first.truncate(2);
+        if let Some(d) = if_there(&first, self.dir.open_dir(&first))? {
+            for name in &at(&first, d.names())? {
+                let whole = first.clone();
+                whole.extend_from_slice(name);
+                if let Some(id) = Id::parse(&whole) && low <= id && id <= high { found.push(id) }
+            }
+        };
+        found.as_mut_slice().sort();
+        found.dedup();
+        Ok(found)
+    }
+
+    /// The name of every object, once each.
+    pub fn names(&self) -> Result<Buf<Id>, Error> with Files {
+        let found: Buf<Id> = Buf::new();
+        let list = &self.packs;
+        while let Some(p) = list {
+            p.pack.names(Id::ZERO, Id::LAST, &mut found);
+            list = &p.rest
+        };
+        for dir in &at(b"objects", self.dir.names())? {
+            if dir.len() != 2 { continue };
+            for name in &at(dir, self.dir.open_dir(dir).and_then(|d| d.names()))? {
+                let whole = dir.clone();
+                whole.extend_from_slice(name);
+                if let Some(id) = Id::parse(&whole) { found.push(id) }
+            }
+        };
+        found.as_mut_slice().sort();
+        found.dedup();
+        Ok(found)
+    }
+
+    /// Removes the files of the objects that are in a pack too, and answers how many there were.
+    pub fn prune_loose(&self) -> Result<usize, Error> with Files {
+        let n: usize = 0;
+        for &id in &self.names()? {
+            if !self.is_packed(id) { continue };
+            let path = loose(id);
+            match self.dir.remove(&path) {
+                Ok(()) => n +%= 1,
+                Err(NotFound) => (),
+                Err(why) => return Err(File(path, why)),
+            }
+        };
+        Ok(n)
+    }
+
+    fn is_packed(&self, id: Id) -> Bool {
+        let list = &self.packs;
+        while let Some(p) = list {
+            if p.pack.find(id).is_some() { return true };
+            list = &p.rest
+        };
+        false
+    }
+}
+
+// `ab/cdef…`: where the object of this name is when it is loose.
+fn loose(id: Id) -> Buf<u8> with Alloc {
+    let path: Buf<u8> = Buf::new();
+    append_fmt(&mut path, f"{id}");
+    if 2 <= path.len() { path.insert(2, b'/') };
+    path
+}
+
+// `<kind> <size>\0<bytes>`: what a file of an object holds, if it could be decompressed.
+fn read_loose(file: Option<Buf<u8>>) -> Option<Object> with Free {
+    let data = file?;
+    let (kind, head) = {
+        let (head, rest) = data.split_once(b'\0')?;
+        let (kind, size) = head.split_once(b' ')?;
+        if size.parse_usize().ok()? != rest.len() { return None };
+        (Kind::parse(kind)?, head.len() +% 1)
+    };
+    if head <= data.len() { data.remove_range(0, head) };
+    Some(Object { kind, data })
+}
+
+/// Keeps an object in the repository `git` with its bytes as they are, for tests: `Store::write` then
+/// finds it there, and need not compress it, which takes the interpreter a quarter of a test's steps.
+pub fn put_plain(git: &Dir, kind: Kind, data: &[u8]) -> Id with Files, Panic {
+    let id = hash(kind, data);
+    let plain: Buf<u8> = Buf::new();
+    append_fmt(&mut plain, f"{kind} {data.len()}\0");
+    plain.extend_from_slice(data);
+    // A last block, stored: its length, and the length's complement.
+    let (z, len) = (Buf::from_slice(b"\x78\x01\x01"), plain.len().wrap::<u16>());
+    put_u16_le(&mut z, len);
+    put_u16_le(&mut z, !len);
+    z.extend_from_slice(&plain);
+    put_u32_be(&mut z, adler32(1, &plain));
+    let path = Buf::from_slice(b"objects/");
+    path.extend_from_slice(&loose(id));
+    git.create_dir_all(&path[..10]).expect("made");
+    git.write_all(&path, &z).expect("written");
+    id
+}
+
+#[test]
+fn an_object_written_is_read() with Alloc, Lock, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.mkdir(b"objects").expect("made");
+    let store = assert_ok(Store::open(&dir));
+    let id = assert_ok(store.write(Blob, b"hello\n"));
+    assert_eq(String::from_fmt(f"{id}").as_bytes(), b"ce013625030ba8dba906f756967f9e9ca394464a");
+    assert_eq(&assert_ok(store.read_as(id, Blob))[..], b"hello\n");
+    assert_eq(assert_ok(store.write(Blob, b"hello\n")), id);
+    assert_eq(assert_ok(store.starting(b"ce01")), Buf::from_slice(&[id]));
+    assert(assert_ok(store.starting(b"ce02")).is_empty(), "no name starts so");
+    let plain = put_plain(&dir, Tag, b"a tag");
+    assert_eq(&assert_ok(store.read_as(plain, Tag))[..], b"a tag");
+    assert(store.read_as(id, Tree) is Err(Unusable(_, "not a tree")), "another kind");
+    assert(store.read(Id::ZERO) is Err(NoObject(_)), "no such object");
+    dir.write_all(b"objects/ce/013625030ba8dba906f756967f9e9ca394464a", b"junk").expect("written");
+    assert(store.read(id) is Err(Unusable(_, "damaged")), "a damaged file is told")
+}

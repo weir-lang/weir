@@ -1,0 +1,43 @@
+// The signals that ask a program to end, held back and asked for. std has nothing for them, so this is
+// libc through a foreign effect (docs/tutorial.md, lesson 19): Linux, as `std::command` is.
+pub effect Interrupts {
+    // Has a Ctrl-C, a `kill` and a closed terminal end the program no more: `raised` answers them.
+    // Only threads started later hold them back too.
+    fn hold();
+    // The number of a signal that came since the last call, 0 for none.
+    fn raised() -> u8;
+}
+
+// A `sigset_t`: a bit a signal, the first for signal 1.
+const ENDING: [u64; 16] = [1 << 0 | 1 << 1 | 1 << 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+const SIG_BLOCK: i32 = 0;
+
+extern "C" fn c_sigmask(
+    how: i32,
+    set: &[u64; 16],
+    old: Option<&mut [u64; 16]>,
+) -> i32 with {block} link "pthread_sigmask";
+
+extern "C" fn c_sigtimedwait(
+    set: &[u64; 16],
+    info: Option<&mut [u64; 16]>,
+    wait: &[i64; 2],
+) -> i32 with {block} link "sigtimedwait";
+
+handler Signals: link shared for Interrupts {
+    fn hold() {
+        let _ = c_sigmask(SIG_BLOCK, &ENDING, None);
+    }
+    fn raised() {
+        u8::try_from(c_sigtimedwait(&ENDING, None, &[0, 0])) ?? 0
+    }
+}
+
+// In the interpreter nobody interrupts.
+handler Calm: model shared for Interrupts {
+    fn hold() {}
+    fn raised() {
+        0
+    }
+}

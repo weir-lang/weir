@@ -1,5 +1,9 @@
-//! The thread that code runs on: its name, the CPUs it may run on, and through `Threads` the stack of
-//! an executor's workers (`stack_size`) and how many threads the system refused (`threads_refused`).
+//! The thread that code runs on: its name, its CPUs, and how many CPUs there are. [`cpu_count`] is
+//! how many workers, processors or cores to plan for, Rust's `available_parallelism`; [`set_name`]
+//! and [`pin`] are for the thread that asks and those it starts. Through the prelude's `Threads`
+//! come the stack of an executor's workers (`stack_size`) and how many threads the system refused
+//! (`threads_refused`). To start a thread, C's `pthread_create`, is no function of this module:
+//! work that computes is shared out by [`std::parallel`], and tasks run on a [`std::task::Pool`].
 //!
 //! A program starts threads through an executor ([`std::task::Pool`], [`std::net::Evented`],
 //! [`std::net::Blocking`]) or a `par` of its own, and each starts with the name and the CPUs of the
@@ -27,7 +31,8 @@
 //! outside, serves them all: whichever thread is free first takes the next connection.
 //!
 //! ```weir
-//! use std::net::{Addr, Evented, Listener, Net, Socket};
+//! use std::ip::{SocketAddr};
+//! use std::net::{Evented, Listener, Net, Socket};
 //! use std::thread::{cpus, pin};
 //!
 //! effect Shards {
@@ -48,22 +53,22 @@
 //!
 //! // A server would accept in a loop, and hand each connection to a task.
 //! fn serve(l: &Listener) with Net {
-//!     let Ok(s) = l.accept() else { return };
-//!     let _ = s.send_all(b"hello");
+//!     let Ok(s) = l.accept(None) else { return };
+//!     let _ = s.send_all(b"hello", None);
 //! }
 //!
 //! fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
 //!     let greeted = atomic(0);
 //!     let all = cpus();
 //!     with Evented(slots(), 0, atomic(false));
-//!     let l = Listener::bind(Addr::loopback(0), 128).expect("a port");
+//!     let l = Listener::bind(SocketAddr::loopback(0), 128).expect("a port");
 //!     let to = l.local_addr().expect("its address");
 //!     with PerCpu(&all) {
 //!         each(|_cpu| {
 //!             with Evented(slots(), 1, atomic(false)) {
 //!                 spawn(|| serve(&l));
 //!                 let b = [0u8; 5];
-//!                 if let Ok(s) = Socket::connect(to) && s.recv_exact(&mut b).is_ok() {
+//!                 if let Ok(s) = Socket::connect(to, None) && s.recv_exact(&mut b, None).is_ok() {
 //!                     let _ = greeted.fetch_add(1, SeqCst);
 //!                 }
 //!             }
@@ -76,9 +81,10 @@
 //! //> trace:
 //! ```
 //!
-//! What a thread is asked for it keeps: the first branch of a `par` runs on the calling thread, which
-//! is still pinned after it. A task that pins pins its worker: the tasks that run there after it, and
-//! `main` where the worker was its thread, stay on those CPUs too. The simulated machine, and that of `weir run`, has CPUs 0 and 1.
+//! What a thread is asked for it keeps: the first branch of a `par` runs on the calling thread,
+//! which is still pinned after it. A task that pins pins its worker: the tasks that run there after
+//! it, and `main` where the worker was its thread, stay on those CPUs too. The simulated machine,
+//! and that of `weir run`, has CPUs 0 and 1.
 use buf::{Buf};
 use error::{ErrorKind, kinded};
 

@@ -18,9 +18,9 @@ use common::{OutputWithin, Scratch, par_map};
 use selfhost::ASM;
 
 /// The libraries the runtime is made of, each a file of `selfhost/rt`.
-const PARTS: [&str; 13] = [
+const PARTS: [&str; 14] = [
     "alone", "arena", "files", "heap", "lock", "malloc", "math", "mem", "reactor", "report",
-    "sched", "sim", "trace",
+    "resolve", "sched", "sim", "trace",
 ];
 
 /// Programs that together call every part: tasks and their device ops, files and sockets of the

@@ -1,0 +1,141 @@
+// `std::compress`'s decoder where its window is full. It keeps 32 KiB of history and decodes 64 KiB
+// after it before it moves the history back, so nothing under 96 KiB, 98304 bytes, of output comes
+// here, whatever stands in it: 30,000 damaged short streams once passed while a decoder with too
+// little room refused one long stream in three. The streams here are written by hand: stored
+// bytes that end at the edge or a little before it, and then every three operations in the fixed
+// codes, each a literal or a copy. `main` with the argument `full` takes every place up to 300 bytes before the
+// edge, for the program compiled; the `#[test]`s take the places that a round of the decoder's loop
+// starts at last.
+use std::buf::{Buf};
+use std::compress::{Decompressor, Deflate};
+use std::env::{arg};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+use std::wire::{put_u16_le};
+
+const EDGE: usize = 98304;
+
+struct Bits {
+    out: Buf<u8>,
+    bits: u64,
+    held: u64,
+}
+
+impl Bits {
+    // The low `n` bits of `v`, the lowest first.
+    fn put(&mut self, v: u64, n: u64) with Alloc, Panic {
+        self.bits |= v << self.held;
+        self.held += n;
+        while 8 <= self.held {
+            self.out.push(self.bits.wrap::<u8>());
+            self.bits >>= 8;
+            self.held -= 8
+        }
+    }
+
+    // A code of `n` bits, the highest first.
+    fn code(&mut self, code: u64, n: u64) with Alloc, Panic {
+        for i in 1..=n { self.put(code >> n - i & 1, 1) }
+    }
+}
+
+// An operation: a literal where `len` is 0, else a copy, with its symbols and the extra bits.
+struct Op: copy {
+    len: usize = 0,
+    back: usize = 0,
+    symbol: u64 = 0,
+    slot: u64 = 0,
+    extra: u64 = 0,
+}
+
+const OPS: [Op; 7] = [
+    Op {},
+    Op { len: 3, back: 1, symbol: 257 },
+    Op { len: 258, back: 1, symbol: 285 },
+    Op { len: 258, back: 3, symbol: 285, slot: 2 },
+    Op { len: 258, back: 8, symbol: 285, slot: 5, extra: 1 },
+    Op { len: 258, back: 16, symbol: 285, slot: 7, extra: 3 },
+    Op { len: 258, back: 32768, symbol: 285, slot: 29, extra: 8191 },
+];
+
+// Writes `op` and appends to `text` what it stands for.
+fn put(z: &mut Bits, text: &mut Buf<u8>, op: Op, literal: u8) with Alloc, Panic {
+    if op.len == 0 {
+        z.code(0x30 + u64::from(literal), 8);
+        return text.push(literal)
+    };
+    if op.symbol < 280 { z.code(op.symbol - 256, 7) } else { z.code(0xC0 + op.symbol - 280, 8) };
+    z.code(op.slot, 5);
+    z.put(op.extra, if op.slot < 4 { 0 } else { op.slot / 2 - 1 });
+    for _ in 0..op.len { text.push(text[text.len() - op.back]) }
+}
+
+// A stream that makes `start` bytes and then does `ops`; whether it decompresses to what it should.
+fn holds(d: &mut Decompressor, start: usize, ops: &[usize], piece: usize) with Alloc, Panic {
+    let (z, text): (Bits, Buf<u8>) = (Bits { out: Buf::new(), bits: 0, held: 0 }, Buf::new());
+    // By blocks: `extend_zeroed` is a step a byte to the interpreter, a million here.
+    let zeros = [0u8; 4096];
+    while text.len() + 40 < start {
+        text.extend_from_slice(&zeros[..(start - 40 - text.len()).min(4096)])
+    };
+    for i in 0..40u8 { text.push(b'0' + i) };
+    for part in text.chunks(65535) {
+        z.out.push(0);
+        put_u16_le(&mut z.out, part.len().wrap::<u16>());
+        put_u16_le(&mut z.out, !part.len().wrap::<u16>());
+        z.out.extend_from_slice(part)
+    };
+    z.put(3, 3);
+    for &op in ops, i in 0.. { put(&mut z, &mut text, OPS[op], b'A' + i.wrap::<u8>()) };
+    // The loop that is fast ends eight bytes before the input does.
+    for _ in 0..12 { put(&mut z, &mut text, OPS[0], b'.') };
+    z.code(0, 7);
+    z.put(0, 7);
+    let (at, whole) = (0usize, true);
+    for part in z.out.chunks(piece) {
+        d.push(part, |b| {
+            // The zeros are not worth the time.
+            let zeros = (start - 40 -| at).min(b.len());
+            whole = whole && text[at + zeros..].starts_with(&b[zeros..]);
+            at += b.len();
+            Ok(b.len())
+        }).expect("a valid stream")
+    };
+    d.finish().expect("a whole stream");
+    assert(whole, "the bytes are right");
+    assert_eq(at, text.len())
+}
+
+#[test]
+fn two_literals_and_the_longest_copy_at_the_edge() with Alloc, Panic {
+    holds(&mut Decompressor::new(Deflate), EDGE, &[0, 0, 2], 100000)
+}
+
+#[test]
+fn a_copy_and_a_copy_just_before_the_edge() with Alloc, Panic {
+    holds(&mut Decompressor::new(Deflate), EDGE - 257, &[2, 6], 100000)
+}
+
+fn main() with Alloc, Panic, Stdout, Env {
+    let full = match arg(0) {
+        Some(b) => b.as_bytes() == b"full",
+        None => false,
+    };
+    let d = Decompressor::new(Deflate);
+    if full {
+        for before in 0..300usize {
+            for i in 0..343usize {
+                holds(&mut d, EDGE - before, &[i % 7, i / 7 % 7, i / 49], 100000)
+            }
+        };
+        // Pieces end where the last few bytes are decoded by the other, slower loop.
+        for before in 0..300usize {
+            for piece in 1..60usize { holds(&mut d, EDGE - before, &[0, 0, 5, 3], piece) }
+        }
+    };
+    println("it holds")
+}
+
+//> it holds
+//> outcome: value ()
+//> trace:

@@ -1,0 +1,94 @@
+// The corners of a command line that clap's and Go's `flag` package's tests keep, read by
+// `std::cli`: an `=` inside a value, a dash too many, a name cut short or in another case, an
+// option of the program's own by the help's short name, and where `--help` stands. Expected
+// values are clap's derive's (its messages apart), but where a line says otherwise.
+use std::cli::{Args, DeriveArgs, Mistake, Opt, Options, arg, flag, opt, parse};
+use std::buf::{Buf};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{String};
+use std::test::{assert, assert_contains, assert_eq};
+
+struct Get {
+    define: Buf<String>,
+    jobs: usize,
+    host: Option<String>,
+    verbose: Bool,
+    files: Buf<String>,
+}
+
+impl Args for Get = DeriveArgs;
+
+impl Debug for Get = DeriveDebug;
+
+impl Options for Get {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 5] = [
+            opt("define", "K=V", "set K").short('D'),
+            opt("jobs", "N", "how many at once").short('j').or("1"),
+            opt("host", "NAME", "where from").short('h'),
+            flag("verbose", "say more").short('v'),
+            arg("files", "FILE", "what to get"),
+        ];
+        &OPTS
+    }
+}
+
+// What `line` is read as, or the first line of what a user is told.
+fn read(line: &[Str]) -> String with Alloc {
+    match parse::<Get>("get", "gets files", line) {
+        Ok(o) => String::from_fmt(f"{o:?}"),
+        Err(stop) => String::from_utf8_lossy(stop.text.as_bytes().lines().next() ?? b""),
+    }
+}
+
+#[test]
+fn a_value_holds_an_equals_sign() with Alloc, Panic {
+    let Ok(o) = parse::<Get>("get", "", &["--define=a=b", "-Dc=d", "-D=e=f", "-D", "=g"]) else {
+        panic("refused")
+    };
+    let all = String::from_fmt(f"{o.define:?}");
+    assert_eq(all.as_bytes(), b"[\"a=b\", \"c=d\", \"e=f\", \"=g\"]")
+}
+
+#[test]
+fn names_are_whole_and_exact() with Alloc, Panic {
+    for (typed, said) in [
+        ("---jobs", b"get: unexpected option ---jobs"),
+        ("--=4", b"get: unexpected option --"),
+        ("-=4", b"get: unexpected option -="),
+        ("--job=4", b"get: unexpected option --job"),
+        ("--Jobs=4", b"get: unexpected option --Jobs"),
+        ("-J4", b"get: unexpected option -J"),
+        ("--jobs=", b"get: invalid value \"\" for --jobs: cannot parse integer from empty string"),
+        ("-j=", b"get: invalid value \"\" for -j: cannot parse integer from empty string"),
+        ("--jobs= 4", b"get: invalid value \" 4\" for --jobs: invalid digit found in string"),
+    ] { assert_eq(read(&[typed]).as_bytes(), said) };
+    // The next argument is the value whatever it looks like, where clap refuses it.
+    assert_eq(
+        read(&["--jobs", "--verbose"]).as_bytes(),
+        b"get: invalid value \"--verbose\" for --jobs: invalid digit found in string",
+    )
+}
+
+#[test]
+fn where_help_stands() with Alloc, Panic {
+    // The mistake before it is told, the one after it is not, nor a value read later.
+    assert_eq(read(&["--bogus", "--help"]).as_bytes(), b"get: unexpected option --bogus");
+    for line in [&["--help", "--bogus"][..], &["--jobs=x", "--help"][..]] {
+        let Err(stop) = parse::<Get>("get", "gets files", line) else { panic("taken") };
+        assert(stop.what is Help && stop.status == 0, "the help");
+        assert_contains(stop.text.as_bytes(), b"\n      --help           print this\n")
+    };
+    // `-h` is the program's own here, and after `--` nothing is an option.
+    let Ok(o) = parse::<Get>("get", "", &["-hlocal", "--", "--help", "-h"]) else {
+        panic("refused")
+    };
+    let Some(host) = &o.host else { panic("no host") };
+    assert_eq(host.as_bytes(), b"local");
+    assert_eq(o.files.len(), 2)
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

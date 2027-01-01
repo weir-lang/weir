@@ -14,7 +14,8 @@
 // failure, and no send moves no byte (natively, a completion an executor parked again once read
 // as `Ok(0)`). The body returns at once, and a task of its stops the world later. Every path
 // ends with the world stopped.
-use std::net::{Addr, Net, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Listener};
 use std::sim::{net_world, node, Network, Draws, FAULT};
 use std::test::{assert_eq};
 
@@ -26,7 +27,7 @@ fn drain(s: Socket) with Net {
     let b = [0u8; 4];
     let reading = true;
     while reading {
-        match s.recv(&mut b) {
+        match s.recv(&mut b, None) {
             Ok(n) => if n == 0 { reading = false },
             Err(_) => reading = false,
         }
@@ -35,10 +36,10 @@ fn drain(s: Socket) with Net {
 
 // Node 1: reads from the first two connections, each in a task of its own.
 fn server() with Net {
-    let Ok(l) = Listener::bind(Addr::loopback(PORT), 4) else { return };
+    let Ok(l) = Listener::bind(SocketAddr::loopback(PORT), 4) else { return };
     let i = 0;
     while i < 2 {
-        if let Ok(s) = l.accept() { spawn(move(s) || drain(s)) };
+        if let Ok(s) = l.accept(None) { spawn(move(s) || drain(s)) };
         i += 1
     };
     sleep(100)
@@ -47,14 +48,14 @@ fn server() with Net {
 // Sends one byte to node 1, then waits for an answer that never comes; counts in `none` a send
 // that moved no byte, and stops the world on a failed send when `stopping`.
 fn talk(stopping: Bool, none: &Atomic<Int>) with Net {
-    let Ok(s) = Socket::connect(Addr::loopback(PORT)) else { return };
+    let Ok(s) = Socket::connect(SocketAddr::loopback(PORT), None) else { return };
     let b = [1u8; 1];
-    match s.send(&b) {
+    match s.send(&b, None) {
         Ok(n) => {
             if n == 0 {
                 let _ = none.fetch_add(1, SeqCst);
             };
-            let _ = s.recv(&mut b);
+            let _ = s.recv(&mut b, None);
         },
         Err(_) => if stopping { stop() },
     }

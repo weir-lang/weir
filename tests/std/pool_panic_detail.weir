@@ -1,0 +1,110 @@
+// `std::panic::catch_detail`: what an assertion says beside its message, for the panic that was
+// caught, or nothing: never what another panic said. Another is one that `f` caught itself, one in
+// the cleanup of the panic, one of another thread, and one before.
+use std::panic::{catch_detail, catch_panic, panic_with};
+use std::string::{String, Utf8View, println, render};
+use std::task::{Pool};
+use std::test::{assert, assert_eq, assert_eq_ref};
+
+// The message and the detail of `f`'s panic.
+fn told(f: fn() with Panic) -> String with Alloc {
+    let b = [0u8; 64];
+    match catch_detail(&mut b, f) {
+        Ok(_) => String::from_str("no panic"),
+        Err((m, n)) => String::from_fmt(f"{m}|{Utf8View::prefix(&b[..n])}"),
+    }
+}
+
+fn is(got: String, want: Str) with Alloc, Panic {
+    assert_eq(got, String::from_str(want))
+}
+
+#[test]
+fn the_detail_or_none() with Alloc, Panic {
+    is(told(|| assert_eq(1, 2)), "assert_eq failed|left 1, right 2");
+    // One before has the same message, and one has none of its own.
+    is(told(|| assert_eq("a", "b")), "assert_eq failed|left \"a\", right \"b\"");
+    is(told(|| assert(false, "no")), "no|");
+    is(told(|| ()), "no panic");
+    // Cut where it does not fit, and a detail of no byte.
+    let b = [0u8; 5];
+    assert(catch_detail(&mut b, || assert_eq(1, 2)) == Err(("assert_eq failed", 5)), "five bytes");
+    assert_eq(&b[..], b"left ");
+    is(told(|| panic_with("empty", b"")), "empty|");
+    assert(catch_detail(&mut b[..0], || assert_eq(1, 2)) == Err(("assert_eq failed", 0)), "no room")
+}
+
+#[test]
+fn a_long_one_is_kept_up_to_4096() with Alloc, Panic {
+    let long = [b'x'; 5000];
+    let b = [0u8; 5000];
+    let r: Result<Unit, (Str, usize)> = catch_detail(&mut b, || panic_with("long", &long));
+    let n = r.expect_err("a panic").1;
+    assert_eq(n, 4096);
+    assert(b[4095] == b'x' && b[4096] == 0, "its first bytes")
+}
+
+// `f` caught one of its own first: whose is left is not known.
+#[test]
+fn one_that_f_caught() with Alloc, Panic {
+    let two = told(|| {
+        let _ = catch_panic(|| assert_eq(1, 2));
+        assert_eq(3, 4)
+    });
+    is(two, "assert_eq failed|");
+    // And it goes on to panic without one.
+    let bare = told(|| {
+        let _ = catch_panic(|| assert_eq(1, 2));
+        Panic.panic("bare")
+    });
+    is(bare, "bare|")
+}
+
+// A cleanup that panics and catches it, while the first panic unwinds.
+struct Careful {
+    n: Int,
+} drop {
+    let _ = catch_panic(|| assert_eq_ref(&self.n, &0));
+}
+
+#[test]
+fn one_in_the_cleanup() with Alloc, Panic {
+    let both = told(|| {
+        let _c = Careful { n: 7 };
+        assert_eq(1, 2)
+    });
+    is(both, "assert_eq failed|")
+}
+
+// Tasks on three threads panic and catch it side by side. That one waits between the two, and is
+// caught on another thread than it was raised on, is R-Migrate: what catches a panic may not move.
+fn main() with Alloc, Panic, Reactor, Stdout, Sys, Threads {
+    let (right, none, wrong) = (atomic(0), atomic(0), atomic(0));
+    with Pool(slots(), 3, atomic(false)) {
+        for k in 0..3 {
+            spawn(
+                || for i in 0..2 {
+                    let (n, b) = (100 *% k +% i, [0u8; 64]);
+                    let Err((_, len)) = catch_detail(&mut b, || assert_eq(n, -1)) else { continue };
+                    let want = [0u8; 64];
+                    let m = render(f"left {n}, right -1", &mut want, 0);
+                    let count = if len == 0 {
+                        &none
+                    } else if len == m && &b[..len] == &want[..len] {
+                        &right
+                    } else {
+                        &wrong
+                    };
+                    let _ = count.fetch_add(1, SeqCst);
+                    if i % 8 == 0 {}
+                },
+            )
+        }
+    };
+    println(f"{right.load(SeqCst) + none.load(SeqCst)} right or none, {wrong.load(SeqCst)} wrong");
+    is(told(|| assert_eq(5, 6)), "assert_eq failed|left 5, right 6")
+}
+
+//> 6 right or none, 0 wrong
+//> outcome: value ()
+//> trace:

@@ -1,0 +1,134 @@
+// What `print`, `println`, `eprint` and `eprintln` hand to their stream: a text of 1 KiB at most, its
+// newline counted, in one write whatever runs it is made of; a longer one in writes of 1 KiB, never
+// one a run, each of whole characters. The bytes are the text's.
+use std::buf::{Buf};
+use std::string::{Display, Fmt, String, eprint, eprintln, print, println, put_str};
+use std::test::{assert, assert_eq};
+use std::utf8::{valid_up_to};
+
+// `n` bytes in runs of three, then of one.
+struct Runs {
+    n: usize,
+}
+
+impl Display for Runs {
+    fn fmt(&self) with Fmt {
+        for _ in 0..self.n / 3 { put_str("abc") };
+        for _ in 0..self.n % 3 { put_str("d") }
+    }
+}
+
+// The lengths of the writes, and all their bytes.
+handler Tally(writes: &mut Buf<usize>, all: &mut Buf<u8>) for Stdout with Alloc {
+    fn write(s) {
+        self.writes.push(s.len());
+        self.all.extend_from_slice(s.as_bytes())
+    }
+    fn write_bytes(b) {
+        self.writes.push(b.len());
+        self.all.extend_from_slice(b)
+    }
+    fn try_write(_b) {
+        Ok(())
+    }
+}
+
+handler Errors(writes: &mut Buf<usize>, all: &mut Buf<u8>) for Stderr with Alloc {
+    fn write(s) {
+        self.writes.push(s.len());
+        self.all.extend_from_slice(s.as_bytes())
+    }
+    fn write_bytes(b) {
+        self.writes.push(b.len());
+        self.all.extend_from_slice(b)
+    }
+    fn try_write(_b) {
+        Ok(())
+    }
+}
+
+fn check(n: usize, line: Bool, want: &[usize]) with Alloc, Panic {
+    let text: Buf<u8> = Buf::new();
+    for i in 0..n { text.push(if i < n / 3 * 3 { b'a' + (i % 3).wrap::<u8>() } else { b'd' }) };
+    if line { text.push(b'\n') };
+    let writes: Buf<usize> = Buf::new();
+    let all: Buf<u8> = Buf::new();
+    with Tally(&mut writes, &mut all) {
+        if line { println(&Runs { n }) } else { print(&Runs { n }) }
+    };
+    assert_eq(writes, Buf::from_slice(want));
+    assert_eq(&all[..], &text[..]);
+    let writes: Buf<usize> = Buf::new();
+    all.clear();
+    with Errors(&mut writes, &mut all) {
+        if line { eprintln(&Runs { n }) } else { eprint(&Runs { n }) }
+    };
+    assert_eq(writes, Buf::from_slice(want));
+    assert_eq(&all[..], &text[..])
+}
+
+// `lead` `a`s, then `n` times `é`, a run each.
+struct Accents {
+    lead: usize,
+    n: usize,
+}
+
+impl Display for Accents {
+    fn fmt(&self) with Fmt {
+        for _ in 0..self.lead { put_str("a") };
+        for _ in 0..self.n { put_str("é") }
+    }
+}
+
+// Checks that each write to standard error is text by itself, and adds up their bytes.
+handler Whole(mut sum: &mut usize) for Stderr with Panic {
+    fn write(s) {
+        *self.sum += s.len()
+    }
+    fn write_bytes(b) {
+        assert(valid_up_to(b) == b.len(), "whole characters");
+        *self.sum += b.len()
+    }
+    fn try_write(_b) {
+        Ok(())
+    }
+}
+
+#[test]
+fn whole_characters() with Alloc, Panic {
+    for lead in 0..2usize {
+        let one = String::new();
+        for _ in 0..lead { one.push('a') };
+        for _ in 0..700 { one.push('é') };
+        let sum = 0usize;
+        with Whole(&mut sum) {
+            eprintln(&Accents { lead, n: 700 });
+            eprintln(&one)
+        };
+        assert_eq(sum, 2 * (lead + 1401))
+    }
+}
+
+fn main() with Alloc, Panic {
+    check(1, true, &[2])
+}
+
+#[test]
+fn one_write() with Alloc, Panic {
+    check(1024, false, &[1024]);
+    check(1023, true, &[1024])
+}
+
+#[test]
+fn just_past_one() with Alloc, Panic {
+    check(1025, false, &[1024, 1]);
+    check(1024, true, &[1024, 1])
+}
+
+#[test]
+fn many_runs() with Alloc, Panic {
+    check(2500, true, &[1024, 1024, 453])
+}
+
+//> outcome: value ()
+//> trace:

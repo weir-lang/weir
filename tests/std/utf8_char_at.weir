@@ -1,9 +1,52 @@
 // `std::utf8::char_at`: a walk over one-, two-, three- and four-byte characters, each with its
 // width; `None` at the end, past it, at a continuation byte, at an overlong lead, at a surrogate's
-// encoding and at a sequence cut by the end.
+// encoding and at a sequence cut by the end. Then every sequence of four bytes at the edges of
+// Unicode's table 3-7, and its cuts: a character where `seq_at` finds a sequence, as long, and the
+// one whose encoding those bytes are.
 use std::string::{String, println};
 use std::test::{assert, assert_eq};
-use std::utf8::{char_at};
+use std::utf8::{char_at, seq_at};
+
+const SECOND: [u8; 9] = [0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0];
+
+// Every cut of `all`.
+fn cuts(all: [u8; 4]) with Alloc, Panic {
+    let e = [0u8; 4];
+    for n in 1..5usize {
+        let w = seq_at(&all[..n], 0);
+        match char_at(&all[..n], 0) {
+            Some((x, len)) => {
+                assert_eq(len, w);
+                let m = x.encode_utf8(&mut e);
+                assert_eq(&e[..m], &all[..w])
+            },
+            None => assert_eq(w, 0),
+        }
+    }
+}
+
+fn after(leads: &[u8]) with Alloc, Panic {
+    for &a in leads {
+        for &b in &SECOND {
+            for &c in &[0x7Fu8, 0x80, 0xBF] { for &d in &[0xBFu8, 0xC0] { cuts([a, b, c, d]) } }
+        }
+    }
+}
+
+#[test]
+fn one_two_and_none() with Alloc, Panic {
+    after(&[0x00, 0x7F, 0x80, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF])
+}
+
+#[test]
+fn three() with Alloc, Panic {
+    after(&[0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF])
+}
+
+#[test]
+fn four() with Alloc, Panic {
+    after(&[0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF])
+}
 
 fn main() -> Int with Alloc, Panic, Stdout {
     let b = "aé€😀".as_bytes();

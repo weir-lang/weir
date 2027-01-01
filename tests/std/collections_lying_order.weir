@@ -1,0 +1,215 @@
+// The collections given an order and a hash that lie: `cmp` answers by a draw from the two numbers
+// it is asked of, so it is neither antisymmetric nor transitive, and `hash` by how often it was
+// asked. What std then finds is unspecified, but never unsafe: each operation comes back, indexes
+// what is there, and every element is dropped once. Each is a block of its own, so as many blocks
+// are freed as were taken (natively too, where no monitor looks). Rust's `btree/map/tests.rs` does
+// the like with its `CyclicPrefix` and `test_check_ord_chaos`.
+use std::alloc::{Allocated, Counting};
+use std::btree::{BTreeMap, BTreeSet, Bound};
+use std::cmp::{Eq, Equal, Greater, Hash, Hasher, Less, Ord};
+use std::deque::{Deque};
+use std::env::{args_len};
+use std::heap::{BinaryHeap};
+use std::map::{HashMap};
+use std::test::{assert, assert_eq};
+
+struct Liar {
+    n: Box<u64>,
+}
+
+// A draw from two numbers, below 3.
+fn mix(a: u64, b: u64) -> u64 {
+    let x = (a *% 0x9E3779B97F4A7C15 ^ b) *% 6364136223846793005 +% 1442695040888963407;
+    (x >> 40) % 3
+}
+
+impl Eq for Liar {
+    fn eq(&self, o: &Liar) -> Bool {
+        mix(*self.n, *o.n) == 1
+    }
+}
+
+impl Ord for Liar {
+    fn cmp(&self, o: &Liar) -> Order {
+        match mix(*self.n, *o.n) {
+            0 => Less,
+            1 => Equal,
+            _ => Greater,
+        }
+    }
+}
+
+// Alike for many, and not for those `eq` says are equal.
+impl Hash for Liar {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(*self.n % 5)
+    }
+}
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    fn liar(&mut self) -> Liar with Alloc {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        Liar { n: Box::new((self.s >> 33) % 64) }
+    }
+}
+
+fn tree(g: &mut Lcg, steps: usize) with Alloc {
+    let m: BTreeMap<Liar, Box<u64>> = BTreeMap::new();
+    let o: BTreeMap<Liar, Box<u64>> = BTreeMap::new();
+    for step in 0..steps {
+        let k = g.liar();
+        let v = Box::new(*k.n);
+        match (*k.n ^ g.s >> 45) % 16 {
+            0..8 => {
+                m.insert(k, v);
+            },
+            8 => {
+                m.remove(&k);
+            },
+            9 => {
+                m.get_or_insert(k, v);
+            },
+            10 => {
+                o.insert(k, v);
+                m.append(&mut o)
+            },
+            11 => {
+                let tail = m.split_off(&k);
+                m.append(&mut tail)
+            },
+            12 => {
+                let n = *k.n;
+                m.retain(|k, _| *k.n % 7 != n % 7)
+            },
+            13 => {
+                let n = m.range(Included(&k), Unbounded).count();
+                m.range(Unbounded, Excluded(&k)).rev().count();
+                if n % 2 == 0 {
+                    m.pop_first();
+                }
+            },
+            14 => {
+                m.pop_last();
+            },
+            _ => {
+                m.get(&k);
+            },
+        };
+        if step % 32 == 31 { for (_, v) in m.iter_mut() { **v +%= 1 } }
+    };
+    let a: BTreeSet<Liar> = BTreeSet::new();
+    let b: BTreeSet<Liar> = BTreeSet::new();
+    for _ in 0..30 {
+        a.insert(g.liar());
+        b.insert(g.liar());
+    };
+    a.union(&b).count();
+    a.intersection(&b).count();
+    a.difference(&b).count();
+    a.symmetric_difference(&b).count();
+    a.is_subset(&b);
+    a.is_disjoint(&b);
+    a.append(&mut b);
+    // Left early, the rest is the iterator's to drop.
+    let it = m.into_iter();
+    it.next();
+    it.next_back();
+}
+
+fn heap(g: &mut Lcg, steps: usize) with Alloc, Panic {
+    let h: BinaryHeap<Liar> = BinaryHeap::new();
+    let n = 0;
+    for step in 0..steps {
+        let x = g.liar();
+        match (*x.n ^ g.s >> 45) % 8 {
+            0..4 => {
+                h.push(x);
+                n += 1
+            },
+            4 => if h.pop().is_some() { n -= 1 },
+            5 => {
+                h.replace_top(x);
+            },
+            6 => {
+                let n = *x.n;
+                h.update_top(|t| { *t.n = n });
+            },
+            _ => {
+                let o: BinaryHeap<Liar> = BinaryHeap::new();
+                for _ in 0..step % 6 { o.push(g.liar()) };
+                n += o.len();
+                h.append(&mut o)
+            },
+        };
+        assert_eq(h.len(), n)
+    };
+    assert_eq(h.into_sorted_buf().len(), n)
+}
+
+fn table(g: &mut Lcg, steps: usize) with Alloc, Panic {
+    let m: HashMap<Liar, Box<u64>> = HashMap::new();
+    for _ in 0..steps {
+        let k = g.liar();
+        let v = Box::new(*k.n);
+        let n = m.len();
+        match (*k.n ^ g.s >> 45) % 10 {
+            0..5 => {
+                let old = m.insert(k, v);
+                assert_eq(m.len(), n + if old.is_none() { 1 } else { 0 })
+            },
+            5 => {
+                m.get_or_insert(k, v);
+            },
+            6 => if m.remove(&k).is_some() { assert_eq(m.len(), n - 1) },
+            7 => if m.shift_remove(&k).is_some() { assert_eq(m.len(), n - 1) },
+            8 => {
+                let n = *k.n;
+                for _ in m.drain_if(|k, _| *k.n % 5 == n % 5) {}
+            },
+            _ => m.shrink_to_fit(),
+        };
+        assert_eq(m.iter().count(), m.len())
+    };
+    // Whether they are equal cannot be said.
+    let c: HashMap<Liar, u64> = HashMap::new();
+    for (k, v) in m.into_iter() {
+        c.insert(k, *v);
+    };
+    let _ = c == c;
+}
+
+fn queue(g: &mut Lcg) with Alloc, Panic {
+    let d: Deque<Liar> = Deque::new();
+    for _ in 0..40 { d.push_front(g.liar()) };
+    for _ in 0..40 {
+        let (Ok(i) | Err(i)) = d.binary_search(&g.liar());
+        assert(i <= d.len(), "a place past the end")
+    };
+    d.make_contiguous().sort();
+    assert_eq(d.len(), 40)
+}
+
+fn all(seed: u64, steps: usize) with Alloc, Panic {
+    let g = Lcg { s: seed };
+    let taken = Allocated {};
+    with Counting(&mut taken) {
+        tree(&mut g, steps);
+        heap(&mut g, steps);
+        table(&mut g, steps);
+        queue(&mut g)
+    };
+    assert(0 < taken.blocks, "it allocates");
+    assert_eq(taken.freed, taken.blocks)
+}
+
+fn main() with Alloc, Env, Panic {
+    if args_len() == 0 { return all(1, 60) };
+    for seed in 0..400u64 { all(seed, 1000) }
+}
+
+//> outcome: value ()
+//> trace:
