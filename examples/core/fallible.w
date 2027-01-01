@@ -8,7 +8,7 @@
 // the refused element is destroyed by `buf_push`'s guard (its drop glue runs)
 // rather than stored. `Dev` has drop glue, so the destruction shows in the trace.
 // `../fallible.weir` is the same program in surface syntax.
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 
 struct Dev: destruct { id: Int } drop { event("dev destroyed") }
 

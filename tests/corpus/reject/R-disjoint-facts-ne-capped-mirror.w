@@ -2,7 +2,7 @@
 // Seventeen disequalities `x − y ≠ c` pass the cap of sixteen: `x` drops its last, `x − y ≠ 17`, and `y` the mirror `y − x ≠ −17` with it (R-OverflowFact clause 3). A mirror left behind would outlive `x`'s reassignment and keep the two elements apart. Run unchecked, `both` is handed two `&mut` to element 17 and `noalias` fires.
 //~ ERROR R-Loan @28
 //~ UNCHECKED violation noalias
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut_checked as buf_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut_checked as buf_mut};
 fn both(x: &mut Int, y: &mut Int) -> Unit { *x = *x +% *y; *y = 2 }
 fn pair[p: Panic](v: &mut Buf<Int>, x: usize, y: usize) -> Unit {
     if x == add[p](y, 1usize) { return () } else { () };

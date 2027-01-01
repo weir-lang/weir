@@ -1,7 +1,7 @@
 // corpus.md §5.W.17 A-generic-sort-unsafe-realtime ✅ a generic in-place insertion `sort<T>` over `Buf<T>` whose `swap` moves elements with `unsafe` `ptr_read`/`ptr_write`, within `realtime`, sorting `Buf<Buf<u8>>` and `Buf<Box<Item>>` (Expressiveness UNVERIFIED: the M6 Core W stdlib can write it; decision 652)
 // `swap<T>` requires `i < v.len, j < v.len` and writes element storage only, so it allocates nothing and takes no capability; `sort` re-checks `j < v.len` after each `lt` (a perform handed `&T` forgets `v.len`'s facts) and counts its loops, so it is `realtime` with no `Panic`. Value 1112 (smallest word `[1, 1]`, both sorted, smallest box 2).
 //~ OUTCOME value 1112
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_ref as buf_ref};
 effect Lt<T> { tail op lt(a: &T, b: &T) -> Bool; }
 handler WordLt for Lt<Buf<u8>[heap]> shared {
     tail lt(a: &Buf<u8>[heap], b: &Buf<u8>[heap]) {

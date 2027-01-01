@@ -2,7 +2,7 @@
 // The loop's fixpoint drops and remakes the facts of the nodes its passes make, never those of the nodes before it (`NodeFacts::retain_below`), so the note on `outer`'s variant survives to the read; pinned in tests/cli.rs (decision 13050).
 //~ ERROR R-Escape @22
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tn: forget { k: Int }
 struct Kz: forget { z: Int }
 effect KRef2<Self_, A> { tail op k_ref(__self: &Self_, a: &A) -> &{a} Int; }

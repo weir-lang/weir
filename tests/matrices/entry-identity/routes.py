@@ -20,7 +20,7 @@ ES = "enum ES: forget { A(&Int), B }"
 EM = "enum EM: forget { A(&mut Int), B }"
 LL = "struct L: forget { v: &mut Int, next: Next }\nenum Next: forget { More(&mut L), End }"
 BUF = ("use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, "
-       "Buf::get_checked as buf_get_checked};")
+       "Buf::index_checked as buf_get_checked};")
 HA = "struct HA: forget { p: &mut Option<Arena> }"
 CAPS = {"al": "al: Alloc", "pn": "pn: Panic", "l": "l: Lock", "f": "f: Free[heap]", "fr": "fr: Free"}
 

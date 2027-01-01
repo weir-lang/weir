@@ -1,7 +1,7 @@
 // corpus.md §5.T A-shape-iter-position-write ✅ R-ShapeStable clause 11: an iterator's `next` writes its own `Option` position while its item borrows a list element behind its `&List` field
 // Writing `__self.at` changes the shapes inside that `Option<usize>` place only; the item `n: &Node` can borrow into none of them, so it keeps the variant nodes of the frame and of `**__self` (decision 9980; agent benchmark probe `payload-borrow.weir`).
 //~ OUTCOME value 12
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 use std::iter::{Iterator};
 struct Node: forget { val: Int, next: Option<usize> }
 struct List: destruct { nodes: Buf<Node> }

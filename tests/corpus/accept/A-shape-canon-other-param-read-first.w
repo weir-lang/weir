@@ -1,7 +1,7 @@
 // corpus.md §5.T A-shape-canon-other-param-read-first ✅ R-ShapeStable clause 12: R-shape-canon-other-param with the result read before the pushes, so the shape it is tied to is still the one it was taken in (value 1)
 // The tie a `canon` bound lending out of a `T` makes orders the read before the growth; it refuses no read made in time (decision 13050).
 //~ OUTCOME value 1
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tn: forget { k: Int }
 struct Kz: forget { z: Int }
 effect KRef2<Self_, A> { tail op k_ref(__self: &Self_, a: &A) -> &{a} Int; }

@@ -3,7 +3,7 @@
 //~ ERROR R-Loan @13
 //~ ERROR R-Loan @23
 //~ UNCHECKED violation frozen-referent
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice_mut_checked as buf_slice_mut_checked, Buf::get_ref_checked as buf_get_ref_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::slice_mut_checked as buf_slice_mut_checked, Buf::index_ref_checked as buf_get_ref_checked};
 fn view[a: Alloc, f: Free, pn: Panic]() -> Int {
     let v = buf_with_capacity<Int>[a](2usize);
     buf_push<Int>[a](&mut v, 1);

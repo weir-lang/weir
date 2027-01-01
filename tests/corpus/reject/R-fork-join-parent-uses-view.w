@@ -1,5 +1,5 @@
 // corpus.md §5.W.10 R-fork-join-parent-uses-view ❌ R-Spawn: the parent writes through a view a forked task captured
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::slice_mut as buf_slice_mut};
 use std::slice::{index_mut as slice_ref_mut, replace_at as slice_replace};
 // --- shared setup ---
 effect Tasks {

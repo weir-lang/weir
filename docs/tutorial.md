@@ -5116,12 +5116,12 @@ trace: short, no u64
 
 ```weir
 use std::time::{Clock};
-use std::rand::{Random};
+use std::rand::{Random, range};
 use std::sim::{world, Draws};
 
 // When retry `n` runs: `n` hundred ticks from now, plus up to 9 ticks of jitter.
 fn retry_at(n: Int) -> Int with Clock, Random {
-    let jitter = Random.next() % 10;
+    let jitter = range(0, 10) ?? 0;
     Clock.now() +% n *% 100 +% jitter
 }
 
@@ -5141,11 +5141,11 @@ fn main() -> Int with Alloc, Panic {
 ```
 
 ```text
-outcome: value 51065205
+outcome: value 51075201
 trace: scheduled, scheduled, scheduled
 ```
 
-Seed 42 draws jitter 6, then 5: retries at ticks 5106 and 5205, both times. Seed 43 draws other numbers. `main`'s row names neither effect, because each `world` call supplies them to its closure; it names `Alloc` and `Panic`, which `world` needs for the executor below. With no `Panic` in the row, `%` must be proved by facts (lesson 1); a positive literal divisor is that proof, whatever `Random.next()` draws.
+Seed 42 draws jitter 7, then 1: retries at ticks 5107 and 5201, both times. Seed 43 draws other numbers. `main`'s row names neither effect, because each `world` call supplies them to its closure; it names `Alloc` and `Panic`, which `world` needs for the executor below. `range(0, 10)` is a `Random.next()`, 64 random bits, made into one of ten numbers, each as likely; it answers `None` for an empty range, which this one is not.
 
 Try it: replace `world(5000, Draws::Seed(42), || schedule())` with `schedule()`. Nothing in `main` supplies a clock: ``error[S-Cap]: no `Clock` capability in scope, which `schedule` needs`` (at `main.weir:19:13`), then the same for `Random`.
 
@@ -5371,15 +5371,15 @@ use echo::{exchange};
 #[test]
 fn seeded_reset() with Alloc, Loopback, Panic {
     let faulty = Network { fail: 30, short: 0, latency: 0, cut: 0 };
-    assert_eq(exchange(7000, 24, faulty), 0);
-    assert_eq(exchange(7000, 10, faulty), 4);
+    assert_eq(exchange(7000, 7, faulty), 0);
+    assert_eq(exchange(7000, 28, faulty), 4);
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
     let faulty = Network { fail: 30, short: 0, latency: 0, cut: 0 };
-    let a = exchange(7000, 24, faulty);
+    let a = exchange(7000, 7, faulty);
     event("|");
-    let b = exchange(7000, 10, faulty);
+    let b = exchange(7000, 28, faulty);
     seeded_reset();
     a * 10 + b
 }
@@ -5390,7 +5390,7 @@ outcome: value 4
 trace: send reset, |, echoed, send reset, echoed
 ```
 
-Under seed 24 the server's `send` is reset. Its error path runs and its `Socket`'s glue closes the connection, so `ping` reads end of stream: 0 bytes. Under seed 10 no draw fails and the four bytes come back. `seeded_reset` runs both again and meets the same two histories, so it returns, and `weir test main.weir` prints `test seeded_reset: ok` and `1 tests: 1 passed, 0 failed`.
+Under seed 7 the server's `send` is reset. Its error path runs and its `Socket`'s glue closes the connection, so `ping` reads end of stream: 0 bytes. Under seed 28 no draw fails and the four bytes come back. `seeded_reset` runs both again and meets the same two histories, so it returns, and `weir test main.weir` prints `test seeded_reset: ok` and `1 tests: 1 passed, 0 failed`.
 
 With `latency`, the network takes virtual time, and `Clock` is the world's clock: `Net` includes `Tasks`, so `Clock.now()` reads the time the completions moved and `Clock.sleep(d)` parks a task on it. The world runs whichever is due first, a sleeper or the next completion, the sleeper on a tie. Here a watchdog task sleeps 30 ticks while the body echoes:
 
@@ -5417,19 +5417,19 @@ fn race(seed: Int) -> Int with Alloc, Loopback, Panic {
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
-    let a = race(14);
+    let a = race(7);
     event("|");
-    let b = race(7);
+    let b = race(3);
     a * 100 + b
 }
 ```
 
 ```text
-outcome: value 1545
+outcome: value 1843
 trace: echoed, pong, deadline, |, echoed, deadline, pong
 ```
 
-Under seed 14 the echo takes 15 ticks and `pong` beats the deadline; under seed 7 it takes 45 and the deadline passes first. Neither run takes real time, and seed 7 loses the race on every run.
+Under seed 7 the echo takes 18 ticks and `pong` beats the deadline; under seed 3 it takes 43 and the deadline passes first. Neither run takes real time, and seed 3 loses the race on every run.
 
 A world in which every task waits on the network, with no sleeper and no op that can complete, can never move again. Below, the client reads before it sends, while the server waits to read. `net_world` then cancels every op in flight and runs each cancelled task's cleanup: its `on_abort` blocks, and the `Socket` and `Listener` glue that close its descriptors. Then it panics with its message, which the root's `Panic` makes a halt:
 
@@ -5440,7 +5440,7 @@ use std::sim::{net_world, Network, Draws};
 use echo::{serve};
 
 fn main() -> Int with Alloc, Loopback, Panic {
-    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+    net_world(0, Draws::Seed(3), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
         let Ok(l) = Listener::bind(SocketAddr::loopback(7000), 8) else { return -1 };
         spawn(move(l) || serve(l));
         let Ok(s) = Socket::connect(SocketAddr::loopback(7000), None) else { return -1 };
@@ -6307,7 +6307,7 @@ outcome: value 0
 trace: retry, retry, retry
 ```
 
-Three times a reply was lost and the client retried; none lost one *and* split the retry. Built natively the sweep is fast enough to try thousands of seeds a second: the first that finds the bug is seed 6099. The search found it in 341 paths, without guessing a seed range, and its `coin:` line is the shortest story of the failure it knows: two faults, named where they happened.
+Three times a reply was lost and the client retried; none lost one *and* split the retry. Built natively the sweep is fast enough to try thousands of seeds a second: the first that finds the bug is seed 2341. The search found it in 341 paths, without guessing a seed range, and its `coin:` line is the shortest story of the failure it knows: two faults, named where they happened.
 
 The server and the client never name the simulation. Their rows say `Net`, so the same `bank.weir` runs on lesson 20's runtimes over the operating system's sockets: `examples/bank/threads.weir` spawns them under `Blocking`, `examples/bank/io_uring.weir` under `Evented` (io_uring or epoll), and `weir build -O examples/bank/io_uring.weir -o bank && WEIR_RT=--report ./bank` prints `trace: balance 5`.
 
@@ -6570,8 +6570,7 @@ trace: boot, boot, fatal:the store is corrupt: its index commits a record its lo
 
 One rare arm: the machine crashed before `put`'s `log.sync()`, after the commit made the index durable. The crash lost the log's unsynced record (the common arm, which the line under it names: `disk0` is the world's directory), so the next boot read an index counting a record its log does not hold. The commit must come after the record is durable: with `commit` moved after `log.sync()`, `Search(2)` runs all 1010 histories, and every one keeps every acknowledged put (597 end with three puts, 413 with a put the disk failed, the program's `-1`). The directory sync in `commit` is needed too: without it, the rename that commits is a name change no sync made durable, a crash takes it back, and the search finds an acknowledged put lost, again with one rare arm, on path 17; its explanation lists what the crash took back: the creations of `log` and `index.tmp`, and the rename of `index.tmp` to `index`. `weir run --coins <path> --explain-path`, and the native binary run with `WEIR_RT='--report --coins <path>'`, replay a found path exactly, as in lesson 25.
 
-A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under the 50 seeds from 101 on, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 116. Built natively, 2000 seeds run in under a tenth of a second and break it 72 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
-A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under 50 seeds, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 40. Built natively, 2000 seeds run in under a tenth of a second and break it 55 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
+A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under the 50 seeds from 101 on, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 102. Built natively, 2000 seeds run in under a tenth of a second and break it 57 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
 
 The store never names the simulation, so the same `store.weir` runs on the real file system: `examples/kvstore/threads.weir` boots it under `std::fs::Blocking` in the directory it runs in, `io_uring.weir` under `Evented` (io_uring or epoll). A first run makes the three puts, a second recovers them; `weir build -O examples/kvstore/threads.weir -o kv && WEIR_RT=--report ./kv` prints `outcome: value 3` both times.
 

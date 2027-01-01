@@ -395,6 +395,9 @@ impl<'p> Checker<'p> {
             .filter(|(_, (n, s))| handed.contains(n) && !handed.contains(s))
             .map(|(i, _)| i)
             .collect();
+        if let Unit::Fn(_) = f.unit {
+            self.address_read(&fname, (f.ret, f.ret_span), f.params, f.body);
+        }
         // Block locals were reported by the body; what remains is a parameter's.
         let refused = self.check_declared_ret_origins(
             &ctx,

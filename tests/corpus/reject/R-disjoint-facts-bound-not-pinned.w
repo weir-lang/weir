@@ -2,7 +2,7 @@
 // An upper bound alone does not make `i` equal to a constant: only bounds against `0` that meet do (R-Disjoint clause 3), so `j ≠ 5` says nothing of `i − j`. Run unchecked with `i = j = 3`, `both` is handed two `&mut` to element 3 and `noalias` fires.
 //~ ERROR R-Loan @12
 //~ UNCHECKED violation noalias
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_mut_checked as buf_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_mut_checked as buf_mut};
 fn both(x: &mut Int, y: &mut Int) -> Unit { *x = *x +% *y; *y = 2 }
 fn pair[p: Panic](v: &mut Buf<Int>, i: usize, j: usize) -> Unit {
     if j == 5usize { return () } else { () };

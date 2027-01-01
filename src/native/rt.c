@@ -6239,6 +6239,7 @@ typedef struct SimNames {
     int64_t moved[2], was[2];
     int64_t *over; // the directories the moved ones went beneath, up to the root
     int64_t nover;
+    int64_t gone; // the directory it removed or put another in the place of, once empty, or -1
     int doomed;
     int64_t by;
 } SimNames;
@@ -6253,11 +6254,13 @@ static int fs_names_changed(const SimNames *c, int64_t d) {
 }
 
 // Whether change `c` stands on `on`, made before it (the interpreter's `stands_on`): they changed
-// entries of one directory, or `c` moved a directory beneath one `on` moved, which would be beneath
-// itself were `on` alone taken back.
+// entries of one directory, or `c` removed a directory `on` changed an entry of, which would not be
+// empty were `on` alone taken back, or moved a directory beneath one `on` moved, which would be
+// beneath itself.
 static int fs_names_stand(const SimNames *c, const SimNames *on) {
     for (int j = 0; j < c->nedits; j++)
         if (fs_names_changed(on, c->e[j].dir)) return 1;
+    if (c->gone >= 0 && fs_names_changed(on, c->gone)) return 1;
     for (int64_t i = 0; i < c->nover; i++)
         if (c->over[i] == on->moved[0] || c->over[i] == on->moved[1]) return 1;
     return 0;
@@ -6292,17 +6295,19 @@ static void fs_names_free(SimNames *c) {
 
 // Records an op's name changes: `n` edits of `es` (names copied), a rename's two moving what they
 // held between their directories. The directories they change are written again, so each doomed
-// change sharing a directory with them, or that moved one an op moves another beneath, or so with
-// one revived, is unsynced again (the interpreter's `note_names`, decision 5416).
+// change the op stands on (`fs_names_stand`), or so with one revived, is unsynced again (the
+// interpreter's `note_names`, decision 5416).
 static void fs_note(int n, const SimEdit *es) {
     if (fs_nnames == fs_names_cap) {
         fs_names_cap = fs_names_cap ? fs_names_cap * 2 : 8;
         fs_names = (SimNames *)raw_grow(fs_names, (size_t)fs_names_cap, sizeof(SimNames));
     }
-    SimNames c = {.nedits = n, .moved = {-1, -1}, .by = fs_by};
+    SimNames c = {.nedits = n, .moved = {-1, -1}, .gone = -1, .by = fs_by};
     for (int i = 0; i < n; i++) {
+        int is_dir = es[i].old >= 0 && fs_nodes[es[i].old].kind == SIM_DIR;
         // An entry's directory goes along: one renamed, or one a rename put in its place.
-        if (n == 2 && es[i].old >= 0 && fs_nodes[es[i].old].kind == SIM_DIR && (i == 0 || es[1].swaps)) {
+        if (is_dir && !(n == 2 && (i == 0 || es[1].swaps))) c.gone = es[i].old;
+        else if (is_dir) {
             c.moved[i] = es[i].old;
             c.was[i] = es[i].dir;
             for (int64_t at = es[1 - i].dir;; at = fs_nodes[at].parent) {
@@ -6337,13 +6342,50 @@ static int fs_held(int64_t n) {
     return 0;
 }
 
-// The interpreter's `reclaim`: file `n` gives its bytes back once nothing links it, holds it open
-// or could link it again.
+// The interpreter's `reclaim_node`: once nothing links node `n`, holds it open or could link it again,
+// a file gives its bytes back, and a directory its entries, with what no other directory has and
+// with the unsynced changes of them, of which no crash can show anything.
 static void fs_reclaim(int64_t n) {
-    SimNode *x = &fs_nodes[n];
-    if (x->kind != SIM_FILE || x->links || x->opens > 0 || fs_held(n)) return;
-    bytes_free(&x->data);
-    fs_forget(x);
+    int64_t *todo = NULL, ntodo = 0, cap = 0;
+    for (;; n = todo[--ntodo]) {
+        SimNode *x = &fs_nodes[n];
+        if (!x->links && x->opens <= 0 && !fs_held(n)) {
+            if (x->kind == SIM_FILE) {
+                bytes_free(&x->data);
+                fs_forget(x);
+            } else if (x->kind == SIM_DIR) {
+                if (cap < ntodo + x->nents + 2 * fs_nnames) {
+                    cap = ntodo + x->nents + 2 * fs_nnames;
+                    todo = (int64_t *)raw_grow(todo, (size_t)cap, sizeof(int64_t));
+                }
+                for (; x->nents > 0; x->nents--) {
+                    SimEntry *e = &x->ents[x->nents - 1];
+                    free(e->name);
+                    fs_nodes[e->node].links--;
+                    todo[ntodo++] = e->node;
+                }
+                int64_t left = 0;
+                for (int64_t i = 0; i < fs_nnames; i++) {
+                    SimNames c = fs_names[i];
+                    c.nedits = 0;
+                    for (int j = 0; j < fs_names[i].nedits; j++) {
+                        SimEdit e = fs_names[i].e[j];
+                        if (e.dir != n) {
+                            c.e[c.nedits++] = e;
+                            continue;
+                        }
+                        free(e.name);
+                        if (e.old >= 0) todo[ntodo++] = e.old;
+                    }
+                    if (c.nedits > 0) fs_names[left++] = c;
+                    else fs_names_free(&c);
+                }
+                fs_nnames = left;
+            }
+        }
+        if (ntodo == 0) break;
+    }
+    free(todo);
 }
 
 // The interpreter's `unlink`: entry `name` leaves directory `d`, its node's status changes now

@@ -2,7 +2,7 @@
 // A-shape-generic-two-closed-params with `next` also handed `kk: &K` (review ReviewCanon pr2): the run is clean, and the base accepted it; with `K`'s op lending only its receiver, or unlent, `U` stays closed and it is accepted. The note is pinned in tests/cli.rs.
 //~ ERROR R-Escape @22
 //~ ERROR R-ShapeStable @24
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Kz: forget { z: Int }
 effect KRef2<Self_, A> { tail op k_ref(__self: &Self_, a: &A) -> &{a} Int; }
 handler KRefKz for KRef2<Kz, Int> shared { tail k_ref(__self: &Kz, a: &Int) { a } }

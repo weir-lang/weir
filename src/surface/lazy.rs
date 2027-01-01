@@ -1179,9 +1179,7 @@ mod tests {
                     "use std::time::{{Duration}};\n{}",
                     main("let d = Duration::parse(b\"1s\"); 0")
                 ),
-                &[
-                    "bytes", "default", "device", "option", "result", "scan", "time", "utf8",
-                ],
+                &["default", "device", "option", "result", "time"],
             ),
             // An interpolation loads `std::string`, which follows `Display`'s line and so the
             // one to `std::bytes` its impls reach; `std::debug` stays out.

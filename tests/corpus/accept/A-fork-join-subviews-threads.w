@@ -1,6 +1,6 @@
 // corpus.md §5.W.10 A-fork-join-subviews-threads ✅ R-Spawn × R-Disjoint: two cross-thread tasks write disjoint sub-views of one view
 // Writing through a captured `&mut` view writes its referent, not the capture: no shared capture is written.
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::slice_mut as buf_slice_mut};
 use std::slice::{replace_at as slice_replace, range_mut as slice_sub_mut};
 // --- shared setup ---
 effect Tasks {

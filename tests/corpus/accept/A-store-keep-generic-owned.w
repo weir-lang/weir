@@ -1,7 +1,7 @@
 // corpus.md §5.L.4 A-store-keep-generic-owned ✅ R-store-keep-generic-mutex-grow's `tie` with `T: owned`, the `keep` clause storing the element's value, not a borrow of it, into the other's `Mutex[Int]`: nothing behind `&T` can be handed a borrow, so `tie` leaves none in `*xs`
 // Without `owned`, `tie` cannot tell that `T`'s `Mutex` holds no borrow, and the diagnostic asks for the bound (R-Store clauses 5, 14; decision 13030). Value 4.
 //~ OUTCOME value 4
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Int] }
 fn link_w[lk: Lock](a: &W, b: &W) -> Unit { lk.with_lock(&b.m, |p: &mut Int| -> Unit { *p = a.i }) }
 effect Link<T> { tail op link(a: keep &T, b: keep &T) -> Unit; }

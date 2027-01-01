@@ -1,7 +1,7 @@
 // corpus.md §5.W.4 A-buf-swap-insert-remove ✅ R-EntryFact
 // The prelude's `buf_swap`, `buf_insert`, `buf_remove` and `buf_swap_remove` under facts that entail their `requires` (`i < v.len`, `j < v.len`; `i <= v.len` for `buf_insert`) need no check, and `buf_truncate` destroys the elements past its bound with the `Buf`'s `Free` (decision 828).
 //~ OUTCOME value 39120
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::swap as buf_swap, Buf::insert as buf_insert, Buf::remove as buf_remove, Buf::swap_remove as buf_swap_remove, Buf::truncate as buf_truncate, Buf::clear as buf_clear};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::swap as buf_swap, Buf::insert as buf_insert, Buf::remove as buf_remove, Buf::swap_remove as buf_swap_remove, Buf::truncate as buf_truncate, Buf::clear as buf_clear};
 fn main[a: Alloc, f: Free]() -> Int {
     let v = buf_with_capacity<Int>[a](0usize);
     buf_push<Int>[a](&mut v, 1);
