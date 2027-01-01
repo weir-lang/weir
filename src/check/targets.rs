@@ -534,6 +534,14 @@ impl<'p> Checker<'p> {
             let l = &ctx.locals[*x];
             matches!(l.kind, LocalKind::Var(_)) && self.has_mut_borrow(l.ty())
         };
+        // A closure leads where what it captured does.
+        let mut by = by.clone();
+        let mut work: Vec<usize> = by.iter().copied().collect();
+        while let Some(x) = work.pop() {
+            if matches!(ctx.locals[x].ty(), Ty::Fn(..)) {
+                work.extend((flow.origins(x).iter().copied()).filter(|&o| by.insert(o)));
+            }
+        }
         let holders: Vec<usize> = by.iter().copied().filter(holds).collect();
         let held: BTreeSet<usize> = (holders.iter())
             .flat_map(|&x| flow.reach(flow.origins(x)))
@@ -541,7 +549,14 @@ impl<'p> Checker<'p> {
         let loans: Vec<usize> = (by.iter().copied())
             .filter(|x| ctx.nodes.loans.contains_key(x) && !held.contains(x))
             .collect();
+        // What else it holds says nothing of its way.
         let mut lost = lost.clone();
+        for x in by
+            .iter()
+            .filter(|x| !holds(x) && !ctx.nodes.loans.contains_key(x))
+        {
+            lost.extend(flow.reach(flow.origins(*x)));
+        }
         let mut leads = |reached: BTreeSet<usize>, way: Option<Route>| {
             let led: BTreeSet<usize> = (reached.intersection(atoms).copied())
                 .filter(|&x| ctx.locals[x].kind != LocalKind::Loan)
@@ -591,11 +606,7 @@ impl<'p> Checker<'p> {
         let lent = |x: &usize| {
             matches!(
                 ctx.locals[*x].kind,
-                LocalKind::Var(_)
-                    | LocalKind::Element
-                    | LocalKind::Variant
-                    | LocalKind::Generation
-                    | LocalKind::Loan
+                LocalKind::Element | LocalKind::Variant | LocalKind::Generation | LocalKind::Loan
             ) || r.by.contains(x)
                 || own.iter().any(|l| ctx.nodes.loans[l].base.contains(x))
         };
