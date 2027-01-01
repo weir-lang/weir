@@ -26,7 +26,7 @@ use check::judge::{answers};
 use check::lent;
 use check::meets::{Meet, Whose, clause_of};
 use check::moves::{Moves, notes};
-use check::nodes::{follow};
+use check::nodes::{Followed, follow};
 use check::numbers::{Way};
 use check::origin;
 use check::prints;
@@ -34,7 +34,7 @@ use check::prints::{Prints};
 use check::report;
 use check::report::{Checking, Found, Report, Went, left_out, unsaid};
 use check::say_bound::{Asking, Because};
-use check::schedule::{Order, circling};
+use check::schedule::{Circles, Order, circling};
 use check::row::{By, Follow, Unit_};
 use check::served;
 use check::served::{Lent};
@@ -67,6 +67,9 @@ struct Mine {
     news: Bool,
     // What it is at fault for, and the parameters it enters while it lends their state.
     found: Buf<Found>,
+    // And beside a task, which is found again where what it runs turns out to do more: whether it was.
+    aside: Aside,
+    again: Bool = false,
     shares: Buf<(usize, u32)>,
     // Why it needs what it does of its parameters.
     asks: Buf<Asking>,
@@ -81,6 +84,13 @@ struct Mine {
     whole: Bool = false,
 }
 
+// What is found of a unit by what it does beside a task.
+struct Aside {
+    found: Buf<Found>,
+    shares: Buf<(usize, u32)>,
+    asks: Buf<Asking>,
+}
+
 struct Twin {
     cx: Cx,
     // To the first twin, the checker itself.
@@ -93,8 +103,11 @@ struct Twin {
     mine: Buf<Mine>,
     // How much of the last pass's `Log` it was told.
     heard: usize,
-    // The units that `Pass::Circles` goes over.
-    circles: BitSet<usize>,
+    circles: Circles,
+    // Those of them that the next `Pass::Circles` goes over: at first all, then who reads what the last
+    // one learnt more of.
+    due: BitSet<usize>,
+    later: BitSet<usize>,
 }
 
 // What the twins found, but for the faults.
@@ -226,6 +239,7 @@ impl Twins {
                     kept,
                     news: false,
                     found: Buf::new(),
+                    aside: Aside { found: Buf::new(), shares: Buf::new(), asks: Buf::new() },
                     shares: Buf::new(),
                     asks: Buf::new(),
                     needs: Buf::new(),
@@ -240,7 +254,7 @@ impl Twins {
 
     // Whether some units that hand tasks over run each other.
     pub fn circles(&self) -> Bool {
-        self.all.iter().any(|t| !t.circles.is_empty())
+        self.all.iter().any(|t| !t.circles.units.is_empty())
     }
 
     // Goes over every unit once; whether anything was learnt. `pass` is told of as the work goes on, for
@@ -277,7 +291,7 @@ impl Twins {
                             continue
                         };
                         let i = todo.remove(k);
-                        t.hears(log, by);
+                        t.hears(log, by, how);
                         t.goes(f, i, how);
                         if let Some(x) = t.news(f, i, how, by) { log.adds(t.mine[i].u, x) };
                         order.over(&left, t.mine[i].u);
@@ -288,7 +302,7 @@ impl Twins {
                         while over.load(Acquire) < order.all.len() && !ended.load(Acquire) {
                             rest()
                         };
-                        t.hears(log, by)
+                        t.hears(log, by, how)
                     };
                     made = Some(t);
                     None
@@ -300,6 +314,9 @@ impl Twins {
                 };
                 made.expect("a twin that came to its end")
             })
+        };
+        if how is Pass::Circles {
+            for t in &mut self.all { t.due = replace(&mut t.later, BitSet::new()) }
         };
         self.all.iter().any(|t| t.mine.iter().any(|m| m.news))
     }
@@ -326,6 +343,13 @@ impl Twins {
             if of != 0 { first.takes(&twins[of - 1], at, u) };
             let mine = if of == 0 { &mut first.mine } else { &mut twins[of - 1].mine };
             let found = replace(&mut mine[at].found, Buf::new());
+            let later = found.iter().position(|f| ASIDE <= f.pass) ?? found.len();
+            let after = found.split_off_checked(later);
+            let one = &mut mine[at];
+            found.append(&mut one.aside.found);
+            one.shares.append(&mut one.aside.shares);
+            one.asks.append(&mut one.aside.asks);
+            found.append(&mut after);
             let m = if of == 0 { &first.mine[at] } else { &twins[of - 1].mine[at] };
             if m.whole {
                 judged.insert(u);
@@ -377,7 +401,7 @@ impl Twin {
     }
 
     // Is told what the others learnt since it last was, itself being `by`.
-    fn hears(&mut self, log: &Log, by: usize) with Alloc, Panic {
+    fn hears(&mut self, log: &Log, by: usize, how: Pass) with Alloc, Panic {
         let to = log.len.load(Acquire);
         while self.heard < to {
             let (u, x) = log.at(self.heard) ?? continue;
@@ -386,6 +410,7 @@ impl Twin {
             match &x.what {
                 What::Learnt(l) => l.told(&mut self.cx, x.is),
                 What::Judged(j) => {
+                    if how is Pass::Circles { self.stales(u, &self.besides.of(u, x.is), &j.did) };
                     self.besides.takes(&j.did, u, x.is);
                     self.moves.frees.extend_from_slice(&j.frees);
                     deferred::told(&mut self.cx, &j.tasks)
@@ -394,17 +419,35 @@ impl Twin {
         }
     }
 
+    // What unit `u` does was `was` and is `now`: who reads it is gone over again, but one that this pass comes to
+    // yet. What a handler's clauses do
+    // around the body is read of the handler, by whoever installs it.
+    fn stales(&mut self, u: usize, was: &Beside, now: &Beside) with Alloc, Panic {
+        if was.same_handler(now) {
+            for &v in self.circles.who_run(u) {
+                if self.circles.units.contains(v) && !self.due.contains(v) {
+                    self.later.insert(v);
+                }
+            }
+        } else {
+            for v in &self.circles.units {
+                if !self.due.contains(v) {
+                    self.later.insert(v);
+                }
+            }
+        }
+    }
+
     // What the others are to know of its `i`th unit, just gone over.
     fn news(&self, all: &Follow, i: usize, how: Pass, by: usize) -> Option<News> with Alloc, Panic {
         let m = &self.mine[i];
         let is = all.units[m.u].is;
-        if how is Pass::Circles {
-            if !m.news { return None };
+        if !m.news { return None };
+        if how is Pass::Circles && m.again {
             let j = Judged { did: self.besides.of(m.u, is), frees: Buf::new(), tasks: Buf::new() };
             return Some(News { by, is, what: What::Judged(j) })
         };
-        if !(how is Pass::Judges) {
-            if !m.news { return None };
+        if how is Pass::Answers | Pass::Learns {
             return Some(News { by, is, what: What::Learnt(Learnt::of(&self.cx, is)) })
         };
         let tasks: Buf<Deferred> = match is {
@@ -416,7 +459,7 @@ impl Twin {
         Some(News { by, is, what: What::Judged(j) })
     }
 
-    fn new(cx: Cx, moves: Moves, all: &Follow, circles: BitSet<usize>) -> Twin with Alloc, Panic {
+    fn new(cx: Cx, moves: Moves, all: &Follow, circles: Circles) -> Twin with Alloc, Panic {
         Twin {
             way: Way::new(&cx.names, &cx.types),
             cx,
@@ -426,6 +469,8 @@ impl Twin {
             prints: Prints::new(all),
             mine: Buf::new(),
             heard: 0,
+            due: circles.units.clone(),
+            later: BitSet::new(),
             circles,
         }
     }
@@ -433,73 +478,49 @@ impl Twin {
     // Goes over its `i`th unit.
     fn goes(&mut self, all: &Follow, i: usize, how: Pass) with Checking {
         self.mine[i].news = false;
-        if how is Pass::Circles && !self.circles.contains(self.mine[i].u) { return };
+        if how is Pass::Circles && !self.due.remove(self.mine[i].u) { return };
         let k = self.mine[i].kept.take() ?? return;
         pass();
-        let cx = &mut self.cx;
+        if how is Pass::Judges && self.mine[i].whole { return };
+        let first = !self.mine[i].whole;
         let found: Buf<Found> = Buf::new();
         let needs: Buf<(usize, Need)> = Buf::new();
-        let (shares, asks) = (cx.shares.len(), cx.askings.len());
-        let trials = cx.trials.len();
-        cx.back(k);
+        let (shares, asks) = (self.cx.shares.len(), self.cx.askings.len());
+        let trials = self.cx.trials.len();
+        self.cx.back(k);
         let news = match how {
             Answers => {
                 with report::Quiet;
-                let news = answers(cx, all);
-                served::notes(cx) || news
+                let news = answers(&mut self.cx, all);
+                served::notes(&mut self.cx) || news
             },
-            Learns => lent::learns(cx, all),
-            Circles => {
-                with report::Quiet;
-                let (u, is) = (cx.here.row, cx.here.is);
-                let before = self.besides.of(u, is);
-                origin::leads(cx, all);
-                if let Some(f) = follow(cx) { beside(cx, all, &f, &mut self.besides) };
-                self.besides.of(u, is) != before
+            Learns => lent::learns(&mut self.cx, all),
+            // All that is found of a circle but what its units do beside a task is found at once.
+            Circles => if self.mine[i].whole {
+                self.again(all, i)
+            } else {
+                self.judges(all, i, &mut found, &mut needs);
+                true
             },
             Judges => {
-                let from = (self.backs.met(), self.prints.met());
-                {
-                    with report::Kept(&mut found, 0, false);
-                    origin::leads(cx, all);
-                    pass();
-                    let at = cx.here.trace.rows.first().map(|r| r.line) ?? NOWHERE;
-                    if let Went::Short(why) = lent::judge(cx, all) { left_out(at, why) };
-                    cx.here.trace.loaned = (0..reported()).iter().any(
-                        |i| nth_report(i).is_some_and(
-                            |r| r.0 is report::Rule::Loan | report::Rule::ClosureBorrow,
-                        ),
-                    );
-                    // Or it is told that it was not.
-                    self.mine[i].whole = true;
-                    if let Some(f) = follow(cx) {
-                        pass();
-                        escape::judge(cx, all, &f, &mut needs);
-                        self.mine[i].ties = ties::followed(cx, all, &f);
-                        pass();
-                        notes(cx, all, &f, &mut self.moves);
-                        pass();
-                        beside(cx, all, &f, &mut self.besides);
-                        backings::notes(cx, all, &f, &mut self.backs);
-                        prints::notes(cx, &f, &mut self.prints)
-                    } else {
-                        left_out(at, "a body of this size, whose borrows are not followed")
-                    }
-                };
-                self.mine[i].ran = ((from.0, self.backs.met()), (from.1, self.prints.met()));
+                self.judges(all, i, &mut found, &mut needs);
                 true
             },
         };
         self.mine[i].news = news;
+        self.mine[i].again = !first;
+        let cx = &mut self.cx;
         // What one pass learnt so the next does not find again.
         for x in &cx.trials.split_off_checked(trials) {
             if !self.mine[i].trials.contains(x) { self.mine[i].trials.push(*x) }
         };
-        if how is Pass::Judges {
+        if self.mine[i].whole && first {
             self.mine[i].found = found;
             self.mine[i].needs = needs;
             self.mine[i].shares = cx.shares.split_off_checked(shares);
-            self.mine[i].asks = cx.askings.split_off_checked(asks);
+            self.mine[i].asks = cx.askings.split_off_checked(asks)
+        };
+        if how is Pass::Judges {
             cx.enter(name::NONE)
         } else {
             cx.here.settled = true;
@@ -508,6 +529,82 @@ impl Twin {
         }
     }
 }
+
+impl Twin {
+    // Judges its `i`th unit, which the checker is at: what it is at fault for goes to `found`, what it needs to
+    // `needs`.
+    fn judges(
+        &mut self,
+        all: &Follow,
+        i: usize,
+        found: &mut Buf<Found>,
+        needs: &mut Buf<(usize, Need)>,
+    ) with Alloc, Panic {
+        let from = (self.backs.met(), self.prints.met());
+        with report::Kept(&mut *found, 0, false);
+        origin::leads(&mut self.cx, all);
+        pass();
+        let at = self.cx.here.trace.rows.first().map(|r| r.line) ?? NOWHERE;
+        if let Went::Short(why) = lent::judge(&mut self.cx, all) { left_out(at, why) };
+        self.cx.here.trace.loaned = (0..reported()).iter().any(
+            |i| nth_report(i).is_some_and(
+                |r| r.0 is report::Rule::Loan | report::Rule::ClosureBorrow,
+            ),
+        );
+        // Or it is told that it was not.
+        self.mine[i].whole = true;
+        if let Some(f) = follow(&mut self.cx) {
+            pass();
+            escape::judge(&mut self.cx, all, &f, &mut *needs);
+            self.mine[i].ties = ties::followed(&mut self.cx, all, &f);
+            pass();
+            notes(&mut self.cx, all, &f, &mut self.moves);
+            pass();
+            self.mine[i].aside = self.doing(all, &f);
+            backings::notes(&mut self.cx, all, &f, &mut self.backs);
+            prints::notes(&mut self.cx, &f, &mut self.prints)
+        } else {
+            left_out(at, "a body of this size, whose borrows are not followed")
+        };
+        self.mine[i].ran = ((from.0, self.backs.met()), (from.1, self.prints.met()))
+    }
+
+    // What the unit that the checker is at does beside a task, which goes to `besides`; what is found of that.
+    fn doing(&mut self, all: &Follow, f: &Followed) -> Aside with Alloc, Panic {
+        let found: Buf<Found> = Buf::new();
+        let (u, is) = (self.cx.here.row, self.cx.here.is);
+        let (shares, asks) = (self.cx.shares.len(), self.cx.askings.len());
+        let before = self.besides.of(u, is);
+        {
+            with report::Kept(&mut found, ASIDE, false);
+            beside(&mut self.cx, all, f, &mut self.besides)
+        };
+        if self.circles.units.contains(u) {
+            let now = self.besides.of(u, is);
+            if now != before { self.stales(u, &before, &now) }
+        };
+        let shares = self.cx.shares.split_off_checked(shares);
+        let asks = self.cx.askings.split_off_checked(asks);
+        Aside { found, shares, asks }
+    }
+
+    // `doing` of its `i`th unit, which was judged, now that more is known of what it runs; whether that is more of
+    // it too.
+    fn again(&mut self, all: &Follow, i: usize) -> Bool with Alloc, Panic {
+        let (u, is) = (self.cx.here.row, self.cx.here.is);
+        let before = self.besides.of(u, is);
+        let f = {
+            with report::Quiet;
+            origin::leads(&mut self.cx, all);
+            follow(&mut self.cx)
+        } ?? return false;
+        self.mine[i].aside = self.doing(all, &f);
+        self.besides.of(u, is) != before
+    }
+}
+
+// The pass of a unit's judgement that finds what it does beside a task.
+const ASIDE: u32 = 4;
 
 // What the units that run a unit ask of it.
 pub struct Learnt {

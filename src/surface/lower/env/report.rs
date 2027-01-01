@@ -214,7 +214,8 @@ impl Report {
         self.bad_decls = self.has_errors();
     }
 
-    /// The field step at `span` names a field its base has not, as `msg` says.
+    /// The field step at `span` names a field its base has not, the perform there an op its
+    /// effect has not, or the name there is a capability's and no value's, as `msg` says.
     pub fn no_field(&mut self, span: Span, msg: String) {
         (self.no_fields).push(SurfaceError::new(SRule::Name, span, msg));
     }
