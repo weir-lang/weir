@@ -7134,8 +7134,14 @@ impl<'p> Checker<'p> {
                     continue;
                 }
                 // What such a value borrows it has from an argument, or from a capability whose
-                // ops answer one.
+                // ops answer one; not from code, which answers no borrow of what it captured
+                // (W-ClosureBorrow).
                 for (i, o) in per_arg.iter().enumerate() {
+                    let code = closures.get(i).is_some_and(Option::is_some)
+                        || matches!(f.params.get(i).map(|p| &p.ty), Some(Ty::Fn(_)));
+                    if code {
+                        continue;
+                    }
                     self.hand_over(ctx, flow, o, &mut given);
                     reached.extend(flow.reach(o).iter().copied());
                     if let Some(d) = self.non_portable_dep(ctx, flow, o) {

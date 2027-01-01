@@ -18361,14 +18361,8 @@ impl<S: Source> Gen<S> {
                 format!("{f}({from}, |x: &Int| -> Int {{ {body} }})")
             }
             1 => {
-                // Of a type it does not know, it may not say that what it hands may move.
-                let bound = if twin < 2 {
-                    "forget portable"
-                } else {
-                    "forget"
-                };
                 self.items.push(format!(
-                    "fn {f}<T: {bound}>(x: T, f: fn(&T) -> Int) -> Int {{ let r = f(&x); destroy x; r }}"
+                    "fn {f}<T: forget>(x: T, f: fn(&T) -> Int) -> Int {{ let r = f(&x); destroy x; r }}"
                 ));
                 format!("{f}<&Int>({from}, |x: &&Int| -> Int {{ {body} }})")
             }
