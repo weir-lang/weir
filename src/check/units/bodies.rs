@@ -467,6 +467,7 @@ impl<'p> Checker<'p> {
                     .map(|(at, msg, why)| (at, msg, param_fact(&why, &cap_uids)))
                     .collect(),
                 holds,
+                handed: pin.handed,
                 locked: pin.locked,
                 aborts_held: (self.cb_abort_holds.as_mut())
                     .and_then(|h| h.remove(&p.name))

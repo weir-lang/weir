@@ -3389,6 +3389,8 @@ pub(super) struct Pin {
     /// What the held values reach, and the callback parameters held: the caller checks a
     /// parameter's referent or callback among them.
     pub(super) nodes: BTreeSet<usize>,
+    /// Some of `why` is what a call hands the callback (`CallbackSummary::handed`).
+    pub(super) handed: bool,
     /// Some call runs under a lock (`with_lock`, R-Envelope clause 8): the closure supplied
     /// reaches no scheduling point and does not migrate the task, even through a handler it
     /// installs.
@@ -3428,6 +3430,7 @@ impl Pin {
             }
         }
         self.nodes.extend(o.nodes.iter().copied());
+        self.handed |= o.handed;
         self.locked |= o.locked;
         self.tasks.extend(o.tasks.iter().copied());
         self.task_local |= o.task_local;
@@ -3627,6 +3630,9 @@ pub(super) struct ClosureSig {
     /// Parameters, by index, whose referent the body may hold across a migration point, with
     /// that migration's fact in the enclosing code's terms (R-Migrate).
     pub(super) holds_params: BTreeMap<usize, Fact>,
+    /// Those of them it holds across a move it makes itself, not only across its call of a
+    /// callback, whose own pin carries the hold where the closure is handed on.
+    pub(super) moves_params: BTreeMap<usize, Fact>,
     /// Uids of the closure's own capability parameters (`fn[a: Alloc[r]] |…|`).
     pub(super) cap_param_uids: Vec<usize>,
     /// The capabilities whose state it holds a loan of, exclusive or not, where the backing of
@@ -3744,6 +3750,17 @@ impl Task {
 }
 
 impl ClosureSig {
+    /// Whether the closure may move the task while it holds what it is handed: by a migration its
+    /// caller's frames see, or by one of a handler it installs, which moves its own frames and
+    /// with them a parameter's referent they hold (`moves_params`).
+    pub(super) fn moves_handed(&self) -> bool {
+        self.eff.migrates() || !self.moves_params.is_empty()
+    }
+    /// Why `moves_handed` holds.
+    pub(super) fn moves_handed_why(&self) -> Fact {
+        let held = self.moves_params.values().flatten().cloned();
+        self.eff.strict_why().into_iter().chain(held).collect()
+    }
     /// Whether its code reads the environment the literal built where it was written: a
     /// captured local, capability or callback. A copy of the value still points there, so a
     /// `held` literal capturing it depends on the local holding it (R-Held clause 4).
@@ -3768,6 +3785,7 @@ impl ClosureSig {
             puts,
             captured_puts,
             holds_params,
+            moves_params,
             cap_param_uids,
             param_backs,
             own_backs,
@@ -3800,6 +3818,7 @@ impl ClosureSig {
             puts: puts.clone(),
             captured_puts: captured_puts.clone(),
             holds_params: holds_params.clone(),
+            moves_params: moves_params.clone(),
             cap_param_uids: cap_param_uids.clone(),
             param_backs: param_backs.clone(),
             own_backs: (own_backs.iter())

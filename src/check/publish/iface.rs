@@ -600,6 +600,9 @@ impl<'p> Checker<'p> {
             if !cb.holds.is_empty() {
                 l.push_str(&format!("; holds {}", list(cb.holds.iter().map(param))));
             }
+            if cb.handed {
+                l.push_str(&format!("; {HANDED}"));
+            }
             if cb.locked {
                 l.push_str(&format!("; {LOCKED}"));
             }

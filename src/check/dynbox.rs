@@ -167,6 +167,8 @@ impl<'p> Checker<'p> {
             puts: _,
             captured_puts: _,
             holds_params,
+            // Among those.
+            moves_params: _,
             cap_param_uids,
             // Its own parameters' (`loans_params`): it captures no capability.
             param_backs: _,

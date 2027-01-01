@@ -58,6 +58,10 @@ pub enum Hold: forget copy {
     Frame(By),
     // A value of the type of the handler's `with`, where the program is published.
     Answer,
+    // What a parameter of the closure whose body is at row `.0` borrows.
+    Inner(u32),
+    // Something that stays on its thread, which a callback is handed.
+    Handed,
 }
 
 impl Eq for Hold = DeriveEq;
@@ -2426,6 +2430,8 @@ fn storage(cx: &mut Cx, n: Node, out: &mut Holding) with Alloc, Panic {
         Behind(l) => if let Some(p) = place_of(cx, l) {
             let is_code = cx.ty(cx.local_of(l).ty) is Ty::Fn(_);
             out.add(if is_code { Hold::Callback(p) } else { Hold::Behind(p) })
+        } else if let Some(k) = body_of(cx, l) {
+            out.add(Hold::Inner(k))
         },
         Inst(i) | State(i) | Tasks(i) => {
             out.now.state = n is Node::State(_);
@@ -2448,6 +2454,13 @@ fn storage(cx: &mut Cx, n: Node, out: &mut Holding) with Alloc, Panic {
         Region(r) => owned(cx, r, out),
         Tasks(_) | Lends(_) | Copies(_) | Was(_) | Frame | Answer => (),
     }
+}
+
+// The first row of the body of the closure that `l` is a parameter of.
+fn body_of(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
+    let t = &cx.here.trace;
+    let b = t.taken_by(l)?;
+    Some(origin::number(t.ran_by(b).0))
 }
 
 // The owner of region `r`: one of the unit's, or what a parameter's type names.

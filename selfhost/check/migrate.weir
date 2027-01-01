@@ -369,7 +369,7 @@ impl Judge {
             // A callback's closure is judged where it is supplied, with all that is held around it.
             let known = match h {
                 Behind(_) | Hold::Callback(_) | Fields | Aborts(_) | Throws(_) => true,
-                Hold::Stays => m is Mover::Callback(_),
+                Hold::Stays | Hold::Handed => m is Mover::Callback(_),
                 Token(b) => match m {
                     Mover::Callback(_) => {
                         !(self.stays(cx, u, b) is Stays::Never) || self.captures(cx, u, b).is_some()
@@ -384,7 +384,7 @@ impl Judge {
                     b is By::Param(_)
                         || m is Mover::Callback(_) && !(self.stays(cx, u, b) is Stays::Never)
                 },
-                State(_) | Backing(_) | Answer => false,
+                State(_) | Backing(_) | Answer | Hold::Inner(_) => false,
             };
             if !known || self.sums[u].holds.contains(&(m, h)) { continue };
             self.sums[u].holds.push((m, h));
@@ -846,6 +846,8 @@ impl Judge {
                 | Backing(_)
                 | Aborts(_)
                 | Throws(_)
+                | Hold::Inner(_)
+                | Hold::Handed
                 | Answer => false,
             };
             // What an argument borrows that is held there itself is told of as that.
@@ -1049,8 +1051,11 @@ impl Judge {
                 let q = self.m.points[u][k];
                 if q.row < from || to <= q.row { continue };
                 for &m in &self.movers(cx, u, q) {
-                    // What a `with` in the closure moves is none of the clause's frame.
-                    if m is Mover::Itself && from < q.since { continue };
+                    // What a `with` in the closure moves is none of the clause's frame, but what that
+                    // hands it.
+                    if m is Mover::Itself && from < q.since && !self.moves_handed(cx, u, a) {
+                        continue
+                    };
                     let n = match m {
                         Mover::Param(j) if !self.is_fixed(cx, u, m) => {
                             Need { of: j, is: What::Is(Nature::Stays) }
@@ -1797,8 +1802,11 @@ impl Judge {
         // The closure may hold what it is handed across a move of its own.
         if let Runs::Callback(g, _) = p.runs {
             for a in args {
-                for &(is, of) in rows(&self.m.holds, a.held) {
-                    out.push(Kept { by: Mover::Callback(g), is, of, how: Route::Own })
+                for &(is, of) in rows(&self.m.holds, a.held), k in 0.. {
+                    out.push(Kept { by: Mover::Callback(g), is, of, how: Route::Own });
+                    if is is Hold::Stays && (k != 0 || of.at.is_some()) {
+                        out.push(Kept::plain(Mover::Callback(g), Hold::Handed))
+                    }
                 }
             }
         };
@@ -1806,14 +1814,23 @@ impl Judge {
             for &(m, h) in &self.sums[*v].holds {
                 let beside = if let Mover::Callback(g) = m { Route::Beside(g) } else { Route::Own };
                 let had = out.len();
-                for &by in &self.mover(cx, u, m, caps, args) {
+                let by = self.mover(cx, u, m, caps, args);
+                if let (Mover::Callback(g), Behind(_) | Hold::Handed) = (m, h) {
+                    if args.get(usize::from(g)).is_some_and(|a| self.moves_handed(cx, u, *a)) {
+                        add(&mut by, Mover::Itself)
+                    }
+                };
+                for &by in &by {
                     match h {
                         Behind(i) | Hold::Callback(i) => if let Some(a) = args.get(usize::from(i)) {
                             for &(is, of) in rows(&self.m.holds, a.held), k in 0.. {
                                 // A borrow holds what it is of, whatever its own type.
                                 let own = k == 0 && is is Hold::Stays && of.at.is_none();
                                 if own && cx.ty(of.ty) is Ty::Borrow(_, _) { continue };
-                                out.push(Kept { by, is, of, how: Route::Arg(i) })
+                                out.push(Kept { by, is, of, how: Route::Arg(i) });
+                                if by is Mover::Callback(_) && is is Hold::Stays && h is Behind(_) {
+                                    out.push(Kept::plain(by, Hold::Handed))
+                                }
                             }
                         },
                         Fields => for &(is, of) in fields {
@@ -1848,7 +1865,11 @@ impl Judge {
                         Token(_) | State(_) | Hold::Stays | Hold::Frame(_) => {
                             out.push(Kept { how: beside, ..Kept::plain(by, Hold::Stays) })
                         },
-                        Backing(_) | Answer => (),
+                        Hold::Handed => {
+                            let is = if by is Mover::Callback(_) { h } else { Hold::Stays };
+                            out.push(Kept { how: beside, ..Kept::plain(by, is) })
+                        },
+                        Backing(_) | Answer | Hold::Inner(_) => (),
                         Aborts(i) => {
                             let b = caps[..].get(usize::from(i)).copied() ?? continue;
                             for &b in &self.thrown(cx, u, b) {
@@ -1880,6 +1901,20 @@ impl Judge {
             }
         };
         out
+    }
+
+    // Whether the closure `a` moves the task by a `with` in it while it holds what it was handed.
+    fn moves_handed(&self, cx: &mut Cx, u: usize, a: Arg) -> Bool with Alloc, Panic {
+        let Some((from, to)) = a.code else { return false };
+        let own = Hold::Inner(origin::number(from));
+        for &q in &self.m.points[u] {
+            if q.row < from || to <= q.row { continue };
+            let movers = self.movers(cx, u, q);
+            movers.retain(|m| m is Mover::Itself);
+            if movers.is_empty() { continue };
+            if self.holds(cx, u, q, &movers).iter().any(|k| k.is == own) { return true }
+        };
+        false
     }
 
     // What the clauses that the function at `p` enters by the capabilities it is given hold of their
