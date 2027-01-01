@@ -20,6 +20,7 @@ use check::conform;
 use check::hands;
 use check::hands::{Met};
 use check::holds::{positions};
+use check::into;
 use check::into::{holds_code};
 use check::kind::{Owns};
 use check::lead;
@@ -1070,7 +1071,7 @@ pub fn hidden(cx: &mut Cx) with Alloc, Panic {
 // storage back is one of who supplied the capability. `l`: the local that held it.
 pub fn destroys(cx: &mut Cx, l: LocalId, t: TyId) with Alloc, Panic {
     let runs = cx.owns(t).any(Owns::RUNS);
-    if runs && cx.has_mut(t) { aim::wields(cx, l, None) };
+    if runs && shows_mut(cx, t) { aim::wields(cx, l, None) };
     notes(cx, if runs { Wrote::Hidden } else { Wrote::Backed })
 }
 
@@ -1078,7 +1079,17 @@ pub fn destroys(cx: &mut Cx, l: LocalId, t: TyId) with Alloc, Panic {
 // that is no more than an `&mut` writes where it points, as its call says.
 fn wrote_by(cx: &mut Cx, a: &Expr, t: TyId) with Alloc, Panic {
     let u = if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) { u } else { t };
-    if cx.has_mut(u) { aim::handed(cx, a) }
+    if shows_mut(cx, u) { aim::handed(cx, a) }
+}
+
+// Whether a value of type `t` holds an `&mut` that the type says, or code: what one of a type parameter may
+// hold came from the caller, and is of nothing lent here.
+fn shows_mut(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if !cx.has_mut(t) { return false };
+    let held: Buf<TyId> = Buf::new();
+    into::positions(cx, t, &mut held);
+    held.iter().any(|b| !(cx.ty(*b) is Ty::Borrow(Mutability::Shared, _) | Ty::Owner(_, _, _)))
+        || holds_lock(cx, t)
 }
 
 // Code here wrote `w`, and does wherever the closure around it runs.
@@ -1092,7 +1103,7 @@ fn notes(cx: &mut Cx, w: Wrote) with Alloc, Panic {
 fn is_unknown(cx: &mut Cx, a: &Expr, t: TyId) -> Bool with Alloc, Panic {
     let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
     // The `&mut`s among a buffer's elements go with it.
-    if !hands::may_write(cx, t) && (is_mut || !cx.has_mut(t)) { return false };
+    if !hands::may_write(cx, t) && (is_mut || !shows_mut(cx, t)) { return false };
     match bare(a) {
         Expr::Borrow(Mutability::Mut, _) => !is_mut || holds_lock(cx, t),
         Expr::Var(x) => {
