@@ -82,20 +82,7 @@ fn refused(
         if is_way(cx, r, of) { excl.push(of) }
     };
     if passed.is_empty() && excl.is_empty() { return out };
-    // Storage that gains, with each that reaches it.
-    let holders: Buf<(Dep, BitSet<Dep>)> = Buf::new();
-    if let Some(d) = into {
-        let all = r.u.web.holders(&r.u.now);
-        if !all.contains(&d) { all.push(d) };
-        for &x in &all {
-            let w = r.u.web.what(x);
-            if x != d && (w is What::Made(_) || !r.u.is_storage(x) || !r.u.holds_mut(cx, x)) {
-                continue
-            };
-            let to = behind(cx, r, &only(x));
-            if to.contains(d) { holders.push((x, to)) }
-        }
-    };
+    let holders = if let Some(d) = into { holding(cx, r, d) } else { Buf::new() };
     let beside = gained.clone();
     for (_, to) in &holders { for x in to { beside.union_with(&taken(r, x)) } };
     for &x in &excl {
@@ -140,6 +127,42 @@ fn met(cx: &mut Cx, r: &mut Run, x: Dep, beside: &BitSet<Dep>) -> Option<Dep> wi
         }
     };
     None
+}
+
+// Storage `d`, with each that reaches it, and what each reaches.
+fn holding(cx: &mut Cx, r: &mut Run, d: Dep) -> Buf<(Dep, BitSet<Dep>)> with Alloc, Panic {
+    let out: Buf<(Dep, BitSet<Dep>)> = Buf::new();
+    let all = r.u.web.holders(&r.u.now);
+    if !all.contains(&d) { all.push(d) };
+    for &x in &all {
+        let w = r.u.web.what(x);
+        if x != d && (w is What::Made(_) || !r.u.is_storage(x) || !r.u.holds_mut(cx, x)) { continue };
+        let to = behind(cx, r, &only(x));
+        if to.contains(d) { out.push((x, to)) }
+    };
+    out
+}
+
+// `swap` or `replace` puts `hs` in storage `d`. A store reads the `&mut` that it puts there, which ends what
+// was taken through that: one that an exchange moves may come beside it, and is refused.
+pub fn moves_in(cx: &mut Cx, r: &mut Run, d: Dep, hs: &[Held]) with Alloc, Panic {
+    let crossed: Buf<(Dep, Dep)> = Buf::new();
+    for h in hs {
+        let x = h.of;
+        if h.end != LIVE || !is_taken(r, x) || !r.u.is_excl(x) { continue };
+        let own = above(r, x);
+        for y in &r.u.web.held_loans(&r.u.now) {
+            if own.contains(y) || !is_taken(r, y) { continue };
+            let (l, m) = (r.u.loan(x).expect("a loan"), r.u.loan(y).expect("a loan"));
+            if r.u.overlaps(&l.at, &m.at) { crossed.push((x, y)) }
+        }
+    };
+    if crossed.is_empty() { return };
+    let beside: BitSet<Dep> = BitSet::new();
+    for (_, to) in &holding(cx, r, d) { for x in to { beside.union_with(&taken(r, x)) } };
+    if let Some(&(x, y)) = crossed.iter().find(|c| beside.contains(c.1)) {
+        r.paired.push(Pair::Both(x, y))
+    }
 }
 
 fn is_taken(r: &Run, d: Dep) -> Bool with Panic {
