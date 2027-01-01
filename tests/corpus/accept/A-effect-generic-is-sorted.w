@@ -1,7 +1,7 @@
 // corpus.md §5.W.17 A-effect-generic-is-sorted ✅ R-Loan: a generic loop over a buffer compares element borrows through a `shared` effect capability (Expressiveness probe i15_effect_ord_shared)
 // `is_sorted<T>[lt: Lt<T> shared]` performs `lt.lt(&v[i], &v[i - 1])` each iteration. `lt` declares no `keep` parameter and returns `Bool`, so the element borrows are not handed to `lt`'s state and the next iteration's borrows meet no loan (R-HandOut clause 4; formerly R-Loan, decision 647). Value 1.
 //~ OUTCOME value 1
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref_checked as buf_ref_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref_checked as buf_ref_checked};
 effect Lt<T> { tail op lt(a: &T, b: &T) -> Bool; }
 handler IntLt for Lt<Int> shared { tail lt(a: &Int, b: &Int) { *a < *b } }
 fn is_sorted<T>[lt: Lt<T> shared, p: Panic](v: &Buf<T>[_]) -> Bool {

@@ -3,7 +3,7 @@
 //~ ERROR R-Spawn @50
 // A-sharedstate-mutex-buf-cross's neighbour and R-region-write-shared-handler's: a `Buf`'s own storage is no handle (decision 1330), but its type argument `Ref[r] Node` is one, which `bump` copies out of the lock and writes through in `poke` on two tasks' threads. Data-race monitor.
 //~ UNCHECKED violation data-race
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref_checked as buf_ref_checked};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref_checked as buf_ref_checked};
 // --- shared setup ---
 effect Tasks {
     once op yield_now() -> Unit;

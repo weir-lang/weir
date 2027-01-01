@@ -588,6 +588,12 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                     Ok((Some(Operand::local(dst, rm)), op_ret))
                 }
                 RootEffect::Terminal => {
+                    if let "columns" | "rows" = op_name {
+                        let rows = Operand::Fixed(IntTy::I8, i128::from(op_name == "rows"));
+                        let usize_t = MirTy::Fixed(IntTy::Usize);
+                        let n = self.rt_value(usize_t, RtFn::TerminalSize, vec![rows]);
+                        return Ok((Some(n), Ty::Fixed(IntTy::Usize)));
+                    }
                     let fd = match op_name {
                         "stdin" => 0,
                         "stdout" => 1,

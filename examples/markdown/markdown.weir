@@ -1,0 +1,117 @@
+// markdown: writes Markdown as HTML. It reads the files named on the command line, or standard input
+// when none is named, and prints the HTML of each in order.
+//
+//   weir build -O examples/markdown/markdown.weir -o markdown && ./markdown README.md > README.html
+//   weir run examples/markdown/markdown.weir -- README.md
+//   weir test examples/markdown/markdown.weir
+//
+// The language is CommonMark 0.31.2 with GitHub's tables and strikethrough. The time taken grows as
+// the length of the text, whatever is in it, times the logarithm of how many links it defines; so a
+// page may come from anyone. Two limits that keep it so, on references repeated and on rows filled
+// up, are `html::to_html`'s to tell. The HTML is that of the text, raw tags and links included, and is
+// not made safe to show.
+//
+// Two passes: `blocks` takes the lines apart and `inlines` the text in them, both by the scanners of
+// `syntax`; `html` writes. `conform.weir` holds the program to the specification's examples.
+use html::{to_html};
+use std::buf::{Buf};
+use std::cli::{Args, DeriveArgs, Opt, Options, arg, from_env, parse};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, named};
+use std::io::{BufWrite, FailingWrite, StdoutWrite, Write, read_to_end, write_all};
+use std::memfs::{MemFs, root};
+use std::program::{SimStdin};
+use std::string::{Cow, eprintln};
+use std::test::{assert_eq};
+
+struct Markdown {
+    files: Buf<Buf<u8>>,
+}
+
+impl Args for Markdown = DeriveArgs;
+
+impl Options for Markdown {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 1] = [arg("files", "FILE", "what to read; standard input when none")];
+        &OPTS
+    }
+}
+
+fn failed(what: &[u8], e: ErrorKind) -> ExitCode with Stderr {
+    eprintln(f"markdown: {what}: {e}");
+    ExitCode::FAILURE
+}
+
+// Prints the HTML of `text`, whose bytes that are not UTF-8 are read as U+FFFD.
+fn show(text: &[u8]) -> Result<Unit, ErrorKind> with Alloc, Panic, Write {
+    let text = Cow::from_utf8_lossy(text);
+    write_all(&to_html(text.as_bytes()))
+}
+
+// All of the program but its handlers; `read` answers the bytes of the file it is given. A file that
+// cannot be read is reported, and the others are still printed.
+fn run(o: &Markdown, read: fn(&[u8]) -> Result<Buf<u8>, ErrorKind>) -> ExitCode with
+    Alloc,
+    Panic,
+    Stderr,
+    Stdin,
+    Write,
+{
+    let status = ExitCode::SUCCESS;
+    if o.files.is_empty() {
+        let text: Buf<u8> = Buf::new();
+        if let Err(e) = read_to_end(&mut text) { return failed(b"standard input", e) };
+        if let Err(e) = show(&text) { return failed(b"write error", e) }
+    };
+    for path in &o.files {
+        match read(path) {
+            Ok(text) => if let Err(e) = show(&text) { return failed(b"write error", e) },
+            Err(e) => status = failed(path, e),
+        }
+    }
+    status
+}
+
+fn main() -> ExitCode with Alloc, Env, Exit, Panic, Stderr, Stdin, Stdout, Sys {
+    let o: Markdown = from_env("markdown", "print Markdown as HTML");
+    with StdoutWrite;
+    run(&o, |path| {
+        with Blocking;
+        let (dir, rest) = named(path)?;
+        dir.read_all(rest)
+    })
+}
+
+// What the program prints with the arguments `line`, over two files, `a` and `b`.
+fn printed(line: &[Str], input: &[u8]) -> (Buf<u8>, u8) with Alloc, Loopback, Panic, Stderr {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"*a*").expect("a written");
+    dir.write_all(b"b", b"b").expect("b written");
+    let Ok(o) = parse::<Markdown>("markdown", "", line) else { panic("the options are refused") };
+    let out: Buf<u8> = Buf::new();
+    let code = with SimStdin(input, atomic(0)) {
+        with BufWrite(&mut out) { run(&o, |path| dir.read_all(path)).code }
+    };
+    (out, code)
+}
+
+#[test]
+fn prints_the_input_or_the_files() with Alloc, Loopback, Panic, Stderr {
+    let (out, code) = printed(&[], b"a\xff");
+    assert_eq((&out[..], code), ("<p>a\u{fffd}</p>\n".as_bytes(), 0));
+    let (out, code) = printed(&["a", "none", "b"], b"c");
+    assert_eq((&out[..], code), (b"<p><em>a</em></p>\n<p>b</p>\n", 1));
+    assert_eq(printed(&[], b"").0.len(), 0)
+}
+
+#[test]
+fn a_closed_output_ends_it() with Alloc, Panic, Stderr {
+    with SimStdin(b"a", atomic(0));
+    with FailingWrite(BrokenPipe);
+    let code = run(&Markdown { files: Buf::new() }, |_| Err(NotFound)).code;
+    assert_eq(code, 1)
+}
+
+//> outcome: exit 0
+//> trace:

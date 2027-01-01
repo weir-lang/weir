@@ -1,0 +1,281 @@
+//! What the log promises: read back, it makes the keys that are there, whatever was done to them and
+//! at whatever time. Random commands run over a few keys, of any kind and most of them short-lived,
+//! while the clock goes on and next to nothing takes out those whose time has come but the commands
+//! that meet them. Now and then the log is read, and written anew and read, and what it makes is
+//! compared with what is there, the deadlines too; and a client is asked for the keys, and is to be
+//! told of those whose time has not come.
+//!
+//!     weir run examples/redis/replay.weir
+//!
+//! Two thousand such runs and not three, by the program built:
+//!
+//!     weir build -O examples/redis/replay.weir -o replay && ./replay all
+use std::buf::{Buf};
+use std::bytes::{put_int};
+use std::env::{args};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::rand::{Xoshiro};
+use std::string::{append_fmt, println};
+use std::test::{assert};
+use aof::{Files, put_piece};
+use db;
+use db::{Db, Fields, List, Sorted, Text};
+use engine::{All, Engine};
+use key::{Key};
+use resp::{Decoder, Limits, Reply};
+
+// `K` is a key, `V` a value, `T` some milliseconds and `A` a moment soon to come or just gone.
+const COMMANDS: [&[u8]; 74] = [
+    b"set K V",
+    b"set K V px T",
+    b"set K V nx px T",
+    b"set K V xx get",
+    b"set K V keepttl",
+    b"set K V pxat A",
+    b"setnx K V",
+    b"psetex K T V",
+    b"getset K V",
+    b"getdel K",
+    b"getex K px T",
+    b"getex K persist",
+    b"append K V",
+    b"setrange K 2 V",
+    b"incr K",
+    b"decrby K 3",
+    b"mset K V K V",
+    b"msetnx K V K V",
+    b"msetnx K V K V K V",
+    b"del K K",
+    b"pexpire K T",
+    b"pexpire K T",
+    b"pexpire K T gt",
+    b"pexpireat K A",
+    b"pexpireat K A",
+    b"persist K",
+    b"rename K K",
+    b"renamenx K K",
+    b"lpush K V V",
+    b"rpush K V V V V",
+    b"lpushx K V",
+    b"lpop K",
+    b"rpop K 2",
+    b"lset K 1 V",
+    b"ltrim K 1 -2",
+    b"lrem K 1 V",
+    b"lrem K -1 V",
+    b"linsert K before V V",
+    b"lmove K K left right",
+    b"rpoplpush K K",
+    b"hset K V V V V",
+    b"hsetnx K V V",
+    b"hdel K V V",
+    b"hincrby K V 2",
+    b"sadd K V V V V",
+    b"sadd K V V",
+    b"srem K V",
+    b"smove K K V",
+    b"spop K",
+    b"spop K 2",
+    b"srandmember K 2",
+    b"sinterstore K K K",
+    b"sunionstore K K K",
+    b"sunionstore K K K",
+    b"sdiffstore K K K",
+    b"zadd K 1.5 V 2 V 0.1 V",
+    b"zadd K incr 0.1 V",
+    b"zadd K gt ch 3 V",
+    b"zincrby K 0.7 V",
+    b"zincrby K 1e300 V",
+    b"zrem K V",
+    b"zremrangebyscore K 1 2",
+    b"zpopmin K",
+    b"zpopmax K 2",
+    b"multi",
+    b"multi",
+    b"exec",
+    b"exec",
+    b"exec",
+    b"discard",
+    b"watch K K",
+    b"exists K K",
+    b"dbsize",
+    b"flushall",
+];
+
+const START: Int = 1_700_000_000_000;
+
+// A command, its blanks filled in, as a person would type it.
+fn typed(rng: &mut Xoshiro, now: Int) -> Buf<u8> with Alloc, Panic {
+    let line: Buf<u8> = Buf::new();
+    for &c in COMMANDS[rng.range(0, COMMANDS.len()).expect("one")] {
+        let (lo, hi) = match c {
+            b'K' => {
+                line.push(b"pqrst"[rng.range(0, 5).expect("a key")]);
+                continue
+            },
+            b'V' => (0, 7),
+            b'T' => (1, 20),
+            b'A' => (now - 3, now + 20),
+            c => {
+                line.push(c);
+                continue
+            },
+        };
+        put_int(&mut line, rng.range(lo, hi).expect("a number"))
+    };
+    line.push(b'\n');
+    line
+}
+
+// All that a store holds, a line for each key: what makes no difference, as the order of a set's
+// members, makes none here.
+fn told(db: &Db) -> Buf<u8> with Alloc, Panic {
+    let lines: Buf<Key> = Buf::new();
+    for i in 0..db.len() {
+        let (key, e) = db.entry_at(i).expect("an entry");
+        let line = Buf::from_slice(key.bytes());
+        append_fmt(&mut line, f" until {e.until} {e.value.kind()}");
+        let parts: Buf<Key> = Buf::new();
+        match &e.value {
+            Text(b) => parts.push(Key::new(b)),
+            List(l) => for x in l.iter() { parts.push(Key::new(x)) },
+            Fields(h) => for (k, v) in h.iter() {
+                let part = Buf::from_slice(k.bytes());
+                part.push(b'=');
+                part.extend_from_slice(v);
+                parts.push(Key::new(&part))
+            },
+            db::Members(s) => for k in s.iter() { parts.push(Key::new(k.bytes())) },
+            Sorted(z) => for p in z.range(0, z.len(), false) {
+                let part: Buf<u8> = Buf::new();
+                append_fmt(&mut part, f"{p.score}:");
+                part.extend_from_slice(p.member.bytes());
+                parts.push(Key::new(&part))
+            },
+        };
+        if e.value is Fields(_) | db::Members(_) { parts.sort() };
+        for p in &parts {
+            line.push(b' ');
+            line.extend_from_slice(p.bytes())
+        };
+        line.push(b'\n');
+        lines.push(Key::new(&line))
+    };
+    lines.sort();
+    let all: Buf<u8> = Buf::new();
+    for l in &lines { all.extend_from_slice(l.bytes()) };
+    all
+}
+
+// What the log in `dir` makes, read by a server that starts now.
+fn read(dir: &Dir, now: Int) -> Buf<u8> with Alloc portable, Fs, Panic portable {
+    let engine = Engine::new(2, 0, now);
+    let files = Files::open(dir.open_dir(b".").expect("the same directory"), 64).expect("files");
+    assert(files.load(&mut engine).expect("a log") is None, "its end is damaged");
+    told(&engine.db)
+}
+
+// Has the log written anew, all but an empty file that comes after.
+fn rewrite(dir: &Dir) with Alloc portable, Fs, Panic portable {
+    let files = Files::open(dir.open_dir(b".").expect("the same directory"), 64).expect("files");
+    let Ok(w) = files.extend() else { panic("no more files") };
+    w.close().expect("closed");
+    let r = files.start_rewrite();
+    r.run(dir, 3).expect("written anew");
+    files.finish_rewrite(&r).expect("in place")
+}
+
+// How what the log makes differs from what is there after all that was typed, `history`.
+fn difference(dir: &Dir, db: &Db, history: &[u8]) -> Option<Buf<u8>> with
+    Alloc portable,
+    Fs,
+    Panic portable,
+{
+    let (want, got) = (told(db), read(dir, db.now));
+    if want.as_slice() == got.as_slice() { return None };
+    let text: Buf<u8> = Buf::new();
+    append_fmt(&mut text, f"{history}there:\n{&want}read back:\n{&got}");
+    Some(text)
+}
+
+// Whether a client is told of just the keys whose time has not come.
+fn sees_the_living(engine: &mut Engine) -> Bool with Alloc, Panic {
+    let n = 0;
+    for i in 0..engine.db.len() {
+        if let Some((_, e)) = engine.db.entry_at(i) && engine.db.now < e.until { n += 1 }
+    };
+    let want = Reply::new();
+    want.int(n);
+    let (d, out) = (Decoder::holding(
+        Limits {},
+        Buf::from_slice(b"exists p q r s t\n"),
+    ), Reply::new());
+    let session = engine.enter();
+    engine.serve(&mut session, &mut d, &mut out);
+    engine.leave(&mut session);
+    out.bytes.as_slice() == want.bytes.as_slice()
+}
+
+/// Runs `steps` commands chosen by `seed`, and compares after each `every` of them, and once more
+/// after a rewrite: what was typed and the difference, where there is one.
+pub fn differs(dir: &Dir, seed: u64, steps: Int, every: Int) -> Option<Buf<u8>> with
+    Alloc {alloc: tail} portable,
+    Fs,
+    Panic portable,
+{
+    let rng = Xoshiro::seed(seed);
+    let engine = Engine::new(seed, 0, START);
+    engine.db.start_log();
+    let session = engine.enter();
+    let history: Buf<u8> = Buf::new();
+    dir.write_all(
+        b"appendonly.manifest",
+        b"append-only files, in order\nappendonly.1.aof\n",
+    ).expect("written");
+    let log: Buf<u8> = Buf::new();
+    for step in 1..=steps {
+        engine.db.now += rng.range(0, 4).expect("a time");
+        // Late, and one at a time.
+        if rng.range(0, 40) == Some(0) {
+            engine.db.reap(1);
+        };
+        let line = typed(&mut rng, engine.db.now);
+        append_fmt(&mut history, f"{engine.db.now - START} ");
+        history.extend_from_slice(&line);
+        let (d, out) = (Decoder::holding(Limits {}, line), Reply::new());
+        while !(engine.serve(&mut session, &mut d, &mut out) is All) {};
+        let text = engine.db.take_log(Buf::new());
+        if !text.is_empty() { put_piece(&mut log, &text) };
+        if step % every == 0 {
+            dir.write_all(b"appendonly.1.aof", &log).expect("written");
+            if let Some(d) = difference(dir, &engine.db, &history) { return Some(d) };
+            if !sees_the_living(&mut engine) {
+                history.extend_from_slice(b"there: a key whose time has come is seen\n");
+                return Some(history)
+            };
+            // That took out those it met.
+            let text = engine.db.take_log(Buf::new());
+            if !text.is_empty() { put_piece(&mut log, &text) }
+        }
+    };
+    dir.write_all(b"appendonly.1.aof", &log).expect("written");
+    rewrite(dir);
+    difference(dir, &engine.db, &history)
+}
+
+fn main() with Alloc, Env, Loopback, Panic, Stdout {
+    let runs: u64 = if args().is_empty() { 3 } else { 2000 };
+    for seed in 0..runs {
+        let found = with MemFs(slots()) { differs(&root().expect("a root"), seed, 50, 50) };
+        if let Some(d) = found {
+            println(f"seed {seed}\n{&d}");
+            return
+        }
+    };
+    println(f"{runs * 50} commands, and what the log makes of them is what they made")
+}
+
+//> 150 commands, and what the log makes of them is what they made
+//> outcome: value ()
+//> trace:

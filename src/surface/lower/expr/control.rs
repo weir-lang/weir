@@ -523,7 +523,6 @@ impl BodyLowerer<'_> {
                     ITy::Named(n, _, _) if n == "Result" => {
                         "on a `Result`, write `r.ok() ?? d`, or `r.unwrap_or(d)`"
                     }
-                    _ if buf_get(&scrut) => BUF_GET,
                     ITy::Bool if !grouped && matches!(lhs.kind, ast::ExprKind::Binary(..)) => {
                         "`??` binds looser than a comparison and `&&`, so parenthesise the default, `a == (b ?? d)`"
                     }
@@ -1758,7 +1757,7 @@ impl BodyLowerer<'_> {
             return self.error_node(span);
         }
         self.next_b += 1;
-        let out = format!("__w{}", self.next_b);
+        let out = format!("__out{}", self.next_b);
         self.made.push(Made::Temp {
             name: out.clone(),
             of: span,
@@ -2294,14 +2293,4 @@ fn label_name(span: Span) -> Span {
         lo: span.lo + 1,
         ..span
     }
-}
-
-/// What answers an `Option` where `b.get(i)` of a `Buf` answers the element.
-pub(super) const BUF_GET: &str = "`Buf::get` answers the element itself, at an index the facts \
-                                  prove in range; `b[..].get(i)` answers an `Option<&T>`";
-
-/// Whether `e` is a `Buf`'s `get`, in either form.
-pub(super) fn buf_get(e: &Expr) -> bool {
-    matches!(&e.kind, ExprKind::Call { callee, .. }
-        if matches!(callee.as_str(), "Buf__std__buf__get" | "Buf__std__buf__get_checked"))
 }

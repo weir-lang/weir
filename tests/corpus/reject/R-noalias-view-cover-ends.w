@@ -2,7 +2,7 @@
 // `look`'s view computes what slots 0 and 1 hold in place (`Na::covers`); the cover ends with that call (`Na::unfoot`), so the pop and push after it, which no live footprint watches, leave no stale share. Unchecked, `f()` writes `x` of the new record in slot 1 through `wr`'s `q`, and `g` reads it through `s`: `noalias` on `s`. A cover kept past its last view would still hold the popped record there.
 //~ ERROR R-Loan @27
 //~ UNCHECKED violation noalias
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::get_mut_checked as buf_mut, Buf::slice_mut_checked as buf_slice_mut};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::index_mut_checked as buf_mut, Buf::slice_mut_checked as buf_slice_mut};
 use std::slice::{index_ref_checked as elem_ref};
 struct P: forget copy { x: Int, y: Int }
 fn wr(q: &mut P) -> Unit { q.x = 2 }

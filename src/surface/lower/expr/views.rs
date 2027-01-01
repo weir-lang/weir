@@ -52,12 +52,14 @@ pub(super) fn read_again(e: &ast::Expr) -> bool {
 /// `Panic`: a method of `std::buf`'s `Buf`, or a function of `std::slice`.
 fn view_fn(op: ViewOp, slice: bool, mutable: bool, checked: bool) -> &'static str {
     let [plain, checked_form] = match (op, slice, mutable) {
-        (ViewOp::Borrow, false, false) => {
-            ["Buf__std__buf__get_ref", "Buf__std__buf__get_ref_checked"]
-        }
-        (ViewOp::Borrow, false, true) => {
-            ["Buf__std__buf__get_mut", "Buf__std__buf__get_mut_checked"]
-        }
+        (ViewOp::Borrow, false, false) => [
+            "Buf__std__buf__index_ref",
+            "Buf__std__buf__index_ref_checked",
+        ],
+        (ViewOp::Borrow, false, true) => [
+            "Buf__std__buf__index_mut",
+            "Buf__std__buf__index_mut_checked",
+        ],
         (ViewOp::Borrow, true, false) => ["index_ref__std__slice", "index_ref_checked__std__slice"],
         (ViewOp::Borrow, true, true) => ["index_mut__std__slice", "index_mut_checked__std__slice"],
         (ViewOp::Range, false, false) => ["Buf__std__buf__slice", "Buf__std__buf__slice_checked"],
@@ -67,7 +69,7 @@ fn view_fn(op: ViewOp, slice: bool, mutable: bool, checked: bool) -> &'static st
         ],
         (ViewOp::Range, true, false) => ["range__std__slice", "range_checked__std__slice"],
         (ViewOp::Range, true, true) => ["range_mut__std__slice", "range_mut_checked__std__slice"],
-        (ViewOp::Get, false, _) => ["Buf__std__buf__get", "Buf__std__buf__get_checked"],
+        (ViewOp::Get, false, _) => ["Buf__std__buf__index", "Buf__std__buf__index_checked"],
         (ViewOp::Get, true, _) => ["index__std__slice", "index_checked__std__slice"],
         (ViewOp::Replace, false, _) => [
             "Buf__std__buf__replace_at",
@@ -461,7 +463,9 @@ impl BodyLowerer<'_> {
     }
 
     /// `v[i] = x` on a `Buf<T>`: `x` is bound first, in each form. For a `copy` `T` it is
-    /// `*(&mut v[i]) = x`: an element borrow, no drop. Otherwise the element it replaces is bound
+    /// `*(&mut v[i]) = x`: an element borrow, no drop. So is an `op=` of one, or a write to a slice's,
+    /// under `Panic`: nothing is lost where the index is out of bounds, so the `panic` may unwind,
+    /// where `replace_at_checked`'s may not. Otherwise the element it replaces is bound
     /// to a fresh local in a block, so the implicit drops destroy it (surface.md §9). An `op=`
     /// binds the index next and reads the old element, so `v` is borrowed one at a time.
     #[allow(clippy::too_many_arguments)]
@@ -477,7 +481,12 @@ impl BodyLowerer<'_> {
     ) -> (Expr, ITy) {
         let copy = matches!(view.shape, Shape::Buf { copy_elem: true });
         let bin = compound_op(op);
-        if bin.is_none() && copy || bin.is_some() && !is_place(base) {
+        let place = is_place(base);
+        let under_panic = place
+            && (bin.is_some() || !copy)
+            && self.caps.has(RootEffect::Panic)
+            && (self.elem_hint(base)).is_some_and(|t| self.ity_is_copy(&t));
+        if bin.is_none() && copy || bin.is_some() && !place || under_panic {
             // `v[i] = x` is `*(&mut v[i]) = x`. The value is bound first, then the element borrow
             // (bound to a local, so the store is through a place), so `v` is not borrowed while `x`
             // is evaluated. So is `v[i] op= x` where `v` holds an index or a call, run once; an
@@ -495,10 +504,14 @@ impl BodyLowerer<'_> {
             let mut stmts = vec![bind(bv.clone(), value.clone())];
             let (mut base, mut idx) = (base.clone(), idx.clone());
             if bin.is_some() && !path(&idx) {
-                let (ba, bi) = (format!("__ba{k}"), format!("__bi{k}"));
-                stmts.push(bind(ba.clone(), Self::byte_view(&base, view, true)));
+                let bi = format!("__bi{k}");
+                if !place {
+                    let ba = format!("__ba{k}");
+                    stmts.push(bind(ba.clone(), Self::byte_view(&base, view, true)));
+                    base = Self::name_ast(&ba, span);
+                }
                 stmts.push(bind(bi.clone(), idx));
-                (base, idx) = (Self::name_ast(&ba, span), Self::name_ast(&bi, span));
+                idx = Self::name_ast(&bi, span);
             }
             let elem = ast::Expr {
                 kind: ast::ExprKind::Index {

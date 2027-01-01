@@ -1,0 +1,464 @@
+//! The index, `.git/index`: every file the next commit will hold, with what the file system said of
+//! it when it was last known to be unchanged (git's Documentation/gitformat-index).
+use delta::{far};
+use error::{Error, Files, at, if_there};
+use lock::{release, replace, take};
+use object::{Id, MODE_FILE, MODE_LINK, MODE_RUNS};
+use std::buf::{Buf};
+use std::calendar::{Timestamp};
+use std::cmp::{DeriveEq, Eq, Order, min};
+use std::fs::{Dir, Metadata};
+use std::hash::{sha1};
+use std::hex::{decode};
+use std::memfs::{MemFs, root};
+use std::test::{assert, assert_eq, assert_ok, assert_some};
+use std::wire::{Cursor, put_u16_be, put_u32_be};
+
+/// What the file system says of a file, by which a change is seen without a look inside. The numbers
+/// are cut to 32 bits, as git keeps them.
+pub struct Stat: copy {
+    ctime: (u32, u32),
+    mtime: (u32, u32),
+    dev: u32,
+    ino: u32,
+    uid: u32,
+    gid: u32,
+    size: u32,
+}
+
+impl Eq for Stat = DeriveEq;
+
+impl Stat {
+    pub const NONE: Stat = Stat {
+        ctime: (0, 0),
+        mtime: (0, 0),
+        dev: 0,
+        ino: 0,
+        uid: 0,
+        gid: 0,
+        size: 0,
+    };
+
+    pub fn of(m: Metadata) -> Stat {
+        Stat {
+            ctime: moment(m.changed().unwrap_or(Timestamp::UNIX_EPOCH)),
+            mtime: moment(m.modified().unwrap_or(Timestamp::UNIX_EPOCH)),
+            dev: m.dev().wrap::<u32>(),
+            ino: m.ino().wrap::<u32>(),
+            uid: m.uid(),
+            gid: m.gid(),
+            size: m.len().wrap::<u32>(),
+        }
+    }
+
+    // Whether a file that was `self` and is `now` can have changed. The device is not asked: some
+    // number theirs anew at each boot.
+    fn is_same(self, now: Stat) -> Bool {
+        Stat { dev: 0, ..self } == Stat { dev: 0, ..now }
+    }
+}
+
+fn moment(t: Timestamp) -> (u32, u32) {
+    (t.as_secs().wrap::<u32>(), t.subsec_nanos())
+}
+
+/// The mode git gives a file that is `m`: `None` for what it does not track, a directory or a device.
+pub fn mode_of(m: Metadata) -> Option<u32> {
+    if m.is_symlink() { return Some(MODE_LINK) };
+    if !m.is_file() { return None };
+    Some(if m.mode() & 0o100 != 0 { MODE_RUNS } else { MODE_FILE })
+}
+
+/// Whether a file of the path `path` may be made in a work tree. A tree or an index made to harm
+/// could name one in `.git`, or above.
+pub fn is_harmless(path: &[u8]) -> Bool {
+    !path.split(b'/').any(|part| part is b"" | b"." | b".." || part.eq_ignore_ascii_case(b".git"))
+}
+
+/// A file of the index.
+pub struct IndexEntry {
+    pub path: Buf<u8>,
+    pub mode: u32,
+    pub id: Id,
+    pub stat: Stat,
+    /// 0, or the side of a merge that did not end: 1 the base, 2 ours, 3 theirs.
+    pub stage: u16,
+    // The flags of git's that this program only hands on.
+    flags: u16,
+    more: u16,
+    // Looked at by this run: its bytes are those of `id` whatever the times say.
+    fresh: Bool,
+}
+
+const VALID: u16 = 0x8000;
+const EXTENDED: u16 = 0x4000;
+const STAGE: u16 = 0x3000;
+// Of `more`: not in the work tree of a sparse checkout; to be added, but not yet (`git add -N`).
+const SKIP: u16 = 0x4000;
+const INTENT: u16 = 0x2000;
+
+impl IndexEntry {
+    pub fn new(path: Buf<u8>, mode: u32, id: Id, stat: Stat) -> IndexEntry {
+        IndexEntry { path, mode, id, stat, stage: 0, flags: 0, more: 0, fresh: stat != Stat::NONE }
+    }
+
+    /// Whether the file is left out of a sparse checkout.
+    pub fn is_skipped(&self) -> Bool {
+        self.more & SKIP != 0
+    }
+
+    /// Whether the user said the file's changes are of no interest (`git update-index
+    /// --assume-unchanged`), or it is left out.
+    pub fn is_out_of_sight(&self) -> Bool {
+        self.is_skipped() || self.flags & VALID != 0
+    }
+
+    /// Whether the file is to be added, but none of its bytes were yet.
+    pub fn is_intent(&self) -> Bool {
+        self.more & INTENT != 0
+    }
+
+    /// The mode of the entry's file, `now` in the file system. Where `runs` is `false` the file
+    /// system does not say what may run (`core.fileMode`), and the entry does.
+    pub fn mode_now(&self, now: Metadata, runs: Bool) -> Option<u32> {
+        let mode = mode_of(now)?;
+        Some(
+            if !runs && mode is MODE_FILE | MODE_RUNS && self.mode is MODE_FILE | MODE_RUNS {
+                self.mode
+            } else {
+                mode
+            },
+        )
+    }
+}
+
+/// The index of a repository.
+pub struct Index {
+    entries: Buf<IndexEntry>,
+    // When the file was written, `(0, 0)` for one that was not there, and its checksum.
+    written: (u32, u32),
+    sum: Id,
+}
+
+impl Index {
+    pub fn new() -> Index with Alloc {
+        Index { entries: Buf::new(), written: (0, 0), sum: Id::ZERO }
+    }
+
+    /// Reads the index of the repository `git`: empty where it has none.
+    pub fn read(git: &Dir) -> Result<Index, Error> with Files {
+        let Some(file) = if_there(b"index", git.open(b"index"))? else { return Ok(Index::new()) };
+        let written = Stat::of(at(b"index", file.metadata())?).mtime;
+        let b: Buf<u8> = Buf::new();
+        at(b"index", file.read_to_end(&mut b))?;
+        match parse(&b) {
+            Ok(entries) => {
+                let end = b.get_range(b.len() -| 20, b.len()) ?? &[];
+                let sum = Id::from_bytes(end) ?? Id::ZERO;
+                Ok(Index { entries, written, sum })
+            },
+            Err(why) => Err(Damaged(Buf::from_slice(b"index"), why)),
+        }
+    }
+
+    /// Replaces the index of the repository `git`, whose lock was taken before the index was read,
+    /// and ends the lock.
+    pub fn write(&self, git: &Dir) -> Result<Unit, Error> with Files {
+        replace(git, b"index", &self.text())
+    }
+
+    /// Replaces the index of the repository `git` where it is still the one that was read, and none
+    /// has its lock. It is no harm if that cannot be: `self` says nothing new, but spares the next
+    /// reader some work.
+    pub fn write_if_same(&self, git: &Dir) with Files {
+        if take(git, b"index").is_err() { return };
+        match Index::read(git) {
+            Ok(now) if (now.written, now.sum) == (self.written, self.sum) => {
+                let _ = self.write(git);
+            },
+            _ => release(git, b"index"),
+        }
+    }
+
+    // The file's bytes, in version 2, or 3 where an entry has flags of that one's.
+    fn text(&self) -> Buf<u8> with Alloc {
+        let b: Buf<u8> = Buf::new();
+        b.extend_from_slice(b"DIRC");
+        put_u32_be(&mut b, if self.entries.iter().any(|e| e.more != 0) { 3 } else { 2 });
+        put_u32_be(&mut b, self.entries.len().wrap::<u32>());
+        for e in &self.entries {
+            let start = b.len();
+            let s = e.stat;
+            // Written in the moment the file was, the entry may be older than its last change; once
+            // the index is written anew that no longer shows. No size makes the next reader look.
+            if self.is_racy(e) { s.size = 0 };
+            for x in [
+                s.ctime.0,
+                s.ctime.1,
+                s.mtime.0,
+                s.mtime.1,
+                s.dev,
+                s.ino,
+                e.mode,
+                s.uid,
+                s.gid,
+                s.size,
+            ] { put_u32_be(&mut b, x) };
+            e.id.put(&mut b);
+            let extended = if e.more != 0 { EXTENDED } else { 0 };
+            put_u16_be(
+                &mut b,
+                e.flags | extended | e.stage << 12 | min(e.path.len(), 0xfff).wrap::<u16>(),
+            );
+            if e.more != 0 { put_u16_be(&mut b, e.more) };
+            b.extend_from_slice(&e.path);
+            // One to eight zeros, up to a multiple of eight.
+            let len = b.len() -% start;
+            b.resize(start +% ((len +% 8) & !7), 0)
+        };
+        let sum = sha1(&b);
+        b.extend_from_slice(&sum);
+        b
+    }
+
+    /// The files, by the order of their paths' bytes.
+    pub fn entries(&self) -> &[IndexEntry] {
+        &self.entries
+    }
+
+    // Whether the file may have changed after it was looked at, in the moment the index was written.
+    fn is_racy(&self, e: &IndexEntry) -> Bool {
+        self.written != (0, 0)
+            && !e.fresh
+            && !(e.stat.mtime < self.written)
+            && e.stat.mtime != (0, 0)
+    }
+
+    /// Whether the file system's `now` shows the file of `e` to be as it was: `false` where only its
+    /// bytes can tell.
+    pub fn is_unchanged(&self, e: &IndexEntry, now: Metadata) -> Bool {
+        e.stat.is_same(Stat::of(now)) && mode_of(now) == Some(e.mode) && !self.is_racy(e)
+    }
+
+    // Where the file `path` is, or where it would go.
+    fn place(
+        &self,
+        path: &[u8],
+    ) -> Result<usize, usize> ensures Ok(i) => i < self.entries.len, Err(i) => i <= self.entries.len {
+        self.entries.binary_search_by(|e| (&e.path[..]).cmp(&path))
+    }
+
+    pub fn get(&self, path: &[u8]) -> Option<&IndexEntry> {
+        let i = self.place(path).ok()?;
+        self.entries.get(i)
+    }
+
+    /// Whether a file of the index is beneath the directory `path`.
+    pub fn has_dir(&self, path: &[u8]) -> Bool {
+        let all = self.entries.as_slice();
+        let i = all.partition_point(|e| order_dir(&e.path, path) is Less);
+        all.get(i).is_some_and(|e| order_dir(&e.path, path) is Equal)
+    }
+
+    /// The files beneath the directory `path`.
+    pub fn beneath(&self, path: &[u8]) -> &{self} [IndexEntry] {
+        let all = self.entries.as_slice();
+        let from = all.partition_point(|e| order_dir(&e.path, path) is Less);
+        let rest = all.get_range(from, all.len()) ?? &[];
+        let len = rest.iter().take_while(|e| order_dir(&e.path, path) is Equal).count();
+        rest.get_range(0, len) ?? &[]
+    }
+
+    /// Puts the file `e` in the index, in place of what had its path, and of what cannot be beside
+    /// it: a file where `e` has a directory, or files beneath `e`.
+    pub fn set(&mut self, e: IndexEntry) with Alloc {
+        self.remove_dir(&e.path);
+        for i in 0..e.path.len() { if e.path[i] == b'/' { self.remove(&e.path[..i]) } };
+        self.remove(&e.path);
+        let i = match self.place(&e.path) {
+            Ok(i) => i,
+            Err(i) => i,
+        };
+        if i <= self.entries.len() { self.entries.insert(i, e) }
+    }
+
+    /// Takes the file `path` out, each stage of it.
+    pub fn remove(&mut self, path: &[u8]) with Alloc {
+        while let Ok(i) = self.place(path) {
+            self.entries.remove(i);
+        }
+    }
+
+    /// Takes every file beneath the directory `path` out.
+    pub fn remove_dir(&mut self, path: &[u8]) with Alloc {
+        if self.has_dir(path) { self.entries.retain(|e| !(order_dir(&e.path, path) is Equal)) }
+    }
+
+    /// Gives the file `path` the file system's `now`: its bytes were found to be the index's.
+    pub fn refresh(&mut self, path: &[u8], now: Stat) {
+        if let Ok(i) = self.place(path) {
+            self.entries[i].stat = now;
+            self.entries[i].fresh = true
+        }
+    }
+}
+
+// How `path` stands to the paths beneath the directory `dir`, `Equal` for one of them.
+fn order_dir(path: &[u8], dir: &[u8]) -> Order {
+    let n = path.common_prefix_len(dir);
+    if n < dir.len() { return path.cmp(&dir) };
+    match path.get(n).copied() {
+        Some(b'/') => Equal,
+        Some(c) if b'/' < c => Greater,
+        _ => Less,
+    }
+}
+
+fn parse(b: &[u8]) -> Result<Buf<IndexEntry>, Str> with Alloc {
+    if b.len() < 32 { return Err(CUT) };
+    let (body, sum) = b.split_at(b.len() - 20);
+    // Zeros where git was told to save the time (`index.skipHash`).
+    if Id::from_bytes(sum) != Some(Id::ZERO) && Id::from_bytes(sum) != Id::from_bytes(&sha1(body)) {
+        return Err("its checksum differs")
+    };
+    let c = Cursor::new(body);
+    if c.take(4) != Some(b"DIRC") { return Err("not an index") };
+    let version = c.get_u32_be() ?? 0;
+    if !(version in 2..=4) { return Err("an index of a version this program has not") };
+    let count = c.get_u32_be() ?? 0;
+    let entries: Buf<IndexEntry> = Buf::new();
+    let last: Buf<u8> = Buf::new();
+    for _ in 0..count { entries.push(read_entry(&mut c, version, &mut last) ?? return Err(CUT)) };
+    // What follows can be done without where its name starts with a capital.
+    while let Some(name) = c.take(4) {
+        if !(name.first().copied() is Some(b'A'..=b'Z')) {
+            return Err("an index in parts, which this program has not")
+        };
+        let len = c.get_u32_be() ?? return Err(CUT);
+        c.take(usize::try_from(len) ?? return Err(CUT)) ?? return Err(CUT);
+    };
+    if !entries.is_sorted_by(|a, b| (&a.path[..], a.stage) <= (&b.path[..], b.stage)) {
+        return Err("its files are not in order")
+    };
+    if entries.iter().any(|e| !is_harmless(&e.path)) {
+        return Err("it has a file no work tree may have")
+    };
+    Ok(entries)
+}
+
+const CUT: Str = "cut short";
+
+// `last` is the path of the entry before, which version 4 writes only the end of the next one after.
+fn read_entry(c: &mut Cursor, version: u32, last: &mut Buf<u8>) -> Option<IndexEntry> with Alloc {
+    let start = c.position();
+    let pair = || -> Option<(u32, u32)> { Some((c.get_u32_be()?, c.get_u32_be()?)) };
+    let (ctime, mtime) = (pair()?, pair()?);
+    let (dev, ino) = pair()?;
+    let mode = c.get_u32_be()?;
+    let (uid, gid) = pair()?;
+    let size = c.get_u32_be()?;
+    let id = Id::from_bytes(c.take(20)?)?;
+    let flags = c.get_u16_be()?;
+    let more = if flags & EXTENDED != 0 { c.get_u16_be()? } else { 0 };
+    if version == 4 {
+        let drop = far(c)?;
+        last.truncate(last.len().checked_sub(drop)?)
+    } else {
+        last.clear()
+    };
+    let end = c.rest().find_byte(0)?;
+    last.extend_from_slice(c.take(end)?);
+    if version == 4 { c.take(1)? } else { c.take(8 -% (c.position() -% start) % 8)? };
+    Some(IndexEntry {
+        path: last.clone(),
+        mode,
+        id,
+        stat: Stat { ctime, mtime, dev, ino, uid, gid, size },
+        stage: (flags & STAGE) >> 12,
+        flags: flags & VALID,
+        more,
+        fresh: false,
+    })
+}
+
+fn entry(path: &[u8]) -> IndexEntry with Alloc {
+    IndexEntry::new(Buf::from_slice(path), MODE_FILE, Id::ZERO, Stat { size: 5, ..Stat::NONE })
+}
+
+fn paths(index: &Index) -> Buf<u8> with Alloc {
+    let all: Buf<u8> = Buf::new();
+    for e in index.entries() {
+        all.extend_from_slice(&e.path);
+        all.push(b' ')
+    };
+    all
+}
+
+#[test]
+fn a_file_and_a_directory_exclude_each_other() with Alloc, Panic {
+    let index = Index::new();
+    for path in &[b"a/b", b"a.c", b"a/c/d", b"a0", b"a/b"] { index.set(entry(*path)) };
+    assert_eq(&paths(&index)[..], b"a.c a/b a/c/d a0 ");
+    assert(index.has_dir(b"a") && index.has_dir(b"a/c") && !index.has_dir(b"a0"), "directories");
+    index.set(entry(b"a/b/x"));
+    assert_eq(&paths(&index)[..], b"a.c a/b/x a/c/d a0 ");
+    index.set(entry(b"a"));
+    assert_eq(&paths(&index)[..], b"a a.c a0 ");
+    index.remove(b"a.c");
+    assert(index.get(b"a.c").is_none() && index.get(b"a0").is_some(), "one is gone")
+}
+
+#[test]
+fn an_index_written_is_read() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    assert_eq(assert_ok(Index::read(&dir)).entries().len(), 0);
+    let index = Index::new();
+    // Paths of each length modulo eight, for the zeros after them.
+    for n in 1..=9usize { index.set(entry(&b"abcdefghi"[..n])) };
+    assert_ok(take(&dir, b"index"));
+    assert_ok(index.write(&dir));
+    let back = assert_ok(Index::read(&dir));
+    assert_eq(paths(&back), paths(&index));
+    let e = assert_some(back.get(b"abc"));
+    assert_eq((e.mode, e.stat.size, e.stage), (MODE_FILE, 5, 0));
+    assert(dir.open(b"index.lock").is_err(), "the lock is gone");
+    // Another git added a file after `back` was read.
+    index.set(entry(b"new"));
+    assert_ok(take(&dir, b"index"));
+    back.write_if_same(&dir);
+    assert_ok(index.write(&dir));
+    back.write_if_same(&dir);
+    assert_eq(assert_ok(Index::read(&dir)).entries().len(), 10)
+}
+
+#[test]
+fn a_path_into_the_repository_is_harmful() with Panic {
+    for path in &[b"a", b"a/b", b".gitignore", b"a/.github/x"] {
+        assert(is_harmless(*path), "a file")
+    };
+    for path in &[b".git", b"a/.GIT/config", b"../a", b"a/../b", b"/a", b"a//b", b"."] {
+        assert(!is_harmless(*path), "no file of a work tree")
+    }
+}
+
+// Two files and a tree extension, as git 2.56 wrote them in versions 2 and 4.
+#[test]
+fn reads_what_git_writes() with Alloc, Panic {
+    for text in &[GIT_2, GIT_4] {
+        let b: Buf<u8> = Buf::new();
+        decode(text.as_bytes(), &mut b).expect("digits");
+        let entries = assert_ok(parse(&b));
+        assert_eq(entries.len(), 2);
+        assert_eq(&entries[0].path[..], b"dir/one");
+        assert_eq(&entries[1].path[..], b"dir/two");
+        assert_eq((entries[0].mode, entries[1].mode), (MODE_FILE, MODE_RUNS));
+        assert_eq(Some(entries[1].id), Id::parse(b"f719efd430d52bcfc8566a43b2eb655688d38871"));
+        for n in (0..b.len()).iter().step_by(9) { assert(parse(&b[..n]).is_err(), "cut short") };
+        b[50] ^= 1;
+        assert(parse(&b) is Err("its checksum differs"), "damaged")
+    }
+}
+
+const GIT_2: Str = "4449524300000002000000026b35ebe635f448555e0d5da51dcd65000000002457ef9f5a000081a4000003e8000003e8000000045626abf0f72e58d7a153368ba57db4c673c0e17100076469722f6f6e650000006b35ebe635fcb7b85e0d5da51dcd65000000002457ef9f5b000081ed000003e8000003e800000004f719efd430d52bcfc8566a43b2eb655688d3887100076469722f74776f000000c5280c110a78f519ddd0049a907647e0ad1551f5";
+const GIT_4: Str = "4449524300000004000000026b35ebe635f448555e0d5da51dcd65000000002457ef9f5a000081a4000003e8000003e8000000045626abf0f72e58d7a153368ba57db4c673c0e1710007006469722f6f6e65006b35ebe635fcb7b85e0d5da51dcd65000000002457ef9f5b000081ed000003e8000003e800000004f719efd430d52bcfc8566a43b2eb655688d3887100070374776f005430a3b5055c3b5351eb1bdedcfdab841bb12055";

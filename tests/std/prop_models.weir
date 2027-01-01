@@ -1,0 +1,356 @@
+// Properties of things with a state (`std::prop`): each is driven by a loop of operations drawn one
+// at a time, beside a plain model that says what it must answer: a map, a cache with owned entries,
+// an LRU, an allocator, the states of an order. Each has a mistake behind `wrong`, and a test that a
+// `check` finds it and how small it makes the case.
+use std::buf::{Buf};
+use std::debug::{Debug, DeriveDebug};
+use std::prop::{Arbitrary, Case, DeriveArbitrary, Failure, any, any_in, check, find, kept};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_some, expect_panic};
+
+// ---- a map against a model ----
+
+enum Slot: copy {
+    Empty,
+    Gone,
+    Full(usize, u8),
+}
+
+struct Map {
+    slots: Buf<Slot>,
+}
+
+impl Map {
+    fn new() -> Map with Alloc {
+        let slots: Buf<Slot> = Buf::new();
+        slots.resize(16, Slot::Empty);
+        Map { slots }
+    }
+    // Where `k` is, or the first place free for it.
+    fn find(&self, k: usize) -> Result<usize, Option<usize>> with Panic {
+        let free: Option<usize> = None;
+        for i in 0..16usize {
+            let at = (k / 2 + i) % 16;
+            match self.slots[at] {
+                Slot::Empty => return Err(Some(free ?? at)),
+                Slot::Gone => if free is None { free = Some(at) },
+                Slot::Full(had, _) => if had == k { return Ok(at) },
+            }
+        };
+        Err(free)
+    }
+    fn get(&self, k: usize) -> Option<u8> with Panic {
+        match self.slots[self.find(k).ok()?] {
+            Slot::Full(_, v) => Some(v),
+            _ => None,
+        }
+    }
+    fn insert(&mut self, k: usize, v: u8) with Panic {
+        match self.find(k) {
+            Ok(at) | Err(Some(at)) => self.slots[at] = Slot::Full(k, v),
+            Err(None) => Panic.panic("full"),
+        }
+    }
+    fn remove(&mut self, k: usize, wrong: Bool) with Panic {
+        if let Ok(at) = self.find(k) {
+            self.slots[at] = if wrong { Slot::Empty } else { Slot::Gone }
+        }
+    }
+}
+
+fn map_is_its_model(wrong: Bool) with Alloc, Case, Panic {
+    let map = Map::new();
+    let model: Buf<Option<u8>> = Buf::new();
+    model.resize(8, None);
+    while more() {
+        let k = any_in(0..4);
+        match any_in(0..3) {
+            0 => {
+                let v: u8 = any();
+                map.insert(k, v);
+                model[k] = Some(v)
+            },
+            1 => {
+                map.remove(k, wrong);
+                model[k] = None
+            },
+            _ => assert_eq(map.get(k), model[k]),
+        }
+    }
+}
+
+#[test]
+fn a_map_is_its_model() with Alloc, Panic {
+    check(|| map_is_its_model(false))
+}
+
+// A slot emptied in the middle of a chain hides what stands after it.
+#[test]
+fn a_hole_hides_a_key() with Alloc, Panic {
+    // The simplest there is, the 6,513th by cost: `find(10_000, …)` finds it natively.
+    let case = "1.1.0.0.1.0.0.0.1.1.1.1.0.2";
+    assert_eq(expect_panic(|| kept(case, || map_is_its_model(true))), "assert_eq failed")
+}
+
+// ---- a cache with owned entries ----
+
+struct Cache {
+    entries: Buf<(String, String)>,
+    held: usize,
+    room: usize,
+}
+
+impl Cache {
+    fn get(&self, k: &String) -> Option<&String> {
+        for e in &self.entries { if e.0 == *k { return Some(&e.1) } };
+        None
+    }
+    fn put(&mut self, k: String, v: String, wrong: Bool) with Alloc, Panic {
+        let size = k.byte_len() + v.byte_len();
+        if size > self.room { return };
+        let i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].0 == k {
+                let (k, old) = self.entries.remove(i);
+                self.held -= if wrong { old.byte_len() } else { k.byte_len() + old.byte_len() };
+                break
+            };
+            i += 1
+        };
+        while self.held + size > self.room && self.entries.len() > 0 {
+            let (k, v) = self.entries.remove(0);
+            self.held -= k.byte_len() + v.byte_len()
+        };
+        self.held += size;
+        self.entries.push((k, v))
+    }
+}
+
+fn cache_is_honest(wrong: Bool) with Alloc, Case, Panic {
+    let c = Cache { entries: Buf::new(), held: 0, room: any_in(0..20) };
+    while more() {
+        let k: String = any();
+        let v: String = any();
+        let fits = k.byte_len() + v.byte_len() <= c.room;
+        c.put(k.clone(), v.clone(), wrong);
+        if fits {
+            assert(
+                if let Some(x) = c.get(&k) { *x == v } else { false },
+                "the last one put is held",
+            )
+        };
+        let held = 0;
+        for e in &c.entries { held += e.0.byte_len() + e.1.byte_len() };
+        assert_eq(c.held, held)
+    }
+}
+
+#[test]
+fn a_cache_is_honest() with Alloc, Panic {
+    check(|| cache_is_honest(false))
+}
+
+#[test]
+fn what_is_replaced_is_counted_still() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || cache_is_honest(true)));
+    assert_eq(kept.as_bytes(), b"1.1.1.0.0.0.1.1")
+}
+
+// ---- an LRU ----
+
+struct Lru {
+    cap: usize,
+    held: Buf<(Int, u8, Int)>,
+    tick: Int,
+}
+
+impl Lru {
+    fn get(&mut self, k: Int, wrong: Bool) -> Option<u8> with Panic {
+        self.tick += 1;
+        for e in &mut self.held {
+            if e.0 == k {
+                if !wrong { e.2 = self.tick };
+                return Some(e.1)
+            }
+        };
+        None
+    }
+    fn put(&mut self, k: Int, v: u8) with Alloc, Panic {
+        self.tick += 1;
+        for e in &mut self.held {
+            if e.0 == k {
+                *e = (k, v, self.tick);
+                return
+            }
+        };
+        if self.held.len() == self.cap {
+            let old = 0;
+            for i in 0..self.held.len() { if self.held[i].2 < self.held[old].2 { old = i } };
+            let _ = self.held.swap_remove(old);
+        };
+        self.held.push((k, v, self.tick))
+    }
+}
+
+fn lru_is_its_model(wrong: Bool) with Alloc, Case, Panic {
+    let cap = any_in(1..=3);
+    let lru = Lru { cap, held: Buf::new(), tick: 0 };
+    // The least lately used first.
+    let model: Buf<(Int, u8)> = Buf::new();
+    while more() {
+        let k = any_in(0..4);
+        let at = model.iter().position(|e| e.0 == k);
+        if any_in(0..2) == 0 {
+            let v: u8 = any();
+            lru.put(k, v);
+            if let Some(i) = at {
+                let _ = model.remove(i);
+            } else if model.len() == cap {
+                let _ = model.remove(0);
+            };
+            model.push((k, v))
+        } else {
+            let want = at.map(|i| model.remove(i));
+            assert_eq(lru.get(k, wrong), want.map(|e| e.1));
+            if let Some(e) = want { model.push(e) }
+        }
+    }
+}
+
+#[test]
+fn an_lru_is_its_model() with Alloc, Panic {
+    check(|| lru_is_its_model(false))
+}
+
+#[test]
+fn what_is_read_is_not_the_oldest() with Alloc, Panic {
+    let case = "1.1.0.0.0.1.2.0.0.1.0.1.1.1.0.0.1.0.1";
+    assert_eq(expect_panic(|| kept(case, || lru_is_its_model(true))), "assert_eq failed")
+}
+
+// ---- an allocator ----
+
+struct Heap {
+    free: Buf<(Int, Int)>,
+}
+
+impl Heap {
+    fn alloc(&mut self, n: Int) -> Option<Int> with Panic {
+        for i in 0..self.free.len() {
+            let (at, len) = self.free[i];
+            if len >= n {
+                if len == n {
+                    let _ = self.free.remove(i);
+                } else {
+                    self.free[i] = (at + n, len - n)
+                };
+                return Some(at)
+            }
+        };
+        None
+    }
+    fn free(&mut self, at: Int, n: Int, wrong: Bool) with Alloc, Panic {
+        let i = 0;
+        while i < self.free.len() && self.free[i].0 < at { i += 1 };
+        self.free.insert(i, (at, n));
+        if i + 1 < self.free.len() && (wrong || at + n == self.free[i + 1].0) {
+            let (to, len) = self.free.remove(i + 1);
+            self.free[i] = (at, to + len - at)
+        };
+        if i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == at {
+            let (_, len) = self.free.remove(i);
+            self.free[i - 1].1 += len
+        }
+    }
+}
+
+fn blocks_are_apart(wrong: Bool) with Alloc, Case, Panic {
+    let heap = Heap { free: Buf::from_slice(&[(0, 64)]) };
+    let live: Buf<(Int, Int)> = Buf::new();
+    while more() {
+        if live.is_empty() || any_in(0..2) == 0 {
+            let n = any_in(1..17);
+            if let Some(at) = heap.alloc(n) {
+                for &(a, m) in &live {
+                    assert(at + n <= a || a + m <= at, "two live blocks overlap")
+                };
+                live.push((at, n))
+            }
+        } else {
+            let (at, n) = live.swap_remove(any_in(0..live.len()));
+            heap.free(at, n, wrong)
+        }
+    }
+}
+
+#[test]
+fn blocks_are_apart_while_they_live() with Alloc, Panic {
+    check(|| blocks_are_apart(false))
+}
+
+#[test]
+fn a_free_block_swallows_a_live_one() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || blocks_are_apart(true)));
+    assert_eq(kept.as_bytes(), b"1.0.1.0.0.1.1.0.1.0.1")
+}
+
+// ---- a state machine ----
+
+enum Event: copy {
+    Pay,
+    Ship,
+    Return,
+    Refund,
+    Cancel,
+}
+
+impl Debug for Event = DeriveDebug;
+impl Arbitrary for Event = DeriveArbitrary;
+
+enum State: copy {
+    Open,
+    Paid,
+    Shipped,
+    Returned,
+    Closed,
+}
+
+fn never_owes(events: Buf<Event>, wrong: Bool) with Alloc, Panic {
+    let (s, got) = (Open, 0);
+    for &e in &events {
+        let (next, change) = match (s, e) {
+            (Open, Pay) => (Paid, 1),
+            (Open, Cancel) => (Closed, 0),
+            (Paid, Ship) => (Shipped, 0),
+            (Paid, Cancel) => (Closed, -1),
+            (Shipped, Return) => (Returned, 0),
+            (Returned, Refund) => (if wrong { Returned } else { Closed }, -1),
+            _ => (s, 0),
+        };
+        s = next;
+        got += change;
+        assert(got >= 0, "refunded twice")
+    }
+}
+
+#[test]
+fn no_order_is_refunded_twice() with Alloc, Panic {
+    check(|| never_owes(any(), false))
+}
+
+// A property that is a function of a value keeps its case as a call.
+#[test]
+fn a_returned_order_is_refunded_twice() with Alloc, Panic {
+    let twice = expect_panic(
+        || never_owes(Buf::from_slice(&[Pay, Ship, Return, Refund, Refund]), true),
+    );
+    assert_eq(twice, "refunded twice")
+}
+
+fn main() with Stdout {
+    println("see the tests")
+}
+
+//> see the tests
+//> outcome: value ()
+//> trace:

@@ -7,7 +7,8 @@ use ast::{Mutability};
 use check::canon::{is_trait};
 use check::cx::{Cx, Source};
 use check::decl::{ALL, EffectAt, HandlerId, Lends, Op, Param};
-use check::into::{Pointing, positions, stores};
+use check::holds::{holds_foreign};
+use check::into::{Pointing, field, positions, stores};
 use check::kind::{parts_of};
 use check::types::{EffectId, Ty, TyId};
 use table::{Span, rows};
@@ -147,7 +148,9 @@ pub fn field_lends(cx: &mut Cx, p: &mut Pointing, ret: TyId, ts: &[TyId], l: Len
     for &t in ts, i in 0u32.. {
         let bit = 1u64 << (i % 64);
         if i >= 64 || l.inner & bit == 0 { continue };
-        if let Ty::Borrow(_, u) = cx.ty(t) && reaches_lent(cx, p, ret, u) {
+        if let Ty::Borrow(_, u) = cx.ty(t)
+            && (reaches_lent(cx, p, ret, u) || is_foreign_field(cx, l, i, u))
+        {
             l.whole |= bit;
             l.inner ^= bit
         }
@@ -155,14 +158,31 @@ pub fn field_lends(cx: &mut Cx, p: &mut Pointing, ret: TyId, ts: &[TyId], l: Len
     l
 }
 
-// Whether a value of type `t` may point at storage of type `u`, or at what an `&mut` held there leads to:
-// that is lent by a borrow of the storage too, as a reborrow is (R-Loan clause 14).
+// Whether a value of type `t` may point at storage of type `u`, or at what an `&mut` held there leads to.
 fn reaches_lent(cx: &mut Cx, p: &mut Pointing, t: TyId, u: TyId) -> Bool with Alloc, Panic {
+    for &u in &lent_through(cx, u) { if p.reaches(cx, t, u) { return true } };
+    false
+}
+
+// Whether a field that `l` declares of parameter `i`, in storage of type `u`, holds a foreign pointer, which
+// leads to anything.
+fn is_foreign_field(cx: &mut Cx, l: Lends, i: u32, u: TyId) -> Bool with Alloc, Panic {
+    for k in 0..l.fields.count() {
+        let (j, f) = rows(&cx.prog.lent_fields, l.fields)[k];
+        if j != i { continue };
+        let t = field(cx, u, f) ?? u;
+        for &t in &lent_through(cx, t) { if holds_foreign(cx, t) { return true } }
+    };
+    false
+}
+
+// The type `u` of storage that a borrow lends, and those of what the `&mut`s held there lead to: that is lent
+// by a borrow of the storage too, as a reborrow is (R-Loan clause 14).
+fn lent_through(cx: &mut Cx, u: TyId) -> Buf<TyId> with Alloc, Panic {
     let met: Buf<TyId> = Buf::new();
     met.push(u);
     let i = 0usize;
     while i < met.len() {
-        if p.reaches(cx, t, met[i]) { return true };
         let held: Buf<TyId> = Buf::new();
         positions(cx, met[i], &mut held);
         for b in &held {
@@ -172,7 +192,7 @@ fn reaches_lent(cx: &mut Cx, p: &mut Pointing, t: TyId, u: TyId) -> Bool with Al
         };
         i += 1
     };
-    false
+    met
 }
 
 // What a result of type `ret` may borrow of the arguments for `ps`, where `l` is what it declares.

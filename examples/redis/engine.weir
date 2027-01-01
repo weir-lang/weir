@@ -1,0 +1,839 @@
+//! The server without its network: clients' commands in, replies out. One [`Engine`] serves all
+//! clients, one command after the other, each client's own state in its [`Session`].
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::result::{catch};
+use std::set::{HashSet};
+use std::string::{append_fmt};
+use args::{int, integer, is};
+use db::{Db, NOT_INTEGER, Refusal, SYNTAX};
+use glob::{matches};
+use hashes;
+use hub::{Hub, Name};
+use key::{Key};
+use keys;
+use lists;
+use resp::{Decoder, Kept, Reply, Request};
+use sets;
+use sorted;
+use strings;
+use strings::{AtMillis, AtSeconds, Millis, Seconds};
+
+/// What a client has begun and not ended.
+pub struct Session {
+    pub id: u64,
+    /// Whether the connection ends once the client is answered.
+    pub closing: Bool,
+    /// How far the log must be written before the client may be answered: to the last change that
+    /// it made or may have seen.
+    pub needs: u64,
+    /// The commands it has sent.
+    pub commands: u64,
+    name: Buf<u8>,
+    // The commands since `MULTI`, their bytes, and whether one could not be taken.
+    queue: Option<Buf<Kept>>,
+    held: usize,
+    spoiled: Bool,
+    watching: Buf<Key>,
+    channels: HashSet<Key>,
+    patterns: HashSet<Key>,
+}
+
+impl Session {
+    pub fn new(id: u64) -> Session with Alloc {
+        Session {
+            id,
+            closing: false,
+            needs: 0,
+            commands: 0,
+            name: Buf::new(),
+            queue: None,
+            held: 0,
+            spoiled: false,
+            watching: Buf::new(),
+            channels: HashSet::new(),
+            patterns: HashSet::new(),
+        }
+    }
+
+    fn listening(&self) -> usize with Panic {
+        self.channels.len() + self.patterns.len()
+    }
+
+    /// Whether it is subscribed to anything, and so may be sent messages.
+    pub fn listens(&self) -> Bool {
+        !self.channels.is_empty() || !self.patterns.is_empty()
+    }
+}
+
+/// How many arguments a command takes, its name included.
+enum Arity: copy {
+    Exactly(usize),
+    From(usize),
+    Within(usize, usize),
+    // Those past the first few in pairs, one at least.
+    Pairs(usize),
+}
+
+impl Arity {
+    fn takes(self, n: usize) -> Bool {
+        match self {
+            Exactly(m) => n == m,
+            From(m) => m <= n,
+            Within(lo, hi) => lo <= n <= hi,
+            Pairs(m) => m < n && (n - m) % 2 == 0,
+        }
+    }
+}
+
+/// Which arguments of a command name the keys it is about.
+enum Named: copy {
+    // None, or all there are.
+    Nothing,
+    One,
+    Two,
+    // Every argument, and every other one.
+    Each,
+    Odd,
+}
+
+/// What the table says of a command about keys, beside its name and its function.
+struct Row: copy {
+    arity: Arity,
+    named: Named,
+    writes: Bool,
+}
+
+fn reads(arity: Arity, named: Named) -> Row {
+    Row { arity, named, writes: false }
+}
+
+fn writes(arity: Arity, named: Named) -> Row {
+    Row { arity, named, writes: true }
+}
+
+/// When a command that is not about keys may run.
+enum When: copy {
+    // As one about keys: kept between `MULTI` and `EXEC`, refused to a client that listens.
+    Plainly,
+    // Also for a client that listens.
+    Listening,
+    // At once, also after `MULTI`.
+    AtOnce,
+    Always,
+}
+
+/// Where a command comes from.
+enum Origin: copy {
+    Client,
+    // A transaction that runs.
+    Transaction,
+    // The log: what a client is limited to is no matter there, and it holds only what changes keys.
+    Log,
+}
+
+/// What the commands ask of what is around the engine.
+pub struct Wishes: copy {
+    /// The log is to be written anew, shorter.
+    pub rewrite: Bool = false,
+    /// The server is to stop.
+    pub stop: Bool = false,
+}
+
+/// How far a client's bytes were served.
+pub enum Served: copy {
+    /// To their end: there is nothing more to do before others come.
+    All,
+    /// Not to their end: the client is answered first, so that no reply grows without bound.
+    Part,
+}
+
+/// The log is not on disk, and why; up to `written` it is.
+pub struct Trouble: copy {
+    pub why: ErrorKind,
+    pub written: u64,
+}
+
+pub struct Engine {
+    pub db: Db,
+    pub hub: Hub,
+    pub wishes: Wishes,
+    /// While there is some, nothing changes, and nothing is read once there are changes that the
+    /// log lacks.
+    pub trouble: Option<Trouble>,
+    // What `CONFIG GET` answers.
+    settings: Buf<(Str, Buf<u8>)>,
+    started: Int,
+    clients: usize,
+    accepted: u64,
+    run: u64,
+}
+
+// The commands run for one client before others have a turn, the bytes of replies held for it,
+// and what it may have begun: what `MULTI` holds, the keys it watches, what it listens to.
+const TURN: usize = 256;
+const HELD_REPLIES: usize = 64 << 10;
+const MOST_QUEUED: usize = 64 << 20;
+const MOST_NAMES: usize = 1 << 20;
+
+impl Engine {
+    /// An engine with no keys. `seed` is a secret, `most_unsent` the bytes a listener may be behind
+    /// by, `now` the time in milliseconds since 1970.
+    pub fn new(seed: u64, most_unsent: usize, now: Int) -> Engine with Alloc {
+        let db = Db::new(seed);
+        db.now = now;
+        Engine {
+            db,
+            hub: Hub::new(seed, most_unsent),
+            wishes: Wishes {},
+            trouble: None,
+            settings: Buf::new(),
+            started: now,
+            clients: 0,
+            accepted: 0,
+            run: 0,
+        }
+    }
+
+    /// Adds a setting to what `CONFIG GET` answers.
+    pub fn setting(&mut self, name: Str, value: &[u8]) with Alloc {
+        self.settings.push((name, Buf::from_slice(value)))
+    }
+
+    /// Takes a client in.
+    pub fn enter(&mut self) -> Session with Alloc, Panic {
+        self.clients += 1;
+        self.accepted +%= 1;
+        Session::new(self.accepted)
+    }
+
+    /// Forgets all that a client has begun.
+    pub fn leave(&mut self, s: &mut Session) with Alloc, Panic {
+        self.forget_all(s);
+        self.hub.close(s.id);
+        self.clients -= 1
+    }
+
+    pub fn clients(&self) -> usize {
+        self.clients
+    }
+
+    fn forget_all(&mut self, s: &mut Session) with Alloc, Panic {
+        self.forget_watched(s);
+        s.queue = None;
+        s.held = 0;
+        s.spoiled = false;
+        for k in &s.channels { self.hub.leave(Channel, k.bytes(), s.id) };
+        for k in &s.patterns { self.hub.leave(Pattern, k.bytes(), s.id) };
+        s.channels.clear();
+        s.patterns.clear()
+    }
+
+    // Whether a key the client watched has changed.
+    fn forget_watched(&mut self, s: &mut Session) -> Bool with Alloc, Panic {
+        for k in &s.watching { self.db.meet(k.bytes()) };
+        let changed = self.db.unwatch(&s.watching, s.id);
+        s.watching.clear();
+        changed
+    }
+
+    /// Runs the commands that `d` holds, and appends their replies to `out` after the messages
+    /// that wait for the client.
+    pub fn serve(&mut self, s: &mut Session, d: &mut Decoder, out: &mut Reply) -> Served with
+        Alloc,
+        Panic,
+    {
+        if s.listens() {
+            match self.hub.take(s.id) {
+                Messages { bytes, needs } => {
+                    out.bytes.extend_from_slice(&bytes);
+                    if s.needs < needs { s.needs = needs }
+                },
+                Gone => s.closing = true,
+            }
+        };
+        for _ in 0..TURN {
+            if s.closing { return All };
+            match d.next() {
+                Ok(Some(r)) => {
+                    s.commands +%= 1;
+                    self.one(s, r, out, Client)
+                },
+                Ok(None) => return All,
+                Err(e) => {
+                    out.error(f"ERR Protocol error: {e}");
+                    s.closing = true
+                },
+            };
+            if out.is_over() { s.closing = true };
+            if HELD_REPLIES <= out.bytes.len() { break }
+        };
+        Part
+    }
+
+    /// Runs a command read back from the log: whether it is one that a log holds.
+    pub fn replay(&mut self, s: &mut Session, r: Request, out: &mut Reply) -> Bool with
+        Alloc,
+        Panic,
+    {
+        out.bytes.clear();
+        self.one(s, r, out, Log);
+        !(out.bytes.first() is Some(&b'-'))
+    }
+
+    // Runs one command, wherever it comes from.
+    fn one(&mut self, s: &mut Session, r: Request, out: &mut Reply, from: Origin) with
+        Alloc,
+        Panic,
+    {
+        let given = r.arg(0);
+        let name = [0u8; 24];
+        // A longer one is none of these.
+        let n = if given.len() < name.len() { given.len() } else { 0 };
+        for i in 0..n { name[i] = given[i].to_ascii_lowercase() };
+        let trouble = self.trouble;
+        let ran = false;
+        self.db.begin();
+        // Runs in the table, once it is known what the command is and before it looks at a key.
+        let done: Result<Bool, Refusal> = catch(
+            || about_keys(&name[..n], &mut self.db, r, out, |db, out, row| {
+                if from is Log && !row.writes {
+                    unknown(r, out);
+                    return false
+                };
+                if !may_run(s, r, out, from, row.arity, Plainly) { return false };
+                if let Some(t) = trouble && (row.writes || t.written < db.log_needed()) {
+                    out.error(f"MISCONF Errors writing to the AOF file: {t.why}");
+                    return false
+                };
+                // Those whose time has come are out of its way, and the log says so, before it runs:
+                // what reads the log back knows no time.
+                if !(from is Log) && db.is_late() { meet(db, r, row.named) };
+                db.begin();
+                ran = true;
+                true
+            }),
+        );
+        match done {
+            Ok(true) => (),
+            Ok(false) => return self.about_clients(&name[..n], s, r, out, from),
+            Err(e) => out.error(&e),
+        };
+        if !ran { return };
+        self.run +%= 1;
+        self.db.end(r);
+        s.needs = self.db.log_needed()
+    }
+
+    // Every command that is not about keys, a line each: how many arguments it takes, when it may
+    // run, and what it does.
+    fn about_clients(
+        &mut self,
+        name: &[u8],
+        s: &mut Session,
+        r: Request,
+        out: &mut Reply,
+        from: Origin,
+    ) with Alloc, Panic {
+        if from is Log { return unknown(r, out) };
+        self.run +%= 1;
+        match name {
+            b"multi" => if may_run(s, r, out, from, Exactly(1), AtOnce) { multi(s, out) },
+            b"exec" => if may_run(s, r, out, from, Exactly(1), AtOnce) { self.exec(s, out) },
+            b"discard" => if may_run(s, r, out, from, Exactly(1), AtOnce) { self.discard(s, out) },
+            b"watch" => if may_run(s, r, out, from, From(2), AtOnce) { self.watch(s, r, out) },
+            b"unwatch" => if may_run(s, r, out, from, Exactly(1), Plainly) {
+                self.forget_watched(s);
+                out.ok()
+            },
+            b"subscribe" => if may_run(s, r, out, from, From(2), Listening) {
+                self.join(s, Channel, r, out)
+            },
+            b"psubscribe" => if may_run(s, r, out, from, From(2), Listening) {
+                self.join(s, Pattern, r, out)
+            },
+            b"unsubscribe" => if may_run(s, r, out, from, From(1), Listening) {
+                self.part(s, Channel, r, out)
+            },
+            b"punsubscribe" => if may_run(s, r, out, from, From(1), Listening) {
+                self.part(s, Pattern, r, out)
+            },
+            b"publish" => if may_run(s, r, out, from, Exactly(3), Plainly) {
+                out.count(self.hub.publish(r.arg(1), r.arg(2), s.needs))
+            },
+            b"pubsub" => if may_run(s, r, out, from, From(2), Plainly) { self.pubsub(r, out) },
+            b"ping" => if may_run(s, r, out, from, Within(1, 2), Listening) { ping(s, r, out) },
+            b"echo" => if may_run(s, r, out, from, Exactly(2), Plainly) { out.bulk(r.arg(1)) },
+            b"quit" => if may_run(s, r, out, from, From(1), Always) {
+                out.ok();
+                s.closing = true
+            },
+            b"reset" => if may_run(s, r, out, from, Exactly(1), Always) {
+                self.forget_all(s);
+                s.name.clear();
+                out.simple("RESET")
+            },
+            b"select" => if may_run(s, r, out, from, Exactly(2), Plainly) {
+                match integer(r.arg(1)) {
+                    Some(0) => out.ok(),
+                    Some(_) => out.error("ERR DB index is out of range"),
+                    None => out.error(&NOT_INTEGER),
+                }
+            },
+            b"hello" => if may_run(s, r, out, from, From(1), Plainly) { hello(s, r, out) },
+            b"client" => if may_run(s, r, out, from, From(2), Plainly) { client(s, r, out) },
+            // What a client library asks first, to complete names or to route by key: it does without.
+            b"command" => if may_run(s, r, out, from, From(1), Plainly) { out.array(0) },
+            b"config" => if may_run(s, r, out, from, From(2), Plainly) { self.config(r, out) },
+            b"time" => if may_run(s, r, out, from, Exactly(1), Plainly) {
+                out.array(2);
+                out.text(&(self.db.now / 1000));
+                out.text(&(self.db.now % 1000 * 1000))
+            },
+            b"info" => if may_run(s, r, out, from, From(1), Plainly) { self.info(out) },
+            b"bgrewriteaof" => if may_run(s, r, out, from, Exactly(1), Plainly) {
+                self.wishes.rewrite = true;
+                out.simple("Background append only file rewriting started")
+            },
+            b"shutdown" => if may_run(s, r, out, from, Within(1, 2), Plainly) {
+                if r.len() == 2 && !(is(r, 1, "NOSAVE") || is(r, 1, "SAVE")) {
+                    return out.error(&SYNTAX)
+                };
+                // It is not answered: that the connection ends says that it is done.
+                self.wishes.stop = true;
+                s.closing = true
+            },
+            // What a web page can have a browser send here: the lines that follow are not commands.
+            b"post" | b"host:" => s.closing = true,
+            _ => {
+                s.spoiled = true;
+                unknown(r, out)
+            },
+        }
+    }
+
+    fn discard(&mut self, s: &mut Session, out: &mut Reply) with Alloc, Panic {
+        if s.queue is None { return out.error("ERR DISCARD without MULTI") };
+        s.queue = None;
+        self.forget_watched(s);
+        out.ok()
+    }
+
+    // All that it runs is under one hold of the engine, and so in one piece of the log.
+    fn exec(&mut self, s: &mut Session, out: &mut Reply) with Alloc, Panic {
+        let Some(queue) = s.queue.take() else { return out.error("ERR EXEC without MULTI") };
+        let changed = self.forget_watched(s);
+        // That nothing was done tells of the change that stopped it.
+        s.needs = self.db.log_needed();
+        if s.spoiled {
+            return out.error("EXECABORT Transaction discarded because of previous errors.")
+        };
+        if changed { return out.nil_array() };
+        out.array(queue.len());
+        for kept in &queue { self.one(s, kept.request(), out, Transaction) }
+    }
+
+    fn watch(&mut self, s: &mut Session, r: Request, out: &mut Reply) with Alloc, Panic {
+        if s.queue is Some(_) { return out.error("ERR WATCH inside MULTI is not allowed") };
+        for i in 1..r.len() {
+            if MOST_NAMES <= s.watching.len() { return out.error("ERR too many keys watched") };
+            self.db.meet(r.arg(i));
+            self.db.watch(r.arg(i), s.id);
+            s.watching.push(Key::new(r.arg(i)))
+        };
+        out.ok()
+    }
+
+    fn join(&mut self, s: &mut Session, by: Name, r: Request, out: &mut Reply) with Alloc, Panic {
+        for i in 1..r.len() {
+            if MOST_NAMES <= s.listening() { return out.error("ERR too many subscriptions") };
+            let name = r.arg(i);
+            self.hub.join(by, name, s.id);
+            match by {
+                Channel => s.channels.insert(Key::new(name)),
+                Pattern => s.patterns.insert(Key::new(name)),
+            };
+            out.array(3);
+            out.bulk(if by is Channel { b"subscribe" } else { b"psubscribe" });
+            out.bulk(name);
+            out.count(s.listening())
+        }
+    }
+
+    // Ends listening to those named, or to all where none is.
+    fn part(&mut self, s: &mut Session, by: Name, r: Request, out: &mut Reply) with Alloc, Panic {
+        let word: &[u8] = if by is Channel { b"unsubscribe" } else { b"punsubscribe" };
+        let names: Buf<Key> = Buf::new();
+        for i in 1..r.len() { names.push(Key::new(r.arg(i))) };
+        if names.is_empty() {
+            let all = if by is Channel { &s.channels } else { &s.patterns };
+            for k in all.iter() { names.push(Key::new(k.bytes())) }
+        };
+        if names.is_empty() {
+            out.array(3);
+            out.bulk(word);
+            out.nil();
+            return out.count(s.listening())
+        };
+        for name in &names {
+            self.hub.leave(by, name.bytes(), s.id);
+            match by {
+                Channel => s.channels.remove(name),
+                Pattern => s.patterns.remove(name),
+            };
+            out.array(3);
+            out.bulk(word);
+            out.bulk(name.bytes());
+            out.count(s.listening())
+        }
+    }
+
+    fn pubsub(&self, r: Request, out: &mut Reply) with Alloc, Panic {
+        if is(r, 1, "CHANNELS") && r.len() <= 3 {
+            self.hub.channels(if r.len() == 3 { Some(r.arg(2)) } else { None }, out)
+        } else if is(r, 1, "NUMSUB") {
+            out.array((r.len() - 2) * 2);
+            for i in 2..r.len() {
+                out.bulk(r.arg(i));
+                out.count(self.hub.listeners(r.arg(i)))
+            }
+        } else if is(r, 1, "NUMPAT") && r.len() == 2 {
+            out.count(self.hub.patterns())
+        } else {
+            subcommand(r, out, "PUBSUB")
+        }
+    }
+
+    fn config(&self, r: Request, out: &mut Reply) with Alloc {
+        if !is(r, 1, "GET") || r.len() < 3 { return subcommand(r, out, "CONFIG") };
+        let found: Buf<&[u8]> = Buf::new();
+        for (name, value) in &self.settings {
+            if (2..r.len()).iter().any(|i| matches(r.arg(i), name.as_bytes())) {
+                found.push(name.as_bytes());
+                found.push(value.as_slice())
+            }
+        };
+        out.bulks(&found)
+    }
+
+    fn info(&self, out: &mut Reply) with Alloc, Panic {
+        let up = (self.db.now - self.started) / 1000;
+        let text: Buf<u8> = Buf::new();
+        append_fmt(
+            &mut text,
+            f"# Server\r\nredis_version:{VERSION}\r\nuptime_in_seconds:{up}\r\n\r\n",
+        );
+        append_fmt(&mut text, f"# Clients\r\nconnected_clients:{self.clients}\r\n\r\n");
+        append_fmt(&mut text, f"# Persistence\r\nloading:0\r\naof_last_write_status:");
+        match self.trouble {
+            None => append_fmt(&mut text, "ok"),
+            Some(t) => append_fmt(&mut text, f"err {t.why}"),
+        };
+        append_fmt(&mut text, f"\r\n\r\n# Stats\r\ntotal_connections_received:{self.accepted}\r\n");
+        append_fmt(&mut text, f"total_commands_processed:{self.run}\r\n\r\n# Keyspace\r\n");
+        if 0 < self.db.len() {
+            append_fmt(&mut text, f"db0:keys={self.db.len()},expires={self.db.leaving()}\r\n")
+        };
+        out.bulk(&text)
+    }
+}
+
+// Every command about keys, a line each: how many arguments it takes, which of them are keys,
+// whether it may change them, and what it does once `may` has said that it is to run. Whether there
+// is one of this name.
+fn about_keys(
+    name: &[u8],
+    db: &mut Db,
+    r: Request,
+    out: &mut Reply,
+    may: fn(&mut Db, &mut Reply, Row) -> Bool with Alloc, Panic,
+) -> Bool with Alloc, Panic, Throw<Refusal> {
+    match name {
+        b"get" => if may(db, out, reads(Exactly(2), One)) { strings::get(db, r, out) },
+        b"set" => if may(db, out, writes(From(3), One)) { strings::set(db, r, out) },
+        b"incr" => if may(db, out, writes(Exactly(2), One)) { strings::add(db, r, out, Some(1)) },
+        b"decr" => if may(db, out, writes(Exactly(2), One)) { strings::add(db, r, out, Some(-1)) },
+        b"incrby" => if may(db, out, writes(Exactly(3), One)) {
+            strings::add(db, r, out, Some(int(r, 2)))
+        },
+        b"decrby" => if may(db, out, writes(Exactly(3), One)) {
+            strings::add(db, r, out, int(r, 2).checked_neg())
+        },
+        b"mget" => if may(db, out, reads(From(2), Each)) { strings::mget(db, r, out) },
+        b"mset" => if may(db, out, writes(Pairs(1), Odd)) { strings::mset(db, r, out) },
+        b"msetnx" => if may(db, out, writes(Pairs(1), Odd)) { strings::msetnx(db, r, out) },
+        b"setnx" => if may(db, out, writes(Exactly(3), One)) { strings::setnx(db, r, out) },
+        b"setex" => if may(db, out, writes(Exactly(4), One)) {
+            strings::set_for(db, r, out, Seconds)
+        },
+        b"psetex" => if may(db, out, writes(Exactly(4), One)) {
+            strings::set_for(db, r, out, Millis)
+        },
+        b"getset" => if may(db, out, writes(Exactly(3), One)) { strings::getset(db, r, out) },
+        b"getdel" => if may(db, out, writes(Exactly(2), One)) { strings::getdel(db, r, out) },
+        b"getex" => if may(db, out, writes(From(2), One)) { strings::getex(db, r, out) },
+        b"append" => if may(db, out, writes(Exactly(3), One)) { strings::append(db, r, out) },
+        b"strlen" => if may(db, out, reads(Exactly(2), One)) { strings::strlen(db, r, out) },
+        b"getrange" => if may(db, out, reads(Exactly(4), One)) { strings::getrange(db, r, out) },
+        b"setrange" => if may(db, out, writes(Exactly(4), One)) { strings::setrange(db, r, out) },
+
+        b"del" | b"unlink" => if may(db, out, writes(From(2), Each)) { keys::del(db, r, out) },
+        b"exists" => if may(db, out, reads(From(2), Each)) { keys::exists(db, r, out) },
+        b"expire" => if may(db, out, writes(From(3), One)) { keys::expire(db, r, out, Seconds) },
+        b"pexpire" => if may(db, out, writes(From(3), One)) { keys::expire(db, r, out, Millis) },
+        b"expireat" => if may(db, out, writes(From(3), One)) {
+            keys::expire(db, r, out, AtSeconds)
+        },
+        b"pexpireat" => if may(db, out, writes(From(3), One)) {
+            keys::expire(db, r, out, AtMillis)
+        },
+        b"persist" => if may(db, out, writes(Exactly(2), One)) { keys::persist(db, r, out) },
+        b"ttl" => if may(db, out, reads(Exactly(2), One)) { keys::ttl(db, r, out, Seconds) },
+        b"pttl" => if may(db, out, reads(Exactly(2), One)) { keys::ttl(db, r, out, Millis) },
+        b"expiretime" => if may(db, out, reads(Exactly(2), One)) {
+            keys::ttl(db, r, out, AtSeconds)
+        },
+        b"pexpiretime" => if may(db, out, reads(Exactly(2), One)) {
+            keys::ttl(db, r, out, AtMillis)
+        },
+        b"type" => if may(db, out, reads(Exactly(2), One)) { keys::kind(db, r, out) },
+        b"rename" => if may(db, out, writes(Exactly(3), Two)) { keys::rename(db, r, out, false) },
+        b"renamenx" => if may(db, out, writes(Exactly(3), Two)) { keys::rename(db, r, out, true) },
+        b"keys" => if may(db, out, reads(Exactly(2), Nothing)) { keys::keys(db, r, out) },
+        b"scan" => if may(db, out, reads(From(2), Nothing)) { keys::scan(db, r, out) },
+        b"randomkey" => if may(db, out, reads(Exactly(1), Nothing)) { keys::randomkey(db, out) },
+        b"dbsize" => if may(db, out, reads(Exactly(1), Nothing)) { out.count(db.len()) },
+        b"flushall" | b"flushdb" => if may(db, out, writes(Within(1, 2), Nothing)) {
+            keys::flush(db, r, out)
+        },
+
+        b"lpush" => if may(db, out, writes(From(3), One)) { lists::push(db, r, out, true, false) },
+        b"rpush" => if may(db, out, writes(From(3), One)) { lists::push(db, r, out, false, false) },
+        b"lpushx" => if may(db, out, writes(From(3), One)) { lists::push(db, r, out, true, true) },
+        b"rpushx" => if may(db, out, writes(From(3), One)) { lists::push(db, r, out, false, true) },
+        b"lpop" => if may(db, out, writes(Within(2, 3), One)) { lists::pop(db, r, out, true) },
+        b"rpop" => if may(db, out, writes(Within(2, 3), One)) { lists::pop(db, r, out, false) },
+        b"llen" => if may(db, out, reads(Exactly(2), One)) { lists::llen(db, r, out) },
+        b"lrange" => if may(db, out, reads(Exactly(4), One)) { lists::lrange(db, r, out) },
+        b"lindex" => if may(db, out, reads(Exactly(3), One)) { lists::lindex(db, r, out) },
+        b"lset" => if may(db, out, writes(Exactly(4), One)) { lists::lset(db, r, out) },
+        b"ltrim" => if may(db, out, writes(Exactly(4), One)) { lists::ltrim(db, r, out) },
+        b"lrem" => if may(db, out, writes(Exactly(4), One)) { lists::lrem(db, r, out) },
+        b"linsert" => if may(db, out, writes(Exactly(5), One)) { lists::linsert(db, r, out) },
+        b"lmove" => if may(db, out, writes(Exactly(5), Two)) { lists::lmove(db, r, out) },
+        b"rpoplpush" => if may(db, out, writes(Exactly(3), Two)) {
+            lists::shift(db, r, out, false, true)
+        },
+
+        b"hset" => if may(db, out, writes(Pairs(2), One)) { hashes::hset(db, r, out, false) },
+        b"hmset" => if may(db, out, writes(Pairs(2), One)) { hashes::hset(db, r, out, true) },
+        b"hsetnx" => if may(db, out, writes(Exactly(4), One)) { hashes::hsetnx(db, r, out) },
+        b"hget" => if may(db, out, reads(Exactly(3), One)) { hashes::hget(db, r, out) },
+        b"hmget" => if may(db, out, reads(From(3), One)) { hashes::hmget(db, r, out) },
+        b"hgetall" => if may(db, out, reads(Exactly(2), One)) {
+            hashes::hgetall(db, r, out, true, true)
+        },
+        b"hkeys" => if may(db, out, reads(Exactly(2), One)) {
+            hashes::hgetall(db, r, out, true, false)
+        },
+        b"hvals" => if may(db, out, reads(Exactly(2), One)) {
+            hashes::hgetall(db, r, out, false, true)
+        },
+        b"hlen" => if may(db, out, reads(Exactly(2), One)) { hashes::hlen(db, r, out) },
+        b"hexists" => if may(db, out, reads(Exactly(3), One)) { hashes::hexists(db, r, out) },
+        b"hstrlen" => if may(db, out, reads(Exactly(3), One)) { hashes::hstrlen(db, r, out) },
+        b"hdel" => if may(db, out, writes(From(3), One)) { hashes::hdel(db, r, out) },
+        b"hincrby" => if may(db, out, writes(Exactly(4), One)) { hashes::hincrby(db, r, out) },
+        b"hscan" => if may(db, out, reads(From(3), One)) { hashes::hscan(db, r, out) },
+
+        b"sadd" => if may(db, out, writes(From(3), One)) { sets::sadd(db, r, out) },
+        b"srem" => if may(db, out, writes(From(3), One)) { sets::srem(db, r, out) },
+        b"scard" => if may(db, out, reads(Exactly(2), One)) { sets::scard(db, r, out) },
+        b"sismember" => if may(db, out, reads(Exactly(3), One)) { sets::sismember(db, r, out) },
+        b"smismember" => if may(db, out, reads(From(3), One)) { sets::smismember(db, r, out) },
+        b"smembers" => if may(db, out, reads(Exactly(2), One)) { sets::smembers(db, r, out) },
+        b"smove" => if may(db, out, writes(Exactly(4), Two)) { sets::smove(db, r, out) },
+        b"spop" => if may(db, out, writes(Within(2, 3), One)) { sets::spop(db, r, out) },
+        b"srandmember" => if may(db, out, reads(Within(2, 3), One)) {
+            sets::srandmember(db, r, out)
+        },
+        b"sinter" => if may(db, out, reads(From(2), Each)) { sets::mix(db, r, out, Inter) },
+        b"sunion" => if may(db, out, reads(From(2), Each)) { sets::mix(db, r, out, Union) },
+        b"sdiff" => if may(db, out, reads(From(2), Each)) { sets::mix(db, r, out, Diff) },
+        b"sinterstore" => if may(db, out, writes(From(3), Each)) {
+            sets::mix_store(db, r, out, Inter)
+        },
+        b"sunionstore" => if may(db, out, writes(From(3), Each)) {
+            sets::mix_store(db, r, out, Union)
+        },
+        b"sdiffstore" => if may(db, out, writes(From(3), Each)) {
+            sets::mix_store(db, r, out, Diff)
+        },
+        b"sscan" => if may(db, out, reads(From(3), One)) { sets::sscan(db, r, out) },
+
+        b"zadd" => if may(db, out, writes(From(4), One)) { sorted::zadd(db, r, out) },
+        b"zincrby" => if may(db, out, writes(Exactly(4), One)) { sorted::zincrby(db, r, out) },
+        b"zrem" => if may(db, out, writes(From(3), One)) { sorted::zrem(db, r, out) },
+        b"zcard" => if may(db, out, reads(Exactly(2), One)) { sorted::zcard(db, r, out) },
+        b"zscore" => if may(db, out, reads(Exactly(3), One)) { sorted::zscore(db, r, out) },
+        b"zcount" => if may(db, out, reads(Exactly(4), One)) { sorted::zcount(db, r, out) },
+        b"zrank" => if may(db, out, reads(Within(3, 4), One)) { sorted::zrank(db, r, out, false) },
+        b"zrevrank" => if may(db, out, reads(Within(3, 4), One)) {
+            sorted::zrank(db, r, out, true)
+        },
+        b"zrange" => if may(db, out, reads(From(4), One)) {
+            sorted::zrange(db, r, out, None, false)
+        },
+        b"zrevrange" => if may(db, out, reads(From(4), One)) {
+            sorted::zrange(db, r, out, Some(Rank), true)
+        },
+        b"zrangebyscore" => if may(db, out, reads(From(4), One)) {
+            sorted::zrange(db, r, out, Some(Score), false)
+        },
+        b"zrevrangebyscore" => if may(db, out, reads(From(4), One)) {
+            sorted::zrange(db, r, out, Some(Score), true)
+        },
+        b"zremrangebyscore" => if may(db, out, writes(Exactly(4), One)) {
+            sorted::zremrange(db, r, out)
+        },
+        b"zpopmin" => if may(db, out, writes(Within(2, 3), One)) {
+            sorted::zpop(db, r, out, false)
+        },
+        b"zpopmax" => if may(db, out, writes(Within(2, 3), One)) { sorted::zpop(db, r, out, true) },
+        b"zscan" => if may(db, out, reads(From(3), One)) { sorted::zscan(db, r, out) },
+        _ => return false,
+    };
+    true
+}
+
+// Has `db` take out those of the keys that the command names whose time has come.
+fn meet(db: &mut Db, r: Request, named: Named) with Alloc, Panic {
+    let end = match named {
+        Nothing => 1,
+        One => 2,
+        Two => 3,
+        Each | Odd => r.len(),
+    };
+    for i in 1..end { if !(named is Odd) || i % 2 == 1 { db.meet(r.arg(i)) } }
+}
+
+// Whether the command is to run now: it is refused, or kept for `EXEC`, where it is not.
+fn may_run(
+    s: &mut Session,
+    r: Request,
+    out: &mut Reply,
+    from: Origin,
+    arity: Arity,
+    when: When,
+) -> Bool with Alloc, Panic {
+    if !arity.takes(r.len()) {
+        s.spoiled = true;
+        let name = r.arg(0).to_ascii_lowercase();
+        out.error(f"ERR wrong number of arguments for '{&name}' command");
+        return false
+    };
+    if !(from is Client) { return true };
+    if s.listens() && !(when is Listening | Always) {
+        let name = r.arg(0).to_ascii_lowercase();
+        out.error(
+            f"ERR Can't execute '{&name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+        );
+        return false
+    };
+    if when is AtOnce | Always { return true };
+    let Some(q) = &mut s.queue else { return true };
+    let kept = r.keep();
+    s.held += kept.size();
+    if MOST_QUEUED < s.held {
+        s.spoiled = true;
+        out.error("ERR the transaction is too long")
+    } else {
+        q.push(kept);
+        out.simple("QUEUED")
+    };
+    false
+}
+
+fn multi(s: &mut Session, out: &mut Reply) with Alloc {
+    if s.queue is Some(_) { return out.error("ERR MULTI calls can not be nested") };
+    s.queue = Some(Buf::new());
+    s.held = 0;
+    s.spoiled = false;
+    out.ok()
+}
+
+fn ping(s: &Session, r: Request, out: &mut Reply) with Alloc {
+    if s.listens() {
+        out.bulks(&[b"pong", r.arg(1)])
+    } else if r.len() == 2 {
+        out.bulk(r.arg(1))
+    } else {
+        out.simple("PONG")
+    }
+}
+
+/// The version of Redis whose replies these are.
+const VERSION: Str = "7.4.0";
+
+fn hello(s: &Session, r: Request, out: &mut Reply) with Alloc {
+    if 1 < r.len() && integer(r.arg(1)) != Some(2) {
+        return out.error("NOPROTO unsupported protocol version")
+    };
+    if 2 < r.len() { return out.error(&SYNTAX) };
+    out.array(14);
+    out.bulk(b"server");
+    out.bulk(b"redis");
+    out.bulk(b"version");
+    out.bulk(VERSION.as_bytes());
+    out.bulk(b"proto");
+    out.int(2);
+    out.bulk(b"id");
+    out.int(s.id.wrap::<Int>());
+    out.bulk(b"mode");
+    out.bulk(b"standalone");
+    out.bulk(b"role");
+    out.bulk(b"master");
+    out.bulk(b"modules");
+    out.array(0)
+}
+
+fn client(s: &mut Session, r: Request, out: &mut Reply) with Alloc {
+    if is(r, 1, "ID") && r.len() == 2 {
+        out.int(s.id.wrap::<Int>())
+    } else if is(r, 1, "GETNAME") && r.len() == 2 {
+        if s.name.is_empty() { out.nil() } else { out.bulk(&s.name) }
+    } else if is(r, 1, "SETNAME") && r.len() == 3 {
+        if r.arg(2).iter().any(|c| !(*c is b'!'..=b'~')) {
+            return out.error(
+                "ERR Client names cannot contain spaces, newlines or special characters.",
+            )
+        };
+        s.name = Buf::from_slice(r.arg(2));
+        out.ok()
+    } else if is(r, 1, "SETINFO") && r.len() == 4 {
+        out.ok()
+    } else {
+        subcommand(r, out, "CLIENT")
+    }
+}
+
+fn subcommand(r: Request, out: &mut Reply, of: Str) with Alloc {
+    out.error(f"ERR unknown subcommand '{cut(r.arg(1))}'. Try {of} HELP.")
+}
+
+// The name and the first arguments, not much of either: a reply is not to be longer than what it
+// complains of is worth.
+fn unknown(r: Request, out: &mut Reply) with Alloc {
+    let text: Buf<u8> = Buf::new();
+    append_fmt(&mut text, f"ERR unknown command '{cut(r.arg(0))}'");
+    if 1 < r.len() { append_fmt(&mut text, ", with args beginning with: ") };
+    for i in 1..r.len() {
+        if 128 <= text.len() { break };
+        append_fmt(&mut text, f"'{cut(r.arg(i))}' ")
+    };
+    out.error(&text)
+}
+
+fn cut(b: &[u8]) -> &[u8] {
+    if 128 < b.len() { &b[..128] } else { b }
+}

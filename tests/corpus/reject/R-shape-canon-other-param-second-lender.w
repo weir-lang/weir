@@ -2,7 +2,7 @@
 // The note names the lender of the parameter the argument's declared type mentions, `J` lending `U`, not the first lender (review ReviewCanon n01; decision 13050); its text is pinned in tests/cli.rs.
 //~ ERROR R-Escape @28
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tn: forget { k: Int }
 struct Un: forget { u: Int }
 struct Kz: forget { z: Int }

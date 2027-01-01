@@ -35,6 +35,9 @@ pub(super) struct Seed<'a> {
     pub(super) rparams: &'a [String],
     pub(super) wanted: &'a [(String, String)],
     pub(super) settle: bool,
+    /// Whether what takes the arguments declares result facts, which read the lengths of the views
+    /// passed (`Args::lens`).
+    pub(super) ensures: bool,
     /// For a perform, on the instance it is handed: whether its clause may run code an argument
     /// holds, and per argument whether it sees its state written then (`state_seen`).
     pub(super) perform: Option<(bool, &'a [bool])>,
@@ -52,6 +55,7 @@ impl Seed<'_> {
         rparams: &[],
         wanted: &[],
         settle: false,
+        ensures: false,
         perform: None,
         apart: &[],
         lockless: false,
@@ -99,6 +103,9 @@ pub(super) struct Args {
     /// ghost terms where the arguments after the last one whose evaluation may write begin, and
     /// the first of those arguments.
     pub(super) settled: Option<(super::factstate::Facts, usize, usize)>,
+    /// Under `Seed::ensures`, per argument, a view's length where it was evaluated, when a later
+    /// argument may write (`passed_len`): no write changes the view that was passed.
+    pub(super) lens: Vec<Option<super::factstate::Affine>>,
     /// Whether the code the arguments are handed to may lock a mutex they reach and store into
     /// its payload (R-Store clause 4): a callee supplied a `Lock` capability or one of
     /// an effect whose clauses this call does not see, a closure called by name, an op's
@@ -1606,6 +1613,11 @@ impl<'p> Checker<'p> {
             if seed.settle && !self.inert(ctx, a) {
                 settle(&mut out, flow, ctx, i + 1);
             }
+            if seed.ensures {
+                let read = args[i + 1..].iter().any(|x| !self.inert(ctx, x));
+                let len = read.then(|| self.passed_len(ctx, flow, a, &out.tys[i]));
+                out.lens.push(len.flatten());
+            }
         }
         ctx.unreserve(marks);
         // A later argument may have changed a variant an earlier one borrows into.
@@ -1910,7 +1922,12 @@ impl<'p> Checker<'p> {
             .map(|p| p.as_ref().and_then(|p| self.content_place(ctx, flow, p)))
             .collect();
         let meet = |i: usize, j: usize, w: &Foot, g: &Foot| {
-            let mut apart = BTreeSet::new();
+            // The mark of a parameter's borrow is no storage: what both reach through it is
+            // beside it.
+            let mut apart: BTreeSet<usize> = (g.reach.intersection(&w.writes))
+                .filter(|&&x| ctx.locals[x].kind == LocalKind::Lent)
+                .copied()
+                .collect();
             let (pi, pj) = (
                 places.get(i).and_then(Option::as_ref),
                 places.get(j).and_then(Option::as_ref),
@@ -1942,6 +1959,33 @@ impl<'p> Checker<'p> {
                 let writes = w.writes.difference(apart).copied().collect();
                 self.atoms_meet(ctx, flow, &reach, &writes)
             };
+            // What an operand lends past a range of elements it reaches as that range alone
+            // (`reach_atoms`), which keeps two ranges apart (R-Disjoint). Through one range, or two
+            // that may share an element, both get to what the one writes there.
+            let past_ranges = || {
+                let ranges = |f: &Foot| -> BTreeSet<usize> {
+                    (f.reach.iter().copied())
+                        .filter(|&x| ctx.is_element(x))
+                        .collect()
+                };
+                let (from, to) = (ranges(w), ranges(g));
+                if from.is_empty() || to.is_empty() {
+                    return false;
+                }
+                let lent = match pj {
+                    Some(p) => p.base.clone(),
+                    None => ctx.contents(flow, &to),
+                };
+                (lent.iter()).any(|x| {
+                    w.writes.contains(x)
+                        && !apart.contains(x)
+                        && !ctx.loan_marker(*x)
+                        && !ctx.is_element(*x)
+                }) && self.atoms_meet(ctx, flow, &to, &from)
+            };
+            if past_ranges() {
+                return true;
+            }
             // What holds no `&mut` reaches storage written here by the loans it holds alone.
             let frozen = |j: usize| match (a.tys.get(j), a.closures.get(j)) {
                 (Some(t), Some(None)) => !matches!(t, Ty::Fn(..)) && !self.has_mut_borrow(t),
@@ -2296,6 +2340,23 @@ impl<'p> Checker<'p> {
                 msg,
                 "; {h} may hold a borrow of {x} only in {f}, whose boxed closures' type is marked `+ &` and so may capture `&` copies, so a call handed both may have left one there: drop the `+ &` if they capture no borrow, hand {h} and a borrow of {x} to separate calls, or keep the boxed closures in storage of their own"
             );
+        } else {
+            // What an earlier call may have kept of it, as no signature says that it does not.
+            let lends = |l: &&usize| {
+                (ctx.nodes.loans.get(l)).is_some_and(|l| common.iter().any(|x| l.base.contains(x)))
+            };
+            let kept = (g.reach.iter())
+                .flat_map(|&h| flow.origins(h))
+                .filter(lends)
+                .find_map(|l| ctx.nodes.kept_by.get(l));
+            if let Some(by) = kept {
+                let them = if common.len() == 1 { "it" } else { "them" };
+                let _ = write!(
+                    msg,
+                    "; {} reaches {them} by an earlier call of {by}",
+                    who(j)
+                );
+            }
         }
         (msg, owned)
     }
@@ -2818,14 +2879,15 @@ impl<'p> Checker<'p> {
                     }
                     (_, t) => held_tys.push(t.clone()),
                 }
-                // Storage with no type of its own (handler or capability state) is typed by the
+                // Storage with no type of its own (handler or capability state, `*self`) is typed by the
                 // argument's positions as the call instantiates them: an op, or a trait method
                 // of a type parameter's bound, may have handed out its mutex (decision 14888).
                 // A type parameter's value keeps its opaque type: no position inside it.
-                let untyped = matches!(
-                    ctx.locals[h].kind,
-                    LocalKind::State | LocalKind::SelfState | LocalKind::Frame
-                );
+                let untyped = ctx.self_deps == Some(h)
+                    || matches!(
+                        ctx.locals[h].kind,
+                        LocalKind::State | LocalKind::SelfState | LocalKind::Frame
+                    );
                 let positions: Vec<Ty> = match untyped {
                     true => (self.holder_positions(t).list.iter())
                         .filter(|p| p.kind == PosKind::Lock)
@@ -2926,6 +2988,11 @@ impl<'p> Checker<'p> {
                         self.err_owned((Rule::Store, span), msg, blame, owned);
                     }
                 }
+                // A capability's state may stand for storage `self` borrows: glue stores none there
+                // whatever that has.
+                if elided.is_empty() {
+                    self.glue_store(ctx, flow, h, &kept, span);
+                }
                 // What the payload already reaches it gains nothing from (decision 724). Storage
                 // that only gains is judged by what is stored there, on every pass of a loop: the
                 // last, which reports, finds there what the one before stored.
@@ -2988,14 +3055,22 @@ impl<'p> Checker<'p> {
                 // Where a store through what it hands lands, as through a local holding it, at
                 // each of its `&mut` positions however deep (`&mut &mut Option<&mut &Int>`).
                 let deps = ctx.op_deps(flow, c, r);
-                let mut through = vec![ty.clone()];
-                through.extend(
-                    (self.holder_positions(&ty).list.iter())
-                        .filter(|p| p.kind == PosKind::Mut && self.carries_borrow(&p.ty))
-                        .map(|p| Ty::Borrow(Mutability::Mut, Box::new(p.ty.clone()), None)),
-                );
+                let mut through = vec![(ty.clone(), Taken::Stored)];
+                // A mutex it lends is written where only a shared loan lends it, too.
+                through.extend((self.holder_positions(&ty).list.iter()).filter_map(|p| {
+                    let (lent, to, taken) = match p.kind {
+                        PosKind::Mut => (Mutability::Mut, p.ty.clone(), Taken::Stored),
+                        PosKind::Lock if p.lent => {
+                            let cell = Ty::Mutex(Box::new(p.ty.clone()));
+                            (Mutability::Shared, cell, Taken::Cell)
+                        }
+                        _ => return None,
+                    };
+                    (self.carries_borrow(&p.ty))
+                        .then(|| (Ty::Borrow(lent, Box::new(to), None), taken))
+                }));
                 let nodes: BTreeSet<usize> = (through.iter())
-                    .flat_map(|t| self.frontier(ctx, flow, (Some(t), Taken::Stored), &deps))
+                    .flat_map(|(t, taken)| self.frontier(ctx, flow, (Some(t), *taken), &deps))
                     .filter(|&x| !ctx.loan_marker(x))
                     .collect();
                 if !nodes.is_empty() {
@@ -3026,10 +3101,13 @@ impl<'p> Checker<'p> {
                 true => {
                     let deps = c.node.map(|n| flow.origins(n).iter().copied());
                     reached.extend(deps.into_iter().flatten());
-                    (
-                        c.node.into_iter().chain(c.state).collect(),
-                        self.lent_referents(c),
-                    )
+                    // Of an instance whose clauses are known here, only where one lends it.
+                    let own: BTreeSet<usize> = c.node.into_iter().chain(c.state).collect();
+                    let refs = match self.instance_lends(ctx, flow, c).is_disjoint(&own) {
+                        true => Some(Vec::new()),
+                        false => self.lent_referents(c),
+                    };
+                    (own, refs)
                 }
                 false => (BTreeSet::new(), Some(Vec::new())),
             })
@@ -3071,6 +3149,12 @@ impl<'p> Checker<'p> {
                     .filter(|o| !mine.contains(o))
                     .collect();
                 if !nodes.is_empty() && !kept.is_empty() {
+                    if ctx.self_ty.is_some() {
+                        let at = self.store_reach(ctx, flow, &nodes);
+                        for (h, kept) in self.gains(ctx, flow, &at, &kept, None) {
+                            self.glue_store(ctx, flow, h, &kept, span);
+                        }
+                    }
                     self.add_origins(ctx, flow, &nodes, &kept, None, span);
                 }
             }
@@ -4170,24 +4254,26 @@ impl<'p> Checker<'p> {
     /// since the callee reads through what `arg` borrows as it is at the call (R-Escape clause
     /// 1), and only the path's root is held to in the callee's body. Of a field of `v` where
     /// `held` says the result can point at none of that storage itself, only what the place
-    /// `arg` borrows (or is) holds now (`read_origins`, which only the place's root decides).
-    /// Either way, what the binder of each region `arg_ty` names gained, which every copy of a
-    /// handle into that region reaches through its type (R-Store clause 3).
+    /// `arg` borrows (or is) holds now (`read_origins`, which only the place's root decides):
+    /// nothing, of one that views a constant. `apart` asks so too of a range whose elements lend
+    /// apart, where that is something. Either way, what the binder of each region `arg_ty` names
+    /// gained, which every copy of a handle into that region reaches through its type (R-Store
+    /// clause 3).
     fn eval_sig_origin_path(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         path: &OriginPath,
         (arg, arg_ty): (&Expr, Option<&Ty>),
-        (arg_origins, held): (&BTreeSet<usize>, bool),
+        (arg_origins, held, apart): (&BTreeSet<usize>, bool, bool),
     ) -> BTreeSet<usize> {
         let base = match &arg.kind {
             ExprKind::Borrow(_, inner) => &**inner,
             _ => arg,
         };
-        let read = (held && path.path.len() > 1 && base.is_place())
+        let read = ((held || apart) && path.path.len() > 1 && base.is_place())
             .then(|| self.read_origins(ctx, flow, base))
-            .filter(|o| !o.is_empty());
+            .filter(|o| held || !o.is_empty());
         let mut out = read.unwrap_or_else(|| ctx.reach_atoms(flow, arg_origins));
         for binder in arg_ty
             .map(|t| self.region_owners(ctx, flow, t))
@@ -4201,19 +4287,30 @@ impl<'p> Checker<'p> {
     /// Whether a result of type `ret` points at no storage a parameter of type `param` lends, by
     /// their types: at most at what that storage holds shared borrows of (`eval_sig_origin_path`).
     /// What an `&mut` held there points to is lent through the parameter's borrow, as a reborrow
-    /// is (R-Loan clause 14), so a write through that `&mut` ends it.
-    fn lends_held_only(&self, ret: &Ty, param: Option<&Ty>) -> bool {
+    /// is (R-Loan clause 14), so a write through that `&mut` ends it. A foreign pointer leads to
+    /// anything (`Index::holds_foreign`): one there, or in the field the origin `path` declares.
+    fn lends_held_only(&self, ret: &Ty, param: Option<&Ty>, path: Option<&OriginPath>) -> bool {
         let lent = match param {
             Some(Ty::Borrow(_, lent, _)) => lent,
             Some(_) => return true,
             None => return false,
         };
-        let mut seen = vec![(**lent).clone()];
+        let field = match (path.map(|p| &p.path[..]), &**lent) {
+            (Some([_, x, ..]), Ty::Named(n, _, args)) => self.idx.field_ty(n, args, x),
+            _ => None,
+        };
+        let there = self.lent_through(lent);
+        let named = field.map(|t| self.lent_through(&t));
+        !(there.iter().any(|t| self.idx.may_borrow_into(ret, t))
+            || (named.as_ref().unwrap_or(&there).iter()).any(|t| self.idx.holds_foreign(t)))
+    }
+
+    /// The type `lent` of storage a borrow lends, and those of what the `&mut`s held there lead
+    /// to, which is lent with it.
+    fn lent_through(&self, lent: &Ty) -> Vec<Ty> {
+        let mut seen = vec![lent.clone()];
         let mut at = 0;
         while let Some(t) = seen.get(at).cloned() {
-            if self.idx.may_borrow_into(ret, &t) {
-                return false;
-            }
             at += 1;
             let mut held = Vec::new();
             self.borrow_positions(&t, &mut held);
@@ -4225,7 +4322,56 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        true
+        seen
+    }
+
+    /// What a call's answer of type `ret` depends on of the shapes of the storage `own` and of what
+    /// that reaches through its borrows (R-ShapeStable clause 7): those it can borrow into (clause
+    /// 10), each of the storage it lies in.
+    fn shape_lent(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &Flow,
+        ret: &Ty,
+        own: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        let mut there = ctx.storage_reach(flow, own);
+        there.retain(|&s| {
+            (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
+        });
+        self.shape_of(ctx, there, false)
+    }
+
+    /// What a call's answer of type `ret` that declares no origins may hold of arguments of types
+    /// `pts` and origins `origins` (R-Escape clause 2): of the storage a borrow lends that no borrow
+    /// in `ret` can point at, only what that storage holds. Every type that hides one, a type
+    /// parameter, a handle, code or a box of it, may point anywhere.
+    fn pointed_at(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        ret: &Ty,
+        (pts, origins): (&[Ty], &[BTreeSet<usize>]),
+    ) -> BTreeSet<usize> {
+        let open = |t: &Ty| {
+            let mut named = Vec::new();
+            super::tywalk::ty_params(t, &mut named);
+            !named.is_empty()
+        };
+        let mut borrows = Vec::new();
+        self.borrow_positions(ret, &mut borrows);
+        let plain = !open(ret) && borrows.iter().all(|b| matches!(b, Ty::Borrow(..)));
+        let held = (origins.iter().enumerate())
+            .flat_map(|(i, o)| match pts.get(i) {
+                Some(p @ Ty::Borrow(..))
+                    if plain && !open(p) && self.lends_held_only(ret, Some(p), None) =>
+                {
+                    ctx.contents(flow, o)
+                }
+                _ => o.clone(),
+            })
+            .collect();
+        ctx.reach_handed(flow, &held)
     }
 
     /// R-Home for capability `c` supplied for `p` of `unit`: the slot of `p`'s region (`_`
@@ -4976,6 +5122,7 @@ impl<'p> Checker<'p> {
             let kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
+            self.glue_store(ctx, flow, x, &kept, *span);
             self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
         }
         // What it stored behind the payload's own `&mut`s lies where those point (clause 9).
@@ -5909,6 +6056,7 @@ impl<'p> Checker<'p> {
             rparams: &rparams,
             wanted: &wanted,
             settle,
+            ensures: promises,
             perform: None,
             apart: &apart,
             lockless: false,
@@ -6001,12 +6149,17 @@ impl<'p> Checker<'p> {
                 }
                 ctx.reach_handed(flow, &held)
             }
-            None => ctx.reach_handed(flow, &a.origins.iter().flatten().copied().collect()),
+            None => self.pointed_at(ctx, flow, &ret_sub, (&pts, &a.origins)),
         };
         a.locks = got
             .iter()
             .any(|c| RootEffect::from_name(&c.sig.effect).is_none_or(|r| r == RootEffect::Lock));
         a.gains.clone_from(&summary.gains);
+        if ctx.self_ty.is_some() {
+            for i in &summary.unstored {
+                a.gains.entry(*i).and_modify(|from| _ = from.remove(i));
+            }
+        }
         // It stores there none of the borrows its parameters are, where it can only move values;
         // one it is handed as a type parameter's value (`v: V`, `V = &Int`) moves whole.
         let marked =
@@ -6059,7 +6212,7 @@ impl<'p> Checker<'p> {
             );
         }
         let lends = (f.ret.declared_origins()).is_some_and(|d| d.iter().any(|p| p.range.is_some()));
-        let inert = (promises || lends) && args.iter().all(|a| self.inert(ctx, a));
+        let inert = lends && args.iter().all(|a| self.inert(ctx, a));
         if let Some((before, ghosts, from)) = entry {
             let params: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
             let after = std::mem::replace(&mut flow.facts, before);
@@ -6073,7 +6226,7 @@ impl<'p> Checker<'p> {
         // The callee's result facts over the arguments' values at its entry (R-EnsureFact
         // clause 3), read before what it writes is forgotten.
         let promise = self.fn_promise(&f);
-        let ensured = self.ensured_at_call(ctx, flow, &promise, (args, inert));
+        let ensured = self.ensured_at_call(ctx, flow, &promise, (args, &a.lens));
         // A value the callee sees only at its own type parameters (`opaque`) is written by
         // nothing it runs but the glue destroying it.
         let opaque: Vec<bool> = (tys.iter().enumerate())
@@ -6165,12 +6318,12 @@ impl<'p> Checker<'p> {
             Some((mutability, _, declared)) => {
                 let mut set = BTreeSet::new();
                 for (path, i, arg, ao) in declared_args(declared, f.params, args, brought) {
-                    let held = self.lends_held_only(&ret_sub, pts.get(i));
+                    let held = self.lends_held_only(&ret_sub, pts.get(i), Some(path));
                     let at = (arg, tys.get(i));
                     // A range is its elements' node, which has the argument's loans apart.
                     let ranged = path.range.is_some();
                     let mut deps =
-                        self.eval_sig_origin_path(ctx, flow, path, at, (ao, held || ranged));
+                        self.eval_sig_origin_path(ctx, flow, path, at, (ao, held, ranged));
                     // A borrow into a shape the argument reaches (an element, a payload, one
                     // behind a borrow the storage holds) ends where this code changes that shape
                     // (R-ShapeStable clause 7), if the result's type can hold one (clause 10).
@@ -6181,7 +6334,7 @@ impl<'p> Checker<'p> {
                     {
                         let own =
                             (arg_lent.get(i).cloned().flatten()).unwrap_or_else(|| ao.clone());
-                        let shape = self.shape_of(ctx, ctx.storage_reach(flow, &own), false);
+                        let shape = self.shape_lent(ctx, flow, &ret_sub, &own);
                         ctx.nodes.note_lent_tie(&shape, &tie_notes[i]);
                         deps.extend(shape);
                     }
@@ -6197,12 +6350,23 @@ impl<'p> Checker<'p> {
                     let lent = lends.then_some(path).and_then(|path| {
                         // They lie in the storage the argument points to, not in what that
                         // holds borrows of, at the place its own loans say.
-                        let of = match arg_lent.get(i) {
+                        let mut of: BTreeSet<usize> = match arg_lent.get(i) {
                             Some(Some(own)) => (own.iter().copied())
                                 .chain(ctx.own_loans(flow, ao))
                                 .collect(),
                             _ => ao.clone(),
                         };
+                        // Of several it may be, they lie where one of their type can.
+                        let several = of.iter().filter(|x| ctx.stood_ty(**x).is_some()).nth(1);
+                        if several.is_some()
+                            && let Some((_, Ty::Slice(t), _)) = ret_sub.declared_borrow()
+                        {
+                            let stores =
+                                |x: &usize| (ctx.stood_ty(*x)).map(|s| self.idx.may_store(s, t));
+                            if of.iter().any(|x| stores(x) == Some(true)) {
+                                of.retain(|x| stores(x) != Some(false));
+                            }
+                        }
                         // The marks of the borrow go with the result, below: code that only moves
                         // values out of the elements leaves them (`past_borrow`).
                         let mut held = deps.clone();
@@ -6237,7 +6401,7 @@ impl<'p> Checker<'p> {
                                     flow,
                                     path,
                                     at,
-                                    (ao, false),
+                                    (ao, false, false),
                                 ));
                             }
                             set.extend(deps);
@@ -6268,7 +6432,7 @@ impl<'p> Checker<'p> {
                         }
                         let own =
                             (arg_lent.get(i).cloned().flatten()).unwrap_or_else(|| ao.clone());
-                        let shape = self.shape_of(ctx, ctx.storage_reach(flow, &own), false);
+                        let shape = self.shape_lent(ctx, flow, &ret_sub, &own);
                         ctx.nodes.note_lent_tie(&shape, &tie_notes[i]);
                         set.extend(shape);
                     }
@@ -8406,6 +8570,7 @@ impl<'p> Checker<'p> {
             (
                 ArgTypes::Checked,
                 Seed {
+                    ensures: !decl.ensures.is_empty(),
                     perform: Some((runs, &seen)),
                     apart: &apart,
                     ..Seed::NONE
@@ -8419,9 +8584,8 @@ impl<'p> Checker<'p> {
         self.held_lits.truncate(mark);
         self.held_spots.truncate(spots);
         // The op's result facts, as a callee's (R-EnsureFact clause 7).
-        let inert = !decl.ensures.is_empty() && args.iter().all(|x| self.inert(ctx, x));
         let promise = self.op_promise(&info.sig.effect, &decl);
-        let ensured = self.ensured_at_call(ctx, flow, &promise, (args, inert));
+        let ensured = self.ensured_at_call(ctx, flow, &promise, (args, &a.lens));
         // The clause's body is unseen here: it writes what the op's parameter types name
         // through handles (R-Spawn clause 22), and what its instance's state holds; each
         // parameter sees the storage its type reaches, raw storage too, as it is handed on.
@@ -8484,9 +8648,9 @@ impl<'p> Checker<'p> {
             (Some(declared), _) => {
                 let mut set = BTreeSet::new();
                 for (path, i, arg, ao) in declared_args(declared, &decl.params, args, &a.origins) {
-                    let held = self.lends_held_only(&decl.ret, pts.get(i));
+                    let held = self.lends_held_only(&decl.ret, pts.get(i), Some(path));
                     let at = (arg, a.tys.get(i));
-                    set.extend(self.eval_sig_origin_path(ctx, flow, path, at, (ao, held)));
+                    set.extend(self.eval_sig_origin_path(ctx, flow, path, at, (ao, held, false)));
                     // A clause may hand out a borrow into a shape the argument reaches, which
                     // ends where this code changes that shape (R-ShapeStable clause 7).
                     if let Some(Ty::Borrow(..)) = pts.get(i) {
@@ -8509,7 +8673,7 @@ impl<'p> Checker<'p> {
             }
             // The clause reads through the borrows it is given as they are here (R-Escape
             // clause 1).
-            (None, None) => ctx.reach_handed(flow, &a.all_origins()),
+            (None, None) => self.pointed_at(ctx, flow, &decl.ret, (&pts, &a.origins)),
         };
         // The instance and what it depends on must still be owned (R-Escape), on this thread.
         self.perform_use(ctx, flow, &info, cap, span);

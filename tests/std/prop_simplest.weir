@@ -1,0 +1,201 @@
+// How simple `std::prop` makes a case, and which it comes to: numbers alone, equal ones together, a
+// thing that happens late, loops of many rounds; a type that holds itself ends whichever variant it
+// declares first; a fuzzer's bytes are a case.
+use std::buf::{Buf};
+use std::debug::{Debug, DeriveDebug};
+use std::panic::{catch_panic};
+use std::prop::{Arbitrary, Case, DeriveArbitrary, Failure, any, any_in, check_bytes, check_n, find, kept};
+use std::rand::{Draw};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_some, expect_panic};
+
+fn kept_as(f: Option<Failure>) -> String with Panic {
+    let Failure { kept, .. } = assert_some(f);
+    kept
+}
+
+// The greatest value and the middle one come early among the simple cases, and are not simple.
+#[test]
+fn a_simple_case_with_a_wide_number() with Alloc, Panic {
+    let sum = kept_as(
+        find(100, || {
+            let xs: Buf<u16> = any();
+            let n = 0;
+            for &x in &xs { n += Int::from(x) };
+            assert(n < 1500, "1500")
+        }),
+    );
+    assert_eq(sum.as_bytes(), b"1.1500");
+    let equal = kept_as(
+        find(100, || {
+            let (a, b): (u32, u32) = any();
+            assert(a != b || a < 100, "equal")
+        }),
+    );
+    assert_eq(equal.as_bytes(), b"100.100")
+}
+
+#[test]
+fn three_that_must_be_equal() with Alloc, Panic {
+    let f = kept_as(
+        find(400, || {
+            let (a, b, c): (u32, u32, u32) = any();
+            assert(a != b || b != c || a < 100, "alike")
+        }),
+    );
+    assert_eq(f.as_bytes(), b"100.100.100")
+}
+
+// The third fault, wherever it was: as soon as may be, and its rounds are gone.
+#[test]
+fn what_comes_late_comes_soon() with Alloc, Panic {
+    let f = kept_as(
+        find(200, || {
+            let (steps, faults) = (any_in(0..50), 0);
+            for _ in 0..steps + 12 { if fault(10) { faults += 1 } };
+            assert(faults < 3, "a third")
+        }),
+    );
+    assert_eq(f.as_bytes(), b"0.1.1.1")
+}
+
+fn last(n: Int) with Case, Panic {
+    let said = 0;
+    for _ in 0..n { said = any_in(0..3) };
+    assert(said < 2, "the last")
+}
+
+#[test]
+fn a_run_of_zeros_is_written_short() with Alloc, Panic {
+    let f = kept_as(find(60, || last(9)));
+    assert_eq(f.as_bytes(), b"*8.2");
+    assert(catch_panic(|| kept("*8.1", || last(9))) == Ok(()), "it fits");
+    assert_eq(
+        expect_panic(|| kept("*8.1", || last(8))),
+        "kept: the property draws something else now",
+    );
+    assert_eq(expect_panic(|| kept("*x", || last(8))), "kept: the text is no case's")
+}
+
+// Each declares first a variant that holds the enum, one through the other.
+enum Tree {
+    Fork(Box<Tree>, Box<Tree>),
+    Named { tree: Box<Tree>, n: u8 },
+    Leaf(u8),
+}
+
+enum Even {
+    Next(Box<Odd>),
+    Zero,
+}
+
+enum Odd {
+    Next(Box<Even>),
+    Both(Even, Box<Odd>),
+    One,
+}
+
+// Its derive sees no `Box`, and that it does not end.
+struct Hidden {
+    of: Box<Knot>,
+}
+
+enum Knot {
+    Tied(Hidden),
+    Loose,
+}
+
+impl Debug for Hidden = DeriveDebug;
+
+impl Arbitrary for Hidden = DeriveArbitrary;
+
+impl Debug for Knot = DeriveDebug;
+
+impl Arbitrary for Knot = DeriveArbitrary;
+
+impl Debug for Tree = DeriveDebug;
+
+impl Arbitrary for Tree = DeriveArbitrary;
+
+impl Debug for Even = DeriveDebug;
+
+impl Arbitrary for Even = DeriveArbitrary;
+
+impl Debug for Odd = DeriveDebug;
+
+impl Arbitrary for Odd = DeriveArbitrary;
+
+fn leaves(t: &Tree) -> Int with Panic {
+    match t {
+        Fork(a, b) => leaves(a) + leaves(b),
+        Named { tree, .. } => leaves(tree),
+        Leaf(_) => 1,
+    }
+}
+
+#[test]
+fn a_type_that_holds_itself_first() with Alloc, Panic {
+    let f = kept_as(
+        find(100, || {
+            let t: Tree = any();
+            assert(leaves(&t) < 3, "three leaves")
+        }),
+    );
+    // A fork of a fork and a leaf, though a leaf is declared last.
+    assert_eq(f.as_bytes(), b"1.1");
+    let forks = 0;
+    check_n(100, || {
+        let _: Even = any();
+        if any::<Tree>() is Fork(_, _) { forks += 1 }
+    });
+    assert(forks > 3, "every variant comes")
+}
+
+// Deep, and then it ends all the same.
+#[test]
+fn one_whose_derive_does_not_see_it() with Alloc, Panic {
+    let loose = 0;
+    check_n(2, || { if any::<Knot>() is Loose { loose += 1 } });
+    assert(loose < 2, "both")
+}
+
+#[test]
+fn a_fuzzer_says_the_case() with Alloc, Panic {
+    let prop = |b: &[u8]| check_bytes(b, || {
+        let (n, xs): (u16, Buf<u8>) = any();
+        assert(n < 0x200 || xs.len() < 2, "found")
+    });
+    // Two bytes for the number, one for each round and one for its element.
+    prop(b"\x01\xff\x01a\x01b");
+    prop(b"\x02\x00\x01a");
+    prop(b"");
+    // No byte is the simplest case.
+    check_bytes(b"", || {
+        let (n, xs): (u16, Buf<u8>) = any();
+        assert(n == 0 && xs.is_empty(), "the simplest")
+    });
+    let r = catch_panic(
+        || check_bytes(b"\x02\x00\x01a\x01b\x01c", || {
+            let (n, xs): (u16, Buf<u8>) = any();
+            assert(n < 0x200 || xs.len() < 2, "found")
+        }),
+    );
+    assert(r == Err("found"), "the bytes hold one that fails")
+}
+
+fn main() with Alloc, Panic, Stdout {
+    println("a case of a fuzzer's");
+    check_bytes(b"\x07\x01\x05\x01\x09\x01\x05", || {
+        let limit = any_in(1u8..=9);
+        let xs: Buf<u8> = any();
+        for x in &xs { assert(*x <= limit, "over the limit") }
+    })
+}
+
+//> a case of a fuzzer's
+//> outcome: halt "over the limit" at 191:24
+//> trace:
+//> the bytes fail with
+//>   1 b"\x02"
+//> to keep it: kept("0.1.2", …)
+//> , fatal:over the limit

@@ -133,6 +133,8 @@ struct Change {
     moved: Buf<(NodeId, NodeId)>,
     // The directories the moved ones went beneath, up to the root.
     over: Buf<NodeId>,
+    // The directory it removed, or put another in the place of, which had to be empty.
+    gone: Option<NodeId>,
     // Of a rename: that the two names swapped.
     swaps: Bool,
     // As a write's; a later change that stands on it revives it.
@@ -146,10 +148,12 @@ impl Change {
         self.edits.iter().any(|e| e.dir == d)
     }
 
-    // Whether it stands on `on`, made before it: they changed entries of one directory, or it moved a
-    // directory beneath one that `on` moved, which would be beneath itself were `on` alone taken back.
+    // Whether it stands on `on`, made before it: they changed entries of one directory, or it removed a
+    // directory that `on` changed an entry of, which would not be empty were `on` alone taken back, or
+    // it moved a directory beneath one that `on` moved, which would be beneath itself.
     fn stands_on(&self, on: &Change) -> Bool {
         for e in &self.edits { if on.changed(e.dir) { return true } };
+        if let Some(d) = self.gone && on.changed(d) { return true };
         for m in &on.moved { if self.over.contains(&m.0) { return true } };
         false
     }
@@ -157,6 +161,9 @@ impl Change {
 
 pub struct Tree {
     rows: Table<NodeId, Row>,
+    // Every file that holds a write no sync made durable, and maybe some that did (`marked`): what a
+    // crash looks at, not each file the run made.
+    unsynced_in: Buf<NodeId>,
     // The number of the next node made here, whatever was brought meanwhile.
     ino: usize,
     // The changes of names that no sync made durable, oldest first.
@@ -191,12 +198,14 @@ pub struct Access: forget copy {
     pub append: Bool,
     // A link at the path's end is refused.
     no_follow: Bool,
+    // The close brings nothing to the device.
+    pub unsynced: Bool,
 }
 
 impl Access {
     // The flags of `op_openat`, or `None` for no request it knows.
     pub fn of(flags: i64) -> Option<Access> {
-        if flags & !511 != 0 { return None };
+        if flags & !1023 != 0 { return None };
         let a = Access {
             read: flags & 1 != 0,
             write: flags & 2 != 0,
@@ -207,12 +216,13 @@ impl Access {
             map: flags & 64 != 0,
             append: flags & 128 != 0,
             no_follow: flags & 256 != 0,
+            unsynced: flags & 512 != 0,
         };
         let sound = if a.directory {
-            !(a.write || a.create || a.truncate || a.exclusive || a.map || a.append)
+            !(a.write || a.create || a.truncate || a.exclusive || a.map || a.append || a.unsynced)
         } else {
             (a.read || a.write)
-                && (a.write || !a.create && !a.truncate && !a.append)
+                && (a.write || !a.create && !a.truncate && !a.append && !a.unsynced)
                 && (a.create || !a.exclusive)
                 && !(a.map && a.write)
         };
@@ -307,7 +317,14 @@ fn find(
 impl Tree {
     // A tree of one directory, the root, which is empty.
     pub fn new(now: i64) -> Tree with Alloc, Panic {
-        let t = Tree { rows: Table::new(), ino: 1, changes: Buf::new(), now, by: 0 };
+        let t = Tree {
+            rows: Table::new(),
+            unsynced_in: Buf::new(),
+            ino: 1,
+            changes: Buf::new(),
+            now,
+            by: 0,
+        };
         let root = NodeId(0);
         t.make(Node::Dir { entries: Buf::new(), parent: root }, 0o755);
         t
@@ -562,14 +579,39 @@ impl Tree {
         self.reclaim(n)
     }
 
-    // A file's bytes go once nothing links it, holds it open or could link it again.
+    // Whether no directory has `n`, and no crash could give it to one again.
+    fn is_lost(&self, n: NodeId) -> Bool with Panic {
+        self.rows.at(n).names == 0
+            && !self.changes.iter().any(|c| c.edits.iter().any(|e| e.was == Some(n)))
+    }
+
+    // What `n` holds goes once nothing links it, holds it open or could link it again: a file's bytes,
+    // or a directory's entries, with what no other directory has and with the unsynced changes of
+    // them, of which no crash can show anything.
     fn reclaim(&mut self, n: NodeId) with Alloc, Panic {
-        let r = self.rows.at_mut(n);
-        if r.names != 0 { return };
-        let Node::File(f) = &mut r.node else { return };
-        if f.opens != 0 { return };
-        for c in &self.changes { for e in &c.edits { if e.was == Some(n) { return } } };
-        f.empty()
+        let todo: Buf<NodeId> = Buf::new();
+        loop {
+            if self.is_lost(n) {
+                match &mut self.rows.at_mut(n).node {
+                    File(f) => if f.opens == 0 { f.empty() },
+                    Dir { entries, .. } => {
+                        let from = todo.len();
+                        while let Some(e) = entries.pop() { todo.push(e.node) };
+                        for &m in &todo[from..] { self.rows.at_mut(m).names -= 1 };
+                        for c in &mut self.changes {
+                            if !c.changed(n) { continue };
+                            for e in &c.edits {
+                                if e.dir == n && let Some(m) = e.was { todo.push(m) }
+                            };
+                            c.edits.retain(|e| e.dir != n)
+                        };
+                        self.changes.retain(|c| !c.edits.is_empty())
+                    },
+                    Link(_) => (),
+                }
+            };
+            n = todo.pop() ?? return
+        }
     }
 
     // Records a change of names. The directories it changes are written again, and with them what a
@@ -579,6 +621,12 @@ impl Tree {
         Alloc,
         Panic,
     {
+        let gone = None;
+        for e in &edits {
+            if let Some(n) = e.was && self.is_dir(n) && !moved.iter().any(|m| m.0 == n) {
+                gone = Some(n)
+            }
+        };
         let over: Buf<NodeId> = Buf::new();
         for m in &moved {
             // It went where the other edit is.
@@ -589,7 +637,7 @@ impl Tree {
                 over.push(d)
             }
         };
-        self.changes.push(Change { edits, moved, over, swaps, doomed: false, by: self.by });
+        self.changes.push(Change { edits, moved, over, gone, swaps, doomed: false, by: self.by });
         if self.changes.iter().any(|c| c.doomed) {
             let mark: Buf<Bool> = Buf::new();
             mark.resize(self.changes.len(), false);
@@ -647,14 +695,18 @@ impl Tree {
         }
     }
 
-    // The program `name` of the system's own directory, `bin` at the root, opened.
-    pub fn program(&mut self, name: &[u8]) -> NodeId with Alloc, Panic, Throw<Refused> {
+    // The program `name` of `bin` in directory `cwd`, opened.
+    pub fn program(&mut self, cwd: NodeId, name: &[u8]) -> NodeId with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
         if name is b"" | b"." | b".." || name.contains(&b'/') || name.contains(&0) {
             throw(EINVAL)
         };
         let path: Buf<u8> = Buf::from_slice(b"bin/");
         path.extend_from_slice(name);
-        let n = self.walk(self.root(), &path, true);
+        let n = self.walk(cwd, &path, true);
         if !self.runs(n) { throw(EACCES) };
         self.here(n);
         let File(f) = &mut self.rows.at_mut(n).node else { throw(EACCES) };
@@ -927,6 +979,7 @@ impl Tree {
         if from.is_empty() { return };
         if FILE_MAX < off || FILE_MAX - off < from.len() { throw(Refused::Memory) };
         let by = self.by;
+        self.marked(n);
         let Node::File(f) = &mut self.rows.at_mut(n).node else { return };
         let (len, before) = (from.len(), f.bytes.len());
         let old = Buf::from_slice(&f.bytes[off.min(before)..(off + len).min(before)]);
@@ -939,6 +992,7 @@ impl Tree {
     pub fn resize(&mut self, n: NodeId, len: usize) -> Bool with Alloc, Panic, Throw<Refused> {
         if FILE_MAX < len { throw(Refused::Memory) };
         let by = self.by;
+        self.marked(n);
         let Node::File(f) = &mut self.rows.at_mut(n).node else { return false };
         let before = f.bytes.len();
         if len != before {
@@ -1035,13 +1089,32 @@ impl Tree {
         mark
     }
 
-    fn file_of(&self, who: i64) -> Option<NodeId> {
-        for (n, r) in self.rows.enumerate() {
+    fn file_of(&self, who: i64) -> Option<NodeId> with Panic {
+        let first: Option<NodeId> = None;
+        for &n in &self.unsynced_in {
+            if let Some(m) = first && m.0 <= n.0 { continue };
+            let r = self.rows.at(n);
             if r.names == 0 { continue };
             let Node::File(f) = &r.node else { continue };
-            if f.unsynced.iter().any(|w| who == -1 || w.by == who) { return Some(n) }
+            if f.unsynced.iter().any(|w| who == -1 || w.by == who) { first = Some(n) }
         };
-        None
+        first
+    }
+
+    // File `n` is about to hold an unsynced write.
+    fn marked(&mut self, n: NodeId) with Alloc, Panic {
+        if self.is_unsynced(n) { return };
+        let all = replace(&mut self.unsynced_in, Buf::new());
+        all.retain(|m| self.is_unsynced(*m));
+        all.push(n);
+        self.unsynced_in = all
+    }
+
+    fn is_unsynced(&self, n: NodeId) -> Bool with Panic {
+        match &self.rows.at(n).node {
+            File(f) => !f.unsynced.is_empty(),
+            _ => false,
+        }
     }
 
     // In how many ways a crash of `who` can leave its first item; 0 where it has none.
@@ -1077,7 +1150,7 @@ impl Tree {
                     || match how {
                         Lost => true,
                         Kept => false,
-                        Torn(_) | Lengths => Some(i) == last,
+                        Torn(_) | Lengths | Hole => Some(i) == last,
                     };
                 if goes { lost.push(c) } else { kept.push(c) }
             };
@@ -1167,7 +1240,7 @@ impl Tree {
                 let lost = match how {
                     Lost => true,
                     Kept => false,
-                    Torn(_) | Lengths => Some(i) == last,
+                    Torn(_) | Lengths | Hole => Some(i) == last,
                 };
                 let fate = if c.doomed {
                     Fate::Doomed
@@ -1185,6 +1258,7 @@ impl Tree {
         let how = f.crash(how);
         let last = None;
         for w in &f.unsynced, i in 0.. { if !w.doomed { last = Some(i) } };
+        let first = oldest(&f.unsynced);
         for w in &f.unsynced, i in 0.. {
             let fate = if w.doomed {
                 Fate::Doomed
@@ -1192,6 +1266,7 @@ impl Tree {
                 match how {
                     Lost => Fate::Goes,
                     Lengths if w.to.is_none() => Fate::Goes,
+                    Hole if Some(i) == first => Fate::Goes,
                     // Of one byte no half is left, nor of a length.
                     Torn(Prefix) if Some(i) == last && w.len < 2 => Fate::Goes,
                     Torn(_) if Some(i) == last && w.to.is_some() => Fate::Goes,
@@ -1313,6 +1388,9 @@ enum Crash: forget copy {
     // Of a file, each change of its length kept and each write lost: the length went to the journal
     // and the data nowhere.
     Lengths,
+    // Of a file, its oldest write lost and each later change kept: the disk wrote them in another order
+    // than the program, which no sync between them forbids.
+    Hole,
 }
 
 // What of a write torn in two halves reached the disk. Bytes that did not read as before it, zeros past
@@ -1343,14 +1421,37 @@ impl File {
         self.unsynced.clear()
     }
 
-    // Which outcome `how` is: the one past the others where a length and the data may part.
+    // Which outcome `how` is: past the others, the one where a length and the data part, then the one
+    // that leaves a hole.
     fn crash(&self, how: i64) -> Crash with Panic {
-        if self.lengths_part() && how == self.tears() { Lengths } else { Crash::of(how) }
+        if self.lengths_part() && how == self.tears() {
+            Lengths
+        } else if self.has_hole() && how == self.ways() - 1 {
+            Hole
+        } else {
+            Crash::of(how)
+        }
     }
 
     // In how many ways a crash leaves its writes.
     fn ways(&self) -> i64 with Panic {
-        self.tears() + if self.lengths_part() { 1 } else { 0 }
+        self.tears() + if self.lengths_part() { 1 } else { 0 } + if self.has_hole() { 1 } else { 0 }
+    }
+
+    // Whether it has two writes not doomed, of which the disk may write the later alone, which is not
+    // all kept: not where a later one covers the oldest.
+    fn has_hole(&self) -> Bool with Panic {
+        let ws = &self.unsynced;
+        let first = oldest(ws) ?? return false;
+        let (lo, hi) = (ws[first].off, ws[first].off + ws[first].len);
+        let later = false;
+        for i in first + 1..ws.len() {
+            let w = &ws[i];
+            if w.doomed || w.to.is_some() { continue };
+            if w.off <= lo && hi <= w.off + w.len { return false };
+            later = true
+        };
+        later
     }
 
     // Whether it has a change of length and a write, neither doomed, which the disk may part and no
@@ -1406,6 +1507,11 @@ impl File {
     }
 }
 
+// The oldest write not doomed, which `Hole` loses.
+fn oldest(ws: &Buf<Write>) -> Option<usize> {
+    ws.position(|w| !w.doomed && w.to.is_none())
+}
+
 fn grow(bytes: &mut Buf<u8>, len: usize) with Alloc {
     if bytes.len() < len { bytes.resize(len, 0) }
 }
@@ -1425,12 +1531,14 @@ fn put(bytes: &mut Buf<u8>, off: usize, b: &[u8]) with Alloc, Panic {
 fn settle(bytes: &mut Buf<u8>, ws: &Buf<Write>, how: Crash) with Alloc, Panic {
     let last = None;
     for w in ws, i in 0.. { if !w.doomed { last = Some(i) } };
+    let first = oldest(ws);
     let whole = |i: usize| !ws[i].doomed
         && match how {
             Lost => false,
             Kept => true,
             Torn(_) => Some(i) != last,
             Lengths => ws[i].to.is_some(),
+            Hole => Some(i) != first,
         };
     let from = 0;
     while from < ws.len() && whole(from) { from += 1 };
@@ -1438,7 +1546,7 @@ fn settle(bytes: &mut Buf<u8>, ws: &Buf<Write>, how: Crash) with Alloc, Panic {
     for i in (from..ws.len()).iter().rev() {
         let w = &ws[i];
         data.push(
-            if w.doomed || how is Crash::Lost | Crash::Lengths {
+            if w.doomed || how is Crash::Lost | Crash::Lengths || how is Hole && Some(i) == first {
                 Buf::new()
             } else {
                 Buf::from_slice(&bytes[w.off..w.off + w.len])

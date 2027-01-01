@@ -1,0 +1,457 @@
+// Lua's numbers: arithmetic, comparison, and their text.
+use std::buf::{Buf};
+use std::bytes::{hex_digit, put_int};
+use std::string::{append_fmt, fit, float_fmt};
+use std::test::{assert, assert_eq};
+use value::{Value};
+
+pub enum BinOp: copy {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    IDiv,
+    BAnd,
+    BOr,
+    BXor,
+    Shl,
+    Shr,
+}
+
+impl BinOp {
+    // The metamethod that answers for operands which are not numbers.
+    pub fn event(self) -> &[u8] {
+        match self {
+            Add => b"__add",
+            Sub => b"__sub",
+            Mul => b"__mul",
+            Div => b"__div",
+            Mod => b"__mod",
+            Pow => b"__pow",
+            IDiv => b"__idiv",
+            BAnd => b"__band",
+            BOr => b"__bor",
+            BXor => b"__bxor",
+            Shl => b"__shl",
+            Shr => b"__shr",
+        }
+    }
+
+    pub fn is_bitwise(self) -> Bool {
+        self is BAnd | BOr | BXor | Shl | Shr
+    }
+}
+
+pub enum Fault: copy {
+    NotNumbers,
+    NoInteger,
+    DivideByZero,
+    ModuloZero,
+}
+
+// `x op y` of two numbers. Integers wrap; `/` and `^` work on floats.
+pub fn compute(op: BinOp, x: Value, y: Value) -> Result<Value, Fault> {
+    if !(x is Integer(_) | Float(_)) || !(y is Integer(_) | Float(_)) { return Err(NotNumbers) };
+    if op.is_bitwise() {
+        let (a, b) = (to_integer(x).ok_or(NoInteger)?, to_integer(y).ok_or(NoInteger)?);
+        return bitwise(op, a, b).ok_or(NotNumbers).map(|n| Integer(n))
+    };
+    if let (Integer(a), Integer(b)) = (x, y) && !(op is Div | Pow) {
+        return match op {
+            Add => Ok(Integer(a +% b)),
+            Sub => Ok(Integer(a -% b)),
+            Mul => Ok(Integer(a *% b)),
+            Mod => modulo(a, b).ok_or(ModuloZero).map(|n| Integer(n)),
+            _ => floor_div(a, b).ok_or(DivideByZero).map(|n| Integer(n)),
+        }
+    };
+    let (Some(a), Some(b)) = (to_float(x), to_float(y)) else { return Err(NotNumbers) };
+    Ok(
+        Float(match op {
+            Add => a + b,
+            Sub => a - b,
+            Mul => a * b,
+            Div => a / b,
+            Mod => float_modulo(a, b),
+            Pow => if b == 2.0 { a * a } else { a.powf(b) },
+            _ => (a / b).floor(),
+        }),
+    )
+}
+
+// `x op y` of two integers, for a bitwise operator.
+#[inline]
+pub fn bitwise(op: BinOp, a: i64, b: i64) -> Option<i64> {
+    Some(match op {
+        BAnd => a & b,
+        BOr => a | b,
+        BXor => a ^ b,
+        Shl => shift_left(a, b),
+        Shr => if b == i64::MIN { 0 } else { shift_left(a, 0 -% b) },
+        _ => return None,
+    })
+}
+
+// The integer that a number is.
+pub fn to_integer(v: Value) -> Option<i64> {
+    match v {
+        Integer(n) => Some(n),
+        Float(x) => i64::try_from(x),
+        _ => None,
+    }
+}
+
+fn shift_left(a: i64, by: i64) -> i64 {
+    let bits = a.wrap::<u64>();
+    if 0 <= by < 64 {
+        (bits << by.wrap::<u64>() % 64).wrap()
+    } else if -64 < by < 0 {
+        (bits >> (0 -% by).wrap::<u64>() % 64).wrap()
+    } else {
+        0
+    }
+}
+
+// Rounded down, where `/` rounds toward zero. `None` on a zero divisor.
+#[inline]
+pub fn floor_div(a: i64, b: i64) -> Option<i64> {
+    if b == 0 { return None };
+    if b == -1 { return Some(0 -% a) };
+    let q = a / b;
+    Some(if a % b != 0 && (a ^ b) < 0 { q -% 1 } else { q })
+}
+
+// The remainder of `floor_div`, of the divisor's sign.
+#[inline]
+pub fn modulo(a: i64, b: i64) -> Option<i64> {
+    if b == 0 { return None };
+    if b == -1 { return Some(0) };
+    let r = a % b;
+    Some(if r != 0 && (r ^ b) < 0 { r +% b } else { r })
+}
+
+#[inline]
+pub fn float_modulo(a: f64, b: f64) -> f64 {
+    let r = a % b;
+    if r < 0.0 && 0.0 < b || 0.0 < r && b < 0.0 { r + b } else { r }
+}
+
+#[inline]
+pub fn to_float(v: Value) -> Option<f64> {
+    match v {
+        Integer(n) => Some(n.nearest::<f64>()),
+        Float(x) => Some(x),
+        _ => None,
+    }
+}
+
+// 2^63, the first float past every integer.
+const TOP: f64 = 9223372036854775808.0;
+
+// `x < y` of two numbers, exact where an integer is past what a float holds.
+pub fn less(x: Value, y: Value) -> Option<Bool> {
+    Some(match (x, y) {
+        (Integer(a), Integer(b)) => a < b,
+        (Float(a), Float(b)) => a < b,
+        (Integer(a), Float(b)) => b >= TOP || !b.is_nan() && a < b.ceil().sat::<i64>(),
+        (Float(a), Integer(b)) => a < -TOP || !a.is_nan() && a.floor().sat::<i64>() < b,
+        _ => return None,
+    })
+}
+
+// `x <= y` of two numbers.
+pub fn at_most(x: Value, y: Value) -> Option<Bool> {
+    Some(match (x, y) {
+        (Integer(a), Integer(b)) => a <= b,
+        (Float(a), Float(b)) => a <= b,
+        (Integer(_), Float(b)) if b.is_nan() => false,
+        (Float(a), Integer(_)) if a.is_nan() => false,
+        _ => !less(y, x)?,
+    })
+}
+
+// The number that `b` spells, spaces around it allowed: what the lexer reads and `tonumber` takes.
+pub fn parse(b: &[u8]) -> Option<Value> {
+    let text = b.trim();
+    let (negative, digits) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    if let [b'0', b'x' | b'X', hex @ ..] = digits { return parse_hex(hex, negative) };
+    // `parse_f64` would take `inf` and `nan` too.
+    if !(digits is [b'0'..=b'9' | b'.', ..]) { return None };
+    // Past the integers a decimal numeral is a float.
+    if let Ok(n) = text.parse_i64() { return Some(Integer(n)) };
+    Some(Float(text.parse_f64().ok()?))
+}
+
+// After `0x`: an integer of the low 64 bits, or, with a point or a binary exponent, a float.
+fn parse_hex(b: &[u8], negative: Bool) -> Option<Value> {
+    let bits: u64 = 0;
+    let value = 0.0;
+    // The power of two that the digits after the point have moved `value` by.
+    let scale: Int = 0;
+    let (digits, point, float) = (0usize, false, false);
+    let rest = b;
+    while let [c, tail @ ..] = rest {
+        if *c == b'.' && !point {
+            point = true;
+            float = true
+        } else if let Some(d) = hex_digit(*c) {
+            digits +%= 1;
+            bits = bits << 4 | u64::from(d);
+            value = value * 16.0 + f64::from(d);
+            if point { scale -%= 4 }
+        } else {
+            break
+        };
+        rest = tail
+    };
+    if digits == 0 { return None };
+    if let [b'p' | b'P', power @ ..] = rest {
+        float = true;
+        scale +%= power.parse_i32().ok().map(|n| Int::from(n))?;
+        rest = b""
+    };
+    if !rest.is_empty() { return None };
+    Some(
+        if float {
+            let x = value * 2.0.powf(scale.nearest::<f64>());
+            Float(if negative { -x } else { x })
+        } else {
+            let n = bits.wrap::<i64>();
+            Integer(if negative { 0 -% n } else { n })
+        },
+    )
+}
+
+// Text.
+
+// `v`, a number, as `tostring` writes it: a float that is an integer keeps a `.0`.
+pub fn put_number(out: &mut Buf<u8>, v: Value) with Alloc {
+    match v {
+        Integer(n) => put_int(out, Int::from(n)),
+        Float(x) => {
+            let start = out.len();
+            if x.is_sign_negative() { out.push(b'-') };
+            put_general(out, x.abs(), 14, false);
+            if start <= out.len() && out[start..].iter().all(|c| *c is b'0'..=b'9' | b'-') {
+                out.extend_from_slice(b".0")
+            }
+        },
+        _ => {},
+    }
+}
+
+// What a format specification of an `f"…"` says with `.N` and `.Ne`, for an `N` known at run time
+// (`std::string::float_fmt`).
+const PRECISION: u32 = 1 << 5;
+
+const EXPONENT: u32 = 5 << 8;
+
+// printf's `%.{digits}f` of `x`, not negative.
+pub fn put_fixed(out: &mut Buf<u8>, x: f64, digits: usize) with Alloc {
+    if !put_special(out, x) { append_fmt(out, &float_fmt(&x, ' ', PRECISION, 0, digits)) }
+}
+
+// printf's `%.{digits}e` of `x`, not negative.
+pub fn put_exponent(out: &mut Buf<u8>, x: f64, digits: usize) with Alloc {
+    if put_special(out, x) { return };
+    let w = [0u8; 160];
+    let (mantissa, power) = scientific(x, digits, &mut w);
+    out.extend_from_slice(mantissa);
+    put_power(out, power)
+}
+
+// printf's `%.{precision}g` of `x`, not negative: as many significant digits, the zeros at their
+// end left out unless `all`.
+pub fn put_general(out: &mut Buf<u8>, x: f64, precision: usize, all: Bool) with Alloc {
+    if put_special(out, x) { return };
+    let wanted: usize = if precision == 0 { 1 } else { precision };
+    let w = [0u8; 160];
+    let (mantissa, power) = scientific(x, wanted -% 1, &mut w);
+    let digits = mantissa.iter().copied().filter(|c| *c != b'.').collect();
+    if !all {
+        while digits.len() > 1 && digits.last() is Some(&b'0') {
+            digits.pop();
+        }
+    };
+    if power < -4 || wanted.wrap::<Int>() <= power {
+        put_pointed(out, &digits, 1);
+        put_power(out, power)
+    } else if power < 0 {
+        out.extend_from_slice(b"0.");
+        out.resize(out.len() +% (-1 -% power).wrap::<usize>(), b'0');
+        out.extend_from_slice(&digits)
+    } else {
+        let whole = power.wrap::<usize>() +% 1;
+        while digits.len() < whole { digits.push(b'0') };
+        put_pointed(out, &digits, whole)
+    }
+}
+
+// printf's `%a` of `x`, not negative: its bits, so that it reads back as it is, or rounded to
+// `digits` after the point.
+pub fn put_hex_float(out: &mut Buf<u8>, x: f64, digits: Option<usize>) with Alloc, Panic {
+    if put_special(out, x) { return };
+    let bits = x.to_bits();
+    let fraction = bits & (1 << 52) -% 1;
+    let exponent = (bits >> 52).wrap::<Int>();
+    let (whole, power) = if exponent != 0 {
+        (1, exponent -% 1023)
+    } else {
+        // Below the smallest normal number, or 0.
+        (0, if fraction == 0 { 0 } else { -1022 })
+    };
+    let Some(digits) = digits else {
+        append_fmt(out, f"0x{whole}");
+        if fraction != 0 {
+            append_fmt(out, f".{fraction:013x}");
+            while out.last() is Some(&b'0') {
+                out.pop();
+            }
+        };
+        return append_fmt(out, f"p{power:+}")
+    };
+    // The bits that go, half of them rounding to even.
+    let cut = (13 -| digits).wrap::<u64>() * 4;
+    let all = u64::from(whole.wrap::<u32>()) << 52 | fraction;
+    let kept = all >> cut;
+    if 0 < cut {
+        let (rest, half) = (all & (1 << cut) -% 1, 1u64 << cut - 1);
+        if half < rest || rest == half && kept & 1 == 1 { kept +%= 1 }
+    };
+    let fraction = kept << cut;
+    append_fmt(out, f"0x{fraction >> 52}");
+    if 0 < digits {
+        let start = out.len() +% 1;
+        append_fmt(out, f".{fraction & (1 << 52) -% 1:013x}");
+        out.resize(start +| digits, b'0')
+    };
+    append_fmt(out, f"p{power:+}")
+}
+
+// Digits with a point after the first `whole`, if any follow.
+fn put_pointed(out: &mut Buf<u8>, digits: &[u8], whole: usize) with Alloc {
+    match digits.try_split_at(whole) {
+        Some((a, b)) if !b.is_empty() => {
+            out.extend_from_slice(a);
+            out.push(b'.');
+            out.extend_from_slice(b)
+        },
+        _ => out.extend_from_slice(digits),
+    }
+}
+
+// C writes an exponent with its sign and two digits at least.
+fn put_power(out: &mut Buf<u8>, power: Int) with Alloc {
+    append_fmt(out, f"e{power:+03}")
+}
+
+fn put_special(out: &mut Buf<u8>, x: f64) -> Bool with Alloc {
+    if x.is_nan() {
+        out.extend_from_slice(b"nan")
+    } else if x.is_infinite() {
+        out.extend_from_slice(b"inf")
+    } else {
+        return false
+    };
+    true
+}
+
+// `d.ddd` with `digits` digits after the point, at most 99, and the power of ten.
+fn scientific(x: f64, digits: usize, w: &mut [u8; 160]) -> (&{w} [u8], Int) {
+    let n = fit(&float_fmt(&x, ' ', PRECISION | EXPONENT, 0, digits), &mut w[..]);
+    let text: &[u8] = if n <= w.len() { &w[..n] } else { b"" };
+    match text.split_once(b'e') {
+        Some((mantissa, power)) => (mantissa, power.parse_int().ok() ?? 0),
+        None => (text, 0),
+    }
+}
+
+#[test]
+fn numerals() with Panic {
+    let read = |b: &[u8]| parse(b);
+    for (text, want) in [
+        ("42", Some(Integer(42))),
+        ("  -7 ", Some(Integer(-7))),
+        ("0x10", Some(Integer(16))),
+        ("0xffffffffffffffff", Some(Integer(-1))),
+        ("9223372036854775807", Some(Integer(i64::MAX))),
+        ("9223372036854775808", Some(Float(TOP))),
+        ("1e2", Some(Float(100.0))),
+        (".5", Some(Float(0.5))),
+        ("3.", Some(Float(3.0))),
+        ("0x.8p1", Some(Float(1.0))),
+        ("0xA.8", Some(Float(10.5))),
+        ("", None),
+        ("0x", None),
+        ("1e", None),
+        ("inf", None),
+        ("nan", None),
+        ("1 2", None),
+        ("- 1", None),
+    ] {
+        let same = match (read(text.as_bytes()), want) {
+            (Some(a), Some(b)) => a.same_key(b),
+            (None, None) => true,
+            _ => false,
+        };
+        assert(same, text)
+    }
+}
+
+#[test]
+fn text_of_floats() with Alloc, Panic {
+    let text = |x: f64| {
+        let out: Buf<u8> = Buf::new();
+        put_number(&mut out, Float(x));
+        out
+    };
+    assert_eq(text(1.0).as_slice(), b"1.0");
+    assert_eq(text(-0.0).as_slice(), b"-0.0");
+    assert_eq(text(0.1).as_slice(), b"0.1");
+    assert_eq(text(1.0 / 3.0).as_slice(), b"0.33333333333333");
+    assert_eq(text(1e15).as_slice(), b"1e+15");
+    assert_eq(text(123456789012345.0).as_slice(), b"1.2345678901234e+14");
+    assert_eq(text(1e-5).as_slice(), b"1e-05");
+    assert_eq(text(0.0001).as_slice(), b"0.0001");
+    assert_eq(text(99999999999999.9).as_slice(), b"1e+14");
+    assert_eq(text(1e300 * 1e10).as_slice(), b"inf");
+    assert_eq(text(-3.25).as_slice(), b"-3.25");
+    let hex = |x: f64| {
+        let out: Buf<u8> = Buf::new();
+        put_hex_float(&mut out, x, None);
+        out
+    };
+    assert_eq(hex(2.5).as_slice(), b"0x1.4p+1");
+    assert_eq(hex(0.1).as_slice(), b"0x1.999999999999ap-4");
+    assert_eq(hex(0.0).as_slice(), b"0x0p+0");
+    assert_eq(hex(5e-324).as_slice(), b"0x0.0000000000001p-1022")
+}
+
+#[test]
+fn comparisons_past_a_float() with Panic {
+    let big = Integer(i64::MAX);
+    assert(less(big, Float(TOP)) is Some(true), "MAX < 2^63");
+    assert(less(Float(TOP), big) is Some(false), "2^63 < MAX");
+    assert(at_most(Float(TOP), big) is Some(false), "2^63 <= MAX");
+    assert(less(Integer(1), Float(1.5)) is Some(true), "1 < 1.5");
+    assert(less(Float(1.5), Integer(2)) is Some(true), "1.5 < 2");
+    assert(less(Float(0.0 / 0.0), Integer(2)) is Some(false), "nan < 2");
+    assert(at_most(Integer(2), Float(0.0 / 0.0)) is Some(false), "2 <= nan")
+}
+
+#[test]
+fn integer_division_rounds_down() with Free, Panic {
+    assert_eq(floor_div(-7, 2), Some(-4));
+    assert_eq(modulo(-7, 2), Some(1));
+    assert_eq(floor_div(7, -2), Some(-4));
+    assert_eq(modulo(7, -2), Some(-1));
+    assert_eq(floor_div(i64::MIN, -1), Some(i64::MIN));
+    assert_eq(modulo(1, 0), None);
+    assert(shift_left(1, 64) == 0 && shift_left(-1, -1) == i64::MAX, "shifts")
+}

@@ -173,7 +173,7 @@ impl<'i, 'p> Memo<'i, 'p> {
         maybe(
             &mut h,
             world
-                .map(|w| format!("{:?} {:?} {:?}", w.cwd, w.dirs, w.program))
+                .map(|w| format!("{:?} {:?} {:?} {:?}", w.cwd, w.dirs, w.missing, w.program))
                 .as_deref()
                 .map(str::as_bytes),
         );

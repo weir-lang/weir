@@ -4,7 +4,7 @@
 Puts a read of a borrow that a write ended first into the body of every function of std/ and
 selfhost/, and holds each WEIR to telling all of them: a function whose fault a check does not
 tell is one it did not judge. All those of a file are put in at once, and the ones untold then are
-asked again alone. `--alone N` (2) asks N more of each file alone, drawn by `--seed`: a check that
+asked again alone. `--alone N` (0) asks N more of each file alone, drawn by `--seed`: a check that
 refuses for one fault only must name it too. The files are copies', under TMPDIR, each in its own place,
 since a module's name says what it may hold; no tracked file is written. Exits 1 naming each function with a fault untold.
 """
@@ -26,7 +26,22 @@ FN = re.compile(
     re.M,
 )
 BROKEN = " let zza = [1u8, 2]; let zzr = &zza[0]; zza[0] = 5; let _zq = *zzr; "
+# Text that is no code: a comment, a string with what it names in braces, a raw one, a character.
+TEXT = re.compile(
+    r"""//[^\n]*
+    |f"(?:[^"\\{]|\\.|\{\{|\{(?:[^{}]|\{[^{}]*\})*\})*"
+    |\bb?r(\#*)".*?"\1
+    |"(?:[^"\\]|\\.)*"
+    |'(?:[^'\\\n]|\\[^\n]+?)'""",
+    re.S | re.X,
+)
 TOLD = re.compile(r":(\d+):\d+: error\[R-Loan\]: `zzr` holds")
+
+
+def bodies(text):
+    """Where the body of each function of `text` starts."""
+    blank = TEXT.sub(lambda m: re.sub(r"[^\n]", "_", m[0]), text)
+    return [m.end() for m in FN.finditer(blank)]
 
 
 def line_of(text, at):
@@ -70,7 +85,7 @@ def check(weir, tmp, name, text, at):
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("weir", nargs="+")
-    a.add_argument("--alone", type=int, default=2)
+    a.add_argument("--alone", type=int, default=0)
     a.add_argument("--jobs", type=int, default=len(os.sched_getaffinity(0)))
     a.add_argument("--seed", type=int, default=1)
     a.add_argument("--files", nargs="+", default=["std/**/*.weir", "selfhost/**/*.weir"])
@@ -81,7 +96,7 @@ def main():
         jobs = []
         for f in sorted({f for g in a.files for f in ROOT.glob(g)}):
             text = f.read_text()
-            at = [m.end() for m in FN.finditer(text)]
+            at = bodies(text)
             if at:
                 some = draw.sample(at, min(a.alone, len(at)))
                 jobs += [(w, str(f.relative_to(ROOT)), text, at, some) for w in weirs]

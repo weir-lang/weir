@@ -5,6 +5,7 @@
 // A caller is told what is missing too: an item with a part that is not found here is `Lacking`, and
 // its other lines stand.
 use std::buf::{Buf};
+use std::cmp::{Order};
 use std::set::{HashSet};
 use std::string::{Display, Fmt, String, ToBuf, append_fmt, joined, put_str};
 use ast;
@@ -313,7 +314,7 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
             if let Some(u) = u {
                 let (tparams, name) = (cx.prog.data(id).tparams, cx.prog.data(id).name);
                 let own = (of.f.caps_of(cx, u), tparams);
-                bounds(cx, &g.caps, By_::Inferred(&of.needs[u]), None, own, &mut lines);
+                bounds(cx, &g.caps, By_::Inferred(&asked(cx, of, &[u])), None, own, &mut lines);
                 let b = Body { u, of: None, caps: of.f.caps_of(cx, u), tparams, name };
                 does(cx, &b, of, &mut lines);
                 beyond(cx, of, u, &mut more)
@@ -356,6 +357,22 @@ fn handler_head(d: &ast::HandlerDecl) with Fmt {
     if let Some(k) = d.foreign { put_str(if k is ast::Foreign::Link { " link" } else { " model" }) }
 }
 
+// What `units` need of the capabilities they share. One that ends values of a type parameter is to move
+// no task, which is written of `Alloc` and `Free` too, though nothing is asked there: they never do.
+fn asked(cx: &Cx, of: &Told, units: &[usize]) -> Buf<Need> with Alloc, Panic {
+    let out: Buf<Need> = Buf::new();
+    for &u in units {
+        for &n in &of.needs[u] { if !out.contains(&n) { out.push(n) } };
+        for &i in &of.f.ending(cx, u) {
+            let t = cap_at(cx, of.f.caps_of(cx, u), i) ?? continue;
+            let e = cx.prog.effect(t.effect).name;
+            let n = Need { of: i, is: What::Is(Nature::Stays) };
+            if (e == name::ALLOC || e == name::FREE) && !out.contains(&n) { out.push(n) }
+        }
+    };
+    out
+}
+
 // The lines of handler `id`, declared by `d`.
 fn handler(cx: &mut Cx, d: &ast::HandlerDecl, id: HandlerId, of: &Told, out: &mut Buf<u8>) with
     Alloc {alloc: tail},
@@ -370,7 +387,7 @@ fn handler(cx: &mut Cx, d: &ast::HandlerDecl, id: HandlerId, of: &Told, out: &mu
         for &n in &of.needs[u] { if !needs.contains(&n) { needs.push(n) } }
     };
     let own = (cx.prog.handler(id).caps, cx.prog.handler(id).tparams);
-    bounds(cx, &d.caps, By_::Inferred(&needs), None, own, out);
+    bounds(cx, &d.caps, By_::Inferred(&asked(cx, of, &units)), None, own, out);
     if units.iter().any(|&u| of.f.diverges_at(u)) { out.extend_from_str("may diverge\n") };
     ambient(cx, of, &units, out);
     let tparams = cx.prog.handler(id).tparams;
@@ -380,7 +397,7 @@ fn handler(cx: &mut Cx, d: &ast::HandlerDecl, id: HandlerId, of: &Told, out: &mu
         let held = pool_of(cx, id, ParamId(i)) ?? continue;
         pools.push((show::text(cx, cx.prog.tparam(ParamId(i)).name), held))
     };
-    pools.sort_by(|a, b| a.0.as_bytes() < b.0.as_bytes());
+    pools.sort_by(|a, b| a.0.as_bytes().cmp(&b.0.as_bytes()));
     for (t, held) in &pools {
         append_fmt(out, f"destroyers of {t} hold only {{{joined(held, ", ")}}}\n")
     };
@@ -397,6 +414,7 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
         lacking("a function whose body is not judged", name);
         return entry(Sort::Fn, name, d.public, &header, &lines, &Beyond::none(), d.line)
     };
+    let needs = asked(cx, of, &[u]);
     let by = if of.f.is_root(cx, u) {
         By_::Root(of)
     } else if d.public {
@@ -410,7 +428,7 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
             ),
         )
     } else {
-        By_::Inferred(&of.needs[u])
+        By_::Inferred(&needs)
     };
     bounds(cx, &d.caps, by, limit, (row.caps, row.tparams), &mut lines);
     does(
@@ -555,7 +573,7 @@ fn linked(cx: &mut Cx, caps: Span<decl::CapParam>, i: u32, of: &Told) -> Option<
             }
         }
     };
-    out.of.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out.of.sort_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
     out.of.dedup();
     Some(out)
 }
@@ -570,11 +588,6 @@ fn bounds(
     own: (Span<decl::CapParam>, Span<TParam>),
     out: &mut Buf<u8>,
 ) with Alloc, Panic, Entries {
-    // What ends a value of one moves no task (R-TypeBound clause 7).
-    let ending: Buf<Name> = Buf::new();
-    for t in rows(&cx.prog.tparams, own.1) {
-        ending.extend_from_slice(rows(&cx.prog.names, t.drops ?? continue))
-    };
     for c in cs, i in 0u32.. {
         append_fmt(out, f"bound {c.name}: {In(&Of(c))}");
         let root = if let By_::Root(of) = by {
@@ -623,9 +636,7 @@ fn bounds(
                 )
         };
         let opts = |o: Str| b.opt_in.iter().any(|x| opted(*x) == o);
-        let any = has("any")
-            || public && !opts("migrates")
-            || ending.contains(&cx.names.of(c.name.as_bytes()));
+        let any = has("any") || public && !opts("migrates");
         for a in ["any", "unpinned", "quiet", "movable", "forget", "shared", "portable"] {
             let holds = if a == "any" { any } else { has(a) && !(a == "unpinned" && any) };
             if holds { append_fmt(out, f" {a}") }
@@ -663,7 +674,7 @@ fn bounds(
             for a in row { atoms.push(String::from_fmt(f"{In(a)}")) };
             atoms.sort_by(|a, b| {
                 let (a, b) = (a.as_bytes(), b.as_bytes());
-                rank(a) < rank(b) || rank(a) == rank(b) && a < b
+                (rank(a), a).cmp(&(rank(b), b))
             });
             out.extend_from_str(" row {");
             for a in &atoms, i in 0.. { append_fmt(out, f"{if i == 0 { "" } else { ", " }}{a}") };
@@ -675,7 +686,7 @@ fn bounds(
                     let n = cx.names.text(cx.prog.effect(e).name);
                     if !ns.contains(&n) { ns.push(n) }
                 };
-                ns.sort_by(|a, b| *a < *b);
+                ns.sort_by(|a, b| a.cmp(b));
                 out.extend_from_str(" row {");
                 let sep = "";
                 for &(g, n) in &GROUND {
@@ -700,7 +711,7 @@ fn bounds(
         for n in &needs { if let What::Inside(j) = *n { of.push(cs[j].name.clone()) } };
         for x in &b.inside { of.push(String::from_fmt(f"{In(x)}")) };
         if !of.is_empty() {
-            of.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+            of.sort_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
             out.extend_from_str(" inside(");
             for x in &of, i in 0.. { append_fmt(out, f"{if i == 0 { "" } else { ", " }}{x}") };
             out.push(b')')
@@ -742,7 +753,7 @@ fn kinds(
         };
         if !all.iter().any(|k| k.0 == more.0) { all.push(more) }
     };
-    all.sort_by(|a, b| cx.names.text(a.0) < cx.names.text(b.0));
+    all.sort_by(|a, b| cx.names.text(a.0).cmp(&cx.names.text(b.0)));
     for (op, k) in &all, i in 0.. {
         append_fmt(out, f"{if i == 0 { " { " } else { ", " }}{cx.names.text(*op)}: {kind_name(*k)}")
     };
@@ -930,7 +941,7 @@ fn cuts(by: &Told, u: usize) -> Buf<Cut> with Alloc, Panic {
 // `what`, and why, in the order of their text; nothing where there is no reason.
 fn because<T: Display>(what: &T, whys: &mut Buf<String>, out: &mut Buf<u8>) with Alloc, Panic {
     if whys.is_empty() { return };
-    whys.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    whys.sort_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
     whys.dedup();
     append_fmt(out, f"{what}: ");
     for w in &*whys, i in 0.. { append_fmt(out, f"{if i == 0 { "" } else { " | " }}{w}") };
@@ -1014,7 +1025,7 @@ fn callbacks(cx: &mut Cx, g: FnId, d: &FnDecl, u: usize, by: &Told, out: &mut Bu
                 let n = cx.names.text(cs[c.by].name);
                 whys.push(String::from_fmt(f"{n}.{cx.names.text(c.op)} pins its callback argument"))
             };
-            whys.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+            whys.sort_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
             whys.dedup();
             out.extend_from_str("; pinned: ");
             for w in &whys, i in 0.. { append_fmt(out, f"{if i == 0 { "" } else { " | " }}{w}") }
@@ -1243,10 +1254,7 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
             loans.push((m.of, false, cx.names.text(ps[p].name), true, m.excl))
         }
     };
-    loans.sort_by(|a, b| {
-        let later = a.2 < b.2 || a.2 == b.2 && (!a.3 && b.3 || a.3 == b.3 && a.4 && !b.4);
-        a.0 < b.0 || a.0 == b.0 && (!a.1 && b.1 || a.1 == b.1 && later)
-    });
+    loans.sort_by(|a, b| (a.0, a.1, a.2, a.3, b.4).cmp(&(b.0, b.1, b.2, b.3, a.4)));
     for &(c, behind, p, own, whole) in &loans, i in 0usize.. {
         // One held as it is handed is said once.
         if 0 < i && let Some(l) = loans[..].get(i - 1) {
@@ -1288,7 +1296,7 @@ fn ambient(cx: &Cx, of: &Told, us: &[usize], out: &mut Buf<u8>) with Alloc, Pani
             ),
         }
     };
-    others.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    others.sort_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
     for o in &others, i in 0.. {
         append_fmt(out, f"{if i == 0 { "performs with no capability: " } else { ", " }}{o}")
     };
@@ -1313,7 +1321,7 @@ fn fact(cx: &Cx, caps: Span<decl::CapParam>, why: &summary::Fact, out: &mut Buf<
         };
         all.push(m)
     };
-    all.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    all.sort_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
     for m in &all, i in 0.. { append_fmt(out, f"{if i == 0 { "" } else { " | " }}{m}") };
     out.push(b'\n')
 }
@@ -1366,13 +1374,13 @@ fn footprint(cx: &Cx, g: FnId, by: &Done, out: &mut Buf<u8>) with Alloc, Panic {
 }
 
 // Whether path `a` is before `b`, step by step, a field before the elements.
-fn step_order(a: &[u8], b: &[u8]) -> Bool {
+fn step_order(a: &[u8], b: &[u8]) -> Order {
     let i = 0usize;
     while let (Some(&x), Some(&y)) = (a.get(i), b.get(i)) {
-        if x != y { return step_rank(x) < step_rank(y) };
+        if x != y { return step_rank(x).cmp(&step_rank(y)) };
         i +%= 1
     };
-    a.len() < b.len()
+    a.len().cmp(&b.len())
 }
 
 fn step_rank(c: u8) -> u8 {
@@ -1389,7 +1397,7 @@ fn ended(cx: &Cx, of: &HashSet<ParamId>, ps: Span<TParam>, out: &mut Buf<u8>) wi
     for p in rows(&cx.prog.tparams, ps), i in ps.at.. {
         if of.contains(&ParamId(i)) { names.push(p.name) }
     };
-    names.sort_by(|a, b| cx.names.text(*a) < cx.names.text(*b));
+    names.sort_by(|a, b| cx.names.text(*a).cmp(&cx.names.text(*b)));
     for &n in &names, i in 0.. {
         append_fmt(out, f"{if i == 0 { "destroys values of " } else { ", " }}{cx.names.text(n)}")
     };
@@ -1407,7 +1415,7 @@ fn regions(cx: &Cx, rs: &Buf<Region>, out: &mut Buf<u8>) with Alloc, Panic {
         };
         if !names.contains(&n) { names.push(n) }
     };
-    names.sort_by(|a, b| *a < *b);
+    names.sort_by(|a, b| a.cmp(b));
     for n in &names, i in 0.. { append_fmt(out, f"{if i == 0 { "" } else { ", " }}{*n}") };
     out.push(b'\n')
 }

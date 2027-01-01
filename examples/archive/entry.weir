@@ -1,0 +1,88 @@
+//! What an archive holds, whatever its format.
+
+use std::buf::{Buf};
+use std::calendar::{Timestamp};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{Display, Fmt, put_str};
+use std::term::{printable};
+
+/// What an entry is.
+pub enum Kind: copy {
+    File,
+    Directory,
+    Symlink,
+    /// Another name of an earlier entry.
+    Hardlink,
+    /// A file with holes, in GNU's formats, whose map this program does not read.
+    Sparse,
+    /// A device, a pipe or a part of a file, by its letter in a tar header.
+    Special(u8),
+}
+
+impl Eq for Kind = DeriveEq;
+
+impl Debug for Kind = DeriveDebug;
+
+/// An entry: all of it but its bytes.
+pub struct Entry {
+    pub path: Buf<u8>,
+    pub kind: Kind,
+    /// What a link points to; in a zip file it is the entry's bytes, and this is empty.
+    pub link: Buf<u8>,
+    pub size: u64,
+    /// The permission bits.
+    pub mode: u32,
+    /// Seconds since 1970.
+    pub mtime: Int,
+}
+
+impl Eq for Entry = DeriveEq;
+
+impl Debug for Entry = DeriveDebug;
+
+impl Entry {
+    /// Its line in a long listing.
+    pub fn long(&self) -> Long {
+        Long { e: self }
+    }
+}
+
+/// An entry as `ls -l` shows a file, but for its owner. Its names are an archive's, which may hold
+/// what a terminal obeys.
+pub struct Long: copy {
+    e: &Entry,
+}
+
+impl Display for Long {
+    fn fmt(&self) with Fmt {
+        let e = self.e;
+        put_str(match e.kind {
+            File | Sparse => "-",
+            Directory => "d",
+            Symlink => "l",
+            Hardlink => "h",
+            Special(_) => "s",
+        });
+        for bit in [8u32, 7, 6, 5, 4, 3, 2, 1, 0] {
+            put_str(
+                if e.mode & 1 << (bit & 15) == 0 {
+                    "-"
+                } else {
+                    match bit % 3 {
+                        2 => "r",
+                        1 => "w",
+                        _ => "x",
+                    }
+                },
+            )
+        };
+        f" {e.size:>12} ".fmt();
+        match Timestamp::from_secs(e.mtime).map(|t| t.to_date_time()) {
+            Some(t) => f"{t.date()} {t.time().hour():02}:{t.time().minute():02} ".fmt(),
+            None => "????-??-?? ??:?? ".fmt(),
+        };
+        printable(&e.path).fmt();
+        if !e.link.is_empty() { f" -> {printable(&e.link)}".fmt() }
+    }
+}

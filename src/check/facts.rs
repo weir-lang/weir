@@ -1054,7 +1054,19 @@ impl<'p> Checker<'p> {
                     writes.extend(self.held_writes(ctx, flow, id, ws));
                     unknown = true;
                 }
-                _ => unknown = true,
+                _ => {
+                    // An `&mut` it holds may be of what a borrow here reaches; one that is no
+                    // more than an `&mut` writes beside every borrow here (R-Loan).
+                    let held = match ty {
+                        Ty::Borrow(Mutability::Mut, u, _) => u,
+                        t => t,
+                    };
+                    if self.shows_mut(held) {
+                        let o = &origins[i];
+                        writes.extend(self.value_writes(ctx, flow, (&None, ty, o), ws));
+                    }
+                    unknown = true;
+                }
             }
         }
         if unknown {
@@ -1065,9 +1077,63 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Drop glue ran for a value of type `ty` with origins `origins`: it writes through the
+    /// `&mut`s that holds, and what is unknown.
+    pub(super) fn forget_ended(
+        &self,
+        ctx: &Ctx,
+        flow: &mut Flow,
+        ty: &Ty,
+        origins: &BTreeSet<usize>,
+    ) {
+        if self.shows_mut(ty) {
+            let ws = (Grain::Atoms, Writes::All);
+            let writes = self.value_writes(ctx, flow, (&None, ty, origins), ws);
+            self.forget_reached(ctx, flow, &writes);
+        }
+        self.forget_unknown_writes(ctx, flow);
+    }
+
+    /// Whether a value of type `ty` holds an `&mut` that the type says: what one of this code's
+    /// type parameters may hold came from its caller, and is of nothing lent here.
+    fn shows_mut(&self, ty: &Ty) -> bool {
+        let tps = self.scope.tparams.tps();
+        self.has_mut_borrow(ty) && {
+            let known: Vec<(String, Ty)> = (TypeParam::types(&self.scope.tparams.list))
+                .map(|tp| (tp.name.clone(), Ty::Unit))
+                .collect();
+            known.is_empty() || self.idx.has_mut_borrow_with(&ty.subst_ty(&known), tps)
+        }
+    }
+
+    /// Whether a local beside borrow `root` holds an `&mut` through which code may write the
+    /// storage `root` points to: one lent from it, which a later use of `root` ends (R-Loan).
+    /// One of an element below that, or of another parameter in the same region, writes no field
+    /// there. A write under a shared `root` ends that itself, so a later use of it is R-Loan.
+    fn lent_beside(&self, ctx: &Ctx, flow: &Flow, root: usize) -> bool {
+        if matches!(ctx.locals[root].ty(), Ty::Borrow(Mutability::Shared, ..)) {
+            return false;
+        }
+        let ws = (Grain::Atoms, Writes::All);
+        let origins = flow.origins(root);
+        let lent = (origins.iter()).filter_map(|x| ctx.nodes.loans.get(x));
+        let at: BTreeSet<usize> = (lent.flat_map(|l| &l.base).chain(origins).copied())
+            .filter(|&x| !ctx.shape_node(x))
+            .collect();
+        (ctx.locals.iter().enumerate()).any(|(id, l)| {
+            let ty = l.ty();
+            id != root
+                && flow.get(id)
+                && !matches!(ty, Ty::Fn(..))
+                && self.shows_mut(ty)
+                && !(self.value_writes(ctx, flow, (&None, ty, flow.origins(id)), ws))
+                    .is_disjoint(&at)
+        })
+    }
+
     /// Code whose writes are unknown writes all storage a handle may reach (R-OverflowFact
     /// clause 8): every field read through a borrow dies but those `handle_free` says no handle
-    /// reaches, which only an `&mut` beside the borrow (R-Loan) or lent from it can write.
+    /// reaches, which only an `&mut` beside the borrow (R-Loan) can write.
     pub(super) fn forget_unknown_writes(&self, ctx: &Ctx, flow: &mut Flow) {
         let fields = ctx.fields.borrow();
         let mut unique: BTreeMap<usize, bool> = BTreeMap::new();
@@ -1080,8 +1146,9 @@ impl<'p> Checker<'p> {
     /// Whether field term `q`, read through a borrow, lies in unique shape-holding storage: in
     /// the referent of its borrow local, through owned struct fields, the referent holds a
     /// shape, and the borrow reaches no non-unique path. No handle reaches that storage
-    /// (R-ShapeStable clauses 1 and 8), and an `&mut` reaching it would be a loan beside the
-    /// borrow (R-Loan). `unique` caches the answer per borrow local.
+    /// (R-ShapeStable clauses 1 and 8), and an `&mut` reaching it is a loan beside the borrow
+    /// (R-Loan), which no local holds (`lent_beside`). `unique` caches the answer per borrow
+    /// local.
     fn handle_free(
         &self,
         ctx: &Ctx,
@@ -1090,9 +1157,9 @@ impl<'p> Checker<'p> {
         unique: &mut BTreeMap<usize, bool>,
     ) -> bool {
         self.owned_below(ctx, q)
-            && *unique
-                .entry(q.root)
-                .or_insert_with(|| self.unique_shape_storage(ctx, flow, q.root))
+            && *unique.entry(q.root).or_insert_with(|| {
+                self.unique_shape_storage(ctx, flow, q.root) && !self.lent_beside(ctx, flow, q.root)
+            })
     }
 
     /// Whether term `q` reads a field of its root borrow's referent through owned struct
@@ -2495,19 +2562,21 @@ impl<'p> Checker<'p> {
 
     /// R-EnsureFact clause 3, before the call of `f` (or perform of op `f`) runs and after its
     /// arguments: each atom it declares, its parameter terms replaced by ghost terms equal to
-    /// the terms the arguments name here, their values at the callee's entry. Empty unless
-    /// evaluating the arguments wrote nothing (`inert`), so those terms hold the values the
-    /// callee receives; an atom naming a term no argument names (`call_term`) is dropped.
+    /// the terms the arguments name here, their values at the callee's entry. Of an argument
+    /// evaluated before one that may write (`settled_from`), only a constant, an array's length
+    /// and a view's as it was passed (`lens`, `passed_len`) are the callee's; an atom naming
+    /// another term of it, or one no argument names (`call_term`), is dropped.
     pub(super) fn ensured_at_call<'f>(
         &self,
         ctx: &mut Ctx,
         flow: &mut Flow,
         f: &Promise<'f, '_>,
-        (args, inert): (&[Expr], bool),
+        (args, lens): (&[Expr], &[Option<Affine>]),
     ) -> Vec<CallAtom<'f>> {
-        if f.is_empty() || !inert || args.len() != f.params.len() {
+        if f.is_empty() || args.len() != f.params.len() {
             return Vec::new();
         }
+        let from = self.settled_from(ctx, args);
         let params: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         let mut snaps: Vec<(Term, Affine)> = Vec::new();
         let mut out = Vec::new();
@@ -2519,15 +2588,18 @@ impl<'p> Checker<'p> {
                 match t.path.split_first() {
                     None => Some(EnsureSide::Value(Affine::constant(k))),
                     Some((x, fields)) if x == root => Some(EnsureSide::Subject(fields.to_vec(), k)),
-                    Some(_) => {
+                    Some((x, fields)) => {
                         let bare = FactTerm {
                             path: t.path.clone(),
                             offset: 0,
                             consts: Vec::new(),
                         };
-                        let a = match self.call_term(ctx, flow, &params, &bare, args, 0) {
+                        let i = params.iter().position(|p| p == x)?;
+                        let a = match self.call_term(ctx, flow, &params, &bare, args, from) {
                             Some(a) => a,
-                            None => self.bounded_ghost(ctx, flow, f, &t.path, args)?,
+                            None if i >= from => self.bounded_ghost(ctx, flow, f, &t.path, args)?,
+                            None if fields == ["len"] => lens.get(i).copied().flatten()?,
+                            None => return None,
                         };
                         let snap = match a.term {
                             Some(x) => match snaps.iter().find(|(y, _)| *y == x) {
@@ -3108,6 +3180,20 @@ impl<'p> Checker<'p> {
             let (p, ty) = self.extend_path(p, ty, fields.iter().map(Step::field))?;
             ctx.path_term(flow, p, ty).map(Affine::term)
         })
+    }
+
+    /// The length of the view that argument `e`, of type `ty`, just evaluated, is: the value's
+    /// own, whatever a later argument does to the place it was read from (R-EnsureFact clause 3).
+    pub(super) fn passed_len(
+        &self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        e: &Expr,
+        ty: &Ty,
+    ) -> Option<Affine> {
+        let view = matches!(ty, Ty::Borrow(_, t, _) if matches!(**t, Ty::Slice(_)));
+        let len = view.then(|| self.len_term(ctx, flow, e)).flatten()?;
+        Some(ctx.snapshot(flow, len))
     }
 
     /// The length `e` has, or the one of what it borrows (`&v`, `v`): a `Str` literal's or

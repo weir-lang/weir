@@ -537,8 +537,8 @@ fn query_answers_std_items_from_the_whole_std_load() {
         [
             "q1.weir",
             "<std>/buf.weir",
-            "<std>/bytes.weir",
-            "<std>/iter.weir"
+            "<std>/iter.weir",
+            "<std>/slice.weir"
         ]
     );
     let find = "use std::bytes::{find};\nfn main() -> Int { 0 }\n";
@@ -580,7 +580,7 @@ fn hover_of_a_left_out_std_item_is_the_whole_std_loads() {
     let shown = weir::query::hover(&whole, &weir::surface::NoFiles, file, at);
     assert_eq!(
         shown.as_deref(),
-        Some("effect std::rand::Random {\n    tail op next() -> Int;\n}")
+        Some("effect std::rand::Random {\n    tail op next() -> u64;\n}")
     );
     assert_eq!(
         weir::query::hover(&demand, &weir::surface::NoFiles, file, at),
@@ -1043,14 +1043,14 @@ fn package_declared_entries_are_what_callers_read() {
 /// an unwind or halt over 4 for an inconclusive run), and `--explore` holds each test to every
 /// path.
 const TESTS: &str = "use std::time::{Clock};
-use std::rand::{Random};
+use std::rand::{Random, range};
 use std::sim::{Draws, world};
 
 fn backoff(tries: Int) -> Int with Clock, Random, Panic {
     let waited = 0;
     let i = 0;
     while i < tries {
-        waited += Random.next() % 4;
+        waited += range(0, 4) ?? 0;
         i += 1;
     };
     Clock.now() + waited
@@ -1058,7 +1058,7 @@ fn backoff(tries: Int) -> Int with Clock, Random, Panic {
 
 #[test]
 fn backoff_waits_four() with Alloc, Panic {
-    let t = world(1000, Draws::Seed(42), || backoff(3));
+    let t = world(1000, Draws::Seed(7), || backoff(3));
     if t != 1004 { Panic.panic(\"backoff\") }
 }
 
@@ -1659,6 +1659,32 @@ fn explore_follows_host_links_and_loads_host_files_through_the_overlay() {
         ),
         "{err}"
     );
+}
+
+/// The search path of a test is `bin` in the host's directory it runs in, as the overlay shows it
+/// (`tests/cli/search_path.weir`): a program the test puts there runs and stays there, one of the
+/// host's is found and is `ENOEXEC`, for what it does would be done to the host.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_finds_programs_in_the_overlays_bin() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("cli-search-path");
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).expect("a directory");
+    for (name, mode) in [("real", 0o755), ("data", 0o644)] {
+        std::fs::write(bin.join(name), "#!/bin/sh\ntouch ran\n").expect("write a program");
+        std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(mode))
+            .expect("its mode");
+    }
+    let program = Path::new(ROOT).join("tests/cli/search_path.weir");
+    std::fs::copy(program, dir.join("search_path.weir")).expect("copy");
+    for args in [&["test"][..], &["test", "--explore"]] {
+        let args = [args, &["search_path.weir"]].concat();
+        let (code, out, err) = weir_in(dir.path(), &args);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+        assert!(out.ends_with("2 tests: 2 passed, 0 failed\n"), "{out}");
+    }
+    assert!(!dir.join("ran").exists() && !bin.join("mine").exists());
 }
 
 /// Decision 9462 (systems.md §18.4): `WEIR_CPU` names the features the interpreter's root `Cpu`

@@ -1,0 +1,105 @@
+//! What can go wrong with an archive.
+
+use std::cmp::{DeriveEq, Eq};
+use std::compress::{DecompressError};
+use std::debug::{Debug, DeriveDebug};
+use std::error::{ErrorKind};
+use std::string::{Display, Fmt, put_str};
+
+pub enum Error: copy {
+    from System(ErrorKind),
+    from Data(DecompressError),
+    /// The archive ends inside an entry.
+    CutShort,
+    /// The bytes are not an archive of a format this program reads.
+    NotArchive,
+    /// An archive to be made whose name says no format.
+    NoFormat,
+    /// A tar header whose checksum or numbers are wrong.
+    BadHeader,
+    /// A name or a record of more than a MiB.
+    TooLong,
+    /// A zip file with no list of its entries at its end.
+    NoList,
+    /// A zip file whose list has another number of entries than its end says.
+    Count,
+    /// A list or an entry of a zip file that is not where it should be or not what it should be.
+    BadEntry,
+    /// An entry's bytes are not those that were put in.
+    Changed,
+    Encrypted,
+    /// A zip file cut into several.
+    Parts,
+    /// A compression this program does not know, by its number.
+    Method(u16),
+    from Refused(Refusal),
+    /// A file that lost bytes while it was put in an archive.
+    Shrank,
+    /// What comes out is more than was allowed.
+    TooMuch,
+}
+
+/// Why an entry is not made a file.
+pub enum Refusal: copy {
+    /// A path from the root.
+    Absolute,
+    /// A path with a `..`.
+    Climbs,
+    NoName,
+    /// A path that goes through a symbolic link.
+    ThroughLink,
+    /// A link to a place outside.
+    LinkLeaves,
+    /// A link to nothing, or to a longer path than there may be.
+    BadLink,
+    /// Neither a file nor a directory nor a link.
+    Device,
+    Holes,
+}
+
+impl Eq for Refusal = DeriveEq;
+
+impl Debug for Refusal = DeriveDebug;
+
+impl Display for Refusal {
+    fn fmt(&self) with Fmt {
+        put_str(match self {
+            Absolute => "refused: its path is absolute",
+            Climbs => "refused: its path has a ..",
+            NoName => "refused: it has no name",
+            ThroughLink => "refused: its path goes through a symbolic link",
+            LinkLeaves => "refused: it links to a place outside the directory",
+            BadLink => "refused: its target is empty or more than 4096 bytes",
+            Device => "not made: it is a device, a pipe or a part of a file",
+            Holes => "not made: a file with holes, which this program cannot read",
+        })
+    }
+}
+
+impl Eq for Error = DeriveEq;
+
+impl Debug for Error = DeriveDebug;
+
+impl Display for Error {
+    fn fmt(&self) with Fmt {
+        match self {
+            System(e) => e.fmt(),
+            Data(e) => e.fmt(),
+            CutShort => "the archive is cut short".fmt(),
+            NotArchive => "not a tar, tar.gz or zip archive".fmt(),
+            NoFormat => "its name must end in .tar, .tar.gz, .tgz or .zip".fmt(),
+            BadHeader => "the archive is corrupt (a header)".fmt(),
+            TooLong => "a name of more than a MiB".fmt(),
+            NoList => "the zip file is cut short or corrupt (no list of entries)".fmt(),
+            Count => "its list has another number of entries than it says".fmt(),
+            TooMuch => "it holds more than --most allows: the rest is not extracted".fmt(),
+            BadEntry => "the zip file is corrupt (an entry)".fmt(),
+            Changed => "its checksum does not match".fmt(),
+            Encrypted => "it is encrypted, which this program cannot read".fmt(),
+            Parts => "one part of a zip file in several, which this program cannot read".fmt(),
+            Refused(r) => r.fmt(),
+            Shrank => "it was cut short while it was read: zeros stand for the rest".fmt(),
+            Method(n) => f"it is compressed by method {n}, which this program cannot read".fmt(),
+        }
+    }
+}

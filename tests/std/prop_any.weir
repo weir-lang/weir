@@ -1,0 +1,292 @@
+// What `std::prop` draws: each number type from its least to its greatest, ranges with both ends and
+// none past them, every kind of character, floats that are numbers, both sides of an `Option` and a
+// `Result`, and what code that asks for `Random` or `Draw` gets of a case.
+use std::btree::{BTreeMap, BTreeSet};
+use std::buf::{Buf};
+use std::deque::{Deque};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::debug::{Debug, DeriveDebug};
+use std::iter::{Range};
+use std::prop::{Case, Arbitrary, DeriveArbitrary, any, any_in, any_of, check_n, find};
+use std::rand::{Draw, Random, below, index, shuffle};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_some};
+
+// The least and the greatest of 90 cases.
+fn ends<T: Arbitrary + Debug + copy + owned>(start: T, before: fn(T, T) -> Bool) -> (T, T) with
+    Alloc,
+{
+    let (lo, hi) = (start, start);
+    let _ = find(90, || {
+        let x: T = any();
+        if before(x, lo) { lo = x };
+        if before(hi, x) { hi = x }
+    });
+    (lo, hi)
+}
+
+#[test]
+fn numbers_reach_both_ends() with Alloc, Panic {
+    assert_eq(ends(1u8, |a, b| a < b), (0, 255));
+    assert_eq(ends(1i8, |a, b| a < b), (-128, 127));
+    assert_eq(ends(1u16, |a, b| a < b), (0, 65535));
+    assert_eq(ends(1i16, |a, b| a < b), (i16::MIN, i16::MAX));
+    assert_eq(ends(1u32, |a, b| a < b), (0, u32::MAX));
+    assert_eq(ends(1i32, |a, b| a < b), (i32::MIN, i32::MAX))
+}
+
+#[test]
+fn wide_numbers_reach_both_ends() with Alloc, Panic {
+    assert_eq(ends(1u64, |a, b| a < b), (0, u64::MAX));
+    assert_eq(ends(1i64, |a, b| a < b), (i64::MIN, i64::MAX));
+    assert_eq(ends(1usize, |a, b| a < b), (0, usize::MAX));
+    assert_eq(ends(1isize, |a, b| a < b), (isize::MIN, isize::MAX));
+    assert_eq(ends(1, |a, b| a < b), (Int::MIN, Int::MAX))
+}
+
+#[test]
+fn ranges_hold_their_ends_and_no_more() with Alloc, Panic {
+    let seen = [0; 12];
+    check_n(100, || {
+        let a = any_in(-3..4);
+        assert(-3 <= a < 4, "-3..4");
+        let b = any_in(1u8..=2);
+        assert(b == 1 || b == 2, "1..=2");
+        // The greatest there is, and nothing to draw from.
+        let c = any_in(254u8..=255);
+        assert(c >= 254, "254..=255");
+        assert_eq(any_in(5..5), 5);
+        assert_eq(any_in(Range { start: 5, end: 2 }), 5);
+        let _: u64 = any_in(0..=u64::MAX);
+        seen[(a + 3).wrap::<usize>()] += 1;
+        seen[usize::from(b) + 6] += 1;
+        seen[usize::from(c) - 254 + 9] += 1
+    });
+    for n in &seen[..11] { assert(*n > 0, "a number of the range never came") }
+}
+
+#[test]
+fn characters_of_every_width() with Alloc, Panic {
+    let width = [0; 5];
+    let lost = 0;
+    check_n(300, || {
+        let c: char = any();
+        width[c.len_utf8()] += 1;
+        if c is '\0' | '\n' | '"' | '\\' { lost += 1 }
+    });
+    assert(width[1] > 0 && width[2] > 0 && width[3] > 0 && width[4] > 0, "a width");
+    assert(lost > 3, "what text goes wrong at")
+}
+
+#[test]
+fn floats_are_finite() with Alloc, Panic {
+    let (whole, small, below) = (0, 0, 0);
+    check_n(140, || {
+        let x: f64 = any();
+        assert(x.is_finite(), "finite");
+        if x == x.floor() { whole += 1 };
+        if x.abs() < 1.0 && x != 0.0 { small += 1 };
+        if x < 0.0 { below += 1 }
+    });
+    assert(whole > 0 && small > 0 && below > 0, "whole ones, small ones and negative ones")
+}
+
+enum Tree {
+    Leaf(Bool),
+    Fork(Box<Tree>, Option<Box<Tree>>),
+    Bad(Result<Unit, String>),
+}
+
+impl Debug for Tree = DeriveDebug;
+
+impl Arbitrary for Tree = DeriveArbitrary;
+
+fn depth(t: &Tree) -> Int {
+    match t {
+        Fork(a, Some(b)) => {
+            let (m, n) = (depth(a), depth(b));
+            1 +| (if m < n { n } else { m })
+        },
+        Fork(a, None) => 1 +| depth(a),
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_type_that_holds_itself_ends() with Alloc, Panic {
+    let (deepest, oks, errs) = (0, 0, 0);
+    let _ = find(140, || {
+        let t: Tree = any();
+        let d = depth(&t);
+        if d > deepest { deepest = d };
+        match &t {
+            Bad(Ok(_)) => oks += 1,
+            Bad(Err(_)) => errs += 1,
+            _ => (),
+        }
+    });
+    assert(deepest > 2 && oks > 0 && errs > 0, "every shape")
+}
+
+// Code under test may ask for `Random`, and a stand-in for `Draw`.
+fn chosen(xs: &mut Buf<u8>) -> usize with Random {
+    shuffle(xs);
+    index(xs.len()) ?? 0
+}
+
+fn asked() -> Int with Draw, Panic {
+    let n = Draw.pick(3) + Draw.delay(2) + Draw.part(4);
+    if Draw.fault(50) && !Draw.fault(0) { n += 1 };
+    if Draw.pause(50) { n += 1 };
+    n
+}
+
+#[test]
+fn random_and_draw_are_answered() with Alloc, Panic {
+    let (moved, most, least) = (0, 0, 9);
+    check_n(60, || {
+        let xs = Buf::from_slice(&[1u8, 2, 3]);
+        assert(chosen(&mut xs) < 3, "an index");
+        assert_eq(xs[0] + xs[1] + xs[2], 6);
+        if xs[0] != 1 { moved += 1 };
+        let n = asked();
+        if n > most { most = n };
+        if n < least { least = n };
+        assert(any_of(b"xyz") >= b'x', "one of them")
+    });
+    assert(moved > 0, "an order other than the first");
+    assert(least == 1 && 5 <= most <= 9, "from the common answers up")
+}
+
+// What the code makes of a `Random` is made simpler too, as a lower draw never answers more: the least
+// number that fails, not the first that was met.
+#[test]
+fn a_random_number_goes_lower() with Alloc, Panic {
+    let least = 100;
+    let f = assert_some(
+        find(140, || {
+            let n = below(100);
+            if n >= 58 && n < least { least = n };
+            assert(n < 58, "below 58")
+        }),
+    );
+    assert_eq((f.why, least), ("below 58", 58))
+}
+
+// The collections draw by impls of their own modules. A deque of both ends has its buffer wrapped.
+#[test]
+fn collections() with Alloc, Panic {
+    let (twice, wrapped, most) = (0, 0, 0);
+    check_n(60, || {
+        let (m, s): (HashMap<u8, Bool>, BTreeSet<u8>) = any();
+        for (k, v) in &m { assert_eq(m.get(k).copied(), Some(*v)) };
+        let last: Option<u8> = None;
+        for x in &s {
+            assert(last is None || last < Some(*x), "in order");
+            last = Some(*x)
+        };
+        if m.len() + s.len() > most { most = m.len() + s.len() };
+        if m.len() == 2 { twice += 1 }
+    });
+    check_n(60, || {
+        let d: Deque<u8> = any();
+        let (a, b) = d.as_slices();
+        assert_eq(a.len() + b.len(), d.len());
+        if b.len() > 0 { wrapped += 1 }
+    });
+    check_n(20, || {
+        let (m, s): (BTreeMap<u8, u8>, HashSet<u8>) = any();
+        for (k, _) in &m { assert(m.contains_key(k), "there") };
+        for k in &s { assert(s.contains(k), "there") }
+    });
+    assert(twice > 0 && wrapped > 5 && most > 4, "of every shape")
+}
+
+// Impls written by hand, which draw by the functions a test does and by one of their own.
+struct Day: copy {
+    month: u32,
+    day: u32,
+}
+
+struct Note {
+    on: Day,
+    text: String,
+}
+
+impl Debug for Day = DeriveDebug;
+
+impl Debug for Note = DeriveDebug;
+
+fn day_of(month: u32) -> u32 with Case {
+    any_in(1..=if month == 2 { 28 } else { any_of(&[30, 29]) })
+}
+
+impl Arbitrary for Day {
+    fn arbitrary() -> Day with Case {
+        let month = any_in(1..=12);
+        Day { month, day: day_of(month) }
+    }
+}
+
+impl Arbitrary for Note {
+    fn arbitrary() -> Note with Case, Alloc {
+        let text = String::from_str(any_of(&["", "a note"]));
+        while more() { text.push(any()) };
+        Note { on: any(), text }
+    }
+}
+
+#[test]
+fn written_by_hand() with Alloc, Panic {
+    let f = assert_some(
+        find(140, || {
+            let n: Note = any();
+            assert(1 <= n.on.month <= 12 && 1 <= n.on.day <= 30, "a day");
+            assert(n.on.month != 2 || n.on.day <= 28, "of February");
+            assert(n.on.day < 20 || n.text.is_empty(), "late, and with a text")
+        }),
+    );
+    assert_eq(f.why, "late, and with a text")
+}
+
+#[test]
+fn an_f32_is_finite_too() with Alloc, Panic {
+    let (big, small) = (false, false);
+    check_n(120, || {
+        let x: f32 = any();
+        assert(x == x && x - x == 0.0, "finite");
+        big = big || x > 1.0e30 || x < -1.0e30;
+        small = small || x == -1.0
+    });
+    assert(big && small, "of every size")
+}
+
+// A draw of one is none, so it takes no place among the simple cases: each of the 65 is tried.
+#[test]
+fn a_draw_of_one_hides_nothing() with Alloc, Panic {
+    for bad in [40, 63, 64] {
+        assert_some(
+            find(100, || {
+                let _ = any_of(&["only"]);
+                let _ = any_in(3..=3);
+                assert(any_in(0..65) != bad, "that one")
+            }),
+        );
+    }
+}
+
+// It ends though the simplest answer is one it does not like.
+#[test]
+fn a_loop_that_draws_again_ends() with Alloc, Panic {
+    check_n(1, || { while any::<u8>() % 2 == 0 {} });
+    check_n(1, || { while Random.next() % 2 == 0 {} })
+}
+
+fn main() with Stdout {
+    println("see the tests")
+}
+
+//> see the tests
+//> outcome: value ()
+//> trace:

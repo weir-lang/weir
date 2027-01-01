@@ -1,7 +1,7 @@
 // corpus.md §5.W.17 A-generic-search-realtime ✅ `is_sorted`, `binary_search` and `max_by` over `Buf<T>` through an `effect Lt<T>` capability, within `realtime`: counted loops, no allocation, no `Panic` (decision 652)
 // The capability of a program-declared effect may be declared under an alias, and so may a callback's capture of one: R-BoundSupply holds the clause row of `WordLt` within `realtime` (formerly R-Residual, decision 652). Indices are kept in range by dominating `if`s: a perform handed `&T` forgets what is known of `v.len`. Value 1023.
 //~ OUTCOME value 1023
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::index_ref as buf_ref};
 effect Lt<T> {
     tail op lt(a: &T, b: &T) -> Bool;
 }

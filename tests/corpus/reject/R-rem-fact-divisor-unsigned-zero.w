@@ -3,7 +3,7 @@
 //~ ERROR R-OverflowFact @8
 //~ ERROR R-EntryFact @9
 //~ UNCHECKED violation fact
-use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::get as buf_get};
+use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::index as buf_get};
 pub fn get(v: &Buf<u64>[_], h: usize) -> u64 {
     let i = rem_proved(h, v.len);
     buf_get<u64>(v, i)

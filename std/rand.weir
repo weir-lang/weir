@@ -1,17 +1,43 @@
-//! Randomness as an effect: code draws random numbers only through a `Random` capability, and
-//! fault points only through `Draw`, so its caller decides where the answers come from. The root
-//! supplies no `Random`: [`OsRandom`] draws the operating system's entropy through the root's
-//! `Sys`, [`Xoshiro`] is a fast seeded generator for code outside simulation,
-//! [`std::sim::SimRandom`] is the simulation's seeded generator, and [`Calm`] answers every
-//! `Draw` the common way.
+//! Random numbers: in a range, shuffled, chosen, from a seed or from the system. [`range`] and
+//! [`below`] answer an integer, [`next_f64`] a float below 1, [`choose`] an element, [`shuffle`]
+//! mixes a buffer. The one who installs the handler says where they come from: [`XoshiroRandom`]
+//! with a seed is fast and repeats, [`OsRandom`] is the system's, for a key or a token that nobody
+//! may guess.
 //!
-//! Over any `Random` in the row: [`next_u64`] (64 bits), [`below`] (`0..n` with no modulo bias),
-//! [`range`] (`lo..hi` of any integer type, through [`Uniform`]), [`next_f64`] (`[0, 1)`),
-//! [`chance`] and [`coin`], [`fill`] (bytes), [`shuffle`] and [`shuffle_slice`] (Fisher-Yates)
-//! and [`choose`] (an element's borrow). Rust's std ships no generator at all, and the `rand`
-//! crate's API has broken on most of its major versions; this surface is small, and each
-//! function's draws (how many `next()`s it spends, and how) are part of its contract, so a
-//! seed's sequence stays the same from release to release.
+//! A function that draws says `Random` in its row. Here a seed, for a run that repeats; `with
+//! OsRandom([0u8; 256], 0);` instead, and `Sys` in `main`'s row, for numbers nobody can foresee:
+//!
+//! ```weir
+//! use std::rand::{Random, Xoshiro, XoshiroRandom, choose, range_inclusive, shuffle_slice};
+//! use std::string::{println};
+//!
+//! fn throw(dice: Int) -> Int with Panic, Random {
+//!     let sum = 0;
+//!     for _ in 0..dice { sum += range_inclusive(1, 6).expect("not empty") };
+//!     sum
+//! }
+//!
+//! fn main() with Panic, Stdout {
+//!     with XoshiroRandom(Xoshiro::seed(42));
+//!     let cards = ["ace", "king", "queen", "jack"];
+//!     shuffle_slice(&mut cards);
+//!     println(f"{throw(2)} {throw(2)} {cards[0]} {choose(&cards).copied()}")
+//! }
+//!
+//! //> 10 5 queen Some(ace)
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Over any `Random` in the row: `Random.next()` (64 bits), [`below`] (`0..n` with no bias), [`range`] (`lo..hi` of any integer type, through [`Uniform`]), [`next_f64`] (`[0, 1)`),
+//! [`chance`] and [`coin`], [`fill`] (bytes), [`shuffle`] and [`shuffle_slice`] (Fisher-Yates) and
+//! [`choose`] (an element's borrow). Each function's draws (how many `next()`s it spends, and how)
+//! are part of its contract, so a seed's sequence stays the same from release to release.
+//!
+//! The root supplies no `Random`. [`Xoshiro`] is the generator by itself, for code that holds one;
+//! [`std::sim::SimRandom`] is the simulation's. [`Draw`] is another effect, by which a simulated
+//! world draws its faults, and [`Calm`] answers every `Draw` the common way; tests over random
+//! inputs are [`std::prop`]'s.
 // Decisions 10517–10519.
 use buf::{Buf};
 use debug::{Debug};
@@ -21,43 +47,29 @@ use device::{op_getrandom, sys_run};
 /// A stream of random numbers; [`OsRandom`] draws them from the OS, [`Xoshiro`] and
 /// [`std::sim::SimRandom`] deterministically from a seed.
 pub effect Random {
-    /// The next number of the sequence, at least 0: 63 uniform bits from [`OsRandom`] and
-    /// [`XoshiroRandom`], 31 from [`std::sim::SimRandom`]. The functions below draw through
-    /// [`next_u64`], which serves any generator whose answers are uniform in their low 31 bits.
-    fn next() -> Int;
+    /// The next number of the sequence, all 64 bits uniform and independent: what the functions of
+    /// this module take for granted of a handler, so one over a narrower generator joins as many of
+    /// its numbers as make 64 bits. For one of `n`, [`below`] in place of `% n`, which favours the
+    /// small ones.
+    fn next() -> u64;
 }
 
-/// 64 uniform bits from three draws `a`, `b`, `c`: MurmurHash3's `fmix64` of `(a << 33) ^ (b <<
-/// 11) ^ c` [from Appleby's MurmurHash3, public domain]. Every bit of the word is some draw's
-/// bit 0 to 30, so it is uniform where each draw is uniform in its low 31 bits (a 63-bit
-/// generator and the 31-bit [`std::sim::SimRandom`] alike), and the bijective finalizer spreads
-/// the high bits of each draw over all 64, so an LCG's weak low bits do not show in the low
-/// bits of the result. Three draws, always, whatever they answer.
-pub fn next_u64() -> u64 with Random {
-    let a = Random.next().wrap::<u64>();
-    let b = Random.next().wrap::<u64>();
-    let c = Random.next().wrap::<u64>();
-    fmix64((a << 33) ^ (b << 11) ^ c)
-}
-
-// MurmurHash3's 64-bit finalizer, a bijection of `u64`.
-fn fmix64(x: u64) -> u64 {
-    let z = (x ^ (x >> 33)) *% 0xff51afd7ed558ccd;
-    let z = (z ^ (z >> 33)) *% 0xc4ceb9fe1a85ec53;
-    z ^ (z >> 33)
-}
-
-/// A number in `0..n`, uniform with no modulo bias, by rejection: [`next_u64`] masked to the
-/// smallest power of two at least `n` is kept when below `n`, so each try succeeds more than
-/// half the time and the expected count is under two tries. `n` must be at least 1
+/// A number in `0..n`, uniform with no bias, by Lemire's multiplication [from Lemire, "Fast random
+/// integer generation in an interval", ACM TOMACS 2019]: the high half of a draw times `n`, so a
+/// greater draw never answers less, and 0 answers 0. One draw, but for a chance below `n / 2^64`
+/// that it is thrown away for another; the division that tells is as rare. `n` must be at least 1
 /// (`R-EntryFact` otherwise); the result is promised below `n`, so it indexes without a test.
 pub fn below(n: u64) -> u64 with Random requires 0 < n ensures result < n {
-    let z = (n - 1).leading_zeros();
-    let m = if z < 64 { u64::MAX >> z } else { 0 };
     loop {
-        let v = next_u64() & m;
-        if v < n { return v };
-    }
+        let x = Random.next();
+        let (h, l) = (x.mul_high(n), x *% n);
+        // The products with one high half are `n` apart, so of the low halves below the greatest
+        // multiple of `n` every `h` has as many, and a draw above it is thrown away. (Lemire throws
+        // away the lowest, and with them a draw of 0, the simplest there is to `std::prop`.) A low
+        // half of at most `2^64 - n` is below it whatever it is, and for a power of two all are.
+        // `h < n` always holds, and is written for the checker.
+        if (l <= 0 -% n || l < 0 -% (0 -% n) % n) && h < n { return h }
+    };
 }
 
 /// An integer type [`range`] draws from: each value's key, a `u64` in the same order (the
@@ -80,13 +92,17 @@ pub fn range<T: Uniform>(lo: T, hi: T) -> Option<T> with Random {
 }
 
 /// A value in `lo..=hi`, uniform, or `None` when `hi < lo`. The whole type,
-/// `range_inclusive(u64::MIN, u64::MAX)`, is [`next_u64`].
+/// `range_inclusive(u64::MIN, u64::MAX)`, is a draw as it is.
 pub fn range_inclusive<T: Uniform>(lo: T, hi: T) -> Option<T> with Random {
     let a = lo.key();
     let b = hi.key();
     if b < a { return None };
     let d = b - a;
-    if d < u64::MAX { Some(T::from_key(a +% below(d + 1))) } else { Some(T::from_key(next_u64())) }
+    if d < u64::MAX {
+        Some(T::from_key(a +% below(d + 1)))
+    } else {
+        Some(T::from_key(Random.next()))
+    }
 }
 
 impl Uniform for u8 {
@@ -194,10 +210,10 @@ impl Uniform for Int {
 // 2^-53: `k * EPS53` is exact, and below 1, for every `k < 2^53`.
 const EPS53: f64 = 1.0 / 9007199254740992.0;
 
-/// A float in `[0, 1)`, uniform over the 2^53 multiples of 2^-53 there: the high 53 bits of
-/// [`next_u64`], scaled exactly. Never 1.0.
+/// A float in `[0, 1)`, uniform over the 2^53 multiples of 2^-53 there: the high 53 bits of a
+/// draw, scaled exactly. Never 1.0.
 pub fn next_f64() -> f64 with Random {
-    (next_u64() >> 11).nearest::<f64>() * EPS53
+    (Random.next() >> 11).nearest::<f64>() * EPS53
 }
 
 /// Whether an event of probability `p` happens: [`next_f64`] below `p`, so `p <= 0` (and NaN)
@@ -206,23 +222,23 @@ pub fn chance(p: f64) -> Bool with Random {
     next_f64() < p
 }
 
-/// A fair coin: the top bit of [`next_u64`].
+/// A fair coin: the top bit of a draw.
 pub fn coin() -> Bool with Random {
-    next_u64() >> 63 == 1
+    Random.next() >> 63 == 1
 }
 
-/// Fills `b` with random bytes, eight from each [`next_u64`] (little-endian), the last short
+/// Fills `b` with random bytes, eight from each draw (little-endian), the last short
 /// word's low bytes for the tail. O(n).
 pub fn fill(b: &mut [u8]) with Random {
     let n = b.len();
     let i: usize = 0;
     while 8 <= n && i <= n - 8 {
-        let w = next_u64();
+        let w = Random.next();
         store_le(b, i, w);
         i += 8;
     }
     if i < n {
-        let w = next_u64();
+        let w = Random.next();
         for j in i..n {
             b[j] = w.wrap::<u8>();
             w >>= 8;
@@ -264,7 +280,7 @@ fn upto(i: usize) -> usize with Random {
 }
 
 /// A borrow of a uniformly chosen element of `s`, or `None` when it is empty. One call of
-/// [`below`]; `index` is the index form.
+/// [`below`]; `index` is the index form. Python's `random.choice`.
 pub fn choose<T>(s: &[T]) -> Option<&T> with Random {
     let i = index(s.len())?;
     if i < s.len() { Some(&s[i]) } else { None }
@@ -385,25 +401,24 @@ impl Debug for Xoshiro {
     }
 }
 
-/// [`Xoshiro`] as `Random`: each `next()` is the high 63 bits of the generator's next output
-/// (the reference's outputs, shifted right one). Code that wants the outputs themselves calls
-/// [`Xoshiro::next_u64`] on a state it holds. Install it as `with XoshiroRandom(Xoshiro::seed(s))
-/// { … }` for reproducible randomness in tests, benchmarks and programs outside simulation.
+/// [`Xoshiro`] as `Random`: each `next()` is [`Xoshiro::next_u64`]'s. Install it as `with
+/// XoshiroRandom(Xoshiro::seed(s)) { … }` for reproducible randomness in tests, benchmarks and
+/// programs outside simulation.
 pub handler XoshiroRandom(mut g: Xoshiro) for Random {
     fn next() {
         let g = self.g;
         let x = g.next_u64();
         self.g = g;
-        (x >> 1).wrap::<Int>()
+        x
     }
 }
 
 /// A [`Xoshiro`] another place keeps, as `Random`: `with LentXoshiro(&mut g) { … }` runs what draws
 /// from a `Random` in its row (`range`, `shuffle`, `choose`) on `g` and leaves `g` where the last
-/// draw left it, so one generator serves many blocks. Each `next()` is [`XoshiroRandom`]'s.
+/// draw left it, so one generator serves many blocks.
 pub handler LentXoshiro(g: &mut Xoshiro) for Random {
     fn next() {
-        (self.g.next_u64() >> 1).wrap::<Int>()
+        self.g.next_u64()
     }
 }
 
@@ -411,7 +426,7 @@ pub handler LentXoshiro(g: &mut Xoshiro) for Random {
 /// retry jitter).
 ///
 /// Install it over the root's `Sys` as `with OsRandom([0u8; 256], 0) { … }`: each `next()` is
-/// eight bytes the device drew, the top bit cleared, so it is at least 0. It draws 256 bytes at a
+/// eight bytes the device drew. It draws 256 bytes at a
 /// time, one system call per 32 numbers; `left` counts the bytes of `buf` not yet handed out,
 /// taken from its end, so install it empty (`0`); any `left` above 256 refills as 0 does.
 /// Natively the bytes are getrandom(2)'s, and under `weir run` the host's; under
@@ -420,7 +435,7 @@ pub handler LentXoshiro(g: &mut Xoshiro) for Random {
 pub handler OsRandom(mut buf: [u8; 256], mut left: usize) for Random with Sys {
     fn next() {
         let left = self.left;
-        let x = if 8 <= left <= 256 {
+        if 8 <= left <= 256 {
             let at = left - 8;
             self.left = at;
             let b = &self.buf;
@@ -430,8 +445,7 @@ pub handler OsRandom(mut buf: [u8; 256], mut left: usize) for Random with Sys {
             self.left = 248;
             let b = &self.buf;
             load_le::<u64>(b, 248)
-        };
-        x.wrap::<Int>() & 9223372036854775807
+        }
     }
 }
 

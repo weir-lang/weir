@@ -5,7 +5,7 @@
 //~ ERROR W-TypeArity @12
 //~ ERROR W-Name @13
 //~ ERROR W-Name @15
-use std::buf::{Buf::get_ref_checked as buf_ref_checked};
+use std::buf::{Buf::index_ref_checked as buf_ref_checked};
 fn main() -> Unit {
     {
         n.spawn(|| -> Unit { t.throw("x") }) on_abort {

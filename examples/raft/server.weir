@@ -9,14 +9,14 @@
 // connection has a mailbox the stepping task routes its answers to by tag; each peer a queue of
 // frames and a sender task that owns the one connection to it.
 use std::buf::{Buf};
-use std::bytes::{range};
 use std::deque::{Deque};
 use std::map::{HashMap};
 use std::sync::{Notify};
 use std::fs::{Dir};
 use std::error::{ErrorKind};
 use std::io::{read_rest};
-use std::net::{Addr, Listener, Net, Shutdown, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Listener, Net, Shutdown, Socket};
 use std::sim::{Crash, crash_point, net_world, node, disk_root, Network, Draws};
 use std::rand::{Draw};
 use std::time::{Duration};
@@ -179,7 +179,7 @@ fn start_listener(port: u16, inbox: &Arc<Inbox>, nonce: u64, base: u16, tick: In
     Lock portable,
     Alloc portable,
 {
-    let Ok(l) = Listener::bind(Addr::loopback(port), 128) else { return false };
+    let Ok(l) = Listener::bind(SocketAddr::loopback(port), 128) else { return false };
     let ib = arc_clone(inbox);
     spawn(move(l, ib) || acceptor(&l, &ib, nonce, base, tick));
     true
@@ -194,7 +194,7 @@ fn acceptor(l: &Listener, inbox: &Arc<Inbox>, nonce: u64, base: u16, tick: Int) 
     let count = 0u64;
     let serving = true;
     while serving {
-        match l.accept() {
+        match l.accept(None) {
             Ok(s) => {
                 let ib = arc_clone(inbox);
                 count +%= 1;
@@ -245,7 +245,7 @@ fn peer_reader(s: Socket, inbox: &Arc<Inbox>) with Net, Lock portable, Alloc por
     let chunk = [0u8; CHUNK];
     let open = true;
     while open {
-        match s.recv(&mut chunk) {
+        match s.recv(&mut chunk, None) {
             Ok(n) => if n == 0 {
                 open = false
             } else {
@@ -268,7 +268,7 @@ fn post_frames(buf: &mut Buf<u8>, inbox: &Arc<Inbox>) -> Bool with
     let ok = true;
     let more = true;
     while ok && more {
-        let Some(rest) = range(buf.as_bytes(), at, buf.len) else { break };
+        let Some(rest) = buf.as_bytes().get_range(at, buf.len) else { break };
         let Some(n) = frame_len(rest) else { break };
         if n == 0 {
             ok = false
@@ -296,12 +296,12 @@ fn sender(q: &Arc<Outq>, port: u16) with Net, Lock portable, Alloc portable {
         let b = q.bytes.with_lock(|x| replace(x, Buf::new()));
         if b.len > 0 {
             if conn.is_none() {
-                if let Ok(s) = Socket::connect(Addr::loopback(port)) {
+                if let Ok(s) = Socket::connect(SocketAddr::loopback(port), None) {
                     conn = Some(s);
                 }
             };
             let ok = match &conn {
-                Some(s) => s.send_all(b.as_bytes()).is_ok(),
+                Some(s) => s.send_all(b.as_bytes(), None).is_ok(),
                 None => true,
             };
             if !ok {
@@ -335,7 +335,7 @@ fn client_conn(s: Socket, conn: u64, client: u64, inbox: &Arc<Inbox>, base: u16)
     let seq = 0u64;
     let open = true;
     while open {
-        match s.recv(&mut chunk) {
+        match s.recv(&mut chunk, None) {
             Ok(n) => if n == 0 {
                 open = false
             } else {
@@ -380,7 +380,7 @@ fn batch(
     let ok = true;
     let more = true;
     while more {
-        let Some(rest) = range(input, at, input.len()) else { break };
+        let Some(rest) = input.get_range(at, input.len()) else { break };
         match dec.decode(rest) {
             Partial => more = false,
             Bad => {
@@ -424,17 +424,17 @@ fn batch(
     let out: Buf<u8> = Buf::new();
     let k = 0usize;
     for i in 0..slots.len {
-        match slots.get_ref(i) {
+        match &slots[i] {
             Said(b) => out.extend_from_slice(b.as_bytes()),
             Asked => {
                 if k < replies.len {
-                    if let Some(r) = replies.get_ref(k) { put_reply(r, base, &mut out) }
+                    if let Some(r) = &replies[k] { put_reply(r, base, &mut out) }
                 };
                 k +%= 1
             },
         }
     };
-    s.send_all(out.as_bytes()).is_ok() && ok
+    s.send_all(out.as_bytes(), None).is_ok() && ok
 }
 
 // Takes one event: false on a storage failure.
@@ -457,9 +457,9 @@ fn handle(st: &mut Stepper, ev: Event) -> Bool with Net, Alloc portable, Observe
             let msgs = replace(&mut st.out.msgs, Buf::new());
             let frames = &mut st.frames;
             for i in 0..msgs.len {
-                let m = msgs.get_ref(i);
+                let m = &msgs[i];
                 let to = m.to.slot();
-                if to < frames.len { put_msg(m, frames.get_mut(to)) }
+                if to < frames.len { put_msg(m, &mut frames[to]) }
             };
             while true {
                 let Some(a) = st.out.replies.pop() else { break };
@@ -546,10 +546,10 @@ fn send_frames(frames: &mut Buf<Buf<u8>>, peers: &Buf<Arc<Outq>>) with
 {
     for p in 0..frames.len {
         if p < peers.len {
-            let f = frames.get_mut(p);
+            let f = &mut frames[p];
             if f.len > 0 {
                 let b = replace(f, Buf::new());
-                let q = peers.get_ref(p);
+                let q = &peers[p];
                 q.bytes.with_lock(|x| x.extend_from_slice(b.as_bytes()));
                 q.bell.notify_one()
             }
@@ -606,13 +606,13 @@ fn answer_in_pieces(req: &[u8]) -> Buf<u8> with Alloc, Loopback, Panic, Lock {
         });
         sleep(100);
         let got: Buf<u8> = Buf::new();
-        if let Ok(s) = Socket::connect(Addr::loopback(7800)) {
+        if let Ok(s) = Socket::connect(SocketAddr::loopback(7800), None) {
             for i in 0..req.len() {
-                let Some(one) = range(req, i, i +% 1) else { break };
-                if s.send_all(one).is_err() { break };
+                let Some(one) = req.get_range(i, i +% 1) else { break };
+                if s.send_all(one, None).is_err() { break };
             }
             let _shut = s.shutdown(Shutdown::Write);
-            let _ = read_rest(&mut got, usize::MAX, |b| s.recv(b));
+            let _ = read_rest(&mut got, usize::MAX, |b| s.recv(b, None));
         };
         stop();
         got

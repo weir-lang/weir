@@ -1,0 +1,239 @@
+//! The value of a sorted set: members, each with a score, in the order of their scores and,
+//! where those are equal, of their bytes.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::map::{HashMap};
+use std::rand::{Xoshiro};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_near};
+use key::{Key};
+
+/// A member and its score.
+pub struct Placed {
+    pub score: f64,
+    pub member: Key,
+}
+
+impl Placed {
+    // Whether it goes before a member of this score and these bytes.
+    fn is_before(&self, score: f64, member: &[u8]) -> Bool {
+        self.score < score || (self.score == score && self.member.bytes() < member)
+    }
+}
+
+// How many members a run holds at most, but in a test.
+const MOST: usize = 256;
+
+/// A sorted set. The score of a member is one lookup; the members in order lie in runs of at most
+/// `MOST`, so that adding one moves few others and its rank is a sum over the runs before it, of
+/// which a million members make some six thousand.
+pub struct Ranked {
+    scores: HashMap<Key, f64>,
+    // In order, none of them empty. One is cut in two when it would hold more than `most`, and
+    // joins the next when both fit in half of that.
+    runs: Buf<Buf<Placed>>,
+    most: usize,
+}
+
+impl Ranked {
+    /// An empty set, its hashes keyed by `seed`.
+    pub fn new(seed: u64) -> Ranked with Alloc {
+        Ranked { scores: HashMap::with_seed(seed), runs: Buf::new(), most: MOST }
+    }
+
+    pub fn len(&self) -> usize {
+        self.scores.len()
+    }
+
+    pub fn score(&self, member: &[u8]) -> Option<f64> {
+        self.scores.get_view(member).copied()
+    }
+
+    /// The `n`th member in no order that means anything, for a walk that a client makes in steps.
+    pub fn entry_at(&self, n: usize) -> Option<(&Key, f64)> {
+        let (k, s) = self.scores.entry_at(n)?;
+        Some((k, *s))
+    }
+
+    /// Gives `member` the score `score`, which is a number: what it had before.
+    pub fn set(&mut self, member: &[u8], score: f64) -> Option<f64> with Alloc, Panic {
+        let had = self.score(member);
+        if let Some(old) = had {
+            if old == score { return had };
+            self.unplace(old, member)
+        };
+        *self.scores.get_or_insert_view(member, |m| (Key::new(m), score)) = score;
+        self.place(Placed { score, member: Key::new(member) });
+        had
+    }
+
+    /// Takes `member` out: the score it had.
+    pub fn remove(&mut self, member: &[u8]) -> Option<f64> with Alloc, Panic {
+        let score = self.scores.remove_view(member)?;
+        self.unplace(score, member);
+        Some(score)
+    }
+
+    /// How many members go before `member`.
+    pub fn rank(&self, member: &[u8]) -> Option<usize> with Panic {
+        let score = self.score(member)?;
+        Some(self.count_first(|p| p.is_before(score, member)))
+    }
+
+    /// How many members `first` holds of, when it holds of all that go before one it holds of.
+    pub fn count_first(&self, first: fn(&Placed) -> Bool) -> usize with Panic {
+        let r = self.run_past(first);
+        let n = 0usize;
+        for run in self.runs.iter().take(r) { n = n + run.len() };
+        match self.runs.get(r) {
+            Some(run) => n + run.as_slice().partition_point(first),
+            None => n,
+        }
+    }
+
+    /// The members from rank `lo` to before `hi`, or, `back`, from before `hi` down to `lo`.
+    pub fn range(&self, lo: usize, hi: usize, back: Bool) -> Walk with Panic {
+        let hi = if hi < self.len() { hi } else { self.len() };
+        if hi <= lo { return Walk { runs: &self.runs, run: 0, at: 0, left: 0, back } };
+        let at = if back { hi - 1 } else { lo };
+        let run = 0usize;
+        while let Some(r) = self.runs.get(run) && r.len() <= at {
+            at = at - r.len();
+            run = run + 1
+        };
+        Walk { runs: &self.runs, run, at, left: hi - lo, back }
+    }
+
+    // The first run whose last member `first` does not hold of, or how many runs there are.
+    fn run_past(&self, first: fn(&Placed) -> Bool) -> usize {
+        self.runs.as_slice().partition_point(
+            |run| match run.last() {
+                Some(p) => first(p),
+                None => true,
+            },
+        )
+    }
+
+    fn place(&mut self, p: Placed) with Alloc, Panic {
+        let r = self.run_past(|q| q.is_before(p.score, p.member.bytes()));
+        if self.runs.is_empty() { self.runs.push(Buf::new()) };
+        // Past every member: the last run takes it.
+        if self.runs.len() <= r { r = self.runs.len() - 1 };
+        let run = self.runs.get_mut(r) ?? return;
+        let i = run.as_slice().partition_point(|q| q.is_before(p.score, p.member.bytes()));
+        if i <= run.len() { run.insert(i, p) };
+        let half = run.len() / 2;
+        if self.most < run.len() && half <= run.len() {
+            let upper = run.split_off(half);
+            r = r + 1;
+            if r <= self.runs.len() { self.runs.insert(r, upper) }
+        }
+    }
+
+    fn unplace(&mut self, score: f64, member: &[u8]) with Alloc, Panic {
+        let r = self.run_past(|q| q.is_before(score, member));
+        let run = self.runs.get_mut(r) ?? return;
+        let i = run.as_slice().partition_point(|q| q.is_before(score, member));
+        if i < run.len() {
+            run.remove(i);
+        };
+        let n = run.len();
+        let next = r + 1;
+        if n == 0 {
+            if r < self.runs.len() {
+                self.runs.remove(r);
+            }
+        } else if next < self.runs.len() && n + self.runs[next].len() <= self.most / 2 {
+            let rest = self.runs.remove(next);
+            if r < self.runs.len() { self.runs[r].append(&mut rest) }
+        }
+    }
+}
+
+/// Members in order, from [`Ranked::range`].
+pub struct Walk: forget {
+    runs: &[Buf<Placed>],
+    run: usize,
+    at: usize,
+    left: usize,
+    back: Bool,
+}
+
+impl Iterator for Walk {
+    type Item = &Placed;
+
+    fn next(&mut self) -> Option<&Placed> {
+        if self.left == 0 { return None };
+        let runs = self.runs;
+        let (r, at) = (self.run, self.at);
+        if runs.len() <= r { return None };
+        let run = runs[r].as_slice();
+        if run.len() <= at { return None };
+        self.left -= 1;
+        if !self.back {
+            if at + 1 < run.len() {
+                self.at = at + 1
+            } else {
+                self.run = r + 1;
+                self.at = 0
+            }
+        } else if 0 < at {
+            self.at = at - 1
+        } else if 0 < r {
+            self.run = r - 1;
+            // None of them is empty.
+            let n = runs[r - 1].len();
+            self.at = if 0 < n { n - 1 } else { 0 }
+        };
+        Some(&run[at])
+    }
+}
+
+// The set, its runs short, and a list kept sorted by hand say the same after many random changes.
+#[test]
+fn agrees_with_a_sorted_list() with Alloc, Panic {
+    let set = Ranked { most: 4, ..Ranked::new(1) };
+    let list: Buf<(Int, Int)> = Buf::new();
+    let rng = Xoshiro::seed(3);
+    for step in 0..60 {
+        let who = rng.range(0, 25) ?? 0;
+        let name = String::from_fmt(f"{who:02}");
+        let at = list.position(|(_, w)| *w == who);
+        // The second half takes more away than it adds, down to a few.
+        if (rng.range(0, 60) ?? 0) < step {
+            assert_eq(set.remove(name.as_bytes()).is_some(), at.is_some());
+            if let Some(i) = at {
+                list.remove(i);
+            }
+        } else {
+            let score = rng.range(0, 8) ?? 0;
+            set.set(name.as_bytes(), score.nearest::<f64>());
+            if let Some(i) = at {
+                list.remove(i);
+            };
+            list.push((score, who));
+            list.sort()
+        };
+        if step % 20 == 19 { agree(&set, &list) }
+    }
+}
+
+fn agree(set: &Ranked, list: &[(Int, Int)]) with Alloc, Panic {
+    assert_eq(set.len(), list.len());
+    let at = 0;
+    for p in set.range(0, set.len(), false) {
+        let (score, who) = list[at];
+        assert_eq(p.member.bytes(), String::from_fmt(f"{who:02}").as_bytes());
+        assert_near(p.score, score.nearest::<f64>(), 0.0);
+        assert_eq(set.rank(p.member.bytes()), Some(at));
+        at += 1
+    };
+    assert_eq(at, list.len());
+    // Backwards, and but for the ends.
+    for p in set.range(1, set.len() - 1, true) {
+        at -= 1;
+        let (_, who) = list[at - 1];
+        assert_eq(p.member.bytes(), String::from_fmt(f"{who:02}").as_bytes())
+    };
+    for run in &set.runs { assert(0 < run.len() <= set.most, "a run is empty or too long") }
+}

@@ -228,7 +228,7 @@ pub fn called(cx: &mut Cx, n: Name, c: NamedClosure, i: usize, ty: TyId) -> Node
     };
     here.sort_by(|a: &Bound, b: &Bound| {
         let (a, b) = (cx.prog.effect(a.effect).core, cx.prog.effect(b.effect).core);
-        cx.names.text(a) < cx.names.text(b)
+        cx.names.text(a).cmp(&cx.names.text(b))
     });
     same_caps(cx, n, c, &here, "called here", at);
     out
@@ -321,7 +321,9 @@ fn regions(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> List<Name> with All
     cx.types.names.id(&ns)
 }
 
-// The capabilities a closure's body has: its row's, else its expected type's.
+// The capabilities a closure's body has: its row's, else its expected type's. An atom that writes no bound
+// has the one the expected type gives it: that of the type's atom of the same effect, the first of the
+// first.
 fn given(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> Buf<CapParam> with Refusing {
     if let Some(atoms) = c.row && atoms.len != 0 {
         let b = Binders::new(Site::Closure);
@@ -332,7 +334,18 @@ fn given(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> Buf<CapParam> with Re
         read.self_ty = cx.here.self_ty;
         read.types = cx.here.types;
         row(cx, atoms, read, &mut b);
-        return Buf::from_slice(&b.caps[..])
+        let out: Buf<CapParam> = Buf::from_slice(&b.caps[..]);
+        let Some(f) = f else { return out };
+        let wants = cx.types.caps.at(f.caps);
+        for i in 0..out.len() {
+            let e = out[i].effect;
+            if !b.bare.contains(&out[i].name) { continue };
+            let before = b.caps[..i].iter().filter(|c| c.effect == e).count();
+            if let Some(w) = wants.iter().filter(|c| c.effect == e).nth(before) {
+                out[i].bound = w.bound
+            }
+        };
+        return out
     };
     let Some(f) = f else { return Buf::new() };
     Buf::from_slice(cx.types.caps.at(f.caps))

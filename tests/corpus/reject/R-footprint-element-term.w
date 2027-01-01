@@ -3,7 +3,7 @@
 //~ ERROR R-Loan @17
 //~ ERROR R-EntryFact @17
 //~ UNCHECKED violation fact
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_ref as buf_ref, Buf::replace_at as buf_replace};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_ref as buf_ref, Buf::replace_at as buf_replace};
 struct P: forget { x: usize }
 fn small(i: usize, k: usize) -> usize requires i < 9usize { i }
 fn main[a: Alloc, f: Free]() -> usize {

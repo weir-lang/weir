@@ -1661,6 +1661,14 @@ impl<'p> Index<'p> {
         }
         Some(pointees.into())
     }
+    /// Whether storage of type `storage` holds a pointer into `foreign`, which alone is cast to one
+    /// of another type (R-Provenance clause 5): what a borrow made of it points at no type there
+    /// says (R-Escape clause 2).
+    pub(in crate::check) fn holds_foreign(&self, storage: &Ty) -> bool {
+        let mut parts = Vec::new();
+        self.parts_in(storage, &mut parts, self.walk().top());
+        (parts.iter()).any(|t| matches!(t, Ty::Ptr(r, _) if r == crate::syntax::FOREIGN_REGION))
+    }
     /// Whether an `&mut` of `pointee` may point into storage of type `storage` at a part this
     /// code sees: an opaque one is no other type, though code that knows it might tell.
     pub(in crate::check) fn points_in_sight(&self, pointee: &Ty, storage: &Ty) -> bool {
@@ -1830,9 +1838,19 @@ impl<'p> Index<'p> {
         a.holders.insert(t, Arc::clone(&p));
         p
     }
+    /// `may_borrow_into_shape` of the shapes that a write of the storage may change: its own and
+    /// those behind the `&mut`s it holds, not what it borrows shared, which is frozen (W-Type
+    /// clause 15) where it holds no cell and no handle.
+    pub(in crate::check) fn may_borrow_into_own_shape(&self, result: &Ty, storage: &Ty) -> bool {
+        !self.expansive.is_empty()
+            || self.meets_shape(result, self.parts_of(storage, &[], true), &[])
+    }
     /// `may_borrow_into_shape`, walked.
     fn borrows_into_shape(&self, result: &Ty, storage: &Ty, closed: &[&str]) -> bool {
-        let Some(stored) = self.stored_parts(storage, closed) else {
+        self.meets_shape(result, self.stored_parts(storage, closed), closed)
+    }
+    fn meets_shape(&self, result: &Ty, stored: Option<Vec<(Ty, bool)>>, closed: &[&str]) -> bool {
+        let Some(stored) = stored else {
             return true;
         };
         let shaped: Vec<&Ty> = (stored.iter())
@@ -1857,6 +1875,10 @@ impl<'p> Index<'p> {
     /// type parameter among `closed`, which stores nothing, a closure, a handle, an owner, a
     /// continuation.
     fn stored_parts(&self, ty: &Ty, closed: &[&str]) -> Option<Vec<(Ty, bool)>> {
+        self.parts_of(ty, closed, false)
+    }
+    /// `stored_parts`, where `own` past no shared borrow of what holds no cell and nothing opaque.
+    fn parts_of(&self, ty: &Ty, closed: &[&str], own: bool) -> Option<Vec<(Ty, bool)>> {
         let mut work = vec![(ty.clone(), false)];
         let mut done: crate::fxhash::FxSet<(Ty, bool)> = Default::default();
         let mut slices = Vec::new();
@@ -1872,6 +1894,13 @@ impl<'p> Index<'p> {
                     }
                 }
                 Ty::Fd | Ty::Group | Ty::Mem(_) => {}
+                Ty::Borrow(Mutability::Shared, t, _) if own => {
+                    let cell = |p: &(Ty, bool)| matches!(p.0, Ty::Mutex(_) | Ty::Atomic(_));
+                    let there = self.parts_of(t, closed, false)?;
+                    if there.iter().any(cell) {
+                        work.extend(there);
+                    }
+                }
                 Ty::Borrow(_, t, _) => work.push(((**t).clone(), false)),
                 Ty::Boxed(_, t) | Ty::Mutex(t) | Ty::Atomic(t) | Ty::Array(_, t) => {
                     work.push(((**t).clone(), *inside));

@@ -1,9 +1,10 @@
-//! The device: the raw descriptor [`Fd`], the device operations `op_*`, the three built-ins that
-//! run one on the calling thread, and the controls of the simulated disk. Ordinary programs never
-//! need it: `std::fs` (files and directories), `std::net` (TCP sockets) and `std::time` (clocks
-//! and sleeps) wrap every op in an effect whose handlers choose how it runs, blocking, evented or
-//! simulated, and `std::rand::OsRandom` reads the device's entropy. Reach for this module to
-//! write such a handler, or a `Loopback` test that drives the simulated disk itself.
+//! The operations of the system beneath `std::fs`, `std::net` and `std::time`, which programs use
+//! instead. Here are the raw descriptor [`Fd`], the device operations `op_*`, the three built-ins
+//! that run one on the calling thread, and the controls of the simulated disk. `std::fs` (files and
+//! directories), `std::net` (sockets) and `std::time` (clocks and sleeps) wrap every op in an
+//! effect whose handlers choose how it runs, blocking, evented or simulated, and
+//! `std::rand::OsRandom` reads the device's entropy. Reach for this module to write such a handler,
+//! or a `Loopback` test that drives the simulated disk itself.
 //!
 //! A device op is no value: `op_recv(fd, b)` is written only as the last operand of a runner,
 //! which checks its operands against the op's parameters and answers its *completion*, the
@@ -31,12 +32,10 @@
 //! An op's number that is a choice has a name here: the flags `OPEN_…` and the instant
 //! [`NO_DEADLINE`] among them. An address is a *record* of bytes, the same for every op: 0 the
 //! family, 4 or 6; 1 zero; 2 and 3 the port, little-endian; from 4 the address's 4 or 16 octets in
-//! order; and for IPv6 at 20 its scope id, a little-endian `u32`. An operand is at least its
-//! family's length, 8 or 24 bytes, and what follows is not read; one that is no such record is
-//! `EINVAL`.
-//!
-//! `ENOSYS` (38) answers what no device does yet: an IPv6 record, [`SHARE_PORT`], `op_bind`,
-//! `op_send_to`, `op_recv_from`, `op_set_option`, `op_get_option` and `op_resolve`.
+//! order; and for IPv6 at 20 its scope id, a little-endian `u32`, which only a link-local address
+//! has. An operand is at least its family's length, 8 or 24 bytes, and what follows is not read; one
+//! that is no such record is `EINVAL`. A socket is of its address's family alone: one on `::` takes
+//! nothing that came by IPv4, whatever the host's settings.
 //!
 //! `disk_unsynced`, `disk_settle` and `disk_lose` read and settle what the simulated disk has not
 //! made durable, as a crash or a failed sync would leave it (R-Device clause 13); they take
@@ -68,6 +67,9 @@ pub const OPEN_MAP: Int = 64;
 pub const OPEN_APPEND: Int = 128;
 /// Fails with `ELOOP` where the path's last component is a link.
 pub const OPEN_NOFOLLOW: Int = 256;
+/// [`op_close`] of the descriptor brings nothing to the device: what was written through it is
+/// unsynced until an [`op_sync`], or until the system writes it in its own time. With `OPEN_WRITE`.
+pub const OPEN_UNSYNCED: Int = 512;
 
 /// [`op_renameat`] replaces what the new name held.
 pub const RENAME_REPLACE: Int = 0;
@@ -89,11 +91,11 @@ pub const SHARE_PORT: Int = 1;
 
 /// Of [`op_set_option`]'s options: 1 sends small writes at once (`TCP_NODELAY`).
 pub const OPTION_NO_DELAY: Int = 1;
-/// Seconds a connection is idle before the kernel probes its peer, 0 for never.
+/// Seconds a connection is idle before the kernel probes its peer, at most 32767, 0 for never.
 pub const OPTION_KEEP_ALIVE: Int = 2;
-/// Bytes of the receive buffer, which the kernel may round.
+/// Bytes of the receive buffer, 1 or more, which the kernel may round or cut to its most.
 pub const OPTION_RECV_BUFFER: Int = 3;
-/// Bytes of the send buffer, which the kernel may round.
+/// Bytes of the send buffer, 1 or more, which the kernel may round or cut to its most.
 pub const OPTION_SEND_BUFFER: Int = 4;
 /// 1 lets a UDP socket send to a broadcast address.
 pub const OPTION_BROADCAST: Int = 5;
@@ -106,6 +108,9 @@ pub const STREAM_NULL: u8 = 1;
 pub const STREAM_PIPE: u8 = 2;
 /// The input alone: the bytes at the record's end, as a file the child reads from its start.
 pub const STREAM_BYTES: u8 = 3;
+/// The errors alone: what the output is, whichever of these that says, so that both are read in the
+/// order they were written.
+pub const STREAM_OUTPUT: u8 = 4;
 /// Of [`op_spawn`]'s flags: the child leads a process group of its own, which [`op_kill`] and the
 /// close reach whole, and which a terminal's signals do not.
 pub const SPAWN_GROUP: u8 = 1;
@@ -113,7 +118,7 @@ pub const SPAWN_GROUP: u8 = 1;
 /// A raw descriptor: a socket, a listener, an open file, a directory, a child process or its pipe,
 /// made only by an op's completion (`op_accept`, `op_listen`, `op_connect`, `op_bind`,
 /// `op_openat`, `op_cwd`, `op_preopen`, `op_spawn`, `op_child_pipe`, `op_search_path`,
-/// `op_find_program`).
+/// `op_find_program`, `op_signals`).
 ///
 /// `Fd` is `linear` and not `copy`: it is closed explicitly by `op_close`, which consumes it and
 /// answers the close's error, and a path that loses one is rejected rather than closing it behind
@@ -238,24 +243,25 @@ pub fn op_accept(fd: &Fd, until: Int) -> Result<Fd, Int>;
 /// connections: `Ok` of the listener, or `Err` of an errno.
 ///
 /// `flags` are 0 or [`SHARE_PORT`]; an address a closed connection still holds is bound all the
-/// same, and an IPv6 listener takes no IPv4 connection. Port 0 binds a port the device picks, which `op_sockname` reads back: the
-/// kernel's on a real backend, the lowest free one from 32768 on the simulated network. A
-/// `backlog` below 1 is `Err(22)` (`EINVAL`). On the simulated network, a one-host network on
-/// `127.0.0.0/8`, an open listener on the same port with the same address, or with either on
-/// `0.0.0.0`, is `Err(98)` (`EADDRINUSE`); a real backend answers the kernel's errno. Runners:
-/// `sys_run`, `slot_submit` (R-Device clause 9). `socket(2)`, `bind(2)` and `listen(2)`, Rust's
-/// `TcpListener::bind`.
+/// same. Port 0 binds a port the device picks, which `op_sockname` reads back: the kernel's on a
+/// real backend, the lowest free one from 32768 on the simulated network. A `backlog` below 1 is
+/// `Err(22)` (`EINVAL`). On the simulated network, a one-host network on `127.0.0.0/8` and `::1`,
+/// an open listener on the same port with the same address, or with either on every address of the
+/// family (`0.0.0.0`, `::`), is `Err(98)` (`EADDRINUSE`) unless both share their port; a real
+/// backend answers the kernel's errno. Runners: `sys_run`, `slot_submit` (R-Device clause 9).
+/// `socket(2)`, `bind(2)` and `listen(2)`, Rust's `TcpListener::bind`.
 #[builtin]
 pub fn op_listen(addr: &[u8], backlog: Int, flags: Int) -> Result<Fd, Int>;
 
 /// Connects to the address of record `addr` over TCP: `Ok` of the connection, or `Err` of an
 /// errno, `ETIMEDOUT` once the clock is at `until` ([`NO_DEADLINE`]) or where the kernel gives up.
 ///
-/// A destination of `0.0.0.0` is `127.0.0.1`, as on Linux, and port 0 is `Err(22)`. On the
-/// simulated network it reaches the open listener on the port bound to the address, or to
-/// `0.0.0.0` when the address is the host's, and is `Err(111)` (`ECONNREFUSED`) when there is none or
-/// its backlog is full; its own end takes `127.0.0.1` and the lowest free port from 32768.
-/// `device-fault` fails it with `Err(104)`. Runners: `sys_run`, `sys_run_in`, `slot_submit`
+/// A destination of `0.0.0.0` is `127.0.0.1` and one of `::` is `::1`, as on Linux, and port 0 is
+/// `Err(22)`. On the simulated network it reaches the open listener on the port bound to the
+/// address, or to every address of its family when it is the host's, and of several that share the
+/// port the one the fewest connections reached; it is `Err(111)` (`ECONNREFUSED`) when there is
+/// none or its backlog is full. Its own end takes `127.0.0.1` or `::1` and the lowest free port from
+/// 32768. `device-fault` fails it with `Err(104)`. Runners: `sys_run`, `sys_run_in`, `slot_submit`
 /// (R-Device clause 9). `socket(2)` and `connect(2)`, Rust's `TcpStream::connect`.
 #[builtin]
 pub fn op_connect(addr: &[u8], until: Int) -> Result<Fd, Int>;
@@ -265,7 +271,7 @@ pub fn op_connect(addr: &[u8], until: Int) -> Result<Fd, Int>;
 ///
 /// `flags` are the `OPEN_…` constants together; another bit, no access, `DIR` with a write,
 /// creation or `MAP` flag, `CREATE`, `TRUNC` or `APPEND` without `WRITE`, `EXCL` without `CREATE`,
-/// or `MAP` with `WRITE` is `EINVAL`. A file it creates has the permissions `mode`, less the
+/// `UNSYNCED` without `WRITE`, or `MAP` with `WRITE` is `EINVAL`. A file it creates has the permissions `mode`, less the
 /// umask's; one past `0o777` is `EINVAL` whether it creates or not. The path resolves component by component beneath `dir` and
 /// never leaves it: an absolute path, a `..` above `dir` or a link whose target leaves it is
 /// `EXDEV`, its last link followed but for `NOFOLLOW` (R-Path clause 2). `MAP` makes the descriptor also hold a
@@ -278,7 +284,8 @@ pub fn op_openat(dir: &Fd, path: &[u8], flags: Int, mode: Int) -> Result<Fd, Int
 /// Closes `fd`, consuming it: `Ok(())`, or `Err` of the first error.
 ///
 /// Any descriptor, socket, listener, file or directory. A file written through since its last
-/// sync is first brought to the device (`fdatasync`), and that sync's error is answered (R-Path
+/// sync is first brought to the device (`fdatasync`), but where it was opened with
+/// [`OPEN_UNSYNCED`], and that sync's error is answered (R-Path
 /// clause 4, core.md §4 *Device disk*). The descriptor is gone either way. Runners: `sys_run`,
 /// `slot_submit` (R-Device clause 9). `close(2)`.
 #[builtin]
@@ -348,10 +355,11 @@ pub fn op_cwd() -> Result<Fd, Int>;
 ///
 /// A directory is handed with `--dir <path>[:<name>]` (`weir run`, `weir explore`, `weir test`, a
 /// native binary on a real backend), and by each path the program's arguments name, whose
-/// directory part it is under that text (`/tmp` for `/tmp/a`; `std::fs::named` splits one); a
-/// name not handed is `ENOENT`, as is every name in the simulated world and under `Loopback`,
-/// which are handed none (R-Path clause 3). Runners: `sys_run`, `slot_submit` (R-Device clause
-/// 9). WASI's preopened directories; `std::fs::preopen` wraps it.
+/// directory part it is under that text (`/tmp` for `/tmp/a`; `std::fs::named` splits one), and
+/// is `ENOENT` where there is none. A name not handed is `EACCES`, whether there is a directory of
+/// that name or not, as is every name in the simulated world and under `Loopback`, which are handed
+/// none (R-Path clause 3). Runners: `sys_run`, `slot_submit` (R-Device clause 9). WASI's preopened
+/// directories; `std::fs::preopen` wraps it.
 #[builtin]
 pub fn op_preopen(name: &[u8]) -> Result<Fd, Int>;
 
@@ -522,7 +530,8 @@ pub fn op_sockname(s: &Fd, peer: Int, b: &mut [u8]) -> Result<usize, Int>;
 /// Opens a UDP socket bound to the address of record `addr`: `Ok` of it, or `Err` of an errno.
 ///
 /// `flags` are 0 or [`SHARE_PORT`]; without it a port another socket holds is `EADDRINUSE`. Port 0
-/// binds one the device picks, which `op_sockname` reads back. Runners: `sys_run`, `slot_submit`
+/// binds one the device picks, which `op_sockname` reads back: on the simulated network the lowest
+/// from 32768 that no UDP socket holds, whose ports are not a listener's. Runners: `sys_run`, `slot_submit`
 /// (R-Device clause 9). `socket(2)` and `bind(2)`, Rust's `UdpSocket::bind`.
 #[builtin]
 pub fn op_bind(addr: &[u8], flags: Int) -> Result<Fd, Int>;
@@ -531,7 +540,12 @@ pub fn op_bind(addr: &[u8], flags: Int) -> Result<Fd, Int>;
 /// length, whole, or `Err` of an errno (`EMSGSIZE` for one too long, `ETIMEDOUT` once the clock is
 /// at `until`, [`NO_DEADLINE`]).
 ///
-/// `Ok` says it left, not that anyone receives it. Runners: `sys_run`, `sys_try`, `sys_run_in`,
+/// `Ok` says it left, not that anyone receives it. The most it takes is 65507 bytes by IPv4 and
+/// 65527 by IPv6; an address of the other family than `s`'s is `EAFNOSUPPORT`, and
+/// `255.255.255.255` `EACCES` without [`OPTION_BROADCAST`]. A destination of `0.0.0.0` or `::` is the
+/// host itself. On the simulated network it is queued at once at the socket bound to the address, or
+/// to every address of its family, and is lost where there is none; under `Loopback`
+/// `std::sched::slot_short_at` loses it, doubles it or has it overtake. Runners: `sys_run`, `sys_try`, `sys_run_in`,
 /// `slot_submit` (R-Device clause 9). `sendto(2)`, Rust's `UdpSocket::send_to`.
 #[builtin]
 pub fn op_send_to(s: &Fd, b: &[u8], addr: &[u8], until: Int) -> Result<usize, Int>;
@@ -540,8 +554,8 @@ pub fn op_send_to(s: &Fd, b: &[u8], addr: &[u8], until: Int) -> Result<usize, In
 /// `Ok` of the datagram's own length, or `Err` of an errno (`ETIMEDOUT` once the clock is at
 /// `until`, [`NO_DEADLINE`]).
 ///
-/// A length past `b`'s says the datagram was cut to fit, and its rest is lost. `from` takes 24
-/// bytes; a shorter one is `ERANGE`, before anything is received. Runners: `sys_run`, `sys_try`,
+/// Each comes whole, one of no bytes too, whose length is 0. A length past `b`'s says the datagram
+/// was cut to fit, and its rest is lost. `from` takes 24 bytes; a shorter one is `ERANGE`, before anything is received. Runners: `sys_run`, `sys_try`,
 /// `sys_run_in`, `slot_submit` (R-Device clause 9). `recvfrom(2)` with `MSG_TRUNC`, Rust's
 /// `UdpSocket::recv_from`, which does not tell a cut one.
 #[builtin]
@@ -550,7 +564,10 @@ pub fn op_recv_from(s: &Fd, b: &mut [u8], from: &mut [u8], until: Int) -> Result
 /// Sets option `opt` of socket `s`, an `OPTION_…` constant, to `v`: `Ok(())`, or `Err` of an errno
 /// (`EINVAL` for another option or a value it has not, `EOPNOTSUPP` for one this socket has not).
 ///
-/// Runners: `sys_run`, `slot_submit` (R-Device clause 9). `setsockopt(2)`.
+/// A listener or a connection has all but `OPTION_BROADCAST`, and a connection starts with those of
+/// the listener that accepted it; a UDP socket has the buffers and `OPTION_BROADCAST`. The simulated
+/// network keeps them and answers them back, and they change nothing there. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `setsockopt(2)`.
 #[builtin]
 pub fn op_set_option(s: &Fd, opt: Int, v: Int) -> Result<Unit, Int>;
 
@@ -561,13 +578,21 @@ pub fn op_set_option(s: &Fd, opt: Int, v: Int) -> Result<Unit, Int>;
 pub fn op_get_option(s: &Fd, opt: Int) -> Result<Int, Int>;
 
 /// Looks up the addresses of the host `name` and writes them into `b`, a record of 24 bytes each,
-/// zeros after a shorter one, port 0: `Ok` of how many, or `Err` of an errno (`ENOENT` for no such
-/// name, `EAGAIN` where no server answered, `ERANGE` when they do not all fit).
+/// zeros after a shorter one, port 0, the likeliest to be reached first: `Ok` of how many, or `Err`
+/// of an errno (`ENOENT` for no such name, `EAGAIN` where no server could tell, `ERANGE` when they
+/// do not all fit, `EINVAL` for a zero byte in `name`).
 ///
-/// It may take as long as the system's resolver does, and no request ends it. Runners: `sys_run`,
-/// `slot_submit` (R-Device clause 9). `getaddrinfo(3)`, Rust's `ToSocketAddrs`.
+/// An address as text is its own, in the four numbers of IPv4 or the groups of IPv6; another text
+/// that ends in a number, or holds a colon or two dots in a row, is `ENOENT`. `localhost` and the names under it are `::1`
+/// and `127.0.0.1`. For those nobody is asked, and a program built with `--confine` has no others:
+/// `ENOSYS`. For another name the host's own table is read, and then the servers it names are asked.
+///
+/// It is over at `until` ([`NO_DEADLINE`] for none), with `ETIMEDOUT`, and 30 seconds after it was
+/// asked for whatever the servers do, with `EAGAIN`; no request ends it before. A few run at a time,
+/// and more wait their turn within that time; no other op waits for them. The simulated network has no host but `localhost`. Runners: `sys_run`, `slot_submit`
+/// (R-Device clause 9). `getaddrinfo(3)`, Rust's `ToSocketAddrs`.
 #[builtin]
-pub fn op_resolve(name: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+pub fn op_resolve(name: &[u8], b: &mut [u8], until: Int) -> Result<usize, Int>;
 
 /// Runs the program that file `prog` holds, in directory `cwd`: `Ok` of a child descriptor once it
 /// runs, or `Err` of the errno that kept it from it (`EACCES` for a file that may not be executed,
@@ -575,10 +600,10 @@ pub fn op_resolve(name: &[u8], b: &mut [u8]) -> Result<usize, Int>;
 /// starts one: macOS, and Linux before 5.11).
 ///
 /// `spec` records the rest: a byte of flags ([`SPAWN_GROUP`]); a byte each for the input, the output
-/// and the errors ([`STREAM_INHERIT`], [`STREAM_NULL`], [`STREAM_PIPE`], [`STREAM_BYTES`]); how
-/// many arguments, a little-endian `u32`, at least the one the program is called by; how many
-/// variables, another; the arguments, then the variables, `NAME=VALUE`, each with a NUL after it;
-/// then the input's bytes. Any other record is `EINVAL`.
+/// and the errors ([`STREAM_INHERIT`], [`STREAM_NULL`], [`STREAM_PIPE`], [`STREAM_BYTES`],
+/// [`STREAM_OUTPUT`]); how many arguments, a little-endian `u32`, at least the one the program is
+/// called by; how many variables, another; the arguments, then the variables, `NAME=VALUE`, each with
+/// a NUL after it; then the input's bytes. Any other record is `EINVAL`.
 ///
 /// The child has those streams, that environment, the default action of every signal, and nothing
 /// else of this process: no other descriptor, but the program's own where it is a script (`#!`),
@@ -602,8 +627,12 @@ pub fn op_spawn(prog: &Fd, cwd: &Fd, spec: &[u8]) -> Result<Fd, Int>;
 /// `EBADF`, and one on a path beneath it `ENOTDIR`, on every device. The first call that succeeds
 /// opens the directories, each once, for the run. An entry that is empty or no absolute path is left
 /// out, as it would be another directory wherever the program stands, and so is one that cannot be
-/// opened. `EMFILE`, `ENFILE` or `ENOMEM` leaves none open, and the next call begins again. The simulated world's search path is the directory `bin` at the root of
-/// its tree. Runners: `sys_run`, `slot_submit` (R-Device clause 9, R-Path clause 11).
+/// opened. `EMFILE`, `ENFILE` or `ENOMEM` leaves none open, and the next call begins again.
+///
+/// Simulated, the search path is the directory `bin` in the one [`op_cwd`] answers: the root of the
+/// simulated tree, or, under `weir test` and `weir explore`, the host's working directory as the
+/// run sees it, whose files are copies. What is there of the host's runs no more than what the
+/// program puts there, unless it is a script of the device's ([`op_spawn`]): `ENOEXEC`. Runners: `sys_run`, `slot_submit` (R-Device clause 9, R-Path clause 11).
 #[builtin]
 pub fn op_search_path() -> Result<Fd, Int>;
 
@@ -619,6 +648,21 @@ pub fn op_search_path() -> Result<Fd, Int>;
 #[builtin]
 pub fn op_find_program(path: &Fd, name: &[u8]) -> Result<Fd, Int>;
 
+/// Asks for the signals whose bits `set` has, `1 << 2` for number 2, `SIGINT`: `Ok` of a descriptor
+/// whose [`op_recv`] answers the numbers of those that came and nobody read, a byte each, the lowest
+/// first, and waits while there is none. One that came twice meanwhile is there once.
+///
+/// `EINVAL` for an empty set and for a bit other than `SIGHUP` 1, `SIGINT` 2, `SIGUSR1` 10,
+/// `SIGUSR2` 12, `SIGTERM` 15 and `SIGWINCH` 28, by Linux's numbers; `EBUSY` where another open
+/// descriptor has one of them; `ENOSYS` on a system other than Linux. [`op_kill`] of the descriptor
+/// sends this process one of the set, which on the simulated device is the only way one comes. Until
+/// its [`op_close`] each does nothing else, and then what it did before. One that the process was
+/// started ignoring stays ignored. A `SIGINT` or a `SIGTERM` that came and that no [`op_recv`] told
+/// of is sent again by the close, and ends the process. Runners: `sys_run`, `slot_submit` (R-Device
+/// clauses 9 and 17). `sigaction(2)`, tokio's `signal`.
+#[builtin]
+pub fn op_signals(set: Int) -> Result<Fd, Int>;
+
 /// Takes this side's end of the pipe that is child `c`'s input (`stream` 0), output (1) or errors
 /// (2): `Ok` of it once, or `Err(22)` (`EINVAL`) where there is none or it was taken.
 ///
@@ -633,7 +677,8 @@ pub fn op_child_pipe(c: &Fd, stream: Int) -> Result<Fd, Int>;
 /// The number is the system's, of Linux on the simulated device. It reaches this child or none: a
 /// child that ended keeps its number until its descriptor closes. Runners: `sys_run`,
 /// `slot_submit` (R-Device clause 9). `pidfd_send_signal(2)` or `kill(2)`, Rust's `Child::kill`
-/// for `SIGKILL`.
+/// for `SIGKILL`. Of a signal descriptor ([`op_signals`]) it is this process, and one of its set;
+/// one that the process was started ignoring is `Ok(())` too, and never comes.
 #[builtin]
 pub fn op_kill(c: &Fd, signal: Int) -> Result<Unit, Int>;
 
@@ -660,8 +705,8 @@ pub fn op_park_timeout(d: Int) -> Bool;
 /// each file holding an unsynced write of `who`'s, with all the file's unsynced writes. Names have
 /// 3 ways (2 when one change is not doomed, 1 when none is); a file 5 (4 when its last write not
 /// doomed grew no file, 3 when that write is one byte or a length, 2 when it is also the only one,
-/// 1 when none is not doomed), and one more where it holds both a length [`op_set_size`] changed
-/// and a write. The capability is the root's `Loopback`, written wherever it is in scope (R-Device
+/// 1 when none is not doomed), one more where it holds both a length [`op_set_size`] changed and a
+/// write, and one more where it holds two writes not doomed, the oldest not covered by a later one. The capability is the root's `Loopback`, written wherever it is in scope (R-Device
 /// clause 13, core.md §4 *Device disk*). `std::sim::lose_unsynced` loops it with `disk_settle`.
 #[builtin]
 pub fn disk_unsynced(who: Int) -> Int with Loopback;
@@ -674,7 +719,8 @@ pub fn disk_unsynced(who: Int) -> Int with Loopback;
 /// its first half kept and the file no longer than it reaches, 3 its second half kept and its
 /// first not, 4 or more its first half kept, its second not and the file as long as if it were.
 /// The way past these of a file holding a changed length and a write keeps every length and loses
-/// every write.
+/// every write. The last way of a file holding two writes not doomed loses the oldest alone and keeps
+/// every later one: with no sync between them, a disk may write them in any order.
 /// A byte not kept reads as before the write, zero past the file's old end; a doomed change is
 /// taken back whatever `how`. The capability is the root's `Loopback` (R-Device clause 13).
 #[builtin]

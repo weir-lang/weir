@@ -1,0 +1,62 @@
+// `os.time`. A table's fields are taken as UTC: the program knows no time zone.
+use std::buf::{Buf};
+use std::calendar::{Date};
+use std::string::{append_fmt};
+use std::time::{WallClock};
+use args::{Args};
+use code::{Proto};
+use value::{TableId, Value};
+use vm::{Runs, Vm};
+
+const DAY: Int = 86400;
+
+pub fn time(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Runs {
+    if a.get(vm, 1) is Nil {
+        return a.give(vm, Integer(i64::from(WallClock.now() / 1_000_000_000)))
+    };
+    let t = a.table(vm, protos, 1);
+    let year = field(vm, protos, t, b"year", None);
+    let month = field(vm, protos, t, b"month", None) - 1;
+    let day = field(vm, protos, t, b"day", None);
+    let hour = field(vm, protos, t, b"hour", Some(12));
+    let minute = field(vm, protos, t, b"min", Some(0));
+    let second = field(vm, protos, t, b"sec", Some(0));
+    // A field past its range goes on into the next one.
+    let start = Date::new(year + month.div_euclid(12), (month.rem_euclid(12) + 1).wrap(), 1);
+    let start = start ?? vm.fail(protos, b"time result cannot be represented in this installation");
+    let at = (start.unix_days() + day - 1) * DAY + hour * 3600 + minute * 60 + second;
+    let rest = at.rem_euclid(DAY);
+    let date = Date::from_unix_days(at.div_euclid(DAY)) ?? start;
+    // The table is given the fields as they came out.
+    for (name, n) in [
+        (b"year", date.year()),
+        (b"month", Int::from(date.month())),
+        (b"day", Int::from(date.day())),
+        (b"hour", rest / 3600),
+        (b"min", rest / 60 % 60),
+        (b"sec", rest % 60),
+        (b"yday", Int::from(date.day_of_year())),
+        (b"wday", Int::from(date.weekday().number_from_sunday())),
+    ] { vm.heap.set_name(t, name, Integer(n.wrap())) };
+    vm.heap.set_name(t, b"isdst", Boolean(false));
+    a.give(vm, Integer(at.wrap()))
+}
+
+fn field(vm: &mut Vm, protos: &[Proto], t: TableId, name: &[u8], default: Option<Int>) -> Int with
+    Runs,
+{
+    let key = String(vm.heap.string(name));
+    let v = vm.index(protos, Value::Table(t), key);
+    let out: Buf<u8> = Buf::new();
+    append_fmt(&mut out, f"field '{name}'");
+    match vm.to_number(v) {
+        Some(Integer(n)) if i64::from(i32::MIN) <= n <= i64::from(i32::MAX) => return Int::from(n),
+        Some(Integer(_)) => out.extend_from_slice(b" is out-of-bound"),
+        None if v is Nil => {
+            if let Some(n) = default { return n };
+            out.extend_from_slice(b" missing in date table")
+        },
+        _ => out.extend_from_slice(b" is not an integer"),
+    };
+    vm.fail(protos, &out)
+}

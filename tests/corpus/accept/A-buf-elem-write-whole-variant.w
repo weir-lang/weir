@@ -1,7 +1,7 @@
 // corpus.md §5.W.4 A-buf-elem-write-whole-variant ✅ R-ShapeStable clause 9: a whole `copy` element holding an enum, written through the `&mut` borrow `buf_mut` lent, keeps that borrow
 // The write changes a variant inside the lent element, not which elements the buffer holds: the writer and the element node it borrows keep their dependence on the buffer's shape, so `p` writes again after it (decision 4464).
 //~ OUTCOME value 3
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_mut as buf_mut, Buf::get as buf_get};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_mut as buf_mut, Buf::index as buf_get};
 struct Link: forget copy { next: Option<usize> }
 fn set(v: &mut Buf<Link>, i: usize) -> Unit {
     if i < v.len {

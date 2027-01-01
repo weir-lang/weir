@@ -2138,7 +2138,7 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-store-cap-state-lent-behind-ref** ❌ R-Escape: `peek` hands out `&&Int`, a borrow of `S`'s field `p`, which borrows main's `w`; `f` copies the inner borrow where `E` lends (`r`), and `w` ends before `*r`.
 
-**R-store-cap-state-lent-declared-empty** ❌ R-Escape, R-Loan: `peek` declares `-> &{} Int` and returns `S`'s field, a borrow of main's `w`; `f` stores it where `E` lends (`r`), and `w` ends before `*r`.
+**R-store-cap-state-lent-declared-empty** ❌ R-Escape: `peek` declares `-> &{} Int` and returns `S`'s field, a borrow of main's `w`; `f` stores it where `E` lends (`r`), and `w` ends before `*r`.
 
 **R-store-cap-state-lent-declared-self** ❌ R-Escape, R-Loan: R-store-cap-state-caller-bumps with `peek` declaring `-> &{self} Int`: `f` stores a borrow of `S`'s state where `E` lends, and `s.bump()` runs before `*r`.
 
@@ -10823,6 +10823,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-loopback-cancel-completion-first** ✅ On the root's `Loopback` a cancel request races nothing: an enabled `recv` asked to cancel completes with its data, and an `accept` no connection reaches is cancelled, its guard running; one outcome, 11, with no `device-cancel` choice, where A-io-cancel-completion-wins's `Reactor` has both paths
 
+**A-io-loopback-datagrams** ✅ On the root's `Loopback` the program misplaces a datagram (R-Device clause 12): `slot_short_at[lb](self.s, i, r)` of an `op_send_to` loses it (`r mod 3` of 0), doubles it (1) or holds it back behind the next that comes (2). `slot_bytes_at` answers -2 for an `op_send_to`, -1 for an `op_recv_from`, and -3 for one that only what was held back answers
+
 **A-io-loopback-echo** ✅ A client sends one byte over a loopback connection; the server receives it, echoes it back and the client reads the echo
 
 **A-io-loopback-fail-at** ✅ On the root's `Loopback` the program fails an enabled entry: `slot_fail_at[lb](self.s, 0, 104)` completes the oldest with `Err(104)` when its op waits on a descriptor (`connect`), and as `slot_reap_at` otherwise (`op_timeout`, `listen`, `close` complete whole); one outcome, 1042, with no `device-fault` choice; an index at the count answers 0 and fails nothing
@@ -10833,11 +10835,15 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-loopback-reap-earliest** ✅ `slot_reap[lb]` on the root's `Loopback` makes no `device` choice: the first in the device's order completes, so four in-flight timeouts of 40, 30, 20 and 10 ns, submitted in that order, complete earliest deadline first on every path, one outcome where `slot_reap[rx]` explores several (A-io-completion-order)
 
+**A-io-loopback-share-lost** ✅ Of the simulated sockets that share a port the one the fewest datagrams reached gets the next (R-Device clause 12), and a datagram that `slot_short_at` loses reached none: of 1, 2 and 3, 1 lost, the first socket has 2 and the second 3
+
 **A-io-loopback-short-at** ✅ On the root's `Loopback` the program takes an enabled byte op short: `slot_short_at[lb](self.s, 0, 4)` moves `1 + 4 mod (m - 1)` of the `m > 1` bytes the oldest entry could move, all of `m <= 1`, and completes any other op whole; a 4-byte send moves 2, a recv of those 2 moves 1, the next recv the last 1: one outcome, 211, with no `device-short` choice; an index at the count answers 0
 
 **A-io-loopback-timed-none** ✅ On the root's `Loopback` a table whose ops in flight have no deadline has no timed wait: `slot_timed[lb](self.s)` answers 0, `slot_until_at[lb](self.s, 0)` the `Int` maximum, which is no deadline, and `slot_end_at[lb](self.s, 0, 110)` 0, ending nothing, so the listen in flight completes as ever (R-Device clause 11)
 
 **A-io-loopback-until** ✅ On the root's `Loopback` a deadline is the program's to keep (R-Device clause 11): `slot_timed[lb](self.s)` counts the waits in flight that have one, enabled or not, in submission order, `slot_until_at[lb](self.s, i)` answers the `i`th's as its op was given it, past or not, and `slot_end_at[lb](self.s, i, e)` ends it with `Err(e)`, moving nothing, an enabled one too, whose byte is the next receive's. The device ends none by itself: with nothing enabled `slot_enabled` answers 0 whatever the deadlines, and an index at the count ends nothing
+
+**A-io-loopback-until-order** ✅ `slot_until_at[lb](self.s, i)` numbers the waits with a deadline in the order they were submitted, whatever order it is asked in, and anew once one of them ended, was completed or another was submitted (R-Device clause 11): five accepts until 10 to 50, the third ended, then the first, one until 60 submitted meanwhile
 
 **A-io-now-timer-history** ✅ R-Sys clause 2, R-Device clause 10: an executor reads the clock with `sys_run[sy](op_now())` in a `tail` clause while timeouts it submitted are in flight; the simulated clock is the path's timer history, the latest deadline of the timers completed so far whatever their order (§4 device clock), so it never goes back and a task that slept `d` reads at least `d` more
 
@@ -11039,8 +11045,6 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
 
-**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: an IPv6 address record, a listen that shares its port. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
-
 **A-disk-close-clean-descriptor** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree (§4 *Device disk*): a close syncs only a descriptor written through since its last successful sync, so closing a clean descriptor of a file leaves another descriptor's writes to it unsynced, as natively, where no `fdatasync` runs; one path
 
 **A-disk-close-failed-sync** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree: a close syncs a descriptor written through since its last successful sync, and that sync, as any, leaves what a failed sync doomed unsynced, so a crash still takes it back; a close after a crash took the writes back has nothing left to make durable; one path
@@ -11093,7 +11097,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-fs-path-without-dir** ❌ R-Path: `op_openat(&f, 1)` names a file by a path alone, with no directory operand to resolve it beneath; no device op takes a path without one
 
-**A-fs-preopen-sim** ✅ R-Path clause 3: `op_preopen(name)` opens a directory the root was handed by name; the simulated world is handed none, so every name answers `ENOENT`, under `Sys` and under `Loopback`, and `op_cwd` stays the one directory there
+**A-fs-preopen-sim** ✅ R-Path clause 3: `op_preopen(name)` opens a directory the root was handed by name; the simulated world is handed none, so every name answers `EACCES`, under `Sys` and under `Loopback`, and `op_cwd` stays the one directory there
 
 **A-fs-search-path-sim** ✅ R-Path clause 11: `op_find_program` finds in the search path, `bin` of the simulated tree, a program to run, by a link too; a file with no execute bit is `EACCES` (13), a name no directory has `ENOENT` (2), one that is no single component `EINVAL` (22), as is a directory descriptor in the search path's place. The program is not read by its descriptor (`EBADF`, 9), and the search path is no directory (`ENOTDIR`, 20)
 
@@ -11107,6 +11111,22 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-held-task-callee-throw-outside** ❌ R-Held: a task calls a function that throws through the handler outside it
 
+**A-io-ipv6** ✅ An address record of family 6 (24 bytes: its port, its 16 octets, its scope) goes wherever one does: a listener on `::1` is reached there and at `::`, each end's `op_sockname` is a record of 24 bytes, one it does not fit in `ERANGE` (34). The families are apart: a connect to the port at `127.0.0.1` is refused (111), and `::` and `0.0.0.0` listen on one port side by side. A record cut short is `EINVAL` (22)
+
+**A-io-listen-domain** ✅ `op_listen` of unknown flags, of an address record of no family or of one cut short is `EINVAL` (22), and no socket is made
+
+**A-io-options** ✅ `op_set_option` and `op_get_option` name a socket's options by numbers of their own: no delay (1), keep-alive (2, idle seconds, 0 off), the receive and send buffers (3, 4, bytes) and broadcast (5). What is set is what is read, an accepted connection has its listener's, another option or a value none takes is `EINVAL` (22), broadcast, which a stream has not, `EOPNOTSUPP` (95), and a directory `ENOTSOCK` (88)
+
+**A-io-resolve** ✅ `op_resolve` writes a host's addresses, 24 bytes each at port 0, and answers how many. An address as text is its own; `localhost` and the names under it are ::1 and 127.0.0.1; what looks like an address and is none, or has two dots in a row, has no host (2), a name with a NUL in it is `EINVAL` (22), and one record's room is too little for two and none for one (34)
+
+**A-io-share-port** ✅ `op_listen` with `SHARE_PORT` (1) takes an address that others hold with it, and connections spread over them: of 16 each listener accepts some and together all. One listener that does not share, first or second, keeps the address to itself (`EADDRINUSE`, 98)
+
+**A-io-socket-kinds** ✅ `op_recv_from` of a connection is `EINVAL` (22) and takes nothing: what was sent is there for `op_recv`. `op_send_to` an address of the other family is `EAFNOSUPPORT` (97) however long the datagram, one past what a packet has room for too
+
+**A-io-udp** ✅ `op_bind` opens a socket of datagrams, `op_send_to` sends one and `op_recv_from` receives the oldest with its sender's record: each comes whole, an empty one too, and one longer than the room for it answers its own length, its rest lost. A wait with none there times out (110), `sys_try` answers `None`, a datagram to nobody is sent all the same, one past 65507 bytes is `EMSGSIZE` (90), one to the other family `EAFNOSUPPORT` (97), and a sender's room under 24 bytes `ERANGE` (34)
+
+**A-io-udp-submit** ✅ `op_recv_from` in flight waits for a datagram, and one with an `until` for no longer (R-Device clause 10): of two tasks that send to one socket either's comes first, each whole and from its own sender (12, 21), and the third receive, until 1 ms, times out (300). One asked to cancel is cancelled (its guard adds 1000), and the datagram that comes after is the next receive's (4000)
+
 **A-io-until-run** ✅ A wait's `until` (R-Device clause 10) under `sys_run`: with nothing to complete it an `op_recv`, `op_accept` or `op_poll` answers `ETIMEDOUT` (110) once the clock is at the deadline, not before, and one whose deadline is past does at once; an op that can complete does whatever its deadline, one past included, and what a timed-out wait left waits for the next: no byte and no connection is lost. `sys_try` never waits, so it answers `None` whatever the deadline
 
 **A-io-until-submit** ✅ R-Device clause 10, §4 device clock: an `op_recv` in flight until 1 ms, beside a sleep of 1 ms after which another task sends it a byte. At the same instant either comes first: the byte (10), or the deadline, which moves nothing, so the byte is the next `op_recv`'s (21). A wait asked to cancel before its deadline is cancelled and not timed out (its guard adds 100), and an `op_accept` beside it times out (`Err(110)`) with the clock at its deadline
@@ -11116,6 +11136,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-par-branch-throw-caught-inside** ✅ R-par-branch-throw-outside's fix: each branch installs the handler it throws through
 
 **R-par-branch-throw-outside** ❌ R-Par: a `par` branch throws through a handler installed outside the `par`
+
+**A-signals-sim** ✅ R-Device clause 17: `op_signals` answers a descriptor whose `op_recv` answers the numbers of the signals sent, each once however often it came, the lowest first and as many as the buffer holds, and waits to its deadline (`ETIMEDOUT`, 110) while there is none; `op_poll` says whether one is there. In the simulated world `op_kill` of the descriptor sends them. A set that is empty or has another signal is `EINVAL` (22), one with a signal that an open descriptor has `EBUSY` (16), until its close, which forgets what was not read
 
 **A-spawn-child-throw-caught-inside** ✅ R-spawn-child-throw-outside's fix: the task installs the `Throw` handler it throws through
 
@@ -12471,7 +12493,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-op-clause-puts-its-fields** ❌ R-Loan: what a clause may put through an `&mut` its op is handed is what its handler's fields borrow, whether or not it does
 
-**R-loan-param-mut-buf-elem-write** ❌ R-Loan: R-loan-param-mut-elem-write over a `Buf`, the element lent by `Buf::get_mut_checked` (hole 9090)
+**R-loan-param-mut-buf-elem-write** ❌ R-Loan: R-loan-param-mut-elem-write over a `Buf`, the element lent by `Buf::index_mut_checked` (hole 9090)
 
 **A-loan-param-mut-elem-borrow-after** ✅ value 22: R-loan-param-mut-elem-write's neighbour, `v = &r` taken after the write through the element range
 
@@ -12499,7 +12521,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-param-mut-elem-write-replace** ❌ R-Loan: R-loan-param-mut-elem-write with the write made by `replace(e, 22)` (hole 9090)
 
-**R-loan-param-mut-elem-write-subrange** ❌ R-Loan: R-loan-param-mut-elem-write with the element lent from a range of the view, `get_mut_checked(range_mut(h, 0, 1), 0)` (hole 9090)
+**R-loan-param-mut-elem-write-subrange** ❌ R-Loan: R-loan-param-mut-elem-write with the element lent from a range of the view, `index_mut_checked(range_mut(h, 0, 1), 0)` (hole 9090)
 
 **A-loan-param-mut-mut-read-before** ✅ value 0: R-loan-param-mut-mut-reborrow-write's neighbour, `**v` read before the write through `**x`
 
@@ -13525,7 +13547,7 @@ A shared borrow into an `Rc` or `Arc` payload lends, shared, the place holding t
 
 **A-noalias-param-range-elem-callee** ✅ value 22: an element of a subview `range_mut` makes of a marked `&mut` array's view is written by a callee, and the array is then read through the parameter (decision 9130)
 
-**A-noalias-param-slice-elem-then-replace-at** ✅ value 22: a marked `&mut` slice's element is written through the `&mut` `get_mut_checked` makes, then replaced by `replace_at_checked`, whose `ptr_write` goes through a raw pointer (decision 9130)
+**A-noalias-param-slice-elem-then-replace-at** ✅ value 22: a marked `&mut` slice's element is written through the `&mut` `index_mut_checked` makes, then replaced by `replace_at_checked`, whose `ptr_write` goes through a raw pointer (decision 9130)
 
 **R-noalias-raw-byte-view** ❌ R-Loan: an `&mut Slice` of `Buf` bytes 1 to 3 handed beside a closure writing byte 2 through another view (decision 7973)
 
@@ -16131,7 +16153,7 @@ A `const`'s initialiser is checked as a body under the compile-time root (`Alloc
 
 **A-const-in-const** ✅ W-Const: one `const`'s initialiser reads another
 
-**A-const-mark-std** ✅ R-Comptime: a `const` runs a function of another package that its interface declares `const fn`, std's `is_ascii_alphanumeric` and `is_ascii_digit` here, directly and through the file's own functions; within the file's package nothing needs the mark (R-Comptime clause 8, decision 92)
+**A-const-mark-std** ✅ R-Comptime: a `const` runs a function of another package that its interface declares `const fn`, std's `Ipv4Addr::from_bits`, `is_loopback` and `is_private` here, directly and through the file's own functions; within the file's package nothing needs the mark (R-Comptime clause 8, decision 92)
 
 **R-const-mark-std-unmarked** ❌ R-Comptime
 

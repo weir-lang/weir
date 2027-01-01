@@ -1,0 +1,400 @@
+// JSONTestSuite (github.com/nst/JSONTestSuite, `test_parsing/`), each text a file's bytes: both of
+// std's readers, `std::json::from_slice` and `std::codec::from_json` as `Json`, take every `y_` text
+// and refuse every `n_` one. Of the `i_` texts, which an implementation may read either way, both
+// take the numbers a float rounds and refuse one past its range, a lone surrogate, text that is not
+// UTF-8 and a byte-order mark; and what one takes the other does, for an equal value.
+use std::codec::{Ignored, JsonIndex, from_json_in};
+use std::json::{Json, from_slice};
+use std::test::{assert_eq};
+
+fn each(texts: &[&[u8]], want: Bool) with Alloc, Panic {
+    let ix = JsonIndex::new();
+    // The place in the list names the text that went the wrong way.
+    for i in 0.., &t in texts {
+        let (a, b) = (from_slice(t), from_json_in::<Json>(&mut ix, t));
+        assert_eq((i, a.is_ok(), b.is_ok()), (i, want, want));
+        assert_eq((i, from_json_in::<Ignored>(&mut ix, t).is_ok()), (i, want));
+        if let (Ok(a), Ok(b)) = (&a, &b) { assert_eq((i, *a == *b), (i, true)) }
+    }
+}
+
+#[test]
+fn read() with Alloc, Panic {
+    each(
+        &[
+            &b"[[]   ]"[..],
+            b"[\"\"]",
+            b"[]",
+            b"[false]",
+            b"[null, 1, \"1\", {}]",
+            b"[null]",
+            b"[1\n]",
+            b" [1]",
+            b"[1,null,null,null,2]",
+            b"[2] ",
+            b"[123e65]",
+            b"[0e+1]",
+            b"[0e1]",
+            b"[ 4]",
+            b"[-0.000000000000000000000000000000000000000000000000000000000000000000000000000001]\n",
+            b"[20e1]",
+            b"[-0]",
+            b"[-123]",
+            b"[-1]",
+            b"[1E22]",
+            b"[1E-2]",
+            b"[1E+2]",
+            b"[123e45]",
+            b"[123.456e78]",
+            b"[1e-2]",
+            b"[1e+2]",
+            b"[123.456789]",
+            b"{\"asd\":\"sdf\", \"dfg\":\"fgh\"}",
+            b"{\"a\":\"b\",\"a\":\"b\"}",
+            b"{}",
+            b"{\"\":0}",
+            b"{\"foo\\u0000bar\": 42}",
+            b"{ \"min\": -1.0e+28, \"max\": 1.0e+28 }",
+            b"{\"title\":\"\\u041f\\u043e\\u043b\\u0442\\u043e\\u0440\\u0430\" }",
+            b"{\n\"a\": \"b\"\n}",
+        ],
+        true,
+    )
+}
+
+#[test]
+fn strings_read() with Alloc, Panic {
+    each(
+        &[
+            &b"[\"\\u0060\\u012a\\u12AB\"]"[..],
+            b"[\"\\uD801\\udc37\"]",
+            b"[\"\\ud83d\\ude39\\ud83d\\udc8d\"]",
+            b"[\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"]",
+            b"[\"\\\\u0000\"]",
+            b"[\"\\\"\"]",
+            b"[\"a/*b*/c/*d//e\"]",
+            b"[\"\\\\a\"]",
+            b"[\"\\\\n\"]",
+            b"[\"\\u0012\"]",
+            b"[\"\\uFFFF\"]",
+            b"[\"\\uDBFF\\uDFFF\"]",
+            b"[\"new\\u00A0line\"]",
+            b"[\"\xf4\x8f\xbf\xbf\"]",
+            b"[\"\xef\xbf\xbf\"]",
+            b"[\"\\u0000\"]",
+            b"[\"\\u002c\"]",
+            b"[\"\xcf\x80\"]",
+            b"[\"\xf0\x9b\xbf\xbf\"]",
+            b"[\"\\u0821\"]",
+            b"[\"\xe2\x80\xa8\"]",
+            b"[\"\xe2\x80\xa9\"]",
+            b"[\"\x7f\"]",
+            b"[\"\\u005C\"]",
+            b"[\"\xe2\x8d\x82\xe3\x88\xb4\xe2\x8d\x82\"]",
+            b"[\"\\uDBFF\\uDFFE\"]",
+            b"[\"\\uD83F\\uDFFE\"]",
+            b"[\"\\u200B\"]",
+            b"[\"\\uFDD0\"]",
+            b"[\"\\u0022\"]",
+            b"[\"\xe2\x82\xac\xf0\x9d\x84\x9e\"]",
+            b"[\"a\x7fa\"]",
+        ],
+        true,
+    )
+}
+
+#[test]
+fn numbers_refused() with Alloc, Panic {
+    each(
+        &[
+            &b"[++1234]"[..],
+            b"[+1]",
+            b"[+Inf]",
+            b"[-01]",
+            b"[-1.0.]",
+            b"[-2.]",
+            b"[-NaN]",
+            b"[.-1]",
+            b"[.2e-3]",
+            b"[0.1.2]",
+            b"[0.3e+]",
+            b"[0.3e]",
+            b"[0.e1]",
+            b"[0E+]",
+            b"[0E]",
+            b"[0e+]",
+            b"[0e]",
+            b"[1.0e+]",
+            b"[1.0e-]",
+            b"[1.0e]",
+            b"[1 000.0]",
+            b"[1eE2]",
+            b"[2.e+3]",
+            b"[2.e-3]",
+            b"[2.e3]",
+            b"[9.e+]",
+            b"[Inf]",
+            b"[NaN]",
+            b"[\xef\xbc\x91]",
+            b"[1+2]",
+            b"[0x1]",
+            b"[0x42]",
+            b"[Infinity]",
+            b"[0e+-1]",
+            b"[-123.123foo]",
+            b"[123\xe5]",
+            b"[1e1\xe5]",
+            b"[0\xe5]\n",
+            b"[-Infinity]",
+            b"[-foo]",
+            b"[- 1]",
+            b"[-012]",
+            b"[-.123]",
+            b"[-1x]",
+            b"[1ea]",
+            b"[1e\xe5]",
+            b"[1.]",
+            b"[.123]",
+            b"[1.2a-3]",
+            b"[1.8011670033376514H-308]",
+            b"[012]",
+            b"123\x00",
+            b"2@",
+        ],
+        false,
+    )
+}
+
+#[test]
+fn arrays_refused() with Alloc, Panic {
+    each(
+        &[
+            &b"[1 true]"[..],
+            b"[a\xe5]",
+            b"[\"\": 1]",
+            b"[\"\"],",
+            b"[,1]",
+            b"[1,,2]",
+            b"[\"x\",,]",
+            b"[\"x\"]]",
+            b"[\"\",]",
+            b"[\"x\"",
+            b"[x",
+            b"[3[4]]",
+            b"[\xff]",
+            b"[1:2]",
+            b"[,]",
+            b"[-]",
+            b"[   , \"\"]",
+            b"[\"a\",\n4\n,1,",
+            b"[1,]",
+            b"[1,,]",
+            b"[\"\x0ba\"\\f]",
+            b"[*]",
+            b"[\"\"",
+            b"[1,",
+            b"[1,\n1\n,1",
+            b"[{}",
+            b"[fals]",
+            b"[nul]",
+            b"[tru]",
+            b"[True]",
+            b"[1]x",
+            b"[1]]",
+            b"[\"asd]",
+            b"[\"a\" \"b\"]",
+            b"['",
+            b"[,",
+            b"[{",
+            b"[\"a",
+            b"[\"a\"",
+            b"[\xe2\x81\xa0]",
+            b"[ false, nul",
+            b"[ true, fals",
+            b"[ false, tru",
+            b"[][]",
+            b"[1",
+            b"1]",
+            b"[/**/]",
+            b"[\x0c]",
+            b"[\x00]",
+            b"[<null>]",
+            b"[\\u000A\"\"]",
+        ],
+        false,
+    )
+}
+
+#[test]
+fn objects_refused() with Alloc, Panic {
+    each(
+        &[
+            &b"[\"x\", truth]"[..],
+            b"{[: \"x\"}",
+            b"{\"x\", null}",
+            b"{\"x\"::\"b\"}",
+            b"{\xf0\x9f\x87\xa8\xf0\x9f\x87\xad}",
+            b"{\"a\":\"a\" 123}",
+            b"{key: 'value'}",
+            b"{\"\xb9\":\"0\",}",
+            b"{\"a\" b}",
+            b"{:\"b\"}",
+            b"{\"a\" \"b\"}",
+            b"{\"a\":",
+            b"{\"a\"",
+            b"{1:1}",
+            b"{9999E9999:1}",
+            b"{null:null,null:null}",
+            b"{\"id\":0,,,,,}",
+            b"{'a':0}",
+            b"{\"id\":0,}",
+            b"{\"a\":\"b\"}/**/",
+            b"{\"a\":\"b\"}/**//",
+            b"{\"a\":\"b\"}//",
+            b"{\"a\":\"b\"}/",
+            b"{\"a\":\"b\"}/*",
+            b"{\"a\":\"b\",,\"c\":\"d\"}",
+            b"{a: \"b\"}",
+            b"{\"a\":\"a",
+            b"{ \"foo\" : \"bar\", \"a\" }",
+            b"{\"a\":\"b\"}#",
+            b"{\"x\": true,",
+            b"{}}",
+            b"{\"\":",
+            b"{\"a\":/*comment*/\"b\"}",
+            b"{\"a\": true} \"x\"",
+            b"{",
+            b"{]",
+            b"{,",
+            b"{[",
+            b"{\"a",
+            b"{'a'",
+            b"{\"asd\":\"asd\"",
+            b"{\"a\":1 \"b\":2}",
+        ],
+        false,
+    )
+}
+
+#[test]
+fn strings_refused() with Alloc, Panic {
+    each(
+        &[
+            &b"[\"\\uD800\\\"]"[..],
+            b"[\"\\uD800\\u\"]",
+            b"[\"\\uD800\\u1\"]",
+            b"[\"\\uD800\\u1x\"]",
+            b"[\xc3\xa9]",
+            b"[\"\\\x00\"]",
+            b"[\"\\x00\"]",
+            b"[\"\\\\\\\"]",
+            b"[\"\\\t\"]",
+            b"[\"\\\xf0\x9f\x8c\x80\"]",
+            b"[\"\\\"]",
+            b"[\"\\u00A\"]",
+            b"[\"\\uD834\\uDd\"]",
+            b"[\"\\uD800\\uD800\\x\"]",
+            b"[\"\\u\xe5\"]",
+            b"[\"\\a\"]",
+            b"[\"\\uqqqq\"]",
+            b"[\"\\\xe5\"]",
+            b"[\\u0020\"asd\"]",
+            b"[\\n]",
+            b"\"",
+            b"['single quote']",
+            b"abc",
+            b"[\"\\",
+            b"[\"a\x00a\"]",
+            b"[\"new\nline\"]",
+            b"[\"\t\"]",
+            b"\"\\UA66D\"",
+            b"\"\"x",
+            b"[\"\\{[\"\\{[\"\\{[\"\\{",
+        ],
+        false,
+    )
+}
+
+#[test]
+fn structure_refused() with Alloc, Panic {
+    each(
+        &[
+            &b"<.>"[..],
+            b"a\xc3\xa5",
+            b"\xc3\xa5",
+            b"]",
+            b"\xef\xbb{}",
+            b"\xe5",
+            b"\xe9",
+            b"",
+            b"*",
+            b" ",
+            b"\xef\xbb\xbf",
+            b"\xe2\x81\xa0",
+            b"[\xe2\x81\xa0]",
+            b"tru e",
+            b"nulll",
+            b"1 2",
+            b"{\"a\":1}{",
+        ],
+        false,
+    )
+}
+
+#[test]
+fn left_open_and_read() with Alloc, Panic {
+    each(
+        &[
+            &b"[123.456e-789]"[..],
+            b"[123e-10000000]",
+            b"[-123123123123123123123123123123]",
+            b"[100000000000000000000]",
+            b"[-237462374673276894279832749832423479823246327846]",
+        ],
+        true,
+    )
+}
+
+// Past a float's range, or not text: no value. What is skipped is held to the grammar alone.
+#[test]
+fn left_open_and_refused() with Alloc, Panic {
+    let ix = JsonIndex::new();
+    let texts = &[
+        &b"[0.4e00669999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999969999999006]"[..],
+        b"[-1e+9999]",
+        b"[1.5e+9999]",
+        b"[-123123e100000]",
+        b"{\"\\uDFAA\":0}",
+        b"[\"\\uDADA\"]",
+        b"[\"\\uD888\\u1234\"]",
+        b"[\"\\uD800\\n\"]",
+        b"[\"\\uDd1ea\"]",
+        b"[\"\\uD800\\uD800\\n\"]",
+        b"[\"\\ud800\"]",
+        b"[\"\\ud800abc\"]",
+        b"[\"\\uDd1e\\uD834\"]",
+        b"[\"\\uDFAA\"]",
+        b"\xff\xfe[\x00\"\x00\xe9\x00\"\x00]\x00",
+        b"[\"\xff\"]",
+        b"[\"\xe9\"]",
+        b"[\"\x81\"]",
+        b"[\"\xf4\xbf\xbf\xbf\"]",
+        b"[\"\xc0\xaf\"]",
+        b"[\"\xfc\x83\xbf\xbf\xbf\xbf\"]",
+        b"[\"\xfc\x80\x80\x80\x80\x80\"]",
+        b"[\"\xe0\xff\"]",
+        b"[\"\xed\xa0\x80\"]",
+        b"\x00[\x00\"\x00\xe9\x00\"\x00]",
+        b"\xef\xbb\xbf{}",
+        b"{\"\xff\":1}",
+    ];
+    for i in 0.., &t in texts {
+        assert_eq((i, from_slice(t).is_ok()), (i, false));
+        assert_eq((i, from_json_in::<Json>(&mut ix, t).is_ok()), (i, false))
+    }
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

@@ -1,15 +1,10 @@
-//! `Buf<T>`, the growable buffer (Rust's `Vec`), and its algorithms: search, retain, dedup,
-//! rotate. Every function of `std::slice` over a view is a method of a buffer too, as Rust's
-//! slice methods are `Vec`'s: `v.sort()`, `v.chunks(n)` and `v.split_at(mid)` call it on
-//! `&mut v[..]` or `&v[..]`. Growing asks for `Alloc` and destroying elements for `Free`, each
-//! serving the region the buffer is in (`Buf<T> in heap` with `Alloc in heap`), so code holding
-//! any region's allocator has every method; `resize` alone, which clones at a type parameter,
-//! serves only the caller's (`resize_with` serves any). The index forms `v[i]`, `v[lo..hi]`,
-//! `v.remove(i)` require their index fact or use the `_checked` methods (`Panic`). `truncate`
-//! and `clear` of elements whose drop does nothing are one store of the length natively.
+//! `Buf<T>`, the growable array: Rust's `Vec`, Python's `list`, C++'s `std::vector`. It grows at
+//! its end, so it is a stack too, with `push` and `pop`; a queue, which takes from the front, is
+//! [`std::deque`]'s. Sorting, searching and cutting into parts are [`std::slice`]'s, and for a
+//! `Buf<u8>` splitting and parsing [`std::bytes`]'s, called on a buffer as its own methods:
+//! `v.sort()`, `v.chunks(n)`, `line.trim()`.
 //!
-//! A buffer made from literals, one more element pushed, sorted in place and read by
-//! `for x in &v`:
+//! A buffer made from literals, one more element pushed, sorted in place and read by `for x in &v`:
 //!
 //! ```weir
 //! use std::buf::{Buf};
@@ -29,6 +24,18 @@
 //! //> outcome: value ()
 //! //> trace:
 //! ```
+//!
+//! Growing asks for `Alloc` and destroying elements for `Free`, each serving the region the buffer
+//! is in (`Buf<T> in heap` with `Alloc in heap`), so code holding any region's allocator has every
+//! method; `resize` alone, which clones at a type parameter, serves only the caller's
+//! (`resize_with` serves any).
+//!
+//! The index forms `v[i]`, `v[lo..hi]`, `v.swap(i, j)`, `v.insert(i, x)`, `v.remove(i)` and
+//! `v.swap_remove(i)` require their index fact or, with `Panic` in the row, call the `_checked`
+//! method themselves; most others that require one have a `_checked` form to call by name,
+//! `v.split_off_checked(at)`, and those that never allocate, `try_insert` and `try_replace_range`,
+//! are called under a test. `truncate` and `clear` of elements whose drop does nothing are one
+//! store of the length natively.
 
 // WP3.4. Its core is `unsafe` code, so this module is listed in std's manifest (`unsafe buf`,
 // decision 2320); the review is systems.md §3.8's (decisions 828, 1421). An index computed with
@@ -47,9 +54,9 @@ use raw::{alloc_raw, destroy_raw, free_raw, ptr_copy, ptr_move, ptr_mut, ptr_off
 // `len <= cap`, so only `unsafe` code writes them (R-UnsafeScope). It owns its elements
 // (R-Kinds clause 5): a `Buf` of linear elements is linear, consumed by `drain`, and its glue,
 // which destroys elements with its `Free in home`, runs on the others.
-/// A growable buffer of `T` in region `r`: `len` initialised elements in storage for `cap`.
-/// It owns its elements: dropping it destroys them and frees the storage (`Free`), and a `Buf`
-/// of linear elements is itself linear, consumed by [`Buf::drain`].
+/// Rust's `Vec`: a growable buffer of `T` in region `r`, `len` initialised elements in storage for
+/// `cap`. It owns its elements: dropping it destroys them and frees the storage (`Free`), and a
+/// `Buf` of linear elements is itself linear, consumed by [`Buf::drain`].
 ///
 /// `push` grows the storage by doubling (amortised O(1)), under `Alloc`. Index with `v[i]`
 /// where `i < v.len` is known, or with the `_checked` methods, which raise `Panic` otherwise.
@@ -283,13 +290,12 @@ impl<T: linear, r> Buf<T> in r {
         }
     }
 
-    /// Consumes the buffer, handing each element to `each` (last first), then frees its
+    /// Consumes the buffer, handing each element to `each`, first to last, then frees its
     /// storage: the way to dispose of a `Buf` of linear elements. [`Buf::into_iter`] serves the
     /// others.
     ///
     /// A `Buf` of linear elements is filled within its capacity (`push` would drop an element
-    /// on a failing allocation) and emptied here, the callback consuming each element, last
-    /// first:
+    /// on a failing allocation) and emptied here, the callback consuming each element:
     ///
     /// ```weir
     /// use std::buf::{Buf};
@@ -309,21 +315,16 @@ impl<T: linear, r> Buf<T> in r {
     ///     });
     /// }
     ///
-    /// //> 2
     /// //> 1
+    /// //> 2
     /// //> outcome: value ()
     /// //> trace:
     /// ```
     pub fn drain(self, each: fn(T) within edges {S}) with Free in r {
+        // Safety: each slot below `len` is read once, and nothing else reads them after: `each`
+        // cannot abort, and `discard` keeps the glue from running.
         unsafe {
-            loop {
-                if 0usize < self.len {
-                    self.len -%= 1;
-                    each(ptr_read(ptr_offset(self.data, self.len)))
-                } else {
-                    break;
-                }
-            };
+            for i in 0..self.len { each(ptr_read(ptr_offset(self.data, i))) };
             free_raw(self.data, self.cap);
             discard self
         }
@@ -341,25 +342,25 @@ impl<T: linear, r> Buf<T> in r {
         }
     }
 
-    /// A shared reference to element `i` (what `&v[i]` uses); `i` must be below `self.len`.
-    pub fn get_ref(&self, i: usize) -> &{self[i]} T requires i < self.len {
+    /// A shared reference to element `i` (what `&v[i]` is); `i` must be below `self.len`.
+    pub fn index_ref(&self, i: usize) -> &{self[i]} T requires i < self.len {
         unsafe { ptr_ref(ptr_offset(self.data, i)) }
     }
 
     /// A shared reference to element `i`, or a `panic` when `i` is out of bounds.
-    pub fn get_ref_checked(&self, i: usize) -> &{self[i]} T with Panic {panic: raise} {
-        if i < self.len { self.get_ref(i) } else { panic_bounds(i, self.len) }
+    pub fn index_ref_checked(&self, i: usize) -> &{self[i]} T with Panic {panic: raise} {
+        if i < self.len { self.index_ref(i) } else { panic_bounds(i, self.len) }
     }
 
     /// A mutable reference to element `i` (what `&mut v[i]` and `v[i] = x` use); `i` must be
     /// below `self.len`.
-    pub fn get_mut(&mut self, i: usize) -> &{self[i]} mut T requires i < self.len {
+    pub fn index_mut(&mut self, i: usize) -> &{self[i]} mut T requires i < self.len {
         unsafe { ptr_mut(ptr_offset(self.data, i)) }
     }
 
     /// A mutable reference to element `i`, or a `panic` when `i` is out of bounds.
-    pub fn get_mut_checked(&mut self, i: usize) -> &{self[i]} mut T with Panic {panic: raise} {
-        if i < self.len { self.get_mut(i) } else { panic_bounds(i, self.len) }
+    pub fn index_mut_checked(&mut self, i: usize) -> &{self[i]} mut T with Panic {panic: raise} {
+        if i < self.len { self.index_mut(i) } else { panic_bounds(i, self.len) }
     }
 
     /// Writes `x` into slot `i` and returns the old element, so it works for any `T`; `i`
@@ -529,8 +530,8 @@ impl<T: linear, r> Buf<T> in r {
 }
 
 impl<T: copy, r> Buf<T> in r {
-    /// A copy of element `i` (what `v[i]` uses for `copy` elements); `i` must be below
-    /// `self.len`.
+    /// A copy of element `i`: what `v[i]` is for `copy` elements. `i` must be below `self.len`;
+    /// [`Buf::get`] answers an `Option<&T>` of any `i`.
     ///
     /// `v[i]` needs a fact proving `i < v.len`, here the `if`:
     ///
@@ -557,7 +558,7 @@ impl<T: copy, r> Buf<T> in r {
     ///     v[1]
     /// }
     /// ```
-    pub fn get(&self, i: usize) -> T requires i < self.len {
+    pub fn index(&self, i: usize) -> T requires i < self.len {
         unsafe { ptr_read(ptr_offset(self.data, i)) }
     }
 
@@ -568,14 +569,14 @@ impl<T: copy, r> Buf<T> in r {
     ///
     /// fn main() -> Int with Alloc, Panic {
     ///     let v: Buf<Int> = Buf::from_slice(&[10, 20]);
-    ///     v.get_checked(2)
+    ///     v[2]
     /// }
     ///
     /// //> outcome: halt "index out of bounds: the len is 2 but the index is 2" at 5:5
     /// //> trace: fatal:index out of bounds: the len is 2 but the index is 2
     /// ```
-    pub fn get_checked(&self, i: usize) -> T with Panic {panic: raise} {
-        if i < self.len { self.get(i) } else { panic_bounds(i, self.len) }
+    pub fn index_checked(&self, i: usize) -> T with Panic {panic: raise} {
+        if i < self.len { self.index(i) } else { panic_bounds(i, self.len) }
     }
 }
 
@@ -750,26 +751,36 @@ impl<T, r> Buf<T> in r {
         if i < self.len { self.replace_at(i, x) } else { panic_bounds(i, self.len) }
     }
 
+    // A method so that `v.get(i)` makes its view with no `Panic`, which `&v[..]` checks the range by.
+    // `v.get_mut(i)` is `std::slice`'s by that view: a method here handing on `&mut self` would lose
+    // its callers their facts about what is beside `v`.
+    /// A shared reference to element `i`, or `None` when `i` is out of bounds: a slice's `get`,
+    /// which never panics, as `v.get_mut(i)` is a slice's too. `v.get(i).copied()` answers a copy.
+    /// O(1).
+    pub fn get(&self, i: usize) -> Option<&{self[0..self.len]} T> {
+        slice::get(self.as_slice(), i)
+    }
+
     /// The first element, or `None` when the buffer is empty. O(1).
     pub fn first(&self) -> Option<&{self} T> {
-        if 0usize < self.len { Some(self.get_ref(0usize)) } else { None }
+        if 0usize < self.len { Some(self.index_ref(0usize)) } else { None }
     }
 
     /// The last element, or `None` when the buffer is empty. O(1).
     pub fn last(&self) -> Option<&{self} T> {
         let n = self.len;
-        if 0usize < n { Some(self.get_ref(n - 1usize)) } else { None }
+        if 0usize < n { Some(self.index_ref(n - 1usize)) } else { None }
     }
 
     /// The first element, mutably, or `None` when the buffer is empty. O(1).
     pub fn first_mut(&mut self) -> Option<&{self} mut T> {
-        if 0usize < self.len { Some(self.get_mut(0usize)) } else { None }
+        if 0usize < self.len { Some(self.index_mut(0usize)) } else { None }
     }
 
     /// The last element, mutably, or `None` when the buffer is empty. O(1).
     pub fn last_mut(&mut self) -> Option<&{self} mut T> {
         let n = self.len;
-        if 0usize < n { Some(self.get_mut(n - 1usize)) } else { None }
+        if 0usize < n { Some(self.index_mut(n - 1usize)) } else { None }
     }
 
     /// Moves every element of `other` to the end of `self`, in order, leaving `other` empty with
@@ -858,11 +869,21 @@ impl<T, r> Buf<T> in r {
         if mid <= s.len { slice::rotate_left(s, mid) }
     }
 
+    /// [`Buf::rotate_left`], or a `panic` when `mid` is above `self.len`.
+    pub fn rotate_left_checked(&mut self, mid: usize) with Panic {panic: raise} {
+        if mid <= self.len { self.rotate_left(mid) } else { panic_bounds(mid, self.len) }
+    }
+
     /// Moves the last `k` elements to the front, each run keeping its order (Rust's
     /// `rotate_right`); `k` must be at most `self.len`. O(n) moves, no allocation.
     pub fn rotate_right(&mut self, k: usize) requires k <= self.len {
         let s = unsafe { ptr_slice_mut(self.data, self.len) };
         if k <= s.len { slice::rotate_right(s, k) }
+    }
+
+    /// [`Buf::rotate_right`], or a `panic` when `k` is above `self.len`.
+    pub fn rotate_right_checked(&mut self, k: usize) with Panic {panic: raise} {
+        if k <= self.len { self.rotate_right(k) } else { panic_bounds(k, self.len) }
     }
 
     /// Gives the storage back down to `len` elements, moving them where the allocator cannot
@@ -1132,7 +1153,8 @@ impl<T: drops {Alloc}, r> Buf<T> in r {
     /// Makes the length `n`: drops the elements from `n` on when `n <= len`, else appends
     /// `n - len` values `f` makes, in order (Rust's `resize_with`). Room is reserved once.
     /// O(|n - len|) calls of `f`. `f` allocates in `r` where its values own memory: a
-    /// region-generic caller writes `|| String::new()`.
+    /// region-generic caller writes `|| String::new()`. If `f` aborts, the values it made before
+    /// stay.
     pub fn resize_with(&mut self, n: usize, f: fn() -> T with Alloc in r) with Alloc in r {
         let len = self.len;
         if n <= len {
@@ -1161,7 +1183,7 @@ impl<T: Clone + owned + drops {Alloc}> Buf<T> {
     /// Fills or cuts to the length `n`: appends `n - len` elements, clones of `x` and `x` itself
     /// last, or drops the elements from `n` on and `x` when `n <= len` (Rust's `resize`). Room is
     /// reserved once. O(|n - len|) clones. A buffer in a named region takes
-    /// [`Buf::resize_with`].
+    /// [`Buf::resize_with`]. If a clone aborts, those made before stay.
     pub fn resize(&mut self, n: usize, x: T) with Alloc {
         let len = self.len;
         if n <= len {
@@ -1171,7 +1193,7 @@ impl<T: Clone + owned + drops {Alloc}> Buf<T> {
         self.reserve(n -% len);
         // Safety: as `resize_with`'s: one capacity test, each slot of `len..n` written once, the
         // length set once at the end, or by an aborting `clone` to the slots written so far.
-        // A `copy` element's clone is the value itself, so the loop is a fill.
+        // Where a clone is a plain copy, the loop is a fill.
         if n <= self.cap {
             let p = self.data;
             let last = n -% 1;
@@ -1246,21 +1268,34 @@ impl<T> Buf<T> {
     }
 }
 
-// A buffer's sorts are `std::slice`'s, which `v.sort()`, `v.sort_by(less)` and
+// A buffer's sorts are `std::slice`'s, which `v.sort()`, `v.sort_by(cmp)` and
 // `v.sort_by_key(key)` reach through the view `&mut v[..]` (a `Buf` declaring no method of the
 // name, decision 10541): a method here handing `&mut self[..]` on would summarise its writes as
 // writes of all of `self`, so its callers would lose their facts about `v.len`, and one making
-// the view raw would hide from its callers that `less` runs while the buffer is held.
+// the view raw would hide from its callers that `cmp` runs while the buffer is held.
 
 /// The elements cloned in order into a fresh buffer of the same length, in `self`'s region.
 impl<T: Clone> Clone for Buf<T> {
     fn clone(&self) -> Buf<T> with Alloc {
-        let out = Buf::with_capacity(self.len);
-        for i in 0..self.len() {
-            let c = (&self[i]).clone();
-            out.push(c)
+        let n = self.len;
+        let out = Buf::with_capacity(n);
+        // Safety: the new storage holds `n` slots and each is written once. The length moves
+        // once, at the end, or by an aborting `clone` to the slots written so far: a store at each
+        // element, or a test for growth, keeps a copy of plain numbers from being one `memcpy`.
+        for i in 0..self.len {
+            let c = (&self[i]).clone() on_abort { unsafe { out.len = i } };
+            out.write_slot(i, c)
         };
+        unsafe { out.len = n };
         out
+    }
+}
+
+impl<T, r> Buf<T> in r {
+    // Writes the free slot `i` of the storage, which the length does not cover. A method, as a
+    // store that may keep a borrow in `T` names the buffer that then holds it.
+    fn write_slot(&mut self, i: usize, x: T) {
+        unsafe { ptr_write(ptr_offset(self.data, i), x) }
     }
 }
 
@@ -1397,7 +1432,7 @@ impl<T: drops {Free}, r> Buf<T> in r {
         let kept = 0usize;
         for i in 0..n {
             if i < self.len {
-                let yes = keep(self.get_ref(i)) on_abort { self.close_gap(kept, i) };
+                let yes = keep(self.index_ref(i)) on_abort { self.close_gap(kept, i) };
                 kept = settle(self.data, kept, i, yes)
             }
         }
@@ -1410,7 +1445,7 @@ impl<T: drops {Free}, r> Buf<T> in r {
         let kept = 0usize;
         for i in 0..n {
             if i < self.len {
-                let yes = keep(self.get_mut(i)) on_abort { self.close_gap(kept, i) };
+                let yes = keep(self.index_mut(i)) on_abort { self.close_gap(kept, i) };
                 kept = settle(self.data, kept, i, yes)
             }
         }
@@ -1450,7 +1485,7 @@ impl<T: owned + drops {Alloc}, r> Buf<T> in r {
         let kept = 0usize;
         for i in 0..n {
             if i < self.len {
-                let taken = gone(self.get_mut(i)) on_abort { self.put_back(&mut out, kept) };
+                let taken = gone(self.index_mut(i)) on_abort { self.put_back(&mut out, kept) };
                 if taken {
                     out.reserve(1) on_abort { self.put_back(&mut out, kept) };
                     self.move_out(i, &mut out)
@@ -1501,7 +1536,7 @@ impl<T: drops {Free}, r> Buf<T> in r {
         for i in 1..n {
             let last = kept -% 1;
             if i < self.len && last < self.len {
-                let joined = same(self.get_ref(i), self.get_ref(last)) on_abort {
+                let joined = same(self.index_ref(i), self.index_ref(last)) on_abort {
                     self.close_gap(kept, i)
                 };
                 kept = settle(self.data, kept, i, !joined)

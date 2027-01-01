@@ -1,6 +1,9 @@
-//! A command line as a struct. A program declares a struct whose field types say how each option
-//! behaves, and a table with a line for each; reading the arguments, defaults, required and
-//! repeated options, the positional arguments, `--help` and the errors all come from the two:
+//! A command line as a struct: options, subcommands, `--help` and errors, from one table. It is for
+//! Weir what `clap` is for Rust, `argparse` for Python and `flag` for Go. A program declares a
+//! struct whose field types say how each option behaves, and a table with a line for each; reading
+//! the arguments, defaults, required and repeated options, the positional arguments, `--help` and
+//! the errors all come from the two. A command line a struct cannot say is read by [`std::args`]'s
+//! loop, and one argument alone is [`std::env::arg`]'s.
 //!
 //! ```weir
 //! use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, opt, parse};
@@ -69,16 +72,15 @@
 //! `--jobs=4` and `--jobs 4` are `--jobs` with it, `-` is a value, and so is every argument after
 //! `--`. A value is the next argument whatever it looks like.
 //!
-//! Nothing is allocated but the values the struct keeps, until something is refused. The layer
-//! beneath, for a command line a struct cannot say, is [`std::args`].
+//! Nothing is allocated but the values the struct keeps, until something is refused.
 use args::{short_at, word};
 use buf::{Buf};
-use bytes::{ParseIntError, parse_f64, parse_int, parse_u16, parse_u32, parse_u64, parse_u8, parse_usize};
+use bytes::{ParseIntError, parse_f32, parse_f64, parse_i16, parse_i32, parse_i64, parse_i8, parse_int, parse_isize, parse_u16, parse_u32, parse_u64, parse_u8, parse_usize};
 use cmp::{DeriveEq, Eq};
 use env::{args};
 use option::{};
 use result::{};
-use string::{Display, Fmt, String, eprint, print, put_str, render};
+use string::{Display, Fmt, Spec, String, eprint, print, put_str, render};
 
 /// A line of a program's [`Options`], or of a [`help`] table, which the program writes in a
 /// `const`: `opt("jobs", "N", "run N jobs at once").short('j')`. The name is the field's, its `_`
@@ -433,6 +435,8 @@ impl Shape {
                 (_, Nested) => "is of a type no option can be",
                 _ if o.default.is_some() && kind != One => "takes no default",
                 _ if o.bare.is_some() && o.form != Valued => "takes no value to leave out",
+                (Place, _)
+                | (Command, _) if o.letter.is_some() => "is no option and has no short name",
                 (Flag, Switch) | (Command, _) => continue,
                 (Flag, _) => "is a flag and its field no Bool",
                 (_, Switch) => "takes a value and its field is a Bool",
@@ -478,14 +482,13 @@ impl Shape {
         Alloc,
     {
         let any = false;
+        let column = Spec { width: width +% 2 };
         for o in self.opts, i in 0.. {
             if !form(o.form) { continue };
             if !any { out.push_fmt(f"\n\n{title}:") };
             any = true;
             let left = self.left(o, i);
-            out.push_fmt(f"\n  {left}");
-            for _ in left.byte_len()..width +% 2 { out.push_str(" ") };
-            out.push_str(o.help);
+            out.push_fmt(f"\n  {column.text(&left)}{o.help}");
             if i < self.names.len() && !self.names[i].is_empty() {
                 out.push_fmt(f": {self.names[i]}")
             };
@@ -525,9 +528,8 @@ impl Shape {
         if !own { return };
         if !any { out.push_str("\n\noptions:") };
         let letter = if self.find(|o| o.letter == Some('h')) is None { "-h, " } else { "    " };
-        out.push_fmt(f"\n  {letter}--help");
-        for _ in 10..width +% 2 { out.push_str(" ") };
-        out.push_str("print this")
+        let column = Spec { width: width +% 2 };
+        out.push_fmt(f"\n  {column.text(f"{letter}--help")}print this")
     }
 
     /// The reader of the option of the field `name`, from `line`, which it has checked.
@@ -1009,6 +1011,42 @@ impl FromArg for usize {
 impl FromArg for Int {
     fn from_arg() -> Int with Given, Alloc {
         number(parse_int)
+    }
+}
+
+impl FromArg for i8 {
+    fn from_arg() -> i8 with Given, Alloc {
+        number(parse_i8)
+    }
+}
+
+impl FromArg for i16 {
+    fn from_arg() -> i16 with Given, Alloc {
+        number(parse_i16)
+    }
+}
+
+impl FromArg for i32 {
+    fn from_arg() -> i32 with Given, Alloc {
+        number(parse_i32)
+    }
+}
+
+impl FromArg for i64 {
+    fn from_arg() -> i64 with Given, Alloc {
+        number(parse_i64)
+    }
+}
+
+impl FromArg for isize {
+    fn from_arg() -> isize with Given, Alloc {
+        number(parse_isize)
+    }
+}
+
+impl FromArg for f32 {
+    fn from_arg() -> f32 with Given, Alloc {
+        value_with(|b| parse_f32(b).ok().ok_or("not a number"))
     }
 }
 

@@ -10,6 +10,7 @@ use check::terms;
 use check::kind::{parts_of};
 use check::cx::{Cx, LocalId, Self_, Shared};
 use check::feet::{Wrote};
+use check::holds::{holds_foreign};
 use check::into;
 use check::into::{Pointing};
 use check::origin::{ValId};
@@ -254,6 +255,9 @@ pub struct Lending {
     // The loans that the closure whose body the code is in came with: it may not hold them, so nothing
     // it does ends them (W-ClosureBorrow clause 8).
     pub captured: BitSet<Dep>,
+    // What some call answered a borrow of whose type does not show it: it was made of a foreign pointer,
+    // or declares its origins.
+    pub hidden: BitSet<Dep>,
     // Where the place that is borrowed or assigned next lies below a cursor.
     pub below: Option<Below>,
     // The rows whose calls lent ranges that the facts keep apart (R-Disjoint clause 3), and the row
@@ -277,6 +281,8 @@ pub struct Lending {
     pub payloads: Buf<(Dep, BitSet<Dep>)>,
     // The lines that ran code which may write through what a mutex holds, and which operand led there.
     pub lockers: Buf<(u32, u32)>,
+    // The lines of the calls that may have stored the borrow they were given, and as which operand.
+    pub keepers: Buf<(u32, u32)>,
     // The locals that lead to an `&mut` under a lock alone.
     pub locked: BitSet<Dep>,
 }
@@ -302,6 +308,7 @@ impl Lending {
             pointing: Pointing::new(),
             spared: BitSet::new(),
             captured: BitSet::new(),
+            hidden: BitSet::new(),
             below: None,
             kept: Buf::new(),
             row: 0,
@@ -314,6 +321,7 @@ impl Lending {
             instead: Buf::new(),
             payloads: Buf::new(),
             lockers: Buf::new(),
+            keepers: Buf::new(),
             locked: BitSet::new(),
         }
     }
@@ -1382,14 +1390,15 @@ impl Lending {
         if !parts.is_empty() { self.writes(cx, parts, &BitSet::new(), &keep, e) }
     }
 
-    // What a copy of the value at `s` reborrows: where the `&mut`s held there lead, a local only as one
-    // of their loans lends it.
+    // What a copy of the value at `s` reborrows: somewhere in the storage where the `&mut`s held there lead,
+    // a local only as one of their loans lends it. No path says where each of them does.
     pub fn reborrowed(&mut self, cx: &mut Cx, s: &Spot) -> Spot with Alloc, Panic {
         let out = Spot {
             base: self.behind(cx, &s.base),
             through: s.through.clone(),
             ..Spot::new()
         };
+        out.path.push(At::Any);
         let lent: BitSet<Dep> = BitSet::new();
         for d in &self.exclusive(&self.contents(&s.base)) {
             out.through.insert(d);
@@ -2444,6 +2453,7 @@ impl Lending {
     // Whether storage of type `t`, `None` where none says it, may hold a borrow of `d`.
     pub fn may_hold(&mut self, cx: &mut Cx, t: Option<TyId>, d: Dep) -> Bool with Alloc, Panic {
         let t = t ?? return true;
+        if self.hidden.contains(d) && cx.borrows(t) { return true };
         let w = self.web.what(d);
         if w is What::Backing(_) | What::Backed(_) { return self.pointing.carries(cx, t) };
         if let What::Past(k) = w { return self.may_hold(cx, Some(t), Dep(k)) };
@@ -2463,6 +2473,21 @@ impl Lending {
             for x in &self.reach(&only(d)) {
                 if self.web.what(x) is What::Behind(_) && self.fits(cx, t, x) { return true }
             }
+        };
+        false
+    }
+
+    // Whether `d` is of storage that holds a foreign pointer: what a call answers of it may be of any type.
+    pub fn is_foreign(&mut self, cx: &mut Cx, d: Dep) -> Bool with Alloc, Panic {
+        let of: BitSet<Dep> = if let Some(l) = self.loan(d) {
+            let of = l.at.base.clone();
+            of.union_with(&l.at.behind);
+            of
+        } else {
+            only(d)
+        };
+        for x in &of {
+            if let Some(s) = self.stood(cx, x) { if holds_foreign(cx, s) { return true } }
         };
         false
     }

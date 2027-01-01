@@ -7,7 +7,7 @@
 //~ ERROR R-Escape @48
 //~ ERROR R-Loan @66
 //~ ERROR R-Escape @69
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut_checked as buf_mut_checked};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index_mut_checked as buf_mut_checked};
 fn two[a: Alloc, fr: Free, pn: Panic]() -> Int {
     let b = buf_with_capacity<Int>[a](1usize);
     buf_push<Int>[a](&mut b, 1);

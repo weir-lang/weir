@@ -1,0 +1,421 @@
+// Names to columns: an expression as it is written to one that rows can be put to, refused where
+// it names what is not there or mixes numbers and text.
+use ast::{Binary, Expr, Name, Node, Unary};
+use code::{Code, Function, Math, Test};
+use error::{Error, wrong};
+use schema::{Schema};
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{Display};
+
+// What is known of a value before there is one: a column's may be `NULL`, a `NULL` is any.
+pub enum Sort: copy {
+    Any,
+    Number,
+    Words,
+}
+
+pub enum Total: copy {
+    Rows,
+    Count,
+    Sum,
+    Average,
+    Least,
+    Greatest,
+}
+
+impl Eq for Total = DeriveEq;
+
+// An aggregate of a query, over the rows of a group.
+pub struct Sum {
+    pub total: Total,
+    pub distinct: Bool,
+    pub of: Code,
+    sort: Sort,
+}
+
+// Where an expression stands, for what an aggregate and a column mean there.
+enum Place: copy {
+    // Put to the rows of the tables, where no aggregate may be.
+    Rows,
+    // Put to the groups' row: the values of `GROUP BY`, then the aggregates.
+    Groups,
+}
+
+// What binding an expression reads: the names there are.
+pub struct Binder {
+    text: &[u8],
+    schema: &Schema,
+    // The tables of the query, each a place in the schema and the name it goes by.
+    tables: Buf<(usize, Name)>,
+    // The tables up to this many are found before those after them, as in an `ON` amid a join.
+    pub near: usize,
+}
+
+// What it adds to: the aggregates met, which with the values of `GROUP BY` are a group's row.
+pub struct Grouping {
+    place: Place,
+    pub groups: Buf<(Code, Sort)>,
+    pub sums: Buf<Sum>,
+}
+
+impl Grouping {
+    pub fn new() -> Grouping with Alloc {
+        Grouping { place: Place::Rows, groups: Buf::new(), sums: Buf::new() }
+    }
+
+    // Goes on to what stands after `GROUP BY`, where only the groups' values may.
+    pub fn start(&mut self, by: Buf<(Code, Sort)>) with Alloc {
+        self.groups = by;
+        self.place = Groups
+    }
+}
+
+impl Binder {
+    pub fn new(text: &[u8], schema: &Schema) -> Binder with Alloc {
+        Binder { text, schema, tables: Buf::new(), near: usize::MAX }
+    }
+
+    // Makes the table `table` known by `alias`, or by its own name.
+    pub fn add_table(&mut self, table: Name, alias: Option<Name>) with Alloc, Throw<Error> {
+        let at = self.schema.find(table.of(self.text)) ?? wrong(
+            table.at,
+            f"no table {table.of(self.text)}",
+        );
+        let name = alias ?? table;
+        if self.known(name).is_some() { wrong(name.at, f"two tables named {name.of(self.text)}") };
+        self.tables.push((at, name))
+    }
+
+    fn known(&self, name: Name) -> Option<usize> {
+        let n = name.of(self.text);
+        self.tables.position(|(_, t)| t.of(self.text).eq_ignore_ascii_case(n))
+    }
+
+    pub fn table_named(&self, name: Name) -> usize with Alloc, Throw<Error> {
+        self.known(name) ?? wrong(name.at, f"no table {name.of(self.text)} here")
+    }
+
+    // The place in the schema of the query's table `i`.
+    pub fn schema_place(&self, i: usize) -> usize with Panic {
+        self.tables[i].0
+    }
+
+    pub fn is_aggregate(&self, e: &Expr) -> Bool {
+        match &e.node {
+            Nothing
+            | Node::Integer(_)
+            | Node::Real(_)
+            | Node::Text(_)
+            | Node::Column { .. } => false,
+            Node::Unary(_, x) => self.is_aggregate(x),
+            Node::Binary(_, x, y) => self.is_aggregate(x) || self.is_aggregate(y),
+            Between { x, low, high, .. } => {
+                self.is_aggregate(x) || self.is_aggregate(low) || self.is_aggregate(high)
+            },
+            Node::In { x, list, .. } => self.is_aggregate(x) || self.any_aggregate(list),
+            Node::Case { x, arms, otherwise } => {
+                let within = |o: &Option<Box<Expr>>| if let Some(x) = o {
+                    self.is_aggregate(x)
+                } else {
+                    false
+                };
+                within(x)
+                    || within(otherwise)
+                    || arms.iter().any(|(a, b)| self.is_aggregate(a) || self.is_aggregate(b))
+            },
+            Node::Call { name, args, star, .. } => {
+                *star
+                    || total_of(name.of(self.text), args.len()).is_some()
+                    || self.any_aggregate(args)
+            },
+        }
+    }
+
+    fn any_aggregate(&self, list: &[Expr]) -> Bool {
+        list.iter().any(|x| self.is_aggregate(x))
+    }
+
+    fn column(&self, table: Option<Name>, name: Name) -> (Code, Sort) with Alloc, Throw<Error> {
+        let n = name.of(self.text);
+        let only = table.map(|t| self.table_named(t));
+        let found: Option<(usize, usize, Sort)> = None;
+        for (place, _) in &self.tables, i in 0.. {
+            if (only ?? i) != i { continue };
+            let Some(t) = self.schema.tables.get(*place) else { continue };
+            let Some(j) = t.column(n) else { continue };
+            if found.is_some() {
+                if self.near <= i { break };
+                wrong(name.at, f"{n} is a column of two tables: say which")
+            };
+            let words = t.columns.get(j).map(|c| c.kind is Words) ?? false;
+            found = Some((i, j, if words { Sort::Words } else { Sort::Number }))
+        };
+        let (table, column, sort) = found ?? wrong(name.at, f"no column {n}");
+        (Code::Column { table, column }, sort)
+    }
+
+    pub fn has_column(&self, name: Name) -> Bool {
+        let n = name.of(self.text);
+        self.tables.iter().any(
+            |(place, _)| match self.schema.tables.get(*place) {
+                Some(t) => t.column(n).is_some(),
+                None => false,
+            },
+        )
+    }
+
+    // An expression put to the rows of the tables, wherever the query is bound to.
+    pub fn plain(&self, g: &mut Grouping, e: &Expr) -> (Code, Sort) with Alloc, Throw<Error> {
+        let place = g.place;
+        g.place = Place::Rows;
+        let bound = self.bind(g, e);
+        g.place = place;
+        bound
+    }
+
+    pub fn bind(&self, g: &mut Grouping, e: &Expr) -> (Code, Sort) with Alloc, Throw<Error> {
+        if g.place is Groups && !self.is_aggregate(e) {
+            let (code, sort) = self.plain(g, e);
+            if let Some(column) = g.groups.position(|(by, _)| by.same(&code)) {
+                return (Code::Column { table: 0, column }, sort)
+            };
+            let free = false;
+            code.columns(|_, _| { free = true });
+            if !free { return (code, sort) };
+            if let Node::Column { name, .. } = &e.node {
+                wrong(name.at, f"{name.of(self.text)} is neither in GROUP BY nor in an aggregate")
+            }
+        };
+        match &e.node {
+            Nothing => (Code::Nothing, Any),
+            Node::Integer(n) => (Code::Integer(*n), Number),
+            Node::Real(x) => (Code::Real(*x), Number),
+            Node::Text(b) => (Code::Text(b.clone()), Words),
+            Node::Column { table, name } => self.column(*table, *name),
+            Node::Unary(op, x) => match op {
+                Minus => (Code::Minus(Box::new(self.number(g, x))), Number),
+                Unary::Not => (Code::Not(Box::new(self.number(g, x))), Number),
+                IsNull => (Code::IsNull(Box::new(self.any(g, x))), Number),
+                NotNull => (not(Code::IsNull(Box::new(self.any(g, x)))), Number),
+            },
+            Node::Binary(op, x, y) => self.binary(g, *op, x, y),
+            Between { x, low, high, not: negated } => {
+                let above = self.compared(g, Test::AtLeast, x, low);
+                let below = self.compared(g, Test::AtMost, x, high);
+                (not_if(*negated, Code::And(Box::new(above), Box::new(below))), Number)
+            },
+            Node::In { x, list, not: negated } => {
+                let (code, sort) = self.bind(g, x);
+                let codes: Buf<Code> = Buf::new();
+                for y in list {
+                    let (c, s) = self.bind(g, y);
+                    agree(y, sort, s);
+                    codes.push(c)
+                };
+                (not_if(*negated, Code::In(Box::new(code), codes)), Number)
+            },
+            Node::Case { x, arms, otherwise } => {
+                let bound: Buf<(Code, Code)> = Buf::new();
+                let sort = Any;
+                for (when, then) in arms {
+                    let test = match x {
+                        Some(x) => self.compared(g, Test::Equal, x, when),
+                        None => self.number(g, when),
+                    };
+                    let (code, s) = self.bind(g, then);
+                    sort = agree(then, sort, s);
+                    bound.push((test, code))
+                };
+                let last = match otherwise {
+                    Some(y) => {
+                        let (code, s) = self.bind(g, y);
+                        sort = agree(y, sort, s);
+                        code
+                    },
+                    None => Code::Nothing,
+                };
+                (Code::Case { arms: bound, otherwise: Box::new(last) }, sort)
+            },
+            Node::Call { name, args, star, distinct } => {
+                if *star { return self.sum(g, e, *name, Total::Rows, false, None) };
+                if let Some(total) = total_of(name.of(self.text), args.len()) {
+                    return self.sum(g, e, *name, total, *distinct, args.first())
+                };
+                if *distinct { wrong(name.at, "DISTINCT belongs in an aggregate") };
+                self.call(g, *name, args)
+            },
+        }
+    }
+
+    fn binary(&self, g: &mut Grouping, op: Binary, x: &Expr, y: &Expr) -> (Code, Sort) with
+        Alloc,
+        Throw<Error>,
+    {
+        let test = match op {
+            Binary::Equal => Test::Equal,
+            Binary::Differs => Test::Differs,
+            Binary::Below => Test::Below,
+            Binary::AtMost => Test::AtMost,
+            Binary::Above => Test::Above,
+            Binary::AtLeast => Test::AtLeast,
+            _ => return self.other_binary(g, op, x, y),
+        };
+        (self.compared(g, test, x, y), Number)
+    }
+
+    fn other_binary(&self, g: &mut Grouping, op: Binary, x: &Expr, y: &Expr) -> (Code, Sort) with
+        Alloc,
+        Throw<Error>,
+    {
+        match op {
+            Binary::Is | IsNot => {
+                let ((a, s), (b, t)) = (self.bind(g, x), self.bind(g, y));
+                agree(y, s, t);
+                return (not_if(op is IsNot, Code::Same(Box::new(a), Box::new(b))), Number)
+            },
+            Binary::Like | NotLike => {
+                let (a, b) = (self.words(g, x), self.words(g, y));
+                return (not_if(op is NotLike, Code::Like(Box::new(a), Box::new(b))), Number)
+            },
+            // What is joined is printed first, so a number may be.
+            Binary::Join => {
+                let (a, b) = (self.any(g, x), self.any(g, y));
+                return (Code::Join(Box::new(a), Box::new(b)), Words)
+            },
+            _ => (),
+        };
+        let (a, b) = (Box::new(self.number(g, x)), Box::new(self.number(g, y)));
+        let code = match op {
+            Binary::Or => Code::Or(a, b),
+            Binary::And => Code::And(a, b),
+            Binary::Subtract => Code::Math(Math::Subtract, a, b),
+            Binary::Multiply => Code::Math(Math::Multiply, a, b),
+            Binary::Divide => Code::Math(Math::Divide, a, b),
+            Binary::Remainder => Code::Math(Math::Remainder, a, b),
+            _ => Code::Math(Math::Add, a, b),
+        };
+        (code, Number)
+    }
+
+    fn compared(&self, g: &mut Grouping, test: Test, x: &Expr, y: &Expr) -> Code with
+        Alloc,
+        Throw<Error>,
+    {
+        let ((a, s), (b, t)) = (self.bind(g, x), self.bind(g, y));
+        agree(y, s, t);
+        Code::Compare(test, Box::new(a), Box::new(b))
+    }
+
+    pub fn any(&self, g: &mut Grouping, e: &Expr) -> Code with Alloc, Throw<Error> {
+        let (code, _) = self.bind(g, e);
+        code
+    }
+
+    // An expression that is a number, a condition among them.
+    pub fn number(&self, g: &mut Grouping, e: &Expr) -> Code with Alloc, Throw<Error> {
+        let (code, sort) = self.bind(g, e);
+        agree(e, Number, sort);
+        code
+    }
+
+    fn words(&self, g: &mut Grouping, e: &Expr) -> Code with Alloc, Throw<Error> {
+        let (code, sort) = self.bind(g, e);
+        agree(e, Words, sort);
+        code
+    }
+
+    fn sum(
+        &self,
+        g: &mut Grouping,
+        e: &Expr,
+        name: Name,
+        total: Total,
+        distinct: Bool,
+        arg: Option<&Expr>,
+    ) -> (Code, Sort) with Alloc, Throw<Error> {
+        if g.place is Place::Rows { wrong(name.at, f"{name.of(self.text)} may not stand here") };
+        let (of, sort) = match arg {
+            Some(x) => self.plain(g, x),
+            None => {
+                if !name.of(self.text).eq_ignore_ascii_case(b"count") {
+                    wrong(name.at, "only count takes a *")
+                };
+                (Code::Nothing, Any)
+            },
+        };
+        if total is Total::Sum | Average {
+            agree(e, Number, sort);
+        };
+        let sort = if total is Least | Greatest { sort } else { Number };
+        let made = Sum { total, distinct, of, sort };
+        let known = g.sums.position(|s| {
+            s.total == made.total && s.distinct == made.distinct && s.of.same(&made.of)
+        });
+        let i = known ?? g.sums.len();
+        if known is None { g.sums.push(made) };
+        (Code::Column { table: 0, column: g.groups.len() +| i }, sort)
+    }
+
+    fn call(&self, g: &mut Grouping, name: Name, args: &Buf<Expr>) -> (Code, Sort) with
+        Alloc,
+        Throw<Error>,
+    {
+        let n = name.of(self.text).to_ascii_lowercase();
+        let (f, fewest, most, first, result) = match &n[..] {
+            b"abs" => (Abs, 1, 1, Number, Number),
+            b"coalesce" => (Coalesce, 2, usize::MAX, Any, Any),
+            b"length" => (Length, 1, 1, Words, Number),
+            b"lower" => (Lower, 1, 1, Words, Words),
+            b"upper" => (Upper, 1, 1, Words, Words),
+            b"round" => (Round, 1, 2, Number, Number),
+            b"substr" => (Substr, 2, 3, Words, Words),
+            b"min" => (Function::Least, 2, usize::MAX, Any, Any),
+            b"max" => (Function::Greatest, 2, usize::MAX, Any, Any),
+            _ => wrong(name.at, f"no function {n}"),
+        };
+        if args.len() < fewest || most < args.len() {
+            wrong(name.at, f"{n} takes no {args.len()} arguments")
+        };
+        let codes: Buf<Code> = Buf::new();
+        let sort = first;
+        for x in args, i in 0.. {
+            let (code, s) = self.bind(g, x);
+            // Those of a function of one sort agree, the others' further ones are numbers.
+            sort = agree(x, if first is Any || i == 0 { sort } else { Number }, s);
+            codes.push(code)
+        };
+        (Code::Call(f, codes), if result is Any { sort } else { result })
+    }
+}
+
+fn not(code: Code) -> Code with Alloc {
+    Code::Not(Box::new(code))
+}
+
+fn not_if(negated: Bool, code: Code) -> Code with Alloc {
+    if negated { not(code) } else { code }
+}
+
+// The sort of two values that must be of one, the second that of `e`.
+fn agree(e: &Expr, wanted: Sort, found: Sort) -> Sort with Alloc, Throw<Error> {
+    match (wanted, found) {
+        (Any, s) | (s, Any) => s,
+        (Number, Words) => wrong(e.place.at, "a text stands where a number belongs"),
+        (Words, Number) => wrong(e.place.at, "a number stands where a text belongs"),
+        (s, _) => s,
+    }
+}
+
+fn total_of(name: &[u8], args: usize) -> Option<Total> {
+    if args != 1 { return None };
+    const TOTALS: [(&[u8], Total); 5] = [
+        (b"count", Count),
+        (b"sum", Total::Sum),
+        (b"avg", Average),
+        (b"min", Total::Least),
+        (b"max", Total::Greatest),
+    ];
+    for (n, total) in &TOTALS { if (*n).eq_ignore_ascii_case(name) { return Some(*total) } };
+    None
+}

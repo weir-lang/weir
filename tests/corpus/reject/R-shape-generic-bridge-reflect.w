@@ -3,7 +3,7 @@
 //~ ERROR R-Escape @16
 //~ ERROR R-Escape @27
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct Tn: forget { k: Int }
 effect KRef<Self_> { tail op k_ref(__self: &Self_) -> &{__self} Int; }
 handler KRefInt for KRef<Int> shared { tail k_ref(__self: &Int) { __self } }

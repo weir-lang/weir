@@ -1,0 +1,259 @@
+//! Git's deltas: an object as copies of parts of another, its base, and bytes of its own between
+//! them. `apply` reads one and `make` writes one.
+use std::buf::{Buf};
+use std::cmp::{min};
+use std::string::{append_fmt};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, put_varint};
+
+/// The size of the object `delta` makes; `None` when it has none.
+pub fn result_size(delta: &[u8]) -> Option<usize> {
+    let c = Cursor::new(delta);
+    c.get_varint().ok()?;
+    Some(c.get_varint().ok()?.wrap::<usize>())
+}
+
+/// How far back something is, as packs and version 4 of the index write it: seven bits a byte, the
+/// highest first, each longer number starting where the shorter ones end.
+pub fn far(c: &mut Cursor) -> Option<usize> {
+    let x = c.get_u8()?;
+    let n = usize::from(x & 0x7f);
+    while x & 0x80 != 0 {
+        x = c.get_u8()?;
+        n = (n +% 1) << 7 | usize::from(x & 0x7f)
+    };
+    Some(n)
+}
+
+const SHORT: Str = "a delta that ends early";
+
+/// Appends to `out` the object `delta` makes of `base`, `max` bytes at most, or answers what is wrong
+/// with the delta; part of the object is then in `out`.
+pub fn apply(base: &[u8], delta: &[u8], out: &mut Buf<u8>, max: usize) -> Result<Unit, Str> with
+    Alloc,
+{
+    let c = Cursor::new(delta);
+    let from = c.get_varint().ok() ?? return Err(SHORT);
+    let size = c.get_varint().ok() ?? return Err(SHORT);
+    if from != base.len().wrap::<u64>() { return Err("a delta of another base") };
+    if max.wrap::<u64>() < size { return Err("a delta that makes too much") };
+    let left = size.wrap::<usize>();
+    // What a delta says it makes is not to be believed before it is made.
+    out.reserve(min(left, base.len() +| delta.len()));
+    while let Some(op) = c.get_u8() {
+        let part = if op & 0x80 == 0 {
+            if op == 0 { return Err("a delta with an instruction git has not") };
+            c.take(usize::from(op)) ?? return Err(SHORT)
+        } else {
+            // The bytes of the place, then of the length, that are not 0: a bit of `op` for each.
+            let (at, len): (usize, usize) = (0, 0);
+            for i in 0..4u32 {
+                if op >> i & 1 != 0 {
+                    at |= usize::from(c.get_u8() ?? return Err(SHORT)) << (i *% 8 & 31)
+                }
+            };
+            for i in 0..3u32 {
+                if op >> (4 + i) & 1 != 0 {
+                    len |= usize::from(c.get_u8() ?? return Err(SHORT)) << (i *% 8 & 31)
+                }
+            };
+            if len == 0 { len = 0x10000 };
+            base.get_range(at, at +% len) ?? return Err("a delta that copies past its base")
+        };
+        if left < part.len() { return Err("a delta that makes too much") };
+        left -= part.len();
+        out.extend_from_slice(part)
+    };
+    if left != 0 { return Err("a delta that makes too little") };
+    Ok(())
+}
+
+// Bytes of the base a place in it is known by.
+const BLOCK: usize = 16;
+// Places with one hash that are compared: a base of one repeated line has them all alike.
+const TRIES: usize = 16;
+
+/// A base ready to make deltas of: where its blocks of 16 bytes are, by their hash.
+pub struct Base {
+    // For each hash the last block with it, plus one; for each block the one before it.
+    heads: Buf<u32>,
+    before: Buf<u32>,
+    mask: usize,
+}
+
+impl Base {
+    pub fn new(base: &[u8]) -> Base with Alloc {
+        let blocks = min(base.len() / BLOCK, 1 << 28);
+        let b = Base { heads: Buf::new(), before: Buf::new(), mask: 1 };
+        while b.mask < blocks { b.mask = b.mask *% 2 +% 1 };
+        b.heads.resize(b.mask +% 1, 0);
+        b.before.reserve(blocks);
+        for i in 0..blocks {
+            let h = hash(base, i *% BLOCK) & b.mask;
+            let n = b.before.len();
+            b.before.push(b.heads.get(h).copied() ?? 0);
+            if h < b.heads.len() { b.heads[h] = n.wrap::<u32>() +% 1 }
+        };
+        b
+    }
+
+    /// Appends to `out` a delta that makes `target` of `base`, which this was made of, and answers
+    /// `true`; or leaves `out` as it was and answers `false` when the delta would pass `max` bytes.
+    pub fn make(&self, base: &[u8], target: &[u8], out: &mut Buf<u8>, max: usize) -> Bool with
+        Alloc,
+    {
+        let start = out.len();
+        put_varint(out, base.len().wrap::<u64>());
+        put_varint(out, target.len().wrap::<u64>());
+        // Bytes from `own` to `at` are in no copy yet.
+        let (own, at): (usize, usize) = (0, 0);
+        while at < target.len() {
+            let (from, len) = self.find(base, target, at);
+            if len < BLOCK {
+                at += 1;
+                // Two texts with little in common are given up soon. A copy found next may start
+                // some bytes back.
+                if max +| BLOCK < out.len() -% start +% (at -% own) { break };
+                continue
+            };
+            // A block matches from its start on; the bytes before it may match as well.
+            let back: usize = 0;
+            while own < at -% back
+                && back < from
+                && base.get(from -% back -% 1).copied() == target.get(at -% back -% 1).copied()
+            {
+                back += 1
+            };
+            put_own(out, target.get_range(own, at -% back) ?? &[]);
+            put_copy(out, from -% back, len +% back);
+            at +%= len;
+            own = at;
+            if max < out.len() -% start { break }
+        };
+        put_own(out, target.get_range(own, target.len()) ?? &[]);
+        if out.len() -% start <= max { return true };
+        out.truncate(start);
+        false
+    }
+
+    // The longest of a few parts of the base equal to what is at `at`, and its length.
+    fn find(&self, base: &[u8], target: &[u8], at: usize) -> (usize, usize) {
+        let best: (usize, usize) = (0, 0);
+        let there = target.get_range(at, target.len()) ?? return best;
+        if there.len() < BLOCK { return best };
+        let block = self.heads.get(hash(target, at) & self.mask).copied() ?? 0;
+        for _ in 0..TRIES {
+            if block == 0 { break };
+            let from = (block -% 1).wrap::<usize>() *% BLOCK;
+            let len = (base.get_range(from, base.len()) ?? &[]).common_prefix_len(there);
+            if best.1 < len { best = (from, len) };
+            block = self.before.get((block - 1).wrap::<usize>()).copied() ?? 0
+        };
+        best
+    }
+}
+
+// Two words of `b` at `at`, mixed; 0 where they are not all there.
+fn hash(b: &[u8], at: usize) -> usize {
+    if b.len() < BLOCK || b.len() - BLOCK < at { return 0 };
+    let x = load_le::<u64>(b, at) *% 0x9e37_79b9_7f4a_7c15;
+    let y = (load_le::<u64>(b, at + 8) ^ x >> 29) *% 0xbf58_476d_1ce4_e5b9;
+    (y >> 32).wrap::<usize>()
+}
+
+fn put_own(out: &mut Buf<u8>, bytes: &[u8]) with Alloc {
+    for part in bytes.chunks(127) {
+        out.push(part.len().wrap::<u8>());
+        out.extend_from_slice(part)
+    }
+}
+
+// Copies of `len` bytes from `from`, 64 KiB at most each: what every version of a pack may hold.
+fn put_copy(out: &mut Buf<u8>, from: usize, len: usize) with Alloc {
+    let (from, left) = (from, len);
+    while left != 0 {
+        let now = min(left, 0x10000);
+        let op = out.len();
+        out.push(0);
+        let bits: u8 = 0x80;
+        for i in 0..4u32 {
+            let b = (from >> (i *% 8 & 31)).wrap::<u8>();
+            if b != 0 {
+                out.push(b);
+                bits |= 1 << i
+            }
+        };
+        for i in 0..2u32 {
+            let b = (now >> (i *% 8 & 31)).wrap::<u8>();
+            if b != 0 {
+                out.push(b);
+                bits |= 16 << i
+            }
+        };
+        if op < out.len() { out[op] = bits };
+        from +%= now;
+        left -%= now
+    }
+}
+
+fn applied(base: &[u8], delta: &[u8]) -> Result<Buf<u8>, Str> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    apply(base, delta, &mut out, 1 << 20)?;
+    Ok(out)
+}
+
+#[test]
+fn applies_copies_and_bytes() with Alloc, Panic {
+    // 5 bytes from 6, "!", then 3 from 0.
+    let made = applied(b"hello world", b"\x0b\x09\x91\x06\x05\x01!\x90\x03");
+    assert_eq(made, Ok(Buf::from_slice(b"world!hel")));
+    // A copy whose length is 0 is of 64 KiB.
+    let base: Buf<u8> = Buf::new();
+    base.extend_zeroed(65537);
+    let made = applied(&base, b"\x81\x80\x04\x80\x80\x04\x80");
+    assert_eq(made.map(|b| b.len()), Ok(65536))
+}
+
+#[test]
+fn refuses_a_damaged_delta() with Alloc, Panic {
+    for (delta, why) in &[
+        (&b"\x0b"[..], "a delta that ends early"),
+        (b"\x0a\x01\x01a", "a delta of another base"),
+        (b"\x0b\x02\x02a", "a delta that ends early"),
+        (b"\x0b\x02\x91\x06", "a delta that ends early"),
+        (b"\x0b\x05\x91\x07\x05", "a delta that copies past its base"),
+        (b"\x0b\x04\x91\x06\x05", "a delta that makes too much"),
+        (b"\x0b\x06\x91\x06\x05", "a delta that makes too little"),
+        (b"\x0b\x01\x00", "a delta with an instruction git has not"),
+        (b"\x0b\xff\xff\xff\x7f", "a delta that makes too much"),
+    ] { assert_eq(applied(b"hello world", *delta), Err(*why)) }
+}
+
+// `target` made of `base` by a delta, which is checked, and the delta's size.
+fn round(base: &[u8], target: &[u8]) -> usize with Alloc, Panic {
+    let d: Buf<u8> = Buf::new();
+    assert(Base::new(base).make(base, target, &mut d, 1 << 20), "within the bound");
+    assert_eq(applied(base, &d), Ok(Buf::from_slice(target)));
+    assert_eq(result_size(&d), Some(target.len()));
+    d.len()
+}
+
+#[test]
+fn a_delta_made_applies() with Alloc, Panic {
+    let base: Buf<u8> = Buf::new();
+    for i in 0..60 { append_fmt(&mut base, f"line {i} of the base\n") };
+    // The same; a line changed; one gone; nothing in common; from nothing; to nothing.
+    assert(round(&base, &base) <= 10, "one copy");
+    let changed = base.clone();
+    changed[500] = b'X';
+    assert(round(&base, &changed) <= 20, "two copies and a byte");
+    let shorter = base.clone();
+    shorter.remove_range_checked(300, 320);
+    assert(round(&base, &shorter) <= 20, "two copies");
+    assert_eq(round(&base, b"other"), 9);
+    assert_eq(round(b"", b"other"), 8);
+    assert_eq(round(&base, b""), 3);
+    let d: Buf<u8> = Buf::new();
+    assert(!Base::new(b"").make(b"", &base, &mut d, 100), "past the bound");
+    assert(d.is_empty(), "nothing is left")
+}

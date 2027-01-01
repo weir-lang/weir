@@ -1,13 +1,14 @@
 // Seeded faults under `std::sim::net_world` (systems.md §16.4's `A-sim-net-fault`): with
 // `Network { fail: 30, … }` the world fails three in ten completions of an op that waits on a
 // descriptor with `ConnectionReset`, each draw from the seed, so a seed is one network history
-// and `weir explore` finds one path. Under seed 9 the server's `send` is reset: its error path
+// and `weir explore` finds one path. Under seed 7 the server's `send` is reset: its error path
 // runs, reports, and its `Socket`'s glue closes the connection, so the client reads end of
-// stream with nothing echoed. Under seed 1 nothing fails and the echo comes back whole. Under
-// seed 4 the client's `connect` fails, so no connection ever reaches the server's `accept`: the
+// stream with nothing echoed. Under seed 28 nothing fails and the echo comes back whole. Under
+// seed 3 the client's `connect` fails, so no connection ever reaches the server's `accept`: the
 // body, done, sets `stop`, and the world cancels the waiting server (std gap G20, decision 1762),
 // whose guard reports and closes the listener, where it used to end in a deadlock panic.
-use std::net::{Addr, Net, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 use std::test::{assert_eq};
 
@@ -17,12 +18,12 @@ const PORT: u16 = 18431;
 // op reports which, and a reset says so.
 fn server(l: Listener) with Net portable {
     {
-        match l.accept() {
+        match l.accept(None) {
             Ok(s) => {
                 let b = [0u8; 4];
-                match s.recv(&mut b) {
+                match s.recv(&mut b, None) {
                     Ok(_) => {
-                        match s.send(&b) {
+                        match s.send(&b, None) {
                             Ok(_) => event("server echoed"),
                             Err(ConnectionReset) => event("server: send reset"),
                             Err(_) => event("server: send failed"),
@@ -39,16 +40,16 @@ fn server(l: Listener) with Net portable {
 // Connects, sends `ping` and reads to end of stream: the bytes echoed, or a negative code for a
 // failed connect (-1), send (-2) or recv (-3).
 fn client(port: u16) -> Int with Net portable {
-    match Socket::connect(Addr::loopback(port)) {
+    match Socket::connect(SocketAddr::loopback(port), None) {
         Ok(s) => {
-            match s.send(b"ping") {
+            match s.send(b"ping", None) {
                 Ok(_) => {
                     let got = 0;
                     let open = true;
                     let r = 0;
                     while open {
                         let b = [0u8; 4];
-                        match s.recv(&mut b) {
+                        match s.recv(&mut b, None) {
                             Ok(k) => { if k == 0 { open = false } else { got = got +% k } },
                             Err(_) => {
                                 open = false;
@@ -69,7 +70,7 @@ fn client(port: u16) -> Int with Net portable {
 // waiting is cancelled.
 fn exchange(seed: Int) -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(seed), Network { fail: 30, short: 0, latency: 0, cut: 0 }, || {
-        match Listener::bind(Addr::loopback(PORT), 8) {
+        match Listener::bind(SocketAddr::loopback(PORT), 8) {
             Ok(l) => {
                 spawn(move(l) || server(l));
                 let r = client(PORT);
@@ -81,21 +82,21 @@ fn exchange(seed: Int) -> Int with Alloc, Loopback, Panic {
     })
 }
 
-// Seed 9 resets the server's send and the client reads end of stream; seed 1 echoes all four
-// bytes; seed 4 fails the client's connect and the server is stopped (`weir test`).
+// Seed 7 resets the server's send and the client reads end of stream; seed 28 echoes all four
+// bytes; seed 3 fails the client's connect and the server is stopped (`weir test`).
 #[test]
 fn seeded_reset() with Alloc, Loopback, Panic {
-    assert_eq(exchange(9), 0);
-    assert_eq(exchange(1), 4);
-    assert_eq(exchange(4), -1);
+    assert_eq(exchange(7), 0);
+    assert_eq(exchange(28), 4);
+    assert_eq(exchange(3), -1);
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
-    let a = exchange(9);
+    let a = exchange(7);
     event("|");
-    let b = exchange(1);
+    let b = exchange(28);
     event("|");
-    let c = exchange(4);
+    let c = exchange(3);
     a *% 100 +% b *% 10 -% c
 }
 

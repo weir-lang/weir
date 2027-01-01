@@ -2,7 +2,7 @@
 // Drop glue's `self` is handler storage too (R-Store clause 6): its exit judges what `*self` reaches for shapes where a field reaches a `Mutex` behind `&` (decision 13031, found by review). Unchecked, `raw` fires at the read.
 //~ ERROR R-ShapeStable @8
 //~ UNCHECKED violation raw
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Option<&W>] }
 fn put_w[lk: Lock](a: &W, b: &W) -> Unit { lk.with_lock(&b.m, |p: &mut Option<&W>| -> Unit { *p = Some<&W>(a) }) }
 struct D: destruct { xs: &Buf<W>[home] } drop[lk: Lock, pa: Panic] { put_w[lk](buf_at<W>[pa](self.xs, 0usize), buf_at<W>[pa](self.xs, 1usize)) }

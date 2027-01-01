@@ -1,0 +1,668 @@
+// The parser: a chunk's words to its tree, with every name resolved to a local variable or a
+// global one, and each local's use across functions noted.
+use std::buf::{Buf};
+use std::result::{catch};
+use ast::{Arm, Block, Call, Chunk, CmpOp, Expr, Field, Function, Label, Stat, Statement, Var, VarId};
+use heap::{Heap};
+use lex::{SyntaxError, Tok, Token, Why, lex};
+use number::{BinOp, compute};
+use value::{StrId, Value};
+
+// How deep expressions, blocks and functions may nest, so that a hostile chunk ends in a message
+// and not in the machine's stack.
+const MAX_DEPTH: usize = 200;
+
+// How many operators, calls and indices may follow each other, each a node around the last.
+const MAX_CHAIN: usize = 1000;
+
+// A function being parsed.
+struct Scope {
+    vararg: Bool,
+    captures: Buf<VarId>,
+}
+
+struct Parser {
+    tokens: Buf<Token>,
+    at: usize,
+    depth: usize,
+    chained: usize,
+    vars: Buf<Var>,
+    // The variables that names may mean here, the innermost last.
+    visible: Buf<VarId>,
+    functions: Buf<Scope>,
+    self_name: StrId,
+    const_name: StrId,
+    env_name: StrId,
+}
+
+pub fn parse(source: &[u8], heap: &mut Heap) -> Result<Chunk, SyntaxError> with Alloc, Panic {
+    let p = Parser {
+        tokens: lex(source, heap)?,
+        at: 0,
+        depth: 0,
+        chained: 0,
+        vars: Buf::new(),
+        visible: Buf::new(),
+        functions: Buf::new(),
+        self_name: heap.string(b"self"),
+        const_name: heap.string(b"const"),
+        env_name: heap.string(b"_ENV"),
+    };
+    let main = catch(|| p.chunk())?;
+    let Parser { vars, .. } = p;
+    Ok(Chunk { main, vars })
+}
+
+// A binary operator: what it makes, how tightly it holds its left and its right operand.
+enum Joint: copy {
+    Arith(BinOp),
+    Test(CmpOp),
+    Concat,
+    And,
+    Or,
+}
+
+struct Power: copy {
+    joint: Joint,
+    left: usize,
+    right: usize,
+}
+
+const UNARY: usize = 12;
+
+fn power(joint: Joint, left: usize, right: usize) -> Option<Power> {
+    Some(Power { joint, left, right })
+}
+
+fn binary(tok: Tok) -> Option<Power> {
+    let Sign(s) = tok else { return None };
+    match s {
+        "or" => power(Or, 1, 1),
+        "and" => power(And, 2, 2),
+        "<" => power(Test(Less), 3, 3),
+        ">" => power(Test(Greater), 3, 3),
+        "<=" => power(Test(AtMost), 3, 3),
+        ">=" => power(Test(AtLeast), 3, 3),
+        "~=" => power(Test(Unequal), 3, 3),
+        "==" => power(Test(Equal), 3, 3),
+        "|" => power(Arith(BOr), 4, 4),
+        "~" => power(Arith(BXor), 5, 5),
+        "&" => power(Arith(BAnd), 6, 6),
+        "<<" => power(Arith(Shl), 7, 7),
+        ">>" => power(Arith(Shr), 7, 7),
+        ".." => power(Concat, 9, 8),
+        "+" => power(Arith(Add), 10, 10),
+        "-" => power(Arith(Sub), 10, 10),
+        "*" => power(Arith(Mul), 11, 11),
+        "/" => power(Arith(Div), 11, 11),
+        "//" => power(Arith(IDiv), 11, 11),
+        "%" => power(Arith(Mod), 11, 11),
+        "^" => power(Arith(Pow), 14, 13),
+        _ => None,
+    }
+}
+
+impl Parser {
+    // Tokens.
+
+    fn token(&self) -> Token with Panic {
+        self.tokens[self.at]
+    }
+
+    fn peek(&self) -> Tok with Panic {
+        self.tokens[self.at].tok
+    }
+
+    fn line(&self) -> u32 with Panic {
+        self.tokens[self.at].line
+    }
+
+    fn is(&self, s: Str) -> Bool with Panic {
+        self.peek().is_sign(s)
+    }
+
+    // The last token, `End`, is never passed.
+    fn advance(&mut self) with Panic {
+        if self.at + 1 < self.tokens.len() { self.at += 1 }
+    }
+
+    fn take(&mut self, s: Str) -> Bool with Panic {
+        let here = self.is(s);
+        if here { self.advance() };
+        here
+    }
+
+    fn fail(&self, why: Why) -> ! with Panic, Throw<SyntaxError> {
+        let t = self.token();
+        throw(SyntaxError { line: t.line, why, near: Some((t.at, t.end)) })
+    }
+
+    fn expect(&mut self, s: Str) with Panic, Throw<SyntaxError> {
+        if !self.take(s) { self.fail(Expected(s)) }
+    }
+
+    // The word that closes what `open` began on `line`.
+    fn close(&mut self, want: Str, open: Str, line: u32) with Panic, Throw<SyntaxError> {
+        if self.take(want) { return };
+        self.fail(if self.line() == line { Expected(want) } else { ToClose { want, open, line } })
+    }
+
+    fn name(&mut self) -> StrId with Panic, Throw<SyntaxError> {
+        let Name(n) = self.peek() else { self.fail(Plain("<name> expected")) };
+        self.advance();
+        n
+    }
+
+    fn label(&mut self) -> Label with Panic, Throw<SyntaxError> {
+        let line = self.line();
+        Label { name: self.name(), line }
+    }
+
+    fn enter(&mut self) with Panic, Throw<SyntaxError> {
+        self.depth += 1;
+        if MAX_DEPTH < self.depth { self.fail(Plain("chunk has too many syntax levels")) }
+    }
+
+    fn chain(&mut self) with Panic, Throw<SyntaxError> {
+        self.chained += 1;
+        if MAX_CHAIN < self.chained { self.fail(Plain("chunk has too many syntax levels")) }
+    }
+
+    // Names.
+
+    // A new variable, not visible yet.
+    fn declare(&mut self, name: StrId) -> VarId with Alloc, Panic, Throw<SyntaxError> {
+        self.refuse_environment(name);
+        let id = VarId(self.vars.len().wrap());
+        self.vars.push(Var { name, depth: self.functions.len() });
+        id
+    }
+
+    fn resolve(&mut self, name: StrId) -> Expr with Alloc, Panic, Throw<SyntaxError> {
+        self.refuse_environment(name);
+        for &v in self.visible.iter().rev() {
+            let var = &mut self.vars[v.0];
+            if var.name.row != name.row { continue };
+            if var.depth < self.functions.len() {
+                var.captured = true;
+                // Each function between takes it from the one around it.
+                for f in &mut self.functions[var.depth..] {
+                    if !f.captures.iter().any(|c| c.0 == v.0) { f.captures.push(v) }
+                }
+            };
+            return Expr::Var(v)
+        };
+        Global(name)
+    }
+
+    // A program's globals are in one table for good: to say so is better than a nil variable.
+    fn refuse_environment(&mut self, name: StrId) with Panic, Throw<SyntaxError> {
+        if name.row == self.env_name.row { self.fail(Plain("'_ENV' is not supported")) }
+    }
+
+    // Functions and blocks.
+
+    fn chunk(&mut self) -> Function with Alloc, Panic, Throw<SyntaxError> {
+        self.functions.push(Scope { vararg: true, captures: Buf::new() });
+        let body = self.block();
+        if !(self.peek() is End) { self.fail(Plain("<eof> expected")) };
+        Function {
+            params: Buf::new(),
+            vararg: true,
+            body,
+            captures: Buf::new(),
+            line: 0,
+            last_line: self.line(),
+        }
+    }
+
+    // From the `(` of its parameters on.
+    fn function(&mut self, line: u32, method: Bool) -> Function with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        self.enter();
+        self.functions.push(Scope { vararg: false, captures: Buf::new() });
+        let outer = self.visible.len();
+        let params: Buf<VarId> = Buf::new();
+        if method { params.push(self.declare(self.self_name)) };
+        self.expect("(");
+        let vararg = false;
+        if !self.is(")") {
+            loop {
+                if self.take("...") {
+                    vararg = true;
+                    break
+                };
+                let name = self.name();
+                params.push(self.declare(name));
+                if !self.take(",") { break }
+            }
+        };
+        self.expect(")");
+        self.visible.extend_from_slice(&params);
+        if let Some(f) = self.functions.last_mut() { f.vararg = vararg };
+        let body = self.block();
+        let last_line = self.line();
+        self.close("end", "function", line);
+        self.visible.truncate(outer);
+        self.depth -= 1;
+        let Some(Scope { captures, .. }) = self.functions.pop() else {
+            self.fail(Plain("no function to close"))
+        };
+        Function { params, vararg, body, captures, line, last_line }
+    }
+
+    // Statements up to a word that ends a block, their variables gone after them.
+    fn block(&mut self) -> Block with Alloc, Panic, Throw<SyntaxError> {
+        let outer = self.visible.len();
+        let b = self.open_block();
+        self.visible.truncate(outer);
+        b
+    }
+
+    fn open_block(&mut self) -> Block with Alloc, Panic, Throw<SyntaxError> {
+        self.enter();
+        let statements: Buf<Statement> = Buf::new();
+        loop {
+            while self.take(";") {};
+            match self.peek() {
+                End => break,
+                Sign("end" | "else" | "elseif" | "until") => break,
+                _ => {},
+            };
+            let line = self.line();
+            let last = self.is("return");
+            statements.push(Statement { line, kind: self.statement(line) });
+            if last { break }
+        };
+        self.depth -= 1;
+        Block { statements }
+    }
+
+    fn statement(&mut self, line: u32) -> Stat with Alloc, Panic, Throw<SyntaxError> {
+        let word = match self.peek() {
+            Sign(s) => s,
+            _ => "",
+        };
+        match word {
+            "if" => self.if_statement(line),
+            "while" => {
+                self.advance();
+                let test = self.expr();
+                self.expect("do");
+                let body = self.block();
+                self.close("end", "while", line);
+                While { test, body }
+            },
+            "do" => {
+                self.advance();
+                let body = self.block();
+                self.close("end", "do", line);
+                Stat::Scope(body)
+            },
+            "for" => self.for_statement(line),
+            "repeat" => {
+                self.advance();
+                // The test sees the body's variables.
+                let outer = self.visible.len();
+                let body = self.open_block();
+                self.close("until", "repeat", line);
+                let until = self.expr();
+                self.visible.truncate(outer);
+                Repeat { body, until }
+            },
+            "function" => self.named_function(line),
+            "local" => self.local(line),
+            "::" => {
+                self.advance();
+                let l = self.label();
+                self.expect("::");
+                Mark(l)
+            },
+            "return" => {
+                self.advance();
+                let ends = self.peek() is End | Sign("end" | "else" | "elseif" | "until" | ";");
+                let values = if ends { Buf::new() } else { self.list() };
+                self.take(";");
+                Return(values)
+            },
+            "break" => {
+                self.advance();
+                Break
+            },
+            "goto" => {
+                self.advance();
+                Goto(self.label())
+            },
+            _ => self.expression_statement(),
+        }
+    }
+
+    fn if_statement(&mut self, line: u32) -> Stat with Alloc, Panic, Throw<SyntaxError> {
+        let arms: Buf<Arm> = Buf::new();
+        while self.take("if") || self.take("elseif") {
+            let test = self.expr();
+            self.expect("then");
+            arms.push(Arm { test, body: self.block() });
+            if !self.is("elseif") { break }
+        };
+        let otherwise = if self.take("else") { Some(self.block()) } else { None };
+        self.close("end", "if", line);
+        If { arms, otherwise }
+    }
+
+    fn for_statement(&mut self, line: u32) -> Stat with Alloc, Panic, Throw<SyntaxError> {
+        self.advance();
+        let first = self.name();
+        if self.take("=") {
+            let from = self.expr();
+            self.expect(",");
+            let to = self.expr();
+            let step = if self.take(",") { Some(self.expr()) } else { None };
+            let vars = Buf::from_slice(&[self.declare(first)]);
+            let body = self.loop_body(&vars, line);
+            return For { var: vars[0], from, to, step, body }
+        };
+        let names = Buf::from_slice(&[first]);
+        while self.take(",") { names.push(self.name()) };
+        if !self.take("in") { self.fail(Plain("'=' or 'in' expected")) };
+        let values = self.list();
+        let vars: Buf<VarId> = Buf::new();
+        for &n in &names { vars.push(self.declare(n)) };
+        let body = self.loop_body(&vars, line);
+        ForIn { vars, values, body }
+    }
+
+    fn loop_body(&mut self, vars: &Buf<VarId>, line: u32) -> Block with
+        Alloc,
+        Panic,
+        Throw<SyntaxError>,
+    {
+        self.expect("do");
+        let outer = self.visible.len();
+        self.visible.extend_from_slice(vars);
+        let body = self.block();
+        self.close("end", "for", line);
+        self.visible.truncate(outer);
+        body
+    }
+
+    fn named_function(&mut self, line: u32) -> Stat with Alloc, Panic, Throw<SyntaxError> {
+        self.advance();
+        let name = self.name();
+        let target = self.resolve(name);
+        let method = false;
+        while !method && (self.is(".") || self.is(":")) {
+            method = self.is(":");
+            let line = self.line();
+            self.advance();
+            let key = Expr::Text(self.name());
+            target = Index { object: Box::new(target), key: Box::new(key), line }
+        };
+        self.assignable(&target);
+        let f = self.function(line, method);
+        Assign { targets: one(target), values: one(Expr::Function(Box::new(f))) }
+    }
+
+    fn local(&mut self, line: u32) -> Stat with Alloc, Panic, Throw<SyntaxError> {
+        self.advance();
+        if self.take("function") {
+            let name = self.name();
+            let var = self.declare(name);
+            // Its own body may name it.
+            self.visible.push(var);
+            return LocalFunction { var, function: Box::new(self.function(line, false)) }
+        };
+        let vars: Buf<VarId> = Buf::new();
+        loop {
+            let name = self.name();
+            let v = self.declare(name);
+            vars.push(v);
+            if self.take("<") {
+                self.attribute();
+                self.vars[v.0].constant = true
+            };
+            if !self.take(",") { break }
+        };
+        let values = if self.take("=") { self.list() } else { Buf::new() };
+        // From here on: `local x = x` reads the one before.
+        self.visible.extend_from_slice(&vars);
+        Local { vars, values }
+    }
+
+    // `<const>`. `<close>` runs code where a scope ends, which this subset does not.
+    fn attribute(&mut self) with Panic, Throw<SyntaxError> {
+        let l = self.label();
+        if l.name.row != self.const_name.row {
+            throw(SyntaxError { line: l.line, why: Attribute(l.name), near: None })
+        };
+        self.expect(">")
+    }
+
+    fn expression_statement(&mut self) -> Stat with Alloc, Panic, Throw<SyntaxError> {
+        let e = self.suffixed();
+        if self.is("=") || self.is(",") {
+            self.assignable(&e);
+            let targets = one(e);
+            while self.take(",") {
+                let e = self.suffixed();
+                self.assignable(&e);
+                targets.push(e)
+            };
+            self.expect("=");
+            return Assign { targets, values: self.list() }
+        };
+        if !(e is Call(_)) { self.fail(Plain("syntax error")) };
+        Do(e)
+    }
+
+    // A target of an assignment: noted on the variable it is.
+    fn assignable(&mut self, target: &Expr) with Panic, Throw<SyntaxError> {
+        match target {
+            Var(v) => {
+                self.vars[v.0].assigned = true;
+                let var = self.vars[v.0];
+                if var.constant {
+                    throw(SyntaxError { line: self.line(), why: ToConstant(var.name), near: None })
+                }
+            },
+            Global(_) | Index { .. } => {},
+            _ => self.fail(Plain("syntax error")),
+        }
+    }
+
+    // Expressions.
+
+    fn list(&mut self) -> Buf<Expr> with Alloc, Panic, Throw<SyntaxError> {
+        let all = one(self.expr());
+        while self.take(",") { all.push(self.expr()) };
+        all
+    }
+
+    fn expr(&mut self) -> Expr with Alloc, Panic, Throw<SyntaxError> {
+        self.operand(0)
+    }
+
+    // An expression of operators that hold tighter than `limit`.
+    fn operand(&mut self, limit: usize) -> Expr with Alloc, Panic, Throw<SyntaxError> {
+        self.enter();
+        let line = self.line();
+        let left = if self.take("not") {
+            Not(Box::new(self.operand(UNARY)))
+        } else if self.take("-") {
+            negated(self.operand(UNARY), line)
+        } else if self.take("#") {
+            Len { of: Box::new(self.operand(UNARY)), line }
+        } else if self.take("~") {
+            BitNot { of: Box::new(self.operand(UNARY)), line }
+        } else {
+            self.simple()
+        };
+        let outer = self.chained;
+        while let Some(p) = binary(self.peek()) && limit < p.left {
+            let line = self.line();
+            self.advance();
+            self.chain();
+            left = joined(p.joint, left, self.operand(p.right), line)
+        };
+        self.chained = outer;
+        self.depth -= 1;
+        left
+    }
+
+    fn simple(&mut self) -> Expr with Alloc, Panic, Throw<SyntaxError> {
+        let e = match self.peek() {
+            Number(v) => Expr::Number(v),
+            Text(s) => Expr::Text(s),
+            Sign("nil") => Expr::Nil,
+            Sign("true") => Expr::Boolean(true),
+            Sign("false") => Expr::Boolean(false),
+            Sign("...") => {
+                if !(self.functions.last() is Some(Scope { vararg: true, .. })) {
+                    self.fail(Plain("cannot use '...' outside a vararg function"))
+                };
+                Expr::Vararg
+            },
+            Sign("{") => return self.table(),
+            Sign("function") => {
+                let line = self.line();
+                self.advance();
+                return Expr::Function(Box::new(self.function(line, false)))
+            },
+            _ => return self.suffixed(),
+        };
+        self.advance();
+        e
+    }
+
+    // A name or a parenthesis, and what is indexed and called of it.
+    fn suffixed(&mut self) -> Expr with Alloc, Panic, Throw<SyntaxError> {
+        let line = self.line();
+        let e = if self.take("(") {
+            let inner = self.expr();
+            self.close(")", "(", line);
+            if inner.is_open() { Paren(Box::new(inner)) } else { inner }
+        } else if self.peek() is Name(_) {
+            let name = self.name();
+            self.resolve(name)
+        } else {
+            self.fail(Plain("unexpected symbol"))
+        };
+        let outer = self.chained;
+        loop {
+            let line = self.line();
+            self.chain();
+            match self.peek() {
+                Sign(".") => {
+                    self.advance();
+                    let key = Expr::Text(self.name());
+                    e = Index { object: Box::new(e), key: Box::new(key), line }
+                },
+                Sign("[") => {
+                    self.advance();
+                    let key = self.expr();
+                    self.expect("]");
+                    e = Index { object: Box::new(e), key: Box::new(key), line }
+                },
+                Sign(":") => {
+                    self.advance();
+                    let method = Some(self.name());
+                    let args = self.args();
+                    e = Expr::Call(new Call { callee: e, method, args, line })
+                },
+                Sign("(" | "{") | Text(_) => {
+                    let args = self.args();
+                    e = Expr::Call(new Call { callee: e, method: None, args, line })
+                },
+                _ => break,
+            }
+        };
+        self.chained = outer;
+        e
+    }
+
+    fn args(&mut self) -> Buf<Expr> with Alloc, Panic, Throw<SyntaxError> {
+        let line = self.line();
+        if self.peek() is Text(_) | Sign("{") { return one(self.simple()) };
+        if !self.take("(") { self.fail(Plain("function arguments expected")) };
+        if self.take(")") { return Buf::new() };
+        let args = self.list();
+        self.close(")", "(", line);
+        args
+    }
+
+    fn table(&mut self) -> Expr with Alloc, Panic, Throw<SyntaxError> {
+        let line = self.line();
+        self.enter();
+        self.expect("{");
+        let fields: Buf<Field> = Buf::new();
+        while !self.is("}") {
+            let named = self.tokens[self.at + 1].tok.is_sign("=");
+            if self.take("[") {
+                let key = self.expr();
+                self.expect("]");
+                self.expect("=");
+                fields.push(Pair(key, self.expr()))
+            } else if self.peek() is Name(_) && named {
+                let key = Expr::Text(self.name());
+                self.advance();
+                fields.push(Pair(key, self.expr()))
+            } else {
+                fields.push(Item(self.expr()))
+            };
+            if !self.take(",") && !self.take(";") { break }
+        };
+        self.close("}", "{", line);
+        self.depth -= 1;
+        Expr::Table(fields)
+    }
+}
+
+fn one<T: owned + drops {Alloc}>(x: T) -> Buf<T> with Alloc {
+    let all: Buf<T> = Buf::new();
+    all.push(x);
+    all
+}
+
+fn negated(e: Expr, line: u32) -> Expr with Alloc {
+    match e {
+        Expr::Number(Integer(n)) => Expr::Number(Integer(0 -% n)),
+        Expr::Number(Float(x)) => Expr::Number(Float(-x)),
+        e => Neg { of: Box::new(e), line },
+    }
+}
+
+fn joined(joint: Joint, left: Expr, right: Expr, line: u32) -> Expr with Alloc {
+    match joint {
+        Joint::And => Expr::And(Box::new(left), Box::new(right)),
+        Joint::Or => Expr::Or(Box::new(left), Box::new(right)),
+        Joint::Concat => match right {
+            // `a .. b .. c` is one operation on three.
+            Expr::Concat { parts, .. } => {
+                parts.insert(0, left);
+                Expr::Concat { parts, line }
+            },
+            right => {
+                let parts = one(left);
+                parts.push(right);
+                Expr::Concat { parts, line }
+            },
+        },
+        Arith(op) => match folded(op, &left, &right) {
+            Some(v) => Expr::Number(v),
+            None => Binary { op, left: Box::new(left), right: Box::new(right), line },
+        },
+        Test(op) => Compare { op, left: Box::new(left), right: Box::new(right), line },
+    }
+}
+
+// The value of an operator on two numerals, where it has one that reads back as it is.
+fn folded(op: BinOp, left: &Expr, right: &Expr) -> Option<Value> {
+    let (Expr::Number(a), Expr::Number(b)) = (left, right) else { return None };
+    match compute(op, *a, *b) {
+        Ok(Float(x)) if x.is_nan() || x == 0.0 => None,
+        r => r.ok(),
+    }
+}

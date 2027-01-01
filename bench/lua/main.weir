@@ -1,0 +1,55 @@
+// A Lua 5.4 interpreter.
+//
+//   weir build -O bench/lua/main.weir -o lua && ./lua script.lua a b
+//   weir test bench/lua/tests.weir          its scripts, some with a collection at every chance
+//   bench/lua/differential.py ./lua         generated programs, against lua5.4
+//
+// `lex` cuts a script into words, `parse` makes a tree of them with every name resolved, `compile`
+// turns the tree into instructions over registers, and `vm` runs those. Lua's objects live in
+// `heap`, which owns them and collects them by mark and sweep; `library` and the modules it names
+// are the functions Lua programs call.
+//
+// What of Lua 5.4 it lacks: coroutines, `load` and `require`, `<close>`, `_ENV`, weak tables and
+// finalizers, files, the local time zone, and the functions of the library that `native.weir` does not
+// list. What it takes and does otherwise: its collector has no parameters, and `math.random` gives
+// other numbers for a seed.
+use std::env::{args};
+use std::fs::{Blocking, named};
+use std::string::{eprintln};
+use std::time::{SystemClock};
+use heap::{Heap};
+use script::{run};
+
+fn main() -> ExitCode with Alloc, Env, Panic, Stderr, Stdin, Stdout, Sys {
+    let words = args();
+    // Collects at every instruction that may, for a test: what the machine forgot to keep is lost.
+    let eager = words.first().is_some_and(|w| w.as_slice() == b"--eager");
+    if eager {
+        words.remove(0);
+    };
+    let Some(path) = words.first() else {
+        eprintln("usage: lua [--eager] SCRIPT [ARGUMENT]...");
+        return ExitCode::from(2)
+    };
+    let source = with Blocking { named(path).and_then(|(dir, rest)| dir.read_all(rest)) };
+    match source {
+        Ok(source) => {
+            with SystemClock;
+            let heap = if eager { Heap::eager() } else { Heap::new() };
+            match run(&source, path, &words, heap) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(m) => {
+                    eprintln(f"lua: {m}");
+                    ExitCode::FAILURE
+                },
+            }
+        },
+        Err(e) => {
+            eprintln(f"lua: cannot open {path}: {e}");
+            ExitCode::FAILURE
+        },
+    }
+}
+
+//> outcome: exit 2
+//> trace: stderr:usage: lua [--eager] SCRIPT [ARGUMENT]...

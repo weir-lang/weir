@@ -1,0 +1,278 @@
+//! Packfiles: many objects in one file, most of them kept as a delta of another, and the index
+//! beside it that says where each one is (git's Documentation/gitformat-pack).
+use delta::{apply, far};
+use error::{Error, Files, at};
+use object::{Blob, Commit, Id, Kind, Object, Tag, Tree};
+use std::buf::{Buf};
+use std::cmp::{max};
+use std::compress::{Decompressor, Zlib};
+use std::fs::{Dir, Mapped};
+use std::wire::{Cursor};
+
+// A file's bytes: mapped, or read where the file system lets none be mapped.
+enum Bytes {
+    Map(Mapped),
+    Read(Buf<u8>),
+}
+
+impl Bytes {
+    fn of(dir: &Dir, path: &[u8]) -> Result<Bytes, Error> with Files {
+        match dir.map(path) {
+            Ok(m) => Ok(Map(m)),
+            Err(_) => Ok(Read(at(path, dir.read_all(path))?)),
+        }
+    }
+
+    fn all(&self) -> &[u8] {
+        match self {
+            Map(m) => m.bytes(),
+            Read(b) => &b[..],
+        }
+    }
+}
+
+/// What unpacks objects, one after another, and keeps those that others were deltas of: the next one
+/// is often a delta of the same, or of what the last one was made of.
+pub struct Unpacker {
+    decompressor: Decompressor,
+    kept: Buf<Kept>,
+}
+
+struct Kept {
+    // The number of its pack and its place there, never 0: a pack has a head.
+    pack: usize,
+    at: usize,
+    kind: Kind,
+    data: Buf<u8>,
+}
+
+// How many objects are kept, and the longest of them: 64 MiB at most.
+const KEPT: usize = 256;
+const KEPT_SIZE: usize = 1 << 18;
+
+impl Unpacker {
+    pub fn new() -> Unpacker with Alloc {
+        Unpacker { decompressor: Decompressor::new(Zlib), kept: Buf::new() }
+    }
+
+    /// The bytes the zlib stream `z` holds.
+    pub fn whole(&mut self, z: &[u8]) -> Option<Buf<u8>> with Alloc {
+        let out: Buf<u8> = Buf::new();
+        self.decompressor.decompress(z, &mut out, usize::MAX).ok()?;
+        Some(out)
+    }
+
+    // The `size` bytes compressed at the start of `rest`.
+    fn unpack(&mut self, rest: &[u8], size: usize) -> Result<Buf<u8>, Str> with Alloc {
+        // Where the stream ends is not written, and a decompressor takes in what it is given. This
+        // is more than the stream unless whoever made it wasted bytes.
+        let near = rest.get_range(0, size +| size / 8 +| 64) ?? rest;
+        let out: Buf<u8> = Buf::new();
+        let done = match self.decompressor.decompress(near, &mut out, size) {
+            Err(CutShort) => self.decompressor.decompress(rest, &mut out, size),
+            done => done,
+        };
+        if done.is_ok() && out.len() == size { Ok(out) } else { Err("damaged in its pack") }
+    }
+
+    // The object at the place `at` of the pack, where it is kept: it is taken out.
+    fn take(&mut self, pack: usize, at: usize) -> Option<(Kind, Buf<u8>)> with Alloc {
+        let k = self.kept.get_mut(slot(pack, at))?;
+        if k.pack != pack || k.at != at { return None };
+        k.at = 0;
+        Some((k.kind, replace(&mut k.data, Buf::new())))
+    }
+
+    fn keep(&mut self, pack: usize, at: usize, kind: Kind, data: Buf<u8>) with Alloc {
+        if KEPT_SIZE < data.len() { return };
+        let i = slot(pack, at);
+        while self.kept.len() <= i {
+            self.kept.push(Kept { pack: 0, at: 0, kind: Blob, data: Buf::new() })
+        };
+        if let Some(k) = self.kept.get_mut(i) { *k = Kept { pack, at, kind, data } }
+    }
+}
+
+fn slot(pack: usize, at: usize) -> usize {
+    (at ^ at >> 8 ^ at >> 16 ^ pack) % KEPT
+}
+
+/// A packfile and its index, open.
+pub struct Pack {
+    // Which one it is of those one `Unpacker` reads.
+    number: usize,
+    path: Buf<u8>,
+    index: Bytes,
+    data: Bytes,
+    count: usize,
+}
+
+// The index: a head of 8 bytes, for each first byte how many names start with it or a lower one,
+// then a table each of names, checksums and places, and one of the places past 31 bits.
+const FANOUT: usize = 8;
+const FANOUT_LAST: usize = FANOUT + 255 * 4;
+const NAMES: usize = FANOUT + 256 * 4;
+
+fn word(b: &[u8], i: usize) -> Option<usize> {
+    if b.len() < 4 || b.len() - 4 < i { return None };
+    Some(load_be::<u32>(b, i).wrap::<usize>())
+}
+
+impl Pack {
+    /// Opens the pack whose index is `path` beneath `dir`, `pack-….idx`. Those read with one
+    /// `Unpacker` have each a `number` of its own.
+    pub fn open(dir: &Dir, path: &[u8], number: usize) -> Result<Pack, Error> with Files {
+        let index = Bytes::of(dir, path)?;
+        let damaged = |why: Str| Damaged(Buf::from_slice(path), why);
+        let count = {
+            let b = index.all();
+            if !b.starts_with(b"\xfftOc\0\0\0\x02") {
+                return Err(damaged("not a pack index of version 2"))
+            };
+            let n = word(b, FANOUT_LAST) ?? return Err(damaged("cut short"));
+            if b.len() < NAMES +| n *| 28 +| 40 { return Err(damaged("cut short")) };
+            n
+        };
+        let data_path = Buf::from_slice(path.strip_suffix(b"idx") ?? path);
+        data_path.extend_from_slice(b"pack");
+        let data = Bytes::of(dir, &data_path)?;
+        if !data.all().starts_with(b"PACK\0\0\0\x02") {
+            return Err(Damaged(data_path, "not a pack of version 2"))
+        };
+        Ok(Pack { number, path: data_path, index, data, count })
+    }
+
+    /// The pack's own name, `pack-…`.
+    pub fn name(&self) -> &[u8] {
+        self.path.strip_suffix(b".pack") ?? &self.path
+    }
+
+    // The `i`th object's name, in their order.
+    fn id(&self, i: usize) -> Option<Id> {
+        let from = NAMES +% i *% 20;
+        Id::from_bytes(self.index.all().get_range(from, from +% 20)?)
+    }
+
+    // How many names are below `id`.
+    fn rank(&self, id: Id) -> usize {
+        let b = self.index.all();
+        let first = id.first();
+        let low = if first == 0 { 0 } else { word(b, FANOUT +% (first - 1) *% 4) ?? 0 };
+        let high = word(b, FANOUT +% first *% 4) ?? 0;
+        while low < high {
+            let mid = low +% (high -% low) / 2;
+            if let Some(x) = self.id(mid) && x < id { low = mid +% 1 } else { high = mid }
+        };
+        low
+    }
+
+    /// Where in the pack the object `id` is.
+    pub fn find(&self, id: Id) -> Option<usize> {
+        let i = self.rank(id);
+        if self.count <= i || self.id(i) != Some(id) { return None };
+        let b = self.index.all();
+        let places = NAMES +% self.count *% 24;
+        let place = word(b, places +% i *% 4)?;
+        if place < 0x8000_0000 { return Some(place) };
+        let far = places +% self.count *% 4 +% (place & 0x7fff_ffff) *% 8;
+        usize::try_from(Cursor::new(b.get_range(far, far +% 8)?).get_u64_be()?)
+    }
+
+    /// How many digits of `id` some other name here starts with: those beside it in order have most.
+    pub fn alike(&self, id: Id) -> usize {
+        let i = self.rank(id);
+        let next = if self.id(i) == Some(id) { i +% 1 } else { i };
+        let digits = |i: usize| match self.id(i) {
+            Some(other) if i < self.count => id.alike(other),
+            _ => 0,
+        };
+        max(digits(next), if i == 0 { 0 } else { digits(i - 1) })
+    }
+
+    /// Adds to `found` the names from `low` to `high`.
+    pub fn names(&self, low: Id, high: Id, found: &mut Buf<Id>) with Alloc {
+        let i = self.rank(low);
+        while let Some(id) = self.id(i) && i < self.count && id <= high {
+            found.push(id);
+            i += 1
+        }
+    }
+
+    /// The object at the place `at`, or what is wrong with it.
+    pub fn read(&self, at: usize, u: &mut Unpacker) -> Result<Object, Str> with Alloc {
+        // Each delta on the way to an object kept whole, from the last: its place, where its bytes
+        // are, and how many it holds.
+        let deltas: Buf<(usize, usize, usize)> = Buf::new();
+        let at = at;
+        let (kind, data) = loop {
+            if let Some(base) = u.take(self.number, at) { break base };
+            let e = Entry::read(self.data.all(), at) ?? return Err("cut short in its pack");
+            let base = match e.what {
+                Whole(kind) => break (kind, u.unpack(self.from(e.data), e.size)?),
+                From(back) => {
+                    if back == 0 || at < back { return Err("a delta of nothing") };
+                    at - back
+                },
+                Named(id) => self.find(id) ?? return Err("a delta of an object not in its pack"),
+            };
+            deltas.push((at, e.data, e.size));
+            if self.count < deltas.len() { return Err("a delta of itself") };
+            at = base
+        };
+        while let Some((place, from, size)) = deltas.pop() {
+            let delta = u.unpack(self.from(from), size)?;
+            let made: Buf<u8> = Buf::new();
+            apply(&data, &delta, &mut made, usize::MAX)?;
+            u.keep(self.number, at, kind, replace(&mut data, made));
+            at = place
+        };
+        Ok(Object { kind, data })
+    }
+
+    fn from(&self, at: usize) -> &[u8] {
+        let b = self.data.all();
+        b.get_range(at, b.len()) ?? &[]
+    }
+}
+
+// What an entry of a pack holds.
+enum What: copy {
+    Whole(Kind),
+    // A delta of the object this many bytes before.
+    From(usize),
+    // A delta of the object of this name.
+    Named(Id),
+}
+
+// The head of an entry: `size` bytes, or a delta of `size` bytes, are compressed from `data` on.
+struct Entry: copy {
+    what: What,
+    size: usize,
+    data: usize,
+}
+
+impl Entry {
+    fn read(b: &[u8], at: usize) -> Option<Entry> {
+        let c = Cursor::new(b.get_range(at, b.len())?);
+        let x = c.get_u8()?;
+        let kind = x >> 4 & 7;
+        let size = u64::from(x & 15);
+        let shift: u32 = 4;
+        while x & 0x80 != 0 {
+            x = c.get_u8()?;
+            if 60 < shift { return None };
+            size |= u64::from(x & 0x7f) << shift;
+            shift += 7
+        };
+        let what = match kind {
+            1 => Whole(Commit),
+            2 => Whole(Tree),
+            3 => Whole(Blob),
+            4 => Whole(Tag),
+            6 => From(far(&mut c)?),
+            7 => Named(Id::from_bytes(c.take(20)?)?),
+            _ => return None,
+        };
+        Some(Entry { what, size: usize::try_from(size)?, data: at +% c.position() })
+    }
+}

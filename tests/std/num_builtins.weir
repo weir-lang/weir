@@ -1,0 +1,236 @@
+// The integers' built-in methods against their definitions, worked out bit by bit or in a wider type:
+// counts, turns and reversals of bytes, `mul_high`, `carryless_mul`, and the `checked_` and
+// `saturating_` arithmetic at the ends of each width. Then what counts digits and bits on them:
+// `ilog10` on both sides of every power of ten, `next_power_of_two` on both sides of every power of
+// two. An answer is an exclusive or, a sum or a carry of the wrong width, a sign lost, or a rotation
+// by a negative amount away from right.
+use std::rand::{splitmix64};
+use std::test::{assert, assert_eq};
+
+// The bits of `x`, the lowest `n`, as the definitions count them.
+struct Counts {
+    ones: u64,
+    above: u64,
+    below: u64,
+}
+
+fn counts(x: u64, n: u64) -> Counts with Panic {
+    let c = Counts { ones: 0, above: n, below: n };
+    for i in 0..n {
+        if x >> i & 1 == 1 {
+            c.ones += 1;
+            c.above = n - 1 - i;
+            if c.below == n { c.below = i }
+        }
+    };
+    c
+}
+
+fn turned(x: u64, by: u64, n: u64) -> u64 with Panic {
+    let r = 0u64;
+    for i in 0..n { r |= (x >> i & 1) << (i + by) % n };
+    r
+}
+
+// The 128-bit product of `a` and `b` in halves, added up or, `carryless`, exclusive-ored.
+fn product(a: u64, b: u64, carryless: Bool) -> (u64, u64) with Panic {
+    let (hi, lo) = (0u64, 0u64);
+    for i in 0..64u64 {
+        if b >> i & 1 == 0 { continue };
+        let (h, l) = (a.unbounded_shr(64 - i), a << i);
+        if carryless {
+            hi ^= h;
+            lo ^= l
+        } else {
+            let (sum, over) = lo.overflowing_add(l);
+            lo = sum;
+            hi = hi +% h +% if over { 1 } else { 0 }
+        }
+    };
+    (hi, lo)
+}
+
+const EDGES: [u64; 14] = [
+    0,
+    1,
+    2,
+    0x7f,
+    0x80,
+    0xff,
+    0x7fff,
+    0x8000,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff,
+    0x7fff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000,
+    0xffff_ffff_ffff_ffff,
+];
+
+// An edge, or bits at random.
+fn drawn(s: &mut u64) -> u64 with Panic {
+    let r = splitmix64(s);
+    if r & 3 == 0 { EDGES[(r >> 8).wrap::<usize>() % 14] } else { splitmix64(s) >> (r >> 8 & 63) }
+}
+
+fn main() with Free, Panic {
+    let p = 1u64;
+    for n in 0..20u64 {
+        assert_eq(p.checked_ilog10(), Some(n));
+        assert_eq((p +| p *| 8).ilog10(), n);
+        if n > 0 { assert_eq((p - 1).ilog10(), n - 1) };
+        if let Some(q) = i32::try_from(p) { assert_eq(u64::try_from(q.ilog10()), Some(n)) };
+        p *|= 10
+    };
+    assert_eq(
+        (u64::MAX.ilog10(), u32::MAX.ilog10(), u16::MAX.ilog10(), i8::MAX.ilog10()),
+        (19, 9, 4, 2),
+    );
+    for k in 1..64u64 {
+        let p = 1u64 << k;
+        assert_eq(p.checked_next_power_of_two(), Some(p));
+        assert_eq((p - 1).checked_next_power_of_two(), Some(if k == 1 { 1 } else { p }));
+        assert_eq((p + 1).checked_next_power_of_two(), p.checked_mul(2));
+        assert_eq(p.wrap::<usize>().next_power_of_two(), p.wrap::<usize>())
+    };
+    assert_eq((0u8.next_power_of_two(), 129u8.checked_next_power_of_two()), (1, None));
+    assert_eq((32769u16.checked_next_power_of_two(), 32767u16.next_power_of_two()), (None, 32768));
+    assert_eq((u32::MAX.checked_next_power_of_two(), 5u32.next_power_of_two()), (None, 8));
+    assert(usize::MAX.checked_next_power_of_two().is_none(), "2^64 fits")
+}
+
+#[test]
+fn bits_of_64() with Free, Panic {
+    let s = 1u64;
+    for _ in 0..60 {
+        let x = drawn(&mut s);
+        let by = splitmix64(&mut s);
+        let c = counts(x, 64);
+        assert_eq(
+            (x.count_ones(), x.leading_zeros(), x.trailing_zeros()),
+            (c.ones, c.above, c.below),
+        );
+        assert_eq(x.wrap::<i64>().leading_zeros(), c.above.wrap::<i64>());
+        assert_eq(x.wrap::<usize>().trailing_zeros(), c.below.wrap::<usize>());
+        assert_eq(x.wrap::<isize>().count_ones(), c.ones.wrap::<isize>());
+        assert_eq(x.rotate_left(by), turned(x, by % 64, 64));
+        assert_eq(x.rotate_right(by), turned(x, 64 - by % 64, 64));
+        assert_eq(x.wrap::<i64>().rotate_left(by.wrap::<i64>()).wrap::<u64>(), x.rotate_left(by));
+        assert_eq(load_le::<u64>(&x.to_be_bytes(), 0), x.swap_bytes())
+    }
+}
+
+#[test]
+fn bits_of_the_narrow() with Free, Panic {
+    let s = 2u64;
+    for _ in 0..60 {
+        let x = drawn(&mut s);
+        let by = splitmix64(&mut s);
+        let c = counts(x, 32);
+        let y = x.wrap::<u32>();
+        assert_eq(
+            (u64::from(y.count_ones()), u64::from(y.leading_zeros()), u64::from(
+                y.trailing_zeros(),
+            )),
+            (c.ones, c.above, c.below),
+        );
+        assert_eq(u64::from(y.rotate_left(by.wrap::<u32>())), turned(x, by % 32, 32));
+        let c = counts(x, 16);
+        let y = x.wrap::<i16>();
+        assert_eq(
+            (y.count_ones(), y.leading_zeros()),
+            (c.ones.wrap::<i16>(), c.above.wrap::<i16>()),
+        );
+        assert_eq(
+            u64::from(y.rotate_right(by.wrap::<i16>()).wrap::<u16>()),
+            turned(x, 16 - by % 16, 16),
+        );
+        assert_eq(y.swap_bytes(), y.rotate_left(8));
+        let c = counts(x, 8);
+        let y = x.wrap::<i8>();
+        assert_eq(
+            (y.trailing_zeros(), y.leading_zeros()),
+            (c.below.wrap::<i8>(), c.above.wrap::<i8>()),
+        );
+        assert_eq(u64::from(y.rotate_left(by.wrap::<i8>()).wrap::<u8>()), turned(x, by % 8, 8));
+        assert_eq(y.swap_bytes(), y)
+    }
+}
+
+#[test]
+fn high_halves() with Free, Panic {
+    let s = 3u64;
+    for _ in 0..40 {
+        let (a, b) = (drawn(&mut s), drawn(&mut s));
+        let (hi, lo) = product(a, b, false);
+        assert_eq((a.mul_high(b), a *% b), (hi, lo));
+        // Of the signed product, `b` is off once for a negative `a`, and `a` for a negative `b`.
+        let off = (if a >> 63 == 1 { b } else { 0 }) +% (if b >> 63 == 1 { a } else { 0 });
+        assert_eq(a.wrap::<i64>().mul_high(b.wrap::<i64>()).wrap::<u64>(), hi -% off);
+        assert_eq(a.carryless_mul(b), product(a, b, true).1);
+        assert_eq(a.wrap::<usize>().mul_high(b.wrap::<usize>()), hi.wrap::<usize>());
+        let (x, y) = (a.wrap::<u32>(), b.wrap::<u32>());
+        assert_eq(u64::from(x.mul_high(y)), u64::from(x) * u64::from(y) >> 32);
+        assert_eq(
+            u64::from(x.carryless_mul(y)),
+            product(u64::from(x), u64::from(y), true).1 & 0xffff_ffff,
+        );
+        let (x, y) = (a.wrap::<i8>(), b.wrap::<i8>());
+        assert_eq(Int::from(x.mul_high(y)), Int::from(x) * Int::from(y) >> 8);
+        let (x, y) = (a.wrap::<i16>(), b.wrap::<i16>());
+        assert_eq(Int::from(x.mul_high(y)), Int::from(x) * Int::from(y) >> 16)
+    }
+}
+
+#[test]
+fn arithmetic_of_a_byte() with Free, Panic {
+    let ends = [-128, -127, -2, -1, 0, 1, 2, 64, 126, 127];
+    for &a in &ends {
+        for &b in &ends {
+            let (x, y) = (a.wrap::<i8>(), b.wrap::<i8>());
+            assert_eq(x.checked_add(y), i8::try_from(a + b));
+            assert_eq(x.checked_sub(y), i8::try_from(a - b));
+            assert_eq(x.checked_mul(y), i8::try_from(a * b));
+            let over = b == 0 || a == -128 && b == -1;
+            assert_eq(x.checked_div(y), if over { None } else { i8::try_from(a / b) });
+            assert_eq(x.checked_rem(y), if over { None } else { i8::try_from(a % b) });
+            assert_eq(Int::from(x.saturating_add(y)), (a + b).clamp(-128, 127));
+            assert_eq(Int::from(x.saturating_sub(y)), (a - b).clamp(-128, 127));
+            assert_eq(Int::from(x.saturating_mul(y)), (a * b).clamp(-128, 127));
+            // The same ends of `u8`.
+            let (a, b) = (a + 128, b + 128);
+            let (x, y) = (a.wrap::<u8>(), b.wrap::<u8>());
+            assert_eq(x.checked_sub(y), u8::try_from(a - b));
+            assert_eq(x.checked_mul(y), u8::try_from(a * b));
+            assert_eq(Int::from(x.saturating_add(y)), (a + b).min(255));
+            assert_eq(Int::from(x.saturating_sub(y)), (a - b).max(0))
+        }
+    }
+}
+
+#[test]
+fn arithmetic_of_64() with Free, Panic {
+    let s = 4u64;
+    for _ in 0..50 {
+        let (a, b) = (drawn(&mut s), drawn(&mut s));
+        let (hi, lo) = product(a, b, false);
+        assert_eq(a.checked_mul(b), if hi == 0 { Some(lo) } else { None });
+        assert_eq(a.saturating_mul(b), if hi == 0 { lo } else { u64::MAX });
+        assert_eq(a.checked_add(b), if a <= u64::MAX - b { Some(a +% b) } else { None });
+        assert_eq(a.saturating_sub(b), if b < a { a -% b } else { 0 });
+        // Signed: the high half is the sign of the low one, or the product does not fit.
+        let (x, y) = (a.wrap::<Int>(), b.wrap::<Int>());
+        let low = x *% y;
+        let fits = a.wrap::<i64>().mul_high(b.wrap::<i64>()) == i64::from(low >> 63);
+        let end = if (x < 0) == (y < 0) { Int::MAX } else { Int::MIN };
+        assert_eq(x.checked_mul(y), if fits { Some(low) } else { None });
+        assert_eq(x.saturating_mul(y), if fits { low } else { end });
+        let sum = x +% y;
+        let fits = (x < 0) != (y < 0) || (sum < 0) == (x < 0);
+        assert_eq(x.checked_add(y), if fits { Some(sum) } else { None });
+        assert_eq(x.saturating_add(y), if fits { sum } else if x < 0 { Int::MIN } else { Int::MAX })
+    }
+}
+
+//> outcome: value ()
+//> trace:

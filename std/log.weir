@@ -1,9 +1,47 @@
-//! Logging as an effect. Code that logs has [`Log`] in its row and calls [`info`], [`warn`] or
+//! Logging: the code says `info(f"…")`, and its caller's handler says where the record goes. Code
+//! that logs has [`Log`] in its row and calls [`info`], [`warn`] or
 //! [`log`] with a `Display` value, `info(f"listening on {addr}")`; the caller chooses the
 //! handler: [`ToStderr`] writes a line a record to standard error, [`Capture`] appends the lines
 //! to a buffer a test reads, [`Discard`] drops everything, and [`Filter`] passes on, to the `Log`
-//! around it, the records of some levels and targets. A handler of your own (one that stamps the
-//! time through `Clock`, writes JSON lines or a file) implements the two operations.
+//! around it, the records of some levels and targets. A handler of your own (one that writes JSON
+//! lines or a file) implements the two operations; this one stamps the time:
+//!
+//! ```weir
+//! use std::log::{Info, Log, debug, info, warn};
+//! use std::sim::{SimClock};
+//! use std::string::{println};
+//! use std::time::{Clock, Duration, sleep};
+//!
+//! // Writes a record with the time since the clock's start, its level and its message.
+//! handler Timed: shared for Log with Clock, Stdout {
+//!     fn enabled(level, _target) {
+//!         level <= Info
+//!     }
+//!     fn record(level, _target, message, fields) {
+//!         let ms = Duration::from_nanos(Clock.now()).as_millis();
+//!         println(f"{ms:>5} {level} {message}");
+//!         for f in fields { println(f"      {f}") }
+//!     }
+//! }
+//!
+//! fn work() with Clock local, Log {
+//!     info("begun");
+//!     sleep(Duration::from_millis(1500));
+//!     debug("not kept, so not formatted");
+//!     warn(f"{3} left")
+//! }
+//!
+//! fn main() with Stdout {
+//!     with SimClock(0);
+//!     with Timed;
+//!     work()
+//! }
+//!
+//! //>     0 INFO begun
+//! //>  1500 WARN 3 left
+//! //> outcome: value ()
+//! //> trace:
+//! ```
 //!
 //! Why an effect and not a global logger: one logger set once per process lets a library log
 //! behind its program's back, and a test can neither capture its records nor keep them apart
@@ -41,6 +79,7 @@
 //! The fields are a slice, not a closure that the handler calls: a handler may not hand a callback
 //! of its own caller on to the `Log` around it (`R-NoReentry`), which is all that [`Filter`] does.
 use buf::{Buf};
+use bytes::{is_printable};
 use cmp::{DeriveEq, DeriveOrd, Eq, Ord};
 use debug::{DeriveDebug};
 use string::{Display, Fmt, fit, put_char, put_str, put_utf8_lossy, render};
@@ -262,7 +301,13 @@ impl Display for Value {
             Unsigned(n) => n.fmt(),
             Float(x) => x.fmt(),
             Flag(b) => b.fmt(),
-            Text(b) => if is_word(b) { put_utf8_lossy(b) } else { put_quoted(b) },
+            Text(b) => if is_word(b) {
+                put_utf8_lossy(b)
+            } else {
+                put_str("\"");
+                put_escaped(b, true);
+                put_str("\"")
+            },
         }
     }
 }
@@ -274,16 +319,17 @@ impl Display for Field {
     }
 }
 
-// Writes `b` in quotes. A control character past ASCII is `0xC2` and a byte below `0xA0`. Not
-// `std::debug`'s text of a string: every program that logs would load that module for it.
-fn put_quoted(b: &[u8]) with Fmt {
-    put_str("\"");
+// Writes `b`, its control characters escaped, and between quotes a quote and a backslash too. A
+// control character past ASCII is `0xC2` and a byte below `0xA0`. Not `std::debug`'s text of a
+// string: every program that logs would load that module for it.
+fn put_escaped(b: &[u8], quoted: Bool) with Fmt {
     let run = 0usize;
     for i in 0..b.len() {
         let x = b[i];
         let leads = x == 0xc2 && i + 1 < b.len() && b[i + 1] < 0xa0;
         let ends = 0x80 <= x < 0xa0 && 0 < i && b[i - 1] == 0xc2;
-        let plain = 0x20 <= x && !(x is b'"' | b'\\' | 0x7f) && !leads && !ends;
+        let marks = quoted && x is b'"' | b'\\';
+        let plain = 0x20 <= x && x != 0x7f && !marks && !leads && !ends;
         if plain { continue };
         if run < i { put_utf8_lossy(&b[run..i]) };
         run = i +% 1;
@@ -300,8 +346,19 @@ fn put_quoted(b: &[u8]) with Fmt {
             },
         }
     };
-    if run < b.len() { put_utf8_lossy(&b[run..]) };
-    put_str("\"")
+    if run < b.len() { put_utf8_lossy(&b[run..]) }
+}
+
+// Whether `b` may hold a control character: it does, or one past ASCII may begin. The bits are
+// gathered with no branch, which the native compiler does 16 bytes at a time.
+fn may_control(b: &[u8]) -> Bool {
+    let any = 0u8;
+    for &x in b {
+        any |= if x < 0x20 { 1 } else { 0 };
+        any |= if x == 0x7f { 1 } else { 0 };
+        any |= if x == 0xc2 { 1 } else { 0 }
+    };
+    any != 0
 }
 
 // Writes the hexadecimal digit of `d`, less than 16.
@@ -368,7 +425,7 @@ pub fn info<T: Display>(x: &T) with Log {
     log(Info, "", x)
 }
 
-/// Logs `x` and `fields` at `Info` with the target `""`, as [`log_with`].
+/// Logs `x` and `fields` at `Info` with the target `""`, as [`log_with`]. Go's `slog.Info`.
 pub fn info_with<T: Display>(x: &T, fields: &[Field]) with Log {
     log_with(Info, "", x, fields)
 }
@@ -393,29 +450,106 @@ pub fn trace_with<T: Display>(x: &T, fields: &[Field]) with Log {
     log_with(Trace, "", x, fields)
 }
 
-// Writes the line of a record: `LEVEL target: message name=value`, or `LEVEL message` for the target
-// `""` and no field, then a newline.
-fn put_line(level: Level, target: Str, message: &[u8], fields: &[Field]) with Fmt {
-    put_str(level.as_str());
-    put_str(" ");
-    if target.len() != 0 {
-        put_str(target);
-        put_str(": ")
-    };
-    put_utf8_lossy(message);
-    for f in fields {
-        put_str(" ");
-        f.fmt()
-    };
-    put_str("\n")
+// The most bytes of a line, its newline among them: one write.
+const LINE: usize = 1280;
+
+const MARK: Str = "…";
+
+// The line of a record, `LEVEL target: message name=value`, or `LEVEL message` for the target `""`
+// and no field, then a newline. The message and the texts are of what the program was given: none
+// may begin a line of its own, nor by its length make the line two writes, between which another
+// task's may come. What would pass `end` is cut at a character's end, `…` after it, and nothing
+// more is taken until `end` moves.
+struct Line {
+    w: [u8; 1280],
+    n: usize,
+    end: usize,
+    full: Bool,
 }
 
-/// Writes each record at `max` or more severe to standard error as one line, `INFO net:
-/// listening port=80` (`INFO listening` for the target `""` and no field), a text field in quotes
-/// where it is not one word. The line is one write when it is at most 1280 bytes, as every line of
-/// [`log`] with a target of up to 240 bytes is: tasks that share the handler, also under one that
-/// moves them between threads (`std::net::Evented`), never mix two such lines. A longer one takes
-/// several writes.
+impl Line {
+    fn new() -> Line {
+        Line { w: [0u8; 1280], n: 0, end: LINE - 1, full: false }
+    }
+
+    fn write(&mut self, level: Level, target: Str, message: &[u8], fields: &[Field]) {
+        self.add(level.as_str().as_bytes());
+        self.add(b" ");
+        if target.len() != 0 {
+            self.add(target.as_bytes());
+            self.add(b": ")
+        };
+        // Its own bound, so that it leaves the fields room.
+        let n = self.n;
+        if n < LINE - 1 - ROOM { self.end = n + ROOM };
+        if is_printable(message) {
+            self.add(message)
+        } else {
+            with Bounded(&mut *self);
+            if may_control(message) { put_escaped(message, false) } else { put_utf8_lossy(message) }
+        };
+        self.end = LINE - 1;
+        self.full = false;
+        if fields.len() != 0 {
+            with Bounded(&mut *self);
+            for f in fields {
+                put_str(" ");
+                f.fmt()
+            }
+        };
+        self.n = copy_at(&mut self.w[..], self.n, b"\n")
+    }
+
+    fn bytes(&self) -> &[u8] {
+        let n = self.n;
+        if n <= 1280 { &self.w[..n] } else { &self.w[..] }
+    }
+
+    fn add(&mut self, b: &[u8]) {
+        let (n, end) = (self.n, self.end);
+        if n <= end && b.len() <= end - n && !self.full {
+            self.n = copy_at(&mut self.w[..], n, b)
+        } else {
+            self.cut(b)
+        }
+    }
+
+    #[inline(never)]
+    fn cut(&mut self, b: &[u8]) {
+        if self.full { return };
+        self.full = true;
+        let n = self.n;
+        let w = &mut self.w[..];
+        let k = self.end -| MARK.len();
+        // The character the cut falls in goes whole.
+        let i = k -| n;
+        if 0 < i < b.len() {
+            let _ = copy_at(w, n, &b[..i]);
+            while 0 < i < b.len() && b[i] & 192 == 128 { i -= 1 };
+            k = n +% i
+        } else {
+            while 0 < k < n && k < w.len() && w[k] & 192 == 128 { k -= 1 }
+        };
+        self.n = copy_at(w, k, MARK.as_bytes())
+    }
+}
+
+handler Bounded(line: &mut Line) for Fmt {
+    tail fn put(s) {
+        self.line.add(s.bytes())
+    }
+}
+
+/// Writes each record at `max` or more severe to standard error as one line and one write, `INFO
+/// net: listening port=80` (`INFO listening` for the target `""` and no field), a text field in
+/// quotes where it is not one word. A control character of the message is escaped as a field's is
+/// (`\n`, `\x1B`), so that what a peer sent can neither forge a line nor drive a terminal. Tasks
+/// that share the handler, also under one that moves them between threads
+/// (`std::net::Evented`), never mix two lines.
+///
+/// A line has at most 1280 bytes, and the message, as escaped, at most 1024 of them: what is longer
+/// is cut and ends with `…`, the fields that no longer fit left out. So the fields to rely on come
+/// first, before a text that a peer may make long; a handler of your own keeps longer records.
 pub handler ToStderr(max: Level): shared for Log with Stderr {
     fn enabled(level, _target) {
         let max = self.max;
@@ -424,27 +558,9 @@ pub handler ToStderr(max: Level): shared for Log with Stderr {
     fn record(level, target, message, fields) {
         let max = self.max;
         if max < level { return };
-        let w = [0u8; 1280];
-        let n = 0usize;
-        with Gathered(&mut w, &mut n) { put_line(level, target, message, fields) };
-        let len = n;
-        if len <= w.len() { Stderr.write_bytes(&w[..len]) }
-    }
-}
-
-// Gathers text in `w`, whose first `n` bytes are taken, and writes those out where more does not
-// fit.
-handler Gathered(mut w: &mut [u8], mut n: &mut usize) for Fmt with Stderr {
-    tail fn put(s) {
-        let b = s.bytes();
-        let n = *self.n;
-        let w = &mut *self.w;
-        if n <= w.len() && w.len() -% n < b.len() {
-            Stderr.write_bytes(&w[..n]);
-            n = 0
-        };
-        if w.len() < b.len() { Stderr.write_bytes(b) } else { n = copy_at(w, n, b) };
-        *self.n = n
+        let line = Line::new();
+        line.write(level, target, message, fields);
+        Stderr.write_bytes(line.bytes())
     }
 }
 
@@ -471,14 +587,9 @@ pub handler Capture<r>(out: &mut Buf<u8> in r, max: Level) for Log with Alloc in
     }
     fn record(level, target, message, fields) {
         if self.max < level { return };
-        with Appended(self.out) { put_line(level, target, message, fields) }
-    }
-}
-
-// Appends text to `out`, in its region.
-handler Appended<r>(out: &mut Buf<u8> in r) for Fmt with Alloc in r {
-    tail fn put(s) {
-        self.out.extend_from_slice(s.bytes())
+        let line = Line::new();
+        line.write(level, target, message, fields);
+        self.out.extend_from_slice(line.bytes())
     }
 }
 

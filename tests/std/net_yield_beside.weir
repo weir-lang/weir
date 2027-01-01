@@ -3,7 +3,8 @@
 // so does each thread of `Blocking` that no socket holds, so only a turn of the device between
 // tasks, and under the interpreter one of the threads beside, lets the round trip go on
 // (docs/core.md §4 *Device turn*).
-use std::net::{Addr, Blocking, Evented, Listener, Net, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Blocking, Evented, Listener, Net, Socket};
 use std::task::{Scope};
 
 // Tasks that yield until a round trip over a socket, by two tasks beside them, is over.
@@ -13,7 +14,7 @@ fn round_trip(yielders: usize) with Net {
     with Scope(open()) {
         for _i in 0..yielders { fork(|| { while !done.load(SeqCst) { yield_now() } }) };
         // The system picks the port, so no other program's client knows it.
-        let Ok(l) = Listener::bind(Addr::loopback(0), 4) else {
+        let Ok(l) = Listener::bind(SocketAddr::loopback(0), 4) else {
             event("no listener");
             done.store(true, SeqCst);
             return
@@ -24,17 +25,20 @@ fn round_trip(yielders: usize) with Net {
             return
         };
         fork(move(l) || {
-            if let Ok(s) = l.accept() {
+            if let Ok(s) = l.accept(None) {
                 let b = [0u8; 4];
-                if s.recv_exact(&mut b).is_ok() {
-                    let _ = s.send_all(&b);
+                if s.recv_exact(&mut b, None).is_ok() {
+                    let _ = s.send_all(&b, None);
                 }
             }
         });
         fork(|| {
-            if let Ok(s) = Socket::connect(at) {
+            if let Ok(s) = Socket::connect(at, None) {
                 let b = [0u8; 4];
-                if s.send_all(b"ping").is_ok() && s.recv_exact(&mut b).is_ok() && b[3] == b'g' {
+                if s.send_all(b"ping", None).is_ok()
+                    && s.recv_exact(&mut b, None).is_ok()
+                    && b[3] == b'g'
+                {
                     ok.store(true, SeqCst)
                 }
             };
@@ -46,7 +50,7 @@ fn round_trip(yielders: usize) with Net {
 
 fn main() with Alloc, Reactor, Sys, Threads {
     with Evented(slots(), 2, atomic(false)) { round_trip(2) };
-    with Blocking(slots(), atomic(false)) { round_trip(256) }
+    with Blocking(slots(), 256, atomic(false)) { round_trip(256) }
 }
 
 //> outcome: value ()

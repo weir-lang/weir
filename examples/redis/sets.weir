@@ -1,0 +1,218 @@
+//! The commands of a set.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use args::{count, int};
+use db::{Db, Members, Refusal, Say, NEVER};
+use key::{Key};
+use keys::{Scan};
+use resp::{Reply, Request};
+
+pub fn sadd(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let s = db.members_or_new(r.arg(1));
+    let n = 0;
+    for i in 2..r.len() {
+        // No copy is made of a member that is there.
+        if !s.contains_view(r.arg(i)) && s.insert(Key::new(r.arg(i))) { n += 1 }
+    };
+    if 0 < n { db.touch(r.arg(1)) };
+    out.int(n)
+}
+
+pub fn srem(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    if db.members(r.arg(1)).is_none() { return out.count(0) };
+    let s = db.members_or_new(r.arg(1));
+    let n = 0;
+    for i in 2..r.len() { if s.remove_view(r.arg(i)) { n += 1 } };
+    if 0 < n { db.shrunk(r.arg(1)) };
+    out.int(n)
+}
+
+fn holds(db: &Db, key: &[u8], member: &[u8]) -> Bool with Throw<Refusal> {
+    db.members(key).is_some_and(|s| s.contains_view(member))
+}
+
+pub fn sismember(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    out.flag(holds(db, r.arg(1), r.arg(2)))
+}
+
+pub fn smismember(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    db.members(r.arg(1));
+    out.array(r.len() - 2);
+    for i in 2..r.len() { out.flag(holds(db, r.arg(1), r.arg(i))) }
+}
+
+pub fn scard(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    out.count(db.members(r.arg(1)).map_or(0, |s| s.len()))
+}
+
+pub fn smove(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    let (from, to, member) = (r.arg(1), r.arg(2), r.arg(3));
+    db.members(to);
+    if !holds(db, from, member) { return out.flag(false) };
+    if from == to { return out.flag(true) };
+    db.members_or_new(from).remove_view(member);
+    db.shrunk(from);
+    db.members_or_new(to).insert(Key::new(member));
+    db.touch(to);
+    out.flag(true)
+}
+
+// The most members asked for with repeats: such a reply is as long as the client says, however
+// small the set.
+const MOST_REPEATED: Int = 1 << 20;
+
+/// `SRANDMEMBER key [count]`: below 0, that many with repeats.
+pub fn srandmember(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let len = db.members(r.arg(1)).map_or(0, |s| s.len());
+    let some = 2 < r.len();
+    let n = if some { int(r, 2) } else { -1 };
+    if n < -MOST_REPEATED { throw(Say("ERR value is out of range")) };
+    let at: Buf<usize> = Buf::new();
+    if n < 0 {
+        for _ in 0..n.unsigned_abs() { at.push(db.random.range(0, len) ?? break) }
+    } else {
+        at = pick(db, len, usize::try_from(n) ?? 0)
+    };
+    if some { out.array(at.len()) } else if at.is_empty() { out.nil() };
+    let Some(s) = db.members(r.arg(1)) else { return };
+    for &i in &at { if let Some(k) = s.key_at(i) { out.bulk(k.bytes()) } }
+}
+
+// `n` different places of `len`, any as likely as another, or all of them.
+fn pick(db: &mut Db, len: usize, n: usize) -> Buf<usize> with Alloc, Panic {
+    if len <= n { return (0..len).iter().collect() };
+    // Floyd's: each step adds one place of the first `j + 1`, `j` itself where the draw is taken.
+    let taken: HashSet<usize> = HashSet::with_capacity(n);
+    for j in (len - n)..len {
+        let at = db.random.range_inclusive(0, j) ?? j;
+        if !taken.insert(at) {
+            taken.insert(j);
+        }
+    };
+    taken.iter().copied().collect()
+}
+
+// The members named in one command of the log: a client library's reader may not take a very long
+// one.
+const TOGETHER: usize = 64;
+
+/// `SPOP key [count]`.
+pub fn spop(db: &mut Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let key = r.arg(1);
+    let some = 2 < r.len();
+    let n = if some { count(r, 2) } else { 1 };
+    let len = match db.members(key) {
+        Some(s) => s.len(),
+        None => return if some { out.array(0) } else { out.nil() },
+    };
+    let at = pick(db, len, n);
+    // From the last: what fills a hole comes from past the places still to be taken.
+    at.sort();
+    let gone: Buf<Key> = Buf::new();
+    let s = db.members_or_new(key);
+    for &i in at.iter().rev() {
+        let Some(k) = s.key_at(i) else { continue };
+        let k = Key::new(k.bytes());
+        s.remove(&k);
+        gone.push(k)
+    };
+    if some { out.array(gone.len()) };
+    for k in &gone { out.bulk(k.bytes()) };
+    if gone.is_empty() { return };
+    db.shrunk(key);
+    // Those that went, since the choice would be another the next time.
+    for part in gone.chunks(TOGETHER) {
+        let args: Buf<&[u8]> = Buf::new();
+        args.push(b"SREM");
+        args.push(key);
+        for k in part { args.push(k.bytes()) };
+        db.record(&args)
+    }
+}
+
+/// What is made of several sets.
+pub enum Mix: copy {
+    Inter,
+    Union,
+    Diff,
+}
+
+// The members that `mix` makes of the sets at arguments `from..to`.
+fn mixed(db: &Db, r: Request, from: usize, to: usize, mix: Mix) -> Buf<&{db} [u8]> with
+    Alloc,
+    Throw<Refusal>,
+{
+    let sets: Buf<&HashSet<Key>> = Buf::new();
+    let lacking = false;
+    for i in from..to {
+        match db.members(r.arg(i)) {
+            Some(s) => sets.push(s),
+            // Nothing is taken from nothing, and nothing is in it.
+            None if mix is Diff && i == from => lacking = true,
+            None => lacking |= mix is Inter,
+        }
+    };
+    let found: Buf<&[u8]> = Buf::new();
+    if lacking { return found };
+    match mix {
+        Union => {
+            let seen: HashSet<&[u8]> = HashSet::with_seed(db.seed());
+            for s in &sets {
+                for k in s.iter() { if seen.insert(k.bytes()) { found.push(k.bytes()) } }
+            }
+        },
+        Diff => {
+            let [first, others @ ..] = &sets[..] else { return found };
+            for k in first.iter() {
+                if !others.iter().any(|s| s.contains(k)) { found.push(k.bytes()) }
+            }
+        },
+        Inter => {
+            // The smallest has the fewest to be asked for in the others.
+            sets.sort_by(|a, b| a.len().cmp(&b.len()));
+            let [first, others @ ..] = &sets[..] else { return found };
+            for k in first.iter() {
+                if others.iter().all(|s| s.contains(k)) { found.push(k.bytes()) }
+            }
+        },
+    };
+    found
+}
+
+/// `SINTER`, `SUNION` and `SDIFF`.
+pub fn mix(db: &Db, r: Request, out: &mut Reply, mix: Mix) with Alloc, Throw<Refusal> {
+    out.bulks(&mixed(db, r, 1, r.len(), mix))
+}
+
+/// `SINTERSTORE`, `SUNIONSTORE` and `SDIFFSTORE`: the first argument names where it goes.
+pub fn mix_store(db: &mut Db, r: Request, out: &mut Reply, mix: Mix) with Alloc, Throw<Refusal> {
+    let found: HashSet<Key> = HashSet::with_seed(db.seed());
+    for k in &mixed(db, r, 2, r.len(), mix) {
+        found.insert(Key::new(*k));
+    };
+    let n = found.len();
+    if n == 0 {
+        db.remove(r.arg(1));
+    } else {
+        db.put(r.arg(1), Members(Box::new(found)), NEVER)
+    };
+    out.count(n)
+}
+
+pub fn sscan(db: &Db, r: Request, out: &mut Reply) with Alloc, Panic, Throw<Refusal> {
+    let set = db.members(r.arg(1));
+    Scan::new(r, 2, set.map_or(0, |s| s.len())).reply(out, |s, i, out| {
+        let Some(set) = set else { return 0 };
+        let Some(k) = set.key_at(i) else { return 0 };
+        if !s.wants(k.bytes()) { return 0 };
+        out.bulk(k.bytes());
+        1
+    })
+}
+
+/// `SMEMBERS`.
+pub fn smembers(db: &Db, r: Request, out: &mut Reply) with Alloc, Throw<Refusal> {
+    let Some(s) = db.members(r.arg(1)) else { return out.array(0) };
+    out.array(s.len());
+    for k in s.iter() { out.bulk(k.bytes()) }
+}

@@ -1,0 +1,37 @@
+// One property under both searches: `check` draws it, and `Explored` makes its draws choices, so that
+// `weir explore` runs every case with at most two answers other than the simplest. Two tasks look
+// at a lock, then take it: whether each is stopped between the two is a draw as `n` is.
+use std::prop::{Case, Explored, any_in, find};
+use std::sim::{drawn_world};
+use std::string::{println};
+use std::task::{Tasks};
+use std::test::{assert, assert_some};
+
+fn enter(taken: &Atomic<Bool>, within: &Atomic<Int>, most: &Atomic<Int>) with Tasks {
+    if taken.load(SeqCst) { return };
+    preempt();
+    taken.store(true, SeqCst);
+    let n = within.fetch_add(1, SeqCst) +% 1;
+    preempt();
+    if n > most.load(SeqCst) { most.store(n, SeqCst) };
+    let _ = within.fetch_sub(1, SeqCst);
+    taken.store(false, SeqCst)
+}
+
+fn one_at_a_time() with Alloc, Case, Panic {
+    let n = any_in(2..=3);
+    let (taken, within, most) = (atomic(false), atomic(0), atomic(0));
+    drawn_world(0, || for _ in 0..n { spawn(|| enter(&taken, &within, &most)) });
+    assert(most.load(SeqCst) <= 1, "two within")
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let f = assert_some(find(60, || one_at_a_time()));
+    println(f"{f.kept}: {f.why}");
+    with Explored(atomic(2));
+    one_at_a_time()
+}
+
+//> 0.0.1.0.1: two within
+//> outcome: value ()
+//> trace:

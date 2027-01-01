@@ -1,0 +1,104 @@
+// `std::time::Duration` against what the implementations it mirrors answer: Rust's
+// `Duration::from_secs_f64` (rustc's own tests of a tie, which goes to the even nanosecond, and
+// three floats whose product by 10^9 rounds to a tie that is none), and Go's table of
+// `time.ParseDuration`, with the texts where `parse` is stricter; and the byte a text cut or
+// spoilt inside a unit is refused at.
+use std::test::{assert_eq, assert_none};
+use std::time::{Duration, Malformed, OutOfRange, ParseError};
+
+fn secs(s: f64, ns: Int) with Alloc, Panic {
+    assert_eq(Duration::from_secs_f64(s).as_nanos(), ns);
+    assert_eq(Duration::from_secs_f64(-s).as_nanos(), 0 -% ns)
+}
+
+#[test]
+fn floats_round_as_rust_does() with Alloc, Panic {
+    secs(1e-20, 0);
+    secs(4.2e-7, 420);
+    secs(2.7, 2700000000);
+    secs(f64::from_bits(1), 0);
+    secs(0.999e-9, 1);
+    secs(0.999999999499, 999999999);
+    secs(0.999999999501, 1000000000);
+    secs(42.999999999499, 42999999999);
+    secs(42.999999999501, 43000000000);
+    // Ties, exact in binary: 976562.5 ns, 2929687.5 ns.
+    secs(0.0009765625, 976562);
+    secs(0.0029296875, 2929688);
+    secs(1.0009765625, 1000976562);
+    secs(1.0029296875, 1002929688);
+    secs(1.5e-9, 1);
+    secs(2.5e-9, 3);
+    secs(0.000244140625, 244141);
+    // No ties, but their products are.
+    secs(f64::from_bits(0x403268294408badc), 18406879665);
+    secs(f64::from_bits(0x40d966389ba4f133), 26008884499775);
+    secs(f64::from_bits(0x411bc8c22d5d38da), 455216544300927);
+    assert_none(Duration::checked_from_secs_f64(9223372036.9))
+}
+
+fn reads(t: Str, ns: Int) with Alloc, Panic {
+    assert_eq(Duration::parse(t.as_bytes()), Ok(Duration::from_nanos(ns)))
+}
+
+fn refuses(t: Str, e: ParseError) with Alloc, Panic {
+    assert_eq(Duration::parse(t.as_bytes()), Err(e))
+}
+
+#[test]
+fn texts_read_as_go_reads_them() with Alloc, Panic {
+    reads("0", 0);
+    reads("-0", 0);
+    reads("+0", 0);
+    reads("1478s", 1478000000000);
+    reads("+5s", 5000000000);
+    reads("1.00s", 1000000000);
+    reads("1.0040s", 1004000000);
+    reads("100.00100s", 100001000000);
+    reads("11us", 11000);
+    reads("12µs", 12000);
+    reads("12μs", 12000);
+    reads("16h", 57600000000000);
+    reads("10.5s4m", 250500000000);
+    reads("-2m3.4s", -123400000000);
+    reads("1h2m3s4ms5us6ns", 3723004005006);
+    reads("39h9m14.425s", 140954425000000);
+    reads("52763797000ns", 52763797000);
+    // Past 2^53, where a float would lose the last digit.
+    reads("9007199254740993ns", 9007199254740993);
+    reads("9223372036854775.807us", 9223372036854775807);
+    reads("9223372036s854ms775us807ns", 9223372036854775807);
+    reads("0.100000000000000000000h", 360000000000)
+}
+
+#[test]
+fn texts_refused() with Alloc, Panic {
+    refuses("", Malformed(0));
+    refuses(".", Malformed(0));
+    refuses("-.", Malformed(1));
+    refuses("1", Malformed(1));
+    refuses("1d", Malformed(1));
+    refuses("1m m", Malformed(2));
+    refuses("3000000h", OutOfRange(0));
+    refuses("9223372036854775808ns", OutOfRange(0));
+    refuses("9223372036854775807ns1ns", OutOfRange(21));
+    // Go reads these: `.5s`, `5.s`, and a part of a nanosecond, which it drops.
+    refuses(".5s", Malformed(0));
+    refuses("5.s", Malformed(2));
+    refuses("1.5ns", OutOfRange(0));
+    refuses("0.3333333333333333333h", OutOfRange(0));
+    refuses("-9223372036854775808ns", OutOfRange(1))
+}
+
+// A text that ends inside a unit ends early; one that goes wrong there does so at that byte.
+#[test]
+fn a_unit_cut_short() with Alloc, Panic {
+    refuses("1n", Malformed(2));
+    refuses("1u", Malformed(2));
+    refuses("1.5u", Malformed(4));
+    refuses("1nx", Malformed(2));
+    refuses("1µ", Malformed(3));
+    refuses("1µm", Malformed(3));
+    let micro = "1µs".as_bytes();
+    assert_eq(Duration::parse(&micro[..2]), Err(Malformed(2)))
+}

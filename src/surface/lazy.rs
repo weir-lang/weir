@@ -18,10 +18,11 @@ use super::read::lex::{Sym, Token, TokenKind};
 /// whose tables a program that calls none of them never parses; `std::string`'s and
 /// `std::str`'s Unicode case mappings over the same tables; `Str`'s methods that answer a
 /// `String`, so a program calling only `"…".chars()` never parses `std::string`; and the
-/// `Debug`, `Display`, `Encode` and `Decode` impls of std's types in their own modules, with
-/// what only they reach, so a program that shows, encodes and decodes none of them loads
-/// neither `std::debug`, `std::string` nor `std::codec` for them; and the text helpers of
-/// `std::time`, `std::fs` and `std::net` over `std::bytes` and `std::scan`, `write_fmt` in
+/// `Debug`, `Display`, `Encode`, `Decode` and `Arbitrary` impls of std's types in their own
+/// modules, with what only they reach, so a program that shows, encodes, decodes and draws
+/// none of them loads none of `std::debug`, `std::string`, `std::codec` and `std::prop` for
+/// them; and the text helpers of
+/// `std::time` and `std::fs` over `std::bytes` and `std::scan`, `write_fmt` in
 /// `std::fs`, `std::fs`'s `Metadata` times over `std::calendar`, `arg_string` in `std::env`,
 /// the assertions in `std::test`, and `Result`'s `unwrap`, `expect`, `unwrap_err` and
 /// `expect_err`, which show what they drop by its `Debug` text.
@@ -31,12 +32,14 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("base64", "debug"),
     ("base64", "string"),
     ("btree", "debug"),
+    ("btree", "prop"),
     ("btree", "string"),
     ("calendar", "debug"),
     ("calendar", "string"),
     ("char", "unicode"),
     ("codec", "debug"),
     ("deque", "debug"),
+    ("deque", "prop"),
     ("deque", "string"),
     ("effect", "debug"),
     ("env", "string"),
@@ -53,13 +56,14 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("heap", "string"),
     ("hex", "debug"),
     ("hex", "string"),
+    ("ip", "debug"),
+    ("ip", "string"),
     ("log", "debug"),
     ("map", "codec"),
     ("map", "debug"),
+    ("map", "prop"),
     ("map", "string"),
-    ("net", "bytes"),
     ("net", "debug"),
-    ("net", "string"),
     ("path", "debug"),
     ("path", "string"),
     ("percent", "debug"),
@@ -70,6 +74,7 @@ pub(crate) const LAZY_STD_USES: &[(&str, &str)] = &[
     ("result", "debug"),
     ("result", "string"),
     ("set", "debug"),
+    ("set", "prop"),
     ("set", "string"),
     ("sim", "debug"),
     ("str", "string"),
@@ -97,6 +102,7 @@ pub(crate) const GATED_TRAITS: &[GatedTrait] = &[
     GatedTrait::new("codec", "Decode", &["decode"]),
     GatedTrait::new("codec", "Encode", &["encode"]),
     GatedTrait::new("debug", "Debug", &["debug"]),
+    GatedTrait::new("prop", "Arbitrary", &["arbitrary"]),
     GatedTrait::new("string", "Display", &["fmt"]),
 ];
 
@@ -388,10 +394,13 @@ pub(crate) fn reaching(
     let mut parts: Vec<(Part, FxSet<&'static str>)> = Vec::new();
     let idents = |n: &Node| {
         let mut out = FxSet::default();
-        n.each_token(&mut |t| {
-            if t.kind == TokenKind::Ident {
-                out.insert(t.text(src));
-            }
+        let mut declared = false;
+        n.each_token(&mut |t| match t.kind {
+            // The name a `fn` declares, an impl's `next`, is no use of another item's.
+            TokenKind::Ident if !declared => _ = out.insert(t.text(src)),
+            TokenKind::Ident => declared = false,
+            TokenKind::Kw => declared = t.text(src) == "fn",
+            _ => {}
         });
         out
     };
@@ -620,12 +629,18 @@ mod tests {
             "use m::{f};\nfn a() -> Int { f() }\nimpl Tr for char {\n    fn b(self) -> Int { a() }\n}\n",
             // A named impl of a gated trait is no gated impl.
             "use debug::{f, Debug};\nimpl H Debug for char {\n    fn a(self) -> Int { f(self) }\n}\n",
+            // A method that calls what it is named like.
+            "use m::{f};\nfn a() -> Int { f() }\nimpl Tr for char {\n    fn a(self) -> Int { a() }\n}\n",
             // Nor is an impl of another module's trait of a gated trait's name.
             "use m::{f, Debug};\nimpl Debug for char {\n    fn a(self) -> Int { f(self) }\n}\n",
         ] {
             let imports = if src.contains("{T}") { ["T"] } else { ["f"] };
             assert_eq!(reach(src, "map", &imports), None, "{src}");
         }
+        // An impl's method named like an item that reaches the line does not reach it.
+        const LIKE: &str = "use m::{f};\nfn a() -> Int { f() }\nimpl Tr for char {\n    fn a(self) -> Int { 1 }\n}\n";
+        let got = reach(LIKE, "map", &["f"]).expect("the impl names nothing of the line");
+        assert_eq!(sorted(got.0.items), ["a"]);
         // `impl<E: T>`'s head reaches `T`, so each member does, and what names one of them.
         const HEAD: &str = "use m::{T};\nimpl<E: T> S<E> {\n    pub fn a(self) -> Int { 1 }\n    pub const K: Int = 1;\n}\n\
             impl S {\n    pub fn b(self) -> Int { 2 }\n}\nfn c() -> Int { a() }\n";
@@ -1009,7 +1024,7 @@ mod tests {
             // `is_ascii` is `std::bytes`' too: a method's name is all that is read.
             (
                 main("if 'a'.is_ascii() { 1 } else { 0 }"),
-                &["bytes", "char", "default", "option", "scan", "utf8"],
+                &["bytes", "char", "default", "num", "option", "scan", "utf8"],
             ),
             (
                 main("if 'a'.is_alphabetic() { 1 } else { 0 }"),
@@ -1164,9 +1179,7 @@ mod tests {
                     "use std::time::{{Duration}};\n{}",
                     main("let d = Duration::parse(b\"1s\"); 0")
                 ),
-                &[
-                    "bytes", "default", "device", "option", "result", "scan", "time", "utf8",
-                ],
+                &["default", "device", "option", "result", "time"],
             ),
             // An interpolation loads `std::string`, which follows `Display`'s line and so the
             // one to `std::bytes` its impls reach; `std::debug` stays out.
@@ -1213,8 +1226,8 @@ mod tests {
             (
                 format!("use std::net::{{Evented}};\n{}", main("0")),
                 &[
-                    "default", "device", "error", "fs", "net", "option", "result", "sched",
-                    "task", "time",
+                    "buf", "default", "device", "error", "fs", "ip", "net", "option", "result",
+                    "sched", "task", "time",
                 ],
             ),
         ];

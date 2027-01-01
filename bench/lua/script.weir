@@ -1,0 +1,70 @@
+// A script from its text to its end.
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{append_fmt};
+use std::time::{WallClock};
+use code::{Proto};
+use compile::{compile};
+use heap::{Heap};
+use lex::{SyntaxError};
+use library;
+use parse::{parse};
+use table::{Table};
+use value::{Value};
+use vm::{Vm};
+
+// Runs `source`: `Err` with the message of a syntax error or of an error no `pcall` caught. `words`
+// is what the script finds in `arg`, its own name first.
+pub fn run(source: &[u8], name: &[u8], words: &[Buf<u8>], heap: Heap) -> Result<Unit, Buf<u8>> with
+    Alloc,
+    Panic,
+    Stdin,
+    Stdout,
+    WallClock,
+{
+    let protos = match translate(source, &mut heap) {
+        Ok(p) => p,
+        Err(e) => return Err(e.message(name, source, &heap)),
+    };
+    let vm = Vm::new(heap, name);
+    vm.started = WallClock.now();
+    library::install(&mut vm);
+    set_arguments(&mut vm, words);
+    let end: Result<Unit, Value> = catch(|| vm.main(&protos));
+    end.map_err(|e| message(&mut vm, &protos, e))
+}
+
+fn set_arguments(vm: &mut Vm, words: &[Buf<u8>]) with Alloc, Panic {
+    let t = vm.heap.add_table(Table::new());
+    for w in words, i in 0.. {
+        let s = vm.heap.string(w);
+        vm.heap.set(t, Integer(i.wrap()), String(s))
+    };
+    let globals = vm.globals;
+    vm.heap.set_name(globals, b"arg", Value::Table(t))
+}
+
+// What to say of an error that is any value.
+fn message(vm: &mut Vm, protos: &[Proto], e: Value) -> Buf<u8> with
+    Alloc,
+    Panic,
+    Stdin,
+    Stdout,
+    WallClock,
+{
+    let out: Buf<u8> = Buf::new();
+    let speaks = e is String(_) | Integer(_) | Float(_)
+        || !(vm.metamethod_named(e, b"__tostring") is Nil);
+    let told: Result<Unit, Value> = catch(|| {
+        if speaks { library::put_value(vm, protos, e, &mut out) }
+    });
+    if !speaks || told.is_err() {
+        append_fmt(&mut out, f"(error object is a {e.type_name()} value)")
+    };
+    out
+}
+
+fn translate(source: &[u8], heap: &mut Heap) -> Result<Buf<Proto>, SyntaxError> with Alloc, Panic {
+    let chunk = parse(source, heap)?;
+    compile(&chunk)
+}

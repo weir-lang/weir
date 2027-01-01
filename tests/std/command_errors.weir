@@ -1,0 +1,81 @@
+// `Command::errors_to_output` on the simulated device: what a program writes to its output and to its
+// errors comes in the order it was written, as its output, whatever that is; there is no pipe of the
+// errors; a later `stderr` parts them. And a `Command` cloned is two that change apart, and each
+// variable it inherits is passed once.
+use std::command::{Blocking, Child, Command, Event, Processes, Program, Stdio};
+use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+use std::env::{GivenEnv};
+use std::error::{ErrorKind};
+use std::fs;
+use std::fs::{Dir, Fs, cwd};
+use std::string::{println};
+
+fn put(dir: &Dir, name: &[u8], text: &[u8]) with Sys {
+    if let Ok(f) = sys_run(op_openat(dir.fd(), name, OPEN_WRITE | OPEN_CREATE, 0o755)) {
+        let _ = sys_run(op_write_at(&f, text, 0));
+        let _ = sys_run(op_close(f));
+    }
+}
+
+fn follow(c: &Child) -> Result<Unit, ErrorKind> with Processes, Stdout {
+    let b = [0u8; 64];
+    loop {
+        match c.next(&mut b, None)? {
+            Stdout(b) => println(f"output {b:?}"),
+            Stderr(b) => println(f"errors {b:?}"),
+            Ended(status) => {
+                println(&status);
+                return Ok(())
+            },
+        }
+    }
+}
+
+fn run(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Fs, Processes, Stdout {
+    let prog = Program::open(dir, b"says")?;
+    let joined = Command::new(b"says").stdout(Piped).errors_to_output();
+    let c = joined.spawn(&prog, dir)?;
+    if let Err(e) = c.take_stderr() { println(f"a pipe of the errors: {e:?}") };
+    follow(&c)?;
+    // Before `stdout`, and of `output`, which has a pipe whatever was said.
+    follow(&Command::new(b"says").errors_to_output().stdout(Piped).spawn(&prog, dir)?)?;
+    let ran = Command::new(b"says").errors_to_output().output(&prog, dir, 5, None)?;
+    println(f"{ran.stdout:?} {ran.stderr:?} {ran.cut}");
+    // Dropped where the output is.
+    follow(&Command::new(b"says").stdout(Null).errors_to_output().spawn(&prog, dir)?)?;
+    follow(&joined.clone().stderr(Piped).spawn(&prog, dir)?)?;
+    let given = Command::new(b"tells").arg(b"-c").var(b"A", b"1");
+    let tells = Program::open(dir, b"tells")?;
+    let one = given.clone().arg(b"one").var(b"A", b"2").output(&tells, dir, 99, None)?;
+    let two = given.arg(b"two").output(&tells, dir, 99, None)?;
+    println(f"{one.stdout:?} {two.stdout:?}");
+    // What was given stands before what is inherited, whichever is said first, and once.
+    with GivenEnv(b"", &[], &[b"A=0", b"B=0", b"C=0", b"D="]);
+    let c = Command::new(b"tells").var(b"A", b"1").inherit_vars(&[b"C"]).inherit_vars(&[b"C"]);
+    println(f"{c.var(b"B", b"2").output(&tells, dir, 99, None)?.stdout:?}");
+    Ok(())
+}
+
+fn main() with Alloc portable, Panic, Stdout, Sys {
+    with fs::Blocking;
+    with Blocking;
+    let dir = cwd().expect("a directory");
+    put(&dir, b"says", b"#!sim\nout a\nerr b\nfill err 2\nout c\nexit 4\n");
+    put(&dir, b"tells", b"#!sim\nargs\nenv\n");
+    run(&dir).expect("ran")
+}
+
+//> a pipe of the errors: InvalidInput
+//> output b"a\nb\nxxc\n"
+//> exit status 4
+//> output b"a\nb\nxxc\n"
+//> exit status 4
+//> b"a\nb\nx" b"" true
+//> exit status 4
+//> output b"a\nc\n"
+//> errors b"b\nxx"
+//> exit status 4
+//> b"tells\n-c\none\nA=2\n" b"tells\n-c\ntwo\nA=1\n"
+//> b"tells\nA=1\nD=\nB=2\n"
+//> outcome: value ()
+//> trace:

@@ -1,7 +1,30 @@
-//! Cells for sharing between threads: [`OnceCell`], set once and then read from any thread
-//! without a lock, or initialised by the first task that asks ([`OnceCell::get_or_init`]), and
-//! [`CachePadded`], which keeps a value on cache lines of its own so threads writing
-//! neighbouring values do not slow each other down (false sharing).
+//! A value set once and then shared: `OnceCell`, Rust's `OnceLock` and what Go's `sync.Once` is
+//! for. It is read from any thread without a lock, and the first task that asks may make it
+//! ([`OnceCell::get_or_init`]), as a lazy value or one computed only where it is needed. A shared
+//! value that changes is the prelude's `mutex(x)`, or `atomic(x)` for a number; there is no
+//! `RefCell`, since code of one thread takes a `&mut`. The result of one task is a
+//! [`std::task::Join`].
+//!
+//! ```weir
+//! use std::cell::{OnceCell};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Panic, Stdout {
+//!     let port: OnceCell<u16> = OnceCell::new();
+//!     println(f"{port.get().copied()}");
+//!     port.set(8080);
+//!     println(f"{port.get().copied()} {port.try_set(9090).is_err()}")
+//! }
+//!
+//! //> None
+//! //> Some(8080) true
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! [`CachePadded`] is for threads that write values lying side by side, two counters in an array:
+//! it keeps each on cache lines of its own, so that they do not slow each other down (false
+//! sharing).
 use option::{};
 use result::{};
 use task::{Tasks};
@@ -17,7 +40,9 @@ use raw::{alloc_raw, destroy_raw, free_raw, ptr_ref, ptr_write};
 // initializer claims it by moving `state` from 0 to 3, runs its function, and then writes and
 // publishes the slot as a setter does, or, when the function aborts, stores 0 and the slot stays
 // unwritten. A reader that loads 2 with `Acquire` reads the slot from then on, and no code writes
-// it again until the glue. `waiting` is the newest task waiting for an initializer: each waiting
+// it again until the glue. A claim is `Relaxed`: only its being one of a kind counts, and it reads
+// nothing another thread wrote, the slot being unwritten when `state` is 0, after an aborted
+// initializer too. `waiting` is the newest task waiting for an initializer: each waiting
 // task keeps the key it displaced and wakes it once it is woken (or cancelled), so one wake
 // reaches all of them with nothing allocated; the initializer publishes the state before it
 // takes `waiting`, and a waiter reads the state under `waiting`'s lock before it waits, so no
@@ -33,6 +58,40 @@ use raw::{alloc_raw, destroy_raw, free_raw, ptr_ref, ptr_write};
 /// value is published, and the value from then on. [`OnceCell::get_or_init`] makes the value
 /// the first time a task asks for it, with exactly one initializer running while the others
 /// wait. It is destroyed with the cell.
+///
+/// Two tasks ask for a table that whichever comes first makes:
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::cell::{OnceCell};
+/// use std::string::{println};
+/// use std::task::{Pool, Tasks};
+///
+/// fn squares(table: &OnceCell<Buf<Int>>) -> &{table} Buf<Int> with Alloc portable, Lock, Tasks {
+///     table.get_or_init(|| {
+///         event("made");
+///         (0..10).iter().map(|x| x *% x).collect()
+///     })
+/// }
+///
+/// fn main() with Alloc, Lock, Reactor, Stdout, Sys, Threads {
+///     let table: OnceCell<Buf<Int>> = OnceCell::new();
+///     let sum = atomic(0);
+///     with Pool(slots(), 2, atomic(false)) {
+///         for i in [3usize, 4] {
+///             spawn(|| {
+///                 let n = squares(&table).get(i).copied() ?? 0;
+///                 let _ = sum.fetch_add(n, Relaxed);
+///             })
+///         }
+///     };
+///     println(f"{sum.load(Relaxed)} {table.is_set()}")
+/// }
+///
+/// //> 25 true
+/// //> outcome: value ()
+/// //> trace: made
+/// ```
 pub struct OnceCell<T>: destruct unsafe portable(T) {
     state: Atomic<u8>,
     data: Ptr<T>,
@@ -88,14 +147,17 @@ impl<T: owned + portable, r> OnceCell<T> in r {
     /// The value, made by `f` and stored first if the cell is empty, as Rust's
     /// `OnceLock::get_or_init`: exactly one caller runs its `f`, and every other caller that
     /// comes while it runs waits (the task parks, `Tasks`) and answers the value it stores. When
-    /// `f` aborts (a panic, a cancelled wait), the abort goes on to its caller, the cell stays
+    /// `f` aborts (a panic, say), the abort goes on to its caller, the cell stays
     /// empty, and the tasks waiting are woken to try again, one of them running its own `f`.
+    /// `f` cannot wait, as no closure taken by an `Fn` bound can: read a file or a socket before,
+    /// and hand what it said to [`OnceCell::try_set`]. An `f` that asks the same cell for its value
+    /// waits for itself, a deadlock (Rust leaves it unsaid too).
     /// A waiting task may move between threads, so `T`, `f` and what it performs (`F::E`) are
     /// `portable`. Once the cell is set it answers at once, with one `Acquire` load and no lock.
     /// A caller that meets a setter's [`OnceCell::try_set`] still writing (only threads that run
     /// beside each other can) yields until it publishes: a setter never suspends there, but
     /// `weir explore` of such a program on `std::task::Pool` may follow the yielding task
-    /// without end.
+    /// without end. Python's `functools.cache` of a function with no arguments.
     pub fn get_or_init<F: Fn() -> T + portable>(&self, f: F) -> &{self} T with
         Tasks,
         Lock portable,
@@ -166,13 +228,13 @@ impl<T> OnceCell<T> {
 // no other value shares a line, or the adjacent line Intel's spatial prefetcher pairs with it,
 // with what one thread writes. 128 on every target, never derived from `--target-cpu`, so the
 // layout is one per target. No `unsafe`: an enum of one variant, which a match by value takes
-// apart (`into_inner`) as it would a struct (decision 4480); its tag shares the value's line, so
-// a `T` of up to 120 bytes takes one 128-byte block. Copied and destroyed as `T`.
+// apart (`into_inner`) as it would a struct (decision 4480), and which has no tag. Copied and
+// destroyed as `T`.
 /// A value on cache lines of its own: aligned to 128 bytes and sized to a multiple of 128, so
 /// no other value shares its line (or the adjacent line some CPUs prefetch with it).
 ///
 /// Wrap a value that one thread writes often while others touch its neighbours, such as a
-/// per-thread counter in an array. A `T` of up to 120 bytes takes one 128-byte block. It is
+/// per-thread counter in an array. A `T` of up to 128 bytes takes one 128-byte block. It is
 /// copied and destroyed as `T` is.
 pub enum CachePadded<T: linear>: forget copy align(128) {
     Padded(T),

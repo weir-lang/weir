@@ -1,0 +1,113 @@
+// `std::signal` (docs/systems.md §28.3): what comes, in which order and how often, under each handler of
+// `Interrupts`; a set that is taken whole or not and given back; a deadline; and a task that waits beside
+// another that works, which the signal ends.
+use std::error::{ErrorKind};
+use std::fs;
+use std::fs::{Fs};
+use std::net;
+use std::signal;
+use std::signal::{InTasks, Interrupts, SignalKind, Signals, signals};
+use std::string::{println};
+use std::task::{Join, Scope, race};
+use std::time::{BlockingClock, Clock, Duration, Instant, sleep};
+
+fn shows(what: Str, r: Result<SignalKind, ErrorKind>) with Stdout {
+    match r {
+        Ok(kind) => println(f"{what}: {kind}, {kind.number()}, {kind.exit_status()}"),
+        Err(e) => println(f"{what}: {e:?}"),
+    }
+}
+
+fn asks(what: Str, kinds: &[SignalKind]) with Fs, Stdout, Sys {
+    match signals(kinds) {
+        Ok(_) => println(f"{what}: taken"),
+        Err(e) => println(f"{what}: {e:?}"),
+    }
+}
+
+fn soon() -> Option<Instant> with Clock {
+    Some(Instant::after(Duration::from_micros(50)))
+}
+
+fn suite(s: &Signals) with Clock, Interrupts, Stdout, Sys {
+    shows("none", s.next(soon()));
+    for kind in [WindowChange, Terminate, Interrupt, Interrupt] {
+        if s.raise(kind).is_err() { println("not sent") }
+    };
+    for _ in 0..3 { shows("next", s.next(None)) };
+    shows("no more", s.next(soon()));
+    println(f"another: {s.raise(Hangup):?}")
+}
+
+const ALL: [SignalKind; 3] = [Interrupt, Terminate, WindowChange];
+
+fn main() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    {
+        with fs::Blocking;
+        with BlockingClock;
+        asks("no kind", &[]);
+        let s = signals(&ALL).expect("signals");
+        asks("one twice", &[Hangup, Terminate]);
+        println("blocking");
+        {
+            with signal::Blocking;
+            suite(&s);
+            // Forgotten by the drop.
+            if s.raise(Terminate).is_err() { println("not sent") }
+        };
+        destroy s;
+        let s = signals(&[Hangup, Terminate]).expect("again");
+        with signal::Evented(slots());
+        shows("after a drop", s.next(soon()));
+        println(f"{s.raise(Hangup):?}");
+        shows("evented", s.next(None))
+    };
+    let ends: [Join<Int>; 2] = [Join::new(), Join::new()];
+    let end = with net::Evented(slots(), 2, atomic(false)) {
+        println("in tasks");
+        let s = signals(&ALL).expect("signals");
+        {
+            with InTasks;
+            suite(&s)
+        };
+        let (work, ctrl_c) = (&ends[0], &ends[1]);
+        with Scope(open());
+        fork(|| {
+            sleep(Duration::from_secs(3600));
+            work.set(0)
+        });
+        fork(|| {
+            with InTasks;
+            if let Ok(kind) = s.next(None) { ctrl_c.set(Int::from(kind.exit_status())) }
+        });
+        fork(|| {
+            sleep(Duration::from_micros(50));
+            let _ = s.raise(Interrupt);
+        });
+        race(&ends[..]).expect("two").1
+    };
+    println(f"ends with {end}")
+}
+
+//> no kind: InvalidInput
+//> one twice: ResourceBusy
+//> blocking
+//> none: TimedOut
+//> next: SIGINT, 2, 130
+//> next: SIGTERM, 15, 143
+//> next: SIGWINCH, 28, 156
+//> no more: TimedOut
+//> another: Err(InvalidInput)
+//> after a drop: TimedOut
+//> Ok(())
+//> evented: SIGHUP, 1, 129
+//> in tasks
+//> none: TimedOut
+//> next: SIGINT, 2, 130
+//> next: SIGTERM, 15, 143
+//> next: SIGWINCH, 28, 156
+//> no more: TimedOut
+//> another: Err(InvalidInput)
+//> ends with 130
+//> outcome: value ()
+//> trace:

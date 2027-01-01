@@ -1,14 +1,40 @@
-//! A hash set that keeps its keys in the order they were inserted, [`HashSet`], of any
-//! `K: Hash + Eq` (see `std::cmp`), in any region: the keys of a [`std::map::HashMap`] with no
-//! values, so a list that takes each value once is a set. As there, methods that may grow the
-//! table ask for `Alloc` in the set's region (`new`, `with_capacity`, `insert`, `extend`,
-//! `reserve`), those that destroy keys ask for `Free` there (`remove`, `retain`, `clear`), and
-//! lookups, iteration and
-//! the set operations need no capability. `union`, `intersection`, `difference` and
-//! `symmetric_difference` are lazy iterators over borrowed keys, as Rust's are: collect them
-//! into a set with `extend` and a clone of each key where one is wanted. A key type with a
-//! `std::cmp::KeyView` (`&[u8]` for `String` and `Buf<u8>`) is looked up by its view with no key
-//! made: [`HashSet::contains_view`], `get_view`, `remove_view` and `take_view`.
+//! `HashSet<K>`, each value once, in the order they were inserted. `insert` answers whether the
+//! value is new, so a list is made unique, or what was seen remembered, with one call. It is Rust's
+//! `std::collections::HashSet` but for that order. The key is any `K: Hash + Eq` ([`std::cmp`]).
+//! Kept sorted, it is a [`std::btree::BTreeSet`]; of small numbers, a [`std::id::BitSet`]; with a
+//! value for each key, a [`std::map::HashMap`].
+//!
+//! ```weir
+//! use std::set::{HashSet};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Stdout {
+//!     let seen: HashSet<Str> = HashSet::new();
+//!     for word in ["to", "be", "or", "not", "to", "be"] {
+//!         if !seen.insert(word) { println(f"{word} again") }
+//!     };
+//!     for word in &seen { println(word) }
+//! }
+//!
+//! //> to again
+//! //> be again
+//! //> to
+//! //> be
+//! //> or
+//! //> not
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! `union`, `intersection`, `difference` and `symmetric_difference` are lazy iterators over
+//! borrowed keys, as Rust's are: collect them into a set with `extend` and a clone of each key
+//! where one is wanted. A key type with a `std::cmp::KeyView` (`&[u8]` for `String` and `Buf<u8>`)
+//! is looked up by its view with no key made: [`HashSet::contains_view`], `get_view`, `remove_view`
+//! and `take_view`.
+//!
+//! Methods that may grow the table ask for `Alloc` in the set's region (`new`, `with_capacity`,
+//! `insert`, `extend`, `reserve`), those that destroy keys ask for `Free` there (`remove`,
+//! `retain`, `clear`), and lookups, iteration and the set operations need no capability.
 // A `HashMap<K, Unit>`: the map's table and probe code, one instance per key type shared with
 // the maps of that key (decision 4850).
 use clone::{Clone};
@@ -21,6 +47,7 @@ use map::{HashMap, MapKeys, MapDrain, MapIntoIter};
 use iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
 use rand::{Random};
 use tuple::{};
+use prop::{Arbitrary, Case};
 
 /// A hash set of unique keys that iterates in the order they were inserted, until a
 /// [`HashSet::remove`], which moves the last key into the hole ([`HashSet::shift_remove`] keeps the
@@ -30,6 +57,31 @@ use tuple::{};
 /// own, use a [`std::id::Interner`]. Keys are hashed as the map's are: fixed secrets for
 /// [`HashSet::new`], a secret seed for [`HashSet::new_randomized`] and [`HashSet::with_seed`] (for
 /// keys an attacker chooses). At most 3 · 2^30 keys.
+///
+/// The distinct words of a text in the order they were met, and those of them another lacks:
+///
+/// ```weir
+/// use std::set::{HashSet};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let (a, b): (HashSet<Str>, HashSet<Str>) = (HashSet::new(), HashSet::new());
+///     for w in ["to", "be", "or", "not", "to", "be"] {
+///         a.insert(w);
+///     };
+///     for w in ["not", "to", "worry"] {
+///         b.insert(w);
+///     };
+///     println(f"{a.len()} {a.contains("or")}");
+///     for w in a.difference(&b) { println(w) }
+/// }
+///
+/// //> 4 true
+/// //> be
+/// //> or
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct HashSet<K> {
     map: HashMap<K, Unit>,
 }
@@ -60,6 +112,43 @@ impl<K> HashSet<K> {
     /// (`.copied()` for copies of `copy` keys); `rev()` starts at the last inserted. It and its items borrow the set.
     pub fn iter(&self) -> SetIter<K> {
         SetIter { keys: self.map.keys() }
+    }
+
+    /// The `n`th key in the order of [`HashSet::iter`], or `None` past the last: from 0, in the
+    /// order the keys were inserted until a [`HashSet::remove`], which moves the last key into the
+    /// hole ([`std::map::HashMap::entry_at`]). O(1), so `n` below `len` drawn at random is a random
+    /// key.
+    ///
+    /// A walk down from the last key meets each key that stays, though others are removed on the
+    /// way: what fills a hole was met already.
+    ///
+    /// ```weir
+    /// use std::set::{HashSet};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = HashSet::from_iter((1..=5).iter());
+    ///     let n = s.len();
+    ///     while 0 < n {
+    ///         n -= 1;
+    ///         let Some(&k) = s.key_at(n) else { continue };
+    ///         println(&k);
+    ///         if k == 4 {
+    ///             s.remove(&2);
+    ///         };
+    ///     }
+    /// }
+    ///
+    /// //> 5
+    /// //> 4
+    /// //> 3
+    /// //> 5
+    /// //> 1
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn key_at(&self, n: usize) -> Option<&{self} K> {
+        Some(self.map.entry_at(n)?.0)
     }
 }
 
@@ -289,14 +378,16 @@ impl<K: Hash + Eq + drops {Free}, r> HashSet<K> in r {
         self.map.remove(k).is_some()
     }
 
-    /// Removes the key equal to `k` and answers the stored key, or `None`; it destroys nothing.
+    /// Removes the key equal to `k` and answers the stored key, or `None`; the last key moves into
+    /// its place. It destroys nothing.
     pub fn take(&mut self, k: &K) -> Option<K> {
         let (key, _u) = self.map.remove_entry(k)?;
         Some(key)
     }
 
     /// Keeps the keys `keep` accepts, in their order, and destroys the others (`with Free`).
-    /// O(len), then one re-index of the table when a key went.
+    /// O(len), then one re-index of the table when a key went. If `keep` aborts, the keys it had
+    /// refused are destroyed and all others are still in the set, in their order.
     pub fn retain(&mut self, keep: fn(&K) -> Bool) with Free in r {
         self.map.retain(|k: &K, _v: &mut Unit| keep(k))
     }
@@ -436,7 +527,8 @@ impl<K: Hash + Eq + owned + drops {Alloc}, r> HashSet<K> in r {
     // Rust's `FromIterator` impl, as an inherent function of the same spelling, as
     // `HashMap::from_iter` is (decision 10593).
     /// The keys in a new set in region `r`, each once (Rust's `HashSet: FromIterator<K>`):
-    /// `HashSet::from_iter(keys.into_iter())`. Amortised O(1) a key.
+    /// `HashSet::from_iter(keys.into_iter())`. Amortised O(1) a key. Keys that are borrows, such as
+    /// `&[u8]`, go in by a loop of [`HashSet::insert`]: `K` must be `owned` here.
     pub fn from_iter<I: Iterator<Item = K> + drops {Alloc}>(it: I) -> HashSet<K> in r with
         I::E,
         Alloc in r,
@@ -467,6 +559,18 @@ impl<K: Clone> Clone for HashSet<K> {
 impl<K: Hash + Eq> Eq for HashSet<K> {
     fn eq(&self, o: &HashSet<K>) -> Bool {
         self.len() == o.len() && self.is_subset(o)
+    }
+}
+
+/// Any set, its elements inserted one by one. Of elements that own memory, insert those of
+/// `any::<Buf<String>>()`.
+impl<K: Arbitrary + Hash + Eq + copy> Arbitrary for HashSet<K> {
+    fn arbitrary() -> HashSet<K> with Case, Alloc {
+        let s: HashSet<K> = HashSet::new();
+        while more() {
+            let _ = s.insert(K::arbitrary());
+        };
+        s
     }
 }
 

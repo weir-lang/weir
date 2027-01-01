@@ -1,0 +1,135 @@
+// What a build says as it goes on: a line a command, which on a terminal is written over by the next,
+// and what the commands wrote.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{BufWrite, Write, write_all};
+use std::string::{append_fmt};
+use std::term::{StatusLine};
+use std::test::{assert_eq};
+
+pub struct Screen {
+    // Whether it is a terminal, whose last line is then `line`.
+    terminal: Bool,
+    line: StatusLine,
+    // Whether a command has the terminal, and what is to be said once it is done with it.
+    lent: Bool,
+    held: Buf<u8>,
+    // Why nothing can be written any more.
+    pub broken: Option<ErrorKind>,
+}
+
+impl Screen {
+    // One of `columns` columns, `None` where there is no terminal.
+    pub fn new(columns: Option<usize>) -> Screen with Alloc {
+        Screen {
+            terminal: columns.is_some(),
+            line: StatusLine::new(columns),
+            lent: false,
+            held: Buf::new(),
+            broken: None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> Bool {
+        self.terminal
+    }
+
+    fn put(&mut self, b: &[u8]) with Alloc, Write {
+        if self.lent { return self.held.extend_from_slice(b) };
+        if self.broken.is_none() { self.broken = write_all(b).err() }
+    }
+
+    // `[3/10] cc a.c`. A `lasting` line stays where it is on a terminal too.
+    pub fn step(&mut self, done: usize, total: usize, what: &[u8], lasting: Bool) with
+        Alloc,
+        Write,
+    {
+        if self.terminal && !lasting && !self.lent {
+            if self.broken.is_none() {
+                self.broken = self.line.set(f"[{done}/{total}] {what}").err()
+            };
+            return
+        };
+        if self.broken.is_none() { self.broken = self.line.clear().err() };
+        let line: Buf<u8> = Buf::new();
+        append_fmt(&mut line, f"[{done}/{total}] ");
+        line.extend_from_slice(what);
+        line.push(b'\n');
+        self.put(&line)
+    }
+
+    // Writes `text` on lines of its own.
+    pub fn say(&mut self, text: &[u8]) with Alloc, Write {
+        if text.is_empty() { return };
+        self.end_line();
+        self.put(text);
+        if !(text is [.., b'\n']) { self.put(b"\n") }
+    }
+
+    // Ends a line that was to be written over: what comes next stands below it.
+    pub fn end_line(&mut self) with Write {
+        if self.broken.is_none() { self.broken = self.line.keep().err() }
+    }
+
+    // Gives the terminal to a command, until `take_back`.
+    pub fn lend(&mut self) with Write {
+        self.end_line();
+        self.lent = true
+    }
+
+    pub fn take_back(&mut self) with Alloc, Write {
+        self.lent = false;
+        let held = replace(&mut self.held, Buf::new());
+        if !held.is_empty() { self.put(&held) }
+    }
+}
+
+fn shown(columns: Option<usize>, f: fn(&mut Screen) with Write any) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let s = Screen::new(columns);
+    with BufWrite(&mut out) { f(&mut s) };
+    out
+}
+
+fn script(s: &mut Screen) with Alloc, Write any {
+    s.step(0, 2, b"cc a.c", false);
+    s.step(1, 2, b"cc b.c", false);
+    s.say(b"b.c: a warning");
+    s.step(2, 2, b"link", false);
+    s.end_line()
+}
+
+#[test]
+fn a_terminals_line_is_written_over() with Alloc, Panic {
+    assert_eq(
+        &shown(Some(80), |s| script(s))[..],
+        b"\r\x1b[?7l[0/2] cc a.c\x1b[K\x1b[?7h\r\x1b[?7l[1/2] cc b.c\x1b[K\x1b[?7h\x1b[?7h\nb.c: a warning\n\r\x1b[?7l[2/2] link\x1b[K\x1b[?7h\x1b[?7h\n",
+    );
+    assert_eq(
+        &shown(None, |s| script(s))[..],
+        b"[0/2] cc a.c\n[1/2] cc b.c\nb.c: a warning\n[2/2] link\n",
+    )
+}
+
+#[test]
+fn a_line_that_stays_takes_the_place_of_one_that_does_not() with Alloc, Panic {
+    let got = shown(Some(80), |s| {
+        s.step(0, 2, b"cc a.c", false);
+        s.step(1, 2, b"a \x1b[1mtool\x1b[0m", true)
+    });
+    assert_eq(
+        &got[..],
+        b"\r\x1b[?7l[0/2] cc a.c\x1b[K\x1b[?7h\r\x1b[?7h\x1b[K[1/2] a \x1b[1mtool\x1b[0m\n",
+    )
+}
+
+#[test]
+fn what_is_said_waits_for_a_lent_terminal() with Alloc, Panic {
+    let got = shown(None, |s| {
+        s.lend();
+        s.step(1, 2, b"a", false);
+        s.take_back();
+        s.step(2, 2, b"b", false)
+    });
+    assert_eq(&got[..], b"[1/2] a\n[2/2] b\n")
+}

@@ -1,0 +1,211 @@
+// What statements answer: each test a script and what it prints, an error as a line `! …`.
+use db::{Database};
+use error::{Error};
+use pager::{Setup};
+use query::{Answer};
+use std::buf::{Buf};
+use std::fs::{Dir, Fs};
+use std::memfs::{MemFs, root};
+use std::result::{catch};
+use std::string::{append_fmt};
+use std::test::{assert_eq};
+
+handler Lines(out: &mut Buf<u8>) for Answer with Alloc {
+    fn headings(_names) {}
+    fn row(row) {
+        for i in 0..row.len() {
+            if 0 < i { self.out.push(b'|') };
+            append_fmt(self.out, &row.at(i))
+        };
+        self.out.push(b'\n')
+    }
+}
+
+// Runs every statement of `script`, on the database that `dir` has.
+fn run(dir: &Dir, script: &[u8], out: &mut Buf<u8>) with Alloc {alloc: tail}, Fs local, Panic {
+    let ended: Result<Unit, Error> = catch(|| {
+        let db = Database::open(dir, b"t", Setup {});
+        let at: usize = 0;
+        loop {
+            match next(&mut db, script, &mut at, out) {
+                Ok(false) => break,
+                Ok(true) => (),
+                Err(e) => append_fmt(out, f"! {e}\n"),
+            }
+        }
+    });
+    if let Err(e) = ended { append_fmt(out, f"! {e}\n") }
+}
+
+fn next(
+    db: &mut Database,
+    script: &[u8],
+    at: &mut usize,
+    out: &mut Buf<u8>,
+) -> Result<Bool, Error> with Alloc {alloc: tail}, Fs local, Panic {
+    catch(|| {
+        with Lines(out);
+        db.next(script, at)
+    })
+}
+
+// Runs `script` in one transaction, for a commit costs the interpreter most of a test's steps.
+fn check(script: Str, want: Str) with Alloc {alloc: tail}, Loopback, Panic {
+    check_bytes(script.as_bytes(), want)
+}
+
+fn check_bytes(script: &[u8], want: Str) with Alloc {alloc: tail}, Loopback, Panic {
+    with MemFs(slots());
+    let (all, out): (Buf<u8>, Buf<u8>) = (Buf::from_slice(b"BEGIN;"), Buf::new());
+    all.extend_from_slice(script);
+    run(&root().expect("a root"), &all, &mut out);
+    assert_eq(&out[..], want.as_bytes())
+}
+
+#[test]
+fn expressions_bind_and_compute_as_in_sqlite() with Alloc, Loopback, Panic {
+    check(
+        "SELECT 1 + 2 * 3 - 4, 7 / 2, -7 / 2, -7 % 3, 7 / 2.0, 1 / 0, 'a' || 1 || 'b';
+           SELECT NOT 1 = 2, 1 OR NULL AND 0, NULL = NULL, NULL IS NULL, 2 BETWEEN 1 AND 3 AND 0;
+           SELECT 1 IN (2, NULL), 1 IN (1, NULL), 1 IN (), NULL NOT IN (), -9223372036854775808",
+        "3|3|-3|-1|3.5||a1b\n1|1||1|0\n|1|0|1|-9223372036854775808\n",
+    )
+}
+
+#[test]
+fn functions_answer_as_in_sqlite() with Alloc, Loopback, Panic {
+    check(
+        "SELECT length('café'), upper('café'), substr('hello', -3, 2), substr('hello', 0, 2), abs(-2);
+           SELECT 'abc' LIKE 'A_%', 'abc' LIKE '%b', round(2.5), round(-1.25, 1), coalesce(NULL, 3);
+           SELECT min(3, 1, 2), max('a', 'b'), min(1, NULL), CASE 2 WHEN 1 THEN 'x' WHEN 2 THEN 'y' END",
+        "4|CAFé|ll|h|2\n1|0|3.0|-1.3|3\n1|b||y\n",
+    )
+}
+
+// 1.005 is a little less than it says, 0.125 is halfway.
+#[test]
+fn the_ends_of_round_and_substr() with Alloc, Loopback, Panic {
+    check(
+        "SELECT round(1.005, 2), round(0.125, 2), round(2.675, 2), round(-0.5), round(1e300, 2);
+           SELECT substr('hello', -9223372036854775807 - 1), substr('héllo', 2), substr('hello', 9)",
+        "1.0|0.13|2.67|-1.0|1.0e+300\nhello|éllo|\n",
+    )
+}
+
+#[test]
+fn what_is_wrong_is_said_and_changes_nothing() with Alloc, Loopback, Panic {
+    check(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b INTEGER UNIQUE);
+           INSERT INTO t VALUES (1, 'x', 5), (2, 'y', 5);
+           INSERT INTO t VALUES (1, NULL, 1);
+           INSERT INTO t VALUES (1, 'x', 1.5);
+           INSERT INTO t VALUES (1, 'x');
+           SELECT 9223372036854775807 + 1;
+           SELECT c FROM t;
+           SELECT a + 1 FROM t;
+           SELECT a, count(*) FROM t;
+           SELECT * FROM t, t;
+           SELECT 0x10;
+           SELECT 1e, 1_000;
+           SELECT 'open;
+           SELECT 1",
+        "! t.b must be unique
+! t.a may not be NULL
+! t.b is INTEGER, 1.5 is not
+! 2 values for 3 columns
+! integer overflow
+! no column c
+! a text stands where a number belongs
+! a is neither in GROUP BY nor in an aggregate
+! two tables named t
+! expected an expression, found `0x10`
+! expected an expression, found `1e`
+! expected an expression, found a quote that nothing closes
+",
+    )
+}
+
+#[test]
+fn rows_join_with_and_without_a_match() with Alloc, Loopback, Panic {
+    check(
+        "CREATE TABLE a (x INTEGER, n TEXT); INSERT INTO a VALUES (1, 'one'), (2, 'two'), (NULL, 'none');
+           CREATE TABLE b (x INTEGER, m TEXT); INSERT INTO b VALUES (2, 'zwei'), (2, 'deux'), (NULL, 'nil');
+           SELECT n, m FROM a JOIN b ON a.x = b.x ORDER BY m;
+           SELECT n, m FROM a LEFT JOIN b ON a.x = b.x AND m < 'e' ORDER BY n;
+           SELECT n FROM a LEFT JOIN b ON a.x = b.x WHERE m IS NULL ORDER BY n",
+        "two|deux\ntwo|zwei\nnone|\none|\ntwo|deux\nnone\none\n",
+    )
+}
+
+#[test]
+fn groups_are_summed_and_chosen() with Alloc, Loopback, Panic {
+    check(
+        "CREATE TABLE s (k TEXT, v INTEGER);
+           SELECT count(*), sum(v) FROM s;
+           INSERT INTO s VALUES ('a', 1), ('b', 2), ('a', 3), ('b', NULL), ('c', 2);
+           SELECT k, count(*), count(v), sum(v), avg(v), max(v) FROM s GROUP BY k ORDER BY k;
+           SELECT v, count(*) AS n FROM s GROUP BY v HAVING count(*) > 1;
+           SELECT count(DISTINCT v), k > 'a' AS late FROM s GROUP BY late ORDER BY 1 DESC;
+           SELECT DISTINCT v FROM s ORDER BY v DESC LIMIT 2 OFFSET 1",
+        "0|\na|2|2|4|2.0|3\nb|2|1|2|2.0|2\nc|1|1|2|2.0|2\n2|2\n2|0\n1|1\n2\n1\n",
+    )
+}
+
+#[test]
+fn the_plan_takes_the_best_way() with Alloc, Loopback, Panic {
+    check(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, y TEXT); CREATE INDEX a_xy ON a (x, y);
+           CREATE TABLE b (k INTEGER, z TEXT);
+           EXPLAIN SELECT * FROM a WHERE id = 3 AND x = 1;
+           EXPLAIN SELECT * FROM a WHERE x = 1 AND y > 'm' ORDER BY y;
+           EXPLAIN SELECT * FROM a WHERE id > 10 ORDER BY id;
+           EXPLAIN SELECT * FROM a ORDER BY x LIMIT 1;
+           EXPLAIN SELECT * FROM a JOIN b ON a.id = b.k ORDER BY z;
+           EXPLAIN SELECT * FROM a JOIN b ON a.y = b.z",
+        "search a by its key
+search a by a_xy, 1 equal and a range
+search a by a range of its key
+search a by a_xy, 0 equal
+scan b
+search a by its key
+sort by 1
+scan a
+search b by a hash table
+",
+    )
+}
+
+// `n` is a column of the third table too, which the first `ON` does not see yet.
+#[test]
+fn a_name_in_on_is_of_the_tables_so_far() with Alloc, Loopback, Panic {
+    check(
+        "CREATE TABLE a (n INTEGER); CREATE TABLE b (m INTEGER); CREATE TABLE c (n INTEGER);
+           INSERT INTO a VALUES (1); INSERT INTO b VALUES (1); INSERT INTO c VALUES (2);
+           SELECT * FROM a JOIN b ON n = m JOIN c ON c.n = m + 1;
+           SELECT * FROM a JOIN b ON n = m JOIN c ON n = 2",
+        "1|1|2\n! n is a column of two tables: say which\n",
+    )
+}
+
+#[test]
+fn an_index_goes_by_its_own_name_and_a_tables_own_stays() with Alloc, Loopback, Panic {
+    check(
+        "CREATE TABLE t (n INTEGER UNIQUE); CREATE INDEX \"my index\" ON t (n);
+           DROP INDEX \"my index\"; DROP INDEX \"my index\"; DROP INDEX \"t unique 1\"",
+        "! no index my index\n! an index of a table's own goes with it\n",
+    )
+}
+
+#[test]
+fn a_statement_or_a_transaction_is_forgotten_whole() with Alloc, Loopback, Panic {
+    check(
+        "CREATE TABLE t (n INTEGER UNIQUE); INSERT INTO t VALUES (1);
+           INSERT INTO t VALUES (2), (3), (1); SELECT n FROM t; BEGIN; ROLLBACK; ROLLBACK; SELECT n FROM t",
+        "! t.n must be unique
+1
+! a transaction is open already
+! no transaction is open
+! no table t
+",
+    )
+}

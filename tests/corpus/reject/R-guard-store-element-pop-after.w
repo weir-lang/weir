@@ -2,7 +2,7 @@
 // A guard stores a `buf_ref` of `b`'s element into the outer `r`, which is read after the `Catch` and a `buf_pop` of that slot: the guard's stores dropped the element node, made in the guard and owned by no one, so `r` kept no dependency on it (decision 709, found by its audit).
 //~ ERROR R-Escape @18
 //~ UNCHECKED violation raw
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::get_ref as buf_ref};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::pop as buf_pop, Buf::index_ref as buf_ref};
 struct EP: forget { n: Int }
 handler Catch for Throw { raise throw(m: Str) { () } }
 fn main[al: Alloc, fr: Free]() -> Int {

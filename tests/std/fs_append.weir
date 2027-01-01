@@ -7,7 +7,7 @@ use std::error::{ErrorKind};
 use std::fs::{Dir, Fs, Permissions};
 use std::io::{WriteBuffer};
 use std::memfs::{MemFs, root};
-use std::sim::{failing};
+use std::sim::{Disk, disk_faults, each_fault};
 use std::string::{print};
 use std::test::{assert, assert_eq};
 
@@ -102,17 +102,10 @@ fn a_log_is_made_as_asked() with Alloc, Loopback, Panic {
 fn a_failed_append_is_an_error() with Alloc, Loopback, Panic {
     with MemFs(slots());
     let dir = root().expect("a root");
-    let n = 0;
-    loop {
-        let _ = dir.remove(b"log");
-        let (got, failed) = failing(n, 5, || beside(&dir));
-        if !failed {
-            assert_eq(got, Ok(()));
-            break
-        };
-        assert_eq(got, Err(InputOutputError));
-        n += 1
-    };
+    let n = each_fault(|fault| {
+        let got = disk_faults(Disk { fail: 1, names: 1 }, || beside(&dir));
+        assert_eq(got, if fault.struck() { Err(InputOutputError) } else { Ok(()) })
+    });
     assert_eq(n, 7)
 }
 
@@ -132,10 +125,12 @@ fn gathered(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
 fn a_record_is_gathered_and_written_once() with Alloc, Loopback, Panic {
     with MemFs(slots());
     let dir = root().expect("a root");
-    // Three opens and closes apart, the writes are operations 1 to 3 and the close the 4th.
-    let (got, more) = failing(5, 5, || gathered(&dir));
-    assert_eq(got, Ok(()));
-    assert_eq(more, false);
+    // An open, a write a record, a close.
+    let n = each_fault(|fault| {
+        let got = disk_faults(Disk { fail: 1, names: 1 }, || gathered(&dir));
+        assert_eq(got.is_err(), fault.struck())
+    });
+    assert_eq(n, 5);
     assert(dir.read_all(b"log") == Ok(Buf::from_slice(b"n=0\nn=1\nn=2\n")), "each whole")
 }
 

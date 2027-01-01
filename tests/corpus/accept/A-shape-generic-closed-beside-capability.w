@@ -1,7 +1,7 @@
 // corpus.md §5.T A-shape-generic-closed-beside-capability ✅ R-ShapeStable clause 12: a capability parameter whose effect arguments name neither type parameter leaves both closed, so the position write keeps the item `&T`
 // `next` takes `[k: Peek<Int>]`: only a capability naming `T` or `U` could lend a part of one, so both stay closed and, as in A-shape-generic-two-closed-params, writing `Option<U>` keeps `v: &T` (clauses 11, 12; decision 10132).
 //~ OUTCOME value 12
-use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref as buf_ref};
+use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::index_ref as buf_ref};
 struct List<T>: destruct { vals: Buf<T> }
 effect Peek<A> { tail op peek(x: &A) -> Int; }
 handler PeekInt for Peek<Int> shared { tail peek(x: &Int) { *x } }

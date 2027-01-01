@@ -1,8 +1,8 @@
 // `rt::op`: what an op's operands ask for on every device, and the order answers are reaped in.
 use std::buf::{Buf};
-use std::rand::{Xoshiro, XoshiroRandom, below, next_u64};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below};
 use std::test::{assert, assert_eq};
-use rt::op::{Address, Answer, CONNECT, Completion, EINVAL, Flight, LISTEN, Landed, Op, POLL};
+use rt::op::{Address, Answer, CONNECT, Completion, EINVAL, Flight, INET6, LISTEN, Landed, Op, POLL};
 use rt::op::{READ_AT, RENAMEAT, Request, SHUTDOWN, SOCKNAME, STATAT, TIMEOUT, WRITE_AT, paths};
 use rt::pile::{address};
 use rt::sys::{At};
@@ -30,23 +30,47 @@ fn on(code: i64, b: &Buf<u8>, x: i64, y: i64) -> Op {
 fn an_address_is_the_same_to_c_and_back() with Alloc, Panic {
     with XoshiroRandom(Xoshiro::seed(1));
     for _ in 0..200 {
-        let (ip, port) = (next_u64().wrap::<u32>(), below(65535).wrap::<u16>() + 1);
+        let (ip, port) = (Random.next().wrap::<u32>(), below(65535).wrap::<u16>() + 1);
         let from = record(ip, port);
-        let Ok(Connect(a)) = Request::read(&on(CONNECT, &from, i64::MAX, 0)) else {
+        let Ok(Connect(lent)) = Request::read(&on(CONNECT, &from, i64::MAX, 0)) else {
             Panic.panic("an address")
         };
-        let [first, rest] = a.sockaddr();
+        let a = Address::of(lent);
+        let [first, r1, r2, r3] = a.0;
+        assert_eq(a.len(), 16);
         // The family, then the port and the IP, the high byte first.
         assert_eq(first & 0xFFFF, 2);
         assert_eq(first >> 16 & 0xFF, u64::from(port >> 8));
         assert_eq(first >> 32 & 0xFF, u64::from(ip >> 24));
         assert_eq(first >> 56, u64::from(ip & 0xFF));
-        assert_eq(rest, 0);
-        let b = Address::of_sockaddr([first, rest]).expect("an address");
-        assert_eq(b.sockaddr()[0], first);
-        assert(&b.record()[..] == &from[..], "the record it came as")
+        assert_eq((r1, r2, r3), (0, 0, 0));
+        assert_eq(told(a), from)
     }
-    assert(Address::of_sockaddr([10, 0]) is None, "another family")
+    // An IPv6 one: its octets in order, and the scope of a link's own alone.
+    for (first, scope) in [(0xFEu8, 7u64), (0xFD, 0)] {
+        let from: Buf<u8> = Buf::new();
+        from.resize(24, 0);
+        for i in 0..24usize { from[i] = i.wrap() };
+        (from[0], from[1], from[4], from[5]) = (6, 0, first, 0x80);
+        store_le(&mut from, 20, 7u32);
+        let a = Address::read(&from).ok() ?? Panic.panic("an address");
+        assert_eq((a.family(), a.len()), (INET6, 28));
+        assert_eq(a.0[0] >> 16, 0x0203);
+        assert_eq(
+            (a.0[1] & 0xFFFFFF, a.0[2] >> 56, a.0[3]),
+            (0x0680 << 8 | u64::from(first), 19, scope),
+        );
+        store_le(&mut from, 20, scope.wrap::<u32>());
+        assert_eq(told(a), from)
+    }
+    assert(Address([1, 0, 0, 0]).record(&mut [0; 24]) < 0, "another family")
+}
+
+fn told(a: Address) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    b.resize(24, 0);
+    b.truncate(usize::try_from(a.record(&mut b)) ?? 0);
+    b
 }
 
 #[test]

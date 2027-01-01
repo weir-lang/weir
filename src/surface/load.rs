@@ -221,6 +221,9 @@ impl Loading<'_> {
         // A surface program outside std loads what it names of std (decision 8700); std's own
         // modules, as the entry, and a Core W file's `use` lines see all of it.
         let lazy = opts.std != StdLoad::Whole && !core && in_std == Some(false);
+        // Nor does one of std, as the entry, see more than its `use` lines bring: what it names else
+        // no program that uses it has loaded.
+        let std_alone = opts.std != StdLoad::Whole && !core && in_std == Some(true);
         let outside_std = !core && in_std == Some(false);
         // A program outside std loading all of it is lowered over std's lowering, which the process
         // keeps (`lower::StdBase`), building none of std's files unless it builds that lowering.
@@ -264,13 +267,16 @@ impl Loading<'_> {
                 // and `std::debug` when one writes a hole `{x:?}` (decision 10600); `std::bytes`
                 // when one names a method of a byte view.
                 let debug = ld.shows_debug(sources);
-                let named = match lazy {
+                let named = match lazy || std_alone {
                     true => {
-                        let mut named = ld.prelude_named(sources, &mut written);
+                        let mut named = match lazy {
+                            true => ld.prelude_named(sources, &mut written),
+                            false => vec![false; PRELUDE_TYPE_MODULES.len()],
+                        };
                         named.extend(IMPLICIT_STD_MODULES.iter().map(|_| true));
-                        named.push(ld.interpolates());
-                        named.push(names_byte_method(written.as_ref()));
-                        named.extend(debug.then_some(true));
+                        named.push(lazy && ld.interpolates());
+                        named.push(lazy && names_byte_method(written.as_ref()));
+                        named.extend(debug.then_some(lazy));
                         named
                     }
                     false => Vec::new(),
@@ -317,7 +323,13 @@ impl Loading<'_> {
                 Some(_) => None,
                 None => tree.parsed.then(|| {
                     match crate::stdlib::is_std(Path::new(&ld.files[idx].name)) {
-                        true => Ok(parse::build_std(id, text, node, tree.bodies)),
+                        true => {
+                            let part = tree.std.filter(|_| tree.bodies == Bodies::Skip);
+                            let decls = part.map(|e| std_declarations(e).expect("read"));
+                            let number = |at| decls.expect("a part of a file").number(at);
+                            let numbers = decls.map(|_| &number as &dyn Fn(u32) -> usize);
+                            Ok(parse::build_std(id, text, node, tree.bodies, numbers))
+                        }
                         false => parse::build(id, text, node),
                     }
                 }),
@@ -933,7 +945,7 @@ fn std_tree(std: Embedded) -> Option<Arc<cst::Node>> {
 /// file).
 pub(super) fn std_file(std: Embedded) -> Option<ast::File> {
     let node = std_tree(std)?;
-    let mut file = parse::build_std(std.file_id(), std.text(), &node, Bodies::Parse);
+    let mut file = parse::build_std(std.file_id(), std.text(), &node, Bodies::Parse, None);
     for u in &mut file.uses {
         if let ast::UseNames::One(one) = &u.names {
             let path = (u.path.iter().map(|p| p.name.as_str()))
@@ -1022,6 +1034,7 @@ fn rooted_paths(
 mod tests {
     use super::*;
     use crate::stdlib::{FILES, ROOT};
+    use crate::surface::StdDeclarations;
 
     /// Every std module parses without errors, so `std_tree` serves it, and the tree it serves
     /// is the one a parse under any file id gives; `Embedded::of` names no other text at the
@@ -1091,11 +1104,25 @@ mod tests {
         file
     }
 
+    /// An item is found by its span, which starts after its inline hint, on a line of its own or
+    /// not.
+    #[test]
+    fn a_hinted_std_item_is_found_by_its_span() {
+        let id = FileId::User(7);
+        let text = "fn a() {}\n\n/// Said.\n#[inline(always)]\npub fn b() {}\n#[cold] fn c() {}\n";
+        let (tree, _) = parse::parse(id, text);
+        let whole = parse::build_std(id, text, &tree, Bodies::Parse);
+        let decls = StdDeclarations::read(text).expect("declared");
+        assert_eq!(whole.items.len(), 3);
+        for item in &whole.items {
+            assert!(decls.build(id, item.span.lo).0 == *item, "{:?}", item.span);
+        }
+    }
+
     /// What a program declaring only what it reaches reads of each std file is what a whole
     /// parse gives: the declarations tree holds every token, and builds the whole parse's AST
     /// with each body empty; each item parsed alone from its tokens is the whole parse's node,
-    /// and builds alone as the whole file builds it (no std item writes an in-place length,
-    /// whose `const` the file numbers); its words are in text order; and each lazy line of the
+    /// and builds alone as the whole file builds it; its words are in text order; and each lazy line of the
     /// file is reached as over the whole tree.
     #[test]
     fn std_items_parse_alone_as_in_their_file() {
@@ -1105,18 +1132,25 @@ mod tests {
             let tree = std_tree(std).expect("parsed");
             let decls = std_declarations(std).expect("declared");
             assert_eq!(decls.tree.text(text), *text, "{file}");
-            let whole = parse::build_std(id, text, &tree, Bodies::Parse);
-            let declared = parse::build_std(id, text, &decls.tree, Bodies::Skip);
-            assert!(declared == declarations(whole.clone()), "{file}");
+            let whole = parse::build_std(id, text, &tree, Bodies::Parse, None);
+            let number = |at| decls.number(at);
+            let declared = parse::build_std(id, text, &decls.tree, Bodies::Skip, Some(&number));
+            let mut empty = declarations(whole.clone());
+            // What a body lifts, its declarations lack.
+            empty.items.retain(|i| {
+                !matches!(&i.kind, ast::ItemKind::Const(c) if c.lifted.is_some())
+                    || declared.items.contains(i)
+            });
+            assert!(declared == empty, "{file}");
             let nodes: Vec<&cst::Node> = (tree.child_nodes())
                 .filter(|n| n.kind != cst::SyntaxKind::Use)
                 .collect();
             let written = nodes.len();
             let mut lifted = Vec::new();
             for (n, item) in nodes.into_iter().zip(&whole.items) {
-                let alone = decls.item(n.lo);
+                let alone = decls.item(item.span.lo);
                 assert!(alone.node == *n, "{file} at {}", n.lo);
-                let (built, extra) = decls.build(id, n.lo);
+                let (built, extra) = decls.build(id, item.span.lo);
                 assert!(built == *item, "{file} at {}", n.lo);
                 lifted.extend(extra);
                 assert!(alone.words.windows(2).all(|w| w[0].0 < w[1].0), "{file}");

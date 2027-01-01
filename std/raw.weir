@@ -1,9 +1,32 @@
-//! The raw-memory built-ins `unsafe` code is written with: raw pointers (`Ptr`), raw allocation
-//! of typed slots (`alloc_raw`, `realloc_raw`, `free_raw`), storage blocks (`Mem`) and the
-//! layouts allocators are asked for (`Layout`). A program needs this module only to implement a
-//! data structure or an allocator over memory it manages itself; safe code uses `std::buf`'s
-//! `Buf`, `std::slice`'s views and boxes (`Box::new`) instead, which are built on it and keep its
-//! obligations for their callers.
+//! Raw pointers and memory, for `unsafe` code that builds a container or an allocator of its own.
+//! Safe code uses `std::buf`'s `Buf`, `std::slice`'s views and boxes (`Box::new`) instead, which
+//! are built on it and keep its obligations for their callers; a graph or a list with links is
+//! easier over [`std::id`]. Here are raw pointers (`Ptr`), raw allocation of typed slots
+//! (`alloc_raw`, `realloc_raw`, `free_raw`), storage blocks (`Mem`) and the layouts allocators are
+//! asked for (`Layout`). C's `memcpy` is [`ptr_copy`], and for slices `copy_from_slice`. Text for a
+//! C function is [`std::cstr`]'s.
+//!
+//! ```weir
+//! use std::raw::{alloc_raw, free_raw, ptr_offset, ptr_read, ptr_write};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Stdout {
+//!     let p = alloc_raw::<Int>(2);
+//!     // Both slots are written before they are read, and the block is freed once, with its length.
+//!     let sum = unsafe {
+//!         ptr_write(p, 3);
+//!         ptr_write(ptr_offset(p, 1), 4);
+//!         let sum = ptr_read(p) +% ptr_read(ptr_offset(p, 1));
+//!         free_raw(p, 2);
+//!         sum
+//!     };
+//!     println(&sum)
+//! }
+//!
+//! //> 7
+//! //> outcome: value ()
+//! //> trace:
+//! ```
 //!
 //! Most of these built-ins are unsafe: written outside `unsafe { … }` they are R-UnsafeScope.
 //! A file inside a package may hold an `unsafe` block only when its package's `weir.pkg` lists
@@ -52,7 +75,7 @@ pub type Ptr<T>;
 /// It is linear and portable, and safe code can neither split it nor change its address or
 /// size: an `Alloc` handler's clauses take one (`fn free(m: Mem)`), lend one (`fn resize(m: &mut
 /// Mem, l: Layout)`) or give one back, and `discard m` drops one deliberately (core.md
-/// R-UnsafeScope; decisions 653, 668). Only `unsafe` code makes one from bytes (`mem_from_ptr`)
+/// R-UnsafeScope). Only `unsafe` code makes one from bytes (`mem_from_ptr`)
 /// or takes its address (`mem_ptr`, `mem_into_ptr`).
 #[builtin]
 pub type Mem;
@@ -269,6 +292,10 @@ pub fn ptr_is_null<T, r>(p: Ptr<T> in r) -> Bool;
 /// check applies to it and no integer becomes a pointer into a Weir region (R-Provenance clause
 /// 4). The interpreter holds no memory C owns: there a nonzero one is an opaque handle a linked
 /// extern's model hands out and takes back, and an access through it is a `raw` violation.
+///
+/// The address names no lender, so a function that calls this and whose result holds a borrow
+/// declares what that borrows: `-> &{self} T`, or `-> &{} T` where no parameter lends it (R-Escape
+/// clause 2).
 #[builtin]
 pub fn ptr_from_addr<T>(a: usize) -> Ptr<T> in foreign;
 

@@ -1,7 +1,7 @@
 // corpus.md §5.W.3 A-entry-inert-slice-get ✅ R-EntryFact: `slice_replace(&mut *out, i, slice_get(&*out, i) +% 1u8)` under the loop's `i < out.len`
 // The assigned value calls `slice_get`, whose parameters are a shared slice and an index: its footprint writes nothing and it takes no capability, so evaluating the arguments changes no term and `i < out.len` stands for `i < s.len` (decision 444 gap (i)). Value 8.
 //~ OUTCOME value 8
-use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get as buf_get, Buf::slice_mut as buf_slice_mut};
+use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::index as buf_get, Buf::slice_mut as buf_slice_mut};
 use std::slice::{index as slice_get, replace_at as slice_replace};
 fn bump(out: &mut Slice u8) -> Unit {
     let i = 0usize;

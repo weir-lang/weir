@@ -1,0 +1,595 @@
+//! zip files: entries stored or deflated, in files past 4 GiB too (zip64), read by the list at
+//! the end and written front to back. Not encrypted ones, and not those cut into parts.
+
+use entry::{Entry, Kind};
+use error::{Error};
+use std::buf::{Buf};
+use std::calendar::{Date, DateTime, Time, Timestamp};
+use std::compress::{Compressor, Decompressor, Deflate, Level};
+use std::error::{ErrorKind};
+use std::fs::{Fs, Reader, Writer};
+use std::hash::{crc32};
+use std::utf8::{valid_up_to};
+use std::wire::{Cursor, put_u16_le, put_u32_le, put_u64_le};
+
+const LOCAL: u32 = 0x04034B50;
+const CENTRAL: u32 = 0x02014B50;
+const END: u32 = 0x06054B50;
+const END64: u32 = 0x06064B50;
+const LOCATOR64: u32 = 0x07064B50;
+
+// The end record, and the longest comment after it.
+const END_LEN: usize = 22;
+const COMMENT: usize = 65535;
+
+// Extra fields: the sizes that need 64 bits, and the time since 1970.
+const ZIP64: u16 = 1;
+const UNIX_TIME: u16 = 0x5455;
+
+const STORED: u16 = 0;
+const DEFLATED: u16 = 8;
+
+/// The list of a zip file's entries, being read.
+pub struct ZipReader {
+    // Where the list goes on, where it ends, how many entries were read and how many the file's end
+    // says there are.
+    at: usize,
+    end: usize,
+    read: u64,
+    count: u64,
+    // What stands before the archive, a program that unpacks it for one: every place in the list
+    // counts from its end.
+    base: usize,
+}
+
+/// An entry of the list, and where its bytes are.
+pub struct Listed {
+    pub entry: Entry,
+    method: u16,
+    encrypted: Bool,
+    crc: u32,
+    // The bytes it takes in the file, and where its own header is.
+    packed: u64,
+    header: usize,
+}
+
+impl ZipReader {
+    /// Finds the list of the zip file `f`.
+    pub fn open(f: &Reader) -> Result<ZipReader, Error> with Alloc, Fs local portable {
+        let size = f.size()?;
+        let from = size -| (END_LEN + COMMENT);
+        let tail: Buf<u8> = Buf::new();
+        tail.resize(size -% from, 0);
+        f.read_exact_at(&mut tail, from)?;
+        let tail = tail.as_slice();
+        let i = find_end(tail) ?? return Err(NoList);
+        let end = End::read(&tail[i..]) ?? return Err(NoList);
+        // Where the list ends: at the first of the records after it.
+        let stop = from +% i;
+        if end.is_full() {
+            let locator = [0u8; 20];
+            if locator.len() <= stop {
+                f.read_exact_at(&mut locator, stop - locator.len())?;
+                let c = Cursor::new(&locator);
+                if c.get_u32_le() == Some(LOCATOR64) {
+                    c.get_u32_le();
+                    let at = c.get_u64_le() ?? 0;
+                    (end, stop) = end64(f, at, stop)?
+                }
+            }
+        };
+        if end.part != 0 { return Err(Parts) };
+        let len = usize::try_from(end.len) ?? return Err(NoList);
+        let at = usize::try_from(end.at) ?? return Err(NoList);
+        if stop < len { return Err(NoList) };
+        let start = stop - len;
+        if start < at { return Err(NoList) };
+        Ok(ZipReader { at: start, end: stop, read: 0, count: end.count, base: start - at })
+    }
+
+    /// The next entry of the list, `None` after the last. The list is read to where it ends, whatever
+    /// number the file says: a file with one entry for whoever believes that and three for others is
+    /// told, `Count`, once all were read.
+    pub fn next(&mut self, f: &Reader) -> Result<Option<Listed>, Error> with
+        Alloc,
+        Fs local portable,
+    {
+        let at = self.at;
+        let left = self.end -| at;
+        // The number has 16 bits, which programs that know no zip64 let it pass.
+        if left == 0 {
+            return if (self.read ^ self.count) & 0xFFFF == 0 { Ok(None) } else { Err(Count) }
+        };
+        self.read +%= 1;
+        let h = [0u8; 46];
+        if left < h.len() { return Err(NoList) };
+        f.read_exact_at(&mut h, at)?;
+        let fields = Fields::read(&h) ?? return Err(NoList);
+        let len = fields.name +% fields.extra +% fields.comment;
+        if left - h.len() < len { return Err(NoList) };
+        let rest: Buf<u8> = Buf::new();
+        rest.resize(fields.name +% fields.extra, 0);
+        f.read_exact_at(&mut rest, at +% h.len())?;
+        self.at = at +% h.len() +% len;
+        Ok(Some(listed(&fields, &rest, self.base)?))
+    }
+}
+
+// The end record, or both of them, of a zip file.
+struct End: copy {
+    part: u32,
+    count: u64,
+    len: u64,
+    at: u64,
+}
+
+impl End {
+    fn read(b: &[u8]) -> Option<End> {
+        let c = Cursor::new(b);
+        c.get_u32_le()?;
+        let part = u32::from(c.get_u16_le()?);
+        c.get_u16_le()?;
+        c.get_u16_le()?;
+        let count = u64::from(c.get_u16_le()?);
+        let len = u64::from(c.get_u32_le()?);
+        Some(End { part, count, len, at: u64::from(c.get_u32_le()?) })
+    }
+
+    // Whether a field has the value that says to look in the zip64 record.
+    fn is_full(&self) -> Bool {
+        self.count == 0xFFFF || self.len == 0xFFFFFFFF || self.at == 0xFFFFFFFF
+    }
+}
+
+// The zip64 end record, which its locator says is at `at`, and where it is: what stands before the
+// archive moves it, so it is also looked for right before the locator.
+fn end64(f: &Reader, at: u64, locator: usize) -> Result<(End, usize), Error> with
+    Fs local portable,
+{
+    let b = [0u8; 56];
+    let near = locator -| (20 + b.len());
+    for at in [usize::try_from(at) ?? near, near] {
+        if f.read_exact_at(&mut b, at).is_err() { continue };
+        let c = Cursor::new(&b);
+        if c.get_u32_le() != Some(END64) { continue };
+        // Its length and the versions.
+        c.take(12);
+        let part = c.get_u32_le() ?? 0;
+        c.take(12);
+        let count = c.get_u64_le() ?? 0;
+        let len = c.get_u64_le() ?? 0;
+        return Ok((End { part, count, len, at: c.get_u64_le() ?? 0 }, at))
+    };
+    Err(NoList)
+}
+
+// Where the end record is: the last place its signature stands with a comment that ends the file.
+fn find_end(tail: &[u8]) -> Option<usize> ensures Some(i) => i <= tail.len {
+    if tail.len() < END_LEN { return None };
+    let i = tail.len() - END_LEN;
+    loop {
+        if i <= tail.len() - END_LEN && load_le::<u32>(tail, i) == END {
+            if usize::from(load_le::<u16>(tail, i + 20)) == tail.len() - i - END_LEN {
+                return Some(i)
+            }
+        };
+        if i == 0 { return None };
+        i -= 1
+    }
+}
+
+// The fields of a list's entry whose length is fixed.
+struct Fields: copy {
+    host: u8,
+    flags: u16,
+    method: u16,
+    time: u16,
+    date: u16,
+    crc: u32,
+    packed: u64,
+    size: u64,
+    name: usize,
+    extra: usize,
+    comment: usize,
+    attributes: u32,
+    header: u64,
+}
+
+impl Fields {
+    fn read(b: &[u8]) -> Option<Fields> {
+        let c = Cursor::new(b);
+        if c.get_u32_le()? != CENTRAL { return None };
+        c.get_u8()?;
+        let host = c.get_u8()?;
+        c.get_u16_le()?;
+        let flags = c.get_u16_le()?;
+        let method = c.get_u16_le()?;
+        let time = c.get_u16_le()?;
+        let date = c.get_u16_le()?;
+        let crc = c.get_u32_le()?;
+        let packed = u64::from(c.get_u32_le()?);
+        let size = u64::from(c.get_u32_le()?);
+        let name = usize::from(c.get_u16_le()?);
+        let extra = usize::from(c.get_u16_le()?);
+        let comment = usize::from(c.get_u16_le()?);
+        c.get_u32_le()?;
+        let attributes = c.get_u32_le()?;
+        let header = u64::from(c.get_u32_le()?);
+        Some(Fields {
+            host,
+            flags,
+            method,
+            time,
+            date,
+            crc,
+            packed,
+            size,
+            name,
+            extra,
+            comment,
+            attributes,
+            header,
+        })
+    }
+}
+
+fn listed(h: &Fields, rest: &[u8], base: usize) -> Result<Listed, Error> with Alloc {
+    if rest.len() < h.name { return Err(BadEntry) };
+    let (path, extra) = (&rest[..h.name], Cursor::new(&rest[h.name..]));
+    let (packed, size, header) = (h.packed, h.size, h.header);
+    let mtime = dos_time(h.date, h.time);
+    while let (Some(id), Some(len)) = (extra.get_u16_le(), extra.get_u16_le()) {
+        let c = Cursor::new(extra.take(usize::from(len)) ?? break);
+        match id {
+            // It holds the fields that are full, in this order.
+            ZIP64 => {
+                if size == 0xFFFFFFFF { size = c.get_u64_le() ?? return Err(BadEntry) };
+                if packed == 0xFFFFFFFF { packed = c.get_u64_le() ?? return Err(BadEntry) };
+                if header == 0xFFFFFFFF { header = c.get_u64_le() ?? return Err(BadEntry) }
+            },
+            UNIX_TIME => if (c.get_u8() ?? 0) & 1 != 0 {
+                mtime = Int::from(c.get_i32_le() ?? return Err(BadEntry))
+            },
+            _ => (),
+        }
+    };
+    let mode = h.attributes >> 16;
+    let unix = h.host == 3 && mode != 0;
+    let of_mode = if unix { mode & 0o170000 } else { 0 };
+    let kind = if of_mode == 0o120000 {
+        Symlink
+    } else if path.ends_with(b"/") || of_mode == 0o040000 || h.attributes & 0x10 != 0 {
+        Directory
+    } else {
+        File
+    };
+    let mode = if unix { mode & 0o7777 } else if kind == Directory { 0o755 } else { 0o644 };
+    let header = usize::try_from(header).and_then(|at| at.checked_add(base)) ?? return Err(
+        BadEntry,
+    );
+    Ok(Listed {
+        entry: Entry { path: path.to_buf(), kind, link: Buf::new(), size, mode, mtime },
+        method: h.method,
+        encrypted: h.flags & 1 != 0,
+        crc: h.crc,
+        packed,
+        header,
+    })
+}
+
+// A date and time as MS-DOS packs them, taken for UTC: 1980 where they are none.
+fn dos_time(date: u16, time: u16) -> Int {
+    let day = Date::new(
+        1980 + Int::from(date >> 9),
+        (date >> 5 & 15).wrap::<u8>(),
+        (date & 31).wrap::<u8>(),
+    );
+    let of_day = Time::new(
+        (time >> 11).wrap::<u8>(),
+        (time >> 5 & 63).wrap::<u8>(),
+        (time & 31).wrap::<u8>() *% 2,
+        0,
+    );
+    match day {
+        Some(day) => DateTime::new(day, of_day ?? Time::MIDNIGHT).to_timestamp().as_secs(),
+        None => 315532800,
+    }
+}
+
+fn to_dos_time(mtime: Int) -> (u16, u16) {
+    let t = Timestamp::from_secs(mtime) ?? Timestamp::UNIX_EPOCH;
+    let (day, time) = (t.to_date_time().date(), t.to_date_time().time());
+    // It counts from 1980 to 2107.
+    if day.year() < 1980 { return (1 << 5 | 1, 0) };
+    if 2107 < day.year() { return (0xFF9F, 0xBF7D) };
+    let year = (day.year() -% 1980).wrap::<u16>();
+    (year << 9 | u16::from(day.month()) << 5 | u16::from(day.day()), u16::from(
+        time.hour(),
+    ) << 11 | u16::from(time.minute()) << 5 | u16::from(time.second()) >> 1)
+}
+
+/// The bytes of a zip file's entries, one entry after another.
+pub struct ZipData {
+    z: Decompressor,
+    method: u16,
+    // Where the next bytes are in the file, and how many of them are the entry's.
+    at: usize,
+    packed: u64,
+    // The bytes still to come out, the checksum they shall have and the one they have so far.
+    left: u64,
+    want: u32,
+    crc: u32,
+}
+
+impl ZipData {
+    pub fn new() -> ZipData with Alloc {
+        ZipData {
+            z: Decompressor::new(Deflate),
+            method: STORED,
+            at: 0,
+            packed: 0,
+            left: 0,
+            want: 0,
+            crc: 0,
+        }
+    }
+
+    /// Goes to the bytes of `e`.
+    pub fn start(&mut self, f: &Reader, e: &Listed) -> Result<Unit, Error> with Fs local portable {
+        if e.encrypted { return Err(Encrypted) };
+        if e.method != STORED && e.method != DEFLATED { return Err(Method(e.method)) };
+        if e.method == STORED && e.packed != e.entry.size { return Err(BadEntry) };
+        let h = [0u8; 30];
+        f.read_exact_at(&mut h, e.header)?;
+        if load_le::<u32>(&h, 0) != LOCAL { return Err(BadEntry) };
+        // A program that reads from front to back goes by this header and not by the list: where the two
+        // differ it would see another file.
+        let name = e.entry.path.as_slice();
+        if load_le::<u16>(&h, 8) != e.method || usize::from(load_le::<u16>(&h, 26)) != name.len() {
+            return Err(BadEntry)
+        };
+        let at = e.header +% h.len();
+        for part in name.chunks(256) {
+            let b = [0u8; 256];
+            if b.len() < part.len() { return Err(BadEntry) };
+            f.read_exact_at(&mut b[..part.len()], at)?;
+            if &b[..part.len()] != part { return Err(BadEntry) };
+            at +%= part.len()
+        };
+        self.z.reset();
+        self.method = e.method;
+        self.at = at +% usize::from(load_le::<u16>(&h, 28));
+        self.packed = e.packed;
+        self.left = e.entry.size;
+        self.want = e.crc;
+        self.crc = 0;
+        Ok(())
+    }
+
+    /// Copies the entry's next bytes into `b` and answers their count, 0 at its end, where the
+    /// checksum was compared.
+    pub fn read(&mut self, f: &Reader, b: &mut [u8]) -> Result<usize, Error> with
+        Fs local portable ensures Ok(n) => n <= b.len {
+        let (at, packed) = (self.at, self.packed);
+        let from = |b: &mut [u8]| {
+            let most = usize::try_from(packed) ?? b.len();
+            let part = if most < b.len() { &mut b[..most] } else { b };
+            if part.is_empty() { return Ok(0usize) };
+            let n = f.read_next(part, &mut at)?;
+            packed -|= n.wrap::<u64>();
+            Ok(n)
+        };
+        let n = if self.method == STORED { from(b)? } else { self.z.read(b, from)? };
+        self.at = at;
+        self.packed = packed;
+        if b.len() < n { return Err(System(InputOutputError)) };
+        self.crc = crc32(self.crc, &b[..n]);
+        // Neither more nor less than the list says.
+        if n == 0 && b.len() != 0 {
+            if self.left != 0 { return Err(BadEntry) };
+            if self.crc != self.want { return Err(Changed) }
+        };
+        if self.left < n.wrap::<u64>() { return Err(BadEntry) };
+        self.left -%= n.wrap::<u64>();
+        Ok(n)
+    }
+}
+
+/// A zip file being written. What it holds grows by the entries' names and some 100 bytes each: the
+/// list that ends the file.
+pub struct ZipWriter {
+    z: Compressor,
+    list: Buf<u8>,
+    count: u64,
+}
+
+impl ZipWriter {
+    pub fn new(level: Level) -> ZipWriter with Alloc {
+        ZipWriter { z: Compressor::new(Deflate, level), list: Buf::new(), count: 0 }
+    }
+
+    /// Writes the entry `e`, its bytes from the source `from`, at the end of `w`. `e.size` is what
+    /// they are thought to come to: the list says what came.
+    pub fn add(
+        &mut self,
+        w: &mut Writer,
+        e: &Entry,
+        from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
+    ) -> Result<Unit, ErrorKind> with Alloc, Fs local portable {
+        if 65535 < e.path.len() { return Err(InvalidFilename) };
+        let start = w.position();
+        let method = if e.kind == File && e.size != 0 { DEFLATED } else { STORED };
+        // A size past 32 bits has a place of its own, which must be there before the size is known.
+        let long = 0xF0000000 <= e.size;
+        let h: Buf<u8> = Buf::new();
+        put_u32_le(&mut h, LOCAL);
+        let unknown = if long { u64::MAX } else { 0 };
+        put_common(&mut h, e, method, 0, unknown, unknown, long);
+        put_u16_le(&mut h, e.path.len().wrap::<u16>());
+        put_u16_le(&mut h, if long { 29 } else { 9 });
+        h.extend_from_slice(&e.path);
+        put_time(&mut h, e);
+        if long {
+            put_u16_le(&mut h, ZIP64);
+            put_u16_le(&mut h, 16);
+            put_u64_le(&mut h, 0);
+            put_u64_le(&mut h, 0)
+        };
+        w.write_all(&h)?;
+        let data = w.position();
+        let b = [0u8; 32768];
+        let (crc, size) = (0u32, 0u64);
+        loop {
+            let n = match from(&mut b) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(Interrupted) => continue,
+                Err(e) => return Err(e),
+            };
+            if b.len() < n { return Err(InputOutputError) };
+            crc = crc32(crc, &b[..n]);
+            size +%= n.wrap::<u64>();
+            if method == STORED {
+                w.write_all(&b[..n])?
+            } else {
+                self.z.write_all(&b[..n], |b| w.write_all(b).map(|_| b.len()))?
+            }
+        };
+        if method == DEFLATED { self.z.finish(|b| w.write_all(b).map(|_| b.len()))? };
+        let packed = (w.position() -% data).wrap::<u64>();
+        // What was not known is written over.
+        let known: Buf<u8> = Buf::new();
+        put_u32_le(&mut known, crc);
+        if long {
+            w.write_all_at(&known, start +% 14)?;
+            known.clear();
+            put_u64_le(&mut known, size);
+            put_u64_le(&mut known, packed);
+            w.write_all_at(&known, data -% 16)?
+        } else {
+            if full(size) == u32::MAX || full(packed) == u32::MAX { return Err(FileTooLarge) };
+            put_u32_le(&mut known, full(packed));
+            put_u32_le(&mut known, full(size));
+            w.write_all_at(&known, start +% 14)?
+        };
+        self.count +%= 1;
+        self.put_listed(e, method, crc, packed, size, start.wrap::<u64>());
+        Ok(())
+    }
+
+    // Appends the entry to the list.
+    fn put_listed(
+        &mut self,
+        e: &Entry,
+        method: u16,
+        crc: u32,
+        packed: u64,
+        size: u64,
+        start: u64,
+    ) with Alloc {
+        let wide: Buf<u8> = Buf::new();
+        for v in [size, packed, start] { if full(v) == u32::MAX { put_u64_le(&mut wide, v) } };
+        let out = &mut self.list;
+        put_u32_le(out, CENTRAL);
+        // Made on Unix: the mode is in the attributes.
+        put_u16_le(out, 3 << 8 | 45);
+        put_common(out, e, method, crc, packed, size, !wide.is_empty());
+        put_u16_le(out, e.path.len().wrap::<u16>());
+        put_u16_le(out, 9 +% if wide.is_empty() { 0 } else { wide.len().wrap::<u16>() +% 4 });
+        // No comment, no other part, and nothing known of the bytes.
+        put_u16_le(out, 0);
+        put_u16_le(out, 0);
+        put_u16_le(out, 0);
+        let kind = match e.kind {
+            Directory => 0o040000,
+            Symlink => 0o120000,
+            _ => 0o100000,
+        };
+        put_u32_le(
+            out,
+            (kind | e.mode & 0o7777) << 16 | if e.kind == Directory { 0x10 } else { 0 },
+        );
+        put_u32_le(out, full(start));
+        out.extend_from_slice(&e.path);
+        put_time(out, e);
+        if !wide.is_empty() {
+            put_u16_le(out, ZIP64);
+            put_u16_le(out, wide.len().wrap::<u16>());
+            out.extend_from_slice(&wide)
+        }
+    }
+
+    /// Writes the list and what ends the file, and empties the list.
+    pub fn finish(&mut self, w: &mut Writer) -> Result<Unit, ErrorKind> with
+        Alloc,
+        Fs local portable,
+    {
+        let at = w.position().wrap::<u64>();
+        let len = self.list.len().wrap::<u64>();
+        let out = &mut self.list;
+        if 0xFFFF <= self.count || full(len) == u32::MAX || full(at) == u32::MAX {
+            put_u32_le(out, END64);
+            put_u64_le(out, 44);
+            put_u16_le(out, 3 << 8 | 45);
+            put_u16_le(out, 45);
+            put_u64_le(out, 0);
+            put_u64_le(out, self.count);
+            put_u64_le(out, self.count);
+            put_u64_le(out, len);
+            put_u64_le(out, at);
+            put_u32_le(out, LOCATOR64);
+            put_u32_le(out, 0);
+            put_u64_le(out, at +% len);
+            put_u32_le(out, 1)
+        };
+        let count = if self.count < 0xFFFF { self.count.wrap::<u16>() } else { 0xFFFF };
+        put_u32_le(out, END);
+        put_u32_le(out, 0);
+        put_u16_le(out, count);
+        put_u16_le(out, count);
+        put_u32_le(out, full(len));
+        put_u32_le(out, full(at));
+        put_u16_le(out, 0);
+        w.write_all(out)?;
+        out.clear();
+        self.count = 0;
+        Ok(())
+    }
+}
+
+// `v` as a field of 32 bits, whose greatest value says that `v` stands elsewhere.
+fn full(v: u64) -> u32 {
+    v.sat::<u32>()
+}
+
+// The fields that an entry's own header and its place in the list have alike.
+fn put_common(
+    out: &mut Buf<u8>,
+    e: &Entry,
+    method: u16,
+    crc: u32,
+    packed: u64,
+    size: u64,
+    long: Bool,
+) with Alloc {
+    put_u16_le(out, if long { 45 } else { 20 });
+    // The name is UTF-8, where that is more than ASCII.
+    put_u16_le(
+        out,
+        if valid_up_to(&e.path) == e.path.len() && !e.path.is_ascii() { 1 << 11 } else { 0 },
+    );
+    put_u16_le(out, method);
+    let (date, time) = to_dos_time(e.mtime);
+    put_u16_le(out, time);
+    put_u16_le(out, date);
+    put_u32_le(out, crc);
+    put_u32_le(out, full(packed));
+    put_u32_le(out, full(size))
+}
+
+fn put_time(out: &mut Buf<u8>, e: &Entry) with Alloc {
+    put_u16_le(out, UNIX_TIME);
+    put_u16_le(out, 5);
+    out.push(1);
+    put_u32_le(out, e.mtime.sat::<i32>().wrap::<u32>())
+}

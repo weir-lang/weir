@@ -1,0 +1,599 @@
+// The functions of `string`.
+//
+// A subject and a pattern stay the heap's: they are lent for one search at a time, and what a
+// match found is places. Nothing here can free them, for they are in the arguments' registers.
+use std::buf::{Buf};
+use std::bytes::{put_hex, repeat};
+use std::string::{append_fmt};
+use args::{Args};
+use code::{Proto};
+use heap::{Closure};
+use library::{put_value};
+use native::{Native};
+use number::{put_exponent, put_fixed, put_general, put_hex_float};
+use pattern::{Capture, is_plain};
+use table::{Table};
+use value::{StrId, Value};
+use vm::{Runs, Vm};
+
+// The longest string a function makes.
+pub const MAX_LENGTH: usize = 1 << 31;
+
+pub fn call(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Runs {
+    let s = match a.native {
+        Char => {
+            let out: Buf<u8> = Buf::new();
+            for i in 1..=a.count {
+                let code = a.integer(vm, protos, i);
+                out.push(u8::try_from(code) ?? a.fail(vm, protos, i, b"value out of range"))
+            };
+            return give(vm, a, out)
+        },
+        GMatchNext => return gmatch_next(vm, protos, a),
+        _ => a.string(vm, protos, 1),
+    };
+    match a.native {
+        Len => {
+            let n = vm.heap.bytes(s).len();
+            a.give(vm, Integer(n.wrap()))
+        },
+        Sub => {
+            let (first, last) = (a.integer_or(vm, protos, 2, 1), a.integer_or(vm, protos, 3, -1));
+            let (from, to) = span(first, last, vm.heap.bytes(s).len());
+            let part = vm.heap.substring(s, from, to);
+            a.give(vm, String(part))
+        },
+        Upper => {
+            let out = vm.heap.bytes(s).to_ascii_uppercase();
+            give(vm, a, out)
+        },
+        Lower => {
+            let out = vm.heap.bytes(s).to_ascii_lowercase();
+            give(vm, a, out)
+        },
+        Reverse => {
+            let out = Buf::from_slice(vm.heap.bytes(s));
+            out.reverse();
+            give(vm, a, out)
+        },
+        Rep => {
+            let n = a.integer(vm, protos, 2);
+            let separator = if a.get(vm, 3) is Nil { None } else { Some(a.string(vm, protos, 3)) };
+            if n <= 0 { return give(vm, a, Buf::new()) };
+            let n = n.wrap::<usize>();
+            let gap = match separator {
+                Some(t) => vm.heap.bytes(t).len(),
+                None => 0,
+            };
+            let length = (vm.heap.bytes(s).len() + gap) *| n;
+            if MAX_LENGTH < length { vm.fail(protos, b"resulting string too large") };
+            vm.demand(length);
+            let Some(t) = separator else {
+                let out = repeat(vm.heap.bytes(s), if length == 0 { 0 } else { n }) ?? Buf::new();
+                return give(vm, a, out)
+            };
+            let out: Buf<u8> = Buf::with_capacity(length);
+            out.extend_from_slice(vm.heap.bytes(s));
+            for _ in 1..n {
+                out.extend_from_slice(vm.heap.bytes(t));
+                out.extend_from_slice(vm.heap.bytes(s))
+            };
+            give(vm, a, out)
+        },
+        Byte => {
+            let first = a.integer_or(vm, protos, 2, 1);
+            let last = a.integer_or(vm, protos, 3, first);
+            let (from, to) = span(first, last, vm.heap.bytes(s).len());
+            vm.make_room(protos, a.at + (to - from) + 1);
+            for i in from..to {
+                let c = vm.heap.bytes(s)[i];
+                vm.stack[a.at + i - from] = Integer(i64::from(c))
+            };
+            to - from
+        },
+        Format => format(vm, protos, a, s),
+        Find | Match => search(vm, protos, a, s),
+        GMatch => {
+            let p = a.string(vm, protos, 2);
+            // What it goes on with: the subject, the pattern, the place, the end of the last match.
+            let length = vm.heap.bytes(s).len();
+            let from = start(a.integer_or(vm, protos, 3, 1), length) ?? length + 1;
+            let state = vm.heap.add_table(Table::with_room(4, 0));
+            vm.heap.set_items(state, 0, &[String(s), String(p), Integer(from.wrap()), Integer(-1)]);
+            let ups = Buf::from_slice(&[Library(GMatchNext), Value::Table(state)]);
+            // Function 0 of every program calls its first upvalue with its second.
+            let c = vm.heap.add_closure(Closure { proto: 0, ups });
+            a.give(vm, Value::Closure(c))
+        },
+        _ => gsub(vm, protos, a, s),
+    }
+}
+
+fn give(vm: &mut Vm, a: Args, text: Buf<u8>) -> usize with Alloc, Panic {
+    let s = vm.heap.string_from(text);
+    a.give(vm, String(s))
+}
+
+// The bytes from place `first` to place `last` of a string of `length`, both counted from 1, or
+// from its end where negative.
+fn span(first: i64, last: i64, length: usize) -> (usize, usize) {
+    let n = length.wrap::<i64>();
+    let from = if 0 <= first { first } else if first < 0 -% n { 1 } else { n +% first +% 1 };
+    let from = if from < 1 { 1 } else { from };
+    let to = if last < 0 { n +% last +% 1 } else if n < last { n } else { last };
+    if to < from { (0, 0) } else { ((from -% 1).wrap(), to.wrap()) }
+}
+
+// Where a search from place `init` starts: `None` past the place after the last, which is one too, where
+// an empty pattern matches.
+fn start(init: i64, length: usize) -> Option<usize> {
+    let n = length.wrap::<i64>();
+    if init <= 0 -% n || init == 0 { return Some(0) };
+    let from = if init < 0 { n +% init } else { init -% 1 };
+    if from <= n { Some(from.wrap()) } else { None }
+}
+
+// Searching.
+
+// Whether there is a match, which `vm.matcher` is then: a callback may search too, so what is needed
+// of it is taken before one is called. `next` for `gmatch`, whose patterns have no anchor.
+fn find_from(
+    vm: &mut Vm,
+    protos: &[Proto],
+    s: StrId,
+    p: StrId,
+    from: usize,
+    next: Bool,
+) -> Bool with Alloc, Panic, Throw<Value> {
+    let (text, pattern) = (vm.heap.bytes(s), vm.heap.bytes(p));
+    let found = if next {
+        vm.matcher.find_next(text, pattern, from)
+    } else {
+        vm.matcher.find(text, pattern, from)
+    };
+    match found {
+        Ok(yes) => yes,
+        Err(why) => vm.fail(protos, why.as_bytes()),
+    }
+}
+
+// The value of a capture: a string, or a place.
+fn captured(vm: &mut Vm, protos: &[Proto], s: StrId, c: Capture) -> Value with
+    Alloc,
+    Panic,
+    Throw<Value>,
+{
+    match c {
+        Span(from, to) => String(vm.heap.substring(s, from, to)),
+        Place(at) => Integer((at + 1).wrap()),
+        Open(_) => vm.fail(protos, b"unfinished capture"),
+    }
+}
+
+// The match's captures, or all of it when it has none, from register `at` on.
+fn put_captures(vm: &mut Vm, protos: &[Proto], s: StrId, at: usize) -> usize with
+    Alloc,
+    Panic,
+    Throw<Value>,
+{
+    let count = if vm.matcher.count == 0 { 1 } else { vm.matcher.count };
+    vm.make_room(protos, at + count);
+    for i in 0..count { vm.stack[at + i] = capture(vm, protos, s, i) };
+    count
+}
+
+// `find` and `match`.
+fn search(vm: &mut Vm, protos: &[Proto], a: Args, s: StrId) -> usize with
+    Alloc,
+    Panic,
+    Throw<Value>,
+{
+    let p = a.string(vm, protos, 2);
+    let length = vm.heap.bytes(s).len();
+    let from = start(a.integer_or(vm, protos, 3, 1), length) ?? return a.give(vm, Nil);
+    let finds = a.native is Find;
+    if finds && (a.get(vm, 4).truthy() || is_plain(vm.heap.bytes(p))) {
+        let needle = vm.heap.bytes(p);
+        let i = vm.heap.bytes(s)[from..].find(needle) ?? return a.give(vm, Nil);
+        let end = from + i + needle.len();
+        vm.stack[a.at] = Integer((from + i + 1).wrap());
+        vm.stack[a.at + 1] = Integer(end.wrap());
+        return 2
+    };
+    if !find_from(vm, protos, s, p, from, false) { return a.give(vm, Nil) };
+    if !finds { return put_captures(vm, protos, s, a.at) };
+    // The captures first: they read the subject, whose register the results take.
+    let count = if vm.matcher.count == 0 { 0 } else { put_captures(vm, protos, s, a.at + 2) };
+    vm.stack[a.at] = Integer((vm.matcher.start + 1).wrap());
+    vm.stack[a.at + 1] = Integer(vm.matcher.end.wrap());
+    2 + count
+}
+
+fn gmatch_next(vm: &mut Vm, protos: &[Proto], a: Args) -> usize with Alloc, Panic, Throw<Value> {
+    let Value::Table(state) = a.get(vm, 1) else { return 0 };
+    let t = vm.heap.table(state);
+    let (String(s), String(p), Integer(from), Integer(last)) = (t.get_int(1), t.get_int(
+        2,
+    ), t.get_int(3), t.get_int(4)) else { return 0 };
+    let from = from.wrap::<usize>();
+    while find_from(vm, protos, s, p, from, true) {
+        // An empty match where the last one ended is that one again.
+        if vm.matcher.end.wrap::<i64>() == last {
+            from = vm.matcher.start + 1;
+            continue
+        };
+        let end = Integer(vm.matcher.end.wrap());
+        let t = vm.heap.table_mut(state);
+        t.replace_int(3, end);
+        t.replace_int(4, end);
+        return put_captures(vm, protos, s, a.at)
+    };
+    a.give(vm, Nil)
+}
+
+fn gsub(vm: &mut Vm, protos: &[Proto], a: Args, s: StrId) -> usize with Runs {
+    let p = a.string(vm, protos, 2);
+    let by = a.get(vm, 3);
+    match by {
+        Integer(_) | Float(_) => by = String(a.string(vm, protos, 3)),
+        String(_) | Value::Table(_) | Value::Closure(_) | Library(_) => {},
+        _ => a.expected(vm, protos, 3, "string/function/table"),
+    };
+    let most = a.integer_or(vm, protos, 4, i64::MAX);
+    let anchored = vm.heap.bytes(p) is [b'^', ..];
+    let length = vm.heap.bytes(s).len();
+    let out: Buf<u8> = Buf::with_capacity(length);
+    let count: i64 = 0;
+    // What is copied so far, and where the next match may start.
+    let (copied, from) = (0usize, 0usize);
+    let last: Option<usize> = None;
+    while count < most {
+        if !find_from(vm, protos, s, p, from, false) { break };
+        let (start, end) = (vm.matcher.start, vm.matcher.end);
+        if Some(end) == last {
+            // An empty match where the last one ended.
+            from = start + 1
+        } else {
+            out.extend_from_slice(&vm.heap.bytes(s)[copied..start]);
+            replacement(vm, protos, s, by, &mut out);
+            if MAX_LENGTH < out.len() { vm.fail(protos, b"resulting string too large") };
+            count += 1;
+            copied = end;
+            last = Some(end);
+            from = end
+        };
+        if anchored || length < from { break }
+    };
+    out.extend_from_slice(&vm.heap.bytes(s)[copied..]);
+    give(vm, a, out);
+    vm.stack[a.at + 1] = Integer(count);
+    2
+}
+
+// What stands in for a match: a string with `%1` in it, a table's field, a function's answer. A
+// false one keeps the match.
+fn replacement(vm: &mut Vm, protos: &[Proto], s: StrId, by: Value, out: &mut Buf<u8>) with Runs {
+    let (start, end) = (vm.matcher.start, vm.matcher.end);
+    if let String(r) = by {
+        let i = 0usize;
+        while i < vm.heap.bytes(r).len() {
+            let c = vm.heap.bytes(r)[i];
+            i += 1;
+            if c != b'%' {
+                out.push(c);
+                continue
+            };
+            let d = vm.heap.bytes(r).get(i).copied() ?? 0;
+            i += 1;
+            match d {
+                b'%' => out.push(b'%'),
+                b'0' => out.extend_from_slice(&vm.heap.bytes(s)[start..end]),
+                b'1'..=b'9' => {
+                    let v = capture(vm, protos, s, usize::from(d -% b'1'));
+                    put_value(vm, protos, v, out)
+                },
+                _ => vm.fail(protos, b"invalid use of '%' in replacement string"),
+            }
+        };
+        return
+    };
+    let at = vm.top;
+    let v = if by is Value::Table(_) {
+        let key = capture(vm, protos, s, 0);
+        vm.index(protos, by, key)
+    } else {
+        vm.make_room(protos, at + 1);
+        vm.stack[at] = by;
+        let count = put_captures(vm, protos, s, at + 1);
+        vm.top = at + 1 + count;
+        vm.call(protos, at, count, 1);
+        vm.top = at;
+        vm.stack[at]
+    };
+    match v {
+        Nil | Boolean(false) => out.extend_from_slice(&vm.heap.bytes(s)[start..end]),
+        String(_) | Integer(_) | Float(_) => put_value(vm, protos, v, out),
+        _ => {
+            let why: Buf<u8> = Buf::new();
+            append_fmt(&mut why, f"invalid replacement value (a {v.type_name()})");
+            vm.fail(protos, &why)
+        },
+    }
+}
+
+// The match's capture `i`, or all of it for the first of none.
+fn capture(vm: &mut Vm, protos: &[Proto], s: StrId, i: usize) -> Value with
+    Alloc,
+    Panic,
+    Throw<Value>,
+{
+    if i < vm.matcher.count { return captured(vm, protos, s, vm.matcher.captures[i]) };
+    if 0 < i {
+        let why: Buf<u8> = Buf::new();
+        append_fmt(&mut why, f"invalid capture index %{i + 1}");
+        vm.fail(protos, &why)
+    };
+    captured(vm, protos, s, Span(vm.matcher.start, vm.matcher.end))
+}
+
+// `format`.
+
+struct Spec: copy {
+    left: Bool = false,
+    plus: Bool = false,
+    space: Bool = false,
+    alternate: Bool = false,
+    zero: Bool = false,
+    width: usize = 0,
+    precision: Option<usize> = None,
+}
+
+// The longest a specification may be, its letter counted.
+const MAX_SPEC: usize = 21;
+
+// What a letter allows before it: the flags, and whether a precision. `None` for no conversion.
+fn allowed(letter: u8) -> Option<(&[u8], Bool)> {
+    Some(match letter {
+        b'd' | b'i' => (b"-+0 ", true),
+        b'u' => (b"-0", true),
+        b'x' | b'X' | b'o' => (b"-#0", true),
+        b'a' | b'A' | b'e' | b'E' | b'f' | b'g' | b'G' => (b"-+#0 ", true),
+        b's' => (b"-", true),
+        b'c' => (b"-", false),
+        b'q' => (b"", false),
+        _ => return None,
+    })
+}
+
+// The specification `text`, between its `%` and its letter: flags, a width and a precision of two
+// digits at most.
+fn spec(text: &[u8], flags: &[u8], precision: Bool) -> Option<Spec> with Panic {
+    let s = Spec {};
+    let i = 0usize;
+    while i < text.len() && flags.contains(&text[i]) {
+        match text[i] {
+            b'-' => s.left = true,
+            b'+' => s.plus = true,
+            b' ' => s.space = true,
+            b'#' => s.alternate = true,
+            _ => s.zero = true,
+        };
+        i += 1
+    };
+    // A `0` here is a flag that is not allowed.
+    if text[i..] is [b'0', ..] { return None };
+    let number = || {
+        let (n, start) = (0usize, i);
+        while i < text.len() && i < start + 2 && text[i] is b'0'..=b'9' {
+            n = n * 10 + usize::from(text[i] -% b'0');
+            i += 1
+        };
+        n
+    };
+    s.width = number();
+    if precision && text[i..] is [b'.', ..] {
+        i += 1;
+        s.precision = Some(number())
+    };
+    if i == text.len() { Some(s) } else { None }
+}
+
+fn format(vm: &mut Vm, protos: &[Proto], a: Args, f: StrId) -> usize with Runs {
+    let out: Buf<u8> = Buf::new();
+    let i = 0usize;
+    let next = 1usize;
+    while i < vm.heap.bytes(f).len() {
+        let c = vm.heap.bytes(f)[i];
+        i += 1;
+        if c != b'%' {
+            out.push(c);
+            continue
+        };
+        if vm.heap.bytes(f).get(i).copied() is Some(b'%') {
+            out.push(b'%');
+            i += 1;
+            continue
+        };
+        let start = i - 1;
+        next += 1;
+        if a.count < next { a.fail(vm, protos, next, b"no value") };
+        let end = i;
+        while vm.heap.bytes(f).get(end) is Some(&(b'-' | b'+' | b'#' | b' ' | b'.' | b'0'..=b'9')) {
+            end += 1
+        };
+        if MAX_SPEC <= end - i { vm.fail(protos, b"invalid format (too long)") };
+        let letter = vm.heap.bytes(f).get(end).copied() ?? 0;
+        let Some((flags, precision)) = allowed(letter) else {
+            let last = if letter == 0 { end } else { end + 1 };
+            fail_spec(vm, protos, b"invalid conversion ", f, start, last, b" to 'format'")
+        };
+        if letter == b'q' && i < end { vm.fail(protos, b"specifier '%q' cannot have modifiers") };
+        let Some(spec) = spec(&vm.heap.bytes(f)[i..end], flags, precision) else {
+            // What is wrong with a number is told before what is wrong with its form.
+            match letter {
+                b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
+                    a.integer(vm, protos, next);
+                },
+                b'e' | b'E' | b'f' | b'g' | b'G' => {
+                    a.float(vm, protos, next);
+                },
+                b's' => {
+                    let text: Buf<u8> = Buf::new();
+                    put_value(vm, protos, a.get(vm, next), &mut text);
+                    if text.contains(&0) { a.fail(vm, protos, next, b"string contains zeros") }
+                },
+                _ => {},
+            };
+            fail_spec(vm, protos, b"invalid conversion specification: ", f, start, end + 1, b"")
+        };
+        i = end + 1;
+        let body: Buf<u8> = Buf::new();
+        let sign: &[u8] = b"";
+        match letter {
+            b'd' | b'i' | b'u' => {
+                let n = a.integer(vm, protos, next);
+                if letter == b'u' {
+                    append_fmt(&mut body, &n.wrap::<u64>())
+                } else {
+                    sign = sign_of(n < 0, spec);
+                    append_fmt(&mut body, &n.unsigned_abs())
+                };
+                if let Some(p) = spec.precision {
+                    at_least(&mut body, p);
+                    spec.zero = false
+                }
+            },
+            c @ (b'x' | b'X' | b'o') => {
+                let n = a.integer(vm, protos, next).wrap::<u64>();
+                if c == b'o' { append_fmt(&mut body, f"{n:o}") } else { put_hex(&mut body, n, 1) };
+                if let Some(p) = spec.precision {
+                    at_least(&mut body, p);
+                    spec.zero = false
+                };
+                if spec.alternate && c != b'o' && n != 0 { sign = b"0x" };
+                if spec.alternate && c == b'o' && !(body.first() is Some(&b'0')) {
+                    body.insert(0, b'0')
+                };
+                if c == b'X' {
+                    body.make_ascii_uppercase();
+                    if !sign.is_empty() { sign = b"0X" }
+                }
+            },
+            b'c' => {
+                body.push(a.integer(vm, protos, next).wrap());
+                spec.zero = false
+            },
+            c @ (b'f' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A') => {
+                let x = a.float(vm, protos, next);
+                sign = sign_of(x.is_sign_negative(), spec);
+                let digits = spec.precision ?? 6;
+                match c.to_ascii_lowercase() {
+                    b'f' => {
+                        put_fixed(&mut body, x.abs(), digits);
+                        if spec.alternate && digits == 0 && x.is_finite() { body.push(b'.') }
+                    },
+                    b'e' => put_exponent(&mut body, x.abs(), digits),
+                    b'a' => {
+                        put_hex_float(&mut body, x.abs(), spec.precision);
+                        // Zeros go after the `0x`.
+                        while spec.zero
+                            && !spec.left
+                            && x.is_finite()
+                            && sign.len() + body.len() < spec.width
+                        {
+                            body.insert(2, b'0')
+                        }
+                    },
+                    _ => put_general(&mut body, x.abs(), digits, spec.alternate),
+                };
+                if c.to_ascii_uppercase() == c { body.make_ascii_uppercase() };
+                if !x.is_finite() { spec.zero = false }
+            },
+            b's' => {
+                let v = a.any(vm, protos, next);
+                put_value(vm, protos, v, &mut body);
+                if start + 1 < end && body.contains(&0) {
+                    a.fail(vm, protos, next, b"string contains zeros")
+                };
+                if let Some(p) = spec.precision { body.truncate(p) };
+                spec.zero = false
+            },
+            _ => quote(vm, protos, a, next, &mut body),
+        };
+        pad(&mut out, sign, &body, &spec)
+    };
+    give(vm, a, out)
+}
+
+fn fail_spec(
+    vm: &mut Vm,
+    protos: &[Proto],
+    before: &[u8],
+    f: StrId,
+    start: usize,
+    end: usize,
+    after: &[u8],
+) -> ! with Alloc, Panic, Throw<Value> {
+    let why: Buf<u8> = Buf::new();
+    append_fmt(&mut why, f"{before}'{&vm.heap.bytes(f)[start..end]}'{after}");
+    vm.fail(protos, &why)
+}
+
+// The digits of an integer, `count` of them at least: none for a 0 of which none is asked.
+fn at_least(body: &mut Buf<u8>, count: usize) with Alloc {
+    if count == 0 && body.as_slice() == b"0" { body.clear() };
+    while body.len() < count { body.insert(0, b'0') }
+}
+
+fn sign_of(negative: Bool, s: Spec) -> &[u8] {
+    if negative { b"-" } else if s.plus { b"+" } else if s.space { b" " } else { b"" }
+}
+
+fn pad(out: &mut Buf<u8>, sign: &[u8], body: &[u8], s: &Spec) with Alloc {
+    let missing = s.width -| (sign.len() +| body.len());
+    if !s.left && !s.zero { out.resize(out.len() +| missing, b' ') };
+    out.extend_from_slice(sign);
+    if !s.left && s.zero { out.resize(out.len() +| missing, b'0') };
+    out.extend_from_slice(body);
+    if s.left { out.resize(out.len() +| missing, b' ') }
+}
+
+// `%q`: the argument `i` as Lua source that reads back as it.
+fn quote(vm: &mut Vm, protos: &[Proto], a: Args, i: usize, out: &mut Buf<u8>) with Runs {
+    let v = a.get(vm, i);
+    let String(s) = v else {
+        match v {
+            Integer(n) if n == i64::MIN => return out.extend_from_slice(b"0x8000000000000000"),
+            Float(x) if x.is_nan() => return out.extend_from_slice(b"(0/0)"),
+            Float(x) => {
+                if x.is_sign_negative() { out.push(b'-') };
+                return if x.is_infinite() {
+                    out.extend_from_slice(b"1e9999")
+                } else {
+                    put_hex_float(out, x.abs(), None)
+                }
+            },
+            Nil | Boolean(_) | Integer(_) => return put_value(vm, protos, v, out),
+            _ => a.fail(vm, protos, i, b"value has no literal form"),
+        }
+    };
+    out.push(b'"');
+    let text = vm.heap.bytes(s);
+    for &c in text, i in 1.. {
+        match c {
+            b'"' | b'\\' => {
+                out.push(b'\\');
+                out.push(c)
+            },
+            b'\n' => out.extend_from_slice(b"\\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            0..=31 | 127 => {
+                // Three digits when a digit follows, which would be read as one more.
+                let digit = i < text.len() && text[i] is b'0'..=b'9';
+                if digit { append_fmt(out, f"\\{c:03}") } else { append_fmt(out, f"\\{c}") }
+            },
+            _ => out.push(c),
+        }
+    };
+    out.push(b'"')
+}

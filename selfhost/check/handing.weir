@@ -43,7 +43,7 @@ use check::say_loan::{Who};
 use check::shape;
 use check::stray;
 use check::tied::{fn_lends};
-use check::types::{Ty, TyId, UNIT};
+use check::types::{ERROR, Ty, TyId, UNIT};
 use check::web::{Dep, End, Held, How, LIVE, What, inst, made, slot};
 use elab::name;
 use elab::name::{Name};
@@ -264,6 +264,7 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
             held_by_holder(cx, r, &c, &vs, j, at)
         }
     };
+    if !(c.what is Built(_) | Callee::Lock) { stored_operands(cx, r, &args, e) };
     // What it is given whole is the callee's.
     for &v in &vs { r.moved(cx, v) };
     shape::handed(cx, r, &c, &vs);
@@ -294,6 +295,15 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     own.intersect_with(&from);
     // What it borrows of what an operand's `&mut` leads to, it does as that may be written again.
     if own.is_empty() && borrows_within(cx, r, &c, &args) { own = r.u.exclusive(&r.u.top(&from)) };
+    if cx.borrows(t) && !(c.what is Callee::Built(_)) {
+        let named = names_origins(cx, &c);
+        for h in &out {
+            if r.u.may_hold(cx, Some(t), h.of) { continue };
+            if r.u.is_foreign(cx, h.of) || named && own.contains(h.of) {
+                r.u.hidden.insert(h.of);
+            }
+        }
+    };
     r.u.put(d, kept(cx, r, t, &out));
     // The answer of a closure that is called holds the loans that its body took through the operands' own.
     let taken = c.what is Callee::Closure(_)
@@ -1569,9 +1579,9 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
             // One stand-in may be both parts of what this unit was given.
             if within { is_within(cx, r, d) };
             let hs = apart(r, &gained, d);
-            // Of a function that only reads there no type says so.
+            // Of a function that only reads there no type says so, where no other code is handed it.
             let does = if let Fn(f) = c.what {
-                cx.feet.did(f).is_none_or(|d| !d.gains.is_empty())
+                feet::is_shown(cx, f, i) || cx.feet.did(f).is_none_or(|d| !d.gains.is_empty())
             } else {
                 true
             };
@@ -2099,6 +2109,20 @@ fn lent_of(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Option<Lend
     }
 }
 
+// Whether what is called declares the origins of its result, each a parameter whole.
+fn names_origins(cx: &Cx, c: &Called) -> Bool with Panic {
+    let l = match c.what {
+        Fn(f) => cx.prog.fun(f).lends,
+        Op(i, op) => {
+            let Some(of) = cx.here.trace.insts[i.0].of else { return false };
+            let Some(o) = cx.prog.op(of.effect, op) else { return false };
+            o.lends
+        },
+        _ => return false,
+    };
+    l.whole != ALL.whole && !l.ranged
+}
+
 // All that the operands reach.
 fn lent_whole(args: &Buf<Arg>) -> BitSet<Dep> with Alloc {
     let out: BitSet<Dep> = BitSet::new();
@@ -2182,6 +2206,47 @@ fn lends_own(cx: &mut Cx, r: &mut Run, i: InstId, t: TyId, hs: &mut Buf<Held>, e
     let excl = cx.has_mut(t);
     let l = r.u.takes(cx, Site { row: e.row, nth: 4 }, &s, UNIT, excl, false, e);
     hs.push(Held { of: l, end: LIVE })
+}
+
+// An `&mut` operand of `vs` whose loan the call stored is taken past the call, as a borrow of its place
+// there would be, shared where all that holds it lends shared: it ends what that does but the shared
+// borrows such storage held before (clause 16).
+fn stored_operands(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, e: End) with Alloc, Panic {
+    for a in args, i in 0u32.. {
+        if a.v == NONE { continue };
+        let l = r.taken[a.v.0] ?? continue;
+        let Some(at) = r.u.loan(l).filter(|x| x.excl).map(|x| x.at.clone()) else { continue };
+        let own: BitSet<Dep> = BitSet::new();
+        // Storage holds the loan as the callee may have kept it, too (`keeps`).
+        let below = a.kept.map(|h| h.of) ?? l;
+        own.insert(below);
+        let (held, excl) = (false, false);
+        for &d in &r.u.web.holders(&r.u.now) {
+            if !r.u.is_storage(d) || r.u.web.what(d) is What::Made(_) { continue };
+            let live = r.u.live(d);
+            if !live.contains(l) && !live.contains(below) { continue };
+            held = true;
+            let t = r.u.stood(cx, d) ?? ERROR;
+            if t == ERROR || into::lends_mut(cx, t) {
+                excl = true
+            } else {
+                own.union_with(&live);
+            }
+        };
+        if !held { continue };
+        r.u.keepers.push((e.line, i));
+        if excl {
+            let keep = r.u.exclusive(&at.through);
+            keep.insert(l);
+            keep.union_with(&own);
+            r.u.ends(cx, &at, &keep, e)
+        } else {
+            let was = r.u.captured.clone();
+            r.u.captured.union_with(&own);
+            r.u.shares(cx, &at, l, e);
+            r.u.captured = was
+        }
+    }
 }
 
 // The call's result, where it holds one of the operands' loans, is a loan of its own (clauses 17 and
@@ -2418,6 +2483,14 @@ pub fn installs(cx: &mut Cx, r: &mut Run, i: InstId, vs: Span<ValId>, e: End) wi
     let Source::Installed(h) = at.from else { return };
     let own = r.u.live(d);
     supplied(cx, r, Whose::Handler(h), &caps, &Buf::new(), &own, e)
+}
+
+// Whichever canonical handler serves the trait of instance `i` is given what `i` is.
+pub fn serves(cx: &mut Cx, r: &mut Run, i: InstId, e: End) with Checking {
+    let at = cx.here.trace.insts[i.0];
+    let of = at.of ?? return;
+    let caps = Buf::from_slice(rows(&cx.here.trace.deps, at.given));
+    supplied(cx, r, Whose::Trait(of.effect), &caps, &Buf::new(), &BitSet::new(), e)
 }
 
 // What the op takes as a task, instance `i` keeps until its `with` ends (R-Held clause 10): the locals it

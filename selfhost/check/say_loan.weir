@@ -7,7 +7,9 @@ use std::id::{BitSet};
 use std::string::{Display, String};
 use ast::{Mutability};
 use builtin::{Op};
+use check::canon::{row_of};
 use check::cx::{Cx, LocalId, Source};
+use check::decl::{FnId};
 use check::excl;
 use check::excl::{Lending, Loan, meets};
 use check::meets;
@@ -16,6 +18,7 @@ use check::origin::{Act, Callee, Called, InstId, NONE, ValId, is_local};
 use check::path::{SELF};
 use check::quote::{AT_CALL, ByForm, Operand, Part, Quoted, Site, lent, operand, quote, quote_at};
 use check::report::{Told, told};
+use check::row::{cap_at};
 use check::shape;
 use check::shape::{Leaving};
 use check::show;
@@ -655,6 +658,44 @@ fn lends(cx: &Cx, v: ValId) -> Option<(By, u32)> with Alloc, Panic {
     None
 }
 
+// What the call `c` may do with the borrow that it is given as operand `i`.
+fn may_keep(cx: &Cx, c: Called, i: u32) -> String with Alloc, Panic {
+    let ps = match c.what {
+        Fn(f) => cx.prog.fun(f).params,
+        Op(j, op) => {
+            let of = cx.here.trace.insts[j.0].of.map(|e| e.effect);
+            of.and_then(|e| cx.prog.op(e, op)).map(|o| o.params) ?? Span::none()
+        },
+        _ => Span::none(),
+    };
+    match rows(&cx.prog.params, ps).get(usize::from(i)) {
+        Some(p) => text(f"may keep the borrow its parameter `{show::text(cx, p.name)}` is given"),
+        None => text(f"may keep the borrow of argument {i +| 1}"),
+    }
+}
+
+// The call that loan `d` was made for, by which storage came to hold it: its callee, and what that may do.
+fn keeper(cx: &Cx, u: &Lending, d: Dep) -> Option<String> with Alloc, Panic {
+    let site = u.site(d)?;
+    let t = &cx.here.trace;
+    for r in &t.rows {
+        let Calls(k) = r.act else { continue };
+        let c = t.calls[k];
+        if c.what is Callee::Built(_) | Callee::Lock { continue };
+        for &v in rows(&t.lists, c.args), i in 0u32.. {
+            let of = match t.rows[site.row].act {
+                Takes(w, _) => v == w,
+                Calls(j) => j == k && site.nth == KEPT + i,
+                _ => false,
+            };
+            if of {
+                return Some(text(f"`{quote(Part::Callee, r.line)}`, which {may_keep(cx, c, i)}"))
+            }
+        }
+    };
+    None
+}
+
 // Whether what is called writes through its operand `i`, as far as its body or its entry says.
 fn may_write(cx: &Cx, c: Callee, i: u32) -> Bool with Panic {
     let Fn(f) = c else { return false };
@@ -699,6 +740,8 @@ fn call(cx: &Cx, u: &Lending, l: &Loan, c: Called, at: u32) -> String with Alloc
         } else {
             let does = if is_open(cx, c.what, i) && !may_write(cx, c.what, i) {
                 text(f"may hand back argument {i +| 1} to be written through")
+            } else if u.keepers.contains(&(at, i)) && !may_write(cx, c.what, i) {
+                may_keep(cx, c, i)
             } else {
                 text(f"writes through argument {i +| 1}")
             };
@@ -975,6 +1018,7 @@ pub fn clashes(cx: &Cx, w: Whose, m: Meet, backing: Bool, unseen: Bool) -> Told 
         Fn(f) => text(f"`{show::text(cx, cx.prog.fun(f).name)}`"),
         Handler(h) => text(f"a clause or `finally` of `{show::text(cx, cx.prog.handler(h).name)}`"),
         Glue(d) => text(f"`{show::text(cx, cx.prog.data(d).name)}`"),
+        Trait(e) => text(f"a clause or `finally` of `canon {show::effect(cx, e)}`"),
     };
     let held = text(
         f"{who} holds {hold(m.how)} the capability supplied for its parameter {m.of +| 1}",
@@ -1000,6 +1044,31 @@ pub fn clashes(cx: &Cx, w: Whose, m: Meet, backing: Bool, unseen: Bool) -> Told 
             f"{held} where the backing of an owner its argument {if j == OWN { 1 } else { j +| 1 }} brings runs, which may enter that instance",
         ),
     }
+}
+
+// The parameter of `f` for whose type a trait's canonical handler may hold capability `a` of `f` where it
+// enters `b`: the first whose bound's row names both.
+pub fn passed(cx: &Cx, f: FnId, a: u32, b: u32) -> Option<usize> with Alloc, Panic {
+    let f = cx.prog.fun(f);
+    let (x, y) = (cap_at(cx, f.caps, a)?.effect, cap_at(cx, f.caps, b)?.effect);
+    for p in rows(&cx.prog.params, f.params), i in 0usize.. {
+        let Ty::Param(t) = cx.ty(p.ty) else { continue };
+        for c in rows(&cx.prog.canon_bounds, cx.prog.tparam(t).canon) {
+            let row = row_of(cx, c.effect);
+            if row.contains(&x) && row.contains(&y) { return Some(i) }
+        }
+    };
+    None
+}
+
+// What to write in place of what is passed for that parameter, `p`.
+pub fn holding(cx: &Cx, f: FnId, p: usize, a: u32, b: u32) -> String with Alloc, Panic {
+    let f = cx.prog.fun(f);
+    let of = |i: u32| cap_at(cx, f.caps, i).map(|c| show::effect(cx, c.effect)) ?? String::new();
+    let v = show::text(cx, rows(&cx.prog.params, f.params)[p].name);
+    text(
+        f"what is passed for `{v}` may hold `{of(a)}` where it enters `{of(b)}`: write a `for` loop in place of a closure, or have `{show::text(cx, f.name)}` take a `fn(…)`, which says what its closure holds",
+    )
 }
 
 // The unit leaves a borrow of what its parameter `l` points to stored there.
@@ -1055,6 +1124,11 @@ pub fn beside(cx: &Cx, at: u32, l: LocalId, i: u32, writes: Bool, common: &Commo
 fn handed(at: u32, by: &String, to: &String, common: &Common) -> Told with Alloc, Panic {
     let here = quote(Part::Here, at);
     let tail = "the code receiving them takes them for distinct storage";
+    let kept = String::new();
+    if let Some(by) = &common.kept {
+        let them = if common.names.len() == 1 { "it" } else { "them" };
+        kept.push_fmt(f"; {*to} reaches {them} by an earlier call of {*by}")
+    };
     if common.names.is_empty() {
         return told(
             f"{here} hands on {*by}, which writes, together with {*to}, which borrows into what it writes: {tail}",
@@ -1077,7 +1151,7 @@ fn handed(at: u32, by: &String, to: &String, common: &Common) -> Told with Alloc
         )
     };
     told(
-        f"{here} hands on {*by}, which may write {names}, together with {*to}, which reaches {them} too{how}: {tail}",
+        f"{here} hands on {*by}, which may write {names}, together with {*to}, which reaches {them} too{how}: {tail}{kept}",
     ).late()
 }
 
@@ -1092,6 +1166,8 @@ pub fn names(cx: &Cx, u: &Lending, of: &BitSet<Dep>) -> Buf<String> with Alloc, 
 pub struct Common {
     names: Buf<String>,
     held: Buf<String>,
+    // The earlier call that may have kept a borrow of it, as no signature says that it does not.
+    kept: Option<String>,
 }
 
 // What code may write of what it is handed, `writes`, that `reach` has too.
@@ -1099,7 +1175,20 @@ pub fn common(cx: &Cx, u: &Lending, writes: &BitSet<Dep>, reach: &BitSet<Dep>) -
     Alloc,
     Panic,
 {
-    let out = Common { names: Buf::new(), held: Buf::new() };
+    let out = Common { names: Buf::new(), held: Buf::new(), kept: None };
+    for h in reach {
+        if out.kept.is_some() { break };
+        if !u.is_storage(h) || u.web.what(h) is What::Made(_) { continue };
+        for x in &u.of(h) {
+            let l = u.loan(x.of) ?? continue;
+            let shared = l.at.base.iter().any(|b| writes.contains(b) && reach.contains(b));
+            if !l.excl || !shared { continue };
+            if let Some(by) = keeper(cx, u, x.of) {
+                out.kept = Some(by);
+                break
+            }
+        }
+    };
     for d in writes {
         if !reach.contains(d) { continue };
         let n = node(cx, u, d) ?? continue;

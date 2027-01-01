@@ -1,0 +1,464 @@
+// Rows decoded into types: columns by the header's names and fields in order, every scalar at its
+// range's ends, what is empty, lacking or there twice, each error at its field's line and column, and
+// the rows after a bad one. The cases of the Rust crate's deserializer tests, and more.
+use std::buf::{Buf};
+use std::codec::{ByteBuf, Decode, DecodeError, Decoder, DeriveDecode, DeriveDecodeFields, Field, Fields};
+use std::csv::{CsvError, CsvReadOptions, CsvReader};
+use std::debug::{Debug, DeriveDebug};
+use std::io::{read_slice};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_eq};
+
+// The rows of `text` as `T`s, each `{:?}`, or its error, and a line end.
+fn rows<T: Decode + Debug + drops {Alloc}>(text: &[u8], options: CsvReadOptions) -> Buf<u8> with
+    Alloc,
+{
+    let out: Buf<u8> = Buf::new();
+    let at = 0usize;
+    let r = CsvReader::with_options(b',', options);
+    loop {
+        match r.decode::<T>(|b| read_slice(text, &mut at, b)) {
+            Ok(Some(x)) => append_fmt(&mut out, f"{x:?}\n"),
+            Ok(None) => return out,
+            Err(e) => {
+                append_fmt(&mut out, f"{e}\n");
+                if e is Malformed(_) | Unread(_) { return out }
+            },
+        }
+    }
+}
+
+// The records of `text`, which has no header, likewise.
+fn records<T: Decode + Debug + drops {Alloc}>(text: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    let at = 0usize;
+    let r = CsvReader::with_options(b',', CsvReadOptions { ragged: true });
+    while let Ok(Some(rec)) = r.next(|b| read_slice(text, &mut at, b)) {
+        match rec.decode::<T>() {
+            Ok(x) => append_fmt(&mut out, f"{x:?}\n"),
+            Err(e) => append_fmt(&mut out, f"{e}\n"),
+        }
+    }
+    out
+}
+
+fn same(got: Buf<u8>, want: Str) with Alloc, Panic {
+    assert_eq(String::from_utf8_lossy(&got), String::from_str(want))
+}
+
+struct Person {
+    name: String,
+    age: u8,
+    height: Option<f64>,
+}
+
+impl Decode for Person = DeriveDecode;
+
+impl Debug for Person = DeriveDebug;
+
+#[test]
+fn columns_by_name() with Alloc, Panic {
+    same(
+        rows::<Person>(b"height,x,age,name\n1.5,,36,Ada\n,z,0,\n", CsvReadOptions {}),
+        "Person { name: \"Ada\", age: 36, height: Some(1.5) }
+Person { name: \"\", age: 0, height: None }
+",
+    );
+    // No column at all for the `Option`, and a quoted field empty.
+    same(
+        rows::<Person>(b"age,name\n1,\"\"\n", CsvReadOptions {}),
+        "Person { name: \"\", age: 1, height: None }
+",
+    );
+    same(rows::<Person>(b"age,name\n", CsvReadOptions {}), "");
+    same(rows::<Person>(b"", CsvReadOptions {}), "")
+}
+
+#[test]
+fn the_rows_after_a_bad_one() with Alloc, Panic {
+    same(
+        rows::<Person>(
+            b"name,age,height\n\"a\nb\",x,1\n\"c\n\nd\",\"300\",1\ne,1\nf,2,tall\ng,3,\xff\nh,,\ni,4,1e3\n",
+            CsvReadOptions {},
+        ),
+        "expected an integer in field `age` at line 3 column 4
+expected an integer in range in field `age` at line 6 column 5
+2 fields at line 7, where the first record has 3
+expected a number in field `height` at line 8 column 5
+expected a number in field `height` at line 9 column 5
+expected an integer in field `age` at line 10 column 3
+Person { name: \"i\", age: 4, height: Some(1000.0) }
+",
+    );
+    same(
+        rows::<Person>(b"name,age\n\xff,1\nb,2\n", CsvReadOptions {}),
+        "expected UTF-8 in field `name` at line 2 column 1
+Person { name: \"b\", age: 2, height: None }
+",
+    )
+}
+
+#[test]
+fn a_header_at_fault() with Alloc, Panic {
+    same(
+        rows::<Person>(b"\n\nname,Age\na,1\nb,2\n", CsvReadOptions {}),
+        "missing field `age` at line 3 column 1
+",
+    );
+    same(
+        rows::<Person>(b"age,name,age\n1,a,2\n", CsvReadOptions {}),
+        "expected one column of that name in field `age` at line 1 column 1
+",
+    );
+    // Twice, and asked for by an `Option`, which is not `None` for that.
+    same(
+        rows::<Person>(b"height,name,age,height\n1,a,2,\n", CsvReadOptions {}),
+        "expected one column of that name in field `height` at line 1 column 1
+",
+    );
+    // Twice, and not asked for.
+    same(
+        rows::<Person>(b"age,x,name,x\n1,,a,\n", CsvReadOptions {}),
+        "Person { name: \"a\", age: 1, height: None }
+",
+    )
+}
+
+#[test]
+fn short_and_long_rows() with Alloc, Panic {
+    same(
+        rows::<Person>(b"name,age,height\na\nb,1\nc,2,3,4\n", CsvReadOptions { ragged: true }),
+        "missing field `age` at line 2 column 1
+Person { name: \"b\", age: 1, height: None }
+Person { name: \"c\", age: 2, height: Some(3.0) }
+",
+    )
+}
+
+struct Scalars {
+    a: i8,
+    b: i64,
+    c: u64,
+    d: f32,
+    e: char,
+    f: Bool,
+    g: Unit,
+}
+
+impl Decode for Scalars = DeriveDecode;
+
+impl Debug for Scalars = DeriveDebug;
+
+#[test]
+fn scalars() with Alloc, Panic {
+    same(
+        rows::<Scalars>(
+            b"a,b,c,d,e,f,g
+-128,-9223372036854775808,18446744073709551615,-0.5,\xca\xa4,TRUE,
+127,9223372036854775807,+0,1e-3,\",\",False,\"\"
+-129,0,0,0,x,true,
+0,9223372036854775808,0,0,x,true,
+0,0,-1,0,x,true,
+0,0,18446744073709551616,0,x,true,
+0,0,0,1.5x,x,true,
+0,0,0,0,xy,true,
+0,0,0,0,,true,
+0,0,0,0,x,yes,
+0,0,0,0,x,true,z
+ 0,0,0,0,x,true,
+",
+            CsvReadOptions {},
+        ),
+        "Scalars { a: -128, b: -9223372036854775808, c: 18446744073709551615, d: -0.5, e: 'ʤ', f: true, g: () }
+Scalars { a: 127, b: 9223372036854775807, c: 0, d: 0.001, e: ',', f: false, g: () }
+expected an integer in range in field `a` at line 4 column 1
+expected an integer in range in field `b` at line 5 column 3
+expected an integer in field `c` at line 6 column 5
+expected an integer in range in field `c` at line 7 column 5
+expected a number in field `d` at line 8 column 7
+expected one character in field `e` at line 9 column 9
+expected one character in field `e` at line 10 column 9
+expected `true` or `false` in field `f` at line 11 column 11
+expected an empty field in field `g` at line 12 column 16
+expected an integer in field `a` at line 13 column 1
+",
+    )
+}
+
+struct Id(u32);
+
+impl Decode for Id = DeriveDecode;
+
+impl Debug for Id = DeriveDebug;
+
+enum Kind {
+    Big,
+    Small,
+    Other(u8),
+}
+
+impl Decode for Kind = DeriveDecode;
+
+impl Debug for Kind = DeriveDebug;
+
+struct Place {
+    city: String,
+    zip: Option<Id>,
+}
+
+impl Decode for Place = DeriveDecode;
+
+impl Debug for Place = DeriveDebug;
+
+struct Shop {
+    id: Id,
+    at: Place,
+    kind: Kind,
+    code: ByteBuf,
+}
+
+impl Decode for Shop = DeriveDecode;
+
+impl Debug for Shop = DeriveDebug;
+
+#[test]
+fn types_within_types() with Alloc, Panic {
+    same(
+        rows::<Shop>(
+            b"kind,zip,city,id,code\nBig,,Rome,7,\xff\nSmall,12,,8,\nOther,1,,9,\nbig,1,,9,\nBig,z,,9,\n",
+            CsvReadOptions {},
+        ),
+        "Shop { id: Id(7), at: Place { city: \"Rome\", zip: None }, kind: Big, code: ByteBuf { bytes: b\"\\xff\" } }
+Shop { id: Id(8), at: Place { city: \"\", zip: Some(Id(12)) }, kind: Small, code: ByteBuf { bytes: b\"\" } }
+expected Kind in field `kind` at line 4 column 1
+expected Kind in field `kind` at line 5 column 1
+expected an integer in field `zip` at line 6 column 5
+",
+    )
+}
+
+struct Named {
+    id: u32,
+    note: String,
+    seen: Bool,
+}
+
+impl Fields for Named {
+    fn field(name: Str) -> Field {
+        match name {
+            "id" => Field::named("Order No."),
+            "note" => Field::defaulted("Note"),
+            _ => Field::skipped(name),
+        }
+    }
+}
+
+impl Decode for Named = DeriveDecodeFields;
+
+impl Debug for Named = DeriveDebug;
+
+#[test]
+fn names_of_its_own_and_defaults() with Alloc, Panic {
+    same(
+        rows::<Named>(b"seen,Order No.,Note\n1,2,x\n,3,\n", CsvReadOptions {}),
+        "Named { id: 2, note: \"x\", seen: false }
+Named { id: 3, note: \"\", seen: false }
+",
+    );
+    same(
+        rows::<Named>(b"Order No.\n2\n", CsvReadOptions {}),
+        "Named { id: 2, note: \"\", seen: false }
+",
+    )
+}
+
+struct Listed {
+    id: u32,
+    tags: Buf<String>,
+}
+
+impl Decode for Listed = DeriveDecode;
+
+impl Debug for Listed = DeriveDebug;
+
+struct Paired {
+    at: (u8, u8),
+}
+
+impl Decode for Paired = DeriveDecode;
+
+impl Debug for Paired = DeriveDebug;
+
+#[test]
+fn fields_in_order() with Alloc, Panic {
+    // The header is passed over, and the rest of a row a `Buf` takes.
+    same(rows::<(String, u8)>(b"a,b\nx,1\ny,2\n", CsvReadOptions {}), "(\"x\", 1)\n(\"y\", 2)\n");
+    same(
+        rows::<Buf<u8>>(b"a,b\n3,1\n4,2\n", CsvReadOptions {}),
+        "b\"\\x03\\x01\"\nb\"\\x04\\x02\"\n",
+    );
+    same(rows::<Id>(b"n\n5\n", CsvReadOptions {}), "Id(5)\n");
+    same(
+        records::<Listed>(b"1,a,b\n2\n,c\n3,\n"),
+        "Listed { id: 1, tags: [\"a\", \"b\"] }
+Listed { id: 2, tags: [] }
+expected an integer in field `id` at line 3 column 1
+Listed { id: 3, tags: [\"\"] }
+",
+    );
+    same(
+        records::<(Paired, Option<Id>, u8)>(b"1,2,,3\n4,5,6,7,8\n1,2\n"),
+        "(Paired { at: (1, 2) }, None, 3)
+(Paired { at: (4, 5) }, Some(Id(6)), 7)
+missing field `at` at line 3 column 1
+",
+    );
+    // Under a header they are no one column.
+    same(
+        rows::<Listed>(b"id,tags\n1,a\n", CsvReadOptions {}),
+        "expected a type of one field in field `tags` at line 1 column 1
+",
+    );
+    same(
+        rows::<Paired>(b"at\n1\n", CsvReadOptions {}),
+        "expected a type of one field in field `at` at line 1 column 1
+",
+    )
+}
+
+// A type that reads its own text.
+struct Month(u8);
+
+impl Decode for Month {
+    fn decode() -> Month with Decoder, Alloc {
+        let s = String::decode();
+        match s.as_bytes() {
+            b"jan" => Month(1),
+            b"feb" => Month(2),
+            _ => invalid("a month"),
+        }
+    }
+}
+
+impl Debug for Month = DeriveDebug;
+
+#[test]
+fn a_type_of_the_programs_own() with Alloc, Panic {
+    same(
+        rows::<(u8, Month)>(b"day,month\n1,jan\n2,\"mar\"\n3,feb\n", CsvReadOptions {}),
+        "(1, Month(1))
+expected a month at line 3 column 4
+(3, Month(2))
+",
+    )
+}
+
+// Nested in itself: each level would find the same two columns.
+struct Chain {
+    n: u8,
+    next: Option<Box<Chain>>,
+}
+
+impl Decode for Chain = DeriveDecode;
+
+impl Debug for Chain = DeriveDebug;
+
+struct Maybe {
+    n: u8,
+    at: Option<Place>,
+}
+
+impl Decode for Maybe = DeriveDecode;
+
+impl Debug for Maybe = DeriveDebug;
+
+struct Pair(u8, u8);
+
+impl Decode for Pair = DeriveDecode;
+
+impl Debug for Pair = DeriveDebug;
+
+struct Early {
+    tags: Buf<u8>,
+    n: Option<u8>,
+}
+
+impl Decode for Early = DeriveDecode;
+
+impl Debug for Early = DeriveDebug;
+
+// What is wrong with a type is said before the rows, whatever they hold, or with none.
+#[test]
+fn a_type_that_fits_no_row() with Alloc, Panic {
+    let one = |field: Str| String::from_fmt(
+        f"expected a type of one field in field `{field}` at line 1 column 1\n",
+    );
+    for text in [b"n,next,at\n1,,\n", b"n,city,zip\n1,a,2\n", b"n\n"] {
+        assert_eq(String::from_utf8_lossy(&rows::<Chain>(text, CsvReadOptions {})), one("next"));
+        assert_eq(String::from_utf8_lossy(&rows::<Maybe>(text, CsvReadOptions {})), one("at"))
+    };
+    same(rows::<Person>(b"name\n", CsvReadOptions {}), "missing field `age` at line 1 column 1\n");
+    // With no header, at the row; a `None` would count one field for several.
+    same(
+        records::<Maybe>(b"1,,\n2,a,3\n"),
+        "expected a type of one field in field `at` at line 1 column 3
+expected a type of one field in field `at` at line 2 column 3
+",
+    );
+    same(
+        records::<(Option<(u8, u8)>, u8)>(b",,5\n"),
+        "expected a type of one field at line 1 column 1\n",
+    );
+    same(records::<(u8, Option<u8>)>(b"1,\n"), "(1, None)\n");
+    same(
+        records::<Early>(b"1,2\n"),
+        "expected no field after a sequence in field `tags` at line 1 column 1\n",
+    );
+    // A list of rows for a row.
+    same(rows::<Buf<Id>>(b"n,m\n1,2\n", CsvReadOptions {}), "[Id(1), Id(2)]\n");
+    same(
+        rows::<Buf<Person>>(b"name,age\na,1\n", CsvReadOptions {}),
+        "expected a type of one field at line 1 column 1\n",
+    )
+}
+
+#[test]
+fn a_struct_of_unnamed_fields() with Alloc, Panic {
+    same(rows::<Pair>(b"x,y\n1,2\n", CsvReadOptions {}), "Pair(1, 2)\n");
+    same(records::<(Pair, u8)>(b"1,2,3\n"), "(Pair(1, 2), 3)\n");
+    // In order too where its struct is, though the header has names like its own.
+    same(
+        rows::<(Place, u8)>(b"zip,city,n\nRome,1,2\n", CsvReadOptions {}),
+        "(Place { city: \"Rome\", zip: Some(Id(1)) }, 2)\n",
+    )
+}
+
+#[test]
+fn a_title_before_the_header() with Alloc, Panic {
+    let text = b"Report of May\n\nid,note\n1,\"x\n\"\n2,y\n";
+    let at = 0usize;
+    let from = |b: &mut [u8]| read_slice(text, &mut at, b);
+    let r = CsvReader::new(b',');
+    let title = r.next(from).expect("a title").expect("a title");
+    assert_eq(title.get(0), Some(b"Report of May"));
+    assert_eq(title.get(1), None);
+    // The header has other fields than the title.
+    match r.decode::<Listed>(from) {
+        Err(e) => {
+            let why = DecodeError {
+                at: 15,
+                what: "a type of one field",
+                field: "tags",
+                line: 3,
+                column: 1,
+            };
+            assert_eq(e, Malformed(why))
+        },
+        Ok(_) => assert(false, "a row with no such column"),
+    }
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

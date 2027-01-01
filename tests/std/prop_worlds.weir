@@ -1,0 +1,346 @@
+// Properties of code that waits, connects, writes and runs as tasks (`std::prop`): the clock's steps,
+// what a network fails, where the power goes and which task runs next are draws of the case, so they
+// are found, made simpler and kept as its other inputs are. A panic may not leave a world, so each
+// asserts outside it. Each has a mistake behind `wrong`.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::ip::{SocketAddr};
+use std::memfs::{MemFs, MemTree, root};
+use std::net::{Listener, Net, Socket};
+use std::prop::{Case, Failure, any_in, check, check_n, find};
+use std::rand::{Draw};
+use std::sim::{Network, SimClock, drawn_net_world, drawn_world, power_cut};
+use std::string::{println};
+use std::task::{Tasks};
+use std::test::{assert, assert_eq, assert_ok, assert_some};
+use std::time::{Clock, Duration, sleep};
+
+// ---- a rate limiter over a clock ----
+
+const SECOND: Int = 1_000_000_000;
+
+struct Limiter {
+    most: usize,
+    let_in: Buf<Int>,
+    window: Int,
+    count: usize,
+}
+
+impl Limiter {
+    fn allow(&mut self, wrong: Bool) -> Bool with Alloc, Clock, Panic {
+        let t = now();
+        if wrong {
+            if t / SECOND != self.window {
+                self.window = t / SECOND;
+                self.count = 0
+            };
+            self.count += 1;
+            return self.count <= self.most
+        };
+        while self.let_in.len() > 0 && self.let_in[0] <= t - SECOND {
+            let _ = self.let_in.remove(0);
+        };
+        if self.let_in.len() == self.most { return false };
+        self.let_in.push(t);
+        true
+    }
+}
+
+fn at_most_three_a_second(wrong: Bool) with Alloc, Case, Panic {
+    with SimClock(0);
+    let l = Limiter { most: 3, let_in: Buf::new(), window: 0, count: 0 };
+    let seen: Buf<Int> = Buf::new();
+    while more() {
+        sleep(Duration::from_millis(any_in(0..700)));
+        if l.allow(wrong) { seen.push(now()) }
+    };
+    for i in 3..seen.len() { assert(seen[i] - seen[i - 3] >= SECOND, "four within a second") }
+}
+
+#[test]
+fn a_limiter_holds_its_limit() with Alloc, Panic {
+    check(|| at_most_three_a_second(false))
+}
+
+// A count that starts again each second lets six through around the turn of one.
+#[test]
+fn a_count_a_second_lets_more_through() with Alloc, Panic {
+    let f = assert_some(find(140, || at_most_three_a_second(true)));
+    assert(f.kept.as_bytes().split(b'.').count() <= 8, "four waits")
+}
+
+// ---- a retrying client over a failing network ----
+
+effect Bank {
+    fn charge(key: Int, amount: Int) -> Result<Unit, ErrorKind>;
+}
+
+handler Flaky(mut keys: Buf<Int>, mut charged: &mut Int) for Bank with Alloc, Draw {
+    fn charge(key, amount) {
+        if fault(30) { return Err(TimedOut) };
+        if !self.keys.contains(&key) {
+            self.keys.push(key);
+            *self.charged +%= amount
+        };
+        if fault(30) { Err(ConnectionReset) } else { Ok(()) }
+    }
+}
+
+fn pay(amount: Int, wrong: Bool) -> Result<Unit, ErrorKind> with Bank, Clock local, Panic {
+    let key = 7;
+    for wait in [100, 200, 400] {
+        let r = charge(key, amount);
+        if r is Ok(_) { return r };
+        // A new key each time: the bank takes it for another payment.
+        if wrong && r is Err(ConnectionReset) { key += 1 };
+        sleep(Duration::from_millis(wait))
+    };
+    charge(key, amount)
+}
+
+fn charged_once(wrong: Bool) with Alloc {alloc: tail}, Case, Panic {
+    with SimClock(0);
+    let charged = 0;
+    let amount = any_in(1..101);
+    let paid = with Flaky(Buf::new(), &mut charged) { pay(amount, wrong) };
+    assert(charged == amount || (charged == 0 && paid is Err(_)), "charged once, or not and told")
+}
+
+#[test]
+fn a_retry_charges_once() with Alloc, Panic {
+    check(|| charged_once(false))
+}
+
+#[test]
+fn an_answer_lost_is_paid_for_twice() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || charged_once(true)));
+    assert_eq(kept.as_bytes(), b"0.0.1")
+}
+
+// ---- a bank transfer under a crash ----
+
+fn save(dir: &Dir, a: u8, b: u8, wrong: Bool) -> Result<Unit, ErrorKind> with Fs {
+    // Wrong: the only copy is written over.
+    if wrong { return dir.write_all(b"accounts", &[a, b]) };
+    dir.write_all(b"new", &[a, b])?;
+    dir.rename(b"new", b"accounts")?;
+    dir.sync()
+}
+
+fn load(dir: &Dir) -> Result<(u8, u8), ErrorKind> with Alloc, Fs {
+    match &dir.read_all(b"accounts")?[..] {
+        [a, b] => Ok((*a, *b)),
+        _ => Err(InvalidData),
+    }
+}
+
+// What the disk holds after a transfer of `amount` whose power went at its `n`th operation.
+fn cut_transfer(amount: u8, n: Int, how: Int, wrong: Bool) -> Result<(u8, u8), ErrorKind> with
+    Alloc {alloc: tail} portable,
+    Loopback portable,
+    MemTree any,
+{
+    let dir = root()?;
+    let _ = dir.remove(b"new");
+    save(&dir, 100, 100, false)?;
+    let _ = power_cut(n, how, || {
+        let _ = save(&dir, 100 -% amount, 100 +% amount, wrong);
+    });
+    load(&dir)
+}
+
+fn a_crash_keeps_both_sides(wrong: Bool) with Alloc, Case, Loopback, Panic {
+    let amount = any_in(1..101);
+    let (n, how) = (any_in(0..10), any_in(0..4));
+    let found = with MemFs(slots()) { Some(cut_transfer(amount, n, how, wrong)) };
+    let left = assert_ok(found.expect("a disk"));
+    assert(left == (100, 100) || left == (100 -% amount, 100 +% amount), "both sides or neither")
+}
+
+// A world costs steps: fewer cases, and natively as many as one likes.
+#[test]
+fn a_transfer_is_whole_or_not_there() with Alloc, Loopback, Panic {
+    check_n(40, || a_crash_keeps_both_sides(false))
+}
+
+#[test]
+fn an_account_written_in_place_is_torn() with Alloc, Loopback, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || a_crash_keeps_both_sides(true)));
+    assert_eq(kept.as_bytes(), b"0.1")
+}
+
+// ---- two tasks on a shared queue ----
+
+struct Queue {
+    items: [Atomic<Int>; 8],
+    head: Atomic<usize>,
+    tail: Atomic<usize>,
+}
+
+impl Queue {
+    fn put(&self, v: Int) {
+        let i = self.tail.load(SeqCst);
+        if i < 8 { self.items[i].store(v, SeqCst) };
+        self.tail.store(i +% 1, SeqCst)
+    }
+    fn take(&self, wrong: Bool) -> Option<Int> with Tasks {
+        loop {
+            let i = self.head.load(SeqCst);
+            if i >= self.tail.load(SeqCst) || i >= 8 { return None };
+            preempt();
+            if wrong {
+                self.head.store(i +% 1, SeqCst);
+                return Some(self.items[i].load(SeqCst))
+            };
+            if self.head.compare_exchange(i, i +% 1, SeqCst, SeqCst).is_ok() {
+                return Some(self.items[i].load(SeqCst))
+            }
+        }
+    }
+}
+
+fn queue_run(q: &Queue, took: &Atomic<Int>, n: Int, wrong: Bool) with Tasks {
+    spawn(|| {
+        let v = 1;
+        for _ in 0..n {
+            q.put(v);
+            v = v *% 2;
+            sleep(Duration::from_nanos(1))
+        }
+    });
+    for _ in 0..2 {
+        spawn(
+            || for _ in 0..8 {
+                while let Some(v) = q.take(wrong) {
+                    let _ = took.fetch_add(v, SeqCst);
+                };
+                sleep(Duration::from_nanos(1))
+            },
+        )
+    }
+}
+
+fn queue() -> Queue {
+    Queue {
+        items: [
+            atomic(0),
+            atomic(0),
+            atomic(0),
+            atomic(0),
+            atomic(0),
+            atomic(0),
+            atomic(0),
+            atomic(0),
+        ],
+        head: atomic(0),
+        tail: atomic(0),
+    }
+}
+
+fn each_is_taken_once(wrong: Bool) with Alloc, Case, Panic {
+    let n = any_in(1..4);
+    let (q, took) = (queue(), atomic(0));
+    drawn_world(0, || queue_run(&q, &took, n, wrong));
+    assert_eq(took.load(SeqCst), (1 << n) - 1)
+}
+
+#[test]
+fn what_is_queued_is_taken_once() with Alloc, Panic {
+    check_n(40, || each_is_taken_once(false))
+}
+
+#[test]
+fn a_consumer_is_overtaken() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || each_is_taken_once(true)));
+    assert_eq(kept.as_bytes(), b"0.0.0.1")
+}
+
+// A lock that is looked at, then taken: it takes two preemptions for both to be within.
+fn enter(lock: &Atomic<Bool>, within: &Atomic<Int>, most: &Atomic<Int>, wrong: Bool) with Tasks {
+    for _ in 0..3 {
+        let mine = if wrong {
+            let free = !lock.load(SeqCst);
+            preempt();
+            if free { lock.store(true, SeqCst) };
+            free
+        } else {
+            !lock.swap(true, SeqCst)
+        };
+        if mine {
+            let n = within.fetch_add(1, SeqCst) +% 1;
+            preempt();
+            if n > most.load(SeqCst) { most.store(n, SeqCst) };
+            within.fetch_sub(1, SeqCst);
+            lock.store(false, SeqCst)
+        };
+        sleep(Duration::from_nanos(1))
+    }
+}
+
+fn one_within(wrong: Bool) with Alloc, Case, Panic {
+    let (lock, within, most) = (atomic(false), atomic(0), atomic(0));
+    drawn_world(0, || for _ in 0..2 { spawn(|| enter(&lock, &within, &most, wrong)) });
+    assert(most.load(SeqCst) <= 1, "both within")
+}
+
+#[test]
+fn a_lock_lets_one_in() with Alloc, Panic {
+    check_n(60, || one_within(false))
+}
+
+#[test]
+fn two_preemptions_let_two_in() with Alloc, Panic {
+    let Failure { kept, .. } = assert_some(find(140, || one_within(true)));
+    assert_eq(kept.as_bytes(), b"0.1.0.1")
+}
+
+// ---- a counter over a network that fails ----
+
+const AT: u16 = 7107;
+
+// Adds 1 for each connection that says so, and answers.
+fn serve(l: &Listener, count: &Atomic<Int>) with Net {
+    while let Ok(s) = l.accept(None) {
+        let b = [0u8; 1];
+        if s.recv(&mut b, None) is Ok(1) {
+            count.fetch_add(1, SeqCst);
+            let _ = s.send_all(b"k", None);
+        }
+    }
+}
+
+fn add_once() -> Result<Unit, ErrorKind> with Net {
+    let s = Socket::connect(SocketAddr::loopback(AT), None)?;
+    s.send_all(b"+", None)?;
+    let b = [0u8; 1];
+    if s.recv(&mut b, None)? == 1 { Ok(()) } else { Err(UnexpectedEof) }
+}
+
+// How often the server added for one request, tried again until it is answered.
+fn added() -> Int with Alloc, Case, Loopback, Panic {
+    let count = atomic(0);
+    drawn_net_world(0, Network { fail: 20, short: 0, latency: 0, cut: 0 }, || {
+        if let Ok(l) = Listener::bind(SocketAddr::loopback(AT), 8) {
+            spawn(move(l) || serve(&l, &count));
+            for _ in 0..4 { if add_once().is_ok() { break } }
+        };
+        stop()
+    });
+    count.load(SeqCst)
+}
+
+// Trying again without saying that it is the same request adds twice: the answer was lost.
+#[test]
+fn a_request_without_a_name_is_done_twice() with Alloc, Loopback, Panic {
+    let f = assert_some(find(40, || assert(added() <= 1, "added twice")));
+    assert_eq(f.why, "added twice")
+}
+
+fn main() with Stdout {
+    println("see the tests")
+}
+
+//> see the tests
+//> outcome: value ()
+//> trace:
