@@ -2740,6 +2740,13 @@ static struct {
     int64_t table, n, at;
 } timed_last;
 
+// How many waits have a deadline of the table whose id is `table`, which each change of its list keeps
+// right. Under the runtime lock.
+static struct {
+    int64_t table, n;
+} timed_count;
+static int slot_timed(const WeirSlot *s);
+
 // A block of `size` bytes through table `t`'s backing pair, or `p` given back through it: the
 // table's storage (src/layout.rs `SLOTS_STATE`, `slot_chunk`). A user handler's trampoline runs
 // its clause, so the runtime lock is never held across it.
@@ -8140,6 +8147,7 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
             else __atomic_store_n(&rt->inflight_head, i + 1, __ATOMIC_RELAXED);
             rt->inflight_tail = i + 1;
             timed_last.table = 0;
+            if (timed_count.table == rt->id) timed_count.n += slot_timed(s);
             listed_wake(); // a reaper's `listed_ready` may hold now
         }
         rt_leave();
@@ -8266,6 +8274,7 @@ static void inflight_unlink(WeirSlotsRt *rt, int64_t prev, int64_t j) {
     else __atomic_store_n(&rt->inflight_head, s->next_free, __ATOMIC_RELAXED);
     if (rt->inflight_tail == j) rt->inflight_tail = prev;
     timed_last.table = 0;
+    if (timed_count.table == rt->id) timed_count.n -= slot_timed(s);
 }
 
 // Unlinks the `n`th (from 0, in submission order) listed `Loopback` entry that completes now
@@ -8744,12 +8753,16 @@ int64_t weir_rt_slot_bytes_at(WeirSlots *t, int64_t n) {
 }
 
 // `slot_timed[lb](self.s)`: how many `Loopback` waits in flight have a deadline, enabled or not
-// (R-Device clause 11).
+// (R-Device clause 11). A world asks at every step, so they are counted once and the count kept.
 int64_t weir_rt_slot_timed(WeirSlots *t) {
     WeirSlotsRt *rt = rt_of(t);
     rt_enter();
-    int64_t n = 0;
-    for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) n += slot_timed(slot_at(rt, j - 1));
+    if (timed_count.table != rt->id) {
+        timed_count.table = rt->id;
+        timed_count.n = 0;
+        for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) timed_count.n += slot_timed(slot_at(rt, j - 1));
+    }
+    int64_t n = timed_count.n;
     rt_leave();
     return n;
 }

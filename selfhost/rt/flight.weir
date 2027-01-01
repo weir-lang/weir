@@ -241,7 +241,8 @@ pub fn list(t: At<Table>, i: usize) {
         slot(t, table.last -% 1).get().next = i +% 1
     };
     table.last = i +% 1;
-    timed().of = 0
+    timed().of = 0;
+    if counted().of == t.0 && is_timed(slot(t, i).get()) { counted().n +%= 1 }
 }
 
 // Takes slot `i` off the list, whose place there is after slot `before`, if any is before it.
@@ -255,7 +256,8 @@ fn unlist(t: At<Table>, before: Option<usize>, i: usize) {
         None => table.first.store(next, Relaxed),
     };
     if table.last == i +% 1 { table.last = before.map(|b| b +% 1) ?? 0 };
-    timed().of = 0
+    timed().of = 0;
+    if counted().of == t.0 && is_timed(slot(t, i).get()) { counted().n -%= 1 }
 }
 
 // Whether the simulated device has `s`, listed.
@@ -350,16 +352,8 @@ pub fn each_loopback(t: At<Table>, f: fn(i64, At<Slot>) -> Bool with Host) with 
     }
 }
 
-// The `Loopback` waits that have a deadline, numbered so, in the order they were submitted.
-pub fn each_timed(t: At<Table>, f: fn(i64, &Pending) -> Bool) {
-    let n = 0i64;
-    for (_, s) in listed(t) {
-        if !is_timed(s.get()) { continue };
-        if !f(n, &s.get().pend) { return };
-        n +%= 1
-    }
-}
-
+// The `Loopback` waits that have a deadline are numbered in the order they were submitted.
+//
 // The last answer of `nth_until`: its table, 0 since a list changed, its number and its slot + 1. Under
 // the runtime's lock.
 struct Timed: forget copy {
@@ -372,6 +366,28 @@ static TIMED: Timed;
 
 fn timed() -> &mut Timed {
     At::<Timed>(ptr_addr(TIMED)).get()
+}
+
+// How many there are of the table `of`, which each change of its list keeps right. Under the runtime's
+// lock. A table that goes has none listed, so one that comes to lie there begins with the same count.
+struct Counted: forget copy {
+    of: usize,
+    n: i64,
+}
+
+static COUNTED: Counted;
+
+fn counted() -> &mut Counted {
+    At::<Counted>(ptr_addr(COUNTED)).get()
+}
+
+// How many there are. A world asks at every step.
+pub fn count_timed(t: At<Table>) -> i64 {
+    if counted().of != t.0 {
+        *counted() = Counted { of: t.0, n: 0 };
+        for (_, s) in listed(t) { if is_timed(s.get()) { counted().n +%= 1 } }
+    };
+    counted().n
 }
 
 // The deadline of the `n`th of those, as its op was given it. A world asks for each in turn: from the
@@ -393,7 +409,7 @@ pub fn nth_until(t: At<Table>, n: i64) -> Option<i64> {
     None
 }
 
-// Takes the `n`th of `each_loopback`'s off the list, or of `each_timed`'s.
+// Takes the `n`th of `each_loopback`'s off the list, or of `count_timed`'s.
 pub fn take_loopback(t: At<Table>, n: i64, timed: Bool) -> Option<usize> with Host {
     let before: Option<usize> = None;
     let left = n;
