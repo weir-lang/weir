@@ -1,18 +1,10 @@
-//! Concurrent tasks as an effect: code starts tasks only through a `Tasks` capability in its
-//! row, so its caller's executor decides where and when they run. A `Tasks` capability is also a
-//! [`std::time::Clock`], so code written `with Clock` runs in a task unchanged. Use [`Pool`] in a
-//! program and [`std::sim::world`] (deterministic, one seed one schedule) in a test.
-//!
-//! A task waits for another through a key: [`Tasks::waker`] makes one, [`Tasks::park`] suspends
-//! the task under it and [`Tasks::wake`] readies it again. A key parks one task, once; a `wake`
-//! that comes before the `park` is kept, so that `park` returns at once and a race between the
-//! two loses nothing. [`Tasks::park_timeout`] parks with a deadline: it answers whether the key
-//! was woken or the time passed first. `std::sync`'s `Notify`, `Watch` and `Channel` are built on
-//! them, `Notify::notified_timeout` and `Channel::recv_timeout` on the timed park.
-//!
-//! A task hands its result back through a [`Join`]: the spawner declares one before the
-//! executor's `with`, the task's closure ends `a.set(v)`, and `a.join()` waits for the value.
-//! [`join_all`] collects a slice of them in order and [`join_any`] takes whichever is set first.
+//! Tasks: starting them, waiting for them, cancelling them, and the pool of threads they run on.
+//! They are Go's goroutines, or what `tokio` runs for Rust, with no `async` and no `await`: a
+//! function that waits is an ordinary function. [`Pool`] is a program's executor, and
+//! [`std::sim::world`] a test's (deterministic, one seed one schedule); [`Scope`] starts tasks that
+//! may borrow and waits for all of them, as Go's `WaitGroup` does. A server's executor, whose tasks
+//! wait for sockets too, is [`std::net::Evented`]; a computation shared out among threads is
+//! [`std::parallel`]'s; what tasks send each other goes by [`std::sync`].
 //!
 //! Two tasks of a [`Pool`], each computing a value its `Join` hands back to the body, which
 //! answers their sum:
@@ -37,6 +29,14 @@
 //! //> outcome: value 199
 //! //> trace:
 //! ```
+//!
+//! A task is started only through a `Tasks` capability in the row, so its caller's executor decides
+//! where and when it runs. A `Tasks` capability is also a [`std::time::Clock`], so code written
+//! `with Clock` runs in a task unchanged.
+//!
+//! A task hands its result back through a [`Join`]: the spawner declares one before the
+//! executor's `with`, the task's closure ends `a.set(v)`, and `a.join()` waits for the value.
+//! [`join_all`] collects a slice of them in order and [`join_any`] takes whichever is set first.
 //!
 //! A test runs code written `with Tasks` under [`std::sim::world`] instead, one schedule for a
 //! seed; here `pair`'s task hands back 20:
@@ -65,6 +65,13 @@
 //! `cancel_scope()` cancels the scope's tasks, each at its next suspension, and the scopes they
 //! wait at the exit of; [`race`] takes the first value of a scope's tasks and cancels the rest,
 //! [`race_within`] the first within a deadline.
+//!
+//! A task waits for another through a key: [`Tasks::waker`] makes one, [`Tasks::park`] suspends
+//! the task under it and [`Tasks::wake`] readies it again. A key parks one task, once; a `wake`
+//! that comes before the `park` is kept, so that `park` returns at once and a race between the
+//! two loses nothing. [`Tasks::park_timeout`] parks with a deadline: it answers whether the key
+//! was woken or the time passed first. `std::sync`'s `Notify`, `Watch` and `Channel` are built on
+//! them, `Notify::notified_timeout` and `Channel::recv_timeout` on the timed park.
 //!
 //! Every executor of std is `shared` over a portable state and may move a task to another
 //! thread, so a bare `with Tasks` means `Tasks portable migrates cross`, the bound under which a
@@ -305,7 +312,8 @@ pub effect Fork default migrates cross {
     fn cancel_scope();
 }
 
-/// A fork-join scope over the caller's executor: `with Scope(open()) { fork(|| …); … }`.
+/// A fork-join scope over the caller's executor: `with Scope(open()) { fork(|| …); … }`. Go's
+/// `sync.WaitGroup`, and Rust's `thread::scope`.
 ///
 /// Each `fork` starts a task of the group `open()` made on the `Tasks` executor in scope, and
 /// the `with` ends only once every one of them has ended, so a task may borrow, mutably too,
@@ -406,7 +414,7 @@ struct JoinState<T> {
 /// A task's result: the spawner declares a `Join` before the executor's `with`, the task's
 /// closure ends by setting it, and [`Join::join`] waits for the value and takes it:
 /// `let a: Join<Int> = Join::new();` before the `with`, then `spawn(|| a.set(fib(30)));` and
-/// `let n = a.join();` in it.
+/// `let n = a.join();` in it. What `tokio` calls a `oneshot` channel.
 ///
 /// It lives where it is declared, in the spawner's frame: nothing is allocated, and the waiting
 /// joiner is parked in the executor's table under a key, as `std::sync`'s waits are. It works
@@ -578,7 +586,8 @@ pub fn join_any<T: owned + portable>(js: &[Join<T>]) -> Option<(usize, T)> with
 /// without running to completion, and the scope's `with` still ends once they have. Called from
 /// the scope's body, or from one of its tasks, which then runs on to its next suspension too.
 /// What a loser set before its cancel stays in its `Join`. A contender that would sleep for a
-/// minute loses to one that sets its `Join` at once, and the body answers the winner's value:
+/// minute loses to one that sets its `Join` at once, and the body answers the winner's value: Go's
+/// `select` over the results of tasks.
 ///
 /// ```weir
 /// use std::task::{Join, Pool, Scope, race};

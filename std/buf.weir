@@ -1,18 +1,10 @@
-//! `Buf<T>`, the growable buffer (Rust's `Vec`), and its algorithms: search, retain, dedup,
-//! rotate. Every function of `std::slice` over a view is a method of a buffer too, as Rust's
-//! slice methods are `Vec`'s: `v.sort()`, `v.chunks(n)` and `v.split_at(mid)` call it on
-//! `&mut v[..]` or `&v[..]`. Growing asks for `Alloc` and destroying elements for `Free`, each
-//! serving the region the buffer is in (`Buf<T> in heap` with `Alloc in heap`), so code holding
-//! any region's allocator has every method; `resize` alone, which clones at a type parameter,
-//! serves only the caller's (`resize_with` serves any). The index forms `v[i]`, `v[lo..hi]`,
-//! `v.swap(i, j)`, `v.insert(i, x)`, `v.remove(i)` and `v.swap_remove(i)` require their index
-//! fact or, with `Panic` in the row, call the `_checked` method themselves; most others that
-//! require one have a `_checked` form to call by name, `v.split_off_checked(at)`, and those that
-//! never allocate, `try_insert` and `try_replace_range`, are called under a test. `truncate`
-//! and `clear` of elements whose drop does nothing are one store of the length natively.
+//! `Buf<T>`, the growable array: Rust's `Vec`, Python's `list`, C++'s `std::vector`. It grows at
+//! its end, so it is a stack too, with `push` and `pop`; a queue, which takes from the front, is
+//! [`std::deque`]'s. Sorting, searching and cutting into parts are [`std::slice`]'s, and for a
+//! `Buf<u8>` splitting and parsing [`std::bytes`]'s, called on a buffer as its own methods:
+//! `v.sort()`, `v.chunks(n)`, `line.trim()`.
 //!
-//! A buffer made from literals, one more element pushed, sorted in place and read by
-//! `for x in &v`:
+//! A buffer made from literals, one more element pushed, sorted in place and read by `for x in &v`:
 //!
 //! ```weir
 //! use std::buf::{Buf};
@@ -32,6 +24,18 @@
 //! //> outcome: value ()
 //! //> trace:
 //! ```
+//!
+//! Growing asks for `Alloc` and destroying elements for `Free`, each serving the region the buffer
+//! is in (`Buf<T> in heap` with `Alloc in heap`), so code holding any region's allocator has every
+//! method; `resize` alone, which clones at a type parameter, serves only the caller's
+//! (`resize_with` serves any).
+//!
+//! The index forms `v[i]`, `v[lo..hi]`, `v.swap(i, j)`, `v.insert(i, x)`, `v.remove(i)` and
+//! `v.swap_remove(i)` require their index fact or, with `Panic` in the row, call the `_checked`
+//! method themselves; most others that require one have a `_checked` form to call by name,
+//! `v.split_off_checked(at)`, and those that never allocate, `try_insert` and `try_replace_range`,
+//! are called under a test. `truncate` and `clear` of elements whose drop does nothing are one
+//! store of the length natively.
 
 // WP3.4. Its core is `unsafe` code, so this module is listed in std's manifest (`unsafe buf`,
 // decision 2320); the review is systems.md §3.8's (decisions 828, 1421). An index computed with
@@ -50,9 +54,9 @@ use raw::{alloc_raw, destroy_raw, free_raw, ptr_copy, ptr_move, ptr_mut, ptr_off
 // `len <= cap`, so only `unsafe` code writes them (R-UnsafeScope). It owns its elements
 // (R-Kinds clause 5): a `Buf` of linear elements is linear, consumed by `drain`, and its glue,
 // which destroys elements with its `Free in home`, runs on the others.
-/// A growable buffer of `T` in region `r`: `len` initialised elements in storage for `cap`.
-/// It owns its elements: dropping it destroys them and frees the storage (`Free`), and a `Buf`
-/// of linear elements is itself linear, consumed by [`Buf::drain`].
+/// Rust's `Vec`: a growable buffer of `T` in region `r`, `len` initialised elements in storage for
+/// `cap`. It owns its elements: dropping it destroys them and frees the storage (`Free`), and a
+/// `Buf` of linear elements is itself linear, consumed by [`Buf::drain`].
 ///
 /// `push` grows the storage by doubling (amortised O(1)), under `Alloc`. Index with `v[i]`
 /// where `i < v.len` is known, or with the `_checked` methods, which raise `Panic` otherwise.

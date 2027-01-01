@@ -1,8 +1,41 @@
-//! Handlers of `Alloc`. [`FixedBuffer`] serves it from a byte buffer the program owns (no heap,
-//! usable in `realtime` code), and [`bump_alloc`] is the step to build a bump allocator of your
-//! own. The others stand over the `Alloc` around them: [`Quota`] bounds the bytes a piece of work
-//! may take, [`Counting`] says how much it took, and [`FailAfter`] refuses an allocation of a
-//! test's choosing.
+//! Allocators a program chooses: over bytes of its own, with a limit, counted, or failing on
+//! purpose. Allocating is the effect `Alloc`, so who calls a function decides where its memory
+//! comes from: there is no one `malloc`. [`FixedBuffer`] takes it from a byte buffer the program
+//! owns, with no heap, which `realtime` code may use. The others stand over the `Alloc` around
+//! them: [`Quota`] limits the memory a piece of work may take, [`Counting`] counts its allocations,
+//! and [`FailAfter`] refuses one of a test's choosing ([`std::test::each_alloc_refused`] refuses
+//! each in turn).
+//!
+//! What a hundred squares take, and whether two limits allow it:
+//!
+//! ```weir
+//! use std::alloc::{Allocated, Counting, Quota};
+//! use std::buf::{Buf};
+//! use std::string::{println};
+//!
+//! fn squares(n: Int) -> usize with Alloc {
+//!     let all: Buf<Int> = Buf::new();
+//!     for i in 0..n { all.push(i *% i) };
+//!     all.len()
+//! }
+//!
+//! fn main() with Alloc, Stdout {
+//!     let took = Allocated {};
+//!     let _ = with Counting(&mut took) { squares(100) };
+//!     println(f"{took.blocks} blocks");
+//!     for bytes in [256, 65536] { println(f"{with Quota(bytes) { Some(squares(100)) }}") }
+//! }
+//!
+//! //> 7 blocks
+//! //> None
+//! //> Some(100)
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Memory that is freed all at once, a memory pool or a region, needs none of these: it is the
+//! prelude's `arena`. [`bump_alloc`] is the step to write an allocator of your own with, in
+//! `unsafe` code.
 
 use raw::{bytes_storage, mem_from_ptr, ptr_align_offset, ptr_offset};
 
@@ -148,7 +181,7 @@ pub handler FailAfter<T>(mut left: usize) for Alloc in up -> Option<T> with up: 
 // block and is charged for it.
 /// Grants `left` bytes in all and refuses the first request past them, which ends the `with` with
 /// `None`: a bound on what one piece of work, such as a message a stranger sent, may take from the
-/// `Alloc` around it.
+/// `Alloc` around it. A limit on memory.
 ///
 /// Freed bytes are not given back to the budget, so what the work holds at any moment is within it
 /// too, and a buffer grown by doubling spends about twice its last size. A block is charged the
@@ -213,7 +246,7 @@ pub struct Allocated: copy {
 // A resize is left undone so that a count is the same under every allocator: one that grew a block
 // in place would hide an allocation that another makes.
 /// Counts into `to` what passes through it to the `Alloc` around it: how a test asserts that code
-/// allocates nothing, or at most so many times.
+/// allocates nothing, or at most so many times. It counts allocations, frees and bytes.
 ///
 /// It refuses nothing. A growth is always counted as the new block and the free it may cost, never
 /// done in place, so the counts are those of any allocator; a shrink, which needs no new block, is

@@ -1,10 +1,9 @@
-//! A hash map that keeps its entries in the order their keys were inserted, [`HashMap`], keyed by
-//! any `K: Hash + Eq` (see `std::cmp`), in any region. Methods
-//! that may allocate ask for `Alloc` in the map's region (the constructors, `insert`,
-//! `try_insert`, the `get_or_insert` methods, `extend`, `reserve`, `shrink_to_fit`); those that
-//! destroy entries ask for `Free` there (`remove`, `retain`, `clear`, `into_iter`'s pulls);
-//! lookups need none. An insert allocates only for a key the map does not hold, and only when
-//! `len()` has reached [`HashMap::capacity`]; [`HashMap::insert_within_capacity`] never does.
+//! `HashMap<K, V>`, a hash map that keeps its entries in the order their keys were inserted. It is
+//! the dictionary of Python, `dict`, and Rust's `std::collections::HashMap` but for that order. A
+//! key is any `K: Hash + Eq` ([`std::cmp`]). Rust's `entry(k).or_insert(v)`, and Python's
+//! `defaultdict` and `Counter`, are [`HashMap::get_or_insert`]. Keys kept sorted are a
+//! [`std::btree::BTreeMap`]'s, keys with no value a [`std::set::HashSet`]'s, small numbers as keys
+//! [`std::id`]'s.
 //!
 //! A count of words: `get_or_insert` makes each entry on its first sight, `for (k, v) in &m`
 //! visits them (a word seen more than once is traced), and `get` answers `"red"`'s count:
@@ -43,6 +42,18 @@
 //! [`HashMap::get_view`], `get_mut_view`, `get_key_value_view`, `contains_view`, `remove_view`,
 //! `remove_entry_view`, and [`HashMap::get_or_insert_view`], which makes the owned key from the
 //! view only on a miss. Rust writes these `m.get(k)` with `K: Borrow<Q>`.
+//!
+//! Methods that may allocate ask for `Alloc` in the map's region (the constructors, `insert`,
+//! `try_insert`, the `get_or_insert` methods, `extend`, `reserve`, `shrink_to_fit`); those that
+//! destroy entries ask for `Free` there (`remove`, `retain`, `clear`, `into_iter`'s pulls); lookups
+//! need none. An insert allocates only for a key the map does not hold, and only when `len()` has
+//! reached [`HashMap::capacity`]; [`HashMap::insert_within_capacity`] never does.
+//!
+//! The order is lost by [`HashMap::remove`] alone, which puts the last entry in the place of the
+//! one it takes; [`HashMap::shift_remove`] keeps it, in O(n).
+//!
+//! Std has no LRU cache. In a small map `shift_remove` and then `insert` move an entry to the end,
+//! and [`HashMap::entry_at`]`(0)` is the one that was used least lately.
 // A hash map: its entries dense in one buffer (`remove` moves the last entry into the one it
 // takes out), indexed by an open-addressing table of groups of sixteen slots, a power of two of
 // them, grown at 3/4 load (decisions 1800, 3866) by a key the probe missed: the inserts probe
@@ -914,7 +925,7 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
     /// [`HashMap::remove`] with the order of the others kept: the entries after the removed one
     /// each move down a place, so it is O(n) where `remove` is O(1); near the end only those
     /// after it are touched. For several at once, [`HashMap::retain`] keeps the order too, in one
-    /// pass.
+    /// pass. Python's `OrderedDict` keeps the order so.
     ///
     /// ```weir
     /// use std::map::{HashMap};
@@ -1457,7 +1468,8 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     /// groups (to count, `get_or_insert`). One hash, one probe; on a hit
     /// `k` is destroyed, `make` does not run and nothing is allocated. On a miss the table's
     /// growth and the entry's room are taken before `make` runs, so a refused allocation runs
-    /// no `make`. Expected O(1), amortised.
+    /// no `make`. Expected O(1), amortised. So a function is memoized: `*m.get_or_insert_with(n, ||
+    /// slow(n))`.
     ///
     /// Words grouped by length, three of them four letters long:
     ///

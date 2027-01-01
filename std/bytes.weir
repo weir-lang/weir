@@ -1,10 +1,43 @@
-//! Byte strings: searching, splitting, trimming and bounds-checked ranges over `&[u8]`, the
-//! ASCII classes and case mappings of a byte and of `&[u8]`, and numbers parsed from bytes and
-//! integers formatted into them. Reach for it on paths, protocol fields and a `String`'s bytes
-//! (`as_bytes`) before or without UTF-8 validation. Nothing here panics: a bad range is `None`;
-//! only the functions that fill a `Buf` allocate. A byte's classes and case mappings are
-//! `u8`'s methods too, `c.is_ascii_digit()`, with no `use`; both are `pub const fn`, as Rust's
-//! are, so another package's `const` may call them.
+//! Text as bytes: searching, splitting, trimming and parsing a `&[u8]`. A file's contents, a path,
+//! a line of a protocol and a `String` by `as_bytes` are byte views, and `b.find(…)`, `b.split(…)`,
+//! `b.trim()` and `b.parse_u32()` are methods of each, with no `use`. What holds of any slice
+//! (`sort`, `chunks`, `get`) is [`std::slice`]'s; white space and case beyond ASCII are
+//! [`std::str`]'s, and patterns [`std::regex`]'s.
+//!
+//! The lines of a header whose value is a number:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::bytes::{put_int};
+//! use std::string::{println};
+//!
+//! // `name: value`, the value a number.
+//! fn header(line: &[u8]) -> Option<(&[u8], u32)> {
+//!     let (name, value) = line.split_once(b':')?;
+//!     Some((name.trim(), value.trim().parse_u32().ok()?))
+//! }
+//!
+//! fn main() with Alloc, Stdout {
+//!     for line in b"Age: 60\nHost: example\nContent-Length:  12\n".lines() {
+//!         if let Some((name, n)) = header(line) { println(f"{name} is {n}") }
+//!     };
+//!     let out: Buf<u8> = Buf::from_slice(b"n=");
+//!     put_int(&mut out, -7);
+//!     println(f"{out} {b"a,b;c".find_any(b",;")} {b"MiXed".eq_ignore_ascii_case(b"mixed")}")
+//! }
+//!
+//! //> Age is 60
+//! //> Content-Length is 12
+//! //> n=-7 Some(1) true
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Text need not be UTF-8 for any of it. What appends a number to a `Buf<u8>` is a function to
+//! import, as [`put_int`] and [`put_hex`] are. Nothing here panics: a bad range is `None`; only the
+//! functions that fill a `Buf` allocate. A byte's classes and case mappings are `u8`'s methods too,
+//! `c.is_ascii_digit()`, with no `use`; both are `pub const fn`, as Rust's are, so another
+//! package's `const` may call them.
 // Byte strings (decision 4035): searching, splitting (decision 4845), trimming and checked
 // ranges over `&[u8]`, the ASCII classes and case mappings of a byte and of `&[u8]` (decision
 // 4233), and integer parsing and formatting (decision 4846). Text is bytes until validated
@@ -91,7 +124,7 @@ impl ByteSet {
 /// The first index where `needle` starts in `b`, or `None`; an empty needle is found at 0. It
 /// looks for the needle's first bytes, and where they keep standing for nothing goes on as a
 /// [`Finder`]: O(n + m) at worst. In valid UTF-8 a match of a valid UTF-8 needle starts and ends
-/// on character boundaries.
+/// on character boundaries. C's `strstr`.
 pub fn find(b: &[u8], needle: &[u8]) -> Option<usize> ensures Some(i) => i <= b.len {
     let n = b.len();
     let m = needle.len();
@@ -718,13 +751,14 @@ pub fn count(b: &[u8], needle: &[u8]) -> usize {
     c
 }
 
-/// Checks a prefix using byte-slice equality, eight bytes at a time for long prefixes.
+/// Checks a prefix using byte-slice equality, eight bytes at a time for long prefixes. Python's
+/// `startswith`.
 pub fn starts_with(b: &[u8], prefix: &[u8]) -> Bool {
     let n = prefix.len();
     n <= b.len() && &b[..n] == prefix
 }
 
-/// Checks a suffix using the same equality as `starts_with`.
+/// Checks a suffix using the same equality as `starts_with`. Python's `endswith`.
 pub fn ends_with(b: &[u8], suffix: &[u8]) -> Bool {
     let n = b.len();
     let m = suffix.len();
@@ -885,7 +919,8 @@ impl Long {
     }
 }
 
-/// Whether `a` and `b` are equal once their ASCII letters are lowercased; no allocation.
+/// Whether `a` and `b` are equal once their ASCII letters are lowercased; no allocation. A compare
+/// that is case insensitive beyond ASCII folds each character first, [`std::ucd::simple_fold`].
 pub fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> Bool {
     if a.len() != b.len() { return false };
     for &x in a, &y in b { if ascii_lower(x) != ascii_lower(y) { return false } };
@@ -905,14 +940,15 @@ pub fn trim_start(b: &[u8]) -> &[u8] {
     &b[i..]
 }
 
-/// `b` without its trailing ASCII whitespace; a view, no copy.
+/// `b` without its trailing ASCII whitespace; a view, no copy. Python's `rstrip`.
 pub fn trim_end(b: &[u8]) -> &[u8] {
     let e = b.len();
     while 0 < e && is_ascii_whitespace(b[e - 1]) { e = e - 1 };
     &b[..e]
 }
 
-/// `b` without its leading and trailing ASCII whitespace; a view, no copy.
+/// `b` without its leading and trailing ASCII whitespace; a view, no copy. Python's `strip` and
+/// Go's `TrimSpace`.
 pub fn trim(b: &[u8]) -> &[u8] {
     trim_end(trim_start(b))
 }
@@ -1019,7 +1055,7 @@ pub struct Split: copy forget {
 
 /// The fields of `b` between occurrences of `sep`, empty ones included: `n` separators give
 /// `n + 1` fields, so an empty `b` has one empty field (Rust's `split`). Each pull is
-/// `std::scan::find`.
+/// `std::scan::find`. C's `strtok`, with no state behind it.
 pub fn split(b: &[u8], sep: u8) -> Split {
     splitn(b, usize::MAX, sep)
 }
@@ -1210,7 +1246,7 @@ pub struct Lines: copy forget {
 /// then what follows the last `\n` unless that is empty. So an empty `b` has no line, a final
 /// `\n` adds none, and a last line ending in a bare `\r` keeps it (Rust's `lines`). The `\n`s
 /// are `std::scan::find_all`'s, which tests 64 bytes at a time and keeps each block's mask from
-/// pull to pull, so a block of short lines is loaded once.
+/// pull to pull, so a block of short lines is loaded once. Python's `splitlines`.
 pub fn lines(b: &[u8]) -> Lines {
     Lines { b, at: 0, nl: scan::find_all(b, 0, b'\n') }
 }
@@ -1242,7 +1278,8 @@ impl Iterator for Lines {
 }
 
 /// Parses a decimal `Int`: an optional `-` or `+`, then one or more ASCII digits, nothing else
-/// (no whitespace; [`trim`] first if needed). The `Err` says why: see [`ParseIntError`].
+/// (no whitespace; [`trim`] first if needed). The `Err` says why: see [`ParseIntError`]. It makes a
+/// number of a string, as C's `strtol` and `atoi`, Python's `int(s)` and Go's `strconv.Atoi` do.
 pub fn parse_int(b: &[u8]) -> Result<Int, ParseIntError> {
     Ok(Int::from(parse_i64(b)?))
 }
@@ -1444,7 +1481,7 @@ pub fn fmt_hex(b: &mut [u8], x: u64) -> Option<usize> ensures Some(n) => n <= b.
 }
 
 /// Appends `x` in decimal to `out`, a `-` first when it is negative: what [`fmt_int`] writes,
-/// into a growing buffer.
+/// into a growing buffer. A number as a `String` is `String::from_fmt(&x)`.
 pub fn put_int<r>(out: &mut Buf<u8> in r, x: Int) with Alloc in r {
     let d = [0u8; 21];
     let neg = x < 0;
@@ -2420,7 +2457,7 @@ pub fn decimal_exponent(mant: u64, exp: i64) -> i64 {
 /// 0 below half the smallest subnormal), as Rust's `f64::from_str`: an optional `+` or `-`, then
 /// digits with an optional `.` (`1`, `1.`, `.5`, `1.5`; not `.` alone), then optionally `e` or
 /// `E`, an optional sign and digits; or `inf`, `infinity` or `nan` in any case after the sign.
-/// Nothing else: no whitespace, `_` or hex. Any number of digits; no allocation.
+/// Nothing else: no whitespace, `_` or hex. Any number of digits; no allocation. C's `strtod`.
 pub fn parse_f64(b: &[u8]) -> Result<f64, ParseFloatError> {
     let n = b.len();
     let Some(first) = b.get(0).copied() else { return Err(EmptyInput) };

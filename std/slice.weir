@@ -1,10 +1,33 @@
-//! Views of `T` slots: a `[T]` is `len` slots of storage lent by its owner (`Buf::slice`,
-//! `Buf::slice_mut`), always behind `&` or `&mut`. The forms `s[i]`, `&mut s[i]`, `s[i] = x`,
-//! `&s[lo..hi]` and `for x in s` call these: the plain ones require the index fact, the
-//! `_checked` ones raise `Panic` instead. `s.get(i)` and `s.get_mut(i)` are Rust's, `None` past
-//! the end, and `s.get_range(lo, hi)` and `s.try_split_at(mid)` answer `None` there too. A byte
-//! view `&[u8]` is a slice of `u8`: these are its methods too, and `std::bytes`' take the names
-//! this module does not declare.
+//! The methods of a slice `&[T]`, an array and a `Buf`: index, search, sort, split and copy. They
+//! need no `use`: `v.sort()`, `v.binary_search(&x)`, `v.chunks(n)`, `v.contains(&x)`,
+//! `v.join(&sep)`. Growing is [`std::buf`]'s; `map`, `filter` and `sum` are [`std::iter`]'s, by
+//! `v.iter()`; text in a `&[u8]` is searched and split by [`std::bytes`].
+//!
+//! ```weir
+//! use std::string::{println};
+//!
+//! fn main() with Stdout {
+//!     let xs = [5, 3, 9, 1, 7];
+//!     xs[..].sort();
+//!     println(f"{xs.binary_search(&7):?} {xs.get(9).copied()} {xs.contains(&3)}");
+//!     for pair in xs.chunks(2) { println(f"{pair:?}") };
+//!     if let Some((low, high)) = xs.try_split_at(2) { println(f"{low:?} {high:?}") }
+//! }
+//!
+//! //> Ok(3) None true
+//! //> [1, 3]
+//! //> [5, 7]
+//! //> [9]
+//! //> [1, 3] [5, 7, 9]
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! A `[T]` is `len` slots of storage lent by its owner, always behind `&` or `&mut`. The forms
+//! `s[i]`, `&mut s[i]`, `s[i] = x`, `&s[lo..hi]` and `for x in s` call functions here: the plain
+//! ones require the index fact, the `_checked` ones raise `Panic` instead. `s.get(i)` and
+//! `s.get_mut(i)` are Rust's, `None` past the end, and `s.get_range(lo, hi)` and
+//! `s.try_split_at(mid)` answer `None` there too.
 
 // Decision 429. A bare `[T]` is unsized, so it has no inherent `impl`. Each function reads
 // or writes the slots through the view's pointer, so this module is listed in std's manifest
@@ -116,7 +139,8 @@ pub fn range_mut_checked<T>(s: &mut [T], lo: usize, hi: usize) -> &{s[lo..hi]} m
 /// The subview `s[lo..hi]`, or `None` when `lo > hi` or `hi > s.len` (what Rust writes
 /// `s.get(lo..hi)`): for bounds read from outside, such as a field's place and length in a
 /// file. A constant count from the front is a pattern's work, `let [a, b, rest @ ..] = s else
-/// …`, and a header then a body [`try_split_at`]'s.
+/// …`, and a header then a body [`try_split_at`]'s. Of a text it is the substring between two byte
+/// offsets.
 ///
 /// ```weir
 /// use std::string::{println};
@@ -142,7 +166,8 @@ pub fn get_range_mut<T>(s: &mut [T], lo: usize, hi: usize) -> Option<&{s} mut [T
 // One `ptr_move`. No proved form: the bound `dst + (hi - lo) <= s.len` relates four terms, and an
 // entry fact relates two (R-EntryFact clause 1), as for `put_bytes`.
 /// Copies the elements `lo..hi` to the slots from `dst` (the ranges may overlap), like Rust's
-/// `copy_within`; panics when either range is not inside the view. There is no proved form.
+/// `copy_within`; panics when either range is not inside the view. There is no proved form. C's
+/// `memmove`.
 pub fn copy_within<T: copy>(s: &mut [T], lo: usize, hi: usize, dst: usize) with
     Panic {panic: raise},
 {
@@ -525,7 +550,7 @@ pub fn rotate_right_checked<T>(s: &mut [T], k: usize) with Panic {panic: raise} 
     if k <= s.len { rotate_right(&mut *s, k) } else { panic_bounds(k, s.len) }
 }
 
-/// Overwrites every element with `x` (Rust's `fill`). O(n), no allocation.
+/// Overwrites every element with `x` (Rust's `fill`). O(n), no allocation. C's `memset`.
 pub fn fill<T: copy>(s: &mut [T], x: T) {
     for i in 0..s.len { unsafe { ptr_write(ptr_offset(slice_ptr(&*s), i), x) } }
 }
@@ -602,7 +627,7 @@ pub fn binary_search_by<T>(
 }
 
 /// On a sorted slice: `Ok` with an index holding `x`, else `Err` with the index where `x` would
-/// go to keep it sorted. O(log n) comparisons.
+/// go to keep it sorted. O(log n) comparisons. C's `bsearch`.
 pub fn binary_search<T: Ord>(
     s: &[T],
     x: &T,
@@ -623,7 +648,8 @@ pub fn binary_search_by_key<T, K: Ord + forget>(
 }
 
 /// On a slice whose elements `p` accepts all come before those it rejects: the index of the
-/// first it rejects, else `s.len` (Rust's `partition_point`). O(log n) calls of `p`.
+/// first it rejects, else `s.len` (Rust's `partition_point`). O(log n) calls of `p`. Python's
+/// `bisect` asks the same.
 ///
 /// Where `x` goes in a sorted slice: before its equals by `<`, after them by `<=`:
 ///
@@ -798,7 +824,8 @@ pub fn sort_by<T>(s: &mut [T], less: fn(&T, &T) -> Bool) {
 }
 
 /// Sorts in place by `Ord`, stably: [`sort_by`] with `a < b`, so O(n log n) comparisons,
-/// O(n log² n) moves and no allocation.
+/// O(n log² n) moves and no allocation. To sort descending, `s.sort_by(|a, b| b < a)`. C's `qsort`,
+/// Go's `sort.Slice` and `slices.Sort`.
 pub fn sort<T: Ord>(s: &mut [T]) {
     sort_by(
         &mut *s,
@@ -1476,7 +1503,8 @@ pub fn select_nth_unstable_by<T>(
     index_mut(&mut *s, k)
 }
 
-/// [`select_nth_unstable_by`] by `Ord`.
+/// [`select_nth_unstable_by`] by `Ord`. The median is the element at `s.len() / 2`, and a
+/// percentile is found alike.
 pub fn select_nth_unstable<T: Ord>(s: &mut [T], k: usize) -> &{s} mut T requires k < s.len {
     let n = s.len;
     introsort(&mut *s, 0usize, n, k, |a: &T, b: &T| a.cmp(b).is_lt());
@@ -1761,7 +1789,8 @@ impl<T> LendSliceMut<T> for ChunksExactMut<T> {
 /// An iterator over the runs of elements that go together: `same(a, b)` is asked of each element
 /// and the next, and a view ends where it answers `false` (Rust's `chunk_by`). Every element is
 /// in one view and none is empty. O(n) calls of `same`, one fewer than the elements. On a slice
-/// sorted by a key, the elements of each key; of one key alone, [`equal_range_by`].
+/// sorted by a key, the elements of each key; of one key alone, [`equal_range_by`]. SQL's `GROUP
+/// BY` and Python's `groupby`.
 ///
 /// ```weir
 /// use std::iter::{Iterator};
@@ -1948,7 +1977,8 @@ pub fn concat_views<T: copy, r>(s: &[&[T]]) -> Buf<T> in r with Alloc in r {
 }
 
 /// The elements of each buffer in order with `sep`'s between each two, in one new buffer in
-/// region `r` (Rust's `join`): one allocation. O(total length).
+/// region `r` (Rust's `join`): one allocation. O(total length). To join strings into a `Buf<u8>`,
+/// join their `as_bytes()`; to print them with commas between needs none, [`std::string::joined`].
 pub fn join<T: copy, r>(s: &[Buf<T>], sep: &[T]) -> Buf<T> in r with Alloc in r {
     let total = 0usize;
     for i in 0..s.len {

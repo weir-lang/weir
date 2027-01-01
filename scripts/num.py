@@ -36,21 +36,42 @@ TYPES = [
 ]
 
 HEADER = """\
-//! The integer types' methods beyond the built-in ones: powers (`pow`, `checked_pow`,
-//! `saturating_pow`, `wrapping_pow`), Euclidean division (`div_euclid`, `rem_euclid` and their
-//! `checked_` forms), `is_multiple_of`, `abs_diff`, `checked_neg`, order (`min`, `max`, `clamp`),
-//! integer roots and logarithms (`isqrt`, `ilog2`, `ilog10`), shifts by any amount
-//! (`unbounded_shl`, `unbounded_shr`) and `midpoint`, for `u8` … `u64`, `usize`, `i8` … `i64`,
-//! `isize` and `Int`. The signed types have the signs (`abs`, `checked_abs`, `unsigned_abs`,
-//! `signum`). The unsigned ones have rounding up (`div_ceil`, `next_multiple_of`) and, for a power
-//! of two without a division, `align_up` and `align_down`; powers of two (`is_power_of_two`,
-//! `next_power_of_two`), `bit_width`, sums of several words (`overflowing_add`, `carrying_add`,
-//! `overflowing_sub`, `borrowing_sub`) and, for `u16`, `u32` and `u64`, their bytes (`to_le_bytes`,
-//! `to_be_bytes`); `u8` has `char`'s ASCII classes and case mappings (`is_ascii_digit`,
-//! `to_ascii_lowercase`). All but `Int` have `leading_ones`, `trailing_ones` and `reverse_bits`. These
-//! types are core scalars; their inherent methods are this module's, which a program loads when it
-//! names one, so `x.pow(3)` needs no `use`. The names, results and panics are Rust's: a `checked_`
-//! form answers `None` where Rust's does and performs nothing; a trapping form (`pow`,
+//! The integers: powers, roots, remainders and bits, and what to do where a sum overflows. All are
+//! methods of `u8` to `u64`, `usize`, `i8` to `i64`, `isize` and `Int`, with no `use` and Rust's
+//! names. `+` halts where it overflows; `checked_add` answers an `Option`, `saturating_add` stops
+//! at the end of the range, and `+%` wraps round. `x % n` may be negative, as in C; Python's modulo
+//! is `rem_euclid`. A conversion is `u64::from(x)`, or `u8::try_from(x)` where a value may not fit.
+//! Floats are [`std::math`]'s, and a number is parsed from text by [`std::bytes`].
+//!
+//! ```weir
+//! use std::string::{println};
+//!
+//! fn main() with Panic, Stdout {
+//!     println(f"{2.pow(10)} {-7 % 3} {(-7).rem_euclid(3)} {99.isqrt()} {7usize.div_ceil(2)}");
+//!     let level: u8 = 250;
+//!     println(f"{level.checked_add(9)} {level.saturating_add(9)} {level +% 9}");
+//!     println(f"{0b1011u32.count_ones()} {40u32.leading_zeros()} {40u32.trailing_zeros()}");
+//!     println(f"{0x1234u16.to_be_bytes()[0]:x} {u8::try_from(300)} {300.wrap::<u8>()}")
+//! }
+//!
+//! //> 1024 -1 2 9 4
+//! //> None 255 3
+//! //> 3 26 3
+//! //> 12 None 44
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! The signed types have the signs (`abs`, `checked_abs`, `unsigned_abs`, `signum`). The unsigned
+//! ones have rounding up (`div_ceil`, `next_multiple_of`) and, for a power of two without a
+//! division, `align_up` and `align_down`; powers of two (`is_power_of_two`, `next_power_of_two`),
+//! `bit_width`, sums of several words (`overflowing_add`, `carrying_add`, `overflowing_sub`,
+//! `borrowing_sub`) and, for `u16`, `u32` and `u64`, their bytes in the order of the network or the
+//! machine (`to_be_bytes`, `to_le_bytes`; back by the prelude's `load_be` and `load_le`). `u8` has
+//! `char`'s ASCII classes and case mappings (`is_ascii_digit`, `to_ascii_lowercase`). All but `Int`
+//! have `leading_ones`, `trailing_ones` and `reverse_bits`.
+//!
+//! A `checked_` form answers `None` where Rust's does and performs nothing; a trapping form (`pow`,
 //! `div_euclid`, `rem_euclid`, `abs`, `next_power_of_two`) traps through the operator that
 //! overflows, as `*`, `/`, `%`, `+` and `-` do (`halt "integer overflow"`, `"division by zero"`),
 //! and `clamp`, `isqrt` and `ilog2` of a value outside their domain panic with Rust's message, so
@@ -59,7 +80,7 @@ HEADER = """\
 //! in Rust); `ilog2`, `ilog10` and `pow`'s exponent are `u32`, as Rust's. A result a caller indexes
 //! or divides by states its bound with `ensures`: `rem_euclid` of an unsigned value is below its
 //! modulus, `isqrt` is at most its argument, `ilog2` is below the type's width. Every method is
-//! `pub const fn`, as Rust's are, so another package's `const` may call it (R-Comptime clause 8).
+//! `pub const fn`, as Rust's are, so another package's `const` may call it.
 //!
 //! The built-in methods (the `checked_` and `saturating_` arithmetic, the conversions `wrap`, `sat`
 //! and `nearest`, and on all but `Int` `count_ones`, `leading_zeros`, `trailing_zeros`,
@@ -314,8 +335,9 @@ def methods(t, signed, bits, u):
         if self % rhs >= 0 { q } else if rhs > 0 { q -% 1 } else { q +% 1 }""",
         )
         m(
-            "The remainder `r` of Euclidean division, `0 <= r < |rhs|`: never negative. Traps as\n"
-            "`%` does, on a zero `rhs` and on `MIN % -1`. O(1).",
+            "The modulo of mathematics, the remainder `r` of Euclidean division, `0 <= r < |rhs|`: never\n"
+            "negative; for a positive `rhs`, Python's `%`. Traps as `%` does, on a zero `rhs` and on\n"
+            "`MIN % -1`. O(1).",
             f"rem_euclid(self, rhs: {t}) -> {t} {panic} ensures result >= 0",
             """        let r = self % rhs;
         if r >= 0 { return r };
@@ -446,10 +468,14 @@ def methods(t, signed, bits, u):
         (b, over || more)""",
         )
         if bits and bits > 8:
-            for end, what, op in (("le", "least", "store_le"), ("be", "most", "store_be")):
+            for end, what, op, net in (
+                ("le", "least", "store_le", ""),
+                ("be", "most", "store_be", ", the byte order of networks"),
+            ):
                 m(
-                    f"Its {bits // 8} bytes, the {what} significant first. `load_{end}::<{t}>(&b, 0)` reads them\n"
-                    f"back, and `{op}(b, at, x)` writes them into a view. O(1).",
+                    f"Its {bits // 8} bytes, the {what} significant first{net}. `load_{end}::<{t}>(&b, 0)`\n"
+                    f"reads them back (Rust's `from_{end}_bytes`), and `{op}(b, at, x)` writes them into a view.\n"
+                    "O(1).",
                     f"to_{end}_bytes(self) -> [u8; {bits // 8}]",
                     f"""        let b = [0u8; {bits // 8}];
         {op}(&mut b, 0, self);
@@ -718,23 +744,23 @@ def builtins(t, signed):
     is_int = t == "Int"
     if not is_int:
         b(
-            f"The number of one bits of `self`'s two's-complement bits, as {article(t)} `{t}`. Performs\n"
-            "nothing. Rust's `count_ones` (which answers a `u32`).",
+            f"The number of one bits of `self`'s two's-complement bits, as {article(t)} `{t}`: its\n"
+            "popcount. Performs nothing. Rust's `count_ones` (which answers a `u32`).",
             f"count_ones(self) -> {t}",
         )
         b(
             f"The number of zero bits above the highest one bit, the width for a zero, as {article(t)} `{t}`.\n"
-            "Performs nothing. Rust's `leading_zeros` (which answers a `u32`).",
+            "Performs nothing. Rust's `leading_zeros` (which answers a `u32`), C's `__builtin_clz`.",
             f"leading_zeros(self) -> {t}",
         )
         b(
             f"The number of zero bits below the lowest one bit, the width for a zero, as {article(t)} `{t}`.\n"
-            "Performs nothing. Rust's `trailing_zeros` (which answers a `u32`).",
+            "Performs nothing. Rust's `trailing_zeros` (which answers a `u32`), C's `__builtin_ctz`.",
             f"trailing_zeros(self) -> {t}",
         )
         b(
-            "`self` with its bytes in the opposite order (an 8-bit value unchanged). Performs\n"
-            "nothing. Rust's `swap_bytes`.",
+            "`self` with its bytes reversed (an 8-bit value unchanged). Performs nothing. Rust's\n"
+            "`swap_bytes`, C's `__builtin_bswap`.",
             f"swap_bytes(self) -> {t}",
         )
         for d in ("left", "right"):

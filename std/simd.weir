@@ -1,20 +1,50 @@
-//! Vectors: `Simd<T, N>` and `Mask<T, N>`, and the operations the compiler implements on them
-//! (systems.md §18, design decision 71). Each lane operation means exactly what the scalar one
-//! means (systems.md §1.3, §1.7), so a vector program runs lane by lane in the interpreter and
-//! as one LLVM vector instruction natively. The types and their methods are built in: a program
-//! names them with no `use`, and a user method of the same name on another type is unaffected.
+//! Vectors: one operation on several numbers at once, `Simd<T, N>` and `Mask<T, N>`. They are for a
+//! loop over numbers that is worth writing twice; to search bytes, [`std::scan`] has the loops
+//! written. The types and their methods are built in: a program names them with no `use`, and a
+//! user method of the same name on another type is unaffected.
+//!
+//! ```weir
+//! use std::string::{println};
+//!
+//! // The sum of a view, eight lanes at a time.
+//! fn sum(xs: &[f32]) -> f32 {
+//!     let (total, rest) = (Simd::<f32, 8>::splat(0.0), 0.0);
+//!     for part in xs.chunks(8) {
+//!         if 8 <= part.len() {
+//!             total += Simd::<f32, 8>::load(part, 0)
+//!         } else {
+//!             for x in part { rest += *x }
+//!         }
+//!     };
+//!     total.reduce_add() + rest
+//! }
+//!
+//! fn main() with Stdout {
+//!     println(&sum(&[1.5; 20]));
+//!     let v = Simd::<u8, 4>::from_array([1, 200, 3, 250]);
+//!     println(f"{v.simd_gt(Simd::splat(100)).to_bits():#b}")
+//! }
+//!
+//! //> 30.0
+//! //> 0b1010
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Each lane operation means exactly what the scalar one means, so a vector program runs lane by
+//! lane in the interpreter and as one machine instruction, where there is one, natively.
 //!
 //! - Construction is a path on `Simd`, the vector type written in the path or taken from the
 //!   expected type: `Simd::splat(x)` (every lane `x`), `Simd::<u32, 4>::from_array([1, 2, 3,
 //!   4])` (lane `k` element `k`; a `[u8; N]` table gives a `Simd<u8, N>`), and the lane-wise
 //!   conversions `Simd::<f32, 4>::from(v)` and `Simd::<u8, 4>::try_from(v)` (an `Option`, `None`
-//!   when any lane does not fit; R-Convert clause 6).
+//!   when any lane does not fit).
 //! - `Simd::<T, N>::load(s, i)` reads lanes `i .. i + N` of a `&[T]`, `Simd::store(s, i,
 //!   v)` writes them through a `&mut [T]`: with no `Panic` in scope the call must prove
 //!   `i + N <= s.len` (R-EntryFact), under one it panics `"vector out of bounds"`
 //!   (R-PanicSite). Over a byte view, `Simd::<u8, N>::load(b, i)` is the byte window
 //!   `load_le::<Simd<u8, N>>(b, i)`; a wider lane names its byte order,
-//!   `load_le::<Simd<u32, 4>>(b, at)` or `load_be` (decision 7410).
+//!   `load_le::<Simd<u32, 4>>(b, at)` or `load_be`.
 //! - The operators work lane by lane: `+ - *` trap under `Panic` when any lane overflows,
 //!   `+% -% *%` wrap, `& | ^ !` and the shifts `<<`/`>>` by one amount (`v >> 4`) or a vector of
 //!   them. A comparison is a method giving a `Mask` (`a.simd_lt(b)`); `==` and `<` on vectors
@@ -124,13 +154,13 @@ impl<T, N> Simd<T, N> {
     pub fn lookup16<M>(self, table: Simd<u8, M>) -> Simd<u8, N>;
 
     /// On `Simd<i16, N>` vectors, the `N / 2` lanes `M` of `i32`, lane `k` being
-    /// `a[2k] * b[2k] + a[2k+1] * b[2k+1]`, wrapping (decision 7515): Core W `simd_madd`;
+    /// `a[2k] * b[2k] + a[2k+1] * b[2k+1]`, wrapping: Core W `simd_madd`;
     /// `pmaddwd`. Performs nothing.
     #[builtin]
     pub fn madd<M>(self, other: Simd<T, N>) -> Simd<i32, M>;
 
     /// On a `Simd<u8, N>` receiver by `Simd<i8, N>` multipliers, the `N / 2` lanes `M` of
-    /// `i16`, each pair's product sum clamped to `i16` (decision 7515): Core W
+    /// `i16`, each pair's product sum clamped to `i16`: Core W
     /// `simd_saturating_madd`; `pmaddubsw`. Performs nothing.
     #[builtin]
     pub fn saturating_madd<M>(self, other: Simd<i8, N>) -> Simd<i16, M>;
@@ -191,13 +221,13 @@ impl<T, N> Simd<T, N> {
     pub fn rotate_right(self, n: Simd<T, N>) -> Simd<T, N>;
 
     /// The high half of each lane's exact product with `other`'s at twice the width (signed
-    /// for signed lanes; the low half is `*%`): Core W `mul_high` lane by lane, decision 4330.
+    /// for signed lanes; the low half is `*%`): Core W `mul_high` lane by lane.
     /// Performs nothing.
     #[builtin]
     pub fn mul_high(self, other: Simd<T, N>) -> Simd<T, N>;
 
     /// On unsigned lanes only (signed is W-Type), the low half of each lane's carry-less
-    /// (GF(2)) product with `other`'s: Core W `carryless_mul` lane by lane (decision 7421);
+    /// (GF(2)) product with `other`'s: Core W `carryless_mul` lane by lane;
     /// `pclmulqdq`/`pmull`. Performs nothing.
     #[builtin]
     pub fn carryless_mul(self, other: Simd<T, N>) -> Simd<T, N>;

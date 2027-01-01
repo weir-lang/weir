@@ -1,7 +1,37 @@
-//! Time: the effects [`Clock`] and [`WallClock`], and typed spans and points over the first, as
-//! Rust's `std::time` is `Duration`, `Instant` and `SystemTime::now`. Dates, times of day,
-//! RFC 3339 and HTTP dates are [`std::calendar`]'s, which reads and writes moments without a
-//! clock; `std::calendar::Timestamp::now` reads the wall clock as one.
+//! Time: reading a clock, measuring how long work took, waiting, and spans such as
+//! `Duration::from_secs(5)`. [`Instant::now`] and [`Instant::elapsed`] are a stopwatch, [`sleep`]
+//! waits, and a deadline or a timeout is an [`Instant::after`] that a wait is given. A program with
+//! no executor of tasks installs [`BlockingClock`]. Dates and times of day are [`std::calendar`]'s,
+//! whose `Timestamp::now` is what the clock on the wall says.
+//!
+//! ```weir
+//! use std::sim::{SimClock};
+//! use std::string::{println};
+//! use std::time::{Clock, Duration, Instant, sleep};
+//!
+//! // Tries until `limit` has passed, and answers how many times.
+//! fn tries(limit: Duration) -> Int with Clock {
+//!     let (until, n) = (Instant::after(limit), 0);
+//!     while until.left().is_some() {
+//!         n +%= 1;
+//!         sleep(Duration::from_millis(400))
+//!     };
+//!     n
+//! }
+//!
+//! fn main() with Stdout {
+//!     // `with BlockingClock` in a program; a test's clock takes no time.
+//!     with SimClock(0);
+//!     let start = Instant::now();
+//!     println(f"{tries(Duration::from_secs(1))} tries in {start.elapsed()}");
+//!     println(f"{Duration::parse(b"1h30m").map(|d| d.as_secs()):?}")
+//! }
+//!
+//! //> 3 tries in 1.2s
+//! //> Ok(5400)
+//! //> outcome: value ()
+//! //> trace:
+//! ```
 //!
 //! Code reads the clock and waits on it only through a `Clock` capability in its row, so its
 //! caller decides which clock it reads. Every clock counts nanoseconds: the executors
@@ -16,8 +46,7 @@
 //! [`Duration`] is a signed span of nanoseconds, about ±292 years, and [`Instant`] a point of a
 //! `Clock`; [`sleep`] and [`sleep_until`] wait on them. One difference from Rust, on purpose:
 //! Rust's `Duration` is unsigned, so `a - b` of two `Instant`s or `Duration`s panics or needs a
-//! `checked_`/`saturating_` form at every use, and Rust 1.60 made `Instant` subtraction saturate
-//! at zero because programs crashed on clock anomalies. A signed span makes every difference a
+//! `checked_`/`saturating_` form at every use. A signed span makes every difference a
 //! value, as Go's `time.Duration` and chrono's `TimeDelta` do: `later.duration_since(earlier)` is
 //! negative when the clock went the other way, and nothing panics. Its range is symmetric
 //! (`MIN` is `-MAX`, as chrono's), so `neg` and `abs` are total. Weir has no operator
@@ -77,7 +106,8 @@ pub effect WallClock {
 /// seconds past the epoch (2001-09-09T01:46:40Z) plus the device clock, so it moves exactly as
 /// completed sleeps move it and a run is reproducible. Install it as `with SystemClock { … }`
 /// where the root's `Sys` is in scope (`main`). A read is never in flight, so it needs no
-/// executor: one installed around a `std::task::Pool` serves every task of it.
+/// executor: one installed around a `std::task::Pool` serves every task of it. C's `gettimeofday`
+/// and `time`, Python's `time.time()`.
 pub handler SystemClock: shared for WallClock with Sys {
     fn now() {
         sys_run(op_realtime())
@@ -119,6 +149,7 @@ const POW10: [Int; 14] = [
 /// A signed span of time in nanoseconds, from `Duration::MIN` to `Duration::MAX` (about
 /// ±292 years). `copy`; ordered from the most negative; `Display` writes the shortest exact text
 /// with units (`1.5s`, `250ms`, `3µs`, `-17ns`, `2h3m4.5s`), which [`Duration::parse`] reads back.
+/// Python's `timedelta`.
 ///
 /// A limit read from a flag, against one the program fixes:
 ///
@@ -623,7 +654,8 @@ impl Debug for Duration {
 /// A point of a [`Clock`]: nanoseconds since the clock's origin, which each handler chooses, so
 /// an instant means something only against the clock that made it. The type cannot say which
 /// clock that is (a capability is no type); one executor's clock serves every task under it.
-/// Opaque, `copy`, ordered; made by [`Instant::now`].
+/// Opaque, `copy`, ordered; made by [`Instant::now`]. Two of them are a stopwatch:
+/// [`Instant::elapsed`].
 pub struct Instant: copy forget {
     ns: Int,
 }
@@ -708,7 +740,8 @@ impl Debug for Instant {
 }
 
 /// Waits `d` (not at all when `d` is not positive): `Clock.sleep` in nanoseconds. Under an
-/// executor, a task's `sleep` parks that task alone and its other tasks run meanwhile:
+/// executor, a task's `sleep` parks that task alone and its other tasks run meanwhile: C's `usleep`
+/// and `nanosleep`.
 ///
 /// ```weir
 /// use std::task::{Pool};
@@ -732,7 +765,8 @@ pub fn sleep(d: Duration) with Clock {
 
 /// Waits until the clock reaches `t` (not at all when it has). Of two waits with one deadline the
 /// second keeps it whatever ran between them, where a `sleep` of a time left measured earlier
-/// would run past it.
+/// would run past it. So a loop that sleeps until `t` and then adds the period to `t` does not
+/// drift, as Go's `time.Ticker` does not.
 pub fn sleep_until(t: Instant) with Clock {
     Clock.sleep(t.ns -| Clock.now())
 }

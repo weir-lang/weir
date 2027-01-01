@@ -1,8 +1,14 @@
-//! Files as an effect: code reaches the file system only through an `Fs` capability in its row,
-//! and only beneath the directories it is handed: every path is resolved beneath a [`Dir`], and
-//! an absolute one or a `..` that would leave it fails `LeavesDirectory`. The root hands a program
-//! its first directory, [`cwd`] ([`named`] for a path of the command line's, or [`preopen`]), and
-//! the program hands it on. Paths are bytes
+//! Files and directories: read, write, list, copy, rename and remove, beneath a directory the code
+//! is handed. A program starts from [`cwd`], or from [`named`] for a path its command line names.
+//! `dir.read_all(path)` answers a whole file and `dir.write_all(path, bytes)` writes one;
+//! [`LineBlocks`] goes through a file too large to hold, [`Dir::names`] lists a directory, and
+//! [`Walk`] goes through all beneath one. The text of a path is [`std::path`]'s, a pattern such as
+//! `*.rs` [`std::glob`]'s, a temporary directory [`std::tempdir`]'s, a lock [`std::filelock`]'s.
+//!
+//! Files are an effect: code reaches them only through an `Fs` capability in its row, and only
+//! beneath the directories it is handed. Every path is resolved beneath a [`Dir`], and an absolute
+//! one or a `..` that would leave it fails `LeavesDirectory`. The root hands a program its first
+//! directory, [`cwd`] ([`named`], or [`preopen`]), and the program hands it on. Paths are bytes
 //! (`&[u8]`). Each method answers an [`std::error::ErrorKind`] on failure, so `?` returns it from a
 //! function returning `Result` or throws it through a `Throw<ErrorKind>`. Under
 //! [`std::memfs::MemFs`], the simulated tree, the same code runs with no host file touched:
@@ -316,7 +322,8 @@ fn narrow(mode: u32) -> u32 {
     mode & 0o700 | both << 3 | both
 }
 
-/// How [`Dir::create_with`] makes a file; each field left out is what [`Dir::create`] does.
+/// How [`Dir::create_with`] makes a file; each field left out is what [`Dir::create`] does. Its
+/// permissions are said here, as the file is made: std has no `chmod` for a file that is there.
 ///
 /// A key only its owner may read, never there with other permissions, not even for a moment:
 ///
@@ -432,7 +439,8 @@ impl Metadata {
         Permissions { bits: self.mode & MODE_PERMISSIONS }
     }
 
-    /// When its contents last changed; `Unsupported` when the file system does not say.
+    /// When its contents last changed; `Unsupported` when the file system does not say. The file's
+    /// `mtime`.
     pub fn modified(self) -> Result<Timestamp, ErrorKind> {
         timestamp(self.mtime)
     }
@@ -904,7 +912,8 @@ fn abandon(w: Writer) with Fs {
 
 /// The process's working directory: the root's first directory, from which a program reaches
 /// every file it may. Needs the root's `Sys`, so `main` calls it, or a function `main` hands
-/// `Sys` to. A path the command line names may lie outside it: open that with [`named`].
+/// `Sys` to. A path the command line names may lie outside it: open that with [`named`]. It is the
+/// current directory, C's `getcwd`, as a [`Dir`] and not as a name: std does not say its path.
 ///
 /// A program that writes where it runs, through the root's file system (`Blocking`), answering
 /// whether the write took; it is only checked, since `weir run` of it leaves `note.txt` behind:
@@ -1068,8 +1077,9 @@ impl Dir {
         Ok(Writer { fd: beneath(open_errno(&self.fd, path, flags, Int::from(mode)))?, at: 0usize })
     }
 
-    /// The file `path`, to read. A missing file is `Err(NotFound)` and a path that leaves the
-    /// directory `Err(LeavesDirectory)`, each a variant of [`ErrorKind`] a `match` names:
+    /// The file `path`, to read: C's `fopen` and Python's `open`. A missing file is
+    /// `Err(NotFound)` and a path that leaves the directory `Err(LeavesDirectory)`, each a variant
+    /// of [`ErrorKind`] a `match` names:
     ///
     /// ```weir
     /// use std::fs::{Dir, Fs};
@@ -1239,7 +1249,8 @@ impl Dir {
         beneath(mkdir_errno(&self.fd, path, Int::from(permissions.bits)))
     }
 
-    /// Removes the file or empty directory `path`.
+    /// Removes the file or empty directory `path`. To delete a file is C's `unlink`; a directory
+    /// with what is in it is [`Dir::remove_dir_all`]'s.
     pub fn remove(&self, path: &[u8]) -> Result<Unit, ErrorKind> with Fs {
         beneath(remove_errno(&self.fd, path))
     }
@@ -1352,7 +1363,7 @@ impl Dir {
 
     /// The names in the directory but `.` and `..`, sorted bytewise, each its own `Buf`, in the
     /// region the caller names. One listing, a snapshot: the names the directory held at one
-    /// moment, as [`Dir::read_dir`] takes them.
+    /// moment, as [`Dir::read_dir`] takes them. Python's `os.listdir`.
     pub fn names<r>(&self) -> Result<Buf<Buf<u8> in r> in r, ErrorKind> with
         Fs,
         Alloc in r portable,
@@ -1366,13 +1377,14 @@ impl Dir {
     }
 
     /// The entries of the directory but `.` and `..`, sorted bytewise by name, each its name and
-    /// its [`FileType`], in the region the caller names (Rust's `fs::read_dir`, whole): one
-    /// listing, no entry opened. The listing is a snapshot, taken by one call of the device: a
-    /// name another task makes or removes meanwhile is in it or not, and every other name is in
-    /// it once [where Rust's `ReadDir` resumes at `getdents` offsets]. A directory whose listing
-    /// nearly fills 4 KiB is listed again into a buffer in the region, doubled each time until
-    /// one call holds it with room for another maximum-size entry (1025 bytes); the buffers
-    /// outgrown stay in the region (no `Free` in a function generic over it), less than the last.
+    /// its [`FileType`], in the region the caller names (Rust's `fs::read_dir`, whole; C's
+    /// `opendir` and `readdir`): one listing, no entry opened. The listing is a snapshot, taken by
+    /// one call of the device: a name another task makes or removes meanwhile is in it or not, and
+    /// every other name is in it once [where Rust's `ReadDir` resumes at `getdents` offsets]. A
+    /// directory whose listing nearly fills 4 KiB is listed again into a buffer in the region,
+    /// doubled each time until one call holds it with room for another maximum-size entry (1025
+    /// bytes); the buffers outgrown stay in the region (no `Free` in a function generic over it),
+    /// less than the last.
     ///
     /// The listing in the heap, `a` before `b.txt`, each entry's kind read with no open; the body
     /// answers how many entries there are:
@@ -1435,7 +1447,8 @@ impl Dir {
     /// What `path` is, its last link followed (Rust's `fs::metadata`): a dangling link is
     /// `NotFound`, a loop of links `FilesystemLoop`, a link whose target leaves this directory
     /// `LeavesDirectory`. A slash after a name needs a directory, as on Linux: `l/` of a link to
-    /// one is that directory, of a link to a file `NotADirectory`.
+    /// one is that directory, of a link to a file `NotADirectory`. C's `stat`; for a link itself,
+    /// C's `lstat`, [`Dir::symlink_metadata`].
     pub fn metadata(&self, path: &[u8]) -> Result<Metadata, ErrorKind> with Fs {
         let b = [0u8; STAT_LEN];
         decode(beneath(metadata_errno(&self.fd, path, &mut b)), &b)
@@ -1503,7 +1516,9 @@ impl Dir {
     /// The whole of the file `path`, in the region the caller names. A FIFO is no file with
     /// offsets, and `NotSeekable`; opening one waits for a writer all the same, so a walk keeps what
     /// `metadata(path)` or [`std::glob::Paths::next_file`] says is a file. A file another program
-    /// writes may be of any size: [`Dir::read_all_within`].
+    /// writes may be of any size: [`Dir::read_all_within`]. Text or binary, it is read alike:
+    /// Python's `open(path, "rb").read()`, Go's `os.ReadFile`, once `ioutil.ReadFile`. The text of
+    /// one as a `String` is [`Dir::read_to_string`].
     pub fn read_all<r>(&self, path: &[u8]) -> Result<Buf<u8> in r, ErrorKind> with
         Fs,
         Alloc in r portable,
@@ -1541,7 +1556,8 @@ impl Dir {
 
     /// Makes `path` hold exactly `data`, creating it if missing. The write's error comes first,
     /// then the close's, which reports what the device refused after accepting the write. It waits
-    /// for the device, but beneath a directory made [`Dir::unsynced`].
+    /// for the device, but beneath a directory made [`Dir::unsynced`]. Go's `os.WriteFile`. A
+    /// reader may meet it half written; [`Dir::write_atomic`] replaces a file in one step.
     pub fn write_all(&self, path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
         let f = self.create(path)?;
         f.write_all(data)?;
@@ -1554,7 +1570,7 @@ impl Dir {
     /// tree at once both succeed. As Rust's, it tries `path` first and climbs only past what is
     /// missing, each directory above found lexically as `std::path::Path::parent` finds it, so what
     /// stands before a `..` is made too: `a/../b` makes `a` and `b`. A path longer than 4096 bytes is
-    /// `InvalidFilename`.
+    /// `InvalidFilename`. The shell's `mkdir -p`, Python's `os.makedirs`.
     ///
     /// A tree made, then a part of it made again, which is no error; `c` holds the one name the
     /// body answers the count of:
@@ -1715,7 +1731,8 @@ impl Dir {
     /// comes back to is checked to be the one it left. A file at `path` is `NotADirectory`, nothing there `NotFound`, and a path
     /// that names no entry (``, `.`, `a/..`) `InvalidInput`, before anything is removed. On an error
     /// it stops, and what was removed is gone. A directory another program fills again after it was
-    /// emptied is `DirectoryNotEmpty`, tried once.
+    /// emptied is `DirectoryNotEmpty`, tried once. The shell's `rm -r` and Python's
+    /// `shutil.rmtree`.
     ///
     /// The names yet to be removed are held in memory, a listing for each directory it is inside of,
     /// and at most [`NEAR_DIRS`] descriptors and three more are open: a directory it comes back to is
@@ -2176,7 +2193,8 @@ impl<r> Levels in r {
 /// serving one directory after another, and at most [`NEAR_DIRS`] descriptors and three more, at any
 /// depth: a directory it comes back to is opened from the nearest one kept. They close with it, so it
 /// is dropped where there is an `Fs`.
-/// `**` patterns are [`std::glob::glob_in`]'s, one directory's entries [`Dir::list`]'s.
+/// `**` patterns are [`std::glob::glob_in`]'s, one directory's entries [`Dir::list`]'s. It visits
+/// each directory once, as Python's `os.walk`, Go's `filepath.Walk` and Rust's `walkdir` do.
 ///
 /// The files of a tree, a directory of build outputs passed over:
 ///
@@ -2884,7 +2902,7 @@ impl Writer {
     /// that grows reads zeros there, which take no room on the disk until they are written. The cursor
     /// stays, past the end of a file cut before it, where the next [`Writer::write_all`] leaves zeros
     /// between. A change of the bytes as a write is, durable once synced, which a crash before leaves
-    /// done or not done, never by half: how a torn tail is cut off a journal.
+    /// done or not done, never by half: how a torn tail is cut off a journal. C's `ftruncate`.
     pub fn set_len(&self, len: usize) -> Result<Unit, ErrorKind> with Fs {
         kinded(set_len_errno(&self.fd, len, 0))
     }
@@ -3099,7 +3117,8 @@ pub const WRITE_BUFFER: usize = 8192;
 /// Made by [`Writer::buffered`]; it writes only at its cursor. `linear`, as a `Writer` is [from Rust's `BufWriter`, against its
 /// drop, which writes what it holds and drops that write's error]:
 /// [`BufferedWriter::close`] writes what it holds, closes the file and answers the first error.
-/// An abort past a live one closes the file and drops what it held, unwritten.
+/// An abort past a live one closes the file and drops what it held, unwritten. Rust's `BufWriter`,
+/// Go's `bufio.Writer`.
 #[on_abort = abandon_buffered]
 pub struct BufferedWriter: linear {
     w: Writer,

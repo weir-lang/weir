@@ -1,6 +1,31 @@
-//! Paths as bytes, with Rust's `std::path` semantics on Unix (Rust 1.99): [`Path`], a borrowed
-//! view of a path (`Path::new(b"a/b.txt")`), and [`PathBuf`], an owned one in any region. The
-//! separator is `/` alone; a path is any bytes, UTF-8 or not, and every method works on the
+//! Paths taken apart and put together: file name, extension, parent, join. Nothing here reads the
+//! disk; [`std::fs`] does, beneath a directory. [`Path`] is a borrowed view of a path
+//! (`Path::new(b"a/b.txt")`), and [`PathBuf`] an owned one in any region. The meaning is that of
+//! Rust's `std::path` on Unix; Python has `os.path` and `pathlib` for it. Finding files by a
+//! pattern is [`std::glob`]'s.
+//!
+//! ```weir
+//! use std::path::{Path};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Stdout {
+//!     let p = Path::new(b"site/post.md");
+//!     println(f"{p.with_extension(b"html")} {p.parent():?} {p.file_stem():?} {p.extension():?}");
+//!     println(f"{p.join(b"../img")}");
+//!     for c in Path::new(b"/a//b/./c").components() { println(f"{c:?}") }
+//! }
+//!
+//! //> site/post.html Some("site") Some(b"post") Some(b"md")
+//! //> site/post.md/../img
+//! //> RootDir
+//! //> Normal("a")
+//! //> Normal("b")
+//! //> Normal("c")
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! The separator is `/` alone; a path is any bytes, UTF-8 or not, and every method works on the
 //! bytes, so a name that is not UTF-8 is handled as any other.
 //!
 //! A path is read as its [`Components`], each a [`Component`]: a leading `/` is `RootDir`, a
@@ -392,7 +417,7 @@ impl Path {
 
     /// The path without its last component, or `None` when that is the root or there is none:
     /// `a/b` → `a`, `a` → the empty path, `/a` → `/`, `/` and `` → `None`. Lexical: the parent of
-    /// `a/..` is `a`.
+    /// `a/..` is `a`. The shell's and Python's `dirname`.
     pub fn parent(self) -> Option<Path> {
         let c = self.components();
         let (k, _n, _end) = c.step_back();
@@ -408,7 +433,7 @@ impl Path {
     }
 
     /// The last component when it is a name: `c` of `a/b/c`, `c` of `a/c/.` and `a/c/`; `None`
-    /// for a path ending in `..`, for `/`, `.` and ``.
+    /// for a path ending in `..`, for `/`, `.` and ``. The shell's and Python's `basename`.
     pub fn file_name(self) -> Option<&[u8]> {
         let (start, end) = self.name_span()?;
         Some(tail(head(self.b, end), start))
@@ -622,7 +647,9 @@ impl Path {
     /// [`Path::clean`] keeps. It tells
     /// paths written differently apart from different ones, in a build file or a URL, and nothing of
     /// where a path resolves: where `b` is a symbolic link, `a/b/../c` is not `a/c`. What keeps a
-    /// program beneath a directory is the [`std::fs::Dir`] it opens the path from, not this.
+    /// program beneath a directory is the [`std::fs::Dir`] it opens the path from, not this. Go's
+    /// `filepath.Clean` keeps the `..` instead. It is a canonical form of the text alone: std makes
+    /// no path absolute, as Python's `abspath` does, and follows no link.
     pub fn normalize_lexically<r>(self) -> Option<PathBuf in r> with Alloc in r {
         let out: PathBuf in r = PathBuf::with_capacity(self.b.len());
         let base = 0usize;

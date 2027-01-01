@@ -1,8 +1,9 @@
-//! Text: [`String`], an owned, growable UTF-8 string whose borrowed view is its bytes, `&[u8]`;
-//! [`Display`], the trait a value writes its text by, through the effect [`Fmt`] whose handler
-//! is the sink; and [`print`]/[`println`], [`eprint`]/[`eprintln`]. Appending asks for `Alloc`
-//! in the string's region (it may grow), printing for `Stdout` or `Stderr`; formatting asks for
-//! nothing, and nothing here panics.
+//! Text: `String`, which grows; `f"…"`, which formats; and `println`, which prints. A [`String`] is
+//! owned UTF-8 whose borrowed view is its bytes, `&[u8]`. An `f"…"` is a literal with values
+//! interpolated: C's `printf` is [`print`] or [`println`] of one, and its `sprintf`
+//! [`String::from_fmt`]. A type of yours is printed once it has [`Display`]; `{x:?}` is for the
+//! programmer and [`std::debug`]'s. Bytes that need not be UTF-8 are a `Buf<u8>` and
+//! [`std::bytes`]'s, a literal's methods [`std::str`]'s.
 //!
 //! An `f"…"` literal is a [`Display`] value a sink formats, `println(f"…")`, so it needs no
 //! `Alloc`; [`String::from_fmt`] keeps its text as a new `String`, which does. Lengths say their
@@ -25,6 +26,11 @@
 //! //> outcome: value ()
 //! //> trace:
 //! ```
+//!
+//! [`Display`] writes its text through the effect [`Fmt`], whose handler is the sink. Appending
+//! asks for `Alloc` in the string's region (it may grow), printing for `Stdout` or `Stderr`;
+//! formatting asks for nothing, and nothing here panics. [`eprint`] and [`eprintln`] print to
+//! standard error.
 // Text (decisions 4030–4039, research/text.md): `String`, an owned growable UTF-8 string over a
 // `Buf<u8>`, whose borrowed view is its bytes, `&[u8]`; `Display`, whose `fmt` performs `Fmt`
 // and nothing else, so a sink may format a value twice (decision 10449); and printing through
@@ -432,7 +438,8 @@ impl Iterator for Utf8Words {
 /// validating `from_utf8`) keeps it so. Lengths name their unit ([`String::byte_len`],
 /// [`String::char_count`]); a byte range is taken only between code points ([`String::get`]).
 /// A `String in r` lives in region `r`, and its growing methods ask for `Alloc in r`. To format
-/// one into another, use [`String::push_string`], or its `Display` impl (`push_fmt`, `{s}`).
+/// one into another, use [`String::push_string`], or its `Display` impl (`push_fmt`, `{s}`). Go's
+/// `strings.Builder`: what is pushed onto it is not copied again and again.
 pub struct String {
     bytes: Buf<u8>,
 }
@@ -561,7 +568,8 @@ impl<r> String in r {
     /// `x`'s text as its [`Display`] impl formats it, as an owned string: what keeps an
     /// `f"…"`, which is formatted only by a sink, as a value (`String::from_fmt(f"{n} items")`).
     /// `push_fmt` measures the text and, unless it is empty, formats it again into the reserved
-    /// space. The literal evaluates its holes once, not once per pass.
+    /// space. The literal evaluates its holes once, not once per pass. C's `snprintf`, `sprintf`;
+    /// of one value, `String::from_fmt(&x)` is Rust's `x.to_string()` and Python's `str(x)`.
     ///
     /// ```weir
     /// use std::string::{String, println};
@@ -1610,7 +1618,7 @@ pub trait FmtInt {
     /// writes the value; `x`, `X`, `b` and `o` write the bits, as Rust does (`{:x}` of `-1i8` is
     /// `ff`). Its row is `Fmt`, which it need not perform: a bound `T: FmtInt` then serves
     /// [`IntFmt`]'s `Display` in a generic caller, which a bound of a trait with an empty row
-    /// does not (decision 10603).
+    /// does not.
     fn int_bits(&self) -> (u64, u64, Bool) with Fmt;
 }
 
@@ -2139,7 +2147,7 @@ handler Room(mut w: &mut [u8], mut len: &mut usize, mut lost: &mut usize) for Fm
 
 /// Writes `x` formatted to standard output, 1 KiB at a time: a text no longer than that, with the
 /// newline [`println`] adds, is one write, so another thread's text does not land inside it. No
-/// allocation.
+/// allocation. C's `printf`.
 pub fn print<T: Display>(x: &T) with Stdout {
     print_text(x, false)
 }
@@ -2231,7 +2239,8 @@ pub fn eprint<T: Display>(x: &T) with Stderr {
 }
 
 /// Writes `x` formatted and a newline to standard error (Rust's `eprintln!`), as [`eprint`]:
-/// after what [`println`] wrote before it, wherever the two streams go.
+/// after what [`println`] wrote before it, wherever the two streams go. What C's `perror` prints is
+/// `eprintln(f"{path}: {e}")`.
 pub fn eprintln<T: Display>(x: &T) with Stderr {
     eprint_text(x, true)
 }

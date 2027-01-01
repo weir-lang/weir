@@ -1,10 +1,49 @@
 // `Channel`'s core is `unsafe` code, so this module is listed in std's manifest (`unsafe sync`);
 // the review is systems.md §3.8's.
-//! Waiting between tasks: [`Channel`] hands values from task to task, [`Semaphore`] bounds how
+//! Tasks that wait for each other: channels, semaphores, watched values and wake-ups. [`Channel`]
+//! hands values from task to task, as Go's channels and Rust's `mpsc` do, [`Semaphore`] bounds how
 //! many do something at once, [`Watch`] tells tasks that a value changed, and [`Notify`] wakes a
-//! task that waits for a condition of the program's own. (`Mutex`, `Atomic` and `Arc` are the
-//! prelude's; one result of one task is a [`std::task::Join`], and a value made once
-//! [`std::cell::OnceCell`].)
+//! task that waits for a condition of the program's own, which elsewhere is a condition variable's
+//! work. `Mutex`, `Atomic` and `Arc` are the prelude's; one result of one task is a
+//! [`std::task::Join`], and a value made once [`std::cell::OnceCell`]. There is no read-write lock
+//! (Rust's `RwLock`, Go's `RWMutex`) and no barrier: tasks that end together end with their
+//! [`std::task::Scope`].
+//!
+//! Numbers handed to three tasks that add them up:
+//!
+//! ```weir
+//! use std::sim::{Draws, world};
+//! use std::string::{println};
+//! use std::sync::{Channel};
+//! use std::task::{Scope, Tasks};
+//!
+//! fn total(jobs: &[Int]) -> Int with Alloc {alloc: tail} portable, Lock portable, Tasks {
+//!     let (work, sum) = (Channel::new(2), atomic(0));
+//!     with Scope(open()) {
+//!         for _ in 0..3 {
+//!             fork(|| {
+//!                 while let Some(n) = work.recv() {
+//!                     let _ = sum.fetch_add(n, Relaxed);
+//!                 }
+//!             })
+//!         };
+//!         for &n in jobs {
+//!             let _ = work.send(n);
+//!         };
+//!         // No more is sent: `recv` answers `None` once the channel is empty.
+//!         work.close()
+//!     };
+//!     sum.load(Relaxed)
+//! }
+//!
+//! fn main() with Alloc, Lock, Panic, Stdout {
+//!     println(&world(0, Draws::Seed(1), || total(&[1, 2, 3, 4])))
+//! }
+//!
+//! //> 10
+//! //> outcome: value ()
+//! //> trace:
+//! ```
 //!
 //! They stand on the executor's keys (`std::task::Tasks`'s `waker`, `park` and `wake`): a task that
 //! waits is parked in its executor's table, never polling, and the task that wakes it readies it
@@ -56,7 +95,9 @@ fn withdraw<r>(q: &mut Deque<(usize, Waker)> in r, t: usize) -> Bool {
 /// wait is not lost (at most one is kept); `notify_all()` wakes every task waiting now and keeps
 /// none. A task cancelled while it waits takes no notification with it: its cleanup leaves the
 /// queue, or, woken already, passes a notification on as `notify_one()` does, so a task that a
-/// `notify_all()` woke and that is then cancelled may wake the next waiter, or leave one kept.
+/// `notify_all()` woke and that is then cancelled may wake the next waiter, or leave one kept. With
+/// the program's own condition beside it, it does the work of a condition variable, C++'s
+/// `condition_variable` and Rust's `Condvar`.
 ///
 /// It says that something may have changed, not what: the waiter looks at a state of the program's
 /// own, and waits again while it is not what it wants. Tell of such a state with `notify_one()`,

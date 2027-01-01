@@ -1,8 +1,16 @@
 // Decisions 4231, 4232, 10484–10486.
-//! Assertions for `#[test]`s and for any code that checks itself. A test is a function with no
-//! parameters under `#[test]`, in the file of what it tests; its row has `Panic`, by which it fails,
-//! and `Alloc` where it makes a value that owns memory. `weir test file.weir` runs the tests of a
-//! file, each as a program of its own, and says of each whether it passed:
+//! Checks for tests: `assert_eq`, `assert_ok`, `expect_panic` and the rest. `weir test` runs each
+//! function marked `#[test]`, which fails by a panic, and shows both sides of what was not equal;
+//! there is no class to derive from, as in Python's `unittest`. Files for a test are
+//! [`std::memfs`]'s, a whole program's arguments, input and output [`std::program`]'s, time, tasks
+//! and a network [`std::sim`]'s: each a handler in the place of the real one, so there is no
+//! mocking of functions. Inputs drawn at random are [`std::prop`]'s. [`assert_lines`] compares a
+//! long text with one written in the test, a snapshot kept in the code.
+//!
+//! A test is a function with no parameters under `#[test]`, in the file of what it tests; its row
+//! has `Panic`, by which it fails, and `Alloc` where it makes a value that owns memory. `weir test
+//! file.weir` runs the tests of a file, each as a program of its own, and says of each whether it
+//! passed:
 //!
 //! ```weir
 //! use std::buf::{Buf};
@@ -28,20 +36,20 @@
 //! //> trace:
 //! ```
 //!
-//! Each failure is a `Panic`
-//! (`raise`) through [`std::panic::panic_with`], which fails the test: a handler of the `Panic` sees
-//! the message (`assert_eq failed`), and the root's halt, or [`std::panic::catch_detail`], the detail
-//! too, the values as their [`std::debug::Debug`] impls write them, which is as Rust's `{:?}` does:
-//! `assert_eq failed: left "a b", right "a\n"`. It is formatted into 4 KiB on the stack, so no
-//! assertion allocates. Of values too long to compare by eye the place where they part is shown, one
-//! above the other, where it is in the first 16 KiB of each.
+//! Each failure is a `Panic` (`raise`) through [`std::panic::panic_with`], which fails the test: a
+//! handler of the `Panic` sees the message (`assert_eq failed`), and the root's halt, or
+//! [`std::panic::catch_detail`], the detail too, the values as their [`std::debug::Debug`] impls
+//! write them, which is as Rust's `{:?}` does: `assert_eq failed: left "a b", right "a\n"`. It is
+//! formatted into 4 KiB on the stack, so no assertion allocates. Of values too long to compare by
+//! eye the place where they part is shown, one above the other, where it is in the first 16 KiB of
+//! each.
 //!
 //! A test over many inputs is one function: [`each_row`] checks each row of a table and names those
 //! that fail; for values drawn at random it is [`std::prop`]'s. Lists are compared by
-//! [`assert_items`], a text, an error's or a report's, by [`assert_text`], and one of several lines, a
-//! golden text or snapshot, by [`assert_lines`], which
-//! shows a failure as a diff. A program that is run whole is [`std::program`]'s, and what one does when
-//! an operation fails [`std::sim::each_fault`]'s.
+//! [`assert_items`], a text, an error's or a report's, by [`assert_text`], and one of several
+//! lines, a golden text or snapshot, by [`assert_lines`], which shows a failure as a diff. A
+//! program that is run whole is [`std::program`]'s, and what one does when an operation fails
+//! [`std::sim::each_fault`]'s.
 //!
 //! Which form to call. `assert_eq(got, want)` takes the two values, as a call takes its
 //! arguments: a scalar, a `Str`, a byte view `&[u8]` or an `Option` or tuple of those is copied,
@@ -52,11 +60,12 @@
 //! the check, compare borrows with `assert_eq_ref(&got, &want)`, which drops nothing and needs no
 //! capability but `Panic`.
 //!
-//! `assert_some`, `assert_ok` and `assert_err` answer the payload they check for, so a test
-//! states the shape and goes on with the value: `let n = assert_ok(parse(b"42"));`.
-//! `assert_contains` checks that a byte view holds another, `assert_near` that two floats are within a stated tolerance (`==` on floats is
-//! exact, and [`assert_eq`] takes none). Rust's `#[should_panic]` is a test that calls `expect_panic`, and
-//! `assert_eq(expect_panic(f), "the message")` one that names the message.
+//! `assert_some`, `assert_ok` and `assert_err` answer the payload they check for, so a test states
+//! the shape and goes on with the value: `let n = assert_ok(parse(b"42"));`. `assert_contains`
+//! checks that a byte view holds another, `assert_near` that two floats are within a stated
+//! tolerance (`==` on floats is exact, and [`assert_eq`] takes none). Rust's `#[should_panic]` is a
+//! test that calls `expect_panic`, and `assert_eq(expect_panic(f), "the message")` one that names
+//! the message.
 //!
 //! What code does with its allocator is checked by running it: `assert_no_alloc(f)` runs `f` where
 //! every allocation is refused, and `each_alloc_refused(make, op, check)` runs `op` once for each
@@ -187,6 +196,7 @@ pub fn assert_near(left: f64, right: f64, tolerance: f64) with Panic {panic: rai
 
 /// Runs `f`, which must panic, and answers its panic message; `f` returning panics instead.
 /// `f`'s panic unwinds only to here (`std::panic::catch_panic`), running destructors and guards.
+/// Python's `assertRaises`, Rust's `#[should_panic]`.
 pub fn expect_panic<T>(f: fn() -> T with Panic) -> Str with Panic {panic: raise} {
     let Err(m) = catch_panic(f) else { Panic.panic("expected a panic, but the code returned") };
     m

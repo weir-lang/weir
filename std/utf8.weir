@@ -1,13 +1,41 @@
-//! UTF-8 validation: [`valid_up_to`] is the length of the longest UTF-8 prefix of a byte view,
-//! checked 16 to 64 bytes at a time; [`block_ok`] checks one `std::scan` block of a view, for a
-//! codec that validates as it scans; [`seq_at`] and [`walk`] are the byte-at-a-time reference
-//! the vector paths fall back to for the exact answer. Nothing here panics or allocates.
-//! [`valid_up_to_in`] is the check under a [`Lookup`] handler a caller chooses, so a caller
-//! holding a CPU feature's capability (`Avx2Lookup`, `Sse42Lookup`) has it compiled with that
-//! feature's shuffles (systems.md §18.4).
-//! [`chars_lossy`] iterates the characters of any bytes, U+FFFD for each invalid subpart;
-//! [`char_count`] counts them, and [`floor_char_boundary`] and [`ceil_char_boundary`] move an
-//! offset to the nearest place they start.
+//! UTF-8 checked, and characters read out of bytes that may be wrong. To make a `String` of bytes,
+//! [`std::string::String::from_utf8`] checks and refuses, and `String::from_utf8_lossy` puts U+FFFD
+//! where they are wrong; here are the parts, for code that keeps the bytes. [`valid_up_to`] says
+//! how far they are UTF-8, [`chars_lossy`] goes over their characters, [`char_count`] counts them,
+//! and [`floor_char_boundary`] and [`ceil_char_boundary`] move an offset to the nearest place one
+//! starts, so that text is cut between characters. UTF-16 is [`std::utf16`]'s.
+//!
+//! ```weir
+//! use std::string::{println};
+//! use std::utf8::{char_count, chars_lossy, floor_char_boundary, valid_up_to};
+//!
+//! fn main() with Stdout {
+//!     let sent = b"caf\xc3\xa9 \xff!";
+//!     println(f"{sent.len()} bytes, the first {valid_up_to(sent)} are UTF-8");
+//!     for c in chars_lossy(sent) { println(f"{c:?}") };
+//!     // At most 4 bytes, and no half of a character.
+//!     println(f"{char_count(sent)} {&sent[..floor_char_boundary(sent, 4)]}")
+//! }
+//!
+//! //> 8 bytes, the first 6 are UTF-8
+//! //> 'c'
+//! //> 'a'
+//! //> 'f'
+//! //> 'é'
+//! //> ' '
+//! //> '�'
+//! //> '!'
+//! //> 7 caf
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! [`valid_up_to`] checks 16 to 64 bytes at a time; [`block_ok`] checks one [`std::scan::Block`] of
+//! a view, for a codec that validates as it scans; [`seq_at`] and [`walk`] go a byte at a time, and
+//! are what the vector paths fall back to for the exact answer. [`valid_up_to_in`] is the check
+//! under a [`Lookup`] handler a caller chooses, so a caller holding a CPU feature's capability
+//! (`Avx2Lookup`, `Sse42Lookup`) has it compiled with that feature's shuffles. Nothing here panics
+//! or allocates.
 // systems.md §18.8 (decisions 7450–7459). The vector check is Keiser and Lemire's ("Validating
 // UTF-8 in less than one instruction per byte", 2021; simdjson's and simdutf8's `lookup4`):
 // three nibble lookups of each byte and the one before it name the errors a two-byte window can

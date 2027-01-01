@@ -1,8 +1,50 @@
-//! Deterministic simulation for tests: handlers for [`std::time::Clock`],
-//! [`std::time::WallClock`], [`std::rand::Random`], [`std::rand::Draw`], [`std::task::Tasks`],
-//! [`std::net::Net`] and [`std::memfs::MemTree`] whose answers depend only on their arguments, so
-//! code that reaches time, randomness, tasks, the network and the disk only through its row runs the
-//! same way every time ([`std::program::SimStdin`] is its input). Start with [`world`] (tasks), [`net_world`] (network) or [`disk_world`] (disk).
+//! Tests of code that waits, draws, connects and writes, the same at every run and in no time. The
+//! handlers here stand in for the clock, chance, tasks, the network and the disk, as mocks would,
+//! and their answers depend only on their arguments; so code that reaches those only through its
+//! row needs no change to be tested. Start with [`world`] (tasks and time), [`net_world`] (network)
+//! or [`disk_world`] (disk); [`every_cut`] loses the power at each file operation in turn, and
+//! [`each_fault`] makes each operation fail in turn. Files alone, with nothing failing, are
+//! [`std::memfs`]'s.
+//!
+//! ```weir
+//! use std::sim::{Draws, world};
+//! use std::string::{println};
+//! use std::sync::{Channel};
+//! use std::task::{Scope, Tasks};
+//! use std::time::{Duration, Instant, sleep};
+//!
+//! fn poll(out: &Channel<Int>) with Alloc portable, Lock portable, Tasks {
+//!     for n in 0..3 {
+//!         sleep(Duration::from_secs(60));
+//!         let _ = out.send(n);
+//!     }
+//! }
+//!
+//! fn main() with Alloc, Lock, Panic, Stdout {
+//!     // Three minutes of a program's life, in no time and the same at every run.
+//!     let took = world(0, Draws::Seed(7), || {
+//!         let start = Instant::now();
+//!         let out: Channel<Int> = Channel::new(1);
+//!         with Scope(open()) {
+//!             fork(|| poll(&out));
+//!             for _ in 0..3 {
+//!                 let _ = out.recv();
+//!             }
+//!         };
+//!         start.elapsed()
+//!     });
+//!     println(&took)
+//! }
+//!
+//! //> 3m
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! They are handlers for [`std::time::Clock`], [`std::time::WallClock`], [`std::rand::Random`],
+//! [`std::rand::Draw`], [`std::task::Tasks`], [`std::net::Net`], [`std::memfs::MemTree`] and
+//! standard input is scripted by [`std::program::SimStdin`]. The seed chooses the order of the
+//! tasks and what fails: another seed is another run, and `weir explore` goes through all of them.
 use debug::{Debug, DeriveDebug};
 use time::{Clock, Duration, WallClock};
 use calendar::{Timestamp};

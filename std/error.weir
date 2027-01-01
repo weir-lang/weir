@@ -1,11 +1,47 @@
-//! The errors of I/O, Rust's `std::io::ErrorKind` and `std::io::Error` in a module of their own,
-//! which loads none of `std::io`'s readers and writers: every function of std that touches a
-//! device answers an [`ErrorKind`]: `copy`, one word, no allocation, an errno or one of the five
-//! kinds that no errno stands for, and [`kinded`] makes one of a device op's errno.
-//! [`Error`] is Rust's `io::Error` for a program's own errors, a kind and a value saying more (a
-//! `Str`, a `String` in any region, an error type of the program's own); `?` makes one from an
-//! `Err(kind)`, and its `Display` and `Debug` are Rust's (`No such file or directory (os error
-//! 2)`). [`context`] puts what was being done before any error, `a.toml: No such file or directory`.
+//! Why reading or writing failed, and what was being done when it did. Every function of std that
+//! touches a device answers an [`ErrorKind`], Rust's `io::ErrorKind`: one word, `copy`, that names
+//! the errno, and whose text is C's `strerror`. [`context`] puts what was being done before any
+//! error, as the `anyhow` crate's does. [`Error`] is Rust's `io::Error`, for a program that adds a
+//! value of its own; most programs write an enum with a `from` variant instead, as Rust's
+//! `thiserror` crate has them: [`std::result`] shows one.
+//!
+//! ```weir
+//! use std::error::{Context, ErrorKind, context};
+//! use std::fs::{Dir, Fs};
+//! use std::memfs::{MemFs, root};
+//! use std::string::{println};
+//!
+//! fn size(dir: &Dir, path: &[u8]) -> Result<usize, Context<&[u8], ErrorKind>> with Alloc, Fs {
+//!     let text = context(path, dir.read_all(path))?;
+//!     Ok(text.len())
+//! }
+//!
+//! fn main() with Alloc, Loopback, Panic, Stdout {
+//!     with MemFs(slots());
+//!     let dir = root().expect("a root");
+//!     dir.write_all(b"a.toml", b"x = 1").expect("a.toml written");
+//!     for path in [&b"a.toml"[..], b"b.toml"] {
+//!         match size(&dir, path) {
+//!             Ok(n) => println(&n),
+//!             Err(e) if e.cause is NotFound => println(f"{e}: using the defaults"),
+//!             Err(e) => println(&e),
+//!         }
+//!     }
+//! }
+//!
+//! //> 5
+//! //> b.toml: No such file or directory: using the defaults
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! An [`ErrorKind`] allocates nothing: it is an errno, or one of the five kinds that no errno
+//! stands for, and [`kinded`] makes one of a device op's errno. An [`Error`] is a kind and a value
+//! saying more (a `Str`, a `String` in any region, an error type of the program's own); `?` makes
+//! one from an `Err(kind)`, and its `Display` and `Debug` are Rust's (`No such file or directory
+//! (os error 2)`).
+//!
+//! They are in a module of their own, which loads none of `std::io`'s readers and writers.
 use cmp::{Eq, DeriveEq};
 use debug::{Debug, DeriveDebug};
 use string::{Display, Fmt, put_str};

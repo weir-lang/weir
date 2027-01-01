@@ -1,13 +1,53 @@
-//! Values to a format and back: [`Encode`] describes a value to an [`Encoder`], [`Decode`]
-//! builds one from a [`Decoder`], over one data model (scalars, strings and bytes, options,
-//! sequences, tuples, structs with field names, enum variants with names and indices), and the
-//! format is the handler. [`Binary`] and [`BinaryReader`] are a compact little-endian format,
-//! the same interpreted, native and on every target, which is what `std::durable` journals op
-//! arguments and answers in; [`Json`] writes JSON from the same impls and [`JsonReader`] reads it
-//! (strict RFC 8259; an object's keys in any order). [`to_bytes`], [`from_bytes`], [`to_json`]
-//! and [`from_json`] do a whole value; a failed decode is a [`DecodeError`] saying where. A
-//! round trip is `let q: Point = from_bytes(to_bytes(&p).as_bytes())?;`: `to_bytes` answers a
-//! `Buf<u8>` and `from_bytes` takes a `&[u8]` byte view.
+//! Values to bytes or JSON and back, by a derive: what serde is for Rust and `pickle` for Python. A
+//! type with [`Encode`] is written by [`to_json`] or [`to_bytes`], and one with [`Decode`] read by
+//! [`from_json`] or [`from_bytes`]; what is wrong with an input is a [`DecodeError`] that says
+//! where. JSON of no fixed shape is [`std::json`]'s, a configuration file [`std::toml`]'s, and
+//! bytes whose layout someone else chose [`std::wire`]'s.
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode, from_bytes, from_json, to_bytes, to_json};
+//! use std::string::{String, println};
+//!
+//! struct Point {
+//!     x: Int,
+//!     y: Int,
+//!     label: Option<String>,
+//! }
+//!
+//! impl Encode for Point = DeriveEncode;
+//!
+//! impl Decode for Point = DeriveDecode;
+//!
+//! fn main() with Alloc, Stdout, Panic {
+//!     let p = Point { x: 3, y: -4, label: None };
+//!     println(f"{to_json(&p).expect("text")} {to_bytes(&p).len()} bytes");
+//!     match from_bytes::<Point>(&to_bytes(&p)) {
+//!         Ok(back) => println(f"{back.x} {back.y}"),
+//!         Err(e) => println(&e),
+//!     };
+//!     for text in [&b"[{\"y\": 1, \"x\": 2}]"[..], b"[{\"x\": \"2\"}]"] {
+//!         match from_json::<Buf<Point>>(text) {
+//!             Ok(all) => println(f"{all.len()} read"),
+//!             Err(e) => println(&e),
+//!         }
+//!     }
+//! }
+//!
+//! //> {"x":3,"y":-4,"label":null} 17 bytes
+//! //> 3 -4
+//! //> 1 read
+//! //> expected an integer in field `x` at line 1 column 8
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! [`Encode`] describes a value to an [`Encoder`], [`Decode`] builds one from a [`Decoder`], over
+//! one data model (scalars, strings and bytes, options, sequences, tuples, structs with field
+//! names, enum variants with names and indices), and the format is the handler. [`Binary`] and
+//! [`BinaryReader`] are a compact little-endian format, the same interpreted, native and on every
+//! target, which is what [`std::durable`] keeps its journal in; [`Json`] writes JSON from the same
+//! impls and [`JsonReader`] reads it (strict RFC 8259; an object's keys in any order).
 //!
 //! The binary format, fixed width: `Int`, `i64`, `u64`, `isize` and `usize` take 8 bytes (an
 //! `isize` or `usize` the target cannot hold fails the decode), `i32`/`u32` 4, `i16`/`u16` 2,
@@ -184,7 +224,7 @@ pub effect Decoder {
     /// `dst`'s spare capacity holds them: the reader is then past them and answers `true`.
     /// Else it answers `false`, `dst` unchanged, and [`Decoder::read_into`] reads them. One
     /// copy out of the input and no allocation. It hands out no view of the input: an op that
-    /// did would leave every generic decode's value borrowing the reader (decision 7435).
+    /// did would leave every generic decode's value borrowing the reader.
     fn copy_str(len: usize, dst: &mut Buf<u8>) -> Bool;
     /// Fills `dst` with the next `dst.len()` bytes of the string [`Decoder::read_str`] or
     /// [`Decoder::read_bytes`] began, when [`Decoder::copy_str`] answered `false`.
@@ -519,8 +559,7 @@ fn binary_append<T: Encode>(out: &mut Buf<u8>, x: &T) -> usize {
 /// them, or with more than 1,024 elements that take no bytes. [`from_bytes_with`] and
 /// [`Limits::none`] read any. The buffer is fresh and of exactly the encoding's length: a pass adding up the
 /// fixed widths and the strings' lengths sizes it, as bincode's `serialize` does, and one pass
-/// writes it. (Its write pass appends to a local buffer the compiler keeps in registers; one
-/// growing as it goes is slower, docs/research/serde.md §5 gap 7.)
+/// writes it.
 pub fn to_bytes<T: Encode>(x: &T) -> Buf<u8> with Alloc {
     let out: Buf<u8> = Buf::with_capacity(encoded_len(x));
     binary_append(&mut out, x);

@@ -1,26 +1,51 @@
-//! Command-line parsing by a loop: [`Parser`], a pull parser over byte arguments [from the
-//! `lexopt` crate's design]. Most programs want the layer above, [`std::cli`], where
-//! the command line is a struct; the loop is for one whose options undo each other by their
-//! order. The program loops over what it finds and asks for an option's value when the option
-//! takes one:
+//! Command-line options read by a loop, one at a time, as C's `getopt` has them. Most programs want
+//! the layer above, [`std::cli`], where the command line is a struct and `--help` writes itself.
+//! The loop is for a command whose options undo each other by their order, or whose arguments mean
+//! something by where they stand. [`Parser::next`] answers the next option or value, and the
+//! program asks for the option's own value where it takes one. [`parse_arg`] and [`parse_arg_or`]
+//! read one argument by its place, with no loop.
 //!
-//! ```text
-//! let p = Parser::from_env();
-//! while let Some(arg) = p.next()? {
-//!     if arg.is('j', "jobs") {
-//!         jobs = p.value_usize()?
-//!     } else if arg.is('v', "verbose") {
-//!         verbose = true
-//!     } else {
-//!         match arg {
-//!             Value(v) => files.push(v),
-//!             other => return Err(other.unexpected()),
+//! ```weir
+//! use std::args::{Error, Parser};
+//! use std::buf::{Buf};
+//! use std::string::{println};
+//!
+//! fn read(p: &mut Parser, files: &mut Buf<Buf<u8>>) -> Result<usize, Error> with Alloc {
+//!     let depth = 0usize;
+//!     while let Some(arg) = p.next()? {
+//!         if arg.is('d', "depth") {
+//!             depth = p.value_usize()?
+//!         } else if arg.is('n', "no-depth") {
+//!             depth = 0
+//!         } else {
+//!             match arg {
+//!                 Value(file) => files.push(file),
+//!                 other => return Err(other.unexpected()),
+//!             }
+//!         }
+//!     }
+//!     Ok(depth)
+//! }
+//!
+//! fn main() with Alloc, Stdout {
+//!     for line in [&[&b"-d4"[..], b"src", b"--no-depth", b"--depth=2"][..], &[&b"-x"[..]][..]] {
+//!         let args: Buf<Buf<u8>> = line.iter().map(|a| Buf::from_slice(*a)).collect();
+//!         let files = Buf::new();
+//!         match read(&mut Parser::new(args), &mut files) {
+//!             Ok(depth) => println(f"depth {depth}, {files.len()} file"),
+//!             Err(e) => println(&e),
 //!         }
 //!     }
 //! }
+//!
+//! //> depth 2, 1 file
+//! //> unexpected option -x
+//! //> outcome: value ()
+//! //> trace:
 //! ```
 //!
-//! `match arg` with `Short('j')` and `Long(n) if n.is("jobs")` arms reads the same arguments.
+//! A program's own arguments are [`Parser::from_env`]'s. `match arg` with `Short('j')` and `Long(n)
+//! if n.is("jobs")` arms reads what `is` does.
 //!
 //! It reads `-abc` as three short options, `-j4`, `-j=4` and `-j 4` as `-j` with the value `4`,
 //! `--jobs=4` and `--jobs 4` as `--jobs` with it, `-` and the empty argument as values, and every
@@ -29,14 +54,11 @@
 //! text is the conventional message (`missing value for --jobs`, `invalid value "x" for --jobs:
 //! invalid digit found in string`).
 //!
-//! It allocates nothing beyond the arguments themselves (each value is the argument's own
-//! buffer, moved out), and a subcommand is an ordinary `match` on a [`Arg::Value`] followed by
-//! more pulls. The arguments are bytes ([`std::env`]): a long name is compared as bytes, a value
-//! is a `Buf<u8>`, and text is the checked view [`Parser::value_string`].
-//!
-//! [`std::cli::help`] writes a usage text from a table the program supplies, and [`parse_arg`]
-//! and [`parse_arg_or`] read one positional argument through a parse function, with no
-//! allocation and, for the second, a default.
+//! It allocates nothing beyond the arguments themselves (each value is the argument's own buffer,
+//! moved out), and a subcommand is an ordinary `match` on a [`Arg::Value`] followed by more pulls.
+//! The arguments are bytes ([`std::env`]): a long name is compared as bytes, a value is a
+//! `Buf<u8>`, and text is the checked view [`Parser::value_string`]. [`std::cli::help`] writes a
+//! usage text from a table the program supplies. The design is the `lexopt` crate's.
 use buf::{Buf};
 use bytes::{ParseIntError, find_byte, parse_i64, parse_u64, parse_usize};
 use char::{};
