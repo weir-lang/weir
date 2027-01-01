@@ -25,6 +25,7 @@ use common::{OutputWithin, Scratch, par_map};
 use generator::io::generate_io;
 use generator::{SplitMix, generate};
 use weir::Analysis;
+use weir::interp::{self, ExploreBudget, Limits, Rare, Steer, StopOn};
 use weir::native::{self, BuildOpts, EmitOpts, OptLevel, compile_llvm};
 
 /// How many of `surface_programs` the whole compiler, `selfhost/weirc.weir`, compiles.
@@ -62,13 +63,25 @@ const OTHER_WAY: [&str; 9] = [
 ];
 
 /// The programs whose value or trace on threads is the schedule's.
-const SCHEDULED: [&str; 6] = [
+const SCHEDULED: [&str; 7] = [
     "examples/http/blocking_selftest.weir",
     "examples/kvd.weir",
     "tests/corpus/accept/A-io-timer-waits-for-sleeper.w",
     "tests/corpus/accept/A-par-backing-clause-above-ends-first.w",
     "tests/corpus/accept/A-par-handover-last-runnable.w",
     "tests/corpus/accept/A-slots-store-take-before-new.w",
+    "tests/std/signal_raced.weir",
+];
+
+/// The programs whose trace on threads is the schedule's and whose value is not: tests/native.rs's
+/// `par_threaded_membership` holds the corpus ones' order to the model.
+const TRACED: [&str; 6] = [
+    "tests/corpus/accept/A-exit-serve-nursery.w",
+    "tests/corpus/accept/A-framealloc-slots-backing.w",
+    "tests/corpus/accept/A-io-timers-before-sleeper-tie.w",
+    "tests/corpus/accept/A-portable-callback-spawn.w",
+    "tests/corpus/accept/A-sharecap-stateless-slots-backing.w",
+    "tests/surface/accept/A-exit-serve-nursery.weir",
 ];
 
 fn root() -> &'static Path {
@@ -123,8 +136,11 @@ fn without_sites(out: &[u8]) -> String {
 /// The machine steps `weir run` may take for one program: most take under a thousandth.
 const RUN_FUEL: &str = "3000000";
 
-/// What `weir run` prints for `p`, its `coin()`s answering as `coins` says; `None` when its fuel
-/// ran out first.
+/// The end of a run in which nothing can go on.
+const DEADLOCK: &str = "outcome: inconclusive (deadlock)";
+
+/// What `weir run` prints for `p`, its `coin()`s answering as `coins` says; `None` when a limit
+/// ended it first.
 fn interpreted(dir: &Path, p: &Program, coins: &str) -> Option<String> {
     // A generated program has no file yet.
     let file = match root().join(&p.path) {
@@ -147,7 +163,9 @@ fn interpreted(dir: &Path, p: &Program, coins: &str) -> Option<String> {
         .output()
         .expect("run weir");
     let said = without_sites(&out.stdout);
-    let ended = |l: &str| l.starts_with("outcome: ") && !l.starts_with("outcome: inconclusive");
+    let ended = |l: &str| {
+        l.starts_with("outcome: ") && (l == DEADLOCK || !l.starts_with("outcome: inconclusive"))
+    };
     said.lines().any(ended).then_some(said)
 }
 
@@ -503,6 +521,80 @@ fn one_of(src: &str, said: &str) -> bool {
     listed.is_some_and(|l| l.split(" | ").any(|o| Some(o.trim()) == ended))
 }
 
+/// Whether `p` is a generated program whose executor drains its table in two branches, which decide
+/// between them who completes an op, who finds none and what is cancelled: how it ends is the
+/// schedule's.
+fn drains_by_two(p: &Program) -> bool {
+    p.path == GENERATED && p.core.contains("par[th] i in 0..2 {")
+}
+
+/// The line of a report that says how the run ended.
+fn outcome(said: &str) -> Option<&str> {
+    said.lines().find(|l| l.starts_with("outcome: "))
+}
+
+/// The paths of each of `reaches`'s explorations, and how many seeds its deeper search takes.
+const REACH_PATHS: usize = 20_000;
+const REACH_SEEDS: u64 = 8;
+
+/// Whether `weir explore` of the generated program `src` reaches the outcome `want`: by its default
+/// bounds, or by more preemptions along sampled paths, which an outcome that takes several needs. The
+/// paths are counted, never the time, so that no verdict is the host's load. What the simulated
+/// device never does natively, a short count or a completion out of order, reaches nothing.
+fn reaches(src: &str, want: &str) -> bool {
+    let an = Analysis::load(GENERATED, src, &weir::package::FsLoader, Default::default());
+    let idx = an.accepted().expect("an accepted program");
+    let limits = [Rare::Reorder, Rare::Short, Rare::WouldBlock]
+        .into_iter()
+        .fold(Limits::default(), |l, r| l.with(r, 0));
+    let deeper = (1..=REACH_SEEDS).map(|seed| {
+        let steer = Steer::Grow {
+            seed,
+            deviations: 8,
+        };
+        (limits.with(Rare::Preempt, 8), steer)
+    });
+    std::iter::once((limits, Steer::Enumerate))
+        .chain(deeper)
+        .any(|(limits, steer)| {
+            let budget = ExploreBudget {
+                paths: REACH_PATHS,
+                jobs: common::jobs(),
+                checkpoint_bytes: 64 << 20,
+                steer,
+                ..ExploreBudget::default()
+            };
+            let (_, paths, _) =
+                interp::explore_recorded(&idx, "main", limits, budget, StopOn::Violation);
+            (paths.iter().filter_map(|p| p.run.as_ref())).any(|r| {
+                let said = an.sources().show(r).to_string();
+                outcome(&without_sites(said.as_bytes())) == Some(want)
+            })
+        })
+}
+
+/// Whether the run `got` of `p` on threads is right, the run in turns being `want`.
+fn right_on_threads(p: &Program, got: &Ran, want: &Ran) -> bool {
+    // How many blocks it takes there may be the schedule's, `weir build`'s too.
+    let left = |r: &Ran| r.blocks().map(|(_, left)| left);
+    let reported = got.code == native::report_status(&got.said);
+    if drains_by_two(p) {
+        let ended = outcome(&got.said);
+        // A halt and a deadlock free nothing.
+        let frees =
+            ended.is_some_and(|o| !o.starts_with("outcome: value ")) || left(got) == left(want);
+        return reported
+            && frees
+            && (ended == outcome(&want.said) || ended.is_some_and(|o| reaches(&p.src, o)));
+    }
+    let listed = one_of(&p.src, &got.said) && reported;
+    let name = p.name.as_str();
+    let said = got.said == want.said
+        || SCHEDULED.contains(&name)
+        || TRACED.contains(&name) && outcome(&got.said) == outcome(&want.said);
+    (listed || said && got.code == want.code) && left(got) == left(want)
+}
+
 /// Whether both sides of program `k` of the batch `exe` do the same, whatever its coins, and by the
 /// default ones on threads too.
 fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
@@ -571,13 +663,7 @@ fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
             continue;
         }
         let got = ran(exe, &format!("m{k}"), coins, Branches::Threads);
-        // How many blocks it takes there may be the schedule's, `weir build`'s too.
-        let left = |r: &Ran| r.blocks().map(|(_, left)| left);
-        let same = got.as_ref().is_some_and(|g| {
-            let listed = one_of(&p.src, &g.said) && g.code == native::report_status(&g.said);
-            (listed || (g.said == want.said || SCHEDULED.contains(&name)) && g.code == want.code)
-                && left(g) == left(&want)
-        });
+        let same = got.as_ref().is_some_and(|g| right_on_threads(p, g, &want));
         if !same {
             return Verdict::Wrong(format!("{at}, on threads: got {got:?}, in turns {want:?}"));
         }
@@ -852,6 +938,39 @@ fn generated_programs_run_the_same() {
         "only {compiled} of {} accepted programs are in the slice",
         programs.len()
     );
+}
+
+/// A program two branches drain may end on threads as the model lets it: by who finds nothing to
+/// complete, by what is cancelled, by a deadlock. What the model never does, or a block it leaves,
+/// is wrong as ever.
+#[test]
+fn drains_by_two_end_as_the_model_lets_them() {
+    let count = include_str!("selfhost_native/drains/count.w");
+    let cancel = include_str!("selfhost_native/drains/cancel.w");
+    let deadlock = cancel.replace("    once accept(", "    linear accept(");
+    let programs = [
+        (count, "value 0", "value 1"),
+        (cancel, "value 1", "value 0"),
+        (&deadlock, "value 1", "inconclusive (deadlock)"),
+    ]
+    .map(|(src, turns, threads)| {
+        let p = Program::load(threads.into(), GENERATED.into(), src.into()).expect("a `main`");
+        let ran = |ended: &str, left: u64| {
+            let said = format!("outcome: {ended}\ntrace: ");
+            Ran {
+                code: native::report_status(&said),
+                said,
+                heap: format!("9 {left}"),
+            }
+        };
+        let want = ran(turns, 0);
+        assert!(right_on_threads(&p, &ran(threads, 0), &want), "{threads}");
+        assert!(!right_on_threads(&p, &ran(turns, 1), &want), "{threads}");
+        p
+    });
+    // The whole search, so of one program.
+    assert!(!reaches(count, "outcome: value 7"));
+    all_same(&programs);
 }
 
 /// The two programs the design was proved on, at the shape each part of the pipeline first met:
