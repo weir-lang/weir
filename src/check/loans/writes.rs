@@ -471,6 +471,15 @@ impl Checker<'_> {
         // reborrow through it (`copy_reborrow`).
         let mut lp = self.lent_place(ctx, flow, a, (ty, origins))?;
         (lp.through).extend(ctx.nodes.loan_sites.get(&LoanAt::Borrow(a.id)).copied());
+        // A borrow that a call answered leads where its one loan lends, by the way that says.
+        if !a.is_place()
+            && !flow.routes.is_empty()
+            && lp.may.is_empty()
+            && let Some(l) = ctx.direct_loan(&ctx.own_loans(flow, origins))
+            && ctx.nodes.loans[&l].base == lp.base
+        {
+            lp.route = flow.routes.get(&l).cloned();
+        }
         Some(lp)
     }
 
