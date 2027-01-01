@@ -468,6 +468,7 @@ holes! { |o, d|
     handed_past_range 30 [Loan] (o);
     closure_beside_view 30 [Loan] (o);
     payload_past_view 30 [Loan] (o);
+    holds_past_struct 30 [Loan] (o);
     clause_keeps_past_range 30 [HandOut] (o);
     closure_moves_handed 40 [Migrate] (o);
     told_past 30 [Loan] (o);
@@ -18410,6 +18411,38 @@ impl<S: Source> Gen<S> {
             "fn {name}[p: Panic]() -> Int {{ let z = 0; let x = 4; let c = &z; let a = [&mut x]; with h = {h}[p] {{ h.put(&mut c, array_view_mut(&mut a)) }}; {end} }}"
         ));
         let call = Val::int(format!("{name}[{pn}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17910 (R-Loan clause 32): storage comes to hold what a callee answers of `&c`,
+    /// where `c` holds an `&mut` taken through one of that storage's own, and is then handed on
+    /// whole to code that writes there: R-Loan; unchecked, frozen-referent. The twin, one draw in
+    /// three, has `c` hold an `&mut` of another storage: accepted, quiet.
+    fn holds_past_struct(&mut self, out: &mut Vec<String>) {
+        let [c, h, f, g, name] =
+            ["HsC", "HsH", "hs_f", "hs_g", "holds_past_struct"].map(|n| self.fresh(n));
+        let of = if self.rng.below(3) == 0 { "x" } else { "*h.v" };
+        let (ty, made, read) = match self.rng.below(2) {
+            0 => ("&mut Int", format!("&mut {of}"), "&*(*c).t"),
+            _ => ("&mut &mut Int", "&mut b".to_string(), "&**(*c).t"),
+        };
+        let b = match ty {
+            "&mut Int" => String::new(),
+            _ => format!("let b = &mut {of}; "),
+        };
+        self.items
+            .push(format!("struct {c}<T: forget>: forget {{ t: T }}"));
+        self.items
+            .push(format!("struct {h}: forget {{ v: &mut Int, p: &Int }}"));
+        self.items
+            .push(format!("fn {f}(c: &{c}<{ty}>) -> &Int {{ {read} }}"));
+        self.items.push(format!(
+            "fn {g}(h: &mut {h}) -> Int {{ let a = *(*h).p; *(*h).v = 9; a +% *(*h).p }}"
+        ));
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let y = 1; let x = 2; let v = 3; let h = {h} {{ v: &mut v, p: &y }}; {b}let c = {c}<{ty}> {{ t: {made} }}; h.p = {f}(&c); {g}(&mut h) }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
