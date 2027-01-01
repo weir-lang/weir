@@ -44,7 +44,7 @@ READS = {
     "tests/readme/": "cases examples fmt fmt_widths macos selfhost_fmt selfhost_tool",
     "tests/rt_dev/": "rt_dev",
     "tests/rust-oracle/": "cases cli fmt fmt_widths rust_oracle selfhost_fmt selfhost_native",
-    "tests/selfhost_check/": "selfhost_check",
+    "tests/selfhost_check/": "selfhost_check selfhost_native",
     "tests/selfhost_elab/": "fmt fmt_widths selfhost_elab selfhost_fmt selfhost_native",
     "tests/selfhost_native/": "fmt fmt_widths selfhost_fmt selfhost_native selfhost_x86",
     "tests/selfhost_tool.d/": "selfhost_tool",
