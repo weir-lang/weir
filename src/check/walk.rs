@@ -482,11 +482,13 @@ pub(super) fn canon_needs_check(h: &HandlerDecl) -> bool {
 /// it drives outside its tail position (`Index::handler_frames`, `runs_at_exit`) and under code
 /// an unwind runs (`reads_at_exit`), and the
 /// capabilities a suspending one performs on (every name; no check reads them since decision
-/// 13500, only the memo's comparison). The memo keys every check reading `h` on it
+/// 13500, only the memo's comparison); and, without a table of continuations and with one, where
+/// it may cancel a body it may resume (`handlers::resumes_cancelled`), which the `with` reports
+/// (decision 17391). The memo keys every check reading `h` on it
 /// as on a declaration (`memo::same_handler`): a clause edit changing it changes what each
 /// `with` of `h` finds, whatever the handler's summary (decision 9997).
-pub(super) fn with_syntax(h: &HandlerDecl) -> Vec<(bool, [bool; 2], BTreeSet<&str>)> {
-    (h.clauses.iter())
+pub(super) fn with_syntax(h: &HandlerDecl) -> (Vec<ClauseSyntax<'_>>, [Option<Span>; 2]) {
+    let clauses = (h.clauses.iter())
         .map(|cl| {
             let mut performs = BTreeSet::new();
             if cl.kind.suspends() {
@@ -502,8 +504,13 @@ pub(super) fn with_syntax(h: &HandlerDecl) -> Vec<(bool, [bool; 2], BTreeSet<&st
                 performs,
             )
         })
-        .collect()
+        .collect();
+    let cancels = [false, true].map(|table| handlers::resumes_cancelled(h, table));
+    (clauses, cancels)
 }
+
+/// What `with_syntax` reads of one clause.
+type ClauseSyntax<'h> = (bool, [bool; 2], BTreeSet<&'h str>);
 
 /// Whether the loop labelled `label` with body `b` may run it a second time: a `continue` is of
 /// this loop, or a path reaches the body's end (R-NoAmbient clause 4). Syntactic: a path ends
