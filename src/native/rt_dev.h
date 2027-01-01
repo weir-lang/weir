@@ -704,8 +704,9 @@ const char *weir_dev_backend(void);
 int weir_dev_preopen(const char *name, size_t n, const char *path);
 
 /* Hands the program the directory part of each path its arguments name, under that text (R-Path
- * clause 9): `args`, NULL-terminated, is kept. Before the first op. */
-void weir_dev_args(char **args);
+ * clause 9): `args`, NULL-terminated, is kept, and so is `path`, the value of PATH or NULL. Before the
+ * first op. */
+void weir_dev_args(char **args, const char *path);
 
 /* The snapshot a real backend's MAP descriptor `fd` holds (R-Path clause 6): its address, its
  * length in `*len`; an empty one for any other descriptor. */
