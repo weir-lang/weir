@@ -1,0 +1,591 @@
+// Ordered maps from keys to values, both bytes, in the pages of a `Pager`: B+trees, whose leaves
+// hold the entries and whose branches hold only what tells the leaves apart. A tree keeps the page
+// it starts at for as long as it lives.
+use error::{Error, refuse};
+use page::{BRANCH, END, LEAF, MAX_CELL, MAX_KEY, Page, ROOM, SPILL, branch_cell, branch_entry, leaf_cell};
+use pager::{Setup, PageId, Pager, Store};
+use std::btree::{BTreeMap, Bound};
+use std::buf::{Buf};
+use std::cmp::{min};
+use std::fs::{Dir, Fs};
+use std::id::{BitSet};
+use std::memfs::{MemFs, root};
+use std::rand::{Xoshiro, XoshiroRandom, below};
+use std::result::{catch};
+use std::test::{assert, assert_eq, assert_ok};
+
+// A tree deeper than this is a circle: four entries a page make 2^64 of them.
+const DEPTH: usize = 32;
+
+// A spilled page's bytes, after its kind and the next one's place.
+const SPILL_AT: usize = 8;
+const SPILL_ROOM: usize = END - SPILL_AT;
+
+pub struct Tree(pub PageId): forget copy;
+
+impl Tree {
+    // An empty tree.
+    pub fn new(p: &mut Pager) -> Tree with Store {
+        let id = p.allocate();
+        *p.write(id) = Page::new(LEAF);
+        Tree(id)
+    }
+
+    // Goes down to the leaf that has `key` or would, and answers whether it does. `path` is the
+    // way there: each page, and the entry of it that was taken.
+    fn descend(self, p: &mut Pager, key: &[u8], path: &mut Buf<(PageId, usize)>) -> Bool with
+        Store,
+    {
+        path.clear();
+        let id = self.0;
+        loop {
+            if DEPTH < path.len() { throw(Corrupt("a tree goes in a circle")) };
+            let page = p.node(id);
+            if page.kind() == LEAF {
+                let (i, found) = page.find(key);
+                path.push((id, i));
+                return found
+            };
+            let i = page.route(key);
+            path.push((id, i));
+            id = PageId(page.child(i))
+        }
+    }
+
+    // Appends the value at `key` to `out`, or answers `false` where there is none.
+    pub fn get(self, p: &mut Pager, key: &[u8], out: &mut Buf<u8>) -> Bool with Store {
+        let id = self.0;
+        for _ in 0..DEPTH {
+            let page = p.node(id);
+            if page.kind() != LEAF {
+                id = PageId(page.child(page.route(key)));
+                continue
+            };
+            let (i, found) = page.find(key);
+            if found {
+                let (value, spilled) = page.value(i);
+                if spilled {
+                    unspill(p, spill_of(value), out)
+                } else {
+                    out.extend_from_slice(value)
+                }
+            };
+            return found
+        }
+        throw(Corrupt("a tree goes in a circle"))
+    }
+
+    pub fn contains(self, p: &mut Pager, key: &[u8]) -> Bool with Store {
+        let path = Buf::new();
+        self.descend(p, key, &mut path)
+    }
+
+    // Puts `value` at `key`, or answers `false` and changes nothing where the key is taken.
+    pub fn insert(self, p: &mut Pager, key: &[u8], value: &[u8]) -> Bool with Store {
+        if MAX_KEY < key.len() { refuse(f"a key of {key.len()} bytes is too long, {MAX_KEY} fit") };
+        let path = Buf::new();
+        if self.descend(p, key, &mut path) { return false };
+        self.enter(p, path, cell_of(p, key, value));
+        true
+    }
+
+    // Puts `value` in the place of the one at `key`, or answers `false` where there is none.
+    pub fn replace(self, p: &mut Pager, key: &[u8], value: &[u8]) -> Bool with Store {
+        let path = Buf::new();
+        if !self.descend(p, key, &mut path) { return false };
+        let (leaf, i) = path.last().copied() ?? return false;
+        let (old, spilled) = p.node(leaf).value(i);
+        if spilled { release_spill(p, spill_of(old)) };
+        let cell = cell_of(p, key, value);
+        if p.change(leaf).overwrite(i, &cell) { return true };
+        p.change(leaf).remove(i);
+        self.enter(p, path, cell);
+        true
+    }
+
+    // Puts a cell where `path` leads.
+    fn enter(self, p: &mut Pager, path: Buf<(PageId, usize)>, cell: Buf<u8>) with Store {
+        // Up from the leaf: each page that is split gives the one above it an entry.
+        while let Some((id, i)) = path.pop() {
+            let page = p.change(id);
+            if page.has_room(cell.len()) {
+                page.insert_cell(i, &cell);
+                return
+            };
+            let (left, key, right) = split(page, i, &cell);
+            if id.0 == self.0.0 {
+                // The root stays where it is, so both halves move under it.
+                let (a, b) = (p.allocate(), p.allocate());
+                *p.write(a) = left;
+                *p.write(b) = right;
+                branch_cell(&mut cell, &key, a.0);
+                let root = p.write(id);
+                *root = Page::new(BRANCH);
+                root.push_cell(&cell);
+                root.set_child(1, b.0);
+                return
+            };
+            let other = p.allocate();
+            *p.write(other) = right;
+            *p.write(id) = left;
+            // What led to the page leads to its right half, after the entry for the left.
+            let Some(&(up, j)) = path.last() else { throw(Corrupt("a tree lost its root")) };
+            p.change(up).set_child(j, other.0);
+            branch_cell(&mut cell, &key, id.0)
+        }
+    }
+
+    // Takes the entry at `key` out, or answers `false` where there is none.
+    pub fn remove(self, p: &mut Pager, key: &[u8]) -> Bool with Store {
+        let path = Buf::new();
+        if !self.descend(p, key, &mut path) { return false };
+        let Some((leaf, i)) = path.pop() else { return false };
+        let (value, spilled) = p.node(leaf).value(i);
+        if spilled { release_spill(p, spill_of(value)) };
+        p.change(leaf).remove(i);
+        let id = leaf;
+        // Up from the leaf: a page that is mostly empty joins a neighbour that has room for it.
+        while let Some((up, j)) = path.pop() {
+            if ROOM / 4 < p.node(id).used() { return true };
+            let n = p.node(up).len();
+            if j < n && join(p, up, j) || 0 < j && join(p, up, j - 1) {
+                id = up
+            } else {
+                return true
+            }
+        };
+        // A root that leads to one page alone becomes that page.
+        let page = p.node(self.0);
+        if page.kind() == BRANCH && page.len() == 0 {
+            let only = PageId(page.child(0));
+            let below = *p.node(only);
+            *p.write(self.0) = below;
+            p.release(only)
+        };
+        true
+    }
+
+    // The greatest key, in `out`; `false` where the tree is empty.
+    pub fn last_key(self, p: &mut Pager, out: &mut Buf<u8>) -> Bool with Store {
+        out.clear();
+        last_under(p, self.0, 0, out)
+    }
+
+    // What part of the entries stand before `key`, from 0 to 1, as if the pages under each branch
+    // held alike; 0 for a tree of one page.
+    pub fn part_before(self, p: &mut Pager, key: &[u8]) -> f64 with Store {
+        let path = Buf::new();
+        self.descend(p, key, &mut path);
+        if path.len() == 1 { return 0.0 };
+        let (part, each) = (0.0, 1.0);
+        for (id, i) in &path {
+            let page = p.node(*id);
+            let ways = page.len() + if page.kind() == BRANCH { 1 } else { 0 };
+            each /= ways.max(1).nearest::<f64>();
+            part += i.nearest::<f64>() * each
+        };
+        part
+    }
+
+    // Gives every page of the tree back.
+    pub fn destroy_all(self, p: &mut Pager) with Store {
+        let pages: BitSet<PageId> = BitSet::new();
+        self.walk(p, &mut pages);
+        for id in pages.iter() { p.release(id) }
+    }
+
+    // Adds every page of the tree to `seen`, and throws where the tree is not one: a page used
+    // twice, a leaf at another depth, keys out of order.
+    pub fn walk(self, p: &mut Pager, seen: &mut BitSet<PageId>) with Store {
+        let last: Buf<u8> = Buf::new();
+        let leaves: Option<usize> = None;
+        let first = true;
+        let stack: Buf<(PageId, usize)> = Buf::new();
+        stack.push((self.0, 0));
+        while let Some((id, depth)) = stack.pop() {
+            if !seen.insert(id) { throw(Corrupt("a page is used twice")) };
+            let page = *p.node(id);
+            if page.kind() == BRANCH {
+                for i in (0..page.len() + 1).iter().rev() {
+                    stack.push((PageId(page.child(i)), depth + 1))
+                };
+                continue
+            };
+            if (leaves ?? depth) != depth { throw(Corrupt("a tree's leaves are at two depths")) };
+            leaves = Some(depth);
+            for i in 0..page.len() {
+                let key = page.key(i);
+                if !first && key <= last.as_slice() { throw(Corrupt("keys are out of order")) };
+                first = false;
+                last.clear();
+                last.extend_from_slice(key);
+                let (value, spilled) = page.value(i);
+                if spilled {
+                    let (_, next) = spill_of(value);
+                    while next.0 != 0 {
+                        if !seen.insert(next) { throw(Corrupt("a page is used twice")) };
+                        next = PageId(p.spilled(next).next())
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A place in a tree, from which its entries are read in order. The tree must not change meanwhile.
+pub struct Cursor {
+    // The branches above the leaf, and the child of each that was taken.
+    path: Buf<(PageId, usize)>,
+    leaf: PageId,
+    at: usize,
+    len: usize,
+    // A value that was spilled, put together.
+    long: Buf<u8>,
+}
+
+impl Cursor {
+    pub fn new() -> Cursor with Alloc {
+        Cursor { path: Buf::new(), leaf: PageId(0), at: 0, len: 0, long: Buf::new() }
+    }
+
+    // Goes to the first entry of `tree` whose key is not below `key`.
+    pub fn seek(&mut self, p: &mut Pager, tree: Tree, key: &[u8]) with Store {
+        tree.descend(p, key, &mut self.path);
+        if let Some((leaf, at)) = self.path.pop() { self.stand(p, leaf, at) }
+    }
+
+    fn stand(&mut self, p: &mut Pager, leaf: PageId, at: usize) with Store {
+        (self.leaf, self.at, self.len) = (leaf, at, p.node(leaf).len())
+    }
+
+    // The next entry, its key and its value.
+    pub fn next(&mut self, p: &mut Pager) -> Option<(&[u8], &[u8])> with Store {
+        while self.at == self.len { if !self.next_leaf(p) { return None } };
+        let i = self.at;
+        self.at = i + 1;
+        let page = p.node(self.leaf);
+        let (value, spilled) = page.value(i);
+        if !spilled { return Some((page.key(i), value)) };
+        let place = spill_of(value);
+        self.long.clear();
+        unspill(p, place, &mut self.long);
+        Some((p.node(self.leaf).key(i), self.long.as_slice()))
+    }
+
+    fn next_leaf(&mut self, p: &mut Pager) -> Bool with Store {
+        while let Some((id, i)) = self.path.pop() {
+            let page = p.node(id);
+            if i == page.len() { continue };
+            self.path.push((id, i + 1));
+            let below = PageId(page.child(i + 1));
+            loop {
+                if DEPTH < self.path.len() { throw(Corrupt("a tree goes in a circle")) };
+                let page = p.node(below);
+                if page.kind() == LEAF { break };
+                self.path.push((below, 0));
+                below = PageId(page.child(0))
+            }
+            self.stand(p, below, 0);
+            return true
+        }
+        false
+    }
+}
+
+fn last_under(p: &mut Pager, id: PageId, depth: usize, out: &mut Buf<u8>) -> Bool with Store {
+    if DEPTH < depth { throw(Corrupt("a tree goes in a circle")) };
+    let page = p.node(id);
+    let n = page.len();
+    if page.kind() == LEAF {
+        if 0 < n { out.extend_from_slice(page.key(n - 1)) };
+        return 0 < n
+    };
+    for i in (0..n + 1).iter().rev() {
+        let child = PageId(p.node(id).child(i));
+        if last_under(p, child, depth + 1, out) { return true }
+    }
+    false
+}
+
+// `page` with `cell` put before entry `i`, which it has no room for, as two pages and the least
+// key that belongs to the second.
+fn split(page: &Page, i: usize, cell: &[u8]) -> (Page, Buf<u8>, Page) with Alloc, Panic {
+    let kind = page.kind();
+    let n = page.len();
+    let (left, right) = (Page::new(kind), Page::new(kind));
+    let entry = |k: usize| if k < i {
+        page.cell(k)
+    } else if k == i {
+        cell
+    } else {
+        page.cell(k - 1)
+    };
+    // The entries of the first half. Keys that come in order fill each page before the next.
+    let half = if i == n {
+        if kind == LEAF { n } else { n - 1 }
+    } else {
+        let (k, sum) = (0, 0);
+        while sum < (page.used() + cell.len()) / 2 {
+            sum += entry(k).len() + 2;
+            k += 1
+        }
+        k
+    };
+    for k in 0..half { left.push_cell(entry(k)) };
+    let key: Buf<u8> = Buf::new();
+    if kind == LEAF {
+        for k in half..n + 1 { right.push_cell(entry(k)) };
+        // As much of the key as tells it from the one before.
+        let (before, first) = (left.key(half - 1), right.key(0));
+        key.extend_from_slice(&first[..min(before.common_prefix_len(first) + 1, first.len())])
+    } else {
+        // The middle entry moves up: its page has the greatest keys of the left half.
+        let (middle, child) = branch_entry(entry(half));
+        key.extend_from_slice(middle);
+        left.set_child(half, child);
+        for k in half + 1..n + 1 { right.push_cell(entry(k)) };
+        right.set_child(n - half, page.child(n))
+    };
+    (left, key, right)
+}
+
+// Moves what child `j` of the branch `up` and the one after it have into one page, where they fit.
+fn join(p: &mut Pager, up: PageId, j: usize) -> Bool with Store {
+    let page = p.node(up);
+    let (a, b) = (PageId(page.child(j)), PageId(page.child(j + 1)));
+    let cell: Buf<u8> = Buf::new();
+    branch_cell(&mut cell, page.key(j), 0);
+    let right = *p.node(b);
+    let left = p.node(a);
+    let between = if right.kind() == BRANCH { cell.len() + 2 } else { 0 };
+    if left.kind() != right.kind() { throw(Corrupt("a tree's leaves are at two depths")) };
+    if ROOM < left.used() + between + right.used() { return false };
+    let left = p.change(a);
+    if right.kind() == BRANCH {
+        // The key between the two comes down, with the page that ended the left one.
+        let n = left.len();
+        let end = left.child(n);
+        left.push_cell(&cell);
+        left.set_child(n, end)
+    };
+    for i in 0..right.len() { left.push_cell(right.cell(i)) };
+    if right.kind() == BRANCH { left.set_child(left.len(), right.child(right.len())) };
+    let page = p.change(up);
+    page.remove(j);
+    page.set_child(j, a.0);
+    p.release(b);
+    true
+}
+
+// The cell of an entry, whose value is spilled where it is too long for a page.
+fn cell_of(p: &mut Pager, key: &[u8], value: &[u8]) -> Buf<u8> with Store {
+    let cell: Buf<u8> = Buf::new();
+    leaf_cell(&mut cell, key, value, false);
+    if MAX_CELL < cell.len() {
+        let place = spill(p, value);
+        leaf_cell(&mut cell, key, &place, true)
+    };
+    cell
+}
+
+// Keeps `value` in pages of its own: what the leaf keeps in its place.
+fn spill(p: &mut Pager, value: &[u8]) -> [u8; 8] with Store {
+    let place = [0u8; 8];
+    store_le(&mut place, 0, u32::try_from(value.len()) ?? refuse("a value is 4 GiB or more"));
+    let last: Option<PageId> = None;
+    for piece in value.chunks(SPILL_ROOM) {
+        let id = p.allocate();
+        let page = p.write(id);
+        *page = Page::new(SPILL);
+        page.set_next(0);
+        page.0[SPILL_AT..SPILL_AT + piece.len()].copy_from_slice(piece);
+        match last {
+            None => store_le(&mut place, 4, id.0),
+            Some(before) => p.write(before).set_next(id.0),
+        };
+        last = Some(id)
+    };
+    place
+}
+
+fn spill_of(place: &[u8]) -> (usize, PageId) with Panic {
+    (load_le::<u32>(place, 0).wrap::<usize>(), PageId(load_le(place, 4)))
+}
+
+fn unspill(p: &mut Pager, (len, first): (usize, PageId), out: &mut Buf<u8>) with Store {
+    if p.count() * SPILL_ROOM < len { throw(Corrupt("a long value is longer than its file")) };
+    let (left, id) = (len, first);
+    while 0 < left {
+        let page = p.spilled(id);
+        let n = min(left, SPILL_ROOM);
+        out.extend_from_slice(&page.0[SPILL_AT..SPILL_AT + n]);
+        left -= n;
+        id = PageId(page.next())
+    }
+}
+
+fn release_spill(p: &mut Pager, (len, first): (usize, PageId)) with Store {
+    let id = first;
+    for _ in 0..len.div_ceil(SPILL_ROOM) {
+        let next = PageId(p.spilled(id).next());
+        p.release(id);
+        id = next
+    }
+}
+
+// A key of the soak's: a few long ones and many short, so that pages split and join often.
+fn soak_key(n: u64) -> Buf<u8> with Alloc, Panic {
+    let key: Buf<u8> = Buf::new();
+    key.resize(if n % 3 == 0 { 700 } else { 3 }, b'a' + (n % 26).wrap::<u8>());
+    key.extend_from_slice(&n.to_be_bytes());
+    key
+}
+
+// Makes `steps` changes drawn from `seed` to a tree and to a map, of keys below `keys`, and holds
+// each answer of the one against the other's; then empties the tree.
+fn soak(dir: &Dir, steps: usize, keys: u64, seed: u64) with Store {
+    if keys == 0 { return };
+    with XoshiroRandom(Xoshiro::seed(seed));
+    let p = Pager::open(dir, b"soak", Setup { cache: 8 });
+    let tree = Tree::new(&mut p);
+    let map: BTreeMap<Buf<u8>, Buf<u8>> = BTreeMap::new();
+    for step in 0..steps {
+        let key = soak_key(below(keys));
+        // It grows for the first half and shrinks for the second.
+        let grows = if step < steps / 2 { 7 } else { 3 };
+        if below(10) < grows {
+            let value: Buf<u8> = Buf::new();
+            let long = if below(20) == 0 { 9000 } else { 60 };
+            value.resize(below(long).wrap::<usize>(), step.wrap::<u8>());
+            let taken = map.contains_key(&key);
+            if below(3) == 0 {
+                assert_eq(tree.replace(&mut p, &key, &value), taken);
+                if taken {
+                    map.insert(key, value);
+                }
+            } else {
+                assert_eq(tree.insert(&mut p, &key, &value), !taken);
+                if !taken {
+                    map.insert(key, value);
+                }
+            }
+        } else {
+            assert_eq(tree.remove(&mut p, &key), map.remove(&key).is_some())
+        };
+        if step % 64 == 0 { p.commit() }
+    };
+    agree(&mut p, tree, &map);
+    // A search from the middle on, and for one key.
+    let from = soak_key(keys / 2);
+    let c = Cursor::new();
+    c.seek(&mut p, tree, &from);
+    for (key, _) in map.range(Included(&from), Unbounded) {
+        assert(c.next(&mut p) is Some(_), "as many from the middle on");
+        let value: Buf<u8> = Buf::new();
+        assert(tree.get(&mut p, key, &mut value), "every key is found");
+    };
+    for (key, _) in map.iter() { assert(tree.remove(&mut p, key), "every key comes out") };
+    agree(&mut p, tree, &BTreeMap::new());
+    tree.destroy_all(&mut p);
+    let (pages, free) = p.census();
+    assert_eq(free.len() + 1, pages)
+}
+
+// The tree has the map's entries, and with the free pages and the header every page.
+fn agree(p: &mut Pager, tree: Tree, map: &BTreeMap<Buf<u8>, Buf<u8>>) with Store {
+    let c = Cursor::new();
+    c.seek(p, tree, b"");
+    for (key, value) in map.iter() {
+        match c.next(p) {
+            Some((k, v)) => assert(k == key.as_slice() && v == value.as_slice(), "the same entry"),
+            None => assert(false, "the tree lost an entry"),
+        }
+    };
+    assert(c.next(p) is None, "no entry too many");
+    let last: Buf<u8> = Buf::new();
+    assert_eq(tree.last_key(p, &mut last), !map.is_empty());
+    if let Some((key, _)) = map.last_key_value() { assert_eq(&last[..], key.as_slice()) };
+    let seen: BitSet<PageId> = BitSet::new();
+    tree.walk(p, &mut seen);
+    let (pages, free) = p.census();
+    assert_eq(seen.len() + free.len() + 1, pages)
+}
+
+fn soaked(steps: usize, keys: u64, seed: u64) with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let r: Result<Unit, Error> = catch(|| soak(&dir, steps, keys, seed));
+    assert_ok(r)
+}
+
+// Few keys, and the tree is changed where it was; many, and it grows.
+#[test]
+fn a_tree_agrees_with_a_map() with Alloc, Loopback, Panic {
+    soaked(40, 30, 1)
+}
+
+#[test]
+fn a_growing_tree_agrees_with_a_map() with Alloc, Loopback, Panic {
+    soaked(30, 100000, 2)
+}
+
+// The keys are so long that five make a branch of two leaves.
+#[test]
+fn a_part_of_a_tree_is_told_from_its_branches() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let r: Result<Unit, Error> = catch(|| {
+        let p = Pager::open(&dir, b"t", Setup {});
+        let tree = Tree::new(&mut p);
+        for i in 0..5u8 {
+            tree.insert(&mut p, &[i; 900], b"");
+        };
+        assert_eq(p.node(tree.0).len(), 1);
+        assert(tree.part_before(&mut p, b"") == 0.0, "none before the first");
+        assert(tree.part_before(&mut p, &[255]) == 1.0, "all before 255");
+        let middle = tree.part_before(&mut p, &[2; 900]);
+        assert(0.0 < middle < 1.0, "in between")
+    });
+    assert_ok(r)
+}
+
+fn meets_an_error(p: &mut Pager, use_it: fn(&mut Pager) -> Bool with Store) with
+    Alloc {alloc: tail},
+    Fs any local portable,
+    Panic,
+{
+    let r: Result<Bool, Error> = catch(|| use_it(p));
+    assert(r is Err(Corrupt(_)), "an error")
+}
+
+// A page may be whole and lead to one that is no tree's: the header, a free one, a long value's.
+#[test]
+fn a_branch_that_leads_out_of_the_tree_is_an_error() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let r: Result<Unit, Error> = catch(|| {
+        let p = Pager::open(&dir, b"t", Setup {});
+        let (tree, long) = (Tree::new(&mut p), Tree::new(&mut p));
+        for i in 0..6u8 {
+            tree.insert(&mut p, &[i; 900], b"");
+        };
+        long.insert(&mut p, b"a", &[1; 5000]);
+        let (value, _) = p.node(long.0).value(0);
+        let (_, spilled) = spill_of(value);
+        let free = p.allocate();
+        p.release(free);
+        for to in [PageId(0), free, spilled, tree.0] {
+            for i in 0..2 { p.change(tree.0).set_child(i, to.0) };
+            meets_an_error(&mut p, |p| tree.get(p, &[3; 900], &mut Buf::new()));
+            meets_an_error(&mut p, |p| tree.insert(p, &[9; 900], b""));
+            meets_an_error(&mut p, |p| tree.remove(p, &[3; 900]));
+            meets_an_error(&mut p, |p| tree.last_key(p, &mut Buf::new()));
+            meets_an_error(&mut p, |p| {
+                let c = Cursor::new();
+                c.seek(p, tree, b"");
+                c.next(p) is Some(_)
+            })
+        }
+    });
+    assert_ok(r)
+}

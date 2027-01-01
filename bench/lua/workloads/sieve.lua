@@ -1,0 +1,1 @@
+local n = 2000000 local t = {} for i = 1, n do t[i] = true end for i = 2, 1414 do if t[i] then for j = i * i, n, i do t[j] = false end end end local c = 0 for i = 2, n do if t[i] then c = c + 1 end end print(c)

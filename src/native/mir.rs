@@ -1495,6 +1495,8 @@ rt_fns! {
     StdinRead = "weir_rt_stdin_read" (Ptr, I64, S8, Ptr) -> Void;
     /// The root `Terminal`'s ops: whether the standard stream of this descriptor is a terminal.
     IsTerminal = "weir_rt_is_terminal" (S8) -> I8;
+    /// How many columns (0) or rows (1) the terminal has.
+    TerminalSize = "weir_rt_terminal_size" (S8) -> I64;
     /// The root `Threads`' `name_errno(b)` (0), `pin_errno(b)` (1) and `cpus_errno(b)` (2): which,
     /// the view, its length, the result's (tag, value).
     Thread = "weir_rt_thread_op" (S8, Ptr, I64, Ptr) -> Void;
@@ -1693,6 +1695,9 @@ rt_fns! {
     /// perform site: one truth, where `SlotCompletion` and `SlotHand` move a `WeirResult`.
     SlotCompletionBool = "weir_rt_slot_completion_bool" () -> I8;
     SlotHandBool = "weir_rt_slot_hand_bool" (I8) -> Void;
+    /// Before an `op_resolve`: the program's one mention of the resolver of the runtime in Weir,
+    /// which a program without it is linked without.
+    Resolves = "weir_rt_resolves" () -> Void;
     SysRun = "weir_rt_sys_run" (I64, Ptr, Ptr, I64, Ptr, I64, I64, I64, Ptr) -> Void;
     SysTry = "weir_rt_sys_try" (I64, Ptr, Ptr, I64, Ptr, I64, I64, I64, Ptr) -> I8;
     SysRunIn = "weir_rt_sys_run_in" (Ptr, I64, Ptr, Ptr, I64, Ptr, I64, I64, I64, Ptr) -> I8;

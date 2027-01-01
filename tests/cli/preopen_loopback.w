@@ -32,7 +32,7 @@ fn main[sy: Sys, lb: Loopback, al: Alloc, p: Panic]() -> Int {
     let name: Array[4] u8 = array_repeat(0u8, 4);
     put_str[p](array_view_mut(&mut name), 0, "data");
     check(opened[sy](sys_run[sy](op_preopen(array_view(&name)))), 0, "sys: opened");
-    with ex = Lb[lb](slots[al]()) { check(opened[sy](ex.preopen(array_view(&name))), 2, "loopback: ENOENT") };
+    with ex = Lb[lb](slots[al]()) { check(opened[sy](ex.preopen(array_view(&name))), 13, "loopback: EACCES") };
     check(opened[sy](sys_run[sy](op_cwd())), 0, "cwd");
     0
 }

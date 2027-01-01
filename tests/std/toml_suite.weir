@@ -1,0 +1,295 @@
+// toml-test's cases for what TOML refuses and what it reads, by the parts of its `valid` and
+// `invalid` trees tests/std/toml_corpus.weir has little of: encodings, number spellings, strings'
+// control characters and the ways a table is defined twice. What TOML 1.1 allows and 1.0 did not
+// (`\e`, a time without seconds, a line end in an inline table) is read.
+use std::string::{String};
+use std::test::{assert_eq, assert_err, assert_ok};
+use std::toml::{Table, Value, parse};
+
+fn refuses(texts: &[&[u8]]) with Alloc, Panic {
+    // The place in the list names the text that was read.
+    for i in 0.., &t in texts { assert_eq((i, parse(t).is_ok()), (i, false)) }
+}
+
+fn read(t: &[u8]) -> Table with Alloc, Panic {
+    assert_ok(parse(t))
+}
+
+// The crate takes a `&str`; here the bytes are checked, a comment's and a string's alike.
+#[test]
+fn bytes_that_are_not_utf_8() with Alloc, Panic {
+    refuses(
+        &[
+            &b"a = \"\xff\""[..],
+            b"a = '\xc3'",
+            b"# \xc3(",
+            b"a = \"\xed\xa0\x80\"",
+            b"a = \"\xf4\x90\x80\x80\"",
+            b"\"\xff\" = 1",
+            b"a = \"\"\"\xc0\xaf\"\"\"",
+            b"\xff\xfea\x00=\x001\x00",
+            b"a = 1\n\xef\xbb\xbfb = 2",
+        ],
+    )
+}
+
+// A number's bytes past its first `_` are digits of its radix, or it is none.
+#[test]
+fn integers() with Alloc, Panic {
+    refuses(
+        &[
+            &b"a = 1_a"[..],
+            b"a = 1_000x",
+            b"a = 1_000zz",
+            b"a = +1_f",
+            b"a = 1_2:3",
+            b"a = 1_0-1",
+            b"a = 1__2",
+            b"a = _1",
+            b"a = 1_",
+            b"a = 0_1",
+            b"a = 00",
+            b"a = +00",
+            b"a = 0x",
+            b"a = 0x_1",
+            b"a = 0x1_",
+            b"a = 0xg",
+            b"a = 0b2",
+            b"a = 0o8",
+            b"a = +0x1",
+            b"a = -0b1",
+            b"a = 1a",
+            b"a = --1",
+            b"a = 0B1",
+            b"a = 9223372036854775808",
+            b"a = -9223372036854775809",
+            b"a = 340282366920938463463374607431768211456",
+        ],
+    )
+}
+
+#[test]
+fn floats() with Alloc, Panic {
+    refuses(
+        &[
+            &b"a = 1."[..],
+            b"a = .1",
+            b"a = 1.e2",
+            b"a = 1e",
+            b"a = 1e_2",
+            b"a = 1_e2",
+            b"a = 1._5",
+            b"a = 1_.5",
+            b"a = 1e2.3",
+            b"a = 00.5",
+            b"a = 0_0.5",
+            b"a = 1.2.3",
+            b"a = +nan5",
+            b"a = Inf",
+            b"a = NaN",
+            b"a = 1e2_",
+            b"a = 1e999",
+            b"a = infinity",
+            b"a = 1..2",
+            b"a = 1.5x",
+        ],
+    )
+}
+
+#[test]
+fn date_times() with Alloc, Panic {
+    refuses(
+        &[
+            &b"a = 1979-05-27T"[..],
+            b"a = 1979-05-27T07",
+            b"a = 1979-05-27T7:32:00Z",
+            b"a = 1979-05-27 25:00:00",
+            b"a = 1979-05-27T07:60:00",
+            b"a = 1979-05-27T07:32:61Z",
+            b"a = 1979-00-01",
+            b"a = 1979-01-00",
+            b"a = 2023-02-29",
+            b"a = 1900-02-29",
+            b"a = 1979-04-31",
+            b"a = 79-05-27",
+            b"a = 1979-05-27T07:32:00.Z",
+            b"a = 1979-05-27T07:32:00+24:00",
+            b"a = 1979-05-27T07:32:00+07:60",
+            b"a = 1979-05-27T07:32:00+0700",
+            b"a = 07:32:00+01:00",
+            b"a = 1979-05-27T07:32:00Z1",
+            b"a = 1979-05-27  07:32:00",
+            b"a = 1979/05/27",
+        ],
+    )
+}
+
+#[test]
+fn strings() with Alloc, Panic {
+    refuses(
+        &[
+            &b"a = \"\x7f\""[..],
+            b"a = '\x00'",
+            b"a = \"\x1f\"",
+            b"a = '\n'",
+            b"a = \"\n\"",
+            b"a = \"a\rb\"",
+            b"a = \"\"\"a\rb\"\"\"",
+            b"a = '''a\x01'''",
+            b"a = \"\"\"a\\ b\"\"\"",
+            b"a = \"\\ud800\"",
+            b"a = \"\\U00110000\"",
+            b"a = \"\\UFFFFFFFF\"",
+            b"a = \"\\u00\"",
+            b"a = \"\\x4\"",
+            b"a = \"\\ \"",
+            b"a = \"\\",
+            b"a = \"\"\"x",
+            b"a = \"\"\"x\"\"",
+            b"a = \"\"\"\"\"\"x",
+            b"a = \"\"x\"",
+            b"# \x00",
+            b"# \x1f",
+            b"# \x7f",
+            b"a = 1 # \r",
+            b"a = \"x\" \"y\"",
+            b"a = 'x''",
+        ],
+    )
+}
+
+#[test]
+fn keys_and_values() with Alloc, Panic {
+    refuses(
+        &[
+            &b"a"[..],
+            b"a =",
+            b"= 1",
+            b"a = 1 b = 2",
+            b"a b = 1",
+            b"a.",
+            b"a. = 1",
+            b".a = 1",
+            b"a..b = 1",
+            b"\xc3\xa9 = 1",
+            b"\"a\nb\" = 1",
+            b"\"\"\"a\"\"\" = 1",
+            b"a\n= 1",
+            b"a = \n1",
+            b"[a",
+            b"[]",
+            b"[a.]",
+            b"[.a]",
+            b"[a]b = 1",
+            b"[[a]",
+            b"[a]]",
+            b"[[a] ]",
+            b"[ [a]]",
+            b"[a b]",
+            b"[\"a\"b]",
+            b"[a\n]",
+            b"a = {",
+            b"a = {b}",
+            b"a = {b = 1 c = 2}",
+            b"a = {b = 1,, c = 2}",
+            b"a = [1 2]",
+            b"a = [1,,2]",
+            b"a = [,1]",
+            b"a = [1",
+            b"a = 1]",
+            b"a = tRue",
+            b"a = truee",
+            b"a = hello",
+        ],
+    )
+}
+
+#[test]
+fn tables() with Alloc, Panic {
+    refuses(
+        &[
+            &b"a = 1\na = 2"[..],
+            b"a = 1\n\"a\" = 2",
+            b"a = 1\n\"\\u0061\" = 2",
+            b"a = 1\na.b = 2",
+            b"a.b = 1\na = 2",
+            b"a.b = 1\na.b.c = 2",
+            b"[a]\n[a]",
+            b"[a]\nb = 1\n[a.b]",
+            b"a.b = 1\n[a]",
+            b"[a]\nb.c = 1\n[a.b]",
+            b"[a]\nb.c.d = 1\n[a.b.c]",
+            b"[a.b]\nc = 1\n[a]\nb.d = 2",
+            b"[a.b.c.d]\nz = 9\n[a]\nb.c.d.k = 1",
+            b"[[a.b]]\n[a]\nb.y = 2",
+            b"[[a.b]]\n[a]\nb.c.d = 1",
+            b"[[a.b]]\n[a]\nb.c.d.e = 1",
+            b"[[a]]\n[a]",
+            b"[a]\n[[a]]",
+            b"a = []\n[[a]]",
+            b"a = [{}]\n[a.b]",
+            b"a = {}\n[a]",
+            b"a = {}\n[a.b]",
+            b"a = {b = 1}\na.c = 2",
+            b"a = {b = {}, b.c = 1}",
+            b"a = {b.c = 1, b = 2}",
+            b"a = {b = 1, b = 2}",
+            b"[[a.b]]\n[a.b]",
+            b"[a.b]\n[[a.b]]",
+            b"[[a]]\nb = 1\n[a.b]",
+        ],
+    )
+}
+
+fn int(t: Str) -> i64 with Alloc, Panic {
+    let doc = String::from_fmt(f"a = {t}");
+    read(doc.as_bytes()).get(b"a").and_then(|v| v.as_integer()).expect("an integer")
+}
+
+#[test]
+fn the_integers_read() with Alloc, Panic {
+    for (t, want) in [
+        ("1_2_3_4", 1234i64),
+        ("+99", 99),
+        ("-0", 0),
+        ("0xDead_Beef", 3735928559),
+        ("0x0123456789abcdef", 81985529216486895),
+        ("0o0755", 493),
+        ("0b1_01", 5),
+        ("0x7fffffffffffffff", 9223372036854775807),
+        ("-9223372036854775808", -9223372036854775808),
+        ("9_223_372_036_854_775_807", 9223372036854775807),
+    ] { assert_eq(int(t), want) }
+}
+
+// Where the text stops being UTF-8 is where the error points, before any other fault is looked for.
+#[test]
+fn where_utf_8_ends() with Alloc, Panic {
+    let e = assert_err(parse(b"= 1\na = '\xc3\xa9\xff'"));
+    assert_eq(String::from_fmt(f"{e.message()}").as_bytes(), b"invalid UTF-8");
+    let at = e.span().expect("a place");
+    assert_eq((at.start, at.end), (11, 11))
+}
+
+fn text(t: &[u8]) -> String with Alloc, Panic {
+    match read(t).remove(b"a") {
+        Some(Value::String(s)) => s,
+        _ => Panic.panic("a string"),
+    }
+}
+
+#[test]
+fn the_strings_read() with Alloc, Panic {
+    assert_eq(text(b"a = \"\\u0000\\x7f\\e\"").as_bytes(), b"\x00\x7f\x1b");
+    assert_eq(text(b"a = \"\"\"\"one\"\"\"\"").as_bytes(), b"\"one\"");
+    assert_eq(text(b"a = \"\"\"\"\"two\"\"\"\"\"").as_bytes(), b"\"\"two\"\"");
+    assert_eq(text(b"a = ''''one''''").as_bytes(), b"'one'");
+    assert_eq(text(b"a = \"\"\"\r\nx\r\ny\"\"\"").as_bytes(), b"x\r\ny");
+    assert_eq(text(b"a = \"\"\"x \\ \t\n\n  \t y\"\"\"").as_bytes(), b"x y");
+    assert_eq(text(b"a = \"\"\"\\\n\"\"\"").as_bytes(), b"")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

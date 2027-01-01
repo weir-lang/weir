@@ -1,0 +1,220 @@
+// A map's key in JSON is a string: a number, a `Bool`, a `char` or a variant without payload is
+// written in quotes by every writer (`std::codec::to_json`, `std::json::to_string`, `to_value`) and
+// read out of them by every reader (`from_json`, `from_value`), as serde_json's do. A key that is
+// not the JSON text of its number is refused, not read as another one's.
+use std::buf::{Buf};
+use std::codec::{ByteBuf, Decode, Decoder, DeriveDecode, DeriveEncode, Encode, Entries, JsonKeyError, from_json, to_json, to_json_in};
+use std::json::{from_slice, from_value, to_string, to_value};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_ok};
+
+enum Side: copy {
+    Left,
+    Right,
+}
+
+impl Encode for Side = DeriveEncode;
+
+impl Decode for Side = DeriveDecode;
+
+// `keys` each with a value, through every writer as `text`, and through every reader back.
+fn both<K: Encode + Decode + copy + owned>(keys: &[K], text: Str) with Alloc, Panic {
+    let e: Entries<K, u8> = Entries { entries: Buf::new() };
+    for &k in keys { e.entries.push((k, 7)) };
+    assert_eq(&to_json(&e).expect("text")[..], text.as_bytes());
+    assert_eq(to_string(&e).expect("a key").as_bytes(), text.as_bytes());
+    // A buffer with no room to spare: each byte is counted, then written.
+    let tight: Buf<u8> = Buf::new();
+    to_json_in(&mut tight, &e).expect("text");
+    assert_eq(&tight[..], text.as_bytes());
+    let read = from_json::<Entries<K, u8>>(text.as_bytes()).expect("the keys");
+    assert_eq(&to_json(&read).expect("text")[..], text.as_bytes());
+    // A `Json` sorts its members, and no two keys here sort otherwise.
+    let v = to_value(&e).expect("a key");
+    let read = assert_ok(from_value::<Entries<K, u8>>(&v));
+    assert_eq(&to_json(&read).expect("text")[..], text.as_bytes())
+}
+
+#[test]
+fn a_bool() with Alloc, Panic {
+    both(&[false, true], "{\"false\":7,\"true\":7}")
+}
+
+#[test]
+fn a_float() with Alloc, Panic {
+    both(&[-0.5, 1.5, 1e+300], "{\"-0.5\":7,\"1.5\":7,\"1e+300\":7}");
+    both(&[0.25f32, 2.0f32], "{\"0.25\":7,\"2.0\":7}")
+}
+
+#[test]
+fn the_others() with Alloc, Panic {
+    both(&[-3i8, 5], "{\"-3\":7,\"5\":7}");
+    both(&[u64::MAX], "{\"18446744073709551615\":7}");
+    both(&['"', 'é'], "{\"\\\"\":7,\"é\":7}");
+    both(&[Left, Right], "{\"Left\":7,\"Right\":7}")
+}
+
+// Whether both writers refuse `x`, the buffer of one that appends left as it was.
+fn unwritten<T: Encode>(x: &T) -> Bool with Alloc, Panic {
+    let out: Buf<u8> = Buf::from_slice(b"as it was");
+    assert_eq(to_json_in(&mut out, x), Err(JsonKeyError {}));
+    assert_eq(&out[..], b"as it was");
+    to_json(x).is_err() && to_string(x).is_err()
+}
+
+enum Named {
+    Payload(u8),
+}
+
+impl Encode for Named = DeriveEncode;
+
+fn one<K: owned + drops {Alloc}>(key: K) -> Entries<K, u8> with Alloc {
+    let e: Entries<K, u8> = Entries { entries: Buf::new() };
+    e.entries.push((key, 1));
+    e
+}
+
+#[test]
+fn a_key_json_cannot_say() with Alloc, Panic {
+    assert(unwritten(&one(())), "a unit");
+    let none: Option<u8> = None;
+    assert(unwritten(&one(none)), "None");
+    assert(unwritten(&one((1u8, 2u8))), "a tuple");
+    assert(unwritten(&one(Buf::from_slice(&[1u8]))), "a sequence");
+    assert(unwritten(&one(ByteBuf { bytes: Buf::from_slice(b"a") })), "bytes");
+    assert(unwritten(&one(one(1u8))), "a map");
+    assert(unwritten(&one(Payload(1))), "a payload");
+    assert(unwritten(&one(0.0 / 0.0)) && unwritten(&one(1.0f32 / 0.0f32)), "no finite number");
+    // Anywhere in the value; and `Some` is what it holds.
+    assert(unwritten(&(1u8, Some(one((1u8, 2u8))))), "deep in it");
+    assert_eq(to_json(&one(Some(1u8))).expect("text"), Buf::from_slice(b"{\"1\":1}"))
+}
+
+fn refused<K: Decode + copy + owned>(key: Str) with Alloc, Panic {
+    let t = String::from_fmt(f"{{\"{key}\":1}}");
+    assert(from_json::<Entries<K, u8>>(t.as_bytes()).is_err(), "from_json took the key");
+    let v = from_slice(t.as_bytes()).expect("an object");
+    assert(from_value::<Entries<K, u8>>(&v).is_err(), "from_value took the key")
+}
+
+#[test]
+fn a_text_that_is_no_number() with Alloc, Panic {
+    for k in ["+5", "05", "", "-", "5 ", " 5", "5x", "0x5", "1_0", "256", "-1", "1.0", "NaN"] {
+        refused::<u8>(k)
+    };
+    for k in ["+5", "01.5", "1.", ".5", "inf", "NaN", "1e", "", "1.5 ", "1e400"] {
+        refused::<f64>(k)
+    };
+    for k in ["True", "1", "", "truex", "tru", "tru\\u0066"] { refused::<Bool>(k) };
+    // Written with an escape.
+    for k in ["\\u002b5", "1\\\"", "\\u0032\\u0035\\u0036", "1\\n"] { refused::<u8>(k) };
+    for k in ["1\\u002e", "1\\\"", "\\u002e5", "1.5\\n"] { refused::<f64>(k) };
+    // Past an `f32`'s range, though not an `f64`'s.
+    for k in ["1e39", "1\\u006539", "-3.5e38"] { refused::<f32>(k) }
+}
+
+// `text` read as a `K` key by both readers, which answer `want`.
+fn read_as<K: Decode + Encode + copy + owned>(key: Str, want: K) with Alloc, Panic {
+    let t = String::from_fmt(f"{{\"{key}\":1}}");
+    let want = to_json(&one(want)).expect("text");
+    let e = from_json::<Entries<K, u8>>(t.as_bytes()).expect("the key");
+    assert_eq(&to_json(&e).expect("text")[..], &want[..]);
+    let v = from_slice(t.as_bytes()).expect("an object");
+    let e = assert_ok(from_value::<Entries<K, u8>>(&v));
+    assert_eq(&to_json(&e).expect("text")[..], &want[..])
+}
+
+// An escape is a way to write a character, so the key is the one without it.
+#[test]
+fn a_key_with_an_escape() with Alloc, Panic {
+    read_as("\\u0031", 1u8);
+    read_as("\\u002d128", -128i8);
+    read_as("1844674407370955161\\u0035", u64::MAX);
+    read_as("-922337203685477580\\u0038", i64::MIN);
+    read_as("tru\\u0065", true);
+    read_as("f\\u0061lse", false);
+    read_as("1\\u002e5", 1.5);
+    read_as("\\u002d1\\u002e5", -1.5f32);
+    read_as(
+        "0.12500000000000000000000000000000000000000000000000000000000000000000000000\\u0030",
+        0.125,
+    );
+    read_as("L\\u0065ft", Left);
+    read_as("\\u00e9", 'é')
+}
+
+#[test]
+fn a_key_of_minus_zero() with Alloc, Panic {
+    read_as("-0", 0u8);
+    read_as("-0", 0i8);
+    read_as("\\u002d0", 0i64);
+    read_as("-0", -0.0);
+    refused::<u8>("-0.0")
+}
+
+struct Point: copy {
+    x: u8,
+}
+
+impl Encode for Point = DeriveEncode;
+
+impl Decode for Point = DeriveDecode;
+
+impl Decode for Named = DeriveDecode;
+
+// Reads any key by skipping it.
+struct Passed: copy {}
+
+impl Decode for Passed {
+    fn decode() -> Passed with Decoder, Alloc {
+        Decoder.skip();
+        Passed {}
+    }
+}
+
+fn no_key<K: Decode + owned + drops {Alloc}>(text: Str) with Alloc, Panic {
+    match from_json::<Entries<K, u8>>(text.as_bytes()) {
+        Ok(_) => Panic.panic("from_json took the key"),
+        Err(e) => assert_eq((e.what, e.at), ("a key", 1)),
+    }
+}
+
+// What is no string is no key, though the type asked for would read it as a value.
+#[test]
+fn a_key_that_is_no_string() with Alloc, Panic {
+    no_key::<Unit>("{null:3}");
+    no_key::<Option<u8>>("{null:3}");
+    no_key::<(u8, u8)>("{[\"1\",\"2\"]:3}");
+    no_key::<Buf<u8>>("{[1,2]:3}");
+    no_key::<ByteBuf>("{[1,2]:3}");
+    no_key::<Point>("{{\"x\":\"1\"}:3}");
+    no_key::<Named>("{{\"Payload\":\"1\"}:2}");
+    no_key::<Entries<u8, u8>>("{{\"1\":2}:3}");
+    no_key::<Passed>("{1:3}");
+    no_key::<u8>("{1:3}");
+    no_key::<String>("{:3}")
+}
+
+// Out of quotes a key is no key, whatever its type.
+#[test]
+fn a_key_out_of_quotes() with Alloc, Panic {
+    assert(from_json::<Entries<Bool, u8>>(b"{true:1}").is_err(), "a bare Bool");
+    assert(from_json::<Entries<f64, u8>>(b"{1.5:1}").is_err(), "a bare float");
+    assert(from_json::<Entries<f64, u8>>(b"{\"1.5:1}").is_err(), "an open quote")
+}
+
+// The value after such a key is no key: read out of quotes, and refused in them.
+#[test]
+fn the_value_is_no_key() with Alloc, Panic {
+    let e = from_json::<Entries<Bool, Bool>>(b"{\"true\":false}").expect("one entry");
+    assert(e.entries[0].0 && !e.entries[0].1, "the entry");
+    assert(from_json::<Entries<Bool, Bool>>(b"{\"true\":\"false\"}").is_err(), "a value in quotes");
+    let e = from_json::<Entries<f64, f64>>(b"{\"1\":2}").expect("one entry");
+    assert(e.entries[0].0 == 1.0 && e.entries[0].1 == 2.0, "the entry");
+    assert(from_json::<Entries<f64, f64>>(b"{\"1\":\"2\"}").is_err(), "a value in quotes")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

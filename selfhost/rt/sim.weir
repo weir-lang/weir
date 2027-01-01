@@ -3,8 +3,8 @@
 use std::id::{Id};
 use std::raw::{ptr_addr, ptr_align_offset, slice_ptr};
 use std::result::{catch};
-use rt::simdev::{Addr, Handle, Sim};
-use rt::simfs::{EBADF, ENOENT, ENOSYS, Refused};
+use rt::simdev::{Addr, Fate, Handle, Sim, resolved};
+use rt::simfs::{EACCES, EBADF, Refused};
 use rt::sys::{At, Runtime, bytes, bytes_mut, halt};
 
 // rt.c's `WeirPending`. `fd` is where the descriptor is that the operation's first operand names.
@@ -53,16 +53,26 @@ const READLINKAT: i64 = 24;
 const SYMLINKAT: i64 = 25;
 const SHUTDOWN: i64 = 26;
 const SOCKNAME: i64 = 27;
+
+const BIND: i64 = 32;
+
+const SEND_TO: i64 = 33;
+
+const RECV_FROM: i64 = 34;
+
+const SET_OPTION: i64 = 35;
+
+const GET_OPTION: i64 = 36;
 const LINKAT: i64 = 29;
 const SET_SIZE: i64 = 30;
 const LOCK: i64 = 31;
-const BIND: i64 = 32;
 const RESOLVE: i64 = 37;
 const SPAWN: i64 = 38;
 const CHILD_PIPE: i64 = 39;
 const KILL: i64 = 40;
 const SEARCH_PATH: i64 = 41;
 const FIND_PROGRAM: i64 = 42;
+const SIGNALS: i64 = 43;
 
 // The flag of an open that maps.
 const MAP: i64 = 64;
@@ -160,11 +170,20 @@ fn run(s: &mut Sim, p: &Pending) -> i64 with Alloc, Panic, Throw<Refused> {
         CONNECT => number(s.connect(Addr::of_record(p.view()))),
         POLL => s.poll(p.handle(), p.x),
         SHUTDOWN => done(s.shutdown(p.handle(), p.x)),
+        BIND => number(s.bind(Addr::of_record(p.view()), p.x)),
+        SEND_TO => {
+            // `slot_short_at` leaves its draw here, from 1 on.
+            let fate = if p.y == 0 { Last } else { Fate::drawn(p.y -% 1) };
+            count(s.send_to(p.handle(), p.view(), Addr::of_record(p.view2()), fate))
+        },
+        RECV_FROM => count(s.recv_from(p.handle(), p.room(), p.room2())),
+        SET_OPTION => done(s.set_option(p.handle(), p.x, p.y)),
+        GET_OPTION => s.option_of(p.handle(), p.x),
         SOCKNAME => count(s.sockname(p.handle(), p.x, p.room())),
         CLOSE => done(s.close(handle(p.x))),
         CWD => number(s.cwd()),
         // A simulated run is handed no directory but the root.
-        PREOPEN => throw(ENOENT),
+        PREOPEN => throw(EACCES),
         OPENAT => {
             let fd = number(s.open(p.handle(), p.view(), p.x, p.y));
             if p.x & MAP != 0 { fd | MAPPED } else { fd }
@@ -193,7 +212,8 @@ fn run(s: &mut Sim, p: &Pending) -> i64 with Alloc, Panic, Throw<Refused> {
         KILL => done(s.kill(p.handle(), p.x)),
         SEARCH_PATH => number(s.search_path()),
         FIND_PROGRAM => number(s.find_program(p.handle(), p.view())),
-        n if BIND <= n <= RESOLVE => throw(ENOSYS),
+        SIGNALS => number(s.signals(p.x)),
+        RESOLVE => count(resolved(p.view(), p.room2())),
         _ => throw(Refused::Ill("unknown device op")),
     }
 }
@@ -226,6 +246,7 @@ export "C" fn weir_rt_sim_enabled(p: &Pending) -> Bool with Alloc, Panic {
         ACCEPT => sim().accepts(p.handle()),
         RECV => sim().receives(p.handle(), p.x),
         POLL => sim().polls(p.handle(), p.x),
+        RECV_FROM => sim().receives_from(p.handle(), p.len2),
         _ => true,
     }
 }
@@ -264,6 +285,15 @@ export "C" fn weir_rt_sim_full(p: &Pending) -> i64 with Alloc, Panic {
     n.map(|n| count(n)) ?? -1
 }
 
+// Whether `p` is a receive of a datagram or a poll for one that only those held back answer.
+export "C" fn weir_rt_sim_only_held(p: &Pending) -> Bool with Alloc, Panic {
+    match p.op {
+        RECV_FROM => 24 <= p.len2 && sim().is_held(p.handle()),
+        POLL => p.x == 1 && sim().is_held(p.handle()),
+        _ => false,
+    }
+}
+
 export "C" fn weir_rt_sim_close(fd: i64) with Alloc, Panic {
     let s = sim();
     if let Err(e) = catch(|| s.close(handle(fd))) {
@@ -278,6 +308,10 @@ export "C" fn weir_rt_sim_peer_label(p: &Pending) -> i64 with Alloc, Panic {
         CONNECT => match catch(|| Addr::of_record(p.view())) {
             Ok(to) if to.port != 0 => sim().serving_label(to),
             _ => -1,
+        },
+        SEND_TO => match catch(|| Addr::of_record(p.view2())) {
+            Ok(to) => sim().bound_label(to),
+            Err(_) => -1,
         },
         _ => -1,
     }

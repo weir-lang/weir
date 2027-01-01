@@ -1,0 +1,81 @@
+//! Git's locks. Whoever writes the file `x` of `.git` makes `x.lock` first, which fails while another
+//! has it, puts the new text there and renames it to `x`: a reader finds the old text or the new one.
+//!
+//! A program that is stopped leaves its lock, and each git then refuses to write `x` until a user
+//! removes it.
+use error::{Error, Files, at};
+use std::buf::{Buf};
+use std::fs::{Create, Dir, Permissions, Writer};
+use std::memfs::{MemFs, root};
+use std::path::{Path};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_eq, assert_ok};
+
+fn lock_of(name: &[u8]) -> Buf<u8> with Alloc {
+    let lock = Buf::from_slice(name);
+    lock.extend_from_slice(b".lock");
+    lock
+}
+
+/// Takes the lock of the file `name` of `git`: `replace` or `release` ends it.
+pub fn take(git: &Dir, name: &[u8]) -> Result<Unit, Error> with Files {
+    let lock = lock_of(name);
+    if let Some(dir) = Path::new(name).parent() {
+        at(dir.as_bytes(), git.create_dir_all(dir.as_bytes()))?
+    };
+    match git.create_new(&lock) {
+        Ok(w) => at(&lock, w.close()),
+        Err(AlreadyExists) => Err(
+            Refused(
+                String::from_fmt(
+                    f"{lock} is there: another git is at work in this repository, or one was stopped",
+                ),
+            ),
+        ),
+        Err(why) => Err(File(lock, why)),
+    }
+}
+
+/// Makes `text` what the file `name` holds, whose lock was taken, and ends the lock. Where that fails
+/// the file is as it was, and the lock has ended too.
+pub fn replace(git: &Dir, name: &[u8], text: &[u8]) -> Result<Unit, Error> with Files {
+    let lock = lock_of(name);
+    let done = git.write_all(&lock, text).and_then(|_| git.rename(&lock, name));
+    if done.is_err() { release(git, name) };
+    at(name, done)
+}
+
+/// Ends the lock of the file `name`, which stays as it is.
+pub fn release(git: &Dir, name: &[u8]) with Files {
+    let _ = git.remove(&lock_of(name));
+}
+
+/// Makes a file of its own in `dir` to write what is renamed once it is whole, and answers its name:
+/// `stem` and a number. One that a stopped run left stays: `git gc` removes those whose stem is
+/// `tmp_pack_` or `tmp_obj_`. What it holds is for reading alone, as all that git names by its bytes.
+pub fn temporary(dir: &Dir, stem: Str) -> Result<(Buf<u8>, Writer), Error> with Files {
+    let how = Create { permissions: Permissions::from_mode(0o444), existing: Refuse };
+    for n in 0..1000 {
+        let name: Buf<u8> = Buf::new();
+        append_fmt(&mut name, f"{stem}weir{n}");
+        match dir.create_with(&name, how) {
+            Ok(w) => return Ok((name, w)),
+            Err(AlreadyExists) => (),
+            Err(why) => return Err(File(name, why)),
+        }
+    };
+    Err(File(Buf::from_slice(stem.as_bytes()), AlreadyExists))
+}
+
+#[test]
+fn a_file_is_one_writers_at_a_time() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let git = root().expect("a root");
+    assert_ok(take(&git, b"refs/x"));
+    assert(take(&git, b"refs/x") is Err(Refused(_)), "another has it");
+    assert_ok(replace(&git, b"refs/x", b"one"));
+    assert_eq(&git.read_all(b"refs/x").expect("written")[..], b"one");
+    assert_ok(take(&git, b"refs/x"));
+    release(&git, b"refs/x");
+    assert_eq(git.try_exists(b"refs/x.lock"), Ok(false))
+}

@@ -1,0 +1,281 @@
+// A search of files by several threads, whose output is in the order of a walk by one.
+//
+// A task walks the directory and sends runs of paths to `threads` tasks that search them. What they
+// find comes back by a second channel, to be put in order.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs};
+use std::io::{Write};
+use std::regex::{Cache};
+use std::string::{append_fmt, eprintln};
+use std::sync::{Channel};
+use std::task::{Scope, Tasks};
+use lines::{Matcher, Style, show};
+use ordered::{Ordered};
+use tree::{Filter, Tree};
+
+// What the threads of a search share.
+pub struct Search {
+    pub matcher: Matcher,
+    pub style: Style,
+    pub filter: Filter,
+    // Whether a file that holds a NUL is searched as any other.
+    pub text: Bool,
+    pub threads: usize,
+    pub failed: Atomic<Bool>,
+}
+
+// Neighbours in the walk, searched by one thread: the `at`th run.
+struct Run {
+    at: usize,
+    // Each path and a NUL, which no path holds.
+    paths: Buf<u8>,
+}
+
+struct Found {
+    at: usize,
+    text: Buf<u8>,
+}
+
+// What one thread needs for itself.
+struct Room {
+    cache: Cache,
+    // The name to show of the file searched.
+    name: Buf<u8>,
+    text: Buf<u8>,
+    // The directory of the file searched last, and its path: a file is opened by its name alone, since a
+    // long path costs the system more.
+    near: Option<Dir>,
+    near_path: Buf<u8>,
+}
+
+// The files of a run: few, so that threads end together, and enough to be worth a message.
+const RUN: usize = 32;
+
+// The most runs that wait to be searched, or to be put in order.
+const WAITING: usize = 64;
+
+// How much of a file is looked at for a NUL before it is searched.
+const HEAD: usize = 1 << 16;
+
+// A file of more bytes is mapped, not read.
+const LARGE: usize = 1 << 20;
+
+impl Search {
+    // Searches the file or the directory `path` beneath `dir`, and names what it finds by `prefix` and
+    // its path; a file that is `alone` is shown without its name.
+    pub fn under(&self, out: &mut Ordered, dir: &Dir, prefix: &[u8], path: &[u8], alone: Bool) with
+        Alloc {alloc: tail} portable,
+        Fs,
+        Lock portable,
+        Panic portable,
+        Stderr portable,
+        Sys portable,
+        Tasks portable migrates cross inside(Alloc),
+        Write portable,
+    {
+        if !path.is_empty() {
+            match dir.metadata(path) {
+                Ok(m) if m.is_dir() => (),
+                Ok(_) => return self.one(out, dir, prefix, path, alone),
+                Err(e) => return self.problem(prefix, path, e),
+            }
+        };
+        let runs: Channel<Run> = Channel::new(WAITING);
+        let texts: Channel<Found> = Channel::new(WAITING);
+        let left = atomic(self.threads);
+        let first = out.taken();
+        with Scope(open());
+        fork(|| {
+            with Blocking;
+            self.walk(dir, prefix, path, first, &runs)
+        });
+        for _ in 0..self.threads {
+            fork(|| {
+                with Blocking;
+                self.work(dir, prefix, &runs, &texts);
+                if left.fetch_sub(1, AcqRel) == 1 { texts.close() }
+            })
+        };
+        while let Some(Found { at, text }) = texts.recv() {
+            // Nobody reads the output any more: the walk ends at its next run.
+            if out.put(at, text).is_err() { runs.close() }
+        }
+    }
+
+    // A file the user named: one that holds a NUL is said to match, where a walk passes it over.
+    fn one(&self, out: &mut Ordered, dir: &Dir, prefix: &[u8], path: &[u8], alone: Bool) with
+        Alloc portable,
+        Fs,
+        Panic portable,
+        Stderr portable,
+        Write portable,
+    {
+        let room = self.room();
+        if !alone { room.name_it(prefix, path) };
+        let text: Buf<u8> = Buf::new();
+        if let Err(e) = self.search(&mut room, dir, path, true, &mut text) {
+            self.problem(prefix, path, e)
+        };
+        let _ = out.put(out.taken(), text);
+    }
+
+    // Sends the files beneath `path` to be searched.
+    fn walk(&self, dir: &Dir, prefix: &[u8], path: &[u8], first: usize, runs: &Channel<Run>) with
+        Alloc portable,
+        Fs,
+        Lock portable,
+        Panic portable,
+        Stderr portable,
+        Tasks,
+    {
+        let tree = Tree::new(&self.filter);
+        if let Err(e) = tree.enter(dir, path) { self.problem(prefix, tree.path(), e) };
+        let at = first;
+        loop {
+            let paths: Buf<u8> = Buf::new();
+            let n = 0;
+            while n < RUN {
+                match tree.next() {
+                    Ok(Some(path)) => {
+                        paths.extend_from_slice(path);
+                        paths.push(0);
+                        n += 1
+                    },
+                    Ok(None) => break,
+                    Err(e) => self.problem(prefix, tree.path(), e),
+                }
+            };
+            if n == 0 { break };
+            let run = Run { at, paths };
+            if runs.send(run).is_err() { break };
+            at += 1
+        };
+        runs.close()
+    }
+
+    // Searches runs until there are no more.
+    fn work(&self, dir: &Dir, prefix: &[u8], runs: &Channel<Run>, texts: &Channel<Found>) with
+        Alloc portable,
+        Fs,
+        Lock portable,
+        Panic portable,
+        Stderr portable,
+        Tasks,
+    {
+        let room = self.room();
+        let between = self.style.between();
+        while let Some(run) = runs.recv() {
+            let text: Buf<u8> = Buf::new();
+            for path in run.paths.split_inclusive(0) {
+                let path = path.strip_suffix(b"\0") ?? path;
+                room.name_it(prefix, path);
+                let end = text.len();
+                if 0 < end { text.extend_from_str(between) };
+                let start = text.len();
+                if let Err(e) = self.search(&mut room, dir, path, false, &mut text) {
+                    self.problem(prefix, path, e)
+                };
+                if text.len() == start { text.truncate(end) }
+            };
+            if texts.send(Found { at: run.at, text }).is_err() { return }
+        }
+    }
+
+    fn room(&self) -> Room with Alloc {
+        Room {
+            cache: self.matcher.cache(),
+            name: Buf::new(),
+            text: Buf::new(),
+            near_path: Buf::new(),
+            near: None,
+        }
+    }
+
+    // Appends to `out` what is to be shown of one file. `asked`: the user named it.
+    fn search(
+        &self,
+        room: &mut Room,
+        dir: &Dir,
+        path: &[u8],
+        asked: Bool,
+        out: &mut Buf<u8>,
+    ) -> Result<Unit, ErrorKind> with Alloc portable, Fs, Panic portable {
+        let Some((parent, file)) = path.rsplit_once(b'/') else {
+            return self.search_in(room, dir, path, asked, out)
+        };
+        if room.near.is_none() || room.near_path.as_bytes() != parent {
+            room.near = Some(dir.open_dir(parent)?);
+            room.near_path.clear();
+            room.near_path.extend_from_slice(parent)
+        };
+        match room.near.take() {
+            Some(near) => {
+                let r = self.search_in(room, &near, file, asked, out);
+                room.near = Some(near);
+                r
+            },
+            None => Ok(()),
+        }
+    }
+
+    fn search_in(
+        &self,
+        room: &mut Room,
+        dir: &Dir,
+        file: &[u8],
+        asked: Bool,
+        out: &mut Buf<u8>,
+    ) -> Result<Unit, ErrorKind> with Alloc portable, Fs, Panic portable {
+        let f = dir.open(file)?;
+        room.text.clear();
+        match f.read_to_end_within(&mut room.text, LARGE) {
+            Ok(_) => self.show(&mut room.cache, &room.name, &room.text, asked, out),
+            // Its size says so, and nothing was read.
+            Err(TooLong) => match dir.map(file) {
+                Ok(m) => self.show(&mut room.cache, &room.name, m.bytes(), asked, out),
+                Err(_) => {
+                    room.text.clear();
+                    f.read_to_end(&mut room.text)?;
+                    self.show(&mut room.cache, &room.name, &room.text, asked, out)
+                },
+            },
+            Err(e) => return Err(e),
+        };
+        Ok(())
+    }
+
+    fn show(&self, cache: &mut Cache, name: &[u8], text: &[u8], asked: Bool, out: &mut Buf<u8>) with
+        Alloc,
+        Panic,
+    {
+        let head = text.get_range(0, HEAD) ?? text;
+        if !self.text && !asked && head.find_byte(0).is_some() { return };
+        let start = out.len();
+        if !show(&self.matcher, cache, self.style, name, text, out) || self.text { return };
+        // Only a file with a match is worth a look at all of it.
+        let Some(nul) = text.find_byte(0) else { return };
+        out.truncate(start);
+        if asked {
+            if !name.is_empty() {
+                out.extend_from_slice(name);
+                out.extend_from_str(": ")
+            };
+            append_fmt(out, f"binary file matches (found a NUL at byte {nul})\n")
+        }
+    }
+
+    // Tells the user what could not be read.
+    pub fn problem(&self, prefix: &[u8], path: &[u8], e: ErrorKind) with Stderr {
+        self.failed.store(true, Relaxed);
+        eprintln(f"find: {prefix}{path}: {e}")
+    }
+}
+
+impl Room {
+    fn name_it(&mut self, prefix: &[u8], path: &[u8]) with Alloc {
+        self.name.clear();
+        self.name.extend_from_slice(prefix);
+        self.name.extend_from_slice(path)
+    }
+}

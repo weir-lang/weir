@@ -1,0 +1,483 @@
+//! What differs between a commit, the index and the files of the work tree, and the moves between
+//! them: `add`, `checkout` and the tree a commit holds.
+use config::{Config};
+use error::{Error, Files, Objects, at, if_there};
+use ignore::{Ignore};
+use index::{Index, IndexEntry, Stat, mode_of};
+use object::{Blob, Id, MODE_COMMIT, MODE_FILE, MODE_LINK, MODE_RUNS, MODE_TREE, Tree, TreeEntry, canonical, entries, hash, put_entry};
+use std::buf::{Buf};
+use std::cmp::{Order};
+use std::fs::{Dir};
+use std::path::{Path};
+use std::string::{String};
+use store::{Store};
+
+/// A repository and its work tree.
+pub struct Repo {
+    pub git: Dir,
+    pub work: Dir,
+    pub store: Store,
+    pub config: Config,
+    /// Whether the file system says which files may run (`core.fileMode`).
+    pub runs: Bool,
+}
+
+impl Repo {
+    /// The repository of the work tree `work`, which holds it as `.git`.
+    pub fn open(work: Dir) -> Result<Repo, Error> with Files {
+        let git = match work.open_dir(b".git") {
+            Ok(git) => git,
+            Err(NotFound) => return Err(
+                Refused(
+                    String::from_str(
+                        "no .git here: run at the top of a work tree, or name it with -C",
+                    ),
+                ),
+            ),
+            Err(NotADirectory) => return Err(
+                Refused(
+                    String::from_str(
+                        ".git is a file: a work tree beside its repository is not supported",
+                    ),
+                ),
+            ),
+            Err(why) => return Err(File(Buf::from_slice(b".git"), why)),
+        };
+        let config = Config::read(&git)?;
+        refuse_unknown(&git, &config)?;
+        let store = Store::open(&git)?;
+        let runs = !config.get(b"core.filemode").is_some_and(
+            |v| v.eq_ignore_ascii_case(b"false") || v is b"0" | b"no" | b"off",
+        );
+        // A checkout can be made again: its files are not waited for until they are on the disk.
+        Ok(Repo { git, work: work.unsynced(), store, config, runs })
+    }
+
+    /// The bytes git keeps of the file `path` of the work tree: a link's are where it points.
+    pub fn content(&self, path: &[u8], mode: u32) -> Result<Buf<u8>, Error> with Files {
+        at(
+            path,
+            if mode == MODE_LINK { self.work.read_link(path) } else { self.work.read_all(path) },
+        )
+    }
+}
+
+// Refuses a repository that is kept in a way this program would misread, or harm by writing to it.
+fn refuse_unknown(git: &Dir, config: &Config) -> Result<Unit, Error> with Files {
+    let version = config.get(b"core.repositoryformatversion") ?? b"0";
+    if !(version is b"0" | b"1") {
+        return Err(Refused(String::from_fmt(f"the repository is of version {version}, not 0 or 1")))
+    };
+    for (name, value) in config.all() {
+        let Some(key) = name.strip_prefix(b"extensions.") else { continue };
+        match (key, &value[..]) {
+            (b"noop" | b"worktreeconfig", _)
+            | (b"objectformat", b"sha1")
+            | (b"refstorage", b"files") => (),
+            _ => return Err(
+                Refused(
+                    String::from_fmt(
+                        f"the repository has {name} = {value}, which this program has not",
+                    ),
+                ),
+            ),
+        }
+    };
+    let elsewhere = b"objects/info/alternates";
+    match if_there(elsewhere, git.read_all(elsewhere))? {
+        Some(text) if !text.trim().is_empty() => Err(
+            Refused(
+                String::from_str(
+                    "the repository keeps objects in another one (objects/info/alternates), which is out of this program's reach",
+                ),
+            ),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// A file of a tree or the index: its mode and the object that holds it.
+pub struct Side: copy {
+    pub mode: u32,
+    pub id: Id,
+}
+
+/// A file that differs between two sides, `None` on the one that has it not.
+pub struct Change {
+    pub path: Buf<u8>,
+    pub before: Option<Side>,
+    pub after: Option<Side>,
+}
+
+impl Change {
+    /// The letter `git status` shows: `A`dded, `D`eleted, `M`odified, or another `T`ype of file.
+    pub fn letter(&self) -> u8 {
+        match (self.before, self.after) {
+            (None, _) => b'A',
+            (_, None) => b'D',
+            (Some(before), Some(after)) => if before.mode >> 12 == after.mode >> 12 {
+                b'M'
+            } else {
+                b'T'
+            },
+        }
+    }
+}
+
+pub fn is_same(a: Option<Side>, b: Option<Side>) -> Bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.mode == b.mode && a.id == b.id,
+        _ => false,
+    }
+}
+
+/// The files that differ between two trees, `None` for an empty one, by their paths' order. A
+/// directory that is the same in both is not read.
+pub fn between_trees(
+    store: &Store,
+    before: Option<Id>,
+    after: Option<Id>,
+) -> Result<Buf<Change>, Error> with Objects {
+    let changes: Buf<Change> = Buf::new();
+    add_tree_changes(store, before, after, &Buf::new(), &mut changes)?;
+    changes.sort_by(|a, b| a.path < b.path);
+    Ok(changes)
+}
+
+fn add_tree_changes(
+    store: &Store,
+    before: Option<Id>,
+    after: Option<Id>,
+    above: &Buf<u8>,
+    changes: &mut Buf<Change>,
+) -> Result<Unit, Error> with Objects {
+    if before == after { return Ok(()) };
+    // The longest path Linux takes; a tree in a tree in a tree would end the stack.
+    if 4096 < above.len() {
+        return Err(Unusable(after ?? before ?? Id::ZERO, "deeper than a file system is"))
+    };
+    let (a, b) = (tree_bytes(store, before)?, tree_bytes(store, after)?);
+    let (left, right) = (entries(&a), entries(&b));
+    let (x, y) = (left.next(), right.next());
+    loop {
+        // The entry whose name comes first, or both where it is one name.
+        let order = match (x, y) {
+            (None, None) => return Ok(()),
+            (Some(_), None) => Less,
+            (None, Some(_)) => Greater,
+            (Some(x), Some(y)) => order_names(x.name, x.mode, y.name, y.mode),
+        };
+        let (was, is) = (if order is Greater { None } else { x }, if order is Less {
+            None
+        } else {
+            y
+        });
+        if was.is_some() { x = left.next() };
+        if is.is_some() { y = right.next() };
+        let name = match (was, is) {
+            (Some(e), _) | (None, Some(e)) => e.name,
+            _ => return Ok(()),
+        };
+        let path = above.clone();
+        path.extend_from_slice(name);
+        let subtree = |e: Option<TreeEntry>| if let Some(e) = e && e.mode == MODE_TREE {
+            Some(e.id)
+        } else {
+            None
+        };
+        let file = |e: Option<TreeEntry>| {
+            if let Some(e) = e && e.mode != MODE_TREE {
+                Some(Side { mode: canonical(e.mode), id: e.id })
+            } else {
+                None
+            }
+        };
+        let (dir_was, dir_is) = (subtree(was), subtree(is));
+        let (before, after) = (file(was), file(is));
+        if dir_was != dir_is {
+            let beneath = path.clone();
+            beneath.push(b'/');
+            add_tree_changes(store, dir_was, dir_is, &beneath, changes)?
+        };
+        if !is_same(before, after) { changes.push(Change { path, before, after }) }
+    }
+}
+
+fn tree_bytes(store: &Store, id: Option<Id>) -> Result<Buf<u8>, Error> with Objects {
+    let id = id ?? return Ok(Buf::new());
+    let data = store.read_as(id, Tree)?;
+    if !entries(&data).is_whole() { return Err(Unusable(id, "damaged")) };
+    Ok(data)
+}
+
+// A tree's order: a directory stands as if its name ended in `/`.
+fn order_names(a: &[u8], a_mode: u32, b: &[u8], b_mode: u32) -> Order {
+    let n = a.common_prefix_len(b);
+    let next = |name: &[u8], mode: u32| -> Int {
+        match name.get(n) {
+            Some(&c) => Int::from(c),
+            None => if mode == MODE_TREE { 47 } else { -1 },
+        }
+    };
+    let (x, y) = (next(a, a_mode), next(b, b_mode));
+    if x < y { Less } else if y < x { Greater } else { a.len().cmp(&b.len()) }
+}
+
+/// The files that differ between the tree of a commit, `None` for none, and the index.
+pub fn tree_to_index(
+    store: &Store,
+    tree: Option<Id>,
+    index: &Index,
+) -> Result<Buf<Change>, Error> with Objects {
+    let changes: Buf<Change> = Buf::new();
+    let all = between_trees(store, None, tree)?;
+    let i: usize = 0;
+    for e in index.entries() {
+        if e.stage != 0 || e.is_intent() { continue };
+        while let Some(f) = all.as_slice().get(i) && f.path < e.path {
+            changes.push(Change { path: f.path.clone(), before: f.after, after: None });
+            i +%= 1
+        };
+        let after = Some(Side { mode: e.mode, id: e.id });
+        let before = match all.as_slice().get(i) {
+            Some(f) if f.path == e.path => {
+                i +%= 1;
+                f.after
+            },
+            _ => None,
+        };
+        if !is_same(before, after) { changes.push(Change { path: e.path.clone(), before, after }) }
+    };
+    while let Some(f) = all.as_slice().get(i) {
+        changes.push(Change { path: f.path.clone(), before: f.after, after: None });
+        i +%= 1
+    };
+    Ok(changes)
+}
+
+/// The files of the index that are not in the work tree as they are in it. A file whose bytes had to
+/// be read to know it is the same is refreshed in the index; `refreshed` counts them.
+pub fn index_to_work(
+    repo: &Repo,
+    index: &mut Index,
+    refreshed: &mut usize,
+) -> Result<Buf<Change>, Error> with Files {
+    let changes: Buf<Change> = Buf::new();
+    let fresh: Buf<(Buf<u8>, Stat)> = Buf::new();
+    for e in index.entries() {
+        // A submodule is a repository of its own.
+        if e.stage != 0 || e.mode == MODE_COMMIT || e.is_out_of_sight() { continue };
+        let before = if e.is_intent() { None } else { Some(Side { mode: e.mode, id: e.id }) };
+        let after = match if_there(&e.path, repo.work.symlink_metadata(&e.path))? {
+            Some(now) => {
+                if index.is_unchanged(e, now) { continue };
+                match e.mode_now(now, repo.runs) {
+                    None => None,
+                    Some(mode) => {
+                        let id = hash(Blob, &repo.content(&e.path, mode)?);
+                        if id == e.id && mode == e.mode && before.is_some() {
+                            fresh.push((e.path.clone(), Stat::of(now)));
+                            continue
+                        };
+                        Some(Side { mode, id })
+                    },
+                }
+            },
+            None => None,
+        };
+        changes.push(Change { path: e.path.clone(), before, after })
+    };
+    for (path, now) in &fresh { index.refresh(path, *now) };
+    *refreshed = fresh.len();
+    Ok(changes)
+}
+
+/// The files of the work tree that are neither in the index nor ignored, by their paths' order. With
+/// `whole` a directory that has none of the index stands for all in it, `out/`.
+pub fn untracked(repo: &Repo, index: &Index, whole: Bool) -> Result<Buf<Buf<u8>>, Error> with
+    Objects,
+{
+    let ignore = Ignore::new();
+    if let Some(text) = if_there(b".git/info/exclude", repo.git.read_all(b"info/exclude"))? {
+        ignore.add(b"", &text)
+    };
+    let found: Buf<Buf<u8>> = Buf::new();
+    let walk = Walk { index, whole };
+    walk.dir(&repo.work, &Buf::new(), &mut ignore, &mut found)?;
+    found.as_mut_slice().sort();
+    Ok(found)
+}
+
+struct Walk: copy {
+    index: &Index,
+    whole: Bool,
+}
+
+impl Walk {
+    // Adds what is in `dir`, whose path is `above`, to `found`.
+    fn dir(
+        self,
+        dir: &Dir,
+        above: &Buf<u8>,
+        ignore: &mut Ignore,
+        found: &mut Buf<Buf<u8>>,
+    ) -> Result<Unit, Error> with Objects {
+        let rules = ignore.len();
+        let names = at(above, dir.read_dir())?;
+        // A link of that name is not followed: it could lead anywhere.
+        if names.iter().any(|e| e.file_name() == b".gitignore" && e.file_type().is_file()) {
+            let path = above.clone();
+            path.extend_from_slice(b".gitignore");
+            ignore.add(above, &at(&path, dir.read_all(b".gitignore"))?)
+        };
+        for e in &names {
+            let kind = e.file_type();
+            if e.file_name() == b".git" || !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
+                continue
+            };
+            let path = above.clone();
+            path.extend_from_slice(e.file_name());
+            if !kind.is_dir() {
+                if self.index.get(&path).is_none() && !ignore.is_ignored(&path, false) {
+                    found.push(path)
+                };
+                continue
+            };
+            let known = self.index.has_dir(&path);
+            if self.index.get(&path).is_some() || ignore.is_ignored(&path, true) { continue };
+            let inner = at(&path, dir.open_dir(e.file_name()))?;
+            path.push(b'/');
+            // A repository in the work tree is never looked into.
+            if at(&path, inner.try_exists(b".git"))? {
+                if !known { found.push(path) };
+                continue
+            };
+            let start = found.len();
+            self.dir(&inner, &path, ignore, found)?;
+            if self.whole && !known && start < found.len() {
+                found.truncate(start);
+                found.push(path)
+            }
+        };
+        ignore.truncate(rules);
+        Ok(())
+    }
+}
+
+/// `path` as the index has it: relative to the top of the work tree, `.` as nothing.
+pub fn tidy(path: &[u8]) -> Result<Buf<u8>, Error> with Alloc {
+    let p = Path::new(path).normalize_lexically() ?? return Err(
+        Refused(String::from_fmt(f"'{path}' is outside the work tree")),
+    );
+    if p.as_path().is_absolute() {
+        return Err(Refused(String::from_fmt(f"'{path}': give paths from the top of the work tree")))
+    };
+    let b = p.into_buf();
+    Ok(Buf::from_slice(b.strip_prefix(b"./") ?? if &b[..] == b"." { &[] } else { &b }))
+}
+
+fn is_beneath(path: &[u8], dir: &[u8]) -> Bool {
+    if dir.is_empty() { return true };
+    match path.strip_prefix(dir) {
+        Some([] | [b'/', ..]) => true,
+        _ => false,
+    }
+}
+
+/// Brings the index to what the work tree has at and beneath each of `paths`.
+pub fn add(repo: &mut Repo, index: &mut Index, paths: &[Buf<u8>]) -> Result<Unit, Error> with
+    Objects,
+{
+    let after = untracked(repo, index, false)?;
+    let known = 0usize;
+    let changed = index_to_work(repo, index, &mut known)?;
+    for given in paths {
+        let path = tidy(given)?;
+        let matched = path.is_empty() || index.get(&path).is_some() || index.has_dir(&path);
+        for c in &changed {
+            if !is_beneath(&c.path, &path) { continue };
+            if c.after.is_some() { stage(repo, index, &c.path)? } else { index.remove(&c.path) }
+        };
+        for f in &after {
+            if !is_beneath(f, &path) { continue };
+            matched = true;
+            if f.ends_with(b"/") {
+                return Err(
+                    Refused(
+                        String::from_fmt(f"{f} is a repository of its own, which add cannot take"),
+                    ),
+                )
+            };
+            stage(repo, index, f)?
+        };
+        if matched { continue };
+        return Err(
+            Refused(
+                if if_there(&path, repo.work.symlink_metadata(&path))?.is_some() {
+                    String::from_fmt(f"'{given}' is ignored by a .gitignore file")
+                } else {
+                    String::from_fmt(f"'{given}' is no file here")
+                },
+            ),
+        )
+    };
+    Ok(())
+}
+
+// Puts the file `path` of the work tree in the index, its bytes in the store.
+fn stage(repo: &mut Repo, index: &mut Index, path: &[u8]) -> Result<Unit, Error> with Files {
+    let now = at(path, repo.work.symlink_metadata(path))?;
+    let mode = match index.get(path) {
+        Some(e) => e.mode_now(now, repo.runs),
+        None => match mode_of(now) {
+            Some(MODE_RUNS) if !repo.runs => Some(MODE_FILE),
+            mode => mode,
+        },
+    } ?? return Err(Refused(String::from_fmt(f"{path} is neither a file nor a link")));
+    let id = repo.store.write(Blob, &repo.content(path, mode)?)?;
+    index.set(IndexEntry::new(Buf::from_slice(path), mode, id, Stat::of(now)));
+    Ok(())
+}
+
+/// Writes the trees of the index's files to the store and answers the top one's name.
+pub fn write_tree(store: &mut Store, index: &Index) -> Result<Id, Error> with Objects {
+    let files = index.entries();
+    if let Some(e) = files.iter().find(|e| e.stage != 0) {
+        return Err(Refused(String::from_fmt(f"{e.path} has a merge that did not end")))
+    };
+    let next: usize = 0;
+    let top = write_dir(store, files, &mut next, 0)?;
+    store.write(Tree, &top)
+}
+
+// The bytes of the tree of the directory whose path is the first `above` bytes of the path of
+// `files[*next]`; moves `next` past its files.
+fn write_dir(
+    store: &mut Store,
+    files: &[IndexEntry],
+    next: &mut usize,
+    above: usize,
+) -> Result<Buf<u8>, Error> with Objects {
+    let tree: Buf<u8> = Buf::new();
+    let dir = match files.get(*next) {
+        Some(e) => e.path.as_slice().get_range(0, above) ?? &[],
+        None => &[],
+    };
+    while let Some(e) = files.get(*next) && let Some(rest) = e.path.strip_prefix(dir) {
+        match rest.split_once(b'/') {
+            Some((name, _)) => {
+                let inner = write_dir(store, files, next, above +% name.len() +% 1)?;
+                // A tree has no empty ones in it: all there is to be added later.
+                if !inner.is_empty() {
+                    put_entry(&mut tree, MODE_TREE, name, store.write(Tree, &inner)?)
+                }
+            },
+            None => {
+                if !e.is_intent() { put_entry(&mut tree, e.mode, rest, e.id) };
+                *next +%= 1
+            },
+        }
+    };
+    Ok(tree)
+}

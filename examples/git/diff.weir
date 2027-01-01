@@ -1,0 +1,752 @@
+//! What differs between two texts, line by line, written as `git diff` writes it.
+//!
+//! The lines kept are a longest common subsequence, found by Myers' O(ND) algorithm from both ends
+//! at once ("An O(ND) Difference Algorithm and Its Variations", 1986, §4b), in linear space. Of the
+//! many shortest ones a reader wants git's: so the ties fall as in git's xdiff, two texts far apart
+//! are cut where it cuts them, and a run of changed lines that could as well be a few lines up or
+//! down is put where its indentation says it belongs.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::map::{HashMap};
+use std::string::{append_fmt};
+use std::test::{assert_eq};
+
+// One of the two texts: for each line the number of its text, equal for equal lines, and whether
+// the other text lacks it. `changed` has an entry before the first line and one after the last,
+// which stay `false`: line `i`'s is `changed[i + 1]`.
+struct Side {
+    ids: Buf<u32>,
+    changed: Buf<Bool>,
+}
+
+impl Side {
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    // Whether the line before line `i` is changed; line `i` itself is `is_changed(i + 1)`.
+    fn is_changed(&self, i: usize) -> Bool with Panic {
+        self.changed[i]
+    }
+
+    fn mark(&mut self, line: usize) with Panic {
+        self.changed[line + 1] = true
+    }
+}
+
+/// The lines of `text`, each with the `\n` that ends it: a last line without one differs from the
+/// same line with it.
+fn lines(text: &[u8]) -> Buf<&[u8]> with Alloc {
+    text.split_inclusive(b'\n').collect()
+}
+
+// Numbers the lines of both texts and marks those that differ.
+fn compare(a: &Buf<&[u8]>, b: &Buf<&[u8]>) -> (Side, Side) with Alloc, Panic {
+    let numbers: HashMap<&[u8], u32> = HashMap::with_capacity(a.len());
+    // How often each number is a line of each text.
+    let counts: Buf<(usize, usize)> = Buf::new();
+    let (old, now) = (Side { ids: Buf::new(), changed: Buf::new() }, Side {
+        ids: Buf::new(),
+        changed: Buf::new(),
+    });
+    for &line in a {
+        let next = counts.len().wrap::<u32>();
+        let id = *numbers.get_or_insert(line, next);
+        if id == next { counts.push((0, 0)) };
+        counts[id].0 += 1;
+        old.ids.push(id)
+    };
+    for &line in b {
+        let next = counts.len().wrap::<u32>();
+        let id = *numbers.get_or_insert(line, next);
+        if id == next { counts.push((0, 0)) };
+        counts[id].1 += 1;
+        now.ids.push(id)
+    };
+    old.changed.resize(a.len() + 2, false);
+    now.changed.resize(b.len() + 2, false);
+
+    // The lines alike at both ends are in every shortest answer.
+    let (n, m) = (a.len(), b.len());
+    let start = old.ids.as_slice().common_prefix_len(&now.ids);
+    let tail = 0usize;
+    while tail < min(n, m) - start && old.ids[n - 1 - tail] == now.ids[m - 1 - tail] { tail += 1 };
+
+    let x = worth(&old.ids, start, n - tail, |id| counts[id].1);
+    let y = worth(&now.ids, start, m - tail, |id| counts[id].0);
+    let diagonals = x.ids.len() + y.ids.len() + 3;
+    let s = Search {
+        most: max(root(diagonals), 256),
+        forward: Buf::new(),
+        backward: Buf::new(),
+        middle: y.ids.len() + 1,
+    };
+    s.forward.resize(diagonals + 1, 0);
+    s.backward.resize(diagonals + 1, 0);
+    let area = Area { x0: 0, x1: x.ids.len().wrap::<Int>(), y0: 0, y1: y.ids.len().wrap::<Int>() };
+    for (&keep, i) in x.keep.iter().zip((start..n - tail).iter()) { if !keep { old.mark(i) } };
+    for (&keep, i) in y.keep.iter().zip((start..m - tail).iter()) { if !keep { now.mark(i) } };
+    s.solve(&x, &y, area, false, &mut old, &mut now);
+    settle(&mut old, &now, a);
+    settle(&mut now, &old, b);
+    (old, now)
+}
+
+// The lines of one text a search is worth: those in the other text too.
+struct Worth {
+    ids: Buf<u32>,
+    // Where each of `ids` is in the text.
+    places: Buf<usize>,
+    // For each line from `start` to `end` whether it is among them.
+    keep: Buf<Bool>,
+}
+
+// A power of two near the square root of `n`, as git takes it.
+fn root(n: usize) -> usize {
+    let (n, i): (usize, usize) = (n, 1);
+    while 0 < n {
+        i *%= 2;
+        n /= 4
+    };
+    i
+}
+
+// The lines `start..end` of `ids` that the other text has, `there` telling how often. One it has very
+// often says little: it is left out as well where all around it are lines the other text has not.
+fn worth(ids: &Buf<u32>, start: usize, end: usize, there: fn(u32) -> usize with Panic) -> Worth with
+    Alloc,
+    Panic,
+{
+    let often = min(root(ids.len()), 1024);
+    // 0: not in the other text; 1: in it; 2: often in it.
+    let kinds: Buf<u8> = Buf::new();
+    for &id in &ids[start..end] {
+        let n = there(id);
+        kinds.push(if n == 0 { 0 } else if often <= n { 2 } else { 1 })
+    };
+    let w = Worth { ids: Buf::new(), places: Buf::new(), keep: Buf::new() };
+    for i in 0..kinds.len() {
+        let keep = kinds[i] == 1 || kinds[i] == 2 && !is_lost(&kinds, i);
+        w.keep.push(keep);
+        if keep {
+            w.ids.push(ids[start + i]);
+            w.places.push(start + i)
+        }
+    };
+    w
+}
+
+// Whether the line `i`, one the other text has often, stands among enough lines that it has not.
+fn is_lost(kinds: &Buf<u8>, i: usize) -> Bool with Panic {
+    const WINDOW: usize = 100;
+    let (missing, often) = (0usize, 2usize);
+    let before = missing;
+    let r = 1usize;
+    while r <= min(i, WINDOW) && kinds[i - r] != 1 {
+        if kinds[i - r] == 0 { missing += 1 } else { often += 1 };
+        r += 1
+    };
+    if missing == before { return false };
+    before = missing;
+    r = 1;
+    while r <= min(kinds.len() - 1 - i, WINDOW) && kinds[i + r] != 1 {
+        if kinds[i + r] == 0 { missing += 1 } else { often += 1 };
+        r += 1
+    };
+    missing != before && often * 4 < often + missing
+}
+
+// The part of the edit graph between two of its points.
+struct Area: copy {
+    x0: Int,
+    x1: Int,
+    y0: Int,
+    y1: Int,
+}
+
+// Where an area is cut in two, and for each part whether its answer must be the shortest.
+struct Cut: copy {
+    x: Int,
+    y: Int,
+    first: Bool,
+    second: Bool,
+}
+
+struct Search {
+    // The steps after which a search settles for a good cut.
+    most: usize,
+    // For each diagonal the farthest point reached from the start, and from the end; diagonal `d`'s
+    // is at `d + middle`.
+    forward: Buf<Int>,
+    backward: Buf<Int>,
+    middle: usize,
+}
+
+const FAR: Int = Int::MAX;
+// Lines alike in a row that make a point promising.
+const SNAKE: Int = 20;
+
+impl Search {
+    fn at(&self, d: Int) -> usize with Panic {
+        (d + self.middle.wrap::<Int>()).wrap::<usize>()
+    }
+
+    // Marks what differs between the parts of the two texts that `area` spans.
+    fn solve(
+        &mut self,
+        x: &Worth,
+        y: &Worth,
+        area: Area,
+        shortest: Bool,
+        old: &mut Side,
+        now: &mut Side,
+    ) with Panic {
+        let Area { x0, x1, y0, y1 } = area;
+        let (xs, ys) = (&x.ids, &y.ids);
+        while x0 < x1 && y0 < y1 && at(xs, x0) == at(ys, y0) {
+            x0 += 1;
+            y0 += 1
+        };
+        while x0 < x1 && y0 < y1 && at(xs, x1 - 1) == at(ys, y1 - 1) {
+            x1 -= 1;
+            y1 -= 1
+        };
+        if x0 == x1 {
+            for i in y0..y1 { now.mark(y.places[i.wrap::<usize>()]) };
+            return
+        };
+        if y0 == y1 {
+            for i in x0..x1 { old.mark(x.places[i.wrap::<usize>()]) };
+            return
+        };
+        let cut = self.cut(xs, ys, Area { x0, x1, y0, y1 }, shortest);
+        self.solve(x, y, Area { x0, x1: cut.x, y0, y1: cut.y }, cut.first, old, now);
+        self.solve(x, y, Area { x0: cut.x, x1, y0: cut.y, y1 }, cut.second, old, now)
+    }
+
+    // A point on a shortest path through the area, where the paths from its two ends meet, or on a
+    // good one when that takes too long and `shortest` does not ask for it.
+    fn cut(&mut self, xs: &Buf<u32>, ys: &Buf<u32>, area: Area, shortest: Bool) -> Cut with Panic {
+        let Area { x0, x1, y0, y1 } = area;
+        let (low, high) = (x0 - y1, x1 - y0);
+        let (from, to) = (x0 - y0, x1 - y1);
+        let odd = (from - to) & 1 != 0;
+        // The diagonals reached so far from each end.
+        let (f_low, f_high) = (from, from);
+        let (b_low, b_high) = (to, to);
+        self.forward[self.at(from)] = x0;
+        self.backward[self.at(to)] = x1;
+        let step = 0usize;
+        loop {
+            step += 1;
+            let promising = false;
+            if low < f_low {
+                f_low -= 1;
+                self.forward[self.at(f_low - 1)] = -1
+            } else {
+                f_low += 1
+            };
+            if f_high < high {
+                f_high += 1;
+                self.forward[self.at(f_high + 1)] = -1
+            } else {
+                f_high -= 1
+            };
+            let d = f_high;
+            while f_low <= d {
+                let k = self.at(d);
+                let (left, right) = (self.forward[k - 1], self.forward[k + 1]);
+                let i = if right <= left { left + 1 } else { right };
+                let start = i;
+                let j = i - d;
+                while i < x1 && j < y1 && at(xs, i) == at(ys, j) {
+                    i += 1;
+                    j += 1
+                };
+                if SNAKE < i - start { promising = true };
+                self.forward[k] = i;
+                if odd && b_low <= d <= b_high && self.backward[k] <= i {
+                    return Cut { x: i, y: j, first: true, second: true }
+                };
+                d -= 2
+            };
+
+            if low < b_low {
+                b_low -= 1;
+                self.backward[self.at(b_low - 1)] = FAR
+            } else {
+                b_low += 1
+            };
+            if b_high < high {
+                b_high += 1;
+                self.backward[self.at(b_high + 1)] = FAR
+            } else {
+                b_high -= 1
+            };
+            let d = b_high;
+            while b_low <= d {
+                let k = self.at(d);
+                let (left, right) = (self.backward[k - 1], self.backward[k + 1]);
+                let i = if left < right { left } else { right - 1 };
+                let start = i;
+                let j = i - d;
+                while x0 < i && y0 < j && at(xs, i - 1) == at(ys, j - 1) {
+                    i -= 1;
+                    j -= 1
+                };
+                if SNAKE < start - i { promising = true };
+                self.backward[k] = i;
+                if !odd && f_low <= d <= f_high && i <= self.forward[k] {
+                    return Cut { x: i, y: j, first: true, second: true }
+                };
+                d -= 2
+            };
+            if shortest { continue };
+
+            let cost = step.wrap::<Int>();
+            if promising && 256 < cost {
+                // A path that is well ahead of its cost and ends in a long run of lines alike.
+                let best: Option<Cut> = None;
+                let most: Int = 0;
+                let d = f_high;
+                while f_low <= d {
+                    let i = self.forward[self.at(d)];
+                    let j = i - d;
+                    let gain = i - x0 + (j - y0) - (d - from).abs();
+                    if gain > 4 * cost
+                        && gain > most
+                        && x0 + SNAKE <= i < x1
+                        && y0 + SNAKE <= j < y1
+                        && (1..=SNAKE).iter().all(|k| at(xs, i - k) == at(ys, j - k))
+                    {
+                        most = gain;
+                        best = Some(Cut { x: i, y: j, first: true, second: false })
+                    };
+                    d -= 2
+                };
+                if let Some(cut) = best { return cut };
+                let d = b_high;
+                while b_low <= d {
+                    let i = self.backward[self.at(d)];
+                    let j = i - d;
+                    let gain = x1 - i + (y1 - j) - (d - to).abs();
+                    if gain > 4 * cost
+                        && gain > most
+                        && x0 < i <= x1 - SNAKE
+                        && y0 < j <= y1 - SNAKE
+                        && (0..SNAKE).iter().all(|k| at(xs, i + k) == at(ys, j + k))
+                    {
+                        most = gain;
+                        best = Some(Cut { x: i, y: j, first: false, second: true })
+                    };
+                    d -= 2
+                };
+                if let Some(cut) = best { return cut }
+            };
+            if self.most <= step { return self.farthest(area, (f_low, f_high), (b_low, b_high)) }
+        }
+    }
+
+    // The point farthest from its end of all those reached.
+    fn farthest(&self, area: Area, f: (Int, Int), b: (Int, Int)) -> Cut with Panic {
+        let Area { x0, x1, y0, y1 } = area;
+        let (f_sum, f_x) = (-1, -1);
+        let d = f.1;
+        while f.0 <= d {
+            let i = min(self.forward[self.at(d)], x1);
+            let j = i - d;
+            if y1 < j {
+                i = y1 + d;
+                j = y1
+            };
+            if f_sum < i + j {
+                f_sum = i + j;
+                f_x = i
+            };
+            d -= 2
+        };
+        let (b_sum, b_x) = (FAR, FAR);
+        let d = b.1;
+        while b.0 <= d {
+            let i = max(self.backward[self.at(d)], x0);
+            let j = i - d;
+            if j < y0 {
+                i = y0 + d;
+                j = y0
+            };
+            if i + j < b_sum {
+                b_sum = i + j;
+                b_x = i
+            };
+            d -= 2
+        };
+        if x1 + y1 - b_sum < f_sum - (x0 + y0) {
+            Cut { x: f_x, y: f_sum - f_x, first: true, second: false }
+        } else {
+            Cut { x: b_x, y: b_sum - b_x, first: false, second: true }
+        }
+    }
+}
+
+fn at(ids: &Buf<u32>, i: Int) -> u32 with Panic {
+    ids[i.wrap::<usize>()]
+}
+
+// A run of changed lines, `start..end`: empty between two lines that are not.
+struct Run: copy {
+    start: usize,
+    end: usize,
+}
+
+impl Run {
+    fn first(s: &Side) -> Run with Panic {
+        let r = Run { start: 0, end: 0 };
+        while s.is_changed(r.end + 1) { r.end += 1 };
+        r
+    }
+
+    // Goes to the run after the next line that is not changed; `false` past the last.
+    fn next(&mut self, s: &Side) -> Bool with Panic {
+        if self.end == s.len() { return false };
+        self.start = self.end + 1;
+        self.end = self.start;
+        while s.is_changed(self.end + 1) { self.end += 1 };
+        true
+    }
+
+    fn back(&mut self, s: &Side) with Panic {
+        self.end = self.start - 1;
+        self.start = self.end;
+        while s.is_changed(self.start) { self.start -= 1 }
+    }
+
+    // Moves the run a line down, where that says the same, and takes in the run it then meets.
+    fn down(&mut self, s: &mut Side) -> Bool with Panic {
+        if s.len() <= self.end || s.ids[self.start] != s.ids[self.end] { return false };
+        s.changed[self.start + 1] = false;
+        s.changed[self.end + 1] = true;
+        self.start += 1;
+        self.end += 1;
+        while s.is_changed(self.end + 1) { self.end += 1 };
+        true
+    }
+
+    fn up(&mut self, s: &mut Side) -> Bool with Panic {
+        if self.start == 0 || s.ids[self.start - 1] != s.ids[self.end - 1] { return false };
+        self.start -= 1;
+        self.end -= 1;
+        s.changed[self.start + 1] = true;
+        s.changed[self.end + 1] = false;
+        while s.is_changed(self.start) { self.start -= 1 };
+        true
+    }
+}
+
+// Puts each run of changed lines of `s` where a reader expects it, of the places that say the same:
+// beside a run of the other text if there is one, else where the indentation is best.
+fn settle(s: &mut Side, other: &Side, lines: &Buf<&[u8]>) with Panic {
+    let (g, o) = (Run::first(s), Run::first(other));
+    loop {
+        if g.start < g.end {
+            // Up as far as it goes, then down, again if it took in another run on its way.
+            let (size, highest) = (0usize, 0usize);
+            let beside: Bool = false;
+            loop {
+                size = g.end - g.start;
+                beside = false;
+                while g.up(s) { o.back(other) };
+                highest = g.end;
+                if o.start < o.end { beside = true };
+                while g.down(s) {
+                    o.next(other);
+                    if o.start < o.end { beside = true }
+                };
+                if size == g.end - g.start { break }
+            };
+            if g.end == highest {
+                // It cannot move.
+            } else if beside {
+                while o.start == o.end {
+                    g.up(s);
+                    o.back(other)
+                }
+            } else {
+                // The ends it may have: no more than its own length above the lowest, or 100 lines.
+                let shift = max(highest, max(g.end -| size -| 1, g.end -| 100));
+                let (best, best_score) = (shift, Score { indent: 0, penalty: 0 });
+                for end in shift..=g.end {
+                    let score = Score { indent: 0, penalty: 0 };
+                    score.add(lines, end);
+                    score.add(lines, end - size);
+                    if end == shift || score.is_no_worse(best_score) {
+                        best = end;
+                        best_score = score
+                    }
+                };
+                while best < g.end {
+                    g.up(s);
+                    o.back(other)
+                }
+            }
+        };
+        if !g.next(s) { break };
+        o.next(other)
+    }
+}
+
+// How bad it looks to cut a text at two places: the lower, the better. The weights are git's, found
+// by its authors by trying them on many histories (xdiff/xdiffi.c, "indent heuristic").
+struct Score: copy {
+    indent: Int,
+    penalty: Int,
+}
+
+impl Score {
+    fn is_no_worse(self, o: Score) -> Bool with Panic {
+        60 * (self.indent - o.indent).signum() + (self.penalty - o.penalty) <= 0
+    }
+
+    // Adds what a cut before line `at` costs.
+    fn add(&mut self, lines: &Buf<&[u8]>, at: usize) with Panic {
+        const BLANKS: Int = 20;
+        let indent = if at < lines.len() { indent_of(lines[at]) } else { None };
+        // The blank lines around the cut, and the indentation of the first line past them.
+        let (above, before): (Int, Option<Int>) = (0, None);
+        for i in (0..at).iter().rev() {
+            before = indent_of(lines[i]);
+            if before.is_some() { break };
+            above += 1;
+            if above == BLANKS {
+                before = Some(0);
+                break
+            }
+        };
+        let (below, after): (Int, Option<Int>) = (0, None);
+        for i in at + 1..max(lines.len(), at + 1) {
+            after = indent_of(lines[i]);
+            if after.is_some() { break };
+            below += 1;
+            if below == BLANKS {
+                after = Some(0);
+                break
+            }
+        };
+        if before.is_none() && above == 0 { self.penalty += 1 };
+        if lines.len() <= at { self.penalty += 21 };
+        // The end of the text counts as a blank line.
+        let after_cut = if indent.is_none() { 1 + below } else { 0 };
+        let blanks = above + after_cut;
+        self.penalty += 6 * after_cut - 30 * blanks;
+        let here = indent.or(after);
+        self.indent += here ?? -1;
+        let (Some(here), Some(before)) = (here, before) else { return };
+        let (alone, among_blanks) = if before < here {
+            (-4, 10)
+        } else if here == before {
+            (0, 0)
+        } else if after.is_some_and(|x| here < x) {
+            (24, 17)
+        } else {
+            (23, 17)
+        };
+        self.penalty += if blanks != 0 { among_blanks } else { alone }
+    }
+}
+
+// The columns a line is indented by, 200 at most; `None` for one of spaces alone.
+fn indent_of(line: &[u8]) -> Option<Int> {
+    let n: Int = 0;
+    for &c in line {
+        match c {
+            b' ' => n +%= 1,
+            b'\t' => n +%= 8 -% n % 8,
+            b'\n' | b'\r' | 11 | 12 => (),
+            _ => return Some(n),
+        };
+        if 200 <= n { return Some(200) }
+    };
+    None
+}
+
+/// Appends the hunks that make `now` of `old`, each with three lines around its changes, as
+/// `git diff` writes them; nothing for equal texts.
+pub fn unified(out: &mut Buf<u8>, old: &[u8], now: &[u8]) with Alloc, Panic {
+    let (a, b) = (lines(old), lines(now));
+    let (x, y) = compare(&a, &b);
+    let changes = changes(&x, &y);
+    // The line of the old text that heads the function the last hunk was in.
+    let (heading, searched): (&[u8], usize) = (&[], 0);
+    let first = 0usize;
+    while first < changes.len() {
+        let last = first;
+        while last + 1 < changes.len() && changes[last + 1].old.start - changes[last].old.end <= 6 {
+            last += 1
+        };
+        let (head, tail) = (changes[first], changes[last]);
+        let before = min(3, head.old.start);
+        let after = min(3, a.len() - tail.old.end);
+        let start = head.old.start - before;
+        for i in (searched..start).iter().rev() {
+            if let Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$') = a[i].first().copied() {
+                heading = a[i];
+                break
+            }
+        };
+        searched = start;
+        out.extend_from_slice(b"@@ -");
+        put_span(out, start, tail.old.end + after);
+        out.extend_from_slice(b" +");
+        put_span(out, head.now.start - before, tail.now.end + after);
+        out.extend_from_slice(b" @@");
+        let text = heading.get_range(0, min(80, heading.len())).unwrap_or(&[]).trim_end();
+        if !text.is_empty() {
+            out.push(b' ');
+            out.extend_from_slice(text)
+        };
+        out.push(b'\n');
+        let at = start;
+        for c in &changes[first..last + 1] {
+            for i in at..c.old.start { put_line(out, b' ', a[i]) };
+            for i in c.old.start..c.old.end { put_line(out, b'-', a[i]) };
+            for i in c.now.start..c.now.end { put_line(out, b'+', b[i]) };
+            at = c.old.end
+        };
+        for i in at..tail.old.end + after { put_line(out, b' ', a[i]) };
+        first = last + 1
+    }
+}
+
+/// How many lines `now` has that `old` has not, and the other way round.
+pub fn count(old: &[u8], now: &[u8]) -> (usize, usize) with Alloc, Panic {
+    let (x, y) = compare(&lines(old), &lines(now));
+    let marked = |s: &Side| s.changed.iter().filter(|c| **c).count();
+    (marked(&y), marked(&x))
+}
+
+// Lines of the old text in place of which are lines of the new.
+struct Changed: copy {
+    old: Run,
+    now: Run,
+}
+
+fn changes(x: &Side, y: &Side) -> Buf<Changed> with Alloc, Panic {
+    let all: Buf<Changed> = Buf::new();
+    let (o, n) = (Run::first(x), Run::first(y));
+    loop {
+        if o.start < o.end || n.start < n.end { all.push(Changed { old: o, now: n }) };
+        if !(o.next(x) && n.next(y)) { return all }
+    }
+}
+
+// `start,count`, counted from one: the line before for no lines, no count for one.
+fn put_span(out: &mut Buf<u8>, start: usize, end: usize) with Alloc, Panic {
+    match end - start {
+        0 => append_fmt(out, f"{start},0"),
+        1 => append_fmt(out, f"{start + 1}"),
+        n => append_fmt(out, f"{start + 1},{n}"),
+    }
+}
+
+fn put_line(out: &mut Buf<u8>, sign: u8, line: &[u8]) with Alloc {
+    out.push(sign);
+    out.extend_from_slice(line);
+    if !line.ends_with(b"\n") { out.extend_from_slice(b"\n\\ No newline at end of file\n") }
+}
+
+fn diff(old: &[u8], now: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    unified(&mut out, old, now);
+    out
+}
+
+#[test]
+fn shows_what_git_shows() with Alloc, Panic {
+    assert_eq(&diff(b"a\nb\n", b"a\nb\n")[..], b"");
+    assert_eq(&diff(b"", b"a\nb\n")[..], b"@@ -0,0 +1,2 @@\n+a\n+b\n");
+    assert_eq(&diff(b"a\nb\n", b"")[..], b"@@ -1,2 +0,0 @@\n-a\n-b\n");
+    assert_eq(
+        &diff(b"a\nb\nc", b"a\nx\nc\n")[..],
+        b"@@ -1,3 +1,3 @@\n a\n-b\n-c\n\\ No newline at end of file\n+x\n+c\n",
+    );
+    assert_eq(count(b"a\nb\nc", b"a\nx\nc\nd\n"), (3, 2))
+}
+
+// Two changes seven lines apart are two hunks, six are one; the head is the last line above that
+// starts a function.
+#[test]
+fn hunks_join_and_have_heads() with Alloc, Panic {
+    let old = b"fn f() {\n1\n2\n3\n4\n5\n6\n7\n8\n9\n}\n";
+    let now = b"fn f() {\n1\nX\n3\n4\n5\n6\n7\n8\nY\n}\n";
+    assert_eq(
+        &diff(old, now)[..],
+        b"@@ -1,11 +1,11 @@\n fn f() {\n 1\n-2\n+X\n 3\n 4\n 5\n 6\n 7\n 8\n-9\n+Y\n }\n",
+    );
+    let now = b"fn f() {\nX\n2\n3\n4\n5\n6\n7\n8\nY\n}\n";
+    assert_eq(
+        &diff(old, now)[..],
+        b"@@ -1,5 +1,5 @@\n fn f() {\n-1\n+X\n 2\n 3\n 4\n@@ -7,5 +7,5 @@ fn f() {\n 6\n 7\n 8\n-9\n+Y\n }\n",
+    )
+}
+
+// The added function is shown whole, not from the `}` of the one before it.
+#[test]
+fn a_run_goes_where_its_indentation_says() with Alloc, Panic {
+    let old = b"a {\n  1\n}\n\nc {\n  3\n}\n";
+    let now = b"a {\n  1\n}\n\nb {\n  2\n}\n\nc {\n  3\n}\n";
+    assert_eq(
+        &diff(old, now)[..],
+        b"@@ -2,6 +2,10 @@ a {\n   1\n }\n \n+b {\n+  2\n+}\n+\n c {\n   3\n }\n",
+    )
+}
+
+#[test]
+fn a_blank_line_goes_at_the_very_end() with Alloc, Panic {
+    assert_eq(&diff(b"\n\n", b"\n")[..], b"@@ -1,2 +1 @@\n \n-\n");
+    assert_eq(&diff(b"a\n\n", b"a\n\n\n")[..], b"@@ -1,2 +1,3 @@\n a\n \n+\n")
+}
+
+// Every pair of texts of up to four lines over two letters: the lines kept are the same in both and
+// no common subsequence is longer.
+#[test]
+fn keeps_a_longest_common_subsequence() with Alloc, Panic {
+    let texts: Buf<Buf<u8>> = Buf::new();
+    for len in 0..5 {
+        for bits in 0..1 << len {
+            let t: Buf<u8> = Buf::new();
+            for k in 0..len {
+                t.push(if bits >> k & 1 == 0 { b'a' } else { b'b' });
+                t.push(b'\n')
+            };
+            texts.push(t)
+        }
+    };
+    for i in 0..texts.len() {
+        let old = &texts[i];
+        let now = &texts[i * 7 % texts.len()];
+        let (a, b) = (lines(old), lines(now));
+        let (x, y) = compare(&a, &b);
+        let kept = |s: &Side, l: &Buf<&[u8]>| -> Buf<u8> {
+            let k: Buf<u8> = Buf::new();
+            for i in 0..l.len() { if !s.is_changed(i + 1) { k.extend_from_slice(l[i]) } };
+            k
+        };
+        let common = kept(&x, &a);
+        assert_eq(kept(&y, &b), common.clone());
+        assert_eq(common.len() / 2, longest(&a, &b))
+    }
+}
+
+// The length of a longest common subsequence, by the table of every pair of prefixes.
+fn longest(a: &Buf<&[u8]>, b: &Buf<&[u8]>) -> usize with Alloc, Panic {
+    let row: Buf<usize> = Buf::new();
+    row.resize(b.len() + 1, 0);
+    for i in 0..a.len() {
+        let above_left = 0usize;
+        for j in 0..b.len() {
+            let above = row[j + 1];
+            row[j + 1] = if a[i] == b[j] { above_left + 1 } else { max(above, row[j]) };
+            above_left = above
+        }
+    };
+    row[b.len()]
+}

@@ -6,9 +6,10 @@
 // completion: it is cancelled, its `on_abort` block reports and its `Socket`'s glue closes the
 // connection. That close, once complete, enables the other `recv`, and a completion beats a
 // cancel request (R-Device clause 7), so the other reads end of stream unless the seed picks it
-// before the close. Seed 1 cancels both, seed 2 cancels the client and the server reads end of
+// before the close. Seed 3 cancels both, seed 4 cancels the client and the server reads end of
 // stream; each is one path (`weir explore`). The server's listener closes through its guard.
-use std::net::{Addr, Net, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 use std::test::{assert_eq};
 
@@ -18,7 +19,7 @@ const PORT: u16 = 18471;
 fn wait(s: Socket, who: Int) with Net portable {
     let b = [0u8; 1];
     {
-        match s.recv(&mut b) {
+        match s.recv(&mut b, None) {
             Ok(0) => {
                 if who == 1 {
                     event("server read end of stream")
@@ -34,7 +35,7 @@ fn wait(s: Socket, who: Int) with Net portable {
 
 // Accepts one connection on `l`, which it owns, and waits on it.
 fn server(l: Listener) with Net portable {
-    match l.accept() {
+    match l.accept(None) {
         Ok(s) => wait(s, 1),
         Err(_) => event("accept failed"),
     }
@@ -48,11 +49,11 @@ fn idle() with Net portable {
 // One world under `seed`: the clock when the body set `stop`, or a negative code.
 fn stopped(seed: Int) -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        match Listener::bind(Addr::loopback(PORT), 8) {
+        match Listener::bind(SocketAddr::loopback(PORT), 8) {
             Ok(l) => {
                 spawn(move(l) || server(l));
                 spawn(|| -> Unit { idle() });
-                match Socket::connect(Addr::loopback(PORT)) {
+                match Socket::connect(SocketAddr::loopback(PORT), None) {
                     Ok(s) => {
                         spawn(move(s) || wait(s, 2));
                         sleep(12);
@@ -92,11 +93,11 @@ fn stopped_cleanup_spawns() -> Int with Alloc, Loopback, Panic {
     })
 }
 
-// Seeds 1 and 2 stop the world at tick 12 (`weir test`).
+// Seeds 3 and 4 stop the world at tick 12 (`weir test`).
 #[test]
 fn stop_cancels_the_waiting_tasks() with Alloc, Loopback, Panic {
-    assert_eq(stopped(1), 12);
-    assert_eq(stopped(2), 12);
+    assert_eq(stopped(3), 12);
+    assert_eq(stopped(4), 12);
 }
 
 // What a cancelled task's cleanup spawns is cancelled too, and the world ends at tick 1.
@@ -106,13 +107,13 @@ fn stop_cancels_what_cleanup_spawns() with Alloc, Loopback, Panic {
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
-    let a = stopped(1);
+    let a = stopped(3);
     event("|");
-    let b = stopped(2);
+    let b = stopped(4);
     event("|");
     let c = stopped_cleanup_spawns();
     (a *% 100 +% b) *% 10 +% c
 }
 
 //> outcome: value 12121
-//> trace: sleeper cancelled, not started, server cancelled, client cancelled, |, sleeper cancelled, not started, client cancelled, server read end of stream, |, late not started
+//> trace: sleeper cancelled, not started, client cancelled, server cancelled, |, sleeper cancelled, not started, client cancelled, server read end of stream, |, late not started

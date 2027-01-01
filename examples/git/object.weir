@@ -1,0 +1,417 @@
+//! Git's objects: a kind and bytes, named by the SHA-1 of both. This module knows how the bytes of
+//! each kind read; where objects are kept is `store`'s.
+use std::buf::{Buf};
+use std::bytes::{decimal_tail, hex_digit};
+use std::calendar::{Offset, OffsetDateTime, Timestamp};
+use std::cmp::{DeriveEq, DeriveHash, DeriveOrd, Eq, Hash, Ord, min};
+use std::debug::{Debug, DeriveDebug};
+use std::hash::{Sha1};
+use std::hex::{decode_slice};
+use std::iter::{Iterator};
+use std::string::{Display, Fmt, String, append_fmt, put_utf8_lossy, render};
+use std::test::{assert, assert_eq, assert_some};
+use std::wire::{Cursor, put_u32_be, put_u64_be};
+
+/// An object's name: the 20 bytes of its SHA-1, as three numbers whose order is the bytes'.
+pub struct Id: copy {
+    a: u64,
+    b: u64,
+    c: u32,
+}
+
+impl Eq for Id = DeriveEq;
+
+impl Ord for Id = DeriveOrd;
+
+impl Hash for Id = DeriveHash;
+
+impl Id {
+    /// The name no object has: "nothing" in git's files.
+    pub const ZERO: Id = Id { a: 0, b: 0, c: 0 };
+
+    /// The last name in their order.
+    pub const LAST: Id = Id { a: u64::MAX, b: u64::MAX, c: u32::MAX };
+
+    /// The name that is the 20 bytes `b`; `None` for another count.
+    pub fn from_bytes(b: &[u8]) -> Option<Id> {
+        let c = Cursor::new(b);
+        let id = Id { a: c.get_u64_be()?, b: c.get_u64_be()?, c: c.get_u32_be()? };
+        if c.is_empty() { Some(id) } else { None }
+    }
+
+    /// The name written as the 40 hexadecimal digits `digits`.
+    pub fn parse(digits: &[u8]) -> Option<Id> {
+        if digits.len() != 40 { return None };
+        let b = [0u8; 20];
+        decode_slice(digits, &mut b).ok()?;
+        Id::from_bytes(&b)
+    }
+
+    /// The lowest name that starts with `digits`, 40 at most, and the highest.
+    pub fn range(digits: &[u8]) -> Option<(Id, Id)> {
+        if 40 < digits.len() { return None };
+        let part = |from: usize, len: usize, rest: u64| -> Option<u64> {
+            let n: u64 = 0;
+            for i in from..from +% len {
+                n = n << 4 | match digits.get(i) {
+                    Some(&d) => u64::from(hex_digit(d)?),
+                    None => rest,
+                }
+            };
+            Some(n)
+        };
+        let end = |rest: u64| -> Option<Id> {
+            Some(Id {
+                a: part(0, 16, rest)?,
+                b: part(16, 16, rest)?,
+                c: part(32, 8, rest)?.wrap::<u32>(),
+            })
+        };
+        Some((end(0)?, end(15)?))
+    }
+
+    /// Appends the 20 bytes to `out`.
+    pub fn put(self, out: &mut Buf<u8>) with Alloc {
+        put_u64_be(out, self.a);
+        put_u64_be(out, self.b);
+        put_u32_be(out, self.c)
+    }
+
+    /// The first byte, by which a pack's index is divided.
+    pub fn first(self) -> usize ensures result < 256 {
+        (self.a >> 56).wrap::<usize>() & 255
+    }
+
+    /// The first `digits` digits, which stand for it where a user reads.
+    pub fn short(self, digits: usize) -> Short {
+        Short { id: self, digits }
+    }
+
+    /// How many digits the two names start with alike.
+    pub fn alike(self, other: Id) -> usize {
+        let same = if self.a != other.a {
+            (self.a ^ other.a).leading_zeros()
+        } else if self.b != other.b {
+            64 +% (self.b ^ other.b).leading_zeros()
+        } else {
+            128 +% u64::from((self.c ^ other.c).leading_zeros())
+        };
+        (same / 4).wrap::<usize>()
+    }
+}
+
+impl Display for Id {
+    fn fmt(&self) with Fmt {
+        f"{self.a:016x}{self.b:016x}{self.c:08x}".fmt()
+    }
+}
+
+impl Debug for Id {
+    fn debug(&self) with Fmt {
+        self.fmt()
+    }
+}
+
+/// An `Id` whose text is its first digits.
+pub struct Short: copy {
+    id: Id,
+    digits: usize,
+}
+
+impl Display for Short {
+    fn fmt(&self) with Fmt {
+        let text = [0u8; 40];
+        render(f"{self.id}", &mut text, 0);
+        let n = min(self.digits, 40);
+        if n <= 40 { put_utf8_lossy(&text[..n]) }
+    }
+}
+
+/// What an object is.
+pub enum Kind: copy {
+    Commit,
+    Tree,
+    Blob,
+    Tag,
+}
+
+impl Eq for Kind = DeriveEq;
+
+impl Debug for Kind = DeriveDebug;
+
+impl Kind {
+    pub fn parse(name: &[u8]) -> Option<Kind> {
+        match name {
+            b"commit" => Some(Commit),
+            b"tree" => Some(Tree),
+            b"blob" => Some(Blob),
+            b"tag" => Some(Tag),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> Str {
+        match self {
+            Commit => "commit",
+            Tree => "tree",
+            Blob => "blob",
+            Tag => "tag",
+        }
+    }
+}
+
+impl Display for Kind {
+    fn fmt(&self) with Fmt {
+        self.name().fmt()
+    }
+}
+
+/// An object read whole.
+pub struct Object {
+    pub kind: Kind,
+    pub data: Buf<u8>,
+}
+
+/// The name of the object of kind `kind` that holds `data`.
+pub fn hash(kind: Kind, data: &[u8]) -> Id {
+    let h = Sha1::new();
+    h.update(kind.name().as_bytes());
+    let digits = [0u8; 21];
+    let start = decimal_tail(&mut digits, false, data.len().wrap::<u64>());
+    h.update(b" ");
+    h.update(&digits[start..]);
+    h.update(b"\0");
+    h.update(data);
+    Id::from_bytes(&h.finish()) ?? Id::ZERO
+}
+
+// The modes git gives what it tracks.
+pub const MODE_FILE: u32 = 0o100644;
+pub const MODE_RUNS: u32 = 0o100755;
+pub const MODE_LINK: u32 = 0o120000;
+pub const MODE_TREE: u32 = 0o40000;
+/// A commit of another repository, a submodule's.
+pub const MODE_COMMIT: u32 = 0o160000;
+
+/// The mode git gives a file whose tree says `mode`: old repositories have some of mode 664.
+pub fn canonical(mode: u32) -> u32 {
+    if mode >> 12 != 8 { mode } else if mode & 0o100 != 0 { MODE_RUNS } else { MODE_FILE }
+}
+
+/// A name in a tree.
+pub struct TreeEntry: copy {
+    pub mode: u32,
+    pub name: &[u8],
+    pub id: Id,
+}
+
+/// The entries of a tree's bytes, in their order. A tree cut short or damaged ends early, and
+/// `is_whole` then answers `false`.
+pub struct TreeEntries: copy {
+    rest: &[u8],
+}
+
+/// The entries of the tree whose bytes are `data`.
+pub fn entries(data: &[u8]) -> TreeEntries {
+    TreeEntries { rest: data }
+}
+
+impl TreeEntries {
+    pub fn is_whole(self) -> Bool {
+        for _ in &mut self {};
+        self.rest.is_empty()
+    }
+}
+
+impl Iterator for TreeEntries {
+    type Item = TreeEntry;
+
+    fn next(&mut self) -> Option<TreeEntry> {
+        let (mode, rest) = self.rest.split_once(b' ')?;
+        let (name, rest) = rest.split_once(b'\0')?;
+        let (id, rest) = rest.try_split_at(20)?;
+        let e = TreeEntry {
+            mode: mode.parse_uint_radix(8).ok()?.sat::<u32>(),
+            name,
+            id: Id::from_bytes(id)?,
+        };
+        self.rest = rest;
+        Some(e)
+    }
+}
+
+/// Appends an entry to the tree bytes `out`.
+pub fn put_entry(out: &mut Buf<u8>, mode: u32, name: &[u8], id: Id) with Alloc {
+    append_fmt(out, f"{mode:o} ");
+    out.extend_from_slice(name);
+    out.push(0);
+    id.put(out)
+}
+
+/// A commit's fields, borrowed from its bytes.
+pub struct Commit {
+    pub tree: Id,
+    pub parents: Buf<Id>,
+    pub author: Person,
+    pub committer: Person,
+    pub message: &[u8],
+}
+
+/// Who made a commit, and when.
+pub struct Person: copy {
+    /// `Name <mail>`, as git keeps it.
+    pub who: &[u8],
+    pub when: OffsetDateTime,
+}
+
+impl Commit {
+    /// The commit whose bytes are `data`.
+    pub fn parse(data: &[u8]) -> Option<Commit> with Alloc {
+        let c = Commit {
+            tree: Id::ZERO,
+            parents: Buf::new(),
+            author: Person::nobody(),
+            committer: Person::nobody(),
+            message: &[],
+        };
+        let rest = data;
+        loop {
+            // The headers end at an empty line; a commit without a message may end there.
+            let (line, after) = rest.split_once(b'\n') ?? (rest, &[]);
+            rest = after;
+            if line.is_empty() { break };
+            let (key, value) = line.split_once(b' ') ?? continue;
+            match key {
+                b"tree" => c.tree = Id::parse(value)?,
+                b"parent" => c.parents.push(Id::parse(value)?),
+                b"author" => c.author = Person::parse(value)?,
+                b"committer" => c.committer = Person::parse(value)?,
+                // `encoding`, `gpgsig` and the lines that go on with it, which start with a space.
+                _ => (),
+            }
+        };
+        c.message = rest;
+        Some(c)
+    }
+
+    /// The message from its first line that is not blank.
+    pub fn paragraph(&self) -> &[u8] {
+        let rest = self.message;
+        while let Some((line, after)) = rest.split_once(b'\n') && line.trim().is_empty() {
+            rest = after
+        };
+        rest
+    }
+}
+
+impl Person {
+    fn nobody() -> Person {
+        Person { who: b"", when: OffsetDateTime::new(Timestamp::UNIX_EPOCH, Offset::UTC) }
+    }
+
+    /// `Name <mail> seconds +hhmm`, as a commit's header and a reflog hold it.
+    pub fn parse(line: &[u8]) -> Option<Person> {
+        let (line, zone) = line.rsplit_once(b' ')?;
+        let (who, at) = line.rsplit_once(b' ')?;
+        Some(Person { who, when: parse_when(at, zone)? })
+    }
+
+    /// Appends the line `parse` reads to `out`.
+    pub fn put(self, out: &mut Buf<u8>) with Alloc {
+        out.extend_from_slice(self.who);
+        append_fmt(out, f" {self.when.timestamp().as_secs()} {self.when.offset().compact()}")
+    }
+
+    /// When, by the clock there, as git's log shows it: `Thu Jan 1 01:00:00 1970 +0100`.
+    pub fn date(self) -> Local {
+        Local(self.when)
+    }
+}
+
+/// The moment `at` seconds after 1970, in the zone `+hhmm` or `-hhmm`. Old programs wrote commits
+/// with zones that are none, `+9999`: those are shown by the clock of UTC.
+pub fn parse_when(at: &[u8], zone: &[u8]) -> Option<OffsetDateTime> {
+    let at = Timestamp::from_secs(at.parse_int().ok()?)?;
+    Some(OffsetDateTime::new(at, Offset::parse(zone).ok() ?? Offset::UTC))
+}
+
+/// A moment whose text is git's.
+pub struct Local(OffsetDateTime): copy;
+
+impl Display for Local {
+    fn fmt(&self) with Fmt {
+        let (d, t, zone) = (self.0.date(), self.0.time(), self.0.offset().compact());
+        f"{d.weekday().short_name()} {d.short_month_name()} {d.day()} ".fmt();
+        f"{t.hour():02}:{t.minute():02}:{t.second():02} {d.year()} {zone}".fmt()
+    }
+}
+
+#[test]
+fn a_name_is_its_digits_and_its_bytes() with Alloc, Panic {
+    let digits = b"0123456789abcdef0011223344556677fedcba98";
+    let id = assert_some(Id::parse(digits));
+    assert_eq(
+        String::from_fmt(f"{id} {id.short(7)}").as_bytes(),
+        b"0123456789abcdef0011223344556677fedcba98 0123456",
+    );
+    let b: Buf<u8> = Buf::new();
+    id.put(&mut b);
+    assert_eq(Id::from_bytes(&b), Some(id));
+    assert_eq(id.first(), 1);
+    assert_eq((id.alike(id), id.alike(Id::ZERO), id.alike(Id { c: id.c ^ 1, ..id })), (40, 1, 39));
+    assert_eq(Id::parse(&digits[1..]), None);
+    assert_eq(Id::parse(b"0123456789abcdef0011223344556677fedcba9g"), None);
+    let (low, high) = assert_some(Id::range(b"0123456"));
+    assert(low < id && id < high, "a prefix's range holds the name");
+    assert_eq(Id::range(digits), Some((id, id)))
+}
+
+// The names git gives nothing, and a file of one line.
+#[test]
+fn an_object_has_gits_name() with Alloc, Panic {
+    assert_eq(Some(hash(Blob, b"")), Id::parse(b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"));
+    assert_eq(Some(hash(Tree, b"")), Id::parse(b"4b825dc642cb6eb9a060e54bf8d69288fbee4904"));
+    assert_eq(Some(hash(Blob, b"hello\n")), Id::parse(b"ce013625030ba8dba906f756967f9e9ca394464a"))
+}
+
+#[test]
+fn a_tree_reads_back_and_a_cut_one_is_not_whole() with Alloc, Panic {
+    let (b, id): (Buf<u8>, Id) = (Buf::new(), hash(Blob, b""));
+    put_entry(&mut b, MODE_FILE, b"a b", id);
+    put_entry(&mut b, MODE_TREE, b"dir", id);
+    let names: Buf<(u32, &[u8])> = entries(&b).map(|e| (e.mode, e.name)).collect();
+    assert_eq(names, Buf::from_slice(&[(MODE_FILE, b"a b"), (MODE_TREE, b"dir")]));
+    assert(b.starts_with(b"100644 a b\0"), "modes are octal");
+    assert(entries(&b).is_whole(), "all of it was read");
+    assert(!entries(&b[..b.len() - 1]).is_whole(), "a byte is missing")
+}
+
+#[test]
+fn a_commit_reads_into_its_fields() with Alloc, Panic {
+    let text = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+parent e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+parent ce013625030ba8dba906f756967f9e9ca394464a
+author A U Thor <a@example.com> 1112911993 -0730
+committer C O Mitter <c@example.com> 0 +0100
+gpgsig -----BEGIN
+ more
+
+subject
+
+body
+";
+    let c = assert_some(Commit::parse(text));
+    assert_eq(c.parents.len(), 2);
+    assert_eq(c.author.who, b"A U Thor <a@example.com>");
+    assert_eq(c.author.when.offset().as_secs(), -27000);
+    let line: Buf<u8> = Buf::new();
+    c.author.put(&mut line);
+    assert_eq(&line[..], b"A U Thor <a@example.com> 1112911993 -0730");
+    assert_eq(String::from_fmt(f"{c.author.date()}").as_bytes(), b"Thu Apr 7 14:43:13 2005 -0730");
+    assert_eq(
+        String::from_fmt(f"{c.committer.date()}").as_bytes(),
+        b"Thu Jan 1 01:00:00 1970 +0100",
+    );
+    assert_eq(c.paragraph(), b"subject\n\nbody\n");
+    assert_eq(c.message, b"subject\n\nbody\n")
+}

@@ -1,0 +1,144 @@
+//! The power goes at every operation that a life of the append-only file makes on the disk, and
+//! every state that the disk may be left in is read: what was synced is there, once, and nothing
+//! more than what was being written.
+//!
+//!     weir run examples/redis/powercut.weir
+//!
+//! The same for a life begun where a crash tore the end of the log, and with each operation failing
+//! in turn, takes more steps than `weir run` does:
+//!
+//!     weir build -O examples/redis/powercut.weir -o powercut && ./powercut all
+use std::buf::{Buf};
+use std::env::{args};
+use std::error::{ErrorKind, Other};
+use std::fs::{Dir, Fs, Writer};
+use std::memfs::{MemFs, root};
+use std::sim::{Disk, disk_faults, each_fault, every_cut};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+use aof::{Files, put_piece};
+use db::{Entry, Text};
+use engine::{Engine};
+use resp::{Reply};
+
+// Adds to the key `n`, `times` times by a write each, and then waits for the disk, `synced` counting
+// how often it was added to: how many bytes that took.
+fn add(w: &Writer, at: usize, times: Int, synced: &Atomic<Int>) -> Result<usize, ErrorKind> with
+    Alloc portable,
+    Fs,
+    Panic portable,
+{
+    let command = Reply::new();
+    command.bulks(&[b"INCR", b"n"]);
+    let piece: Buf<u8> = Buf::new();
+    put_piece(&mut piece, &command.bytes);
+    let len = 0usize;
+    for _ in 0..times {
+        w.write_all_at(&piece, at + len)?;
+        len += piece.len()
+    };
+    w.sync()?;
+    let _ = synced.fetch_add(times, SeqCst);
+    Ok(len)
+}
+
+// What a server does before it serves.
+fn start(dir: &Dir) -> Result<Files, ErrorKind> with
+    Alloc {alloc: tail} portable,
+    Fs,
+    Panic portable,
+{
+    let files = Files::open(dir.open_dir(b".")?, 64).map_err(|_| Other)?;
+    let damage = files.load(&mut Engine::new(1, 0, 0)).map_err(|_| Other)?;
+    if let Some(d) = damage { files.repair(d)? };
+    files.settle()?;
+    Ok(files)
+}
+
+// A life of the log: added to, then in a new file while the one before is written anew, and after.
+fn live(dir: &Dir, synced: &Atomic<Int>) -> Result<Unit, ErrorKind> with
+    Alloc {alloc: tail} portable,
+    Fs,
+    Panic portable,
+{
+    let files = start(dir)?;
+    let (w, at) = files.resume()?;
+    // Of two writes with no sync between them the disk may have the second alone.
+    add(&w, at, 2, synced)?;
+    let old = w;
+    w = files.extend()?;
+    old.close()?;
+    let r = files.start_rewrite();
+    let at = add(&w, 0, 1, synced)?;
+    r.run(dir, 1).map_err(|_| Other)?;
+    files.finish_rewrite(&r)?;
+    add(&w, at, 1, synced)?;
+    w.close()?;
+    files.close();
+    Ok(())
+}
+
+// Leaves in `dir` a log that a crash tore: two changes, and rubbish after them.
+fn torn(dir: &Dir, synced: &Atomic<Int>) with Alloc {alloc: tail} portable, Fs, Panic portable {
+    synced.store(0, SeqCst);
+    let files = start(dir).expect("no log yet");
+    let Ok((w, at)) = files.resume() else { panic("no file") };
+    let len = add(&w, at, 2, synced).expect("added");
+    w.write_all_at(b"rubbish", at + len).expect("written");
+    w.close().expect("closed")
+}
+
+// Reads the number that the key `n` holds once the server has started again, and holds it to what
+// was synced: there may be two more, that were being written, but not after a life that ended well.
+fn holds(dir: &Dir, synced: &Atomic<Int>, all: Option<Int>) with
+    Alloc {alloc: tail} portable,
+    Fs,
+    Panic portable,
+{
+    let files = start(dir).expect("a log");
+    let engine = Engine::new(1, 0, 0);
+    assert(files.load(&mut engine).expect("a log") is None, "it is damaged still");
+    let n = match engine.db.entry(b"n") {
+        Some(Entry { value: Text(b), .. }) => b.parse_int().expect("a number"),
+        _ => 0,
+    };
+    let safe = synced.load(SeqCst);
+    assert(safe <= n <= safe + 2, "a change is lost, or made twice");
+    if let Some(all) = all { assert_eq(n, all) }
+}
+
+// How many operations of a life can fail, each of which did.
+fn sweep_faults(synced: &Atomic<Int>) -> usize with Alloc, Loopback, Panic {
+    each_fault(|fault| {
+        with MemFs(slots());
+        let dir = root().expect("a root");
+        torn(&dir, synced);
+        let any = Disk { fail: 1, full: 1, names: 1 };
+        let done = disk_faults(any, || live(&dir, synced).is_ok());
+        if !fault.struck() { assert(done, "it did not end well, for no reason") };
+        holds(&dir, synced, if done { Some(6) } else { None })
+    })
+}
+
+fn main() with Alloc, Env, Loopback, Panic, Stdout {
+    let (synced, cuts) = (atomic(0), atomic(0));
+    let all = !args().is_empty();
+    if all { println(f"{sweep_faults(&synced)} operations failed, and nothing lost") };
+    with MemFs(slots()) {
+        every_cut(
+            |dir| if all { torn(dir, &synced) } else { synced.store(0, SeqCst) },
+            |dir| {
+                let _ = live(dir, &synced);
+            },
+            |dir, done| {
+                holds(dir, &synced, if !done { None } else if all { Some(6) } else { Some(4) });
+                let _ = cuts.fetch_add(1, SeqCst);
+            },
+        )
+    };
+    println(f"{cuts.load(SeqCst)} ways for the power to go, and nothing lost")
+}
+
+//> 145 ways for the power to go, and nothing lost
+//> outcome: value ()
+//> trace:

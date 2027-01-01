@@ -1,0 +1,110 @@
+//! A server that speaks the Redis protocol: strings, lists, hashes, sets and sorted sets, keys
+//! that expire, transactions, publish and subscribe, and an append-only file.
+//!
+//!     weir build -O examples/redis/redis.weir -o redis && ./redis --port 7000 --dir data
+//!     redis-cli -p 7000 set greeting hello
+//!
+//! `resp.weir` reads commands and writes replies, `engine.weir` runs them, over the keys of
+//! `db.weir`, `server.weir` is the network and `aof.weir` the append-only file.
+//!
+//! Left out: databases other than 0, streams, blocking pops, scripts, replication, access control
+//! and the third version of the protocol. There is no way to hear a signal, so `SHUTDOWN` is the
+//! clean stop. Under `--fsync always` a change that a client was told of is kept, whether the server
+//! is killed or the machine stops. Under `every-second` it is kept when the server is killed, and
+//! when the machine stops about a second later or more; but a disk that refuses it in that second
+//! may drop it, and it is then lost if the server is killed before it has written it again.
+use std::buf::{Buf};
+use std::cli::{Args, DeriveArgs, Opt, Options, from_env, misuse, opt};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, named};
+use std::ip::{IpAddr, SocketAddr};
+use std::log::{Info, ToStderr};
+use std::net::{Evented};
+use std::rand::{OsRandom, next_u64};
+use std::string::{eprintln};
+use std::time::{Duration, SystemClock};
+use resp::{Limits};
+use server::{Settings, Sync, run};
+
+struct Config {
+    port: u16,
+    bind: Buf<u8>,
+    dir: Option<Buf<u8>>,
+    fsync: Sync,
+    max_clients: usize,
+    max_command: usize,
+    max_unsent: usize,
+    idle: Int,
+    patience: Int,
+    threads: usize,
+}
+
+impl Args for Config = DeriveArgs;
+
+impl Options for Config {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 10] = [
+            opt("port", "PORT", "listen on PORT").short('p'),
+            opt("bind", "ADDRESS", "listen on ADDRESS; there is no password").or("127.0.0.1"),
+            opt("dir", "DIR", "keep the keys in an append-only file in DIR").short('d'),
+            opt("fsync", "WHEN", "have the file reach the disk").or("every-second"),
+            opt("max-clients", "N", "serve at most N clients at once").or("10000"),
+            opt("max-command", "BYTES", "refuse a longer command").or("1073741824"),
+            opt("max-unsent", "BYTES", "let go a subscriber further behind").or("33554432"),
+            opt("idle", "SECONDS", "let go a client silent for longer, 0 for none").or("0"),
+            opt("patience", "SECONDS", "the most a command or a reply may take").or("60"),
+            opt("threads", "N", "run on N threads").or("2"),
+        ];
+        &OPTS
+    }
+}
+
+fn folder(path: &[u8]) -> Result<Dir, ErrorKind> with Sys {
+    with Blocking;
+    let (at, name) = named(path)?;
+    match at.mkdir(name) {
+        Ok(_) | Err(AlreadyExists) => at.open_dir(name),
+        Err(e) => Err(e),
+    }
+}
+
+fn main() -> ExitCode with Alloc, Env, Exit, Lock, Panic, Reactor, Stderr, Stdout, Sys, Threads {
+    let c: Config = from_env("redis", "a server that speaks the Redis protocol");
+    let ip = IpAddr::parse(&c.bind) ?? misuse(&c, "redis", "--bind needs an IP address");
+    let addr = SocketAddr::new(ip, c.port);
+    let seed = with OsRandom([0; 256], 0) { next_u64() };
+    let settings = Settings {
+        limits: Limits { command: c.max_command },
+        clients: c.max_clients,
+        idle: if 0 < c.idle { Duration::checked_from_secs(c.idle) } else { None },
+        patience: Duration::checked_from_secs(c.patience) ?? Duration::MAX,
+        unsent: c.max_unsent,
+        sync: c.fsync,
+        seed,
+    };
+    // The directory is made where it is not there yet.
+    let dir = match c.dir.as_ref().map(|d| folder(d)) {
+        Some(Err(e)) => {
+            eprintln(f"redis: the directory: {e}");
+            return ExitCode::FAILURE
+        },
+        Some(Ok(d)) => Some(d),
+        None => None,
+    };
+    with ToStderr(Info);
+    with SystemClock;
+    let ended = with Evented(slots(), c.threads, atomic(false)) { run(addr, dir, settings) };
+    match ended {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln(f"redis: {e}");
+            ExitCode::FAILURE
+        },
+    }
+}
+
+// `weir run examples/redis/redis.weir`, with no port to listen on, prints:
+//> outcome: exit 2
+//> trace: stderr:redis: missing --port
+//> usage: redis [options] --port PORT
+//> `redis --help` says more

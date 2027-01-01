@@ -1,0 +1,138 @@
+// The substring tests of the memchr crate (2.8.3, src/tests/substring/mod.rs `SEEDS`): each needle
+// and haystack with its first and its last place, the haystack then longer by up to 34 bytes that no
+// needle has, before it or after, so that a match stands at every place of the vectors that find it.
+// Then the long needles of Go's `strings` (indexTests, lastIndexTests). `find`, `rfind`, `Finder`.
+use std::buf::{Buf};
+use std::bytes::{Finder, find, rfind};
+use std::test::{assert_eq};
+
+fn same(b: &[u8], p: &[u8], first: Option<usize>, last: Option<usize>) with Alloc, Panic {
+    assert_eq(find(b, p), first);
+    assert_eq(rfind(b, p), last);
+    assert_eq(Finder::new(p).find(b), first);
+    assert_eq(Finder::new(p).rfind(b), last)
+}
+
+// Of each a needle, a haystack, the first place and the last.
+fn padded(seeds: &[(&[u8], &[u8], Option<usize>, Option<usize>)]) with Alloc, Panic {
+    for &(p, b, first, last) in seeds {
+        for pad in 0..35usize {
+            let before: Buf<u8> = Buf::new();
+            for _ in 0..pad { before.push(b'#') };
+            before.extend_from_slice(b);
+            same(&before, p, first.map(|i| i +% pad), last.map(|i| i +% pad));
+            let after: Buf<u8> = Buf::from_slice(b);
+            for _ in 0..pad { after.push(b'#') };
+            same(&after, p, first, last)
+        }
+    }
+}
+
+#[test]
+fn no_haystack_or_needle() with Alloc, Panic {
+    for b in [&b""[..], &b"a"[..], &b"ab"[..], &b"abc"[..]] {
+        same(b, b"", Some(0), Some(b.len()));
+        same(
+            b"",
+            b,
+            if b.is_empty() { Some(0) } else { None },
+            if b.is_empty() { Some(0) } else { None },
+        )
+    }
+}
+
+#[test]
+fn one_byte() with Alloc, Panic {
+    padded(
+        &[
+            (b"a", b"a", Some(0), Some(0)),
+            (b"a", b"aa", Some(0), Some(1)),
+            (b"a", b"ba", Some(1), Some(1)),
+            (b"a", b"bbba", Some(3), Some(3)),
+            (b"a", b"bbbabbb", Some(3), Some(3)),
+            (b"a", b"bbbbbb", None, None),
+        ],
+    )
+}
+
+#[test]
+fn two_bytes() with Alloc, Panic {
+    padded(
+        &[
+            (b"ab", b"a", None, None),
+            (b"ab", b"ab", Some(0), Some(0)),
+            (b"ab", b"aaab", Some(2), Some(2)),
+            (b"ab", b"abaab", Some(0), Some(3)),
+            (b"ab", b"acb", None, None),
+            (b"ab", b"abba", Some(0), Some(0)),
+        ],
+    )
+}
+
+#[test]
+fn zeros() with Alloc, Panic {
+    padded(
+        &[
+            (b"\x00\x15", b"\x00\x15\x15\x00", Some(0), Some(0)),
+            (b"\x00\x1e", b"\x1e\x00", None, None),
+            (b"\x00\x00", b"\x00", None, None),
+            (b"\x00\x00\x00", b"b\x00\x00\x00", Some(1), Some(1)),
+        ],
+    )
+}
+
+#[test]
+fn three_and_more() with Alloc, Panic {
+    padded(
+        &[
+            (b"abc", b"ab", None, None),
+            (b"abc", b"zzabc", Some(2), Some(2)),
+            (b"abc", b"abzc", None, None),
+        ],
+    )
+}
+
+#[test]
+fn longer_haystacks() with Alloc, Panic {
+    padded(
+        &[
+            (b"abczdef", b"abczdefzzzzzzzzzzzzzzzzzzzz", Some(0), Some(0)),
+            (b"abczdef", b"zzzzzzzzzzzzzzzzzzzzabczdef", Some(20), Some(20)),
+            (b"xyz", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaxyz", Some(32), Some(32)),
+        ],
+    )
+}
+
+#[test]
+fn long_needles() with Alloc, Panic {
+    let digits: &[u8] = b"012345678901234567890123456789012345678901234567890123456789012";
+    // Each length Go's tests take, whole, one byte in, after itself less its last byte, and cut.
+    for m in [10usize, 16, 20, 31, 32, 40, 63] {
+        let p = &digits[..m];
+        let b: Buf<u8> = Buf::from_slice(b"x");
+        b.extend_from_slice(&p[..m - 1]);
+        same(&b, p, None, None);
+        b.push(b'x');
+        b.extend_from_slice(p);
+        same(p, p, Some(0), Some(0));
+        same(&b[m..], p, Some(1), Some(1));
+        same(&b, p, Some(m + 1), Some(m + 1));
+        same(&b[..b.len() - 1], p, None, None)
+    };
+    let near: Buf<u8> = Buf::from_slice(b"xx");
+    near.extend_from_slice(digits);
+    near.extend_from_slice(b"0123456789012345678901234567890123456xxx\xed\x9f\xc0");
+    same(&near, b"0123456789012345678901234567890123456xxx", Some(65), Some(65));
+    same(&near, b"\xed\x9f\xc0", Some(105), Some(105));
+    same(b"oxoxoxoxoxoxoxoxoxoxoxoy", b"oy", Some(22), Some(22));
+    same(b"oxoxoxoxoxoxoxoxoxoxoxox", b"oy", None, None);
+    same(b"oofofoofooo", b"foo", Some(4), Some(7));
+    same(b"barfoobarfoo", b"foo", Some(3), Some(9))
+}
+
+fn main() with Alloc, Panic {
+    same(b"abaab", b"ab", Some(0), Some(3))
+}
+
+//> outcome: value ()
+//> trace:

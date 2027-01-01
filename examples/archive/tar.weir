@@ -1,0 +1,596 @@
+//! tar archives: POSIX.1-1988 (ustar), POSIX.1-2001 (pax) and GNU's long names and large numbers,
+//! read, and ustar with pax records where a name or a number does not fit, written.
+
+use entry::{Entry, Kind};
+use error::{Error};
+use std::buf::{Buf};
+use std::bytes::{put_uint};
+use std::clone::{Clone, DeriveClone};
+use std::path::{Path};
+use std::string::{String};
+use std::io::{read_slice};
+use std::test::{assert, assert_eq, assert_eq_ref, assert_ok, assert_some};
+
+const BLOCK: usize = 512;
+
+// The longest record or name that stands in blocks of its own: far past any system's path, and a
+// bound on what a hostile archive makes this hold.
+const LONGEST: u64 = 1 << 20;
+
+/// A tar file being read from front to back.
+pub struct TarReader {
+    // The bytes of the entry that are not read, and the zeros after them.
+    left: u64,
+    pad: u64,
+    // Whether an entry was found: the first block decides whether this is a tar file.
+    begun: Bool,
+    // What was said of every entry that follows.
+    always: Records,
+    // The next block, read already.
+    ahead: Option<[u8; BLOCK]>,
+}
+
+impl TarReader {
+    pub fn new() -> TarReader {
+        TarReader { left: 0, pad: 0, begun: false, always: Records {}, ahead: None }
+    }
+
+    /// The next entry, `None` after the last. What is left of the one before is passed over.
+    pub fn next(
+        &mut self,
+        from: fn(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<Option<Entry>, Error> with Alloc {
+        // What the records before an entry say of it, in place of its own fields. While they are held
+        // the source is handed on as `|b| from(b)`: its bare name is refused there (R-Envelope-Decl).
+        let more = self.always.clone();
+        // Whether a size in a header counts bytes that follow it for a link too, as pax says.
+        let exact = false;
+        loop {
+            self.skip(|b| from(b))?;
+            let h = [0u8; BLOCK];
+            let n = match self.ahead.take() {
+                Some(b) => {
+                    h = b;
+                    BLOCK
+                },
+                None => read_full(&mut h, |b| from(b))?,
+            };
+            if n == 0 && self.begun { return Ok(None) };
+            if n < BLOCK { return Err(if self.begun { CutShort } else { NotArchive }) };
+            // A block of zeros ends the archive, an empty one too.
+            if &h[..] == &[0u8; BLOCK][..] { return Ok(None) };
+            if !is_header(&h) { return Err(if self.begun { BadHeader } else { NotArchive }) };
+            self.begun = true;
+            let size = number(&h[124..136])?;
+            // A negative one.
+            if size >> 63 != 0 { return Err(BadHeader) };
+            match h[156] {
+                b'x' => {
+                    exact = true;
+                    more.read(&self.held(size, |b| from(b))?)?
+                },
+                b'g' => {
+                    let records = self.held(size, |b| from(b))?;
+                    self.always.read(&records)?;
+                    more.read(&records)?
+                },
+                // An archive's own name.
+                b'V' => self.start(size),
+                b'L' => more.path = Some(self.name(size, |b| from(b))?),
+                b'K' => more.link = Some(self.name(size, |b| from(b))?),
+                kind => {
+                    // The map of a file with more holes than the header has room for goes on.
+                    let map = kind == b'S' && h[482] != 0;
+                    while map {
+                        if read_full(&mut h, |b| from(b))? < BLOCK { return Err(CutShort) };
+                        map = h[504] != 0
+                    };
+                    let e = entry(&h, kind, size, more)?;
+                    self.start(match e.kind {
+                        Hardlink if !exact && e.size != 0 => self.after_link(e.size, |b| from(b))?,
+                        Symlink | Special(b'3' | b'4' | b'6') => 0,
+                        Directory if kind != b'D' => 0,
+                        _ => e.size,
+                    });
+                    if e.kind != File { e.size = 0 };
+                    return Ok(Some(e))
+                },
+            }
+        }
+    }
+
+    /// Copies the next bytes of the entry into `b` and answers their count, 0 at its end.
+    pub fn read(
+        &mut self,
+        b: &mut [u8],
+        from: fn(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<usize, Error> ensures Ok(n) => n <= b.len {
+        let most = usize::try_from(self.left) ?? usize::MAX;
+        let most = if most < b.len() { most } else { b.len() };
+        if most == 0 { return Ok(0) };
+        let n = from(&mut b[..most])?;
+        if n == 0 { return Err(CutShort) };
+        if most < n { return Err(System(InputOutputError)) };
+        self.left -%= n.wrap::<u64>();
+        Ok(n)
+    }
+
+    // How many of the `size` bytes that a link's header counts follow it. Some programs write the bytes
+    // of the file and some its size alone: a header in their place is the next entry's.
+    fn after_link(
+        &mut self,
+        size: u64,
+        from: fn(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<u64, Error> {
+        let b = [0u8; BLOCK];
+        let n = read_full(&mut b, from)?;
+        if n == 0 { return Ok(0) };
+        if n < BLOCK { return Err(CutShort) };
+        self.ahead = if is_header(&b) { Some(b) } else { None };
+        // What is left of them ends where they all do.
+        Ok(if self.ahead.is_some() { 0 } else { size -| 512 })
+    }
+
+    fn start(&mut self, size: u64) {
+        self.left = size;
+        self.pad = padding(size)
+    }
+
+    // Reads to the end of the entry's last block.
+    fn skip(&mut self, from: fn(&mut [u8]) -> Result<usize, Error>) -> Result<Unit, Error> {
+        let b = [0u8; 16384];
+        while self.read(&mut b, from)? != 0 {};
+        self.left = self.pad;
+        self.pad = 0;
+        while self.read(&mut b, from)? != 0 {};
+        Ok(())
+    }
+
+    // The bytes of an entry that describes the next one.
+    fn held(
+        &mut self,
+        size: u64,
+        from: fn(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<Buf<u8>, Error> with Alloc {
+        if LONGEST < size { return Err(TooLong) };
+        self.start(size);
+        let all: Buf<u8> = Buf::new();
+        // Room is made for what comes, not for what the header promises.
+        let b = [0u8; BLOCK];
+        loop {
+            let n = self.read(&mut b, |b| from(b))?;
+            if n == 0 { return Ok(all) };
+            all.extend_from_slice(&b[..n])
+        }
+    }
+
+    fn name(
+        &mut self,
+        size: u64,
+        from: fn(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<Buf<u8>, Error> with Alloc {
+        Ok(text(&self.held(size, from)?).to_buf())
+    }
+}
+
+// Fills `b` from the source but for what it ends before, and answers how much there was.
+fn read_full(
+    b: &mut [u8],
+    from: fn(&mut [u8]) -> Result<usize, Error>,
+) -> Result<usize, Error> ensures Ok(n) => n <= b.len {
+    let got = 0usize;
+    while got < b.len() {
+        let n = from(&mut b[got..])?;
+        if n == 0 { return Ok(got) };
+        if b.len() - got < n { return Err(System(InputOutputError)) };
+        got +%= n
+    };
+    Ok(b.len())
+}
+
+// The zeros that fill the last block of `size` bytes.
+fn padding(size: u64) -> u64 {
+    0 -% size & 511
+}
+
+// What pax records and GNU's long names say of the entry after them.
+struct Records {
+    path: Option<Buf<u8>> = None,
+    link: Option<Buf<u8>> = None,
+    size: Option<u64> = None,
+    mtime: Option<Int> = None,
+    // A file with holes, whose bytes here are not the file's.
+    sparse: Bool = false,
+}
+
+impl Clone for Records = DeriveClone;
+
+impl Records {
+    // Reads records `<length> <key>=<value>\n`, the length that of the whole record. An empty value
+    // takes back what was said before.
+    fn read(&mut self, records: &[u8]) -> Result<Unit, Error> with Alloc {
+        let rest = records;
+        while !rest.is_empty() {
+            let (len, _) = rest.split_once(b' ') ?? return Err(BadHeader);
+            let digits = len.len();
+            let len = len.parse_usize().ok() ?? return Err(BadHeader);
+            if rest.len() < len || len <= digits { return Err(BadHeader) };
+            let [b' ', record @ .., b'\n'] = &rest[digits..len] else { return Err(BadHeader) };
+            rest = &rest[len..];
+            let (key, value) = record.split_once(b'=') ?? return Err(BadHeader);
+            match key {
+                b"path" if value.is_empty() => self.path = None,
+                b"linkpath" if value.is_empty() => self.link = None,
+                b"size" if value.is_empty() => self.size = None,
+                b"mtime" if value.is_empty() => self.mtime = None,
+                b"path" => self.path = Some(text(value).to_buf()),
+                b"linkpath" => self.link = Some(text(value).to_buf()),
+                b"size" => self.size = Some(value.parse_u64().ok() ?? return Err(BadHeader)),
+                b"mtime" => {
+                    let whole = match value.split_once(b'.') {
+                        Some((whole, _)) => whole,
+                        None => value,
+                    };
+                    self.mtime = Some(whole.parse_int().ok() ?? return Err(BadHeader))
+                },
+                // Its path is a made-up one.
+                b"GNU.sparse.name" => {
+                    self.sparse = true;
+                    self.path = Some(text(value).to_buf())
+                },
+                _ if key.starts_with(b"GNU.sparse.") => self.sparse = true,
+                _ => (),
+            }
+        };
+        Ok(())
+    }
+}
+
+// The entry of the header `h`.
+fn entry(h: &[u8; BLOCK], letter: u8, size: u64, more: Records) -> Result<Entry, Error> with Alloc {
+    let Records { path, link, size: long, mtime, sparse } = more;
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let path = Buf::new();
+            // GNU's header has other things where ustar's has the front of a long path.
+            if &h[257..263] == b"ustar\0" && h[345] != 0 {
+                path.extend_from_slice(text(&h[345..500]));
+                path.push(b'/')
+            };
+            path.extend_from_slice(text(&h[..100]));
+            path
+        },
+    };
+    let kind = match letter {
+        _ if sparse => Sparse,
+        b'S' => Sparse,
+        b'1' => Hardlink,
+        b'2' => Symlink,
+        // GNU's has the names in it for its bytes.
+        b'5' | b'D' => Directory,
+        // The rest of a file that began in another archive is none here.
+        t if t is b'3' | b'4' | b'6' | b'M' => Special(t),
+        // Before there were types a directory was a name with a slash.
+        _ => if path.ends_with(b"/") { Directory } else { File },
+    };
+    Ok(Entry {
+        path,
+        kind,
+        link: link ?? text(&h[157..257]).to_buf(),
+        size: long ?? size,
+        mode: (number(&h[100..108])? & 0o7777).wrap::<u32>(),
+        mtime: mtime ?? number(&h[136..148])?.wrap::<Int>(),
+    })
+}
+
+// A field up to its first zero.
+fn text(field: &[u8]) -> &[u8] {
+    match field.split_once(0) {
+        Some((text, _)) => text,
+        None => field,
+    }
+}
+
+// A number in octal digits among spaces and zeros, or, its first bit set, in GNU's 256ths: 0 where
+// there are no digits.
+fn number(field: &[u8]) -> Result<u64, Error> {
+    if let [first, rest @ ..] = field && *first & 0x80 != 0 {
+        // A negative one has all of its high bits set.
+        let v = if *first & 0x40 != 0 { u64::MAX } else { 0 };
+        v = v << 6 | u64::from(*first & 0x3F);
+        for &x in rest {
+            if !(v >> 55 is 0 | 0x1FF) { return Err(BadHeader) };
+            v = v << 8 | u64::from(x)
+        };
+        return Ok(v)
+    };
+    let digits = text(field).trim();
+    if digits.is_empty() { return Ok(0) };
+    digits.parse_uint_radix(8).map_err(|_| BadHeader)
+}
+
+/// Whether `h` is a header: its checksum, the sum of its bytes with spaces for the field itself, is
+/// right.
+pub fn is_header(h: &[u8; BLOCK]) -> Bool {
+    let Ok(want) = number(&h[148..156]) else { return false };
+    // Some old programs added the bytes up as signed ones.
+    let (sum, signed) = (0u64, 0u64);
+    for &x in h, i in 0.. {
+        let x = if 148 <= i < 156 { b' ' } else { x };
+        sum +%= u64::from(x);
+        signed +%= i64::from(x.wrap::<i8>()).wrap::<u64>()
+    };
+    want == sum || want == signed
+}
+
+/// Appends to `out` the header of `e`: one block or, where a name or a number is too long for one,
+/// three or more.
+pub fn put_header(out: &mut Buf<u8>, e: &Entry) with Alloc {
+    let records: Buf<u8> = Buf::new();
+    let (prefix, name) = in_two(&e.path) ?? {
+        put_record(&mut records, "path", &e.path);
+        (b"", clip(&e.path))
+    };
+    if 100 < e.link.len() { put_record(&mut records, "linkpath", &e.link) };
+    if !fits(e.size, 11) {
+        put_record(&mut records, "size", String::from_fmt(f"{e.size}").as_bytes())
+    };
+    let mtime = e.mtime.wrap::<u64>();
+    if !fits(mtime, 11) {
+        put_record(&mut records, "mtime", String::from_fmt(f"{e.mtime}").as_bytes())
+    };
+    if !records.is_empty() {
+        let size = records.len().wrap::<u64>();
+        let name = Buf::from_slice(b"PaxHeaders/");
+        name.extend_from_slice(Path::new(&e.path).file_name() ?? b"-");
+        put_block(out, b'x', b"", clip(&name), b"", 0o644, size, 0);
+        out.extend_from_slice(&records);
+        put_padding(out, size)
+    };
+    let kind = match e.kind {
+        File => b'0',
+        Hardlink => b'1',
+        Symlink => b'2',
+        Directory => b'5',
+        Sparse => b'S',
+        Special(t) => t,
+    };
+    put_block(out, kind, prefix, name, clip(&e.link), e.mode, e.size, mtime)
+}
+
+/// Appends the zeros that fill the last block of an entry of `size` bytes.
+pub fn put_padding(out: &mut Buf<u8>, size: u64) with Alloc {
+    out.extend_zeroed(padding(size).wrap::<usize>());
+}
+
+/// Appends what ends an archive.
+pub fn put_end(out: &mut Buf<u8>) with Alloc {
+    out.extend_zeroed(2 *% BLOCK);
+}
+
+// Writes as much of `b` as fits into a field of a header.
+fn put_field(field: &mut [u8], b: &[u8]) {
+    let _ = read_slice(b, &mut 0, field);
+}
+
+fn put_block(
+    out: &mut Buf<u8>,
+    kind: u8,
+    prefix: &[u8],
+    name: &[u8],
+    link: &[u8],
+    mode: u32,
+    size: u64,
+    mtime: u64,
+) with Alloc {
+    let h = [0u8; BLOCK];
+    put_field(&mut h[..100], name);
+    octal(&mut h[100..107], u64::from(mode));
+    octal(&mut h[108..115], 0);
+    octal(&mut h[116..123], 0);
+    // What does not fit stands in a record.
+    octal(&mut h[124..135], if fits(size, 11) { size } else { 0 });
+    octal(&mut h[136..147], if fits(mtime, 11) { mtime } else { 0 });
+    (&mut h[148..156]).fill(b' ');
+    h[156] = kind;
+    put_field(&mut h[157..257], link);
+    put_field(&mut h[257..265], b"ustar\x0000");
+    put_field(&mut h[345..500], prefix);
+    let sum: u64 = 0;
+    for &x in &h { sum +%= u64::from(x) };
+    octal(&mut h[148..154], sum);
+    h[154] = 0;
+    out.extend_from_slice(&h)
+}
+
+// Writes `v` in as many octal digits as `field` has bytes.
+fn octal(field: &mut [u8], v: u64) {
+    let v = v;
+    let i = field.len();
+    while 0 < i {
+        i -= 1;
+        field[i] = b'0' | (v & 7).wrap::<u8>();
+        v >>= 3
+    }
+}
+
+fn fits(v: u64, digits: u64) -> Bool {
+    v >> (digits *% 3 & 63) == 0
+}
+
+// The front of a name, for a field whose record holds all of it.
+fn clip(name: &[u8]) -> &[u8] {
+    if 100 < name.len() { &name[..100] } else { name }
+}
+
+// A path as ustar's two fields, with the slash between them left out: the second has 100 bytes and
+// the first 155.
+fn in_two(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    if path.len() <= 100 { return Some((b"", path)) };
+    for &x in path, i in 0.. {
+        if 155 < i { return None };
+        if x == b'/' && 0 < i && path.len() - i <= 101 && i + 1 < path.len() {
+            return Some((&path[..i], &path[i + 1..]))
+        }
+    };
+    None
+}
+
+// Appends the record `<length> <key>=<value>\n`, whose length counts its own digits.
+fn put_record(out: &mut Buf<u8>, key: Str, value: &[u8]) with Alloc {
+    let rest = key.len() +% value.len() +% 3;
+    let len = rest +% 1;
+    while len != rest +% digits(len) { len = rest +% digits(len) };
+    put_uint(out, len.wrap::<u64>());
+    out.push(b' ');
+    out.extend_from_str(key);
+    out.push(b'=');
+    out.extend_from_slice(value);
+    out.push(b'\n')
+}
+
+fn digits(n: usize) -> usize {
+    let d = 1usize;
+    let m = n;
+    while 10 <= m {
+        m /= 10;
+        d +%= 1
+    };
+    d
+}
+
+fn sample(path: &[u8], kind: Kind, link: &[u8], size: u64, mtime: Int) -> Entry with Alloc {
+    Entry { path: path.to_buf(), kind, link: link.to_buf(), size, mode: 0o640, mtime }
+}
+
+// The entries of the tar file `b`, their bytes passed over.
+fn entries(b: &[u8]) -> Result<Buf<Entry>, Error> with Alloc {
+    let all: Buf<Entry> = Buf::new();
+    let t = TarReader::new();
+    let at = 0usize;
+    while let Some(e) = t.next(|to| Ok(read_slice(b, &mut at, to)?))? { all.push(e) };
+    Ok(all)
+}
+
+// Each way a header can hold a name and a number: as it is, cut in two at a slash, and in a record.
+#[test]
+fn what_is_put_is_read() with Alloc, Panic {
+    let long = b"0123456789".repeat(25).expect("a name");
+    let deep = [&long[..150], b"/", &long[..99]].concat_views();
+    for e in &[
+        sample(b"a", File, b"", 3, 1_700_000_000),
+        sample(b"d/", Directory, b"", 0, 0),
+        sample(b"l", Symlink, b"../a", 0, 1),
+        sample(b"h", Hardlink, b"a", 0, 1),
+        sample(&long[..100], File, b"", 0, 1),
+        sample(&deep, File, b"", 0, 1),
+        sample(&long, Symlink, &long, 0, 1),
+        // Before 1970, and past the eleven digits of a time.
+        sample(b"old", File, b"", 0, -5),
+        sample(b"new", File, b"", 0, 1 << 34),
+    ] {
+        let out: Buf<u8> = Buf::new();
+        put_header(&mut out, e);
+        out.extend_zeroed(e.size.wrap::<usize>());
+        put_padding(&mut out, e.size);
+        put_end(&mut out);
+        assert_eq(out.len() % BLOCK, 0);
+        let got = assert_ok(entries(&out));
+        assert_eq(got.len(), 1);
+        assert_eq_ref(&got[0], e)
+    }
+}
+
+#[test]
+fn a_size_past_eleven_digits_stands_in_a_record() with Alloc, Panic {
+    let e = sample(b"big", File, b"", 1 << 33, 1);
+    let out: Buf<u8> = Buf::new();
+    put_header(&mut out, &e);
+    let (t, at) = (TarReader::new(), 0usize);
+    let got = assert_some(assert_ok(t.next(|b| Ok(read_slice(&out, &mut at, b)?))));
+    assert_eq(got.size, 1 << 33)
+}
+
+#[test]
+fn numbers_in_every_notation() with Panic, Free {
+    assert_eq(number(b"0000644\0"), Ok(0o644));
+    assert_eq(number(b"   644 \0"), Ok(0o644));
+    assert_eq(number(b"\0\0\0"), Ok(0));
+    assert_eq(number(b"\x80\0\0\0\0\0\0\x02\0\0\0\0"), Ok(1 << 33));
+    assert_eq(
+        number(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfb").map(|n| n.wrap::<Int>()),
+        Ok(-5),
+    );
+    // Past 64 bits, and no number at all.
+    assert(number(b"\x80\x01\0\0\0\0\0\0\0\0\0\0").is_err(), "a number of 80 bits passed");
+    assert(number(b"12x").is_err(), "12x passed")
+}
+
+#[test]
+fn records_that_are_wrong_are_refused() with Alloc, Panic {
+    for text in [
+        b"11 path=a\n",
+        b"9 path=a\n9",
+        b"x path=a\n",
+        b"9 path=a ",
+        b"2 \n",
+        b"9 size=x\n",
+        b"99999999999999999999 a=b\n",
+    ] {
+        let r = Records {};
+        assert(r.read(text) is Err(BadHeader), "a wrong record passed")
+    };
+    let r = Records {};
+    assert_ok(r.read(b"9 path=a\n12 comment=\n19 mtime=12.250000\n"));
+    assert_eq(r.path.take(), Some(Buf::from_slice(b"a")));
+    assert_eq(r.mtime, Some(12))
+}
+
+#[test]
+fn an_archive_that_is_cut_or_none() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let e = sample(b"a", File, b"", 600, 1);
+    put_header(&mut out, &e);
+    out.extend_zeroed(1024);
+    assert_eq(assert_ok(entries(&out)).len(), 1);
+    assert(entries(&out[..1100]) is Err(CutShort), "cut in the bytes");
+    assert(entries(&out[..100]) is Err(NotArchive), "cut in the first header");
+    out[0] = b'b';
+    assert(entries(&out) is Err(NotArchive), "the checksum is another");
+    // A name that promises a gigabyte takes no more memory than there is.
+    let huge: Buf<u8> = Buf::new();
+    put_block(&mut huge, b'L', b"", b"x", b"", 0, 1 << 30, 0);
+    assert(entries(&huge) is Err(TooLong), "a name of a gigabyte")
+}
+
+#[test]
+fn records_for_every_entry_and_for_the_next() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let block = |kind: u8, text: &[u8]| {
+        put_block(&mut out, kind, b"", b"own", b"", 0o644, text.len().wrap::<u64>(), 0);
+        out.extend_from_slice(text);
+        put_padding(&mut out, text.len().wrap::<u64>())
+    };
+    block(b'V', b"");
+    block(b'g', b"12 path=all\n");
+    block(b'0', b"one");
+    block(b'x', b"13 path=next\n");
+    block(b'0', b"");
+    block(b'x', b"8 path=\n");
+    block(b'0', b"");
+    // A list of names, and a file with holes, pass with their bytes.
+    block(b'D', b"Yone\0\0");
+    block(b'S', b"stored");
+    // A link that brings the bytes of its file, and one whose header counts what is not there.
+    let body = [b'x'; 700];
+    block(b'1', &body);
+    put_block(&mut out, b'1', b"", b"h", b"own", 0o644, 700, 0);
+    put_block(&mut out, b'0', b"", b"after", b"", 0o644, 0, 0);
+    let names: Buf<u8> = Buf::new();
+    for e in &assert_ok(entries(&out)) {
+        names.extend_from_slice(&e.path);
+        names.push(b' ')
+    };
+    assert_eq(&names[..], b"all next own all all all all all ")
+}

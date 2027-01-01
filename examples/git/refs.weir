@@ -1,0 +1,441 @@
+//! Names of commits: branches, tags, `HEAD`, and what a user may write for one, `main~2`.
+use error::{Error, Files, Objects, at, if_there};
+use lock::{release, replace, take};
+use object::{Commit, Id, Kind, Person};
+use std::buf::{Buf};
+use std::fs::{Dir};
+use std::memfs::{MemFs, root};
+use std::path::{Path};
+use std::string::{String, append_fmt};
+use std::test::{assert, assert_eq, assert_ok, assert_some};
+use store::{Store, put_plain};
+
+/// What `HEAD` holds.
+pub enum Head {
+    /// The branch of this full name, `refs/heads/main`, which may have no commit yet.
+    Branch(Buf<u8>),
+    /// A commit, on no branch.
+    Detached(Id),
+}
+
+/// What `HEAD` of the repository `git` holds.
+pub fn head(git: &Dir) -> Result<Head, Error> with Files {
+    let text = at(b"HEAD", git.read_all(b"HEAD"))?;
+    match parse(&text) {
+        Some(To(name)) => Ok(Branch(Buf::from_slice(name))),
+        Some(Is(id)) => Ok(Detached(id)),
+        None => Err(Damaged(Buf::from_slice(b"HEAD"), "it names no commit")),
+    }
+}
+
+/// The commit `HEAD` stands for: `None` on a branch that has none yet.
+pub fn head_commit(git: &Dir) -> Result<Option<Id>, Error> with Files {
+    lookup(git, b"HEAD")
+}
+
+// What a file of a name holds.
+enum Target {
+    To(&[u8]),
+    Is(Id),
+}
+
+fn parse(text: &[u8]) -> Option<Target> {
+    let text = text.trim_end();
+    match text.strip_prefix(b"ref:") {
+        Some(name) => Some(To(name.trim())),
+        None => Some(Is(Id::parse(text)?)),
+    }
+}
+
+/// What the full name `name` (`HEAD`, `refs/heads/main`) stands for; `None` when there is none.
+pub fn lookup(git: &Dir, name: &[u8]) -> Result<Option<Id>, Error> with Files {
+    let name = Buf::from_slice(name);
+    // A name may stand for another, that one for a third: git follows five.
+    for _ in 0..5 {
+        if !is_safe(&name) { return Ok(None) };
+        match git.read_all(&name) {
+            Ok(text) => match parse(&text) {
+                Some(Is(id)) => return Ok(Some(id)),
+                Some(To(next)) => name = Buf::from_slice(next),
+                None => return Err(Damaged(name, "it names no commit")),
+            },
+            Err(NotFound | NotADirectory | IsADirectory) => return packed(git, &name),
+            Err(why) => return Err(File(name, why)),
+        }
+    };
+    Err(Damaged(name, "it stands for itself"))
+}
+
+// The name in `packed-refs`, where git gathers those that seldom change.
+fn packed(git: &Dir, name: &[u8]) -> Result<Option<Id>, Error> with Files {
+    let text = if_there(b"packed-refs", git.read_all(b"packed-refs"))? ?? return Ok(None);
+    for line in text.lines() {
+        // `^` starts what a tag of the line before stands for, `#` a comment.
+        if let Some((id, there)) = line.split_once(b' ') && there == name {
+            if let Some(id) = Id::parse(id) { return Ok(Some(id)) }
+        }
+    };
+    Ok(None)
+}
+
+/// Whether `name` can be a name's, by the rules of `git check-ref-format`. One that is not could
+/// reach a file that is no name's.
+pub fn is_safe(name: &[u8]) -> Bool {
+    if name.is_empty() || name.ends_with(b"/") || name.ends_with(b".") || name == b"@" {
+        return false
+    };
+    for part in name.split(b'/') {
+        if part.is_empty() || part.starts_with(b".") || part.ends_with(b".lock") { return false }
+    };
+    for &b in name {
+        if b <= b' ' || b is 127 | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\' { return false }
+    };
+    name.find(b"..").is_none() && name.find(b"@{").is_none()
+}
+
+/// A name of `git` that cannot be beside `name`: `a` or `a/b/c` for `a/b`, whose files would be each
+/// other's directories.
+pub fn in_way(git: &Dir, name: &[u8]) -> Result<Option<Buf<u8>>, Error> with Objects {
+    let up = Path::new(name).parent();
+    while let Some(dir) = up && dir.as_bytes().starts_with(b"refs/") {
+        if lookup(git, dir.as_bytes())?.is_some() {
+            return Ok(Some(Buf::from_slice(dir.as_bytes())))
+        };
+        up = dir.parent()
+    };
+    let beneath = Buf::from_slice(name);
+    beneath.push(b'/');
+    if let Some(text) = if_there(b"packed-refs", git.read_all(b"packed-refs"))? {
+        for line in text.lines() {
+            if let Some((_, there)) = line.split_once(b' ') && there.starts_with(&beneath) {
+                return Ok(Some(Buf::from_slice(there)))
+            }
+        }
+    };
+    first_beneath(git, &beneath)
+}
+
+// A file at any depth in the directory `path`, which ends in `/`.
+fn first_beneath(git: &Dir, path: &[u8]) -> Result<Option<Buf<u8>>, Error> with Objects {
+    let dir = if_there(path, git.open_dir(path))? ?? return Ok(None);
+    for e in &at(path, dir.read_dir())? {
+        let inner = Buf::from_slice(path);
+        inner.extend_from_slice(e.file_name());
+        if !e.file_type().is_dir() { return Ok(Some(inner)) };
+        inner.push(b'/');
+        if let Some(found) = first_beneath(git, &inner)? { return Ok(Some(found)) }
+    };
+    Ok(None)
+}
+
+/// Makes the full name `name` stand for `now`, and adds a line to its log: who did it, and what.
+/// Refuses when the name no longer stands for `old`.
+pub fn update(
+    git: &Dir,
+    name: &[u8],
+    old: Option<Id>,
+    now: Id,
+    who: Person,
+    what: &[u8],
+) -> Result<Unit, Error> with Objects {
+    let text: Buf<u8> = Buf::new();
+    append_fmt(&mut text, f"{now}\n");
+    take(git, name)?;
+    match lookup(git, name) {
+        Ok(there) if there == old => (),
+        other => {
+            release(git, name);
+            other?;
+            return Err(Refused(String::from_fmt(f"{name} was moved by another git")))
+        },
+    };
+    // Names that went may have left empty directories where this one goes.
+    let dir = Buf::from_slice(name);
+    dir.push(b'/');
+    if git.open_dir(name).is_ok() && first_beneath(git, &dir) is Ok(None) {
+        let _ = git.remove_dir_all(name);
+    };
+    replace(git, name, &text)?;
+    log(git, name, old, now, who, what)
+}
+
+/// Makes `HEAD` hold `head`, which stands for `now`, and adds a line to its log.
+pub fn set_head(
+    git: &Dir,
+    head: &Head,
+    old: Option<Id>,
+    now: Id,
+    who: Person,
+    what: &[u8],
+) -> Result<Unit, Error> with Files {
+    let text: Buf<u8> = Buf::new();
+    match head {
+        Branch(name) => {
+            text.extend_from_slice(b"ref: ");
+            text.extend_from_slice(name);
+            text.push(b'\n')
+        },
+        Detached(id) => append_fmt(&mut text, f"{id}\n"),
+    };
+    take(git, b"HEAD")?;
+    replace(git, b"HEAD", &text)?;
+    log(git, b"HEAD", old, now, who, what)
+}
+
+/// Adds a line to the log of the name `name`: `HEAD`'s is what `git reflog` shows.
+pub fn log(
+    git: &Dir,
+    name: &[u8],
+    old: Option<Id>,
+    now: Id,
+    who: Person,
+    what: &[u8],
+) -> Result<Unit, Error> with Files {
+    let path = Buf::from_slice(b"logs/");
+    path.extend_from_slice(name);
+    if let Some(dir) = Path::new(&path).parent() {
+        at(dir.as_bytes(), git.create_dir_all(dir.as_bytes()))?
+    };
+    let line: Buf<u8> = Buf::new();
+    append_fmt(&mut line, f"{old ?? Id::ZERO} {now} ");
+    who.put(&mut line);
+    line.push(b'\t');
+    line.extend_from_slice(what);
+    line.push(b'\n');
+    let w = at(&path, git.append(&path))?;
+    at(&path, w.write_all(&line))?;
+    at(&path, w.close())
+}
+
+/// The object `text` names: a name (`HEAD`, `main`, `v1.0`, `origin/main`), or four digits or more
+/// of an object's, then any of `~3`, `^`, `^2` and `^{tree}`.
+pub fn resolve(git: &Dir, store: &Store, text: &[u8]) -> Result<Id, Error> with Objects {
+    let end = text.find_any(b"~^") ?? text.len();
+    let (base, rest) = text.try_split_at(end) ?? (text, &[]);
+    let id = named(git, store, base)? ?? return Err(
+        Refused(String::from_fmt(f"'{text}' names nothing in this repository")),
+    );
+    while !rest.is_empty() {
+        let (id_, after) = step(store, id, rest)? ?? return Err(
+            Refused(
+                String::from_fmt(
+                    f"'{text}' names nothing: the history is shorter, or it is not written so",
+                ),
+            ),
+        );
+        id = id_;
+        rest = after
+    };
+    Ok(id)
+}
+
+// What the first of the steps in `rest` leads to from `id`, and the steps after it.
+fn step(store: &Store, id: Id, rest: &[u8]) -> Result<Option<(Id, &[u8])>, Error> with Objects {
+    for (word, kind) in [
+        (&b"^{tree}"[..], Some(Kind::Tree)),
+        (b"^{commit}", Some(Kind::Commit)),
+        (b"^{}", None),
+    ] {
+        if let Some(after) = rest.strip_prefix(word) {
+            return Ok(Some((peel(store, id, kind)?, after)))
+        }
+    };
+    let (sign, after) = (rest.first().copied(), rest.get_range(1, rest.len()) ?? &[]);
+    let digits = after.len() -% after.trim_start_with(|b| b in b'0'..=b'9').len();
+    let (number, after) = after.try_split_at(digits) ?? (after, &[]);
+    let n = if number.is_empty() { 1 } else { number.parse_usize().ok() ?? return Ok(None) };
+    let id = peel(store, id, Some(Kind::Commit))?;
+    if sign == Some(b'^') {
+        if n == 0 { return Ok(Some((id, after))) };
+        let up = parent(store, id, n -% 1)? ?? return Ok(None);
+        return Ok(Some((up, after)))
+    };
+    for _ in 0..n { id = parent(store, id, 0)? ?? return Ok(None) };
+    Ok(Some((id, after)))
+}
+
+fn parent(store: &Store, id: Id, i: usize) -> Result<Option<Id>, Error> with Objects {
+    let data = store.read_as(id, Commit)?;
+    let c = Commit::parse(&data) ?? return Err(Unusable(id, "damaged"));
+    if store.is_end(id) { return Ok(None) };
+    Ok(c.parents.as_slice().get(i).copied())
+}
+
+/// The object of kind `kind` that `id` stands for: what a tag is of, a commit's tree. With no kind,
+/// what a tag is of, whatever that is.
+pub fn peel(store: &Store, id: Id, kind: Option<Kind>) -> Result<Id, Error> with Objects {
+    let id = id;
+    loop {
+        let o = store.read(id)?;
+        if Some(o.kind) == kind { return Ok(id) };
+        id = match (o.kind, kind) {
+            (Tag, _) => tagged(&o.data) ?? return Err(Unusable(id, "damaged")),
+            (_, None) => return Ok(id),
+            (Commit, Some(Tree)) => {
+                let c = Commit::parse(&o.data) ?? return Err(Unusable(id, "damaged"));
+                c.tree
+            },
+            (_, Some(Tree)) => return Err(Unusable(id, "not a tree")),
+            _ => return Err(Unusable(id, "not a commit")),
+        }
+    }
+}
+
+// The object a tag's bytes name.
+fn tagged(data: &[u8]) -> Option<Id> {
+    let (key, id) = data.lines().next()?.split_once(b' ')?;
+    if key == b"object" { Id::parse(id) } else { None }
+}
+
+// The object `base` names.
+fn named(git: &Dir, store: &Store, base: &[u8]) -> Result<Option<Id>, Error> with Files {
+    let base = if base == b"@" { b"HEAD" } else { base };
+    if let Some(id) = Id::parse(base) { return Ok(Some(id)) };
+    // The places git looks in, in its order.
+    for (before, after) in [
+        ("", ""),
+        ("refs/", ""),
+        ("refs/tags/", ""),
+        ("refs/heads/", ""),
+        ("refs/remotes/", ""),
+        ("refs/remotes/", "/HEAD"),
+    ] {
+        let name = Buf::from_slice(before.as_bytes());
+        name.extend_from_slice(base);
+        name.extend_from_str(after);
+        // Of the files of `.git` itself only the names in capitals are a commit's.
+        if before == ""
+            && !base.starts_with(b"refs/")
+            && base.iter().any(|b| !(*b is b'A'..=b'Z' | b'_'))
+        {
+            continue
+        };
+        if let Some(id) = lookup(git, &name)? { return Ok(Some(id)) }
+    };
+    if base.len() < 4 { return Ok(None) };
+    let found = store.starting(base)?;
+    match &found[..] {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        _ => Err(
+            Refused(
+                String::from_fmt(f"'{base}' is short for {found.len()} objects: give more digits"),
+            ),
+        ),
+    }
+}
+
+fn someone() -> Person with Panic {
+    assert_some(Person::parse(b"A <a@b> 7 +0100"))
+}
+
+// Makes `git` a repository of three commits in a row, on no branch yet, and answers their names.
+fn sample(git: &Dir) -> (Store, Buf<Id>) with Files, Panic {
+    git.create_dir_all(b"objects").expect("made");
+    git.write_all(b"HEAD", b"ref: refs/heads/main\n").expect("written");
+    let store = assert_ok(Store::open(git));
+    let ids: Buf<Id> = Buf::new();
+    let tree = put_plain(git, Tree, b"");
+    for i in 0..3 {
+        let text: Buf<u8> = Buf::new();
+        append_fmt(&mut text, f"tree {tree}\n");
+        if let Some(&up) = ids.last() { append_fmt(&mut text, f"parent {up}\n") };
+        append_fmt(
+            &mut text,
+            f"author A <a@b> {i} +0000\ncommitter A <a@b> {i} +0000\n\nsubject {i}\n",
+        );
+        ids.push(put_plain(git, Commit, &text))
+    };
+    (store, ids)
+}
+
+#[test]
+fn a_name_is_made_moved_and_logged() with Alloc, Lock, Loopback, Panic {
+    with MemFs(slots());
+    let git = root().expect("a root");
+    let (_, ids) = sample(&git);
+    assert(assert_ok(head(&git)) is Branch(_), "on a branch");
+    assert_eq(assert_ok(head_commit(&git)), None);
+    assert_ok(update(&git, b"refs/heads/main", None, ids[0], someone(), b"commit: one"));
+    assert_ok(update(&git, b"refs/heads/main", Some(ids[0]), ids[1], someone(), b"commit: two"));
+    assert_eq(assert_ok(head_commit(&git)), Some(ids[1]));
+    let late = update(&git, b"refs/heads/main", Some(ids[0]), ids[2], someone(), b"commit: late");
+    assert(late is Err(Refused(_)), "moved meanwhile");
+    assert(git.open(b"refs/heads/main.lock").is_err(), "no lock is left");
+    for (name, way) in &[
+        (b"refs/heads/main/x", b"refs/heads/main"),
+        (b"refs/heads", b"refs/heads/main"),
+        (b"refs/heads/mainly", b""),
+    ] { assert_eq(&(assert_ok(in_way(&git, *name)) ?? Buf::new())[..], *way) };
+    let log = git.read_all(b"logs/refs/heads/main").expect("a log");
+    let want = String::from_fmt(
+        f"{Id::ZERO} {ids[0]} A <a@b> 7 +0100\tcommit: one\n{ids[0]} {ids[1]} A <a@b> 7 +0100\tcommit: two\n",
+    );
+    assert_eq(&log[..], want.as_bytes());
+    assert_ok(set_head(&git, &Detached(ids[2]), Some(ids[1]), ids[2], someone(), b"checkout"));
+    assert_eq(assert_ok(head_commit(&git)), Some(ids[2]))
+}
+
+#[test]
+fn what_a_user_writes_names_a_commit() with Alloc, Lock, Loopback, Panic {
+    with MemFs(slots());
+    let git = root().expect("a root");
+    let (store, ids) = sample(&git);
+    let packed: Buf<u8> = Buf::new();
+    append_fmt(
+        &mut packed,
+        f"# pack-refs with: peeled\n{ids[1]} refs/tags/v1\n{ids[0]} refs/heads/main\n",
+    );
+    git.write_all(b"packed-refs", &packed).expect("written");
+    // A file of its own comes before the packed one.
+    assert_ok(update(&git, b"refs/heads/main", Some(ids[0]), ids[2], someone(), b"commit"));
+    let whole = String::from_fmt(f"{ids[0]}");
+    for (text, i) in &[
+        (b"HEAD", 2usize),
+        (b"@", 2),
+        (b"main", 2),
+        (b"heads/main", 2),
+        (b"refs/heads/main", 2),
+        (b"v1", 1),
+        (whole.as_bytes(), 0),
+        (&whole.as_bytes()[..7], 0),
+    ] { assert_eq(resolve(&git, &store, *text).map_err(|_| "unresolved"), Ok(ids[*i])) };
+    for text in &[b"nothing", b"../HEAD", b"", b"config", b"~1"] {
+        assert(resolve(&git, &store, *text) is Err(Refused(_)), "names nothing")
+    }
+}
+
+#[test]
+fn steps_lead_back_through_the_history() with Alloc, Lock, Loopback, Panic {
+    with MemFs(slots());
+    let git = root().expect("a root");
+    let (store, ids) = sample(&git);
+    git.write_all(b"HEAD", String::from_fmt(f"{ids[2]}\n").as_bytes()).expect("written");
+    assert_eq(assert_ok(resolve(&git, &store, b"@~1^0~")), ids[0]);
+    assert(resolve(&git, &store, b"HEAD~3") is Err(Refused(_)), "before the first commit");
+    let tree = assert_ok(resolve(&git, &store, b"HEAD^{tree}"));
+    assert(store.read_as(tree, Tree).is_ok(), "a tree")
+}
+
+#[test]
+fn a_name_that_leaves_its_place_is_none() with Panic {
+    for name in &[b"refs/heads/a", b"HEAD", b"a.b", b"v1.0-rc1"] {
+        assert(is_safe(*name), "a name")
+    };
+    for name in &[
+        b"",
+        b"/a",
+        b"a/",
+        b"a//b",
+        b"../a",
+        b"a/../b",
+        b".a",
+        b"a.lock",
+        b"a b",
+        b"a~1",
+        b"a:b",
+        b"a\\b",
+        b"a@{b",
+        b"a.",
+    ] { assert(!is_safe(*name), "no name") }
+}

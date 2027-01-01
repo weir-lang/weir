@@ -1,0 +1,466 @@
+//! The keys and their values, when each is to go, who watches it, and the log of what changed.
+//! Nothing here knows of clients or of the network: the time and the seed of its hashes are given.
+use std::btree::{BTreeMap};
+use std::buf::{Buf};
+use std::cmp::{Ord};
+use std::deque::{Deque};
+use std::map::{HashMap};
+use std::rand::{Xoshiro};
+use std::set::{HashSet};
+use std::string::{Display, Fmt};
+use key::{Key};
+use ranked::{Ranked};
+use resp::{Reply, Request};
+
+/// Why a command did nothing.
+pub enum Refusal: copy {
+    /// The text a client is told, its code first.
+    Say(Str),
+    /// An expiry no key can have, given to the command of this name.
+    Expiry(Str),
+}
+
+pub const WRONG_TYPE: Refusal = Say(
+    "WRONGTYPE Operation against a key holding the wrong kind of value",
+);
+pub const NOT_INTEGER: Refusal = Say("ERR value is not an integer or out of range");
+pub const NOT_FLOAT: Refusal = Say("ERR value is not a valid float");
+pub const NOT_POSITIVE: Refusal = Say("ERR value is out of range, must be positive");
+pub const SYNTAX: Refusal = Say("ERR syntax error");
+pub const NO_KEY: Refusal = Say("ERR no such key");
+pub const OUTSIDE: Refusal = Say("ERR index out of range");
+pub const TOO_LONG: Refusal = Say("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
+
+impl Display for Refusal {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Say(text) => text.fmt(),
+            Expiry(command) => f"ERR invalid expire time in '{command}' command".fmt(),
+        }
+    }
+}
+
+/// What a key holds. A list, a hash or a set that comes to be empty takes its key with it.
+pub enum Value {
+    Text(Buf<u8>),
+    List(Box<Deque<Buf<u8>>>),
+    Fields(Box<HashMap<Key, Buf<u8>>>),
+    Members(Box<HashSet<Key>>),
+    Sorted(Box<Ranked>),
+}
+
+impl Value {
+    pub fn kind(&self) -> Str {
+        match self {
+            Text(_) => "string",
+            List(_) => "list",
+            Fields(_) => "hash",
+            Members(_) => "set",
+            Sorted(_) => "zset",
+        }
+    }
+
+    fn is_empty(&self) -> Bool {
+        match self {
+            Text(_) => false,
+            List(l) => l.is_empty(),
+            Fields(h) => h.is_empty(),
+            Members(s) => s.is_empty(),
+            Sorted(z) => z.len() == 0,
+        }
+    }
+}
+
+/// The deadline of a key that stays.
+pub const NEVER: Int = Int::MAX;
+
+/// A key's value and when the key goes, in milliseconds since 1970.
+pub struct Entry {
+    pub value: Value,
+    pub until: Int,
+}
+
+// What was done to the keys, in the order it was done: commands that do it again, at whatever time
+// and whatever the random numbers are then. A key whose time has come is taken out by a `DEL` ahead
+// of the command that met it, so that a command finds on reading back the keys it found when it ran.
+struct Log {
+    on: Bool,
+    text: Reply,
+    // Every byte ever logged, those taken away included: a place in the log for a client to wait for.
+    end: u64,
+    // Where the last command that changed something ends. What time alone took out comes after it,
+    // and nobody waits for that.
+    needed: u64,
+    // Whether the command that runs has logged what it did in words of its own.
+    said: Bool,
+}
+
+impl Log {
+    // Adds the command that `put` writes.
+    fn write(&mut self, put: fn(&mut Reply) with Alloc) with Alloc, Panic {
+        if !self.on { return };
+        let had = self.text.bytes.len();
+        put(&mut self.text);
+        self.end += u64::from(self.text.bytes.len() - had)
+    }
+}
+
+pub struct Db {
+    entries: HashMap<Key, Entry>,
+    // The keys that are to go, the first to go first.
+    due: BTreeMap<(Int, Key), Unit>,
+    /// The time, in milliseconds since 1970: the same for all that is run together.
+    pub now: Int,
+    log: Log,
+    // Every change ever made, and how many there were when the command that runs began.
+    changes: u64,
+    before: u64,
+    // The clients that watch each key, and those that saw one change.
+    watchers: HashMap<Key, HashSet<u64>>,
+    broken: HashSet<u64>,
+    seed: u64,
+    /// For the commands that answer a random member.
+    pub random: Xoshiro,
+}
+
+impl Db {
+    /// No keys at all. `seed` keys the hashes and starts the random choices: a client that knows it
+    /// could make keys that all fall together.
+    pub fn new(seed: u64) -> Db with Alloc {
+        Db {
+            entries: HashMap::with_seed(seed),
+            due: BTreeMap::new(),
+            now: 0,
+            log: Log { on: false, text: Reply::new(), end: 0, needed: 0, said: false },
+            changes: 0,
+            before: 0,
+            watchers: HashMap::with_seed(seed),
+            broken: HashSet::new(),
+            seed,
+            random: Xoshiro::seed(seed),
+        }
+    }
+
+    /// What the hashes of a set made for this store are keyed by.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    // Looking. No key a command names has had its time: `meet` was asked about each.
+
+    pub fn entry(&self, key: &[u8]) -> Option<&{self} Entry> {
+        self.entries.get_view(key)
+    }
+
+    pub fn has(&self, key: &[u8]) -> Bool {
+        self.entry(key).is_some()
+    }
+
+    pub fn text(&self, key: &[u8]) -> Option<&{self} Buf<u8>> with Throw<Refusal> {
+        match &self.entry(key)?.value {
+            Text(b) => Some(b),
+            _ => throw(WRONG_TYPE),
+        }
+    }
+
+    pub fn list(&self, key: &[u8]) -> Option<&{self} Deque<Buf<u8>>> with Throw<Refusal> {
+        match &self.entry(key)?.value {
+            List(l) => Some(&**l),
+            _ => throw(WRONG_TYPE),
+        }
+    }
+
+    pub fn fields(&self, key: &[u8]) -> Option<&{self} HashMap<Key, Buf<u8>>> with Throw<Refusal> {
+        match &self.entry(key)?.value {
+            Fields(h) => Some(&**h),
+            _ => throw(WRONG_TYPE),
+        }
+    }
+
+    pub fn members(&self, key: &[u8]) -> Option<&{self} HashSet<Key>> with Throw<Refusal> {
+        match &self.entry(key)?.value {
+            Members(s) => Some(&**s),
+            _ => throw(WRONG_TYPE),
+        }
+    }
+
+    pub fn sorted(&self, key: &[u8]) -> Option<&{self} Ranked> with Throw<Refusal> {
+        match &self.entry(key)?.value {
+            Sorted(z) => Some(&**z),
+            _ => throw(WRONG_TYPE),
+        }
+    }
+
+    /// How many keys there are, those whose time has come and that nothing has removed yet among
+    /// them.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// How many of them are to go.
+    pub fn leaving(&self) -> usize {
+        self.due.len()
+    }
+
+    /// The `n`th of `len` keys, in no order that means anything, whether or not its time has come.
+    pub fn entry_at(&self, n: usize) -> Option<(&Key, &Entry)> {
+        self.entries.entry_at(n)
+    }
+
+    /// `entry_at` for who is not to see a key whose time has come.
+    pub fn live_at(&self, n: usize) -> Option<(&Key, &Entry)> {
+        let (k, e) = self.entry_at(n)?;
+        if self.now < e.until { Some((k, e)) } else { None }
+    }
+
+    // Changing. Each command calls `touch`, or `shrunk`, for a key it has changed.
+
+    /// The key's value to be changed, one made by `make` where there is none.
+    pub fn value_or(
+        &mut self,
+        key: &[u8],
+        make: fn(u64) -> Value with Alloc,
+    ) -> &{self} mut Value with Alloc {
+        let seed = self.seed;
+        let e = self.entries.get_or_insert_view(key, |k| {
+            (Key::new(k), Entry { value: make(seed), until: NEVER })
+        });
+        &mut e.value
+    }
+
+    pub fn list_or_new(&mut self, key: &[u8]) -> &{self} mut Deque<Buf<u8>> with
+        Alloc,
+        Throw<Refusal>,
+    {
+        match self.value_or(key, |_| List(Box::new(Deque::new()))) {
+            List(l) => l,
+            _ => throw(WRONG_TYPE),
+        }
+    }
+
+    pub fn fields_or_new(&mut self, key: &[u8]) -> &{self} mut HashMap<Key, Buf<u8>> with
+        Alloc,
+        Throw<Refusal>,
+    {
+        match self.value_or(key, |seed| Fields(Box::new(HashMap::with_seed(seed)))) {
+            Fields(h) => h,
+            _ => throw(WRONG_TYPE),
+        }
+    }
+
+    pub fn members_or_new(&mut self, key: &[u8]) -> &{self} mut HashSet<Key> with
+        Alloc,
+        Throw<Refusal>,
+    {
+        match self.value_or(key, |seed| Members(Box::new(HashSet::with_seed(seed)))) {
+            Members(s) => s,
+            _ => throw(WRONG_TYPE),
+        }
+    }
+
+    pub fn sorted_or_new(&mut self, key: &[u8]) -> &{self} mut Ranked with Alloc, Throw<Refusal> {
+        match self.value_or(key, |seed| Sorted(Box::new(Ranked::new(seed)))) {
+            Sorted(z) => z,
+            _ => throw(WRONG_TYPE),
+        }
+    }
+
+    /// Gives `key` this value and this deadline, whatever it held.
+    pub fn put(&mut self, key: &[u8], value: Value, until: Int) with Alloc {
+        let e = self.entries.get_or_insert_view(key, |k| {
+            (Key::new(k), Entry { value: Text(Buf::new()), until: NEVER })
+        });
+        let before = e.until;
+        e.value = value;
+        e.until = until;
+        self.reschedule(key, before, until);
+        self.touch(key)
+    }
+
+    /// Changes when `key` goes: whether there is such a key.
+    pub fn keep_until(&mut self, key: &[u8], until: Int) -> Bool with Alloc {
+        if !self.has(key) { return false };
+        let Some(e) = self.entries.get_mut_view(key) else { return false };
+        let before = e.until;
+        e.until = until;
+        self.reschedule(key, before, until);
+        self.touch(key);
+        true
+    }
+
+    fn reschedule(&mut self, key: &[u8], before: Int, until: Int) with Alloc {
+        if before == until { return };
+        if before != NEVER {
+            self.due.remove_entry_by(|(t, k)| (*t).cmp(&before).then_with(|| k.bytes().cmp(&key)));
+        };
+        if until != NEVER {
+            self.due.insert((until, Key::new(key)), ());
+        }
+    }
+
+    /// Takes the key out: its value and its deadline.
+    pub fn take(&mut self, key: &[u8]) -> Option<Entry> with Alloc {
+        let (_, e) = self.entries.remove_entry_view(key)?;
+        self.reschedule(key, e.until, NEVER);
+        self.touch(key);
+        Some(e)
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> Bool with Alloc {
+        self.take(key).is_some()
+    }
+
+    /// Takes every key out.
+    pub fn clear(&mut self) with Alloc {
+        for key in self.watchers.keys() {
+            if let Some(ids) = self.watchers.get(key) && self.entries.contains_key(key) {
+                for id in ids {
+                    self.broken.insert(*id);
+                }
+            }
+        };
+        self.changes +%= 1;
+        self.entries = HashMap::with_seed(self.seed);
+        self.due = BTreeMap::new()
+    }
+
+    /// Says that `key` has changed, to whoever watches it.
+    pub fn touch(&mut self, key: &[u8]) with Alloc {
+        self.changes +%= 1;
+        if self.watchers.is_empty() { return };
+        if let Some(ids) = self.watchers.get_view(key) {
+            for id in ids {
+                self.broken.insert(*id);
+            }
+        }
+    }
+
+    /// `touch` for a key that has lost members: one that holds nothing any more goes.
+    pub fn shrunk(&mut self, key: &[u8]) with Alloc {
+        self.touch(key);
+        self.tidy(key)
+    }
+
+    /// Takes `key` out where it holds nothing: one made for members that never came.
+    pub fn tidy(&mut self, key: &[u8]) with Alloc {
+        let gone = match self.entries.get_view(key) {
+            Some(e) => e.value.is_empty(),
+            None => false,
+        };
+        if gone && let Some((_, e)) = self.entries.remove_entry_view(key) {
+            self.reschedule(key, e.until, NEVER)
+        }
+    }
+
+    // Time.
+
+    /// Whether there is a key whose time has come: there is but while `reap` is behind.
+    pub fn is_late(&self) -> Bool {
+        match self.due.first_key_value() {
+            Some(((first, _), _)) => *first <= self.now,
+            None => false,
+        }
+    }
+
+    /// Takes `key` out where its time has come: asked of each key that a command names, before it
+    /// looks at one.
+    pub fn meet(&mut self, key: &[u8]) with Alloc, Panic {
+        let Some(e) = self.entries.get_view(key) else { return };
+        let until = e.until;
+        if self.now < until { return };
+        self.entries.remove_view(key);
+        self.reschedule(key, until, NEVER);
+        self.gone(key)
+    }
+
+    // Logs and tells that a key's time has come.
+    fn gone(&mut self, key: &[u8]) with Alloc, Panic {
+        self.touch(key);
+        self.log.write(|t| t.bulks(&[b"DEL", key]))
+    }
+
+    /// Takes out the keys whose time has come, at most `most` of them: whether there are more.
+    pub fn reap(&mut self, most: usize) -> Bool with Alloc, Panic {
+        let now = self.now;
+        for _ in 0..most {
+            let Some(((_, key), _)) = self.due.pop_first_if(|(t, _), _| *t <= now) else {
+                return false
+            };
+            self.entries.remove(&key);
+            self.gone(key.bytes())
+        };
+        true
+    }
+
+    // Watching.
+
+    /// Has the client `id` told of the next change of `key`.
+    pub fn watch(&mut self, key: &[u8], id: u64) with Alloc {
+        self.watchers.get_or_insert_view(key, |k| (Key::new(k), HashSet::new())).insert(id);
+    }
+
+    /// Ends what `watch` began for these keys: whether one of them changed.
+    pub fn unwatch(&mut self, keys: &[Key], id: u64) -> Bool with Alloc {
+        for key in keys {
+            let Some(ids) = self.watchers.get_mut(key) else { continue };
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.watchers.remove(key);
+            }
+        };
+        self.broken.remove(&id)
+    }
+
+    // The log.
+
+    /// How often anything has changed.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Logs from here on.
+    pub fn start_log(&mut self) {
+        self.log.on = true
+    }
+
+    /// Where the log ends.
+    pub fn log_end(&self) -> u64 {
+        self.log.end
+    }
+
+    /// How far it must be written before a client may be told of what is here.
+    pub fn log_needed(&self) -> u64 {
+        self.log.needed
+    }
+
+    /// Exchanges what was logged since the last call with `spare`, which is empty.
+    pub fn take_log(&mut self, spare: Buf<u8>) -> Buf<u8> {
+        replace(&mut self.log.text.bytes, spare)
+    }
+
+    /// Logs what the command that runs has done, where the command itself would do something else
+    /// another time.
+    pub fn record(&mut self, args: &[&[u8]]) with Alloc, Panic {
+        self.log.said = true;
+        self.log.write(|t| t.bulks(args))
+    }
+
+    /// Says that a command runs from here to `end`.
+    pub fn begin(&mut self) {
+        self.before = self.changes;
+        self.log.said = false
+    }
+
+    /// Logs the command that ran as it was given, if it changed anything and has not said itself
+    /// what it did.
+    pub fn end(&mut self, r: Request) with Alloc, Panic {
+        if self.before == self.changes { return };
+        if !self.log.said {
+            self.log.write(|t| {
+                t.array(r.len());
+                for i in 0..r.len() { t.bulk(r.arg(i)) }
+            })
+        };
+        self.log.needed = self.log.end
+    }
+}

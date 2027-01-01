@@ -5,7 +5,8 @@
 // through the network itself: each server, once it has read its client's byte, connects to the
 // body's collector listener and sends its id, and the body accepts the two reports in the order
 // they arrived (a task may not capture the body's locals, std gap G15).
-use std::net::{Addr, Net, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 use std::test::{assert_eq};
 
@@ -15,10 +16,10 @@ const COLLECT: u16 = 18413;
 
 // Sends one byte, `id`, to `port`.
 fn report(port: u16, id: u8) with Net portable {
-    match Socket::connect(Addr::loopback(port)) {
+    match Socket::connect(SocketAddr::loopback(port), None) {
         Ok(s) => {
             let out = [id; 1];
-            if s.send(&out).is_err() { event("report failed") }
+            if s.send(&out, None).is_err() { event("report failed") }
         },
         Err(_) => event("report refused"),
     }
@@ -26,10 +27,10 @@ fn report(port: u16, id: u8) with Net portable {
 
 // Accepts one connection on `l`, which it owns, reads one byte, reports `id`, closes both.
 fn server(l: Listener, id: u8) with Net portable {
-    match l.accept() {
+    match l.accept(None) {
         Ok(s) => {
             let b = [0u8; 1];
-            match s.recv(&mut b) {
+            match s.recv(&mut b, None) {
                 Ok(n) => { if n == 1 { report(COLLECT, id) } else { event("short") } },
                 Err(_) => event("recv failed"),
             }
@@ -45,10 +46,10 @@ fn client(port: u16) with Net portable {
 
 // The byte the next connection on `l` carries, as an `Int`; a failure is 0.
 fn collect(l: &Listener) -> Int with Net portable {
-    match l.accept() {
+    match l.accept(None) {
         Ok(s) => {
             let b = [0u8; 1];
-            match s.recv(&mut b) {
+            match s.recv(&mut b, None) {
                 Ok(n) => { if n == 1 { b[0].wrap::<Int>() } else { 0 } },
                 Err(_) => 0,
             }
@@ -61,13 +62,13 @@ fn collect(l: &Listener) -> Int with Net portable {
 fn race(seed: Int) -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
         let got = 0;
-        match Listener::bind(Addr::loopback(COLLECT), 8) {
+        match Listener::bind(SocketAddr::loopback(COLLECT), 8) {
             Ok(lc) => {
-                match Listener::bind(Addr::loopback(PORT_A), 8) {
+                match Listener::bind(SocketAddr::loopback(PORT_A), 8) {
                     Ok(la) => spawn(move(la) || server(la, 1)),
                     Err(_) => event("listen failed"),
                 };
-                match Listener::bind(Addr::loopback(PORT_B), 8) {
+                match Listener::bind(SocketAddr::loopback(PORT_B), 8) {
                     Ok(lb) => spawn(move(lb) || server(lb, 2)),
                     Err(_) => event("listen failed"),
                 };
@@ -96,5 +97,5 @@ fn main() -> Int with Alloc, Loopback, Panic {
     a *% 10000 +% b *% 100 +% c
 }
 
-//> outcome: value 122112
+//> outcome: value 211221
 //> trace:

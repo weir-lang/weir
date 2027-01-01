@@ -27,6 +27,7 @@ pub const RECORD: usize = 3;
 // How a stream comes to the child (std::device `STREAM_…`).
 const PIPE: u8 = 2;
 const BYTES: u8 = 3;
+const OUTPUT: u8 = 4;
 
 const HEAD: usize = 12;
 
@@ -35,6 +36,8 @@ pub struct Spec {
     group: Bool,
     // Which streams are pipes, a bit each.
     pipes: u32,
+    // The output that its errors go to: 1, or 0 where that is its output.
+    errors: usize,
     // Its arguments, and its environment, a line each.
     args: Buf<u8>,
     vars: Buf<u8>,
@@ -46,7 +49,7 @@ impl Spec {
     pub fn of(b: &[u8]) -> Spec with Alloc, Panic, Throw<Refused> {
         if b.len() < HEAD { throw(EINVAL) };
         let (flags, i, o, e) = (b[0], b[1], b[2], b[3]);
-        if 1 < flags || BYTES < i || PIPE < o || PIPE < e { throw(EINVAL) };
+        if 1 < flags || BYTES < i || PIPE < o || PIPE < e && e != OUTPUT { throw(EINVAL) };
         let at = HEAD;
         let args = lines(b, &mut at, load_le(b, 4));
         let vars = lines(b, &mut at, load_le(b, 8));
@@ -54,7 +57,14 @@ impl Spec {
         let input = Buf::from_slice(&b[at..]);
         let pipes: u32 = 0;
         for x in &[i, o, e], n in 0u32.. { if *x == PIPE { pipes |= 1 << n } };
-        Spec { group: flags == 1, pipes, args, vars, input }
+        Spec {
+            group: flags == 1,
+            pipes,
+            errors: if e == OUTPUT { 0 } else { 1 },
+            args,
+            vars,
+            input,
+        }
     }
 }
 
@@ -74,7 +84,7 @@ fn lines(b: &[u8], at: &mut usize, n: u32) -> Buf<u8> with Alloc, Panic, Throw<R
 // ── Its program ──
 
 enum Step {
-    // To its output, 0, or its errors, 1.
+    // To its output, 0, or its errors, 1, where those do not go there too.
     Write(usize, Buf<u8>),
     // Copies its input to its output, up to the input's end.
     Cat,
@@ -107,11 +117,11 @@ fn step(line: &[u8], spec: &Spec) -> Step with Alloc, Panic, Throw<Refused> {
     let bare = of.is_empty();
     match word {
         b"out" => Step::Write(0, said(of)),
-        b"err" => Step::Write(1, said(of)),
+        b"err" => Step::Write(spec.errors, said(of)),
         b"fill" => if let Some(n) = of.strip_prefix(b"out ") {
             Step::Write(0, filled(n))
         } else if let Some(n) = of.strip_prefix(b"err ") {
-            Step::Write(1, filled(n))
+            Step::Write(spec.errors, filled(n))
         } else {
             throw(ENOEXEC)
         },

@@ -2546,11 +2546,13 @@ trace: joined
 
 - `open()` is an operation of `Tasks`: it makes a group of the executor's tasks, which `Scope` holds and waits for in its `finally`. The program never holds the group itself.
 - The pattern borrows two disjoint views of `v`, four elements each, so each task writes its own; two tasks writing one view, or the body writing `lo` before the `with` ends, are errors (R-Spawn), and a task may read nothing bound inside the body, which ends before the tasks do (R-Escape).
-- `square_in` forks into whichever scope its caller is in: `Fork` in its row, and `inside(q)` says its task may borrow `q`'s referent, which its caller's scope outlives. A private function's bound is inferred, so it may leave `inside(q)` out; a `pub` one must write it (`Fork inside(q)`). `Fork`'s default is `cross`, so a `pub` row admits a `Pool`'s scope, whose tasks may start on another thread (R-Bound).
+- `square_in` forks into whichever scope its caller is in: `Fork` in its row, and `inside(q)` says its task may borrow `q`'s referent, which its caller's scope outlives. A private function's bound is inferred, so it may leave `inside(q)` out; a `pub` one must write it (`Fork inside(q)`). `Fork`'s default is `migrates cross`, so a `pub` row admits a `Pool`'s scope, whose tasks may start on another thread (R-Bound).
 - Every exit of the `with` waits, an abort's too: a `throw` crossing it waits for the tasks, then goes on, and what it carries must be portable, since the wait may move the task to another thread. The exit cancels nothing. `cancel_scope()`, from the body or one of the tasks, cancels the scope's tasks, each at its next suspension, and the tasks of every scope they wait at the exit of; the `with` still waits for them. `stop()` cancels every task of the executor, and the executor's sweep of a task parked under a key no task wakes cancels a task of a scope whose wait is parked first. A task cancelled while parked under a key is readied as by a wake and cancelled where it next suspends, so a wait written on `park` looks again at what it waits for, as `std::sync`'s waits do.
 - A task may log through a capability it captures, `with Tasks, Log portable` in a `pub` function's row: a `tail` op suspends nothing. A task waits only through the executor's own operations (`Tasks`, and `std::sync`, built on them): one that waits through another capability's `once` op is refused wherever that capability is installed (R-Escape, R-Bound), and a task catches its own `throw` (`fork(|| { let r = with Catch { work() }; … })`), since no abort leaves a task.
 
 `weir explore` runs every interleaving of the two workers, and each ends in 140. A scope's tasks are the executor's, so a fork-join nested in another, or written in a library, starts no thread.
+
+A task waits on its own executor and on no other. `Pool` serves `Tasks` alone, so a task that reads a file cannot use the `Fs` of the function that starts it: ``error[R-Held]: this task may suspend on `Fs`, which is not its executor``. Its closure begins `with Blocking;`, `std::fs`'s handler, and then each read holds the task's thread as a system call does. Under `std::net::Evented` (lesson 20) `Net` serves files and tasks alike. docs/idioms.md §35 and §36 have whole programs of both kinds of work, many files and several child processes; for files alone the loops of `std::parallel` do without tasks.
 
 ### Writing an executor
 
@@ -3424,7 +3426,7 @@ outcome: value 0
 trace: drop, bad
 ```
 
-`std::codec` is this lesson's derive at full size: `DeriveEncode` and `DeriveDecode` describe a value to whatever handles `Encoder` or `Decoder`, and JSON is one such format. `from_json` reads an object's keys in whatever order they come, since the reader seeks each field by name. A missing `Option` field reads as `None`. A failure is a `DecodeError` that says what was expected and where.
+`std::codec` is this lesson's derive at full size: `DeriveEncode` and `DeriveDecode` describe a value to whatever handles `Encoder` or `Decoder`, and JSON is one such format. `from_json` reads an object's keys in whatever order they come, since the reader seeks each field by name. A missing `Option` field reads as `None`. A failure is a `DecodeError` that says what was expected and where. Writing fails only for a map whose key JSON cannot say; `Point` has no map, so `expect` it is.
 
 ```weir
 use std::codec::{Encode, Decode, DeriveEncode, DeriveDecode, to_json, from_json};
@@ -3440,13 +3442,13 @@ impl Encode for Point = DeriveEncode;
 
 impl Decode for Point = DeriveDecode;
 
-fn main() -> Int with Alloc, Stdout {
+fn main() -> Int with Alloc, Panic, Stdout {
     match from_json::<Point>(b"{\"y\": 2, \"x\": 1}") {
-        Ok(p) => println(&to_json(&p)),
+        Ok(p) => println(&to_json(&p).expect("text")),
         Err(e) => println(&e),
     };
     match from_json::<Point>(b"{\"x\": 1,\n \"y\": true}") {
-        Ok(p) => println(&to_json(&p)),
+        Ok(p) => println(&to_json(&p).expect("text")),
         Err(e) => println(&e),
     };
     0
@@ -4361,24 +4363,25 @@ In a package, a foreign effect's externs and handlers usually live in a dependen
 
 A server is one program with two runtimes underneath it. This lesson runs one HTTP server on two: a blocking runtime, where a connection holds an OS thread and each operation is a system call, and an evented one, where a connection is a task frame that suspends while the kernel works. The server's source is the same in both. Only the handler of one effect changes, and std has both: `std::net::Blocking` and `std::net::Evented`.
 
-The library, `http.weir`, serves a connection with `serve(s)` and accepts connections with `acceptor(l, left)`: while an admission is left in the counter `left`, it takes the next connection on the listener `l` and moves it into a task of its own, which serves it. A failed accept does not stop the acceptor: `accept_retrying` tries again, at once when the queued connection itself failed (`ConnectionAborted`), and otherwise after a wait that doubles from 5 ms to 1 s. `TooManyOpenFiles` (`EMFILE`) is the usual case, when a flood of idle connections has used up the process's descriptors, and the server takes the next connection once some close. Neither knows about threads or event loops: they perform std's `Net` and nothing else.
+The library, `http.weir`, serves a connection with `serve(s)` and accepts connections with `acceptor(l, left)`: while an admission is left in the counter `left`, it takes the next connection on the listener `l` and moves it into a task of its own, which serves it. A failed accept does not stop the acceptor: std's `l.accept_retrying(until)` tries again, at once when the queued connection itself failed (`ConnectionAborted`), and otherwise after a wait that doubles from 5 ms to 1 s; it answers an error only when the listener is shut down or the executor stops. `TooManyOpenFiles` (`EMFILE`) is the usual case, when a flood of idle connections has used up the process's descriptors, and the server takes the next connection once some close. Neither knows about threads or event loops: they perform std's `Net` and nothing else.
 
 | method (op) | kind | what it does |
 |---|---|---|
-| `Listener::bind(addr: Addr, backlog: Int) -> Result<Listener, ErrorKind>` (`listen_errno`) | `once` | opens a listener (the demo's `main` opens it inside the executor's `with`) |
-| `l.accept() -> Result<Socket, ErrorKind>` (`accept_errno`) | `once` | takes the next connection on the listener `l` |
-| `s.recv(b: &mut [u8]) -> Result<usize, ErrorKind>` (`recv_errno`) | `once` | reads into `b` |
-| `s.send(b: &[u8]) -> Result<usize, ErrorKind>` (`send_errno`) | `once` | writes from `b` |
-| `s.send_all(b: &[u8]) -> Result<Unit, ErrorKind>` | (over `send`) | sends until all of `b` is gone: `WriteZero` when a send moves nothing |
-| `s.recv_exact(b: &mut [u8]) -> Result<Unit, ErrorKind>` | (over `recv`) | reads until `b` is full: `UnexpectedEof` when the peer closes first |
+| `Listener::bind(addr: SocketAddr, backlog: Int) -> Result<Listener, ErrorKind>` (`listen_errno`) | `once` | opens a listener (the demo's `main` opens it inside the executor's `with`) |
+| `l.accept(until: Option<Instant>) -> Result<Socket, ErrorKind>` (`accept_errno`) | `once` | takes the next connection on the listener `l`; `until` is the instant to give up at (`TimedOut`), `None` never, here and below |
+| `s.recv(b: &mut [u8], until) -> Result<usize, ErrorKind>` (`recv_errno`) | `once` | reads into `b` |
+| `s.send(b: &[u8], until) -> Result<usize, ErrorKind>` (`send_errno`) | `once` | writes from `b` |
+| `s.send_all(b: &[u8], until) -> Result<Unit, ErrorKind>` | (over `send`) | sends until all of `b` is gone: `WriteZero` when a send moves nothing |
+| `s.recv_exact(b: &mut [u8], until) -> Result<Unit, ErrorKind>` | (over `recv`) | reads until `b` is full: `UnexpectedEof` when the peer closes first |
+| `s.shutdown(how: Shutdown) -> Result<Unit, ErrorKind>` (`shutdown_errno`) | `once` | ends one direction of the connection or both: the server ends its own after its last reply, and reads on to the client's end, so that the reply is not lost to a reset |
 | a `Listener`'s or `Socket`'s drop, or `s.close()` (`close_errno`) | `linear` | closes the descriptor, its answer dropped by the drop and answered by `close` (`Net` includes `std::fs::Fs`, whose `close_errno` closes every descriptor, so each asks only `Fs`) |
-| `Socket::connect(addr: Addr) -> Result<Socket, ErrorKind>` (`connect_errno`) | `once` | opens a connection (the demo's clients) |
+| `Socket::connect(addr: SocketAddr, until) -> Result<Socket, ErrorKind>` (`connect_errno`) | `once` | opens a connection (the demo's clients) |
 | `spawn(f: held fn())` | `tail` | starts a task (`Net` includes `std::task::Tasks`) |
-| `sleep(d: Int)` | `once` | waits `d` nanoseconds (`Tasks` includes `std::time::Clock`; the acceptor's back-off) |
+| `sleep(d: Int)` | `once` | waits `d` nanoseconds (`Tasks` includes `std::time::Clock`; `accept_retrying`'s back-off) |
 | `now() -> Int` | `tail` | the monotonic clock in nanoseconds (`Clock`; both executors read it with `sys_run(op_now())`) |
 | `Dir`, `Reader` and `Writer`'s methods (`open_errno`, `read_at_errno`, `write_at_errno`, `sync_errno`, `size_errno`, `set_len_errno`, `mkdir_errno`, `remove_errno`, `rename_errno`, `hard_link_errno`, `list_errno`) | `once` | lesson 24's file handles (`Net` includes `std::fs::Fs`): a server reads and writes files on the executor that serves its sockets |
 
-A socket is one of two types, each owning its descriptor: a `Listener`, which accepts, and a `Socket`, a connection, which sends and receives. Each of the first eight rows is a method of std, six over the op named beside it and `send_all` and `recv_exact` over `send` and `recv`, looping while a count comes back short (lesson 25's server writes the loop out). The op answers the kernel's errno, an `Int`, as the device does; the method turns it into a `std::error::ErrorKind`, so a failed `send` is `Err(ConnectionReset)`, not `Err(104)`, and `e.errno()` gives the number back, `Some(104)` (`None` for the two kinds no system call answers, `WriteZero` and `UnexpectedEof`). A handler implements the `_errno` ops; a program calls the methods, naming the types in a `use` line (`use std::net::{Listener, Socket};`), and the error type, where it writes it, with `use std::error::{ErrorKind};`. A variant is written bare: in `Err(ConnectionReset)` the `Result`'s type says which enum it is.
+A socket is one of two types, each owning its descriptor: a `Listener`, which accepts, and a `Socket`, a connection, which sends and receives. Each of the first nine rows is a method of std, seven over the op named beside it and `send_all` and `recv_exact` over `send` and `recv`, looping while a count comes back short (lesson 25's server writes the loop out). The op answers the kernel's errno, an `Int`, as the device does; the method turns it into a `std::error::ErrorKind`, so a failed `send` is `Err(ConnectionReset)`, not `Err(104)`, and `e.errno()` gives the number back, `Some(104)` (`None` for the two kinds no system call answers, `WriteZero` and `UnexpectedEof`). A handler implements the `_errno` ops; a program calls the methods, naming the types in a `use` line (`use std::net::{Listener, Socket};`), and the error type, where it writes it, with `use std::error::{ErrorKind};`. A variant is written bare: in `Err(ConnectionReset)` the `Result`'s type says which enum it is.
 
 `recv` and `send` are `once`, so a connection's reads and writes can be cancelled; `close` is `linear`, so cleanup can run it. `serve` takes its connection as a `Socket`, whose drop glue closes it through `Fs`: when a connection ends, panics or is cancelled in `recv` or `send`, the glue closes the descriptor as the connection unwinds, suspending on the same executor whose cancellation started the unwind (lesson 7's destructor, run while unwinding). The glue asks only `close` of `Fs`, and only at `linear`, so the ops it does not perform stay cancellable.
 
@@ -4397,10 +4400,16 @@ The listener is a value the program holds, not part of the executor, so one exec
 //
 // Limits: a request head must end within HEAD_MAX bytes (a longer one gets
 // 400); GET /len/<n> answers n bytes of `x` for n <= BODY_MAX and 404 above
-// that; any method is routed by path.
+// that; any method is routed by path. A request that announces a body is
+// answered and its connection closed, the body not run as a request. A request
+// with no Host is answered, which HTTP/1.1 has a server refuse: no route here
+// depends on one. There is no limit on the time a head takes, so a client that
+// sends half of one holds its connection: `examples/deadlines.weir` is a server
+// that sets one, at the price of a clock read and a timer a request.
 
-use std::net::{Listener, Net, Socket};
+use std::net::{Listener, Net, Shutdown, Socket};
 use std::scan;
+use std::time::{Duration, Instant};
 
 pub const HEAD_MAX: usize = 1024;
 pub const BODY_MAX: usize = 4096;
@@ -4408,10 +4417,10 @@ pub const BODY_MAX: usize = 4096;
 // A reply: its status line and headers, then a body of at most BODY_MAX bytes.
 pub const REPLY_MAX: usize = BODY_MAX + 256;
 
-// The wait after a failed accept the queued connection did not cause, in ns:
-// BACKOFF_MIN, doubled on each failure in a row up to BACKOFF_MAX.
-const BACKOFF_MIN: Int = 5000000;
-const BACKOFF_MAX: Int = 1000000000;
+// How long, and for how many bytes, a client that is still sending is heard
+// out once its last reply is sent.
+const PATIENCE: Duration = Duration::SECOND;
+pub const UNHEARD_MAX: usize = 262144;
 
 // What a well-formed request asks for.
 enum Route: copy {
@@ -4431,6 +4440,10 @@ enum Conn: copy {
 struct Request: copy {
     route: Route,
     conn: Conn,
+    // Asked with HEAD, whose reply has the same head and no body.
+    head_only: Bool,
+    // A body follows the head.
+    body: Bool,
 }
 
 // The byte helpers below need no `Panic`: each index is proved in bounds by a
@@ -4449,13 +4462,16 @@ fn eq_nocase(b: &[u8], lo: usize, hi: usize, s: Str) -> Bool {
     lo <= hi <= b.len() && b[lo..hi].eq_ignore_ascii_case(s.as_bytes())
 }
 
-// The end (after CRLF CRLF) of the header block in b[0..n), or 0 while the
-// block is incomplete.
-fn header_end(b: &[u8], n: usize) -> usize {
+// Where the first head in b[0..n) begins, and where it ends (after CRLF CRLF), 0
+// while it is incomplete. One empty line before it is passed over: some clients
+// send one after a body (RFC 9112 §2.2).
+fn head(b: &[u8], n: usize) -> (usize, usize) {
     let v = if n <= b.len() { &b[..n] } else { b };
-    match v.find(b"\r\n\r\n") {
-        Some(i) => i +% 4,
-        None => 0,
+    let rest = v.strip_prefix(b"\r\n") ?? v;
+    let at = v.len() -% rest.len();
+    match rest.find(b"\r\n\r\n") {
+        Some(i) => (at, at +% i +% 4),
+        None => (at, 0),
     }
 }
 
@@ -4488,31 +4504,99 @@ fn trim_ows(b: &[u8], lo: usize, hi: usize) -> usize {
     i
 }
 
-// The connection's fate from the header lines in b[lo..hi). Each `Connection`
-// field is a comma-separated list of options (RFC 9110 §7.6.1); HTTP/1.0
-// closes unless it lists keep-alive, HTTP/1.1 stays open unless it lists close.
-fn connection(b: &[u8], lo: usize, hi: usize, http10: Bool) -> Conn with Panic {
+// The connection's fate from the header lines in b[lo..hi), the last of them
+// empty, and whether a body follows; None when a line is no `NAME: VALUE`. Each
+// `Connection` field is a comma-separated list of options (RFC 9110 §7.6.1);
+// HTTP/1.0 closes unless it lists keep-alive, HTTP/1.1 stays open unless it
+// lists close or the request has a body.
+//
+// What two servers would read differently is refused, not passed over, since
+// what one of them takes for a body the next would run (RFC 9112 §11.2): a name
+// with a byte that is no token's, as the space of `Content-Length : 5` (§5.1) or
+// the one that folds a line into the one before (§5.2), and two Hosts (§3.2).
+//
+// So are a 0, and a `\r` that ends no line, which some take for a line's end (RFC
+// 9112 §2.2, RFC 9110 §5.5): `crs`, how many stand in b[lo..hi), is how many lines
+// end in one.
+fn fields(b: &[u8], lo: usize, hi: usize, http10: Bool, crs: usize) -> Option<(Conn, Bool)> with
+    Panic,
+{
     let close = false;
     let keep_alive = false;
+    let body = false;
+    let host = false;
     let at = lo;
-    while at < hi {
+    loop {
         let nl = find(b, at, hi, b'\n');
         let e = line_end(b, at, nl);
+        crs -%= nl - e;
+        if at == e {
+            // An empty line before the last ends the head for some.
+            if nl + 1 < hi || crs != 0 { return None };
+            break
+        };
         let colon = find(b, at, e, b':');
-        if colon < e && eq_nocase(b, at, colon, "connection") {
-            let i = colon + 1;
-            while i <= e {
-                let comma = find(b, i, e, b',');
-                let s = skip_ows(b, i, comma);
-                let t = trim_ows(b, s, comma);
-                close |= eq_nocase(b, s, t, "close");
-                keep_alive |= eq_nocase(b, s, t, "keep-alive");
-                i = comma + 1
-            }
+        if colon == e || !is_token(&b[at..colon]) { return None };
+        // The length tells the names apart but for one comparison.
+        match colon - at {
+            4 => if eq_nocase(b, at, colon, "host") {
+                if host { return None };
+                host = true
+            },
+            10 => if eq_nocase(b, at, colon, "connection") {
+                let i = colon + 1;
+                while i <= e {
+                    let comma = find(b, i, e, b',');
+                    let s = skip_ows(b, i, comma);
+                    let t = trim_ows(b, s, comma);
+                    close |= eq_nocase(b, s, t, "close");
+                    keep_alive |= eq_nocase(b, s, t, "keep-alive");
+                    i = comma + 1
+                }
+            },
+            14 => if eq_nocase(b, at, colon, "content-length") {
+                let s = skip_ows(b, colon + 1, e);
+                let t = trim_ows(b, s, e);
+                if s == t { return None };
+                for &c in &b[s..t] {
+                    if !(c in b'0'..=b'9') { return None };
+                    body |= c != b'0'
+                }
+            },
+            17 => body |= eq_nocase(b, at, colon, "transfer-encoding"),
+            _ => (),
         };
         at = nl + 1
     };
-    if close || (http10 && !keep_alive) { Close } else if http10 { KeepAlive } else { Persist }
+    let conn = if close || body || http10 && !keep_alive {
+        Close
+    } else if http10 {
+        KeepAlive
+    } else {
+        Persist
+    };
+    Some((conn, body))
+}
+
+// The characters of a token (RFC 9110 §5.6.2), as a method and a field's name are.
+const TOKEN: [Bool; 256] = token_table();
+
+const fn token_table() -> [Bool; 256] {
+    let t = [false; 256];
+    for i in 0usize..256 {
+        t[i] = match i.wrap::<u8>() {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => true,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' => true,
+            b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' => true,
+            _ => false,
+        }
+    };
+    t
+}
+
+fn is_token(b: &[u8]) -> Bool {
+    for &c in b { if !TOKEN[usize::from(c)] { return false } };
+    b.len() > 0
 }
 
 // The value of the decimal text b[lo..hi): one to five digits, at most BODY_MAX.
@@ -4532,9 +4616,21 @@ fn decimal(b: &[u8], lo: usize, hi: usize) -> Option<usize> with Panic {
     }
 }
 
-// The route for the target b[lo..hi), which starts with '/'.
+// Where the path of the target b[lo..hi) begins, None when the target is neither a
+// path nor `http://HOST` and one, the form a proxy is sent and every server
+// takes (RFC 9112 §3.2.2).
+fn path(b: &[u8], lo: usize, hi: usize) -> Option<usize> with Panic {
+    for &c in &b[lo..hi] { if !(b'!' <= c <= b'~') { return None } };
+    if lo < hi && b[lo] == b'/' { return Some(lo) };
+    let host = lo + 7;
+    if host >= hi || !eq_nocase(b, lo, host, "http://") { return None };
+    let at = find(b, host, find(b, host, hi, b'?'), b'/');
+    if at == host { None } else { Some(at) }
+}
+
+// The route for the path b[lo..hi); one that is empty is `/`.
 fn route(b: &[u8], lo: usize, hi: usize) -> Route with Panic {
-    if hi - lo == 1 {
+    if lo == hi || hi - lo == 1 && b[lo] == b'/' {
         Hello
     } else if starts_at(b, lo, hi, "/len/") {
         decimal(b, lo + 5, hi).map(|n| Len(n)) ?? NotFound
@@ -4544,25 +4640,35 @@ fn route(b: &[u8], lo: usize, hi: usize) -> Route with Panic {
 }
 
 // The request whose head is b[0..end) (through its blank line), or None when
-// its request line is not `METHOD SP TARGET SP VERSION` with TARGET starting
-// with '/'.
+// its request line is not `METHOD SP TARGET SP VERSION` with VERSION `HTTP/1.`
+// and a digit, or a header line is malformed.
 fn parse(b: &[u8], end: usize) -> Option<Request> with Panic {
     let nl = find(b, 0, end, b'\n');
     let e = line_end(b, 0, nl);
     let s1 = find(b, 0, e, b' ');
     let s2 = if s1 < e { find(b, s1 + 1, e, b' ') } else { e };
-    if s1 == 0 || s2 + 1 >= e || s2 == s1 + 1 || b[s1 + 1] != b'/' {
-        None
-    } else {
-        let http10 = e - (s2 + 1) == 8 && starts_at(b, s2 + 1, e, "HTTP/1.0");
-        Some(Request { route: route(b, s1 + 1, s2), conn: connection(b, nl + 1, end, http10) })
-    }
+    if e - s2 != 9 || !starts_at(b, s2 + 1, e, "HTTP/1.") || !(b[e - 1] in b'0'..=b'9') {
+        return None
+    };
+    if !is_token(&b[..s1]) || find(b, 0, end, 0) < end { return None };
+    let lo = path(b, s1 + 1, s2)?;
+    // `path` has refused a `\r` before `e`.
+    let crs = scan::count(&b[..end], nl, b'\r');
+    let (conn, body) = fields(b, nl + 1, end, b[e - 1] == b'0', crs)?;
+    let head_only = s1 == 4 && starts_at(b, 0, s1, "HEAD");
+    Some(Request { route: route(b, lo, s2), conn, head_only, body })
 }
 
 // Whether the connection ends after the reply to req.
 fn closes(req: Option<Request>) -> Bool {
     let Some(q) = req else { return true };
     q.conn is Close
+}
+
+// Whether a body follows the head of req.
+fn has_body(req: Option<Request>) -> Bool {
+    let Some(q) = req else { return false };
+    q.body
 }
 
 // Writes the status line and headers for a reply with a body of len bytes;
@@ -4592,10 +4698,11 @@ fn respond(req: Option<Request>, out: &mut [u8]) -> usize with Panic {
         Some(q) => match q.route {
             Hello => {
                 let at = put_head(out, "200 OK", 12, q.conn);
-                out.put_str(at, "hello, weir\n")
+                if q.head_only { at } else { out.put_str(at, "hello, weir\n") }
             },
             Len(n) => {
                 let at = put_head(out, "200 OK", n, q.conn);
+                if q.head_only { return at };
                 let i = 0;
                 while i < n {
                     out.set(at + i, b'x');
@@ -4605,9 +4712,26 @@ fn respond(req: Option<Request>, out: &mut [u8]) -> usize with Panic {
             },
             NotFound => {
                 let at = put_head(out, "404 Not Found", 10, q.conn);
-                out.put_str(at, "not found\n")
+                if q.head_only { at } else { out.put_str(at, "not found\n") }
             },
         },
+    }
+}
+
+// Ends a connection whose client is still sending, once its reply is sent: closed
+// with bytes unread, or still coming, it would be reset, and the client lose the
+// reply before it read it (RFC 9112 §9.6). Reads to the client's end of the
+// stream, for PATIENCE or for UNHEARD_MAX bytes. The clock is asked, since a
+// `recv` past its instant still takes what is there, and a flood always is.
+fn hear_out(s: &Socket, scratch: &mut [u8]) with Net {
+    if s.shutdown(Shutdown::Write).is_err() { return };
+    let until = Instant::after(PATIENCE);
+    let heard = 0usize;
+    while heard < UNHEARD_MAX && until.left().is_some() {
+        match s.recv(scratch, Some(until)) {
+            Ok(n) if n > 0 => heard +|= n,
+            _ => return,
+        }
     }
 }
 
@@ -4622,28 +4746,33 @@ pub fn serve(s: Socket) with Net, Panic {panic: raise} portable {
     let have = 0;
     let open = true;
     while open {
-        let end = header_end(&buf, have);
+        let (at, end) = head(&buf, have);
         let eof = false;
         while end == 0 && have < HEAD_MAX && !eof {
-            match s.recv(&mut buf[have..]) {
+            match s.recv(&mut buf[have..], None) {
                 Ok(n) => if n == 0 { eof = true } else { have += n },
                 Err(_) => eof = true,
             };
-            end = header_end(&buf, have)
+            (at, end) = head(&buf, have)
         };
         if eof {
             open = false
         } else {
-            let req = if end == 0 { None } else { parse(&buf, end) };
+            let req = if end == 0 { None } else { parse(&buf[at..], end - at) };
             let total = respond(req, &mut out);
-            let ok = s.send_all(&out[..total]).is_ok();
+            let ok = s.send_all(&out[..total], None).is_ok();
             let j = 0;
             while end + j < have {
                 buf.set(j, buf[end + j]);
                 j += 1
             };
             have -= end;
-            if !ok || closes(req) { open = false }
+            if !ok || closes(req) {
+                open = false;
+                // More came than the head, or was announced. A client that sent no more is not
+                // waited for: under `Blocking` each wait holds a thread.
+                if ok && (have > 0 || has_body(req)) { hear_out(&s, &mut out) }
+            }
         }
     }
 }
@@ -4656,33 +4785,6 @@ handler ConnPanic: shared for Panic {
     }
 }
 
-// The next connection on l. A failed accept is retried, so the server outlives
-// any number of them: at once when the queued connection failed, and otherwise
-// (out of descriptors, `TooManyOpenFiles` or `ENFILE`, or `OutOfMemory`) after
-// a back-off, so the acceptor neither spins nor stops while connections close.
-fn accept_retrying(l: &Listener) -> Socket with Net {
-    let wait = 0;
-    loop {
-        match l.accept() {
-            Ok(c) => break c,
-            // The queued connection's own failure: it was aborted or reset before
-            // it was taken (or `EPROTO`, 71, which has no kind of its own), so the
-            // next one may already wait.
-            Err(ConnectionAborted | ConnectionReset | Uncategorized(71)) => (),
-            Err(_) => {
-                wait = if wait == 0 {
-                    BACKOFF_MIN
-                } else if wait *% 2 > BACKOFF_MAX {
-                    BACKOFF_MAX
-                } else {
-                    wait *% 2
-                };
-                sleep(wait)
-            },
-        }
-    }
-}
-
 // The acceptor: while an admission is left in `left`, accepts a connection on
 // l and moves it into a task of its own, which serves it under ConnPanic (if
 // that task is cancelled before it starts, its `Socket` closes as the `move`
@@ -4690,7 +4792,7 @@ fn accept_retrying(l: &Listener) -> Socket with Net {
 // task: a task the acceptor spawned could not borrow `l` itself.
 pub fn acceptor(l: &Listener, left: &Atomic<Int>) with Net {
     while left.fetch_sub(1, AcqRel) > 0 {
-        let s = accept_retrying(l);
+        let Ok(s) = l.accept_retrying(None) else { return };
         spawn(move(s) || { with ConnPanic { serve(s) } })
     }
 }
@@ -4703,18 +4805,19 @@ pub fn acceptor(l: &Listener, left: &Atomic<Int>) with Net {
 // here must make the server close, or its client never finishes.
 
 use std::bytes::{contains};
-use std::net::{Addr, Net, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket};
 use http::REPLY_MAX;
 
 // One request on a new connection: sends req, reads the reply to end of
 // stream into reply, and returns whether the reply contains want (false when
 // the connection fails). The Socket's drop glue closes the connection.
 fn fetch(port: u16, req: &[u8], reply: &mut [u8], want: Str) -> Bool with Net, Panic portable {
-    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return false };
-    if s.send_all(req).is_err() { return false };
+    let Ok(s) = Socket::connect(SocketAddr::loopback(port), None) else { return false };
+    if s.send_all(req, None).is_err() { return false };
     let got = 0;
     while got < reply.len() {
-        match s.recv(&mut reply[got..]) {
+        match s.recv(&mut reply[got..], None) {
             Ok(k) if k > 0 => got += k,
             _ => break,
         }
@@ -4789,7 +4892,8 @@ pub fn spawn_clients(port: u16) with Net {
 //
 //   weir run examples/http/blocking_selftest.weir
 //   weir explore --max-paths 200 examples/http/blocking_selftest.weir  200 other schedules
-use std::net::{Addr, Blocking, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Blocking, Listener};
 use http::acceptor;
 use clients::{admissions, spawn_clients};
 
@@ -4797,8 +4901,8 @@ const PORT: u16 = 18080;
 
 fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
     let left = atomic(admissions());
-    with Blocking(slots(), atomic(false)) {
-        match Listener::bind(Addr::loopback(PORT), 128) {
+    with Blocking(slots(), 256, atomic(false)) {
+        match Listener::bind(SocketAddr::loopback(PORT), 128) {
             Ok(l) => {
                 spawn(move(l) || acceptor(&l, &left));
                 spawn_clients(PORT);
@@ -4828,7 +4932,8 @@ trace: GET / ok, GET /len/16 ok, GET /nope ok, malformed: 400, HTTP/1.0: closed,
 //
 //   weir run examples/http/evented_selftest.weir
 //   weir explore --max-paths 200 examples/http/evented_selftest.weir   200 other schedules
-use std::net::{Addr, Evented, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Evented, Listener};
 use http::acceptor;
 use clients::{admissions, spawn_clients};
 
@@ -4837,7 +4942,7 @@ const PORT: u16 = 18080;
 fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
     let left = atomic(admissions());
     with Evented(slots(), 2, atomic(false)) {
-        match Listener::bind(Addr::loopback(PORT), 128) {
+        match Listener::bind(SocketAddr::loopback(PORT), 128) {
             Ok(l) => {
                 spawn(move(l) || acceptor(&l, &left));
                 spawn_clients(PORT);
@@ -4862,7 +4967,7 @@ Both handlers are ordinary Weir in `std/net.weir`, written without `unsafe`: the
 
 | | `Blocking` | `Evented` |
 |---|---|---|
-| a connection holds | one of 256 OS threads | a task frame |
+| a connection holds | an OS thread, one of at most `threads` | a task frame |
 | `listen_errno`, `accept_errno`, `connect_errno` | `tail`: `sys_run_in(self.s, op_accept(l, NO_DEADLINE))` (`listen_errno`: `sys_run`) | `once`, `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_accept(l, NO_DEADLINE))` |
 | `sleep` | `once`, `cont k`: `slot_submit(self.s, w, k, op_timeout(d))`, the task parks and its thread runs another | the same |
 | `recv_errno`, `close_errno` | `tail`: `sys_run_in(self.s, op_recv(fd, b, NO_DEADLINE))` (`close_errno`: `sys_run`) | `once` (`close_errno`: `linear`, without the `stopped` test), `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_recv(fd, b, NO_DEADLINE))` |
@@ -5036,11 +5141,11 @@ fn main() -> Int with Alloc, Panic {
 ```
 
 ```text
-outcome: value 51075204
+outcome: value 51065205
 trace: scheduled, scheduled, scheduled
 ```
 
-Seed 42 draws jitter 7, then 4: retries at ticks 5107 and 5204, both times. Seed 43 draws other numbers. `main`'s row names neither effect, because each `world` call supplies them to its closure; it names `Alloc` and `Panic`, which `world` needs for the executor below. With no `Panic` in the row, `%` must be proved by facts (lesson 1); a positive literal divisor is that proof, whatever `Random.next()` draws.
+Seed 42 draws jitter 6, then 5: retries at ticks 5106 and 5205, both times. Seed 43 draws other numbers. `main`'s row names neither effect, because each `world` call supplies them to its closure; it names `Alloc` and `Panic`, which `world` needs for the executor below. With no `Panic` in the row, `%` must be proved by facts (lesson 1); a positive literal divisor is that proof, whatever `Random.next()` draws.
 
 Try it: replace `world(5000, Draws::Seed(42), || schedule())` with `schedule()`. Nothing in `main` supplies a clock: ``error[S-Cap]: no `Clock` capability in scope, which `schedule` needs`` (at `main.weir:19:13`), then the same for `Random`.
 
@@ -5180,18 +5285,19 @@ test large_sum: FAILED
 `net_world(start, Draws::Seed(seed), net, body)` is `world` serving lesson 20's `Net` too: `Listener::bind`, `accept`, `Socket::connect`, `recv`, `send` and every close go to an in-memory network inside the process, not to the operating system. The authority to use that network is the root effect `Loopback`, beside lesson 20's `Sys` and `Reactor`, so `main` names it. `stop()` is the op of `Tasks` lesson 20's `Blocking` and `Evented` answer too: once the body or a task calls it, every op in flight is cancelled and the tasks still waiting are cleaned up. The module below has an echo server, `serve`, which accepts one connection and sends back the four bytes it reads, a client, `ping`, which sends `ping` and answers how many bytes came back, and `exchange`, which runs both in a world: the body opens the listener and is the client, the server is a task. The body runs first and its tasks start only when it waits, so the server's task owns the listener (`spawn(move(l) || serve(l))`, as lesson 20's acceptor hands a task its connection) and closes it when it is done. Being `pub`, the three declare their bounds (lesson 17). `serve` and `ping` write `Net portable cross`, which replaces lesson 20's default whole: their tasks may run on another thread, but no op moves them, as none of `net_world`'s does (a bare `Net` would also admit lesson 20's executors, which do). `exchange` declares the bounds `net_world` itself declares.
 
 ```weir echo.weir
-use std::net::{Addr, Net, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 
 // Accepts one connection on `l`, which it owns, and sends back the four bytes it reads.
 pub fn serve(l: Listener) with Net portable cross {
     {
-        match l.accept() {
+        match l.accept(None) {
             Ok(s) => {
                 let b = [0u8; 4];
-                match s.recv(&mut b) {
+                match s.recv(&mut b, None) {
                     Ok(4) => {
-                        match s.send(&b) {
+                        match s.send(&b, None) {
                             Ok(_) => event("echoed"),
                             Err(ConnectionReset) => event("send reset"),
                             Err(_) => event("send failed"),
@@ -5207,10 +5313,10 @@ pub fn serve(l: Listener) with Net portable cross {
 
 // Connects to `port`, sends `ping` and answers how many bytes came back, -1 on a failure.
 pub fn ping(port: u16) -> Int with Net portable cross {
-    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return -1 };
+    let Ok(s) = Socket::connect(SocketAddr::loopback(port), None) else { return -1 };
     let b = [b'p', b'i', b'n', b'g'];
-    let Ok(4) = s.send(&b) else { return -1 };
-    match s.recv(&mut b) {
+    let Ok(4) = s.send(&b, None) else { return -1 };
+    match s.recv(&mut b, None) {
         Ok(n) => n.wrap::<Int>(),
         Err(_) => -1,
     }
@@ -5223,7 +5329,7 @@ pub fn exchange(port: u16, seed: Int, net: Network) -> Int with
     Panic,
 {
     net_world(0, Draws::Seed(seed), net, || {
-        let Ok(l) = Listener::bind(Addr::loopback(port), 8) else { return -1 };
+        let Ok(l) = Listener::bind(SocketAddr::loopback(port), 8) else { return -1 };
         spawn(move(l) || serve(l));
         ping(port)
     })
@@ -5265,13 +5371,13 @@ use echo::{exchange};
 #[test]
 fn seeded_reset() with Alloc, Loopback, Panic {
     let faulty = Network { fail: 30, short: 0, latency: 0, cut: 0 };
-    assert_eq(exchange(7000, 9, faulty), 0);
+    assert_eq(exchange(7000, 24, faulty), 0);
     assert_eq(exchange(7000, 10, faulty), 4);
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
     let faulty = Network { fail: 30, short: 0, latency: 0, cut: 0 };
-    let a = exchange(7000, 9, faulty);
+    let a = exchange(7000, 24, faulty);
     event("|");
     let b = exchange(7000, 10, faulty);
     seeded_reset();
@@ -5284,12 +5390,13 @@ outcome: value 4
 trace: send reset, |, echoed, send reset, echoed
 ```
 
-Under seed 9 the server's `send` is reset. Its error path runs and its `Socket`'s glue closes the connection, so `ping` reads end of stream: 0 bytes. Under seed 10 no draw fails and the four bytes come back. `seeded_reset` runs both again and meets the same two histories, so it returns, and `weir test main.weir` prints `test seeded_reset: ok` and `1 tests: 1 passed, 0 failed`.
+Under seed 24 the server's `send` is reset. Its error path runs and its `Socket`'s glue closes the connection, so `ping` reads end of stream: 0 bytes. Under seed 10 no draw fails and the four bytes come back. `seeded_reset` runs both again and meets the same two histories, so it returns, and `weir test main.weir` prints `test seeded_reset: ok` and `1 tests: 1 passed, 0 failed`.
 
 With `latency`, the network takes virtual time, and `Clock` is the world's clock: `Net` includes `Tasks`, so `Clock.now()` reads the time the completions moved and `Clock.sleep(d)` parks a task on it. The world runs whichever is due first, a sleeper or the next completion, the sleeper on a tie. Here a watchdog task sleeps 30 ticks while the body echoes:
 
 ```weir
-use std::net::{Addr, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Listener};
 use std::time::{Clock};
 use std::sim::{net_world, Network, Draws};
 use echo::{serve, ping};
@@ -5297,7 +5404,7 @@ use echo::{serve, ping};
 // The ticks one echo takes, beside a watchdog that wakes 30 ticks after it starts.
 fn race(seed: Int) -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(seed), Network { fail: 0, short: 0, latency: 10, cut: 0 }, || {
-        let Ok(l) = Listener::bind(Addr::loopback(7000), 8) else { return -1 };
+        let Ok(l) = Listener::bind(SocketAddr::loopback(7000), 8) else { return -1 };
         let start = Clock.now();
         spawn(move(l) || serve(l));
         spawn(|| -> Unit {
@@ -5310,36 +5417,37 @@ fn race(seed: Int) -> Int with Alloc, Loopback, Panic {
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
-    let a = race(4);
+    let a = race(14);
     event("|");
-    let b = race(5);
+    let b = race(7);
     a * 100 + b
 }
 ```
 
 ```text
-outcome: value 1745
+outcome: value 1545
 trace: echoed, pong, deadline, |, echoed, deadline, pong
 ```
 
-Under seed 4 the echo takes 17 ticks and `pong` beats the deadline; under seed 5 it takes 45 and the deadline passes first. Neither run takes real time, and seed 5 loses the race on every run.
+Under seed 14 the echo takes 15 ticks and `pong` beats the deadline; under seed 7 it takes 45 and the deadline passes first. Neither run takes real time, and seed 7 loses the race on every run.
 
 A world in which every task waits on the network, with no sleeper and no op that can complete, can never move again. Below, the client reads before it sends, while the server waits to read. `net_world` then cancels every op in flight and runs each cancelled task's cleanup: its `on_abort` blocks, and the `Socket` and `Listener` glue that close its descriptors. Then it panics with its message, which the root's `Panic` makes a halt:
 
 ```weir
-use std::net::{Addr, Listener, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Listener, Socket};
 use std::sim::{net_world, Network, Draws};
 use echo::{serve};
 
 fn main() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        let Ok(l) = Listener::bind(Addr::loopback(7000), 8) else { return -1 };
+        let Ok(l) = Listener::bind(SocketAddr::loopback(7000), 8) else { return -1 };
         spawn(move(l) || serve(l));
-        let Ok(s) = Socket::connect(Addr::loopback(7000)) else { return -1 };
+        let Ok(s) = Socket::connect(SocketAddr::loopback(7000), None) else { return -1 };
         let b = [0u8; 4];
         // Reads before it sends: the server is waiting to read too.
         {
-            match s.recv(&mut b) {
+            match s.recv(&mut b, None) {
                 Ok(n) => n.wrap::<Int>(),
                 Err(_) => -1,
             }
@@ -5349,7 +5457,7 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text
-outcome: halt "std::sim::net_world: deadlock: every task left waits on the network or on a key no task can wake" at 6:5
+outcome: halt "std::sim::net_world: deadlock: every task left waits on the network or on a key no task can wake" at 7:5
 trace: client cancelled, server cancelled, fatal:std::sim::net_world: deadlock: every task left waits on the network or on a key no task can wake
 ```
 
@@ -5536,6 +5644,8 @@ note: `F::E` is needed here too
 5 |     f(y)
   |     ^^^^
 ```
+
+The third way has one limit: nothing may wait in such a closure, so none reads a file, sleeps or receives, nor does the closure of an iterator's `map`. A function whose callback waits takes it the first way, `f: fn(A) -> R`, or its caller writes a `for` loop (docs/idioms.md §23).
 
 `Option` and `Result` call their closure before they return, so they take it the first way, as a `fn(…)` parameter, and the closure may use the capabilities where it is written: `Some(41).map(|x| x + 1)` traps under `main`'s `Panic`. `map` transforms the value if there is one, `filter` keeps it only if a test holds, `map_err` transforms the error, and `unwrap_or_else` makes a fallback only when it is needed; each closure may read `main`'s locals:
 
@@ -5898,12 +6008,12 @@ trace: stderr:usage: wc file...
 
 The examples run in the simulated world and are given no arguments, so this one writes its usage to the root's `Stderr` and ends `exit 2`. `weir run` reports each `Stderr` write as a `stderr:` trace event, its line's final `\n` left to the trace's `, `. On the command line, `weir run wc.weir -- a.txt b.txt` passes the arguments after `--`, relative to the directory you run it in, absolute or through `..`: for two files of two lines and one it prints `2 a.txt` and `1 b.txt` and ends `outcome: exit 0`, and a missing file writes its diagnostic, the others are still counted, and the run ends `outcome: exit 1`, which is also `weir run`'s exit status. `weir build wc.weir -o wc` makes it a plain program: `./wc a.txt b.txt` prints only the two lines, the diagnostic goes to stderr, and the exit status is the `ExitCode`, as for any Unix tool. Every argument is the program's, `--report` included; the runtime's own flags come from the environment variable `WEIR_RT`, so `WEIR_RT=--report ./wc a.txt b.txt` adds the outcome and trace lines `weir run` prints. `p.as_bytes()` borrows `p`, so `p` cannot change while the view lives: a `push` onto it in between is an error. `examples/wc.weir` is the full tool, which counts lines, words and bytes and prints them as GNU `wc` does, a total line included, and a `#[test]` that runs its counting function under `MemFs` against files it makes: `weir test examples/wc.weir`.
 
-A filter reads standard input instead. The root supplies `Stdin`, a prelude effect beside `Stdout` and `Stderr`: `Stdin.read(&mut b)` copies the next bytes there are into `b`, `Stdin.read_line(&mut b)` those up to and including the next `\n`, and each answers the count, 0 at the end of the input. `std::io`'s `read_line(&mut buf)` appends the next line to a `Buf<u8>` and answers `Ok(true)`, or `Ok(false)` at the end, and `read_to_end(&mut buf)` appends the rest. The input is bytes, as given; `String::from_utf8` validates a line that should be text. `weir run` reads the process's stdin, and the simulated world sees an input at its end; `std::sim`'s `SimStdin(input, 0)` serves `Stdin` from bytes, so a test scripts what a filter reads:
+A filter reads standard input instead. The root supplies `Stdin`, a prelude effect beside `Stdout` and `Stderr`: `Stdin.read(&mut b)` copies the next bytes there are into `b`, `Stdin.read_line(&mut b)` those up to and including the next `\n`, and each answers the count, 0 at the end of the input. `std::io`'s `read_line(&mut buf)` appends the next line to a `Buf<u8>` and answers `Ok(true)`, or `Ok(false)` at the end, and `read_to_end(&mut buf)` appends the rest. The input is bytes, as given; `String::from_utf8` validates a line that should be text. `weir run` reads the process's stdin, and the simulated world sees an input at its end; `std::program`'s `SimStdin(input, atomic(0))` serves `Stdin` from bytes, so a test scripts what a filter reads:
 
 ```weir
 use std::buf::{Buf};
 use std::io::{read_line};
-use std::sim::{SimStdin};
+use std::program::{SimStdin};
 
 // Echoes each line of standard input and answers how many there were.
 fn echo() -> Int with Stdin, Stdout, Alloc {
@@ -5918,7 +6028,7 @@ fn echo() -> Int with Stdin, Stdout, Alloc {
 }
 
 fn main() -> Int with Alloc, Stdout {
-    with SimStdin(b"one\ntwo\nthree\n", 0) { echo() }
+    with SimStdin(b"one\ntwo\nthree\n", atomic(0)) { echo() }
 }
 ```
 
@@ -5932,8 +6042,51 @@ trace:
 
 `echo` is written `with Stdin` and never names the simulation: drop the `with SimStdin` and put `Stdin` in `main`'s row, and `printf 'a\nb\n' | weir run echo.weir` echoes the two lines and ends `outcome: value 2`.
 
-The root buffers standard input, so a line costs no system call (natively one `read` fills 64 KiB). A socket has no such buffer, and a `recv` answers whatever bytes have arrived, half a line or three. `std::io`'s `ReadBuffer` is that buffer for any source: `let r = ReadBuffer::new();`, then `r.next_line(|b| conn.recv(b))?` answers the next line as a view, `None` at the end, the closure reading the source whenever the 4096 bytes held run out. A line longer than the buffer is `Err(TooLong)`, so a peer that never sends a `\n` costs no memory; `r.read_line(&mut line, max, |b| conn.recv(b))` appends one of up to `max` bytes, and `r.read_exact(&mut body, |b| conn.recv(b))` reads the bytes that follow the lines. A whole file is simpler still: `read_all` it and loop over `std::bytes`'s `lines`.
+The root buffers standard input, so a line costs no system call (natively one `read` fills 64 KiB). A socket has no such buffer, and a `recv` answers whatever bytes have arrived, half a line or three. `std::io`'s `ReadBuffer` is that buffer for any source: `let r = ReadBuffer::new();`, then `r.next_line(|b| conn.recv(b, None))?` answers the next line as a view, `None` at the end, the closure reading the source whenever the 4096 bytes held run out. A line longer than the buffer is `Err(TooLong)`, so a peer that never sends a `\n` costs no memory; `r.read_line(&mut line, max, |b| conn.recv(b, None))` appends one of up to `max` bytes, and `r.read_exact(&mut body, |b| conn.recv(b, None))` reads the bytes that follow the lines. A whole file is simpler still: `read_all` it and loop over `std::bytes`'s `lines`.
 
+
+### The row of a function over files
+
+`line_count` above has `Alloc portable` in its row, and most programs of files have a word more. `Fs` alone admits an executor that moves a waiting task to another thread, so everything the function holds across a read must be able to move. A `BufWrite` around it is not, and the message asks for `Write: portable`, which that handler cannot be. `Fs local` says that the function goes on in the thread it started in:
+
+```weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::io::{BufWrite, Write, write_fmt};
+use std::memfs::{MemFs, root};
+use std::string::{print};
+
+// Writes the size and the name of each file of `dir`.
+pub fn sizes(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Fs local portable, Write {
+    for entry in &dir.read_dir()? {
+        let text = dir.read_all(entry.file_name())?;
+        write_fmt(f"{text.len()} {entry.file_name()}\n")?
+    };
+    Ok(())
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"one").expect("a written");
+    dir.write_all(b"b", b"three").expect("b written");
+    let out: Buf<u8> = Buf::new();
+    with BufWrite(&mut out) { sizes(&dir).expect("the sizes") };
+    print(&out)
+}
+```
+
+```text
+3 a
+5 b
+outcome: value ()
+trace:
+```
+
+`portable` is `pub`'s price: a `pub fn` is checked against its signature alone, so the signature says that its `Alloc` and its `Fs` may serve several threads, which std's file operations ask. Without `pub` the row is `Alloc, Fs local, Write`, and the checker works out the rest.
+
+Try it: write `Fs` for `Fs local portable`. ``error[R-Bound]: `sizes` is `pub`, and its body needs `Write: portable` ``, and the `with BufWrite` in `main` is refused with it. docs/idioms.md §37 has the row for each kind of caller, and a name for it.
 
 ## 25. Searching for bugs
 
@@ -5942,14 +6095,15 @@ Lesson 21's worlds draw their schedule and their faults from a seed: one seed is
 The module below is a deposit service and its client, as `examples/bank/bank.weir` has them. The server remembers the id of the last deposit it applied, so a client that lost a reply can send the deposit again and have it answered rather than applied twice. A request that arrives in pieces takes a second path, which reads the rest first; that path forgot the check.
 
 ```weir bank.weir
-use std::net::{Addr, Listener, Net, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Listener, Net, Socket};
 
 // Sends all of `b`: false when the connection fails first.
 pub fn send_all(s: &Socket, b: &[u8]) -> Bool with Net {
     let sent = 0;
     let ok = true;
     while ok && sent < b.len() {
-        match s.send(&b[sent..]) {
+        match s.send(&b[sent..], None) {
             Ok(k) => { if k == 0 || k > b.len() - sent { ok = false } else { sent = sent +% k } },
             Err(_) => ok = false,
         }
@@ -5962,7 +6116,7 @@ pub fn recv_from(s: &Socket, b: &mut [u8], got: usize) -> Bool with Net {
     let n = got;
     let ok = true;
     while ok && n < b.len() {
-        match s.recv(&mut b[n..]) {
+        match s.recv(&mut b[n..], None) {
             Ok(k) => { if k == 0 || k > b.len() - n { ok = false } else { n = n +% k } },
             Err(_) => ok = false,
         }
@@ -5978,12 +6132,12 @@ pub fn serve(l: Listener) with Net {
     let last = 0u8;
     let serving = true;
     while serving {
-        match l.accept() {
+        match l.accept(None) {
             Ok(s) => {
                 let open = true;
                 while open {
                     let req = [0u8; 4];
-                    match s.recv(&mut req) {
+                    match s.recv(&mut req, None) {
                         Ok(4) => {
                             // The whole request in one read.
                             if req[0] == b'+' && req[1] != last {
@@ -6020,7 +6174,7 @@ pub fn serve(l: Listener) with Net {
 // Sends `req` on a new connection and reads the reply: the balance it reports, or -1 when the
 // connection fails first.
 fn call(port: u16, req: &[u8]) -> Int with Net {
-    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return -1 };
+    let Ok(s) = Socket::connect(SocketAddr::loopback(port), None) else { return -1 };
     let reply = [0u8; 2];
     if send_all(&s, req) && recv_from(&s, &mut reply, 0) { reply[1].wrap::<Int>() } else { -1 }
 }
@@ -6059,18 +6213,19 @@ pub fn client(port: u16) -> Int with Net {
 }
 ```
 
-`send_all` and `recv_from` are written out because the bug lives in how a request that came in pieces is read. A program that only needs every byte through uses std's loops: `s.send_all(b)` and `s.recv_exact(b)` on a `std::net::Socket`, which answer `Ok(())` once all of `b` has moved, the op's own error when one fails, `WriteZero` for a send that moved nothing and `UnexpectedEof` when the peer closed mid-message (lesson 20's table).
+`send_all` and `recv_from` are written out because the bug lives in how a request that came in pieces is read. A program that only needs every byte through uses std's loops: `s.send_all(b, None)` and `s.recv_exact(b, None)` on a `std::net::Socket`, which answer `Ok(())` once all of `b` has moved, the op's own error when one fails, `WriteZero` for a send that moved nothing and `UnexpectedEof` when the peer closed mid-message (lesson 20's table).
 
 `session` runs one client session against the server in a simulated network where one completion in a hundred fails and one in a hundred comes up short; `main` searches every history with at most two rare arms:
 
 ```weir
-use std::net::{Addr, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Listener};
 use std::sim::{net_world, Network, Draws};
 use bank::{serve, client};
 
 pub fn session(draws: Draws) -> Int with Alloc {alloc: tail} portable, Loopback portable, Panic {
     net_world(0, draws, Network { fail: 1, short: 1, latency: 0, cut: 0 }, || {
-        let Ok(l) = Listener::bind(Addr::loopback(7100), 8) else { return -1 };
+        let Ok(l) = Listener::bind(SocketAddr::loopback(7100), 8) else { return -1 };
         spawn(move(l) || serve(l));
         let b = client(7100);
         stop();
@@ -6098,9 +6253,9 @@ trace:
 paths: 341 (stopped at failure), inconclusive: 0
 coin: 7,13
 rare arms: 2
-  #7 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:65:32) ← task (main.weir:8:26)
-  #13 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:81:8) ← bank::retry (bank.weir:91:15) ← bank::deposit (bank.weir:100:5) ← bank::client (bank.weir:112:13) ← closure (main.weir:9:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 18:9
+  #7 fault: send failed (ECONNRESET) at bank.weir:9:15 in bank::send_all ← bank::serve (bank.weir:66:32) ← task (main.weir:9:26)
+  #13 fault: send short: 1 of 4 bytes at bank.weir:9:15 in bank::send_all ← bank::call (bank.weir:82:8) ← bank::retry (bank.weir:92:15) ← bank::deposit (bank.weir:101:5) ← bank::client (bank.weir:113:13) ← closure (main.weir:10:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 19:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -6110,9 +6265,9 @@ The `coin:` line names the path by its `true` answers: their indices in the run'
 
 ```text explain 7,13
 rare arms: 2
-  #7 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:65:32) ← task (main.weir:8:26)
-  #13 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:81:8) ← bank::retry (bank.weir:91:15) ← bank::deposit (bank.weir:100:5) ← bank::client (bank.weir:112:13) ← closure (main.weir:9:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 18:9
+  #7 fault: send failed (ECONNRESET) at bank.weir:9:15 in bank::send_all ← bank::serve (bank.weir:66:32) ← task (main.weir:9:26)
+  #13 fault: send short: 1 of 4 bytes at bank.weir:9:15 in bank::send_all ← bank::call (bank.weir:82:8) ← bank::retry (bank.weir:92:15) ← bank::deposit (bank.weir:101:5) ← bank::client (bank.weir:113:13) ← closure (main.weir:10:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 19:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -6121,13 +6276,14 @@ trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 Under `Search(1)` the same exploration ends after 43 paths with every one at 5: no single rare arm breaks the service. With the second path checking the id too (`} else if req[0] == b'+' && req[1] != last {`), `Search(2)` runs all 1060 histories with at most two rare arms, and every one ends at 5. A program that needs more paths or fuel than `weir explore` spends by default (below) is told which budget ran out, with the flag that raises it (`--max-paths`, `--total-fuel`), and gets the outcomes of the paths it ran, marked `partial`. A seed sweep is no substitute: each seed samples one history, and the two faults this bug needs are each one in a hundred. Twenty-five seeds, which the interpreter runs in under a fifth of a second, find nothing:
 
 ```weir
-use std::net::{Addr, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Listener};
 use std::sim::{net_world, Network, Draws};
 use bank::{serve, client};
 
 fn session(draws: Draws) -> Int with Alloc {alloc: tail} portable, Loopback portable, Panic {
     net_world(0, draws, Network { fail: 1, short: 1, latency: 0, cut: 0 }, || {
-        let Ok(l) = Listener::bind(Addr::loopback(7100), 8) else { return -1 };
+        let Ok(l) = Listener::bind(SocketAddr::loopback(7100), 8) else { return -1 };
         spawn(move(l) || serve(l));
         let b = client(7100);
         stop();
@@ -6148,23 +6304,24 @@ fn main() -> Int with Alloc, Loopback, Panic {
 
 ```text
 outcome: value 0
-trace: retry, retry, retry, retry, retry
+trace: retry, retry, retry
 ```
 
-Five seeds lost a reply and retried; none lost one *and* split the retry. Built natively the sweep is fast enough to try thousands of seeds a second: the first that finds the bug is seed 439. The search found it in 341 paths, without guessing a seed range, and its `coin:` line is the shortest story of the failure it knows: two faults, named where they happened.
+Three times a reply was lost and the client retried; none lost one *and* split the retry. Built natively the sweep is fast enough to try thousands of seeds a second: the first that finds the bug is seed 6099. The search found it in 341 paths, without guessing a seed range, and its `coin:` line is the shortest story of the failure it knows: two faults, named where they happened.
 
 The server and the client never name the simulation. Their rows say `Net`, so the same `bank.weir` runs on lesson 20's runtimes over the operating system's sockets: `examples/bank/threads.weir` spawns them under `Blocking`, `examples/bank/io_uring.weir` under `Evented` (io_uring or epoll), and `weir build -O examples/bank/io_uring.weir -o bank && WEIR_RT=--report ./bank` prints `trace: balance 5`.
 
 **Telling the search where to look.** `Search(f)` makes every draw a choice point: which completion lands first, a delay, a fault, a short count's size, a preemption. When you know which kind of thing breaks a program, `Draws::Scope(f, kinds)` searches only those: `kinds` adds up `ORDER` (another order than the oldest first), `DELAY` (a full latency), `FAULT` (a failed op or sync, a short count, a crash point, a cut), `SHORT` (a short count's size beyond its common one byte) and `PAUSE` (a preemption), and every draw of another kind takes its common answer and is no choice point. `Search(f)` is `Scope(f, EVERY)`. The bank's bug is two faults:
 
 ```weir
-use std::net::{Addr, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Listener};
 use std::sim::{net_world, Network, Draws, FAULT};
 use bank::{serve, client};
 
 fn session(draws: Draws) -> Int with Alloc {alloc: tail} portable, Loopback portable, Panic {
     net_world(0, draws, Network { fail: 1, short: 1, latency: 0, cut: 0 }, || {
-        let Ok(l) = Listener::bind(Addr::loopback(7100), 8) else { return -1 };
+        let Ok(l) = Listener::bind(SocketAddr::loopback(7100), 8) else { return -1 };
         spawn(move(l) || serve(l));
         let b = client(7100);
         stop();
@@ -6185,9 +6342,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 paths: 233 (stopped at failure), inconclusive: 0
 coin: 6,11
 rare arms: 2
-  #6 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:65:32) ← task (main.weir:8:26)
-  #11 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:81:8) ← bank::retry (bank.weir:91:15) ← bank::deposit (bank.weir:100:5) ← bank::client (bank.weir:112:13) ← closure (main.weir:9:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 18:9
+  #6 fault: send failed (ECONNRESET) at bank.weir:9:15 in bank::send_all ← bank::serve (bank.weir:66:32) ← task (main.weir:9:26)
+  #11 fault: send short: 1 of 4 bytes at bank.weir:9:15 in bank::send_all ← bank::call (bank.weir:82:8) ← bank::retry (bank.weir:92:15) ← bank::deposit (bank.weir:101:5) ← bank::client (bank.weir:113:13) ← closure (main.weir:10:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 19:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -6413,9 +6570,86 @@ trace: boot, boot, fatal:the store is corrupt: its index commits a record its lo
 
 One rare arm: the machine crashed before `put`'s `log.sync()`, after the commit made the index durable. The crash lost the log's unsynced record (the common arm, which the line under it names: `disk0` is the world's directory), so the next boot read an index counting a record its log does not hold. The commit must come after the record is durable: with `commit` moved after `log.sync()`, `Search(2)` runs all 1010 histories, and every one keeps every acknowledged put (597 end with three puts, 413 with a put the disk failed, the program's `-1`). The directory sync in `commit` is needed too: without it, the rename that commits is a name change no sync made durable, a crash takes it back, and the search finds an acknowledged put lost, again with one rare arm, on path 17; its explanation lists what the crash took back: the creations of `log` and `index.tmp`, and the rename of `index.tmp` to `index`. `weir run --coins <path> --explain-path`, and the native binary run with `WEIR_RT='--report --coins <path>'`, replay a found path exactly, as in lesson 25.
 
-A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under 50 seeds, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 40. Built natively, 2000 seeds run in under a tenth of a second and break it 57 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
+A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under the 50 seeds from 101 on, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 116. Built natively, 2000 seeds run in under a tenth of a second and break it 72 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
+A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under 50 seeds, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 40. Built natively, 2000 seeds run in under a tenth of a second and break it 55 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
 
 The store never names the simulation, so the same `store.weir` runs on the real file system: `examples/kvstore/threads.weir` boots it under `std::fs::Blocking` in the directory it runs in, `io_uring.weir` under `Evented` (io_uring or epoll). A first run makes the three puts, a second recovers them; `weir build -O examples/kvstore/threads.weir -o kv && WEIR_RT=--report ./kv` prints `outcome: value 3` both times.
+
+**Every cut, with nothing drawn.** A store whose run is short needs no search. `std::sim::every_cut(make, run, check)` calls `run` once for each file operation it makes and cuts the power at that one, and calls `check` for each state the disk may then be in: every name and every write that no sync made durable lost, kept or torn. `weir test` runs it. The log below keeps a checksum beside each number, since a torn record looks like any other; `told` stands outside the disk, as `acked` did.
+
+```weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::hash::{crc32};
+use std::memfs::{MemFs};
+use std::sim::{every_cut};
+use std::test::{assert};
+use std::wire::{Cursor, put_u32_le};
+
+// A log of numbers: four bytes each, then their CRC-32, so that a half-written one shows.
+fn read(dir: &Dir) -> Result<Buf<u32>, ErrorKind> with Alloc, Fs local {
+    let all: Buf<u32> = Buf::new();
+    let text = match dir.read_all(b"log") {
+        Err(NotFound) => return Ok(all),
+        r => r?,
+    };
+    let c = Cursor::new(&text);
+    while let (Some(n), Some(sum)) = (c.get_u32_le(), c.get_u32_le()) {
+        if sum != check(n) { break };
+        all.push(n)
+    };
+    Ok(all)
+}
+
+fn check(n: u32) -> u32 {
+    crc32(0, &n.to_le_bytes())
+}
+
+// Writes `n` as record `at`, over what a power cut left there. `Ok` once it is on the disk.
+fn append(dir: &Dir, at: usize, n: u32) -> Result<Unit, ErrorKind> with Alloc, Fs local, Panic {
+    let record: Buf<u8> = Buf::new();
+    put_u32_le(&mut record, n);
+    put_u32_le(&mut record, check(n));
+    let log = dir.open_or_create(b"log")?;
+    log.write_all_at(&record, at * 8)?;
+    // The bytes, then the name of a new file.
+    log.close()?;
+    dir.sync()
+}
+
+const NUMBERS: [u32; 3] = [7, 8, 9];
+
+#[test]
+fn what_was_acknowledged_is_there_after_any_power_cut() with Alloc portable, Loopback, Panic {
+    with MemFs(slots());
+    let told = atomic(0usize);
+    every_cut(
+        // Before each run: the disk as it is to be found. Everything here is durable.
+        |_dir| told.store(0, SeqCst),
+        // The run that is cut: it notes what it was told, outside the disk.
+        |dir| {
+            for &n in &NUMBERS, at in 0.. {
+                if append(dir, at, n).is_err() { return };
+                told.store(at + 1, SeqCst)
+            }
+        },
+        // The next start: what must hold of what is left.
+        |dir, _done| {
+            let all = read(dir).expect("the log opens");
+            assert(told.load(SeqCst) <= all.len(), "a number was acknowledged and is lost");
+            assert(NUMBERS.starts_with(&all), "the log holds something else")
+        },
+    )
+}
+```
+
+```text test
+test what_was_acknowledged_is_there_after_any_power_cut: ok
+1 tests: 1 passed, 0 failed
+```
+
+Try it: delete `dir.sync()` from `append` and answer `log.close()`. The bytes of the first number are on the disk and the name `log` is not, and the test halts with `a number was acknowledged and is lost`. Delete the test of `sum` instead, and a torn record is read as a number: `the log holds something else`. Over the `store` above, run natively for its many outcomes, the same three closures find the commit that came before its record. What `every_cut` leaves to `disk_world` are operations that fail and a program that is started again after one.
 
 **Three classic bugs.** A program that retries a failed `sync` has lost data: the failure left what it was to make durable readable but off the disk for good, and the retry succeeds without writing it (PostgreSQL met this in 2018 as "fsyncgate", and now treats a failed `fsync` as fatal). `tests/std/search_fsync_retry.weir` is such a log; the search finds the acknowledged record a crash then loses, with two rare arms, the failed sync and the crash, and `tests/std/search_failed_sync.weir` shows what reads see meanwhile. Writing a new file and renaming it over the old, the usual way to replace a file whole, is durable only once the directory is synced: `tests/std/search_dir_sync.weir` leaves that out, and one crash takes the rename back. A log that trusts a record because it looks whole needs a checksum, and must compare it: `tests/std/search_torn_record.weir` never does, and the search finds the crash that leaves a record's tag on the disk and zeros after it, the file as long as if the record were whole.
 
@@ -6701,15 +6935,15 @@ trace: boot
 `weir run` takes the common answer of every draw: no crash. The search:
 
 ```text explore --stop-on-failure
-paths: 10 (stopped at failure), inconclusive: 0
-coin: 8
+paths: 9 (stopped at failure), inconclusive: 0
+coin: 7
 rare arms: 1
-  #8 crash: the machine crashed before write_at
+  #7 crash: the machine crashed before write_at
 outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
 
-```text coins 8
+```text coins 7
 outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
@@ -6737,9 +6971,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 193 (all), inconclusive: 0
+paths: 308 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 193 paths
+  value 1001: 308 paths
 ```
 
 With a payment service that refuses the first two tries, the search also cuts the power as a wait begins or ends. The refusals are the outside world's, kept in the ledger across boots, so a boot after a cut meets the second refusal, waits again and is charged on its third try overall, under the charge's key:
@@ -6764,9 +6998,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 181 (all), inconclusive: 0
+paths: 256 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 181 paths
+  value 1001: 256 paths
 ```
 
 `examples/durable/threads.weir` runs the same `checkout` on real files: `weir build examples/durable/threads.weir -o checkout`, then `./checkout crash` (the process dies as the order ships) and `./checkout` (it ships, and the card is charged once). Kill it with `kill -9` anywhere instead and the same holds for every operation whose record reached the disk.

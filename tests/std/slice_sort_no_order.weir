@@ -1,0 +1,151 @@
+// The sorts given a comparison that is no order: one that answers at random, one that is mostly
+// an order, always `true`, always `false`, `<=` for `<`; and one that panics, at each of its
+// calls. Each sort ends, in a bounded number of calls, with every element still there once (they
+// own storage, so a lost or doubled one ends the run too). The unstable sorts once ran on for
+// 2^63 steps here, where a partition's last element was answered both ways.
+use std::buf::{Buf};
+use std::panic::{catch_panic};
+use std::string::{println};
+use std::test::{assert};
+
+struct Lcg: copy forget {
+    s: u64,
+}
+
+impl Lcg {
+    fn next(&mut self, m: u64) -> usize requires 0 < m {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        ((self.s >> 33) % m).wrap::<usize>()
+    }
+}
+
+fn places(n: usize) -> Buf<Box<usize>> with Alloc {
+    (0..n).iter().map(|i| Box::new(i *% 7919 % 1009)).collect()
+}
+
+fn all_there(v: &Buf<Box<usize>>) with Alloc, Panic {
+    let sums = |v: &Buf<Box<usize>>| {
+        let (sum, squares) = (0usize, 0usize);
+        for x in v {
+            sum += **x;
+            squares += **x * **x
+        };
+        (sum, squares)
+    };
+    assert(sums(v) == sums(&places(v.len())), "an element lost or doubled")
+}
+
+// The most calls of its comparison by sort `which` of `n` elements, over the comparisons that are
+// no order.
+fn disorderly(which: Int, n: usize, seeds: u64) -> usize with Alloc, Panic {
+    let most = 0usize;
+    for seed in 0..seeds {
+        for kind in 0..6 {
+            let g = Lcg { s: seed };
+            let v = places(n);
+            let calls = 0usize;
+            let less = |a: &Box<usize>, b: &Box<usize>| {
+                calls +%= 1;
+                match kind {
+                    0 => g.next(2) == 0,
+                    1 => g.next(10) == 0,
+                    2 => g.next(10) != 0,
+                    3 => if g.next(20) == 0 { **a >= **b } else { **a < **b },
+                    4 => **a <= **b,
+                    _ => seed % 2 == 0,
+                }
+            };
+            match which {
+                0 => v.sort_by(less),
+                1 => v.sort_unstable_by(less),
+                2 => v.sort_by_with_scratch(&mut Buf::with_capacity(n / 2), less),
+                3 => v.sort_by_with_scratch(&mut Buf::with_capacity(3), less),
+                _ => if n / 3 < v.len() {
+                    v.select_nth_unstable_by(n / 3, less);
+                },
+            };
+            all_there(&v);
+            most = most.max(calls)
+        }
+    }
+    most
+}
+
+// The sort of `n` elements stopped at each call of its comparison in turn; how many it makes.
+fn stopped(which: Int, n: usize) -> usize with Alloc, Panic {
+    let at = 1usize;
+    loop {
+        let v = places(n);
+        let calls = 0usize;
+        let r = catch_panic(|| {
+            // Made here, so that its `panic` is the one caught.
+            let less = |a: &Box<usize>, b: &Box<usize>| {
+                calls += 1;
+                if calls == at { panic("enough") };
+                **a < **b
+            };
+            match which {
+                0 => v.sort_by(less),
+                1 => v.sort_unstable_by(less),
+                _ => if n / 3 < v.len() {
+                    v.select_nth_unstable_by(n / 3, less);
+                },
+            }
+        });
+        all_there(&v);
+        if r.is_ok() { return at - 1 };
+        at += 1
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    for which in 0..5 { println(f"{which}: {disorderly(which, 20, 2) < 400}") }
+}
+
+#[test]
+fn stable_disorderly() with Alloc, Panic {
+    assert(disorderly(0, 40, 3) < 800, "too many calls")
+}
+
+#[test]
+fn unstable_disorderly() with Alloc, Panic {
+    assert(disorderly(1, 40, 3) < 1200, "too many calls")
+}
+
+#[test]
+fn scratch_disorderly() with Alloc, Panic {
+    assert(disorderly(2, 40, 3) < 800, "too many calls")
+}
+
+#[test]
+fn short_scratch_disorderly() with Alloc, Panic {
+    assert(disorderly(3, 40, 3) < 800, "too many calls")
+}
+
+#[test]
+fn select_disorderly() with Alloc, Panic {
+    assert(disorderly(4, 40, 3) < 1200, "too many calls")
+}
+
+#[test]
+fn stable_stopped() with Alloc, Panic {
+    assert(stopped(0, 18) > 40, "a sort of 18 asks more")
+}
+
+#[test]
+fn unstable_stopped() with Alloc, Panic {
+    assert(stopped(1, 18) > 40, "a sort of 18 asks more")
+}
+
+#[test]
+fn select_stopped() with Alloc, Panic {
+    assert(stopped(4, 18) > 20, "a selection of 18 asks more")
+}
+
+//> 0: true
+//> 1: true
+//> 2: true
+//> 3: true
+//> 4: true
+//> outcome: value ()
+//> trace:

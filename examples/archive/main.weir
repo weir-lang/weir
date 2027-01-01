@@ -1,0 +1,655 @@
+// archive: lists, extracts and creates .tar, .tar.gz and .zip files.
+//
+//   weir build -O examples/archive/main.weir -o archive
+//   ./archive create src.tar.gz src docs      the format is the name's: .tar, .tar.gz, .tgz or .zip
+//   ./archive list --long src.tar.gz          the format is the file's own, whatever its name
+//   ./archive extract src.tar.gz -C /tmp/x
+//   weir test examples/archive/main.weir      archives made in memory, read back and cut short
+//
+// Files of any size pass through buffers of a fixed one: a compressor takes 390 KiB and a
+// decompressor 150 KiB. What grows with an archive is the list a zip file ends with, some 100 bytes
+// an entry while one is made, and the names of files that have several.
+//
+// What an archive says is not trusted: `extract` writes beneath its directory, never through a link
+// (extract.weir) and never more than `--most` bytes, and every length read is a bound on what is read
+// and no promise of memory. What is refused is reported, the rest is extracted, and the status is 1.
+//
+// A file gets the permissions it had, less the umask, and a directory too unless it was there. Times
+// are kept in an archive and listed, but not given to extracted files: `std::fs` cannot set them.
+//
+// `tar` and `zip` are the formats, over `std::compress`; `create`, `input` and `extract` join them to
+// a file system. This module is the command.
+use create::{Report, TarMaker, add_zipped, gather};
+use entry::{Entry, Kind, shown};
+use error::{Error};
+use extract::{ENTRY, Extractor};
+use input::{TarSource, format};
+use std::buf::{Buf};
+use std::compress::{Level};
+use std::cli::{Args, DeriveArgs, DeriveCommands, FromArg, Given, Opt, Options, arg, cmd, flag, from_env, opt, value_with};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, Permissions, Reader, named};
+use std::debug::{debug_str};
+use std::io::{BufWrite, StdoutWrite, Write, WriteBuffer};
+use std::memfs::{MemFs, MemTree, root};
+use std::string::{String, eprintln};
+use std::test::{assert, assert_eq, assert_ok};
+use tar::{TarReader, put_end, put_header, put_padding};
+use zip::{ZipData, ZipReader, ZipWriter};
+
+struct List {
+    long: Bool,
+    file: Buf<u8>,
+}
+
+impl Args for List = DeriveArgs;
+
+impl Options for List {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 2] = [
+            flag("long", "with each entry's mode, size and time (UTC)").short('l'),
+            arg("file", "ARCHIVE", "the archive to list"),
+        ];
+        &OPTS
+    }
+}
+
+struct Extract {
+    directory: Buf<u8>,
+    most: Option<Size>,
+    file: Buf<u8>,
+}
+
+impl Args for Extract = DeriveArgs;
+
+impl Options for Extract {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            opt("directory", "DIR", "extract into DIR, which must exist").short('C').or("."),
+            opt(
+                "most",
+                "SIZE",
+                "write SIZE bytes at most, or K, M, G or T of them, each entry 4K more than its bytes; without it 1G, or a hundred times the archive if that is more",
+            ),
+            arg("file", "ARCHIVE", "the archive to extract"),
+        ];
+        &OPTS
+    }
+}
+
+// The size of `--most`, `100`, `4K` or `2G`.
+struct Size(u64);
+
+fn size(b: &[u8]) -> Option<u64> {
+    let (digits, unit) = match b {
+        [digits @ .., b'K' | b'k'] => (digits, 1u64 << 10),
+        [digits @ .., b'M' | b'm'] => (digits, 1 << 20),
+        [digits @ .., b'G' | b'g'] => (digits, 1 << 30),
+        [digits @ .., b'T' | b't'] => (digits, 1 << 40),
+        _ => (b, 1),
+    };
+    let n = digits.parse_u64().ok()?;
+    n.checked_mul(unit)
+}
+
+impl FromArg for Size {
+    fn from_arg() -> Size with Given, Alloc {
+        value_with(|b| size(b).map(Size).ok_or("not a size, as 500M or 2G"))
+    }
+}
+
+// What an archive of `n` bytes may come to where nobody said: text shrinks to a tenth, seldom to a
+// fiftieth.
+fn enough(n: usize) -> u64 {
+    let much = n.wrap::<u64>().saturating_mul(100);
+    if much < 1 << 30 { 1 << 30 } else { much }
+}
+
+// The level of `--level`: a trait of std's is implemented here for a type of this module alone.
+struct Effort(Level);
+
+impl FromArg for Effort {
+    fn from_arg() -> Effort with Given, Alloc {
+        value_with(
+            |b| b.parse_usize().ok().and_then(|n| Level::new(n)).map(Effort).ok_or(
+                "not a level from 1 to 9",
+            ),
+        )
+    }
+}
+
+struct Create {
+    level: Effort,
+    file: Buf<u8>,
+    paths: Buf<Buf<u8>>,
+}
+
+impl Args for Create = DeriveArgs;
+
+impl Options for Create {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            opt("level", "N", "how hard to compress, from 1, fast, to 9, small").short('l').or("6"),
+            arg("file", "ARCHIVE", "the archive to make, its format by its name"),
+            arg("paths", "PATH", "a file, or a directory with all that is in it"),
+        ];
+        &OPTS
+    }
+}
+
+enum Command {
+    List(List),
+    Extract(Extract),
+    Create(Create),
+}
+
+impl Args for Command = DeriveCommands;
+
+impl Options for Command {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 3] = [
+            cmd("list", "print the names of what an archive holds"),
+            cmd("extract", "make files of what an archive holds"),
+            cmd("create", "make an archive of files"),
+        ];
+        &OPTS
+    }
+}
+
+// Each problem on standard error, and that there was one.
+handler Problems(mut any: &mut Bool) for Report with Stderr {
+    fn report(path, why) {
+        *self.any = true;
+        eprintln(f"archive: {shown(path)}: {why}")
+    }
+}
+
+fn list(f: &Reader, long: Bool) -> Result<Unit, Error> with
+    Alloc portable,
+    Fs local portable,
+    Write,
+{
+    let out = WriteBuffer::new();
+    let r = entries(f, |e| {
+        if long {
+            out.write_fmt(f"{e.long()}\n", |b| Write.write(b))
+        } else {
+            out.write_fmt(f"{shown(&e.path)}\n", |b| Write.write(b))
+        }
+    });
+    // What was listed before something went wrong is not lost.
+    out.finish(|b| Write.write(b))?;
+    r
+}
+
+// Hands each entry of the archive `f` to `show`.
+fn entries(f: &Reader, show: fn(&Entry) -> Result<Unit, ErrorKind>) -> Result<Unit, Error> with
+    Alloc portable,
+    Fs local portable,
+{
+    match format(f)? {
+        Zip => {
+            let z = ZipReader::open(f)?;
+            while let Some(e) = z.next(f)? { show(&e.entry)? }
+        },
+        kind => {
+            let source = TarSource::new(kind is TarGz);
+            let t = TarReader::new();
+            while let Some(e) = t.next(|b| source.read(f, b))? { show(&e)? };
+            source.finish(f)?
+        },
+    };
+    Ok(())
+}
+
+fn extract(f: &Reader, dir: &Dir, most: u64) -> Result<Unit, Error> with
+    Alloc portable,
+    Fs local portable,
+    Report,
+{
+    let x = Extractor::new(most);
+    match format(f)? {
+        Zip => {
+            let z = ZipReader::open(f)?;
+            let data = ZipData::new();
+            while let Some(e) = z.next(f)? {
+                let r = match data.start(f, &e) {
+                    Ok(()) => x.make(dir, &e.entry, |b| data.read(f, b)),
+                    Err(why) => Err(why),
+                };
+                told(&e.entry.path, r)?
+            }
+        },
+        kind => {
+            let source = TarSource::new(kind is TarGz);
+            let t = TarReader::new();
+            while let Some(e) = t.next(|b| source.read(f, b))? {
+                let r = x.make(dir, &e, |b| t.read(b, |b| source.read(f, b)));
+                told(&e.path, r)?
+            };
+            source.finish(f)?
+        },
+    };
+    Ok(())
+}
+
+// Reports what went wrong with one entry; more than is allowed is the end of it all.
+fn told(path: &[u8], r: Result<Unit, Error>) -> Result<Unit, Error> with Report {
+    match r {
+        Err(TooMuch) => Err(TooMuch),
+        Err(why) => Ok(report(path, why)),
+        Ok(()) => Ok(()),
+    }
+}
+
+// Makes the archive `name` of `dir` from the files at `paths`: `place` answers the directory a path
+// lies in and how many bytes of the path's end are beneath it.
+fn create(
+    dir: &Dir,
+    name: &[u8],
+    level: Level,
+    paths: &[Buf<u8>],
+    place: fn(&[u8]) -> Result<(Dir, usize), ErrorKind>,
+) -> Result<Unit, Error> with Alloc portable, Fs local portable, Report {
+    let tar = name.ends_with(b".tar");
+    if !tar && !name.ends_with(b".tar.gz") && !name.ends_with(b".tgz") && !name.ends_with(b".zip") {
+        return Err(NoFormat)
+    };
+    let w = dir.create(name)?;
+    let own = w.metadata()?;
+    if name.ends_with(b".zip") {
+        let z = ZipWriter::new(level);
+        each(paths, |b| place(b), |dir, before, path| {
+            gather(dir, before, path, own, |e, _, c| add_zipped(&mut z, &mut w, e, c))
+        })?;
+        z.finish(&mut w)?;
+        return Ok(w.close()?)
+    };
+    let t = TarMaker::new(if tar { None } else { Some(level) });
+    let w = w.buffered();
+    each(paths, |b| place(b), |dir, before, path| {
+        gather(dir, before, path, own, |e, m, c| t.add(&mut w, e, m, c))
+    })?;
+    t.finish(&mut w)?;
+    Ok(w.close()?)
+}
+
+// Hands each of `paths` to `add`: its directory, the part of the path before that and the rest.
+fn each(
+    paths: &[Buf<u8>],
+    place: fn(&[u8]) -> Result<(Dir, usize), ErrorKind>,
+    add: fn(&Dir, &[u8], &[u8]) -> Result<Unit, ErrorKind>,
+) -> Result<Unit, ErrorKind> with Fs local portable, Report {
+    for path in paths {
+        let path = path.as_slice();
+        match place(path) {
+            Ok((dir, n)) => {
+                let (before, rest) = path.try_split_at(path.len() -| n) ?? continue;
+                // The archive names a file from the root without the slash before it.
+                add(&dir, before.trim_start_with(|x| x == b'/'), rest)?
+            },
+            Err(e) => report(path, System(e)),
+        }
+    };
+    Ok(())
+}
+
+// The directory of a path of the command line, and how many bytes of its end are beneath it.
+fn placed(path: &[u8]) -> Result<(Dir, usize), ErrorKind> with Fs local portable, Sys {
+    let (dir, rest) = named(path)?;
+    if path.ends_with(rest) { Ok((dir, rest.len())) } else { Err(LeavesDirectory) }
+}
+
+fn run(c: &Command) -> Result<Unit, Error> with
+    Alloc portable,
+    Fs local portable,
+    Report,
+    Sys,
+    Write,
+{
+    match c {
+        List(o) => {
+            let (dir, rest) = named(&o.file)?;
+            list(&dir.open(rest)?, o.long)
+        },
+        Extract(o) => {
+            let (dir, rest) = named(&o.file)?;
+            let f = dir.open(rest)?;
+            let most = match &o.most {
+                Some(size) => size.0,
+                None => enough(f.size()?),
+            };
+            match named(&o.directory).and_then(|(into, rest)| into.open_dir(rest)) {
+                Ok(into) => extract(&f, &into, most),
+                // It is not the archive that is missing.
+                Err(e) => Ok(report(&o.directory, System(e))),
+            }
+        },
+        Create(o) => {
+            let (dir, rest) = named(&o.file)?;
+            create(&dir, rest, o.level.0, &o.paths, placed)
+        },
+    }
+}
+
+fn main() -> ExitCode with Alloc, Env, Exit, Stderr, Stdout, Sys {
+    let c: Command = from_env("archive", "list, extract and create .tar, .tar.gz and .zip files");
+    with Blocking;
+    with StdoutWrite;
+    let any = false;
+    let r = with Problems(&mut any) { run(&c) };
+    if let Err(e) = r {
+        let file = match &c {
+            List(o) => &o.file,
+            Extract(o) => &o.file,
+            Create(o) => &o.file,
+        };
+        eprintln(f"archive: {shown(file)}: {e}");
+        return ExitCode::FAILURE
+    };
+    if any { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+// What a test's run reports, a line each.
+handler Noted(out: &mut Buf<u8>) for Report with Alloc {
+    fn report(path, why) {
+        note(self.out, path, why)
+    }
+}
+
+fn note(out: &mut Buf<u8>, path: &[u8], why: Error) with Alloc {
+    let line = String::from_fmt(f"{shown(path)}: {why}\n");
+    out.extend_from_slice(line.as_bytes())
+}
+
+// A tree with a file, an empty one, a link, a directory with nothing in it and a long name.
+fn plant(dir: &Dir) with Fs local portable, Panic {
+    dir.create_dir_all(b"t/d/none").expect("directories");
+    dir.write_all(b"t/a", b"some text, some more text, and some text again\n").expect("a");
+    dir.write_all(b"t/d/empty", b"").expect("empty");
+    dir.symlink(b"d/empty", b"t/link").expect("a link");
+    dir.write_all(LONG, b"").expect("a long name")
+}
+
+const LONG: &[u8] = b"t/d/a name of more than a hundred bytes, which a tar header has no room for in one piece and cuts at a slash";
+
+fn made(dir: &Dir, name: &[u8], paths: &[&[u8]]) -> Buf<u8> with
+    Alloc,
+    MemTree local portable,
+    Panic,
+{
+    let (said, all): (Buf<u8>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
+    for p in paths { all.push(p.to_buf()) };
+    with Noted(&mut said) {
+        assert_ok(create(dir, name, Level::DEFAULT, &all, |p| Ok((root()?, p.len()))))
+    };
+    said
+}
+
+fn listed(dir: &Dir, name: &[u8]) -> Buf<u8> with Alloc, Fs local portable, Panic {
+    let out: Buf<u8> = Buf::new();
+    with BufWrite(&mut out) { assert_ok(list(&dir.open(name).expect("an archive"), false)) };
+    out
+}
+
+// Extracts `name` into the new directory `into`; what is reported.
+fn extracted(dir: &Dir, name: &[u8], into: &[u8]) -> Buf<u8> with Alloc, Fs local portable, Panic {
+    dir.mkdir(into).expect("a directory");
+    let said: Buf<u8> = Buf::new();
+    let f = dir.open(name).expect("an archive");
+    let into = dir.open_dir(into).expect("the directory");
+    with Noted(&mut said) { assert_ok(extract(&f, &into, 1 << 24)) };
+    said
+}
+
+fn there_and_back(name: &[u8]) with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    plant(&dir);
+    assert_eq(made(&dir, name, &[b"t"]), Buf::new());
+    assert_eq(extracted(&dir, name, b"x"), Buf::new());
+    let x = dir.open_dir(b"x").expect("x");
+    for path in [b"t/a", b"t/d/empty", LONG] {
+        assert_eq(x.read_all(path).expect("extracted"), dir.read_all(path).expect("planted"))
+    };
+    assert_eq(x.read_link(b"t/link"), Ok(Buf::from_slice(b"d/empty")));
+    assert(x.metadata(b"t/d/none").expect("the empty directory").is_dir(), "it is a directory")
+}
+
+#[test]
+fn a_tar_there_and_back() with Alloc, Loopback, Panic {
+    there_and_back(b"o.tar")
+}
+
+#[test]
+fn a_tar_gz_there_and_back() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"some text").expect("a");
+    assert_eq(made(&dir, b"o.tgz", &[b"a"]), Buf::new());
+    assert(dir.metadata(b"o.tgz").expect("made").len() < 512, "it is compressed");
+    assert_eq(extracted(&dir, b"o.tgz", b"x"), Buf::new());
+    assert_eq(dir.read_all(b"x/a"), Ok(Buf::from_slice(b"some text")))
+}
+
+#[test]
+fn a_zip_there_and_back() with Alloc, Loopback, Panic {
+    there_and_back(b"o.zip")
+}
+
+#[test]
+fn a_list_has_every_name() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    plant(&dir);
+    made(&dir, b"o.zip", &[b"t"]);
+    let names = [b"t/\nt/a\nt/d/\n", LONG, b"\nt/d/empty\nt/d/none/\nt/link\n"].concat_views();
+    assert_eq(debug_str(&listed(&dir, b"o.zip")), debug_str(&names))
+}
+
+#[test]
+fn an_archive_leaves_itself_and_what_is_missing_out() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"x").expect("a");
+    let said = made(&dir, b"o.tar", &[b".", b"b", b"../c"]);
+    assert(said.starts_with(b"b: No such file or directory\n../c: "), "both are reported");
+    assert_eq(listed(&dir, b"o.tar"), Buf::from_slice(b"a\n"));
+    let r = with Noted(&mut said) {
+        create(&dir, b"o.rar", Level::DEFAULT, &[], |_| Err(NotFound))
+    };
+    assert_eq(r, Err(NoFormat));
+    assert_eq(dir.try_exists(b"o.rar"), Ok(false))
+}
+
+// Entries as nobody's `tar` makes them, put together by hand.
+fn hostile(dir: &Dir, entries: &[(Kind, &[u8], &[u8])]) with Alloc, Fs local portable, Panic {
+    let out: Buf<u8> = Buf::new();
+    for &(kind, path, more) in entries {
+        // A file's third part is its bytes, a link's its target.
+        let (link, bytes): (&[u8], &[u8]) = if kind == Kind::File {
+            (b"", more)
+        } else {
+            (more, b"")
+        };
+        let size = bytes.len().wrap::<u64>();
+        put_header(
+            &mut out,
+            &Entry { path: path.to_buf(), kind, link: link.to_buf(), size, mode: 0o644, mtime: 0 },
+        );
+        out.extend_from_slice(bytes);
+        put_padding(&mut out, size)
+    };
+    put_end(&mut out);
+    dir.write_all(b"h.tar", &out).expect("the archive")
+}
+
+#[test]
+fn no_path_leaves_the_directory() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    hostile(
+        &dir,
+        &[
+            (File, b"../out", b"1"),
+            (File, b"a/../../out", b"2"),
+            (File, b"/out", b"3"),
+            (Hardlink, b"h", b"../h.tar"),
+            (File, b"./in//deep", b"4"),
+        ],
+    );
+    let said = extracted(&dir, b"h.tar", b"x");
+    let want = b"../out: refused: its path has a ..\na/../../out: refused: its path has a ..\n/out: refused: its path is absolute\nh: refused: its path has a ..\n";
+    assert_eq(debug_str(&said), debug_str(want));
+    assert_eq(dir.try_exists(b"out"), Ok(false));
+    assert_eq(dir.read_all(b"x/in/deep"), Ok(Buf::from_slice(b"4")))
+}
+
+#[test]
+fn no_write_goes_through_a_link() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    hostile(
+        &dir,
+        &[
+            (Symlink, b"up", b".."),
+            (Symlink, b"d/s", b"../e"),
+            (File, b"d/s/f", b"1"),
+            // A link where a file shall be is replaced, and what it points to stays.
+            (File, b"kept", b"old"),
+            (Symlink, b"l", b"kept"),
+            (File, b"l", b"new"),
+            // Another name of a link is that link, which in another place leads to another.
+            (Symlink, b"d/m", b"../kept"),
+            (Hardlink, b"d/n", b"d/m"),
+            (Hardlink, b"n", b"d/m"),
+            (Hardlink, b"o", b"kept"),
+        ],
+    );
+    let said = extracted(&dir, b"h.tar", b"x");
+    let want = b"up: refused: it links to a place outside the directory\nd/s/f: refused: its path goes through a symbolic link\nn: refused: it links to a place outside the directory\n";
+    assert_eq(debug_str(&said), debug_str(want));
+    assert_eq(dir.read_all(b"x/kept"), Ok(Buf::from_slice(b"old")));
+    assert_eq(dir.read_all(b"x/l"), Ok(Buf::from_slice(b"new")));
+    assert_eq(dir.read_all(b"x/o"), Ok(Buf::from_slice(b"old")));
+    assert_eq(dir.read_link(b"x/d/n"), Ok(Buf::from_slice(b"../kept")));
+    assert_eq(dir.try_exists(b"x/e"), Ok(false))
+}
+
+// A directory that is said again, and `./` after what is in it, as `tar` writes them.
+#[test]
+fn directories_come_in_any_order() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    hostile(
+        &dir,
+        &[
+            (File, b"t/u/a", b"a"),
+            (Directory, b"./", b""),
+            (Directory, b"t/", b""),
+            (File, b"t/b", b"b"),
+            (File, b"tt", b"c"),
+        ],
+    );
+    assert_eq(extracted(&dir, b"h.tar", b"x"), Buf::new());
+    assert_eq(dir.read_all(b"x/t/b"), Ok(Buf::from_slice(b"b")));
+    assert_eq(dir.read_all(b"x/tt"), Ok(Buf::from_slice(b"c")))
+}
+
+fn program(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    let how = std::fs::Create { permissions: Permissions::from_mode(0o751) };
+    let w = dir.create_with(b"run", how)?;
+    w.write_all(b"#!")?;
+    w.close()
+}
+
+#[test]
+fn permissions_and_second_names_come_back() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    program(&dir).expect("run");
+    dir.mkdir_with(b"d", Permissions::from_mode(0o710)).expect("d");
+    dir.hard_link(b"run", b"d/also").expect("a second name");
+    assert_eq(made(&dir, b"o.tar", &[b"d", b"run"]), Buf::new());
+    assert_eq(extracted(&dir, b"o.tar", b"x"), Buf::new());
+    let run = dir.metadata(b"x/run").expect("run");
+    assert(run.same_file(dir.metadata(b"x/d/also").expect("also")), "one file");
+    assert_eq(run.permissions().mode(), 0o751);
+    assert_eq(dir.metadata(b"x/d").expect("d").permissions().mode(), 0o710)
+}
+
+// The old file stays until the new one is whole, and nothing is left of what was not.
+#[test]
+fn a_file_is_replaced_by_a_whole_one_alone() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.mkdir(b"x").expect("x");
+    let x = dir.open_dir(b"x").expect("x");
+    x.write_all(b"a", b"the old one").expect("a");
+    dir.write_all(b"a", b"a new one").expect("a");
+    made(&dir, b"o.zip", &[b"a"]);
+    let z = dir.read_all(b"o.zip").expect("the archive");
+    let whole = z.clone();
+    // Its checksum in the list, 16 bytes into the entry there.
+    let list = z.windows(4).position(|w| w == b"PK\x01\x02").expect("a list");
+    z[list + 16] ^= 1;
+    for (bytes, most, want, now) in [
+        (&z, ENTRY + 100, "a: its checksum does not match\n", "the old one"),
+        (&whole, ENTRY + 8, "all: it holds more than --most allows: the rest is not extracted\n", "the old one"),
+        (&whole, ENTRY + 9, "", "a new one"),
+    ] {
+        dir.write_all(b"o.zip", bytes).expect("an archive");
+        let said: Buf<u8> = Buf::new();
+        let f = dir.open(b"o.zip").expect("an archive");
+        with Noted(&mut said) { if let Err(e) = extract(&f, &x, most) { report(b"all", e) } };
+        assert_eq(debug_str(&said), debug_str(want.as_bytes()));
+        assert_eq(x.read_all(b"a"), Ok(Buf::from_slice(now.as_bytes())));
+        assert_eq(x.names().expect("names").len(), 1)
+    }
+}
+
+// Entries the file's end does not count are listed, and then it is said.
+#[test]
+fn a_zip_file_that_miscounts_is_told() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"").expect("a");
+    dir.write_all(b"b", b"").expect("b");
+    made(&dir, b"o.zip", &[b"a", b"b"]);
+    let z = dir.read_all(b"o.zip").expect("the archive");
+    let n = z.len();
+    z[n - 12] = 1;
+    z[n - 14] = 1;
+    dir.write_all(b"o.zip", &z).expect("the archive");
+    let f = dir.open(b"o.zip").expect("an archive");
+    let r = ZipReader::open(&f).expect("a list");
+    assert(r.next(&f) is Ok(Some(_)), "a");
+    assert(r.next(&f) is Ok(Some(_)), "b");
+    assert(r.next(&f) is Err(Count), "and no more")
+}
+
+#[test]
+fn an_archive_of_nothing() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    hostile(&dir, &[]);
+    assert_eq(listed(&dir, b"h.tar"), Buf::new());
+    dir.write_all(b"h.tar", b"").expect("a file");
+    let f = dir.open(b"h.tar").expect("a file");
+    assert(format(&f) is Err(NotArchive), "no bytes are no archive")
+}
+
+#[test]
+fn sizes_of_the_command_line() with Free, Panic {
+    assert_eq(size(b"100"), Some(100));
+    assert_eq(size(b"4K"), Some(4096));
+    assert_eq(size(b"2g"), Some(2 << 30));
+    for bad in [b"", b"K", b"-1", b"1.5G", b"99999999T"] { assert_eq(size(bad), None) };
+    assert_eq(enough(100), 1 << 30);
+    assert_eq(enough(1 << 30), 100 << 30)
+}
+
+//> outcome: exit 2
+//> trace: stderr:archive: missing COMMAND
+//> usage: archive COMMAND ...
+//> `archive --help` says more
