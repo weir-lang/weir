@@ -134,8 +134,8 @@ impl Checker<'_> {
             may: ctx.given_whole(&keep),
             ..LoanPlace::default()
         });
-        for (l, r) in ways {
-            if !moved.contains(&l) && !r.is_lost(&moved) {
+        for (l, mut r) in ways {
+            if !moved.contains(&l) && r.keep_past(&moved) {
                 flow.routes.entry(l).or_insert(r);
             }
         }

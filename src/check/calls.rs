@@ -2029,11 +2029,17 @@ impl<'p> Checker<'p> {
                 })
         };
         let meet = &meet;
+        // Two that go different ways meet nowhere (clause 30).
+        let by_ways = |i: usize, j: usize, w: &Foot, g: &Foot| {
+            (a.origins.get(i).zip(a.origins.get(j)))
+                .is_some_and(|(x, y)| self.ways_part(ctx, flow, (&w.writes, x), (&g.reach, y)))
+        };
+        let by_ways = &by_ways;
         let pairs: Vec<(usize, usize)> = (given.iter().enumerate())
             .filter(|(_, w)| !w.writes.is_empty())
             .flat_map(|(i, w)| {
                 (given.iter().enumerate())
-                    .filter(move |&(j, g)| i != j && meet(i, j, w, g))
+                    .filter(move |&(j, g)| i != j && meet(i, j, w, g) && !by_ways(i, j, w, g))
                     .map(move |(j, _)| (i, j))
             })
             .collect();
@@ -3403,14 +3409,7 @@ impl<'p> Checker<'p> {
         // not: one that may lead elsewhere by the time the body runs has none (`way_behind`).
         let named = |x: usize| cap.inner(x).unwrap_or(Route::outside(x));
         iflow.routes = (flow.routes.iter())
-            .filter_map(|(&l, r)| {
-                let r = Route {
-                    of: named(r.of),
-                    at: r.at.clone(),
-                    by: r.by.iter().map(|&x| named(x)).collect(),
-                };
-                Some((cap.inner(l)?, r))
-            })
+            .filter_map(|(&l, r)| Some((cap.inner(l)?, r.renamed(&named))))
             .collect();
         // Origins of captured locals, re-indexed into the closure.
         for (nid, &id) in cap.outers() {

@@ -888,7 +888,10 @@ impl<'p> Checker<'p> {
         // A loan one path alone took is held as that path says.
         let taken = |l: &usize| ctx.nodes.loans.contains_key(l);
         let mut routes = a_routes;
-        routes.retain(|l, r| b_routes.get(l) == Some(r) || taken(l) && b_origins.is_unheld(*l));
+        routes.retain(|l, r| match b_routes.get(l) {
+            Some(o) if r.join(o) => true,
+            _ => taken(l) && b_origins.is_unheld(*l),
+        });
         for (l, r) in b_routes {
             if taken(&l) && a_origins.is_unheld(l) {
                 routes.entry(l).or_insert(r);

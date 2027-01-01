@@ -153,7 +153,7 @@ impl<'p> Checker<'p> {
 
     /// Whether two codes meet nowhere, by the ways each reaches what it does (R-Loan clause 30):
     /// what both reach, each reaches by known ways alone, which part.
-    fn ways_part(
+    pub(super) fn ways_part(
         &self,
         ctx: &Ctx,
         flow: &Flow,

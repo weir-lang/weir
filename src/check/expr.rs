@@ -2121,8 +2121,8 @@ impl<'p> Checker<'p> {
             })
             .collect();
         let mut grew = (0..n0).any(|id| joined[id] != *head.origins(id));
-        next.routes.retain(|l, r| routes.get(l) == Some(r));
-        grew |= next.routes.len() != head.routes.len();
+        (next.routes).retain(|l, r| routes.get(l).is_some_and(|o| r.join(o)));
+        grew |= next.routes != head.routes;
         next.origins.reset(&ctx.locals, joined);
         for id in (0..n0).filter(|&id| back.may_own(id) && !head.may_own(id)) {
             if self.local_releases(&ctx.locals[id]) {
@@ -2667,9 +2667,15 @@ impl<'p> Checker<'p> {
         let l = &ctx.locals[root];
         // Through a borrow, the write lands on what the root points at.
         let through = ctx.through_root_borrow(place, root);
-        // A write through a captured borrow leaves the capture itself alone: the closure's
-        // exclusive borrow carries it (R-Spawn's capture rule, `value_writes_in`).
-        if l.captured && matches!(l.kind, LocalKind::Var(_)) && !through {
+        // A write through a captured borrow, or an `&mut` the capture holds, leaves the capture
+        // itself alone: the closure's exclusive borrow carries it (R-Spawn's capture rule,
+        // `value_writes_in`).
+        let through_held = through
+            || !past
+                && self.passes(ctx, place, |c| {
+                    matches!(c, super::places::StorageCell::Referent(Mutability::Mut))
+                });
+        if l.captured && matches!(l.kind, LocalKind::Var(_)) && !through_held {
             ctx.cap_writes.insert(match past {
                 true => CapWrite::Region(root),
                 false => CapWrite::Local(root),
@@ -4147,8 +4153,12 @@ impl<'p> Checker<'p> {
                     .iter()
                     .any(|&(id, _)| self.has_mut_borrow(ctx.locals[id].ty()))
             {
-                let whole = (self.route(ctx, &arm_flow, scrutinee))
-                    .unwrap_or_else(|| super::loanstate::Route::to(first));
+                let whole = (self.route(ctx, &arm_flow, scrutinee)).unwrap_or_else(|| {
+                    super::loanstate::Route {
+                        above: self.held_way(ctx, &arm_flow, &s_origins).map(Box::new),
+                        ..super::loanstate::Route::to(first)
+                    }
+                });
                 for (id, i) in parts {
                     let mut r = whole.clone();
                     r.at.push(match strukt.and_then(|s| s.fields.get(i)) {

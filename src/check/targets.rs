@@ -411,10 +411,19 @@ impl<'p> Checker<'p> {
     pub(super) fn route(&self, ctx: &Ctx, flow: &Flow, place: &Expr) -> Option<Route> {
         match &place.kind {
             ExprKind::Var(_) => {
-                let of = ctx.var_local(place).filter(|&x| !ctx.locals[x].captured)?;
+                // A captured one leads where it did outside, if nothing may have been put there
+                // since: another run of the body, or other code that reaches it (`Loan::repoint`).
+                let led = |x: &usize| {
+                    !ctx.locals[*x].captured
+                        || !flow.origins(*x).iter().any(|l| ctx.may_hold_only(l))
+                };
+                let of = ctx.var_local(place).filter(led)?;
                 Some(match flow.routes.get(&of) {
                     Some(part) => part.clone(),
-                    None => Route::to(of),
+                    None => Route {
+                        above: self.way_behind(ctx, flow, of).map(Box::new),
+                        ..Route::to(of)
+                    },
                 })
             }
             ExprKind::Field(b, f) => {
@@ -576,10 +585,14 @@ impl<'p> Checker<'p> {
 
     /// The route of the one loan local `x` holds, where it points nowhere else.
     fn held_route(&self, ctx: &Ctx, flow: &Flow, x: usize) -> Option<Route> {
+        self.held_way(ctx, flow, flow.origins(x))
+    }
+
+    /// `held_route` of a value holding `held`.
+    pub(super) fn held_way(&self, ctx: &Ctx, flow: &Flow, held: &BTreeSet<usize>) -> Option<Route> {
         if flow.routes.is_empty() {
             return None;
         }
-        let held = flow.origins(x);
         let own = ctx.own_loans(flow, held);
         // One of two branches took each: they say the same, or nothing.
         let own = match ctx.direct_loan(&own) {

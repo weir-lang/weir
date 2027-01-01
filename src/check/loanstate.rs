@@ -83,6 +83,9 @@ pub(super) struct Route {
     pub(super) at: Vec<Step>,
     /// The storage the borrows on the way lie in.
     pub(super) by: BTreeSet<usize>,
+    /// The way to what all this lies in, where the value in `of` was made from that: a half split
+    /// again lies in the half.
+    pub(super) above: Option<Box<Route>>,
 }
 
 impl Route {
@@ -92,7 +95,38 @@ impl Route {
             of,
             at: Vec::new(),
             by: BTreeSet::new(),
+            above: None,
         }
+    }
+
+    /// The same way where each node has the number `named` gives it.
+    pub(super) fn renamed(&self, named: &dyn Fn(usize) -> usize) -> Route {
+        Route {
+            of: named(self.of),
+            at: self.at.clone(),
+            by: self.by.iter().map(|&x| named(x)).collect(),
+            above: (self.above.as_ref()).map(|r| Box::new(r.renamed(named))),
+        }
+    }
+
+    /// Leaves what holds once `written` is written; whether the way itself does.
+    pub(super) fn keep_past(&mut self, written: &BTreeSet<usize>) -> bool {
+        if self.above.as_mut().is_some_and(|r| !r.keep_past(written)) {
+            self.above = None;
+        }
+        !self.is_lost(written)
+    }
+
+    /// Leaves what `o`, the way on another path, says too; whether that is anything.
+    pub(super) fn join(&mut self, o: &Route) -> bool {
+        if (self.of, &self.at, &self.by) != (o.of, &o.at, &o.by) {
+            return false;
+        }
+        let both = self.above.as_mut().zip(o.above.as_ref());
+        if !both.is_some_and(|(r, o)| r.join(o)) {
+            self.above = None;
+        }
+        true
     }
 
     /// What stands in a closure's body for local `x` of the code it is written in, which it did not
@@ -113,7 +147,10 @@ impl Route {
 
     /// Whether two places these lead to share nothing.
     pub(super) fn parts(&self, o: &Route) -> bool {
-        self.of == o.of && !paths_meet(&self.at, &o.at)
+        fn up(r: &Route) -> impl Iterator<Item = &Route> {
+            std::iter::successors(Some(r), |r| r.above.as_deref())
+        }
+        up(self).any(|a| up(o).any(|b| a.of == b.of && !paths_meet(&a.at, &b.at)))
     }
 }
 
