@@ -257,7 +257,7 @@ theorem tm_arm (hTB : TailB p C n) {cm : Int} {mk : List Bool} {Δ : W2.Ctx}
   have hlen := UnitF2.length hrel
   refine qs_bind' (by fr_tac)
     (fun _ => fr_bind (fr_chkBlock _ _) fun _ => fr_bind (by fr_tac) fun _ => hK _ _)
-    (qs_mono (qs_matchBinders hm) fun ids s1 ⟨hs1, hids, hnd⟩ _ _ => ?_)
+    (qs_mono (qs_matchBinders hm (hi.winv.prog ▸ hi.winv.mutFree.prog)) fun ids s1 ⟨hs1, hids, hnd⟩ _ _ => ?_)
   generalize hds : mbDecls a.prog (some vd) sOs 0 pat.binders = ds at *
   generalize hbs : (pat.binders.zip vd.payload).filterMap
     (fun ((b, _), t) => if b = "_" then none else some (b, t)) = bs at *
@@ -596,7 +596,7 @@ theorem tailK_match {p C n} (h : AllLe p C n) (hT : TailsLe p C n) (l : Nat)
     (qs_prog fun _ _ => ?_)
   unfold Check.chkMatch
   refine qs_bind' (fr_matchScrut _ (fr_chkExpr' n) _ _) (fun _ => by fr_tac)
-    (qs_matchScrut (fr_chkExpr' n x) (qs_mono (qs_and (qs_and
+    (qs_matchScrut (hi.winv.prog ▸ hi.winv.mutFree.prog) (fr_chkExpr' n x) (qs_mono (qs_and (qs_and
       (hA.simE x hkx s Γ cm mk hxS hsynx hai.1 hvx (AsgOK.of_nil (asgs_w2 _ hwx))
         (tail_gimm (bfree_w2 _ hwx) takesPayload_of_bfree hsd hnsf)
         hi (GH.nil hgs))

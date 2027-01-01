@@ -49,7 +49,7 @@ theorem armB_ref {sty : CTy} {en? : Option EnumDecl} {sOs : List Nat} {sOwner : 
     {pat : Pat} :
     ArmB sty en? (some false) false sOs sOwner pat fun vd? _ => mbDeclsR vd? sOs 0 pat.binders where
   armPat _ hm := qs_matchArmPat_ref hm
-  binders _ _ hm := qs_matchBindersR hm
+  binders _ _ hm _ := qs_matchBindersR hm
   names _ _ := mbDeclsR_names _ sOs pat.binders 0
   ty vd _ hl := mbDeclsR_ty vd sOs pat.binders 0 (by rw [Nat.zero_add]; exact hl)
 
@@ -168,6 +168,7 @@ theorem qs_takeLoan_shared {q : Place} {l : Nat} {s : St} {P : Option Nat → St
     dsimp only
     have hk := (pushLoan_winv ⟨false, lp.base, lp.path, lp.through, lp.behind, lp.below, []⟩ l hw).loanK
     qs_bindc; exact asg_qs_newLocal fun _ _ => by
+      simp only [Check.noteRoute_free (hw.prog ▸ hw.mutFree.prog), pure_bind]
       qs_bindc; apply qs_modifyCtx; intro _ _
       simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
       exact qs_bind' (fr_sharedEndsExclusive _ _ _) (fun _ => fr_pure _)

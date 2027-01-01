@@ -1177,7 +1177,8 @@ impl<'p> Checker<'p> {
     /// other (clauses 11 and 14): a holder whose type
     /// can borrow into none of them (a borrow of an element or a payload of other storage, of
     /// the written place whole, of a part outside its shapes) keeps its variant nodes, as do
-    /// the elements a call lent, by their element type. `at`, where the write lands, if known: a
+    /// the elements a call lent, by their element type; where no type is named, what is written
+    /// lies in each target, of the type of that. `at`, where the write lands, if known: a
     /// holder of a borrow of another field of that storage keeps them too (`borrowed_spots`).
     pub(super) fn retire_variants_by(
         &mut self,
@@ -1326,6 +1327,23 @@ impl<'p> Checker<'p> {
             }
         }
         let mut apart: Vec<(usize, usize)> = Vec::new();
+        if written.is_none() {
+            let closed = (self.idx).closed_params(&self.scope.tparams, self.scope.caps, |_| false);
+            for &t in targets {
+                let (Some(&v), Some(s)) = (ctx.nodes.variants.get(&t), ctx.stood_ty(t)) else {
+                    continue;
+                };
+                let holders = (0..ctx.locals.len()).filter(|&h| {
+                    let l = &ctx.locals[h];
+                    matches!(
+                        l.kind,
+                        LocalKind::Var(_) | LocalKind::SelfField { .. } | LocalKind::Pending
+                    ) && flow.origins(h).contains(&v)
+                        && !self.idx.may_borrow_into_shape(l.ty(), s, &closed)
+                });
+                apart.extend(holders.map(|h| (v, h)));
+            }
+        }
         if !at.is_empty() {
             let at = self.shape_spots(ctx, at);
             for &t in targets {
