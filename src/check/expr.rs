@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use super::edges::By;
 use super::loanstate::Spot;
 use super::places::{Landing, NODE_MOVE, RegionStore, is_handle_target, is_node};
 use super::*;
@@ -3123,7 +3124,7 @@ impl<'p> Checker<'p> {
     /// 1460), so `*self` is checked too, and every depth with it (decision 7315).
     fn self_held(&mut self, ctx: &Ctx, flow: &Flow, span: Span) {
         for n in [ctx.self_state, ctx.self_deps].into_iter().flatten() {
-            self.local_deps(ctx, flow, (n, true), span, Vec::new());
+            self.local_deps(ctx, flow, (n, By::Use), span, Vec::new());
         }
     }
 
@@ -3490,6 +3491,7 @@ impl<'p> Checker<'p> {
                         below
                             .filter(|&o| !ctx.loan_marker(o) && self.may_hold(ctx, flow, typed, o)),
                     );
+                    ctx.keep_starts(origins, &mut held);
                     kept = held;
                 }
             }
@@ -4923,7 +4925,8 @@ impl Ctx {
     /// An `Element` node a pass made stands for a range of the storage it lends from and holds
     /// no value (R-Disjoint clause 1), so it ends with the iteration only as a name: on the back
     /// edge, what is declared before the loop and depends on one depends on what the node
-    /// depends on (the storage and its shape node) instead, its range forgotten. So does the
+    /// depends on (the storage and its shape node) instead, its range forgotten, which a loan
+    /// without a place says (`ElementRange::site`). So does the
     /// shared loan a range took (`element_loan`): what depends on it depends on the shared loans
     /// it refines, each of storage the range lies in, which every write that would end it ends.
     /// Not one refining an `&mut`'s loan, which a write through that `&mut` leaves, nor one
@@ -4961,6 +4964,7 @@ impl Ctx {
                 if element(x) {
                     if seen.insert(x) {
                         work.extend(back.origins(x).iter().copied());
+                        out.extend(self.nodes.elements[&x].site);
                     }
                 } else if let Some(via) = refined(x) {
                     if seen.insert(x) {

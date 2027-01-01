@@ -223,6 +223,15 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether `x` stands for what the received values borrow shared, whose shapes that borrow
+    /// freezes: no write of this unit changes one.
+    pub(super) fn frozen_stand_in(&self, ctx: &Ctx, x: usize) -> bool {
+        let l = &ctx.locals[x];
+        l.kind == LocalKind::Referent
+            && !l.whole
+            && matches!(l.ty(), Ty::Borrow(Mutability::Shared, t, _) if self.idx.freezes(t))
+    }
+
     /// The type parameter stand-in `x` stands for, if it is one: a parameter's referent whose
     /// type (through the borrow, for `*self` of `self: &mut Tree<T>`) holds no borrow position
     /// of its own (`*c` of `c: Tree<T>`), so whatever borrow it holds is inside a value of a
@@ -405,7 +414,17 @@ impl Checker<'_> {
                     );
                     self.err_owned((Rule::Loan, span), msg, (Vec::new(), Blame::new()), owned);
                 }
-                let all: BTreeSet<usize> = found.reached.iter().flatten().copied().collect();
+                let mut all: BTreeSet<usize> = found.reached.iter().flatten().copied().collect();
+                // The loans the referent held already freeze what it borrows shared (R-ShapeStable
+                // clause 6). The frame of a clause stands for no more than those it reaches.
+                let others = (all.iter())
+                    .any(|n| ctx.locals[*n].kind == LocalKind::Referent && !r.nodes.contains(n));
+                all.retain(|&x| {
+                    !(ctx.variant_of(x)).is_some_and(|s| {
+                        r.behind.contains(&s) && self.frozen_stand_in(ctx, s)
+                            || ctx.locals[s].kind == LocalKind::Frame && !others
+                    })
+                });
                 let leaving = (ctx.locals[id].ty(), Leaving::Referent);
                 self.shape_exit(ctx, leaving, &all, &what, span);
                 if let Some((o, site, why)) = found.stored {

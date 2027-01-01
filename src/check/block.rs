@@ -1,6 +1,6 @@
 //! Blocks, scope ends and path joins.
 
-use super::edges::Left;
+use super::edges::{By, Left};
 use super::*;
 use std::ops::ControlFlow;
 
@@ -64,7 +64,7 @@ impl<'p> Checker<'p> {
                     ),
                     surface: None,
                 };
-                self.local_deps(ctx, flow, (id, true), span, vec![note]);
+                self.local_deps(ctx, flow, (id, By::Use), span, vec![note]);
             }
             Released::Value(what) => self.value_deps(ctx, flow, (ty, origins), &what, span),
             Released::Unwound(_) => {}

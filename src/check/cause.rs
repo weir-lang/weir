@@ -35,6 +35,11 @@ impl IfaceStep {
     pub(super) fn is_answer(self) -> bool {
         !self.is_resume()
     }
+    /// Whether this step asks for all that `s` does, and so is a cause of it.
+    pub(super) fn covers(self, s: IfaceStep) -> bool {
+        let top = (ANSWER_TOP, ResumeEnv::TOP);
+        s.apply(self.apply(top).unwrap_or(top)).is_none()
+    }
     /// `(answer, resume)` narrowed by this step; `None` when it changes neither.
     pub(super) fn apply(self, (k, r): (AnswerKind, ResumeEnv)) -> Option<(AnswerKind, ResumeEnv)> {
         let (mut k2, mut r2) = (k, r);

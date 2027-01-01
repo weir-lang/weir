@@ -234,13 +234,22 @@ struct Shared: forget {
     // The bytes of those, and which is the next to go.
     bytes: usize,
     oldest: usize,
-    // The segments mapped for heaps to be: the next one's address, and where they end.
-    first: usize,
-    end: usize,
-    // How many `heaps` has, and how many of those are kept for threads that have taken none yet
-    // (`weir_rt_pages_reserve`): never more.
+    // The segments mapped for heaps to be, `unlaid` in all, in the first `nranges` of these.
+    ranges: [Range; 64],
+    nranges: usize,
+    unlaid: usize,
+    // Whether any was ever mapped.
+    mapped: Bool,
+    // How many `heaps` has, and how many of those and of the segments are kept for threads that have
+    // taken none yet (`weir_rt_pages_reserve`): never more.
     idle: usize,
     kept: usize,
+}
+
+// Segments side by side: the next one's address, and where they end.
+struct Range: forget copy {
+    first: usize,
+    end: usize,
 }
 
 static SHARED: Shared;
@@ -275,15 +284,12 @@ fn list_heap(s: &mut Shared, h: At<Heap>) {
 }
 
 // Keeps a heap for a thread about to start, whose first block cannot fail then: `false` where the kernel
-// has no memory for one.
+// has no memory for one. It is a segment mapped, which the thread lays out where it asks for a block: one
+// that never does touches none of it.
 export "C" fn weir_rt_pages_reserve() -> Bool with Futex, Memory {
     let (l, s) = shared();
     lock(l);
-    if s.kept == s.idle {
-        let h = made(s);
-        if !h.is_none() { list_heap(s, h) }
-    };
-    let has = s.kept < s.idle;
+    let has = s.kept < s.idle +% s.unlaid || map_more(s);
     if has { s.kept +%= 1 };
     unlock(l);
     has
@@ -312,23 +318,34 @@ const FIRSTS: usize = 16 * SEGMENT;
 // Where in its first segment a heap is, past what the segment says of its slices.
 const HEAP: usize = 16_384;
 
-// A heap with one segment, none of whose pages is touched but its first; or none.
-fn made(s: &mut Shared) -> At<Heap> with Memory {
-    if s.first == s.end {
-        // A process with one thread has the use of one.
-        let n = if s.end == 0 { SEGMENT } else { FIRSTS };
-        let at = map_aligned(n);
-        if at == 0 {
-            n = SEGMENT;
-            at = map_aligned(n)
-        };
-        if at == 0 { return At(0) };
-        sparing(at, n);
-        s.first = at;
-        s.end = at +% n
+// Maps segments for heaps to be; `false` where the kernel has no memory for one.
+fn map_more(s: &mut Shared) -> Bool with Memory {
+    // No place to note them in: those noted last become heaps.
+    if 64 <= s.nranges { while 64 <= s.nranges { list_heap(s, laid(s)) } };
+    // A process with one thread has the use of one.
+    let n = if s.mapped { FIRSTS } else { SEGMENT };
+    let at = map_aligned(n);
+    if at == 0 {
+        n = SEGMENT;
+        at = map_aligned(n)
     };
-    let at: At<Segment> = At(s.first);
-    s.first +%= SEGMENT;
+    if at == 0 { return false };
+    sparing(at, n);
+    s.mapped = true;
+    s.ranges[s.nranges & 63] = Range { first: at, end: at +% n };
+    s.nranges +%= 1;
+    s.unlaid +%= n / SEGMENT;
+    true
+}
+
+// A heap with one segment, of those mapped, of which there is one: none of its pages is touched but its
+// first.
+fn laid(s: &mut Shared) -> At<Heap> {
+    let r = &mut s.ranges[s.nranges -% 1 & 63];
+    let at: At<Segment> = At(r.first);
+    r.first +%= SEGMENT;
+    if r.first == r.end { s.nranges -%= 1 };
+    s.unlaid -%= 1;
     let h: At<Heap> = At(at.0 +% HEAP);
     at.get().room = ROOM;
     at.get().heap = h;
@@ -344,12 +361,14 @@ fn new_heap() -> At<Heap> with Futex, Memory, Thread {
     lock(l);
     if replace(&mut mine().waits, false) { s.kept -%= 1 };
     let h: At<Heap> = At(0);
-    if s.kept == s.idle {
-        h = made(s)
-    } else {
-        h = s.heaps;
-        s.heaps = h.get().next;
-        s.idle -%= 1
+    if s.kept < s.idle +% s.unlaid || map_more(s) {
+        if s.idle == 0 {
+            h = laid(s)
+        } else {
+            h = s.heaps;
+            s.heaps = h.get().next;
+            s.idle -%= 1
+        }
     };
     unlock(l);
     // First, as what follows may allocate.

@@ -270,7 +270,7 @@ impl Checker<'_> {
                     // One slot of the operand's whole storage is an element range of it.
                     Some(Step::Slot(k, _))
                         if lp.path.is_empty()
-                            && let Some(e) = self.slot_range(ctx, flow, args, *k, &lp.base) =>
+                            && let Some(e) = self.slot_range(ctx, flow, args, *k, &lp) =>
                     {
                         let lp = LoanPlace {
                             base: BTreeSet::from([e]),
@@ -404,7 +404,7 @@ impl Checker<'_> {
     }
 
     /// The element range of the one slot a call writes, at the index its argument `k` holds
-    /// (R-Footprint clauses 6, 8), of the storage `of` its operand points to: `None` when facts
+    /// (R-Footprint clauses 6, 8), of the place `to` its operand points to: `None` when facts
     /// name no value of it, or a later argument may change it.
     fn slot_range(
         &self,
@@ -412,17 +412,20 @@ impl Checker<'_> {
         flow: &mut Flow,
         args: &[Expr],
         k: usize,
-        of: &BTreeSet<usize>,
+        to: &LoanPlace,
     ) -> Option<usize> {
         if !args.iter().all(|a| self.inert(ctx, a)) {
             return None;
         }
         let at = self.affine_of(ctx, flow, args.get(k)?)?;
-        let of = (of.iter().copied())
+        let of = (to.base.iter().copied())
             .filter(|&x| ctx.locals[x].kind != LocalKind::Loan)
             .collect();
         let slot = (at, at.plus(1));
-        Some(ctx.element_node(flow, (of, [].into()), slot, Ty::Unit, args[k].span))
+        let e = ctx.element_node(flow, (of, [].into()), slot, Ty::Unit, args[k].span);
+        let starts = ctx.unplaced(&to.through);
+        ctx.nodes.elements.get_mut(&e).expect("just made").starts = starts;
+        Some(e)
     }
 
     /// What an `&mut` call operand `a`, whose value holds `origins`, writes through: where its

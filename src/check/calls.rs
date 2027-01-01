@@ -1670,9 +1670,14 @@ impl<'p> Checker<'p> {
                 Ty::Borrow(Mutability::Mut, u, _) => self.has_mut_borrow(u),
                 t => self.has_mut_borrow(t),
             };
-            let kept = if past {
-                // Asked only of an operand something lies behind: it walks the types beside it,
-                // and what the capabilities handed with it lend.
+            // Nor does code here know where in it a slice that the callee stores starts.
+            let sliced = match t {
+                Ty::Borrow(_, u, _) => matches!(**u, Ty::Slice(_)) || self.carries_borrow(u),
+                t => self.carries_borrow(t),
+            };
+            let kept = if past || sliced {
+                // Asked only of an operand something lies behind, or that may hold a slice: it
+                // walks the types beside it, and what the capabilities handed with it lend.
                 let beside = |ctx: &Ctx| {
                     (out.tys.iter().enumerate()).any(|(j, t)| j != i && self.stored_through(t))
                         || (ctx.scoped_caps().map(|(_, c)| c))
@@ -1964,27 +1969,47 @@ impl<'p> Checker<'p> {
             };
             // What an operand lends past a range of elements it reaches as that range alone
             // (`reach_atoms`), which keeps two ranges apart (R-Disjoint). Through one range, or two
-            // that may share an element, both get to what the one writes there.
+            // that may share an element, both get to what the one writes there; so they do where the
+            // one writes it through no range: by its name, as a closure may (decision 17376).
             let past_ranges = || {
                 let ranges = |f: &Foot| -> BTreeSet<usize> {
                     (f.reach.iter().copied())
                         .filter(|&x| ctx.is_element(x))
                         .collect()
                 };
-                let (from, to) = (ranges(w), ranges(g));
-                if from.is_empty() || to.is_empty() {
+                let to = ranges(g);
+                if to.is_empty() {
                     return false;
                 }
                 let lent = match pj {
                     Some(p) => p.base.clone(),
                     None => ctx.contents(flow, &to),
                 };
-                (lent.iter()).any(|x| {
-                    w.writes.contains(x)
-                        && !apart.contains(x)
-                        && !ctx.loan_marker(*x)
-                        && !ctx.is_element(*x)
-                }) && self.atoms_meet(ctx, flow, &to, &from)
+                let shared: Vec<usize> = (lent.iter().copied())
+                    .filter(|x| {
+                        w.writes.contains(x)
+                            && !apart.contains(x)
+                            && !ctx.loan_marker(*x)
+                            && !ctx.is_element(*x)
+                    })
+                    .collect();
+                if shared.is_empty() {
+                    return false;
+                }
+                let from = ranges(w);
+                let code = a.closures.get(i).and_then(Option::as_deref);
+                let by_name = |x: usize| {
+                    code.is_some_and(|c| {
+                        (c.captured.iter()).any(
+                            |(n, _)| matches!(ctx.lookup(n), Some(&Binding::Local(l)) if l == x),
+                        )
+                    })
+                };
+                let past = |x: usize| {
+                    (from.iter()).any(|&r| ctx.contents(flow, &BTreeSet::from([r])).contains(&x))
+                };
+                shared.iter().any(|&x| by_name(x) || !past(x))
+                    || self.atoms_meet(ctx, flow, &to, &from)
             };
             if past_ranges() {
                 return true;
@@ -2666,9 +2691,10 @@ impl<'p> Checker<'p> {
                     _ => continue,
                 };
                 let typed = at.as_ref().or(ctx.stood_ty(x));
-                let held: BTreeSet<usize> = (stored.iter().copied())
+                let mut held: BTreeSet<usize> = (stored.iter().copied())
                     .filter(|&o| this.may_hold(ctx, flow, typed, o))
                     .collect();
+                ctx.keep_starts(stored, &mut held);
                 if held.is_empty() {
                     continue;
                 }
@@ -4330,7 +4356,7 @@ impl<'p> Checker<'p> {
 
     /// What a call's answer of type `ret` depends on of the shapes of the storage `own` and of what
     /// that reaches through its borrows (R-ShapeStable clause 7): those it can borrow into (clause
-    /// 10), each of the storage it lies in.
+    /// 10), each of the storage it lies in. A clause's frame is not among them.
     fn shape_lent(
         &mut self,
         ctx: &mut Ctx,
@@ -4340,7 +4366,8 @@ impl<'p> Checker<'p> {
     ) -> BTreeSet<usize> {
         let mut there = ctx.storage_reach(flow, own);
         there.retain(|&s| {
-            (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
+            ctx.locals[s].kind != LocalKind::Frame
+                && (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
         });
         self.shape_of(ctx, there, false)
     }
@@ -4364,17 +4391,27 @@ impl<'p> Checker<'p> {
         let mut borrows = Vec::new();
         self.borrow_positions(ret, &mut borrows);
         let plain = !open(ret) && borrows.iter().all(|b| matches!(b, Ty::Borrow(..)));
-        let held = (origins.iter().enumerate())
+        // Nor of what lies further in, past the borrows that storage holds.
+        let raw = |x: usize| (ctx.stood_ty(x)).is_none_or(|t| open(t) || self.idx.holds_foreign(t));
+        let keeps = |x: &usize| {
+            self.may_hold(ctx, flow, Some(ret), *x)
+                || match ctx.nodes.loans.get(x) {
+                    Some(l) => l.base.union(&l.behind).any(|&b| raw(b)),
+                    None => raw(*x),
+                }
+        };
+        (origins.iter().enumerate())
             .flat_map(|(i, o)| match pts.get(i) {
                 Some(p @ Ty::Borrow(..))
                     if plain && !open(p) && self.lends_held_only(ret, Some(p), None) =>
                 {
-                    ctx.contents(flow, o)
+                    let mut held = ctx.reach_handed(flow, &ctx.contents(flow, o));
+                    held.retain(keeps);
+                    held
                 }
-                _ => o.clone(),
+                _ => ctx.reach_handed(flow, o),
             })
-            .collect();
-        ctx.reach_handed(flow, &held)
+            .collect()
     }
 
     /// R-Home for capability `c` supplied for `p` of `unit`: the slot of `p`'s region (`_`
@@ -5122,9 +5159,10 @@ impl<'p> Checker<'p> {
             .collect();
         self.lock_ends(ctx, flow, run, &top);
         for &x in holder {
-            let kept: BTreeSet<usize> = (gained.iter().copied())
+            let mut kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
+            ctx.keep_starts(&gained, &mut kept);
             self.glue_store(ctx, flow, x, &kept, *span);
             self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
         }

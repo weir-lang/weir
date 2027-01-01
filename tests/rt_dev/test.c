@@ -1818,7 +1818,8 @@ int main(int argc, char **argv) {
   }
   printf("backend %s\n", weir_dev_backend());
 #ifdef __linux__
-  /* PATH is the one the process started with. */
+  /* PATH is the one the runtime handed over at the start. */
+  weir_dev_args(NULL, getenv("PATH"));
   setenv("PATH", "/nowhere", 1);
   search_checks();
 #endif
