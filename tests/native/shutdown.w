@@ -15,7 +15,6 @@ fn unit(r: Result<Unit, Int>) -> Int {
 fn check(ok: Bool, what: Str) -> Unit {
     if ok { event(what) } else { event("wrong") }
 }
-fn lo() -> u32 { 0x7f000001u32 }
 // A record's port, little-endian at 2 (systems.md §27.2), or `0 - errno`.
 fn port_of[p: Panic](r: Result<usize, Int>, b: &Slice u8) -> Int {
     match r { Ok(n) => from<u16, Int>(load_le<u16>[p](b, 2usize)), Err(e) => 0 -% e }
@@ -26,7 +25,7 @@ fn recv_some[sy: Sys](c: &Fd, b: &mut Slice u8) -> Int {
     let n = 0;
     let tries = 0;
     loop {
-        n = count(sys_run[sy](op_recv(c, b)));
+        n = count(sys_run[sy](op_recv(c, b, 9223372036854775807)));
         if n == 0 { () } else { break };
         if tries == 2000 { break } else { () };
         tries = tries +% 1;
@@ -40,7 +39,7 @@ fn send_fails[sy: Sys](c: &Fd, b: &Slice u8) -> Int {
     let n = 0;
     let tries = 0;
     loop {
-        n = count(sys_run[sy](op_send(c, b)));
+        n = count(sys_run[sy](op_send(c, b, 9223372036854775807)));
         if n < 0 { break } else { () };
         if tries == 2000 { break } else { () };
         tries = tries +% 1;
@@ -54,27 +53,29 @@ fn main[sy: Sys, p: Panic]() -> Int {
     let one: Array[1] u8 = array_repeat(0u8, 1);
     byte_set[p](array_view_mut(&mut one), 0, 120u8);
     let got: Array[4] u8 = array_repeat(0u8, 4);
-    match sys_run[sy](op_listen(lo(), 0u16, 8)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x00\x00\x7f\x00\x00\x01", 8, 0)) {
         Ok(l) => {
             let lp = port_of[p](sys_run[sy](op_sockname(&l, 0, array_view_mut(&mut rec))), array_view(&rec));
             check(lp > 0, "port picked");
-            match sys_run[sy](op_connect(lo(), wrap<Int, u16>(lp))) {
+            // Its record is the address a connect takes.
+            let there = rec;
+            match sys_run[sy](op_connect(array_view(&there), 9223372036854775807)) {
                 Ok(c) => {
-                    match sys_run[sy](op_accept(&l)) {
+                    match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                         Ok(s) => {
                             let cp = port_of[p](sys_run[sy](op_sockname(&c, 0, array_view_mut(&mut rec))), array_view(&rec));
                             check(port_of[p](sys_run[sy](op_sockname(&s, 1, array_view_mut(&mut rec))), array_view(&rec)) == cp, "server's peer: the client");
-                            match sys_run[sy](op_listen(lo(), wrap<Int, u16>(cp), 4)) {
+                            match sys_run[sy](op_listen(array_view(&rec), 4, 0)) {
                                 Ok(x) => { sys_run[sy](op_close(x)); event("wrong") },
                                 Err(e) => check(e == 98, "client's port: EADDRINUSE")
                             };
                             check(unit(sys_run[sy](op_shutdown(&c, 0))) == 0, "c shut read");
-                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut got)))) == 0, "c: end of file");
-                            check(count(sys_run[sy](op_send(&s, array_view(&one)))) == 1, "s sends");
+                            check(count(sys_run[sy](op_recv(&c, array_view_mut(&mut got), 9223372036854775807))) == 0, "c: end of file");
+                            check(count(sys_run[sy](op_send(&s, array_view(&one), 9223372036854775807))) == 1, "s sends");
                             check(recv_some[sy](&c, array_view_mut(&mut got)) == 1, "c reads the later byte");
                             check(unit(sys_run[sy](op_shutdown(&c, 1))) == 0, "c shut write");
-                            check(count(sys_run[sy](op_recv(&s, array_view_mut(&mut got)))) == 0, "s: end of file");
-                            check(count(sys_run[sy](op_send(&s, array_view(&one)))) == 1, "s sends to an end shut both ways");
+                            check(count(sys_run[sy](op_recv(&s, array_view_mut(&mut got), 9223372036854775807))) == 0, "s: end of file");
+                            check(count(sys_run[sy](op_send(&s, array_view(&one), 9223372036854775807))) == 1, "s sends to an end shut both ways");
                             check(recv_some[sy](&c, array_view_mut(&mut got)) == 0 -% 104, "c: ECONNRESET");
                             check(send_fails[sy](&s, array_view(&one)) == 32, "s: EPIPE");
                             check(count(sys_run[sy](op_sockname(&s, 1, array_view_mut(&mut rec)))) == 0 -% 107, "s's peer: ENOTCONN");
@@ -91,11 +92,11 @@ fn main[sy: Sys, p: Panic]() -> Int {
             };
             check(unit(sys_run[sy](op_shutdown(&l, 1))) == 0, "listener shut write: 0");
             check(unit(sys_run[sy](op_shutdown(&l, 0))) == 0, "listener shut read: 0");
-            match sys_run[sy](op_connect(lo(), wrap<Int, u16>(lp))) {
+            match sys_run[sy](op_connect(array_view(&there), 9223372036854775807)) {
                 Ok(x) => { sys_run[sy](op_close(x)); event("wrong") },
                 Err(e) => check(e == 111, "stopped: ECONNREFUSED")
             };
-            match sys_run[sy](op_accept(&l)) {
+            match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                 Ok(x) => { sys_run[sy](op_close(x)); event("wrong") },
                 Err(e) => check(e == 22, "stopped: accept EINVAL")
             };

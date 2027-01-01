@@ -8,7 +8,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
     let side = if coin() { 1 } else { 2 };
     match sys_run[sy](op_preopen(array_view(&name))) {
         Ok(d) => {
-            let h = match sys_run[sy](op_openat(&d, array_view(&io), 1)) {
+            let h = match sys_run[sy](op_openat(&d, array_view(&io), 1, 0o644)) {
                 Ok(f) => {
                     sys_run[sy](op_read_at(&f, array_view_mut(&mut buf), 0usize));
                     sys_run[sy](op_close(f));

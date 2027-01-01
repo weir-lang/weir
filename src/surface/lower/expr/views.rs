@@ -179,6 +179,17 @@ impl BodyLowerer<'_> {
                 if self.peek(base, |bl, ty| bl.infer.has_unsolved(ty)) {
                     let msg = "the type of the indexed value must be known here: annotate it";
                     self.err(SRule::Type, span, msg);
+                } else {
+                    // What is wrong with the base was undone with the look at it. As the bytes a
+                    // range takes it for it is reported here, or by the check: `!` and a
+                    // capability are no view.
+                    let mark = self.env.report.mark();
+                    let view = Self::byte_view(base, view, false);
+                    let len = Self::bytes_ast(BytesOp::Len, vec![view], span);
+                    let out = self.lower_expr(&len, None);
+                    if self.env.report.clean_since(mark) {
+                        return out;
+                    }
                 }
                 self.error_node(span)
             }

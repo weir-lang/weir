@@ -1,0 +1,36 @@
+// A program with no executor waits for a lock (`std::filelock::lock`) under `std::fs::Blocking` and
+// `std::time::BlockingClock`, whose sleep lasts what it was asked for: the deadline comes, and then,
+// the lock given back, it is had.
+use std::error::{ErrorKind};
+use std::filelock::{Exclusive, Shared, lock};
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::tempdir::{TempDir};
+use std::test::{assert, assert_eq};
+use std::time::{BlockingClock, Clock, Duration, Instant};
+
+fn waits(dir: &Dir) -> Result<Unit, ErrorKind> with
+    Clock portable migrates,
+    Fs,
+    Alloc {alloc: tail} portable,
+    Panic,
+{
+    let t = TempDir::new(dir)?;
+    let held = lock(t.dir(), b"l", Shared, None)?;
+    let start = Instant::now();
+    let wait = Duration::from_millis(20);
+    let end = Some(start.saturating_add(wait));
+    assert(lock(t.dir(), b"l", Exclusive, end) is Err(TimedOut), "a reader is there");
+    assert(wait <= start.elapsed(), "waited to its deadline");
+    held.close()?;
+    lock(t.dir(), b"l", Exclusive, end)?.close()?;
+    t.close()
+}
+
+fn main() with Alloc, Panic, Sys {
+    with Blocking;
+    with BlockingClock;
+    assert_eq(waits(&cwd().expect("the working directory")), Ok(()))
+}
+
+//> outcome: value ()
+//> trace:

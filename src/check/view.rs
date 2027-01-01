@@ -56,6 +56,8 @@ pub(super) struct Reads<'p> {
     /// loaded body, whose callers read its entry), once each: each is checked, and no change
     /// of its summary checks this one again (decision 2440).
     pub(super) reached: Vec<Unit<'p>>,
+    /// What the unit's bounds were settled at (`View::floors`): its inference started there.
+    pub(super) floor: Vec<Constraint>,
 }
 
 impl<'p> Reads<'p> {
@@ -276,6 +278,11 @@ impl<'p> View<'p> {
         }
     }
 
+    /// The check's inference started from `floor` (`floor`).
+    pub(super) fn note_floor(&mut self, floor: Vec<Constraint>) {
+        self.reads.floor = floor;
+    }
+
     /// What the memo holds for struct `s`'s drop body, recorded as a hit: `None` when it holds
     /// nothing, `Some(None)` while it is being computed.
     #[inline]
@@ -416,6 +423,11 @@ impl<'p> View<'p> {
     #[cfg(any(test, debug_assertions))]
     pub(super) fn same_glue(&self, other: &View<'p>) -> bool {
         self.glue == other.glue
+    }
+
+    /// What `unit`'s inference starts from beside its own bounds (`Driver::settle_bounds`).
+    pub(super) fn floor(&self, unit: Unit<'p>) -> &[Constraint] {
+        self.floors.get(&unit).map_or(&[], Vec::as_slice)
     }
 
     /// Whether a check that read `summaries` (each of the unit given beside it) and used the

@@ -4,13 +4,17 @@
 // closes; `main` returns how many echoes matched, which is 100 × `requests()` on every path. Run
 // with `WEIR_DEVICE=uring` or `epoll` (the sockets are real). The test replaces the port 8081 and
 // the body of `requests` (decision 393: allocation counts must not grow with requests).
+// The address record (systems.md §27.2) of port `port` of `127.0.0.1`.
+fn at(port: u16) -> Array[8] u8 {
+    [4u8, 0u8, wrap<u16, u8>(port), wrap<u16, u8>(shr_proved(port, 8u16)), 127u8, 0u8, 0u8, 1u8]
+}
 fn requests() -> Int { 1 }
 effect Sock {
-    once op listen(port: u16, backlog: Int) -> Result<Fd, Int>;
+    once op listen(at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
     linear op close(fd: Fd) -> Result<Unit, Int>;
 }
 effect Net {
-    once op connect(port: u16) -> Result<Fd, Int>;
+    once op connect(at: &Slice u8) -> Result<Fd, Int>;
     once op accept() -> Result<Fd, Int>;
     tail op take() -> Bool;
     tail op next_client() -> Bool;
@@ -21,30 +25,30 @@ effect Net {
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
 handler Ls[sy: Sys] for Sock shared strict cross {
-    tail listen(port: u16, backlog: Int) { sys_run[sy](op_listen(0x7f000001u32, port, backlog)) }
+    tail listen(at: &Slice u8, backlog: Int) { sys_run[sy](op_listen(at, backlog, 0)) }
     tail close(fd: Fd) { sys_run[sy](op_close(fd)) }
 }
 handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once], l: &Fd, n: Atomic[Int], c: Atomic[Int], max: Int, ok: &Atomic[Int]) for Net shared strict cross {
-    once connect(port: u16) cont k {
+    once connect(at: &Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_connect(0x7f000001u32, port));
+        slot_submit[rx](self.s, w, k, op_connect(at, 9223372036854775807));
         ()
     }
     once accept() cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_accept(self.l));
+        slot_submit[rx](self.s, w, k, op_accept(self.l, 9223372036854775807));
         ()
     }
     tail take() { let i = fetch_add(&self.n, 1, SeqCst); i < self.max }
     tail next_client() { let i = fetch_add(&self.c, 1, SeqCst); i < self.max }
     linear recv(fd: &Fd, b: &mut Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_recv(fd, b));
+        slot_submit[rx](self.s, w, k, op_recv(fd, b, 9223372036854775807));
         ()
     }
     linear send(fd: &Fd, b: &Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_send(fd, b));
+        slot_submit[rx](self.s, w, k, op_send(fd, b, 9223372036854775807));
         ()
     }
     linear close(fd: Fd) cont k {
@@ -109,7 +113,8 @@ fn acceptor[ex: Net portable migrates cross]() -> Unit {
     }
 }
 fn client[ex: Net portable migrates cross]() -> Unit {
-    match ex.connect(8081) {
+    let a = at(8081u16);
+    match ex.connect(array_view(&a)) {
         Ok(cl) => {
             let out = array_repeat(0u8, 1);
             let _ = byte_put(array_view_mut(&mut out), 0, 7u8);
@@ -140,7 +145,8 @@ fn clients[ex: Net portable migrates cross]() -> Unit {
 }
 fn main[sy: Sys, rx: Reactor, th: Threads, al: Alloc]() -> Int {
     let ok = atomic(0);
-    let listened = with lo = Ls[sy]() { lo.listen(8081, 128) };
+    let a = at(8081u16);
+    let listened = with lo = Ls[sy]() { lo.listen(array_view(&a), 128) };
     match listened {
         Ok(l) => {
             with ex = Pool[rx, th](slots[al](), &l, atomic(0), atomic(0), 100, &ok) {

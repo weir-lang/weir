@@ -35,7 +35,7 @@ use debug::{Debug, DeriveDebug};
 use option::{};
 use result::{};
 use string::{Display, Fmt, Utf8View, put_str};
-use device::{op_realtime, sys_run};
+use device::{op_now, op_realtime, op_timeout, sys_run};
 
 /// Reading the time and waiting: handled by every executor, or by `std::sim::SimClock` alone.
 /// Its unit is the nanosecond, for every handler: a simulated clock counts the nanoseconds its
@@ -81,6 +81,19 @@ pub effect WallClock {
 pub handler SystemClock: shared for WallClock with Sys {
     fn now() {
         sys_run(op_realtime())
+    }
+}
+
+/// A [`Clock`] for a program with no executor: `now` is the host's monotonic clock, and `sleep` holds
+/// up the thread that calls it (Rust's `thread::sleep`). Install it as `with BlockingClock { … }` where
+/// the root's `Sys` is in scope (`main`); under an executor, whose own `Clock` runs other tasks
+/// meanwhile, there is no need of it.
+pub handler BlockingClock: shared strict cross for Clock with Sys {
+    tail fn now() {
+        sys_run(op_now())
+    }
+    tail fn sleep(d: Int) {
+        sys_run(op_timeout(d))
     }
 }
 
@@ -575,6 +588,12 @@ impl Instant {
     /// The clock's current point.
     pub fn now() -> Instant with Clock {
         Instant { ns: Clock.now() }
+    }
+
+    /// The span from the clock's origin to `self`: the number `Clock.now()` answered. For a
+    /// handler that hands a deadline to its device; two instants of one clock compare as they are.
+    pub fn since_origin(self) -> Duration {
+        span(self.ns)
     }
 
     /// The point `d` from the clock's current one, saturating at the clock's range: a deadline.

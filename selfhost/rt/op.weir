@@ -3,7 +3,7 @@
 use std::cmp::{DeriveEq, Eq};
 use std::debug::{Debug, DeriveDebug};
 use std::deque::{Deque};
-use rt::sys::{At};
+use rt::sys::{At, bytes};
 
 // rt_dev.h's `WeirDevOp`, whose comment says which operands each code has.
 pub struct Op: forget copy {
@@ -25,6 +25,19 @@ impl Op {
     pub fn lent(&self) -> Lent {
         Lent { at: self.buf, len: self.len }
     }
+
+    // The instant of the monotonic clock its wait ends at, `i64::MAX` for none (rt_dev.h
+    // `weir_dev_until`).
+    pub fn until(&self) -> i64 {
+        let until = match self.code {
+            RECV | SEND | ACCEPT | CONNECT | SEND_TO | RECV_FROM => self.x,
+            POLL => self.y,
+            _ => return i64::MAX,
+        };
+        // One before the clock's start has passed as the start has.
+        if until < 0 { 0 } else { until }
+    }
+
     // As C reads it.
     pub fn words(&self) -> [u64; 8] {
         [
@@ -92,6 +105,34 @@ pub const SOCKNAME: i64 = 27;
 
 pub const PARK_TIMEOUT: i64 = 28;
 
+pub const LINKAT: i64 = 29;
+
+pub const SET_SIZE: i64 = 30;
+
+pub const LOCK: i64 = 31;
+
+pub const BIND: i64 = 32;
+
+pub const SEND_TO: i64 = 33;
+
+pub const RECV_FROM: i64 = 34;
+
+pub const SET_OPTION: i64 = 35;
+
+pub const GET_OPTION: i64 = 36;
+
+pub const RESOLVE: i64 = 37;
+
+pub const SPAWN: i64 = 38;
+
+pub const CHILD_PIPE: i64 = 39;
+
+pub const KILL: i64 = 40;
+
+pub const SEARCH_PATH: i64 = 41;
+
+pub const FIND_PROGRAM: i64 = 42;
+
 pub const EPERM: i32 = 1;
 
 pub const EINTR: i32 = 4;
@@ -122,6 +163,8 @@ pub const EAFNOSUPPORT: i32 = 97;
 
 pub const ENOTCONN: i32 = 107;
 
+pub const ETIMEDOUT: i32 = 110;
+
 pub const EALREADY: i32 = 114;
 
 pub const ECONNREFUSED: i32 = 111;
@@ -145,11 +188,17 @@ pub struct Address: forget copy {
 const INET: u64 = 2;
 
 impl Address {
-    // As LISTEN and CONNECT take it in `x` (`weir_dev_addr`): the port in the low 16 bits, the IP
-    // above them.
-    fn read(x: i64) -> Option<Address> {
-        if x >> 48 != 0 { return None };
-        Some(Address { ip: (x >> 16).wrap(), port: x.wrap() })
+    // Of the record an op was lent (docs/systems.md §27.2), or the errno of one that is none.
+    fn read(l: Lent) -> Result<Address, i32> {
+        let b = bytes(l.at, l.len);
+        match b {
+            [4, 0, p0, p1, a, b, c, d, ..] => Ok(Address {
+                ip: u32::from(*a) << 24 | u32::from(*b) << 16 | u32::from(*c) << 8 | u32::from(*d),
+                port: u16::from(*p0) | u16::from(*p1) << 8,
+            }),
+            [6, 0, ..] if 24 <= b.len() => Err(ENOSYS),
+            _ => Err(EINVAL),
+        }
     }
 
     // C's `sockaddr_in`: the family, then port and IP with the high byte first.
@@ -183,7 +232,8 @@ impl Address {
 
 // What an op asks for.
 pub enum Request: forget copy {
-    Recv { fd: i32, into: Lent },
+    // `until`: as the op was given it, which a child's reads (rt::children).
+    Recv { fd: i32, into: Lent, until: i64 },
     Send { fd: i32, from: Lent },
     ReadAt { fd: i32, into: Lent, at: i64 },
     WriteAt { fd: i32, from: Lent, at: i64 },
@@ -199,7 +249,7 @@ pub enum Request: forget copy {
     Close { fd: i32, sync: Bool },
     Shutdown { fd: i32, how: i32 },
     Name { fd: i32, peer: Bool, into: Lent },
-    // One of the file system's, which are the other part's (src/native/rt_dev.c).
+    // One of the file system's or of the children's, which are the other part's (src/native/rt_dev.c).
     File,
 }
 
@@ -212,23 +262,26 @@ impl Request {
     pub fn read(op: &Op) -> Result<Request, i32> {
         let (fd, lent, x) = (op.descriptor(), op.lent(), op.x);
         Ok(match op.code {
-            RECV => Recv { fd, into: lent },
+            // What no part of this runtime does yet.
+            BIND | SEND_TO | RECV_FROM | SET_OPTION | GET_OPTION | RESOLVE => return Err(ENOSYS),
+            RECV => Recv { fd, into: lent, until: x },
             SEND => Send { fd, from: lent },
             // The kernel would take -1 for the file's own position.
             READ_AT if 0 <= x => ReadAt { fd, into: lent, at: x },
             WRITE_AT if 0 <= x => WriteAt { fd, from: lent, at: x },
             ACCEPT => Accept(fd),
-            CONNECT => match Address::read(x) {
-                Some(to) if to.port != 0 => Connect(to),
-                _ => return Err(EINVAL),
+            CONNECT => {
+                let to = Address::read(lent)?;
+                if to.port == 0 { return Err(EINVAL) };
+                Connect(to)
             },
-            LISTEN => match Address::read(x) {
+            LISTEN => {
+                let on = Address::read(lent)?;
+                if x < 1 || !(0 <= op.y <= 1) { return Err(EINVAL) };
+                if op.y != 0 { return Err(ENOSYS) };
                 // The kernel cuts a backlog down as this does.
-                Some(on) if 1 <= op.y => {
-                    let most = i64::from(i32::MAX);
-                    Listen { on, backlog: (if op.y < most { op.y } else { most }).wrap() }
-                },
-                _ => return Err(EINVAL),
+                let most = i64::from(i32::MAX);
+                Listen { on, backlog: (if x < most { x } else { most }).wrap() }
             },
             // Any other bit would change how the descriptor is registered for its other ops.
             POLL if x != 0 && x & !POLLED == 0 => Poll { fd, events: x.wrap() },
@@ -247,20 +300,21 @@ impl Request {
     }
 }
 
-// Whether op `code` is a file system's, which runs as a call that blocks.
+// Whether op `code` is a file system's, or a child's, which runs as a call that blocks.
 pub fn is_file(code: i64) -> Bool {
     0 <= code < 64 && FILES >> (code.wrap::<u64>() & 63) & 1 == 1
 }
 
-// A bit for the code of each: OPENAT, CWD to PREOPEN, SYNC, STATAT to SYMLINKAT.
-const FILES: u64 = 1 << 6 | 0x7F << 12 | 1 << 20 | 0xF << 22;
+// A bit for the code of each: OPENAT, CWD to PREOPEN, SYNC, STATAT to SYMLINKAT, LINKAT to LOCK, SPAWN
+// to FIND_PROGRAM.
+const FILES: u64 = 1 << 6 | 0x7F << 12 | 1 << 20 | 0xF << 22 | 7 << 29 | 31 << 38;
 
 // Which of a file op's two buffers are paths: they are copied, with a NUL after, where the rest are
 // the device's to write.
 pub fn paths(code: i64) -> (Bool, Bool) {
     match code {
         OPENAT | MKDIRAT | REMOVEAT | PREOPEN | STATAT | READLINKAT => (true, false),
-        RENAMEAT | SYMLINKAT => (true, true),
+        RENAMEAT | SYMLINKAT | LINKAT => (true, true),
         _ => (false, false),
     }
 }
@@ -412,6 +466,14 @@ fn the_files_ops_are_those_named() with Free, Panic {
         FSTAT,
         READLINKAT,
         SYMLINKAT,
+        LINKAT,
+        SET_SIZE,
+        LOCK,
+        SPAWN,
+        CHILD_PIPE,
+        KILL,
+        SEARCH_PATH,
+        FIND_PROGRAM,
     ];
     for code in -1..70 { std::test::assert_eq(is_file(code), files[..].contains(&code)) }
 }

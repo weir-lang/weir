@@ -18,7 +18,7 @@ use interp::value::{ObjId, Value};
 use interp::watch::{Watch, Watching};
 use interp::world::{Choice, Choose, World};
 use rt::simdev::{Addr, Handle};
-use rt::simfs::{ENOENT, Refused};
+use rt::simfs::{ENOENT, ENOSYS, Refused};
 use token::{IntTy};
 
 // How many of the bytes it could move an operation moves.
@@ -118,16 +118,8 @@ fn offset(v: Value) -> usize with Alloc, Throw<Stopped> {
     }
 }
 
-// The IPv4 address that a `u32` and a `u16` name.
-pub fn address(ip: Value, port: Value) -> Addr with Alloc, Throw<Stopped> {
-    let (Value::Num(U32, ip), Value::Num(U16, port)) = (ip, port) else {
-        ill("an address is a `u32` and a `u16`")
-    };
-    Addr { ip: ip.wrap::<u32>(), port: port.wrap::<u16>() }
-}
-
 // The bytes that view `v` names.
-fn view(m: &mut Machine, v: Value) -> Buf<u8> with Watching {
+pub fn view(m: &mut Machine, v: Value) -> Buf<u8> with Watching {
     let out: Buf<u8> = Buf::new();
     read(m, span(m, v), &mut out);
     out
@@ -189,8 +181,33 @@ fn listed(b: &[u8], n: usize) -> &[u8] with Panic {
     &b[..end]
 }
 
+const EBADF: i64 = 9;
 const EINVAL: i64 = 22;
 const ENOTSOCK: i64 = 88;
+
+// Whether the host refuses to tell of its descriptor `fd`.
+fn is_refused(fd: u32) -> Bool with World {
+    device(Fstat, fd, b"", b"", [0, 0], &mut [0u8; 128]) is Some(Err(EBADF))
+}
+
+// Whether `d` is an operation on its descriptor itself, which one of a search path or of a program that
+// one found refuses, as the kernel does those of `open`'s `O_PATH`.
+fn is_itself(d: Device) -> Bool {
+    d is Recv
+        | Send
+        | ReadAt
+        | WriteAt
+        | Accept
+        | Poll
+        | Shutdown
+        | Sockname
+        | Device::Size
+        | SetSize
+        | Lock
+        | Sync
+        | List
+        | Fstat
+}
 
 // Asks the host for `d`, as `asked` does the device; `None` where it is not the host's: it names no
 // descriptor of the host's, or the run has none of the host's files.
@@ -200,28 +217,41 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
     World,
 {
     let fd: u32 = 0;
-    if d is Cwd | Preopen | Realtime | Getrandom {
+    if d is Cwd | Preopen | Realtime | Getrandom | SearchPath {
         if by.loopback { return None }
     } else {
         let Value::Fd(n) = task::followed(m, args.first().copied()?).0 else { return None };
         if n < HOSTED { return None };
         fd = n - HOSTED
     };
+    let is_child = m.device.children.iter().any(|c| c.0 == fd);
     let (a, b): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
-    let n: i64 = 0;
+    // The numbers it takes, in the order they are written.
+    let (n, more): (i64, i64) = (0, 0);
     // The view its answer goes to.
     let to: Option<Value> = None;
     match d {
         Preopen => a = view(m, args[0]),
         Openat => {
             a = view(m, args[1]);
+            n = int(args[2]);
+            more = int(args[3])
+        },
+        Mkdirat => {
+            a = view(m, args[1]);
             n = int(args[2])
         },
-        Mkdirat | Removeat => a = view(m, args[1]),
-        Renameat | Symlinkat => {
+        Removeat | FindProgram => a = view(m, args[1]),
+        Renameat | Symlinkat | Linkat => {
             a = view(m, args[1]);
-            b = view(m, args[2])
+            b = view(m, args[2]);
+            if d is Renameat { n = int(args[3]) }
         },
+        SetSize => {
+            n = offset(args[1]).wrap::<i64>();
+            more = int(args[2])
+        },
+        Lock => n = int(args[1]),
         Statat => {
             a = view(m, args[1]);
             n = int(args[2]);
@@ -243,29 +273,58 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
         },
         Fstat => to = Some(args[1]),
         Getrandom => to = Some(args[0]),
-        Close => unmapped(m, handle(m, args[0])),
-        Cwd | Size | Sync | Realtime => (),
-        // No descriptor of the host's is a socket.
+        Close => {
+            unmapped(m, handle(m, args[0]));
+            m.device.children.retain(|c| c.0 != fd)
+        },
+        Recv if is_child => {
+            to = Some(args[1]);
+            // Its deadline, by the clock here: past, or not.
+            n = if int(args[2]) <= m.device.sim.now() { 0 } else { i64::MAX }
+        },
+        Send if is_child => a = view(m, args[1]),
+        Cwd | Size | Sync | Realtime | SearchPath => (),
+        // The host says so of a program's by its metadata, which it refuses of no other.
+        Recv | Send | Accept | Shutdown | Sockname | Poll if !is_child && is_refused(fd) => {
+            return Some(Err(Refused::Errno(EBADF)))
+        },
+        // No other descriptor of the host's is a socket.
         Recv | Send | Accept => return Some(Err(Refused::Errno(EINVAL))),
         Shutdown | Sockname => return Some(Err(Refused::Errno(ENOTSOCK))),
         Poll => {
             let mask = int(args[1]);
-            let known = mask != 0 && mask & !5 == 0;
+            let known = mask != 0 && mask & !(IN | OUT) == 0;
+            if known && is_child {
+                let has = heard(m, fd) & (mask | ERR | HUP);
+                deafens(m, fd);
+                return Some(Ok(Got::Number(has)))
+            };
+            if known && int(args[2]) != i64::MAX { return Some(Err(ENOSYS)) };
             return Some(if known { Ok(Got::Number(mask)) } else { Err(Refused::Errno(EINVAL)) })
         },
-        Listen | Connect | Timeout | Now => return None,
+        SendTo | RecvFrom | SetOption | GetOption => return Some(Err(ENOSYS)),
+        Spawn => {
+            let Value::Fd(cwd) = task::followed(m, args[1]).0 else { return Some(Err(ENOSYS)) };
+            if cwd < HOSTED { return Some(Err(ENOSYS)) };
+            n = i64::from(cwd - HOSTED);
+            a = view(m, args[2])
+        },
+        ChildPipe | Kill => n = int(args[1]),
+        Listen | Connect | Bind | Resolve | Timeout | Now => return None,
     };
     let room = zeros(if let Some(v) = to { room(v) } else { 0 });
-    let r = match device(d, fd, &a, &b, n, &mut room)? {
+    let r = match device(d, fd, &a, &b, [n, more], &mut room)? {
         Ok(n) => n,
         Err(e) => return Some(Err(Refused::Errno(e))),
     };
+    if d is Recv | Send | ChildPipe { deafens(m, fd) };
+    if d is Spawn | ChildPipe { m.device.children.push((u32::try_from(r) ?? 0, 0)) };
     if d is Openat && n & MAP != 0 {
         let fd = u32::try_from(r) ?? 0;
         let of: Buf<u8> = Buf::new();
         World.mapped(fd, &mut of);
         if !holds(m, of.len()) {
-            device(Close, fd, &a, &b, 0, &mut room);
+            device(Close, fd, &a, &b, [0, 0], &mut room);
             return Some(Err(Refused::Errno(ENOMEM)))
         }
     };
@@ -282,12 +341,52 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
     };
     Some(
         Ok(match d {
-            Cwd | Preopen | Openat => Got::Hosted(u32::try_from(r) ?? 0),
+            Cwd | Preopen | Openat | Spawn | ChildPipe | SearchPath | FindProgram => Got::Hosted(
+                u32::try_from(r) ?? 0,
+            ),
             Close | Mkdirat | Removeat | Renameat | Symlinkat | Sync | Getrandom => Got::Nothing,
+            Linkat | SetSize | Lock | Kill => Got::Nothing,
             Realtime => Got::Number(r),
             _ => Got::Count(count),
         }),
     )
+}
+
+// The events of a poll, as Linux numbers them.
+const IN: i64 = 1;
+const OUT: i64 = 4;
+const ERR: i64 = 8;
+const HUP: i64 = 16;
+
+// The events that `fd` of the host's, a child or a pipe of one, was heard to have.
+fn heard(m: &Machine, fd: u32) -> i64 {
+    m.device.children.iter().find(|c| c.0 == fd).map(|c| c.1) ?? 0
+}
+
+fn deafens(m: &mut Machine, fd: u32) {
+    for c in &mut m.device.children { if c.0 == fd { c.1 = 0 } }
+}
+
+// The descriptor of the host's that `d` on `args` waits for a child at, by its number, and the events it
+// waits for; `None` for one that waits for none of them.
+pub fn waits_at(m: &Machine, d: builtin::Op, args: &[Value]) -> Option<(u32, i64)> with Stepping {
+    if m.device.children.is_empty() { return None };
+    let events = match d {
+        builtin::Op::Device(Recv) => IN,
+        builtin::Op::Device(Send) => OUT,
+        builtin::Op::Device(Poll) => int(args[1]),
+        _ => return None,
+    };
+    let Value::Fd(n) = task::followed(m, args[0]).0 else { return None };
+    if n < HOSTED || !m.device.children.iter().any(|c| c.0 == n - HOSTED) { return None };
+    // One that asks for no event, or for what there is none of, is refused at once.
+    if events == 0 || events & !(IN | OUT) != 0 { None } else { Some((n - HOSTED, events)) }
+}
+
+// The same, of one that nothing was heard of yet for `d`.
+pub fn listens(m: &Machine, d: builtin::Op, args: &[Value]) -> Option<(u32, i64)> with Stepping {
+    let (fd, events) = waits_at(m, d, args)?;
+    if heard(m, fd) & (events | ERR | HUP) == 0 { Some((fd, events)) } else { None }
 }
 
 // Whether the run has the memory for a snapshot of `n` bytes; one it has not is refused as it is
@@ -348,11 +447,17 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
     Watching,
     Choose,
 {
+    if is_itself(d) && m.device.sim.is_opaque(handle(m, args[0])) {
+        return Err(Refused::Errno(EBADF))
+    };
     match d {
         Recv => {
             let fd = handle(m, args[0]);
-            let n = m.device.sim.recv_room(fd, room(args[1])) ?? 0;
-            let n = moved(m, n, by.moves);
+            // One it would refuse, and a child's record, is asked for whole.
+            let n = match m.device.sim.recv_room(fd, room(args[1])) {
+                Some(n) => moved(m, n, by.moves),
+                None => room(args[1]),
+            };
             let b = zeros(n);
             let r = catch(|| m.device.sim.recv(fd, &mut b));
             into(m, args[1], &b, r)
@@ -360,8 +465,11 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
         Send => {
             let fd = handle(m, args[0]);
             let from = span(m, args[1]);
-            let n = m.device.sim.send_room(fd, usize::from(from.len)) ?? 0;
-            let n = moved(m, n, by.moves);
+            // One it would refuse is sent whole, which is why.
+            let n = match m.device.sim.send_room(fd, usize::from(from.len)) {
+                Some(n) => moved(m, n, by.moves),
+                None => usize::from(from.len),
+            };
             let b: Buf<u8> = Buf::new();
             read(m, from.part(0, u32::try_from(n) ?? 0), &mut b);
             catch(|| Got::Count(m.device.sim.send(fd, &b)))
@@ -403,8 +511,8 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
         Openat => {
             let fd = handle(m, args[0]);
             let path = view(m, args[1]);
-            let flags = int(args[2]);
-            catch(|| Got::Opened(m.device.sim.open(fd, &path, flags)))
+            let (flags, mode) = (int(args[2]), int(args[3]));
+            catch(|| Got::Opened(m.device.sim.open(fd, &path, flags, mode)))
         },
         Close => {
             let fd = handle(m, args[0]);
@@ -415,28 +523,52 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
             })
         },
         Cwd => Ok(Got::Opened(m.device.sim.cwd())),
+        SearchPath => Ok(Got::Opened(m.device.sim.search_path())),
+        FindProgram => {
+            let fd = handle(m, args[0]);
+            let name = view(m, args[1]);
+            catch(|| Got::Opened(m.device.sim.find_program(fd, &name)))
+        },
         Mkdirat | Removeat => {
             let fd = handle(m, args[0]);
             let path = view(m, args[1]);
+            let mode = if d is Mkdirat { int(args[2]) } else { 0 };
             catch(|| {
                 if d is Mkdirat {
-                    m.device.sim.mkdir(fd, &path)
+                    m.device.sim.mkdir(fd, &path, mode)
                 } else {
                     m.device.sim.remove(fd, &path)
                 };
                 Got::Nothing
             })
         },
-        Renameat | Symlinkat => {
+        Renameat | Symlinkat | Linkat => {
             let fd = handle(m, args[0]);
             let from = view(m, args[1]);
             let to = view(m, args[2]);
+            let how = if d is Renameat { int(args[3]) } else { 0 };
             catch(|| {
-                if d is Renameat {
-                    m.device.sim.rename(fd, &from, &to)
-                } else {
-                    m.device.sim.symlink(fd, &from, &to)
+                match d {
+                    Renameat => m.device.sim.rename(fd, &from, &to, how),
+                    Symlinkat => m.device.sim.symlink(fd, &from, &to),
+                    _ => m.device.sim.link(fd, &from, &to),
                 };
+                Got::Nothing
+            })
+        },
+        SetSize => {
+            let fd = handle(m, args[0]);
+            let (len, reserve) = (offset(args[1]), int(args[2]));
+            catch(|| {
+                m.device.sim.set_size(fd, len, reserve);
+                Got::Nothing
+            })
+        },
+        Lock => {
+            let fd = handle(m, args[0]);
+            let how = int(args[1]);
+            catch(|| {
+                m.device.sim.lock(fd, how);
                 Got::Nothing
             })
         },
@@ -477,13 +609,13 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
             catch(|| Got::Opened(m.device.sim.accept(fd)))
         },
         Listen => {
-            let at = address(args[0], args[1]);
-            let backlog = int(args[2]);
-            catch(|| Got::Opened(m.device.sim.listen(at, backlog)))
+            let at = view(m, args[0]);
+            let (backlog, flags) = (int(args[1]), int(args[2]));
+            catch(|| Got::Opened(m.device.sim.listen(Addr::of_record(&at), backlog, flags)))
         },
         Connect => {
-            let to = address(args[0], args[1]);
-            catch(|| Got::Opened(m.device.sim.connect(to)))
+            let to = view(m, args[0]);
+            catch(|| Got::Opened(m.device.sim.connect(Addr::of_record(&to))))
         },
         Poll => {
             let fd = handle(m, args[0]);
@@ -505,6 +637,29 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
             let r = catch(|| m.device.sim.sockname(fd, peer, &mut b));
             into(m, args[2], &b, r)
         },
+        Bind | SendTo | RecvFrom | SetOption | GetOption | Resolve => Err(ENOSYS),
+        Spawn => {
+            // One of the host's directories is nothing to a simulated child.
+            if let Value::Fd(n) = task::followed(m, args[1]).0 && HOSTED <= n {
+                return Err(ENOSYS)
+            };
+            let (prog, cwd) = (handle(m, args[0]), handle(m, args[1]));
+            let spec = view(m, args[2]);
+            catch(|| Got::Opened(m.device.sim.spawn(prog, cwd, &spec)))
+        },
+        ChildPipe => {
+            let fd = handle(m, args[0]);
+            let stream = int(args[1]);
+            catch(|| Got::Opened(m.device.sim.child_pipe(fd, stream)))
+        },
+        Kill => {
+            let fd = handle(m, args[0]);
+            let signal = int(args[1]);
+            catch(|| {
+                m.device.sim.kill(fd, signal);
+                Got::Nothing
+            })
+        },
         // A run is handed no directory but the tree's root.
         Preopen => Err(ENOENT),
         // Who completes it moves the clock.
@@ -521,11 +676,52 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
     }
 }
 
-// Whether the device can complete `d` on `args` now: an accept and a receive may have to wait.
+// The deadline that `d` was given with `args`, its last operand, as it is; `None` for none (R-Device
+// clause 10).
+pub fn given_until(d: builtin::Op, args: &[Value]) -> Option<i64> with Alloc, Throw<Stopped> {
+    match d {
+        builtin::Op::Device(Accept | Connect | Recv | Send | Poll | SendTo | RecvFrom) => (),
+        _ => return None,
+    };
+    let until = int(*args.last()?);
+    if until == i64::MAX { None } else { Some(until) }
+}
+
+// The instant of the device's clock at which that wait ends. The clock starts at 0: one before it has
+// passed as that has.
+pub fn until(d: builtin::Op, args: &[Value]) -> Option<i64> with Alloc, Throw<Stopped> {
+    given_until(d, args).map(|u| u.max(0))
+}
+
+// When a simulated child completes `d` on `args`, a wait for it, by itself; `None` for never.
+pub fn comes(m: &Machine, d: builtin::Op, args: &[Value]) -> Option<i64> with Stepping {
+    match d {
+        builtin::Op::Device(Recv) => m.device.sim.comes(handle(m, args[0]), int(args[2])),
+        builtin::Op::Device(Poll) => m.device.sim.poll_comes(handle(m, args[0]), int(args[1])),
+        _ => None,
+    }
+}
+
+// Whether `d` is on a child or a pipe of one, which no fault of a network's befalls.
+pub fn is_childs(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with Stepping {
+    match d {
+        builtin::Op::Device(Recv | Send | Poll) => {
+            let Value::Fd(n) = task::followed(m, args[0]).0 else { return false };
+            HOSTED <= n || m.device.sim.is_childs(handle(m, args[0]))
+        },
+        _ => false,
+    }
+}
+
+// Whether the device can complete `d` on `args` now, its deadline aside: an accept, a receive and a
+// poll may have to wait.
 pub fn enabled(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with Stepping {
+    if listens(m, d, args).is_some() { return false };
     match d {
         builtin::Op::Device(Accept) => m.device.sim.accepts(handle(m, args[0])),
-        builtin::Op::Device(Recv) => m.device.sim.receives(handle(m, args[0])),
+        builtin::Op::Device(Recv) => m.device.sim.receives(handle(m, args[0]), int(args[2])),
+        // One of the host's, which is none of the device's, is ready but for a child (`listens`).
+        builtin::Op::Device(Poll) => m.device.sim.polls(handle(m, args[0]), int(args[1])),
         _ => true,
     }
 }

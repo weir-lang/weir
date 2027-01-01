@@ -947,7 +947,7 @@ fn main() -> Int with Sys, Panic {
 ```
 
 ```text
-error[R-Path]: `op_openat` takes 3 operands, 2 given
+error[R-Path]: `op_openat` takes 4 operands, 2 given
  --> example.weir:7:19
   |
 7 |     match sys_run(op_openat(&f, 1)) {

@@ -43,8 +43,8 @@ fn main[sy: Sys, p: Panic]() -> Int {
     let b: Array[16] u8 = array_repeat(0u8, 16);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let made = opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 6)))
-                +% unit(sys_run[sy](op_mkdirat(&d, array_view(&sub))))
+            let made = opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 6, 0o644)))
+                +% unit(sys_run[sy](op_mkdirat(&d, array_view(&sub), 0o755)))
                 +% unit(sys_run[sy](op_symlinkat(&d, array_view(&fsl), array_view(&fs))))
                 +% unit(sys_run[sy](op_symlinkat(&d, array_view(&subsl), array_view(&ds))))
                 +% unit(sys_run[sy](op_symlinkat(&d, array_view(&sub), array_view(&ld))))
@@ -52,7 +52,7 @@ fn main[sy: Sys, p: Panic]() -> Int {
                 +% unit(sys_run[sy](op_symlinkat(&d, array_view(&nothing), array_view(&dang))));
             check(made == 0, "made");
             check(count(sys_run[sy](op_statat(&d, array_view(&fs), 1, array_view_mut(&mut rec)))) == 0 -% 20, "link to f/ followed: ENOTDIR");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&fs), 1))) == 20, "opened: ENOTDIR");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&fs), 1, 0o644))) == 20, "opened: ENOTDIR");
             let r = count(sys_run[sy](op_statat(&d, array_view(&ds), 1, array_view_mut(&mut rec))));
             check(both(r == 128, from<u32, Int>(load_le<u32>[p](array_view(&rec), 4usize)) == 16877), "link to sub/ followed: a directory");
             check(count(sys_run[sy](op_statat(&d, array_view(&fdot), 1, array_view_mut(&mut rec)))) == 0 -% 20, "f/.: ENOTDIR");
@@ -66,9 +66,9 @@ fn main[sy: Sys, p: Panic]() -> Int {
             check(count(sys_run[sy](op_readlinkat(&d, array_view(&lfs), array_view_mut(&mut b)))) == 0 -% 20, "of lf/: ENOTDIR");
             let n = count(sys_run[sy](op_readlinkat(&d, array_view(&lf), array_view_mut(&mut b))));
             check(both(n == 1, match byte_get(array_view(&b), 0usize) { Some(c) => c == 102u8, None => false }), "of lf: f");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&fsl), 6))) == 21, "create f/: EISDIR");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&news), 6))) == 21, "create new/: EISDIR");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&fxs), 6))) == 20, "create f/x/: ENOTDIR");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&fsl), 6, 0o644))) == 21, "create f/: EISDIR");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&news), 6, 0o644))) == 21, "create new/: EISDIR");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&fxs), 6, 0o644))) == 20, "create f/x/: ENOTDIR");
             sys_run[sy](op_close(d));
             0
         },

@@ -1,6 +1,7 @@
 //! The scheduler: simulated threads of a `par`, their parking and switching, and preemption at
 //! scheduling points.
 
+use super::desc::Ask;
 use super::*;
 
 /// A simulated thread of a `par`: its own frame stack. The running one's stack is `M::k`.
@@ -16,7 +17,12 @@ pub(super) struct Sim<'p> {
     pub(super) asks: bool,
     /// Its `M::point` while it is parked.
     pub(super) point: Option<&'p Expr>,
+    /// The CPUs it may run on, bit `i` for CPU `i` of the machine's two (`M::threads_op`).
+    pub(super) cpus: u8,
 }
+
+/// Every CPU of the interpreter's machine.
+pub(super) const CPUS: u8 = 0b11;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SimState {
@@ -30,16 +36,19 @@ pub(super) enum SimState {
     Join(Id),
     /// Waiting in `slot_reap` on table `.0` until one of its in-flight ops is enabled.
     ReapWait(Id),
-    /// Waiting in `sys_run` until its op on the descriptor `.1` (if any) is enabled.
-    DeviceWait(DeviceOp, Option<usize>),
-    /// Waiting in `sys_run_in` on table `.0` until its op on the descriptor `.2` (if any) is
-    /// enabled or a cancel is requested on the table.
-    DeviceWaitIn(Id, DeviceOp, Option<usize>),
-    /// Sleeping in a positive `op_timeout` under `sys_run`, or `sys_run_in` on table `.0`,
-    /// until its deadline `.1` on the device clock falls due (`timer_pending`, `due`); under
-    /// `sys_run_in` a cancel requested on the table ends it too.
-    Sleep(Option<Id>, i64),
+    /// Waiting in `sys_run`, or `sys_run_in` on table `.0`, until its op is enabled (`enabled_on`)
+    /// or its deadline on the device clock, if it has one, falls due (`due`): it sleeps then, a
+    /// positive `op_timeout` for nothing else (`Ask::sleep`). Under `sys_run_in` a cancel
+    /// requested on the table ends it too.
+    DeviceWait(Option<Id>, Ask),
     Done,
+}
+
+impl SimState {
+    /// Whether the thread waits for a deadline (`M::sleepers`).
+    fn sleeps(self) -> bool {
+        matches!(self, SimState::DeviceWait(_, ask) if ask.until.is_some() || ask.child)
+    }
 }
 
 /// The branches of one `par`.
@@ -74,7 +83,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// (a blocked built-in or `Lock.with_lock`) is evaluated again under `env`.
     pub(super) fn block_on(&mut self, state: SimState, env: Env<'p>) -> R<Mode<'p>> {
         let e = self.cur_expr.expect("a call is being evaluated");
-        self.park_current(Some(Mode::Eval(e, env)), state);
+        self.block_with(state, Mode::Eval(e, env))
+    }
+
+    /// Blocks the running simulated thread in `state`; it goes on with `mode` once that allows.
+    pub(super) fn block_with(&mut self, state: SimState, mode: Mode<'p>) -> R<Mode<'p>> {
+        self.park_current(Some(mode), state);
         self.reschedule()
     }
 
@@ -85,7 +99,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if !matches!(state, SimState::Ready) {
             self.sims.note_write(cur);
         }
-        if matches!(state, SimState::Sleep(..)) {
+        if state.sleeps() {
             self.sleepers[0] += 1;
         }
         let s = self.sims.raw_mut(cur);
@@ -99,7 +113,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     fn load(&mut self, j: usize) -> Mode<'p> {
         let (slept, woke) = (self.log).unrecorded(|| match self.sims[j].state {
-            SimState::Sleep(_, until) => (true, self.due(j, until).then_some((j, until))),
+            state @ SimState::DeviceWait(t, ask) => {
+                let ends =
+                    (self.ends_at(ask)).filter(|_| !self.enabled_on(ask) && !self.cancelled(t));
+                let woke = ends.filter(|&u| self.due(j, u));
+                (state.sleeps(), woke.map(|until| (j, until)))
+            }
             _ => (false, None),
         });
         if woke.is_some() {
@@ -137,16 +156,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let wake = self.next_wake();
                 inflight.is_empty() || inflight.iter().any(|e| self.ready_at(t, e, wake).is_some())
             }
-            SimState::DeviceWait(op, fd) => self.enabled_on(op, fd),
-            SimState::DeviceWaitIn(t, op, fd) => {
-                self.enabled_on(op, fd) || self.tables[t].view().blocking.get().cancel
+            SimState::DeviceWait(t, ask) => {
+                self.cancelled(t)
+                    || self.enabled_on(ask)
+                    || self.ends_at(ask).is_some_and(|u| self.due(j, u))
             }
-            SimState::Sleep(t, until) => self.cancelled(t) || self.due(j, until),
             SimState::Running | SimState::Done => false,
         }
     }
 
-    /// Whether a sleep under `sys_run_in` on table `t` has a cancel request to end it.
+    /// Whether a call under `sys_run_in` on table `t` has a cancel request to end it.
     fn cancelled(&self, t: Option<Id>) -> bool {
         t.is_some_and(|t| self.tables[t].view().blocking.get().cancel)
     }
@@ -162,14 +181,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Whether a thread other than `j` can run that is not sleeping out a deadline: a sleeper
-    /// whose cancel was requested can.
+    /// whose cancel was requested, or whose op was enabled, can.
     pub(super) fn others_run(&self, j: usize) -> bool {
         let mut idle = None;
         (0..self.sims.len()).any(|i| {
             i != j
                 && match self.sims[i].state {
                     SimState::Running => true,
-                    SimState::Sleep(t, _) => self.cancelled(t),
+                    SimState::DeviceWait(t, ask) => self.cancelled(t) || self.enabled_on(ask),
                     _ => self.runnable_probe(i, &mut idle),
                 }
         })
@@ -189,14 +208,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// The earliest deadline of a sleeper whose cancel was not requested.
+    /// The earliest deadline of a sleeper that nothing else lets go on.
     pub(super) fn next_wake(&self) -> Option<i64> {
         if self.sleepers[0] == 0 {
             return None;
         }
         (0..self.sims.len())
             .filter_map(|i| match self.sims[i].state {
-                SimState::Sleep(t, until) if !self.cancelled(t) => Some(until),
+                SimState::DeviceWait(t, ask) if !self.cancelled(t) => {
+                    self.ends_at(ask).filter(|_| !self.enabled_on(ask))
+                }
                 _ => None,
             })
             .min()
@@ -244,6 +265,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// with none, the run ends `inconclusive deadlock`.
     fn reschedule(&mut self) -> R<Mode<'p>> {
         let me = self.cur_sim;
+        // Only time would let one go on: a child of the host's gets that time for itself first.
+        if self.is_hosted() && !(self.log).unrecorded(|| self.others_run(usize::MAX)) {
+            let next = [self.next_wake(), self.next_timer()];
+            self.host_first(None, next.into_iter().flatten().min());
+        }
         let mut n = self.runnable_count();
         // A timer that readies the thread that just blocked is the last that falls due now.
         while n == 0 && !(self.log).unrecorded(|| self.runnable(me)) && self.fire_timer()? {
@@ -397,6 +423,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let parent_strand = self.hb.here();
         let first = self.fork()?;
         let mut strands = vec![first];
+        let cpus = self.sims[self.cur_sim].cpus;
         for b in 1..n {
             let strand = self.fork()?;
             strands.push(strand);
@@ -418,6 +445,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 state: SimState::Ready,
                 asks: body.begins_at_next(),
                 point: self.point,
+                cpus,
             });
         }
         self.groups.push(ParGroup {
@@ -436,6 +464,49 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.hb.par_start(first);
         let mode = self.block(body, benv);
         self.yield_point(mode)
+    }
+
+    /// An op of the root's `Threads` (W-Root clause 10). The machine has two CPUs, refuses no thread,
+    /// and measures no stack; a name is checked and goes nowhere.
+    pub(super) fn threads_op(&mut self, op: &str, args: &[Value<'p>]) -> R<Value<'p>> {
+        const EINVAL: Value<'static> = Value::Int(22);
+        let done = [Ty::Unit, Ty::Int];
+        Ok(match op {
+            "start" | "stack_size" => Value::Unit,
+            "threads_refused" | "cpu_quota" => bytes::usize_val(0),
+            "name_errno" => {
+                let name = self.path_arg(&args[0])?;
+                let fits = name.len() <= 15 && !name.contains(&0);
+                self.result_val(done, if fits { Ok(Value::Unit) } else { Err(EINVAL) })
+            }
+            "pin_errno" => {
+                let asked = self.path_arg(&args[0])?.first().map_or(0, |b| b & CPUS);
+                if asked != 0 {
+                    let now = self.cur_sim;
+                    self.sims[now].cpus = asked;
+                }
+                self.result_val(
+                    done,
+                    if asked != 0 {
+                        Ok(Value::Unit)
+                    } else {
+                        Err(EINVAL)
+                    },
+                )
+            }
+            "cpus_errno" => {
+                let (o, off, cap) = self.span_mut_arg(&args[0])?;
+                let res = if cap < 8 || cap % 8 != 0 {
+                    Err(EINVAL)
+                } else {
+                    let mask = u64::from(self.sims[self.cur_sim].cpus).to_le_bytes();
+                    self.write_span(o, off, &mask)?;
+                    Ok(bytes::usize_val(mask.len()))
+                };
+                self.result_val([Ty::Fixed(IntTy::Usize), Ty::Int], res)
+            }
+            _ => return ill(format!("`Threads` has no op `{op}`")),
+        })
     }
 
     pub(super) fn branch_done(&mut self, group: Id, cells: Vec<Id>) -> R<Mode<'p>> {

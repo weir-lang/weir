@@ -7,6 +7,7 @@ use ignore::{Ignore, Text, above};
 use search::{Crew, Hold, MAP_LEAST, Met, Reading, Searcher};
 use std::buf::{Buf};
 use std::bytes::{to_buf};
+use std::default::{take};
 use std::error::{ErrorKind};
 use std::fs::{Blocking, Dir, Fs, LineBlocks, Listing, cwd};
 use std::memfs::{MemFs, root};
@@ -164,7 +165,7 @@ impl Shared {
         // The lock puts `job` on top and the old top below it; what `job` had below, nothing,
         // comes back out to be dropped here, where the `Fs` a `Dir`'s drop needs is.
         let _ = self.pending.with_lock(|p| {
-            let rest = replace(&mut p.jobs, replace(&mut mine, None));
+            let rest = replace(&mut p.jobs, mine.take());
             match &mut p.jobs {
                 Some(b) => replace(&mut b.below, rest),
                 None => rest,
@@ -184,7 +185,7 @@ impl Shared {
     fn take(&self) -> Take with Lock {
         self.pending.with_lock(|p| {
             let below = match &mut p.jobs {
-                Some(b) => replace(&mut b.below, None),
+                Some(b) => b.below.take(),
                 None => None,
             };
             match replace(&mut p.jobs, below) {
@@ -350,7 +351,7 @@ impl Stack {
         chain_len: usize,
         depth: usize,
     ) with Fs, Alloc {
-        let below = replace(&mut self.top, None);
+        let below = self.top.take();
         let dirs = dirs_in(&entries);
         let frame = Frame { dir, entries, next: 0, dirs, path_len, chain_len, depth, below };
         self.top = Some(Box::new(frame));
@@ -358,7 +359,7 @@ impl Stack {
 
     // Pops the top frame, keeping its listing for the next directory.
     fn pop(&mut self) with Fs, Alloc {
-        let Some(top) = replace(&mut self.top, None) else { return };
+        let Some(top) = self.top.take() else { return };
         let Frame { dir: _dir, entries, next: _, dirs: _, path_len: _, chain_len: _, depth: _, below } = Box::into_inner(
             top,
         );
@@ -600,7 +601,7 @@ fn first_jobs(c: &mut Config, sh: &Shared) with Fs, Lock, Alloc, Panic, Stderr {
         return sh.queue(Job { work: Beneath, path: Buf::new(), chain: Buf::new(), below: None })
     };
     let (one, made): (Bool, Option<Box<Job>>) = (c.paths.len() == 1, None);
-    for path in replace(&mut c.paths, Buf::new()).into_iter() {
+    for path in take(&mut c.paths).into_iter() {
         match job_of(&sh.texts, &*sh.top, &path[..], c.ignores) {
             Ok((work, chain)) => {
                 if one {
@@ -609,14 +610,14 @@ fn first_jobs(c: &mut Config, sh: &Shared) with Fs, Lock, Alloc, Panic, Stderr {
                         sh.parallel.store(0, SeqCst)
                     }
                 };
-                made = Some(Box::new(Job { work, path, chain, below: replace(&mut made, None) }))
+                made = Some(Box::new(Job { work, path, chain, below: made.take() }))
             },
             Err(e) => complain(sh, &path[..], e),
         }
     };
-    while let Some(b) = replace(&mut made, None) {
+    while let Some(b) = made.take() {
         let job = Box::into_inner(b);
-        made = replace(&mut job.below, None);
+        made = job.below.take();
         sh.queue(job)
     }
 }

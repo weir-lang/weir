@@ -187,8 +187,10 @@ impl<'p> Checker<'p> {
     ) -> (UnitBounds, InstSummary) {
         let mark = self.pass_mark();
         let mut b = start;
-        if let Some(floor) = self.checking.and_then(|u| self.view.floors.get(&u)) {
+        if let Some(u) = self.checking {
+            let floor = self.view.floor(u).to_vec();
             b.meet(floor.clone());
+            self.view.note_floor(floor);
         }
         loop {
             self.unit = Some(Vec::new());

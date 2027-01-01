@@ -132,10 +132,39 @@ fn main() with Alloc, Reactor, Stdout, Sys, Threads {
     };
     println(f"{n.load(SeqCst)}")
 }
+-- file told.weir
+use std::error::{ErrorKind};
+use std::net::{Addr, Blocking, Socket};
+use std::string::{println};
+use std::task::{Scope};
+
+effect Crew { fn each(n: usize, f: fn(usize) within edges {} portable); }
+handler Threaded(): shared cross for Crew with th: Threads {
+    fn each(n, f) { par[th] i in 0..n { f(i) } }
+}
+
+// Which branches of a `par` in a task of a cancelled scope are told so by a call of the executor's.
+fn main() with Alloc, Panic, Reactor, Stdout, Sys, Threads {
+    let told = atomic(0usize);
+    with Blocking(slots(), atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                cancel_scope();
+                with Threaded();
+                each(3, |i| {
+                    if Socket::connect(Addr::loopback(1)) is Err(ErrorKind::Cancelled) {
+                        let _ = told.fetch_or(1usize << (i & 7), SeqCst);
+                    }
+                })
+            })
+        }
+    };
+    println(f"{told.load(SeqCst)}")
+}
 -- file go.sh
 # Ours is a program of Weir too: what is said to those it builds is not for it.
 weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
-for p in fan.w waits.w relock.w tasks.weir with_c.weir grow.weir; do weir build -o ${p%.*} $p || exit 1; done
+for p in fan.w waits.w relock.w tasks.weir with_c.weir grow.weir told.weir; do weir build -o ${p%.*} $p || exit 1; done
 # By the runtime's own limit, which counts as the system's does: so many threads at once.
 each() {
     for d in sim uring epoll; do for n in "${@:2}"; do for turns in "" --sequential-par; do
@@ -147,6 +176,8 @@ each fan 1 3 30 | sed 's/threads.*//' | sort -u
 each waits 0 2
 each tasks 0 1 5 | sed 's/threads.*//' | sort -u
 each with_c 0 | sed 's/threads.*//' | sort -u
+# Only the first branch is a part of the cancelled task that began the `par`, with a thread or without.
+for n in 0 1 2 256; do WEIR_RT="--stress-threads $n" ./told 2>/dev/null; done | sort -u
 # By the system's, where it has one for this user.
 for p in fan tasks with_c; do
     echo "$p: $(WEIR_RT=--report timeout 60 prlimit --nproc=1 ./$p 2>/dev/null | grep -v '^t' | tr '\n' ' ')"
@@ -169,6 +200,7 @@ waits: outcome: inconclusive (deadlock: the system refused a thread) trace: t th
 waits: outcome: inconclusive (deadlock: the system refused a thread) trace: t threads refused: 3 
 tasks: 15150 outcome: value () trace:  
 with_c: 4950 outcome: value () trace:  
+1
 fan: outcome: value 19120 
 tasks: 15150 outcome: value () 
 with_c: 4950 outcome: value () 

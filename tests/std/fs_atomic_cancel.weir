@@ -1,0 +1,38 @@
+// A cancel at each operation of `std::fs::Dir::write_atomic`, under `std::sim::net_world`: the file is
+// the old one or the new one whole, and nothing is left beside it.
+use std::buf::{Buf};
+use std::sim::{Draws, Network, disk_root, net_world};
+use std::task::{Scope};
+use std::test::{assert, assert_eq};
+
+const CALM: Network = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+
+fn main() with Alloc, Loopback, Panic {
+    let (before, after) = (0, 0);
+    for k in 0..16 {
+        let changed = net_world(1, Draws::Seed(1), CALM, || {
+            let d = disk_root().expect("the disk");
+            d.write_all(b"f", b"old").expect("f");
+            with Scope(open()) {
+                fork(|| {
+                    let _ = d.write_atomic(b"f", b"newer");
+                });
+                fork(|| {
+                    for _ in 0..k {
+                        let _ = d.try_exists(b"f");
+                    };
+                    cancel_scope()
+                })
+            };
+            assert_eq(d.names().expect("names").len(), 1);
+            let b = d.read_all(b"f").expect("f");
+            assert(b == Buf::from_slice(b"old") || b == Buf::from_slice(b"newer"), "whole");
+            b.len() == 5
+        });
+        if changed { after += 1 } else { before += 1 }
+    };
+    assert(0 < before && 0 < after, "cancelled before the rename and after")
+}
+
+//> outcome: value ()
+//> trace:

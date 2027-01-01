@@ -6,7 +6,7 @@
 use std::buf::{Buf};
 use std::cmp::{min};
 use std::iter::{Range};
-use std::wire::{put_sleb128, put_u32_le, put_u64_le, put_varint};
+use std::wire::{Prefix, put_prefixed, put_sleb128, put_u32_le, put_u64_le, put_varint};
 use native::mir::{Form, Mir, Rep, Shape, Text, bytes};
 use machine::object::{Kind, Living, Object, Reloc, Section};
 
@@ -249,16 +249,15 @@ fn place(b: &mut Buf<u8>, m: &Mir, shapes: &[u32], l: Living) with Alloc, Panic 
     let local = m.told.locals[l.local];
     name(b, m, m.told.names[local.name]);
     put_u32_le(b, shapes[local.ty]);
-    let at: Buf<u8> = Buf::new();
-    at.push(PAST + l.reg);
-    put_sleb128(&mut at, i64::from(l.disp));
-    if let Some(off) = l.through {
-        at.push(DEREF);
-        if off != 0 {
-            at.push(PLUS);
-            put_varint(&mut at, off)
+    put_prefixed(b, Prefix::Varint, |b| {
+        b.push(PAST + l.reg);
+        put_sleb128(b, i64::from(l.disp));
+        if let Some(off) = l.through {
+            b.push(DEREF);
+            if off != 0 {
+                b.push(PLUS);
+                put_varint(b, off)
+            }
         }
-    };
-    put_varint(b, u64::from(at.len()));
-    b.extend_from_slice(&at)
+    }).expect("a varint says any length")
 }
