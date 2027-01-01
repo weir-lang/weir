@@ -52,30 +52,6 @@ pub fn meet(a: &[At], b: &[At]) -> Bool with Panic {
     true
 }
 
-// The same of two places there. One of some elements may leave out the step into them before a field of
-// theirs, as where an `&mut` leads to the element: a field there is none of what holds them.
-pub fn meet_at(a: &Spot, b: &Spot) -> Bool with Panic {
-    leads_in((&a.path[..], a.part.is_some()), (&b.path[..], b.part.is_some()))
-}
-
-fn leads_in((a, of_a): (&[At], Bool), (b, of_b): (&[At], Bool)) -> Bool with Panic {
-    let (n, m) = (known(a), known(b));
-    let (i, j) = (0usize, 0usize);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            i += 1;
-            j += 1
-        } else if a[i] is At::Elements && b[j] is At::Field(_) && of_b {
-            i += 1
-        } else if b[j] is At::Elements && a[i] is At::Field(_) && of_a {
-            j += 1
-        } else {
-            return false
-        }
-    };
-    true
-}
-
 // Where a place may be instead: below where loan `of` lends, as `by`, that loan or one taken through the
 // pointer on the way there, has it.
 pub struct Else {
@@ -108,49 +84,9 @@ pub struct Spot {
     pub below: Buf<(Dep, usize)>,
     // Where the borrow it is reached through may lend one of several places, the loans that is by.
     pub by: BitSet<Dep>,
-    pub route: Option<Route>,
-}
-
-// How a place is reached by name from the value a local holds (clause 30): while nothing writes where the
-// borrows on the way lie, two places are apart where their routes part, each `&mut` in one value being alone in
-// leading where it does.
-pub struct Route {
-    // The local, or the value that a pattern took apart.
-    pub of: Dep,
-    pub at: Buf<At>,
-    // The storage that the borrows on the way lie in.
-    pub by: BitSet<Dep>,
-    // The loan or the local whose route it is, which may have lost it (`What::Lost`).
-    whose: Option<Dep>,
-}
-
-impl Clone for Route = DeriveClone;
-
-impl Route {
-    // To the value `of`.
-    pub fn to(of: Dep) -> Route with Alloc {
-        Route { of, at: Buf::new(), by: BitSet::new(), whose: None }
-    }
-
-    // Whether two places these lead to share nothing.
-    fn parts(&self, o: &Route) -> Bool with Panic {
-        self.of == o.of && !meet(&self.at, &o.at)
-    }
-
-    // Whether a write of `written` may lead it elsewhere.
-    fn is_led(&self, written: &BitSet<Dep>) -> Bool {
-        written.contains(self.of) || meets(written, &self.by)
-    }
 }
 
 impl Clone for Spot = DeriveClone;
-
-// The route on to what a borrow at `s` leads to.
-fn passed_by(s: &Spot) -> Option<Route> with Alloc {
-    let r = s.route.clone()?;
-    r.by.union_with(&s.base);
-    Some(r)
-}
 
 // The elements a loan that is taken names itself.
 const NEW: Dep = Dep(0xffff_ffff);
@@ -168,7 +104,6 @@ impl Spot {
             also: Buf::new(),
             below: Buf::new(),
             by: BitSet::new(),
-            route: None,
         }
     }
 
@@ -201,7 +136,6 @@ impl Spot {
         self.may_be(
             &Else { of: d, by: d, still: false, base: o.base.clone(), path: o.path.clone() },
         );
-        self.route = None
     }
 
     // All the storage it may lie in, but where a pointer only may lead still.
@@ -231,7 +165,6 @@ impl Spot {
         };
         self.below.retain(|b| o.below.contains(b));
         self.by.union_with(&o.by);
-        self.route = None;
         agrees(&mut self.path, &o.path)
     }
 }
@@ -246,8 +179,19 @@ fn agrees(p: &mut Buf<At>, o: &[At]) with Alloc, Panic {
     p.push(At::Any)
 }
 
+// Where a place is written: below local `by`, an `&mut` that a loop re-pointed, at `path` from where that
+// points (clause 29).
+pub struct Below {
+    pub by: Dep,
+    pub path: Buf<At>,
+}
+
+impl Clone for Below = DeriveClone;
+
 pub struct Loan {
     pub at: Spot,
+    // Where it was taken.
+    below: Option<Below>,
     pub dep: Dep,
     // The row that took it.
     pub row: u32,
@@ -310,9 +254,8 @@ pub struct Lending {
     // The loans that the closure whose body the code is in came with: it may not hold them, so nothing
     // it does ends them (W-ClosureBorrow clause 8).
     pub captured: BitSet<Dep>,
-    // The locals that a pattern bound to parts of a value, each with where that lay.
-    routes: Buf<(Dep, Route)>,
-    lost: Dep,
+    // Where the place that is borrowed or assigned next lies below a cursor.
+    pub below: Option<Below>,
     // The rows whose calls lent ranges that the facts keep apart (R-Disjoint clause 3), and the row
     // that lends.
     pub kept: Buf<(u32, u32)>,
@@ -350,17 +293,16 @@ pub fn only(d: Dep) -> BitSet<Dep> with Alloc {
 
 impl Lending {
     pub fn new() -> Lending with Alloc, Panic {
-        let u = Lending {
+        Lending {
             web: Web::new(),
             now: Path::new(),
-            routes: Buf::new(),
-            lost: Dep(0),
             loans: Buf::new(),
             sites: HashMap::new(),
             stands: Buf::new(),
             pointing: Pointing::new(),
             spared: BitSet::new(),
             captured: BitSet::new(),
+            below: None,
             kept: Buf::new(),
             row: 0,
             news: false,
@@ -373,9 +315,7 @@ impl Lending {
             payloads: Buf::new(),
             lockers: Buf::new(),
             locked: BitSet::new(),
-        };
-        u.lost = u.dep(What::Lost);
-        u
+        }
     }
 
     pub fn dep(&mut self, w: What) -> Dep with Alloc, Panic {
@@ -457,21 +397,6 @@ impl Lending {
             }
         };
         out
-    }
-
-    // Whether what holds `hs`, or something it comes to, holds a loan only as one that ended.
-    pub fn has_ended(&self, hs: &[Held]) -> Bool with Alloc, Panic {
-        let lost = |on: &[Held]| {
-            on.iter().any(|h| {
-                h.end != LIVE
-                    && self.is_loan(h.of)
-                    && !on.iter().any(|k| k.of == h.of && k.end == LIVE)
-            })
-        };
-        lost(hs)
-            || self.web.whole(&self.now, hs).iter().any(
-                |h| h.end == LIVE && lost(self.web.of(&self.now, h.of)),
-            )
     }
 
     // Whether `d` is a loan taken before row `row`.
@@ -1130,8 +1055,6 @@ impl Lending {
             for x in &rest { passed = passed && self.went_past(cx, t, x, &at.base) };
             if passed {
                 let below = if also.is_empty() { self.under(d) } else { Buf::new() };
-                // How it was reached says where it leads only where that is one place.
-                if !also.is_empty() { at.route = None };
                 return Spot { through, also, below, ..at }
             }
         };
@@ -1182,8 +1105,7 @@ impl Lending {
         a.below.iter().any(|x| {
             let (d, n) = *x;
             if !b.below.contains(x) || n > a.path.len() || n > b.path.len() { return false };
-            let (p, q) = (&a.path[n..], &b.path[n..]);
-            if leads_in((p, a.part.is_some()), (q, b.part.is_some())) { return false };
+            if meet(&a.path[n..], &b.path[n..]) { return false };
             let above = self.above(&only(d));
             !above.iter().any(
                 |y| y == d || self.loan(y).is_some_and(|l| l.at.below.iter().any(|z| z.0 == d)),
@@ -1269,7 +1191,6 @@ impl Lending {
         Panic,
     {
         let (s, t) = self.root(cx, l);
-        if l != SELF && own_field(cx, l).is_none() { s.route = Some(self.starts(l)) };
         let heap = false;
         let inside = own_field(cx, l).is_some() || l == SELF && steps.len() != 0;
         for i in 0..steps.len {
@@ -1278,7 +1199,6 @@ impl Lending {
                 Handle(h) => {
                     heap = true;
                     t = cx.types.pointee(h) ?? ERROR;
-                    s.route = None;
                     s.goes(At::Any)
                 },
                 Field(f) => {
@@ -1287,9 +1207,7 @@ impl Lending {
                     } else {
                         into::field(cx, t, f) ?? ERROR
                     };
-                    let a = if f == ANY_FIELD { At::Any } else { At::Field(f) };
-                    if let Some(r) = &mut s.route { r.at.push(a) };
-                    s.goes(a)
+                    s.goes(if f == ANY_FIELD { At::Any } else { At::Field(f) })
                 },
                 Star | Frozen => {
                     // An `&mut` that every copy of a handle reaches is a shared borrow (W-Type clause 15).
@@ -1309,17 +1227,6 @@ impl Lending {
                         self.pointing_from(&from)
                     };
                     let to = self.target(cx, &held, t, &from, &s.through);
-                    // The one loan that a local holds says how it was reached, or each of some that say the
-                    // same: where it may lead elsewhere besides, none does.
-                    if i == 0 && to.route.is_none() { to.route = self.same_route(&held, &to.also) };
-                    let one = i == 0 && to.route.as_ref().is_some_and(|r| self.is_kept(r));
-                    if one {
-                        if let Some(r) = &mut to.route { r.whose = None }
-                    } else {
-                        // Where the borrow may lie elsewhere, a write there is not seen.
-                        to.route = None;
-                        if s.also.is_empty() { to.route = passed_by(&s) }
-                    };
                     // One that no code re-points borrows what is frozen while the instance lives.
                     let open = steps[i] is Step::Star || is_open(cx, field);
                     let state = open && from.contains(self.dep(What::Own));
@@ -1661,92 +1568,14 @@ impl Lending {
 
     // Whether two places may share storage.
     pub fn overlaps(&self, a: &Spot, b: &Spot) -> Bool with Alloc, Panic {
-        if self.is_parted(a, b) { return false };
         // Where two `&mut` fields of the state lead is apart.
         if let (Some(f), Some(g)) = (a.of, b.of) && f != g { return false };
-        if !meets(&a.base, &b.base) || !meet_at(a, b) { return false };
+        if !meets(&a.base, &b.base) || !meet(&a.path, &b.path) { return false };
         !self.apart(a, b) && !self.apart_below(a, b)
     }
 
-    // Whether the routes to two places part, wherever those lead.
-    pub fn is_parted(&self, a: &Spot, b: &Spot) -> Bool with Alloc, Panic {
-        let (Some(p), Some(q)) = (&a.route, &b.route) else { return false };
-        p.parts(q) && self.is_kept(p) && self.is_kept(q)
-    }
-
-    fn is_kept(&self, r: &Route) -> Bool with Alloc, Panic {
-        r.whose.is_none_or(|d| !self.live(d).contains(self.lost))
-    }
-
-    // The route that each loan among `held` has, where those are all that a borrow holding them may lead by,
-    // `also` among it. One alone says it itself, but where it leads to no storage of this code: what a
-    // callback is handed.
-    fn same_route(&self, held: &BitSet<Dep>, also: &Buf<Else>) -> Option<Route> with Alloc, Panic {
-        let own = self.top(&self.own(held));
-        if also.iter().any(|x| !own.contains(x.of)) { return None };
-        let lone = own.len() == 1;
-        if lone && (!also.is_empty() || held.iter().any(|d| self.is_storage(d))) { return None };
-        let all = self.loan(own.iter().next()?)?.at.route.clone()?;
-        let bases: BitSet<Dep> = BitSet::new();
-        for d in &own {
-            let l = self.loan(d)?;
-            bases.union_with(&l.at.base);
-            let r = l.at.route.as_ref()?;
-            if !l.at.also.is_empty() || !self.is_kept(r) { return None };
-            if all.of != r.of || all.at != r.at { return None };
-            all.by.union_with(&r.by)
-        };
-        bases.union_with(&all.by);
-        if held.iter().any(|d| self.is_storage(d) && !bases.contains(d)) { return None };
-        Some(all)
-    }
-
-    // The route to the value that local `l` holds.
-    pub fn starts(&mut self, l: LocalId) -> Route with Alloc, Panic {
-        let d = self.dep(slot(l));
-        if let Some((_, r)) = self.routes.iter().find(|x| x.0 == d) && self.is_kept(r) {
-            return Route { whose: None, ..r.clone() }
-        };
-        Route::to(d)
-    }
-
-    // Local `l` is now what lay at `r`.
-    pub fn is_at(&mut self, l: LocalId, r: Route) with Alloc, Panic {
-        let d = self.dep(slot(l));
-        self.finds(d);
-        self.routes.retain(|x| x.0 != d);
-        self.routes.push((d, Route { whose: Some(d), ..r }))
-    }
-
-    // Nothing has led `d` elsewhere yet.
-    fn finds(&mut self, d: Dep) with Alloc, Panic {
-        let hs = self.of(d);
-        let n = hs.len();
-        hs.retain(|h| h.of != self.lost);
-        if hs.len() != n { self.put(d, hs) }
-    }
-
-    // `d` holds `hs` in place of all it had: what a pattern moved there is there no more.
-    pub fn replaces(&mut self, d: Dep, hs: Buf<Held>) with Alloc, Panic {
-        self.put(d, hs);
-        if self.routes.iter().any(|x| x.0 == d) { self.holds(d, self.lost) }
-    }
-
-    // Storage `written` is: what was reached by a borrow there may lie elsewhere from now on.
-    fn leads_on(&mut self, written: &BitSet<Dep>) with Alloc, Panic {
-        let over: Buf<Dep> = Buf::new();
-        for d in &self.web.held_loans(&self.now) {
-            let l = self.loan(d) ?? continue;
-            if let Some(r) = &l.at.route && r.is_led(written) { over.push(d) }
-        };
-        for (d, r) in &self.routes {
-            if written.contains(*d) || r.is_led(written) { over.push(*d) }
-        };
-        for &d in &over { self.holds(d, self.lost) }
-    }
-
     // The place `s`, and each it may be instead.
-    pub fn anywhere(&self, s: &Spot) -> Buf<Spot> with Alloc, Panic {
+    fn anywhere(&self, s: &Spot) -> Buf<Spot> with Alloc, Panic {
         let out: Buf<Spot> = Buf::new();
         out.push(s.clone());
         for x in &s.also {
@@ -1989,8 +1818,8 @@ impl Lending {
         let instead: Buf<(u32, Dep, Dep)> = Buf::new();
         for d in &self.web.held_loans(&self.now) {
             if self.captured.contains(d) || keep.contains(d) { continue };
+            let apart = self.beside(d);
             let l = self.loan(d) ?? continue;
-            let apart = self.is_parted(&l.at, &at);
             let frozen = !l.excl
                 && (self.freezes(l, &through) && !self.is_locked(l, &through)
                     || self.is_field(l, &at));
@@ -1998,7 +1827,7 @@ impl Lending {
                 over.push(d);
                 continue
             };
-            // Apart wherever they lead.
+            // Below one cursor they are apart wherever that points.
             if apart { continue };
             // Where only a pointer that may be of another place led it, a shared loan is as it was.
             let met = met_at(&l.at, &at.also).or_else(
@@ -2010,9 +1839,6 @@ impl Lending {
             }
         };
         self.instead.extend_from_slice(&instead);
-        let written = at.base.clone();
-        for x in &at.also { written.union_with(&x.base) };
-        self.leads_on(&written);
         for &d in &over { self.web.ends_loan(&mut self.now, d, e) }
     }
 
@@ -2026,9 +1852,9 @@ impl Lending {
         let over: Buf<Dep> = Buf::new();
         let instead: Buf<(u32, Dep, Dep)> = Buf::new();
         for x in &self.web.held_loans(&self.now) {
-            if keep.contains(x) { continue };
+            if keep.contains(x) || self.beside(x) { continue };
             let l = self.loan(x) ?? continue;
-            if !l.excl || self.is_parted(&l.at, s) { continue };
+            if !l.excl { continue };
             if self.overlaps(&l.at, s) {
                 over.push(x)
             } else if let Some((of, still)) = met_at(&l.at, &s.also).or_else(
@@ -2087,7 +1913,6 @@ impl Lending {
             },
         };
         let d = self.loans[i].dep;
-        self.finds(d);
         if !self.web.is_held(&self.now, d) { return d };
         let j = self.loans[i].past ?? {
             let j = self.makes(site.row);
@@ -2101,8 +1926,6 @@ impl Lending {
             at.through.insert(to);
         };
         at.through.remove(to);
-        // One loan stands for all that its site took before.
-        at.route = None;
         if at.part == Some(d) { at.part = Some(NEW) };
         self.grows(j, &at, excl);
         self.goes_past(to, &self.loans[i].went.clone());
@@ -2163,7 +1986,6 @@ impl Lending {
             let l = &self.loans[self.index(d)];
             let (at, excl, holder) = (l.at.clone(), l.excl, l.holder);
             at.through.clear();
-            at.route = None;
             for x in &l.at.through {
                 at.through.insert(named(x, &self.loans));
             };
@@ -2205,6 +2027,7 @@ impl Lending {
         let at = Spot::new();
         self.loans.push(Loan {
             at,
+            below: None,
             dep,
             row,
             excl: false,
@@ -2247,7 +2070,6 @@ impl Lending {
 
     // Loan `i` is of `s` too.
     fn grows(&mut self, i: u32, s: &Spot, excl: Bool) with Alloc, Panic {
-        let kept = s.route.as_ref().is_some_and(|r| self.is_kept(r));
         let l = &mut self.loans[i];
         let first = l.at.base.is_empty() && l.at.through.is_empty();
         l.excl = excl;
@@ -2266,21 +2088,9 @@ impl Lending {
         more |= l.at.through.union_with(&through);
         more |= l.at.by.union_with(&s.by);
         if first {
-            l.at.below = s.below.clone();
-            // What no borrow leads to its path says.
-            if kept && s.route.as_ref().is_some_and(|r| !r.by.is_empty()) {
-                l.at.route = s.route.clone();
-                if let Some(r) = &mut l.at.route { r.whose = Some(l.dep) }
-            }
+            l.at.below = s.below.clone()
         } else {
-            l.at.below.retain(|b| s.below.contains(b));
-            let same = if kept && let Some(p) = &mut l.at.route && let Some(q) = &s.route {
-                p.by.union_with(&q.by);
-                p.of == q.of && p.at == q.at
-            } else {
-                false
-            };
-            if !same { l.at.route = None }
+            l.at.below.retain(|b| s.below.contains(b))
         };
         if first {
             l.at.path = s.path.clone()
@@ -2318,6 +2128,7 @@ impl Lending {
     ) -> Dep with Alloc, Panic {
         self.row = site.row;
         let d = self.begins(site);
+        self.lies_below(d);
         self.lends(d, s, excl);
         if let What::Loan(i) = self.web.what(d) { self.loans[i].reserved = reserved && excl };
         let behind = !reserved && cx.has_mut(t);
@@ -2331,17 +2142,41 @@ impl Lending {
             if !reserved {
                 let keep = self.exclusive(&s.through);
                 self.ends(cx, s, &keep, e);
+                self.below = None;
                 if behind { self.pierces(cx, s, &keep, false, e) }
             }
         } else {
             self.shares(cx, s, d, e);
+            self.below = None;
             if behind && !self.is_shared_state(cx, s) {
                 let keep = self.reached(s, d);
                 keep.union_with(&self.waiting(e.row));
                 self.pierces(cx, s, &keep, true, e)
             }
         };
+        self.below = None;
         d
+    }
+
+    // Loan `d` is taken where the place in hand is. One loan stands for all that its site took and something
+    // holds still: none says where it lies.
+    fn lies_below(&mut self, d: Dep) with Alloc, Panic {
+        let What::Loan(i) = self.web.what(d) else { return };
+        if self.below.is_some() { self.loans[i].below = self.below.clone() }
+    }
+
+    // Whether loan `l` was taken below the cursor that the place in hand is written below, apart from it.
+    fn beside(&mut self, d: Dep) -> Bool with Panic {
+        let What::Loan(i) = self.web.what(d) else { return false };
+        let (Some(a), Some(b)) = (&self.loans[i].below, &self.below) else { return false };
+        a.by == b.by && !meet(&a.path, &b.path)
+    }
+
+    // Where `path` past what local `l` points to is written, if a loop re-pointed that: it holds a loan that
+    // a pass before took.
+    pub fn below_cursor(&mut self, l: Dep, path: Buf<At>) -> Option<Below> with Alloc, Panic {
+        let by_loop = self.live(l).iter().any(|d| self.loan(d).is_some_and(|x| x.before));
+        if by_loop { Some(Below { by: l, path }) } else { None }
     }
 
     // A loan of `s` lends too what the `&mut`s held there point to: it ends the loans of that but
@@ -2490,10 +2325,8 @@ impl Lending {
     }
 
     // A value holding `origins` is used, other than by a read or a reborrow through it: that ends the
-    // loans taken through its exclusive ones that it does not hold itself (clause 14), but one that was taken
-    // by another route from the value that it was a part of, `from`.
-    pub fn used_whole(&mut self, origins: &BitSet<Dep>, from: Route, e: End) with Alloc, Panic {
-        let from = Spot { route: Some(from), ..Spot::new() };
+    // loans taken through its exclusive ones that it does not hold itself (clause 14).
+    pub fn used_whole(&mut self, origins: &BitSet<Dep>, e: End) with Alloc, Panic {
         let all = self.reach(origins);
         let excl = self.exclusive(&all);
         if excl.is_empty() { return };
@@ -2512,7 +2345,6 @@ impl Lending {
         for d in &self.web.held_loans(&self.now) {
             if all.contains(d) { continue };
             let l = self.loan(d) ?? continue;
-            if self.is_parted(&l.at, &from) { continue };
             let through = meets(&l.at.through, &direct);
             let beside = meets(&l.at.through, &above)
                 && direct.iter().any(|x| {
@@ -2585,12 +2417,6 @@ impl Lending {
     {
         let at = self.loan(d).expect("a loan").at.clone();
         at.below = self.under(d);
-        // Somewhere there.
-        if at.route.as_ref().is_some_and(|r| self.is_kept(r)) {
-            if let Some(r) = &mut at.route { r.at.push(At::Any) }
-        } else {
-            at.route = None
-        };
         let excl = self.is_excl(d);
         at.through.insert(d);
         if part {
@@ -2726,7 +2552,7 @@ fn apart_at(a: &[Spot], b: &[Spot], d: Dep) -> Bool with Panic {
         if !x.base.contains(d) { continue };
         for y in b {
             if !y.base.contains(d) { continue };
-            if meet_at(x, y) { return false };
+            if meet(&x.path, &y.path) { return false };
             some = true
         }
     };
@@ -2736,8 +2562,7 @@ fn apart_at(a: &[Spot], b: &[Spot], d: Dep) -> Bool with Panic {
 // The loan of the first of the places `also` that is `s` or lies along the way there, and whether it is
 // one that may only be held still.
 fn met_at(s: &Spot, also: &Buf<Else>) -> Option<(Dep, Bool)> with Panic {
-    let there = |x: &Else| leads_in((&s.path[..], s.part.is_some()), (&x.path[..], true));
-    also.iter().find(|x| there(*x) && meets(&s.base, &x.base)).map(|x| (x.of, x.still))
+    also.iter().find(|x| meet(&s.path, &x.path) && meets(&s.base, &x.base)).map(|x| (x.of, x.still))
 }
 
 // Whether `a` says of a place all that `b` does.

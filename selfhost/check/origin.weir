@@ -62,8 +62,6 @@ pub enum Act: forget copy {
     Takes(ValId, Loan),
     // `.0` is read out of the place.
     Reads(ValId, Place),
-    // What holds no borrow is read out of the place, in a closure's body.
-    Sees(Place),
     // `.0` is made of the others.
     Joins(ValId, Span<ValId>),
     // `.0` is what code given the others answers.
@@ -84,8 +82,6 @@ pub enum Act: forget copy {
     Binds(LocalId, ValId),
     // The local, bound to the value, borrows payload `.3` of variant `.2` of what that lends.
     Pays(LocalId, ValId, Name, u32),
-    // The local, bound to the value, is that payload of it, or its field `.2`.
-    Parts(LocalId, ValId, Name, Option<u32>),
     // The place is written.
     Stores(Place, ValId, Covers),
     // The locals' scope ends, with `.1` leaving it.
@@ -129,8 +125,9 @@ pub enum Act: forget copy {
     Raises(InstId, Name, Span<ValId>),
     // A built-in's check may fail there, which runs the clause of this `Panic` capability.
     Panics(InstId),
-    // A turn of a loop ends, whose locals are the `.0`th up to the `.1`th.
-    Turns(u32, u32),
+    // A turn of a loop ends, whose locals are the `.0`th up to the `.1`th, and before which the unit had
+    // `.2` values.
+    Turns(u32, u32, u32),
     // An abort ends the scope of these, on its way to a guard.
     Quits(Span<LocalId>),
     // An abort of one of some acts may take the path out of a `with` here: a row of `unwinds`.
@@ -326,8 +323,6 @@ struct Body: forget copy {
     tasks: Bool,
     // Whether it names a field of the handler's state.
     state: Bool,
-    // Whether values are moved into it.
-    moves: Bool,
     stores: Bool,
 }
 
@@ -437,9 +432,9 @@ pub fn instance_of(l: LocalId) -> InstId {
     InstId(l.0 & !STATES)
 }
 
-// A turn of a loop around which there are `n` locals ends, its body on line `end`.
-pub fn turns(cx: &mut Cx, n: usize, end: u32) with Alloc, Panic {
-    acts(cx, Act::Turns(number(n), number(cx.locals.len())), end)
+// A turn of a loop around which there are `n` locals and `vals` values ends, its body on line `end`.
+pub fn turns(cx: &mut Cx, n: usize, vals: u32, end: u32) with Alloc, Panic {
+    acts(cx, Act::Turns(number(n), number(cx.locals.len()), vals), end)
 }
 
 // An abort of acts `from..to` may take the path from here to the `with` of `cap`, around which
@@ -1131,6 +1126,11 @@ impl Trace {
         out
     }
 
+    // Whether a value of line `at` was made since the unit had `vals`.
+    pub fn is_made_since(&self, at: u32, vals: u32) -> Bool {
+        self.vals.iter().skip(usize::from(vals)).any(|v| v.line == at)
+    }
+
     // How many instances, calls and closures the unit has, to go back to by `forgets`.
     pub fn met(&self) -> (usize, usize, usize) {
         (self.insts.len(), self.calls.len(), self.bodies.len())
@@ -1306,28 +1306,6 @@ impl Trace {
     // The places past a handle that it writes through an `&mut`.
     pub fn cells(&self, b: usize) -> &[Place] with Panic {
         rows(&self.places, self.bodies[b].cells)
-    }
-
-    // Whether the rows of its body are known, and it may come to its end.
-    pub fn comes_to_end(&self, b: usize) -> Bool with Panic {
-        self.bodies[b].code.ends
-    }
-
-    // The locals of the code around it that it names.
-    pub fn captured(&self, b: usize) -> Buf<LocalId> with Alloc, Panic {
-        let out: Buf<LocalId> = Buf::new();
-        for r in &self.rows {
-            let Act::Takes(v, l) = r.act else { continue };
-            let root = l.place.root;
-            if !l.capture || !is_local(root) || self.literal(v) != Some(b) { continue };
-            if !out.contains(&root) { out.push(root) }
-        };
-        out
-    }
-
-    // Whether values are moved into it.
-    pub fn moves_in(&self, b: usize) -> Bool with Panic {
-        self.bodies[b].moves
     }
 
     // Whether it stores where a borrow may be kept.
@@ -2304,18 +2282,6 @@ pub fn pays(cx: &mut Cx, l: LocalId, v: ValId, n: Name, i: usize) with Alloc, Pa
     acts(cx, Act::Pays(l, v, n, number(i)), cx.at)
 }
 
-// `l`, which holds what `v` does, is payload `i` of variant `n` of `v`, or its field `f`.
-pub fn is_part(cx: &mut Cx, l: LocalId, v: ValId, n: Name, i: usize, f: Option<Name>) with
-    Alloc,
-    Panic,
-{
-    let act = match f {
-        Some(f) => Act::Parts(l, v, f, None),
-        None => Act::Parts(l, v, n, Some(number(i))),
-    };
-    acts(cx, act, cx.at)
-}
-
 // How many instances are in scope.
 pub fn installed(cx: &Cx) -> usize {
     cx.here.trace.of.len()
@@ -2624,7 +2590,6 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
         captures,
         tasks,
         state: reads,
-        moves: !taken.is_empty(),
         depth,
         through,
         stores,
@@ -3133,8 +3098,6 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
             } else {
                 acts(cx, Act::Joins(v, kids), line)
             }
-        } else if cx.here.depth != 0 && moved.is_none() && let Some(p) = path::of(cx, e) {
-            acts(cx, Act::Sees(p), line)
         },
         Expr::Assign(p, _) => {
             // The assignment and what it writes may start at one place.
@@ -3374,7 +3337,6 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                     captures: !copied.is_empty(),
                     tasks: false,
                     state,
-                    moves: true,
                     depth,
                     through: false,
                     stores: false,

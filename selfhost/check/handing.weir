@@ -33,11 +33,8 @@ use check::hands::{Met};
 use check::holds;
 use check::holds::{positions};
 use check::nodes;
-use check::operands;
-use check::operands::{Lent};
 use check::origin;
 use check::origin::{Callee, Called, InstId, NONE, ValId, installed_at, number};
-use check::pair;
 use check::path::{SELF, is_inline};
 use check::report::{Checking, Rule};
 use check::row::{Unit_, may_end};
@@ -364,9 +361,8 @@ fn put_in(cx: &mut Cx, r: &mut Run, s: &Spot, p: ValId, hs: &[Held], whole: Bool
 {
     let u = into::referent(cx, cx.here.trace.val(p).0);
     if whole && let Some(t) = u && let Some((d, beside)) = r.u.sole(cx, s, t) && beside.is_empty() {
-        r.u.replaces(d, Buf::new())
+        r.u.web.clears(&mut r.u.now, d)
     };
-    for d in &s.base { if r.u.is_storage(d) { pair::moves_in(cx, r, d, hs) } };
     lands(cx, r, &s.base, u, hs)
 }
 
@@ -1092,7 +1088,7 @@ fn reaches(cx: &Cx, r: &mut Run, code: Option<usize>, of: &BitSet<Dep>) -> BitSe
 }
 
 // The instances that closure `b` may enter, those among them that others were given.
-pub fn code_enters(cx: &Cx, b: usize) -> Buf<InstId> with Alloc, Panic {
+fn code_enters(cx: &Cx, b: usize) -> Buf<InstId> with Alloc, Panic {
     let out: Buf<InstId> = Buf::new();
     for &i in cx.here.trace.entered(b) { out.extend_from_slice(&reached(cx, i)) };
     out
@@ -1147,10 +1143,10 @@ fn content_at(cx: &Cx, r: &Run, s: &Spot) -> Option<Spot> with Alloc, Panic {
 
 // The first two of `args` and then `insts` of which code given the one writes what is the other's to
 // reach.
-fn meet_any(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, insts: &Buf<Arg>) -> Option<(
-    usize,
-    usize,
-)> with Alloc, Panic {
+fn meet_any(cx: &mut Cx, r: &Run, args: &Buf<Arg>, insts: &Buf<Arg>) -> Option<(usize, usize)> with
+    Alloc,
+    Panic,
+{
     let n = args.len();
     let at = |k: usize| -> &Arg { if k < n { &args[k] } else { &insts[k -| n] } };
     let all = n +| insts.len();
@@ -1160,39 +1156,12 @@ fn meet_any(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, insts: &Buf<Arg>) -> Opti
         for j in 0..all {
             if i == j { continue };
             let b = at(j);
-            if excl::meets(&a.cells, &b.reach) { return Some((i, j)) };
-            if a.writes.is_empty() || !met(cx, r, a, b) || i < n && j < n && parted(cx, r, a, b) {
-                continue
-            };
-            return Some((i, j))
+            if excl::meets(&a.cells, &b.reach) || !a.writes.is_empty() && met(cx, r, a, b) {
+                return Some((i, j))
+            }
         }
     };
     None
-}
-
-// Whether what code given `a` writes is apart from what `b` reaches by the loans that each holds.
-fn parted(cx: &mut Cx, r: &mut Run, a: &Arg, b: &Arg) -> Bool with Alloc, Panic {
-    let p = reached_by(cx, r, a) ?? return false;
-    let q = reached_by(cx, r, b) ?? return false;
-    !operands::meet(r, &p, &q)
-}
-
-fn reached_by(cx: &mut Cx, r: &mut Run, a: &Arg) -> Option<Lent> with Alloc, Panic {
-    if a.v == NONE || !a.cells.is_empty() { return None };
-    // Where a write ended a loan the pointer leads there still, though no loan says so.
-    let had = r.of(a.v);
-    if r.u.has_ended(&had) { return None };
-    if let Some(b) = a.code { return operands::code(cx, r, b) };
-    let Ty::Borrow(m, u) = cx.ty(a.ty) else {
-        return if cx.ty(a.ty) is Ty::Fn(_) { None } else { operands::value(cx, r, &a.of, a.ty) }
-    };
-    let at: Buf<Spot> = Buf::new();
-    if let Some(s) = &a.at {
-        at.push(s.clone())
-    } else {
-        for d in &r.u.top(&r.u.own(&a.of)) { at.push(r.u.loan(d)?.at.clone()) }
-    };
-    operands::borrow(cx, r, &at, u, m is Mutability::Mut)
 }
 
 // Whether `p` and `q` were lent through the `&mut`s of two elements that are apart, each of which leads to
@@ -1234,31 +1203,11 @@ fn met(cx: &mut Cx, r: &Run, a: &Arg, b: &Arg) -> Bool with Alloc, Panic {
 }
 
 // Whether `a` writes what `b` reaches beside the storage `out`, where they are apart.
-fn collide(r: &Run, a: &Arg, b: &Arg, out: &BitSet<Dep>) -> Bool with Alloc, Panic {
+fn collide(r: &Run, a: &Arg, b: &Arg, out: &BitSet<Dep>) -> Bool with Panic {
     a.writes.iter().any(|d| {
         !out.contains(d) && { b.reach.contains(d) || lies(r, d, &b.reach, out) }
     })
         || b.reach.iter().any(|d| !out.contains(d) && lies(r, d, &a.writes, out))
-        || among(r, &a.writes, &b.reach, out)
-}
-
-// Whether some elements that a loan of `writes` is of are some that one of `reach` is of, but `apart`: who
-// holds them has no sign of the storage they lie in but that loan.
-fn among(r: &Run, writes: &BitSet<Dep>, reach: &BitSet<Dep>, apart: &BitSet<Dep>) -> Bool with
-    Alloc,
-    Panic,
-{
-    for d in writes {
-        let l = r.u.loan(d) ?? continue;
-        if !l.excl || l.at.part.is_none() || apart.contains(d) { continue };
-        for x in reach {
-            let m = r.u.loan(x) ?? continue;
-            if m.at.part.is_some() && !apart.contains(x) && r.u.overlaps(&l.at, &m.at) {
-                return true
-            }
-        }
-    };
-    false
 }
 
 // Whether `d` is some elements of storage in `of`, but `apart`.
