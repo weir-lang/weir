@@ -20,15 +20,15 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | § | monitor | reject cases with its `UNCHECKED` line (*monitored*) | of them inside Kernel W (*model-diffed*) | in the Lean machine | theorems the row cites, each found under model/KW |
 |---|---|---|---|---|---|
 | 8.1 | `region-liveness` | 153 | 45 | yes | none |
-| 8.2 | `object-liveness` | 319 | 99 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.2 | `object-liveness` | 320 | 99 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.3 | `linear` | 145 | 57 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.4 | `explicit-drop` | 115 | 39 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.4 | `explicit-drop` | 116 | 39 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.5 | `resume` | 23 | 14 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.6 | `cleanup-escape` | 49 | 21 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.7 | `terminal-return` | 13 | 6 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.8 | `foreign-unwind` | 17 | 0 | no | none |
 | 8.9 | `receiver-loan` | 196 | 78 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `wf_step_loan`, `w4_sound` |
-| 8.10 | `borrow-liveness` | 324 | 126 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.10 | `borrow-liveness` | 326 | 126 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.11 | `cont-capture` | 48 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.12 | `migration` | 229 | 0 | no | none |
 | 8.14 | `ambient` | 177 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |

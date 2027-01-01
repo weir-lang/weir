@@ -39,9 +39,9 @@ use super::{assoc, rows};
 use crate::syntax::{
     AMBIENT, BoundDecl, BoundOptIn, CanonBound, CanonDecl, CapArgKind, CapParam, Clause, ConstDecl,
     ConstEval, DropDecl, EffectDecl, EffectParent, EnumDecl, ExternDecl, FileId, FnDecl, HOME,
-    HandlerAttrs, HandlerDecl, ItemId, Kind, LimitItem, Mutability, OpDecl, Param, ParamSort,
-    Program, SELF_PARAM, SourceMap, Span, SpansMut, StructDecl, Ty, TypeBoundDecl, TypeParam,
-    VariantDecl, included_ops,
+    HandlerAttrs, HandlerDecl, ItemId, Kind, LimitItem, Mutability, OpDecl, Override, Param,
+    ParamSort, Program, SELF_PARAM, SourceMap, Span, SpansMut, StructDecl, Ty, TypeBoundDecl,
+    TypeParam, VariantDecl, included_ops,
 };
 
 use super::Std;
@@ -55,7 +55,8 @@ pub(super) use impls::may_borrow;
 use impls::{absent_impls, copy_clones, generic_methods, lower_impls};
 use materialise::{Materialised, materialise};
 use sigs::{
-    header_sig, lower_extern_sig, lower_fn_sig, lower_handler_sig, provided_sig, register_template,
+    header_sig, lower_extern_sig, lower_fn_sig, lower_handler_sig, override_sig, provided_sig,
+    register_template,
 };
 use types::{
     complete_effect, complete_trait, effect_default, effect_parents, insert_effect_header,
@@ -68,6 +69,8 @@ struct InherentMethodTask<'a> {
     core_name: String,
     self_ty: Ty,
     method: &'a ast::Fn,
+    /// It runs for a method its trait provides: used wherever the impl is.
+    provided: bool,
 }
 
 struct TraitImplTask<'a> {
@@ -136,6 +139,23 @@ struct Decls<'a> {
     file_starts: crate::fxhash::FxMap<FileId, usize>,
 }
 
+/// How many functions the methods of trait impl `imp` of `file` are, `provided` being the methods
+/// each trait provides: one for each with type parameters, and for each its trait provides.
+fn functions(
+    env: &Env,
+    provided: &FxMap<String, Vec<&str>>,
+    file: FileId,
+    imp: &ast::Impl,
+) -> usize {
+    let of = (imp.trait_.as_ref())
+        .and_then(|(t, _)| env.scope.peek_item(file, t))
+        .and_then(|t| provided.get(&t));
+    let own = |m: &ast::Fn| of.is_some_and(|names| names.contains(&m.name.name.as_str()));
+    (imp.methods.iter())
+        .filter(|(_, m)| !m.tparams.is_empty() || own(m))
+        .count()
+}
+
 impl<'a> Decls<'a> {
     /// Allocates the `ItemId`s of `files`' items in `prog`, in file and source order: one per
     /// item, one per inherent method, one per trait impl and one per provided method, after
@@ -168,6 +188,18 @@ impl<'a> Decls<'a> {
                 test: item.test.is_some(),
                 ast,
                 span: item.span,
+            }
+        }
+        // What each trait with provided methods calls them.
+        let mut provided: FxMap<String, Vec<&str>> = FxMap::default();
+        for f in files {
+            for item in &f.items {
+                if let ast::ItemKind::Trait(t) = &item.kind
+                    && !t.provided.is_empty()
+                {
+                    let names = t.provided.iter().map(|m| m.name.name.as_str()).collect();
+                    provided.insert(env.scope.mangle(f.file, &t.name.name), names);
+                }
             }
         }
         let mut d = Decls {
@@ -321,7 +353,16 @@ impl<'a> Decls<'a> {
                         // only the first, an impl `= H` only the second.
                         let (n, taken) = match imp.trait_ {
                             Some(_) if imp.name.is_some() || imp.alias.is_some() => (1, vec![own]),
-                            Some(_) => (2 + generic_methods(imp).count(), vec![own]),
+                            Some(_) => {
+                                // Of one left out nothing is taken out as an override: it has
+                                // as many items all the same, so an item's number does not say
+                                // what else the program reaches.
+                                let fns = match own {
+                                    true => generic_methods(imp).count() + imp.overrides.len(),
+                                    false => functions(env, &provided, f, imp),
+                                };
+                                (2 + fns, vec![own])
+                            }
                             None => {
                                 let n = imp.methods.len() + imp.consts.len();
                                 (n, (0..n).map(|k| taken.part(fi, ii, k)).collect())
@@ -1008,7 +1049,7 @@ fn lower_set(
             self_ty: Some(&t.self_ty),
             test: false,
             ast: t.method,
-            judged_as: Some(ItemKind::Method),
+            judged_as: (!t.provided).then_some(ItemKind::Method),
         }))
         .chain(
             (d.provided.iter().zip(&provided_names)).map(|(p, name)| FnTask {
@@ -1382,6 +1423,12 @@ fn lower_set(
         }
     }
     drop(tasks);
+    // What runs for a function nothing reaches is not reached either.
+    let idle: FxSet<String> = (early.canons.iter())
+        .flat_map(|c| &c.overrides)
+        .filter(|o| left_out.fns.contains(&o.by.as_str()))
+        .map(|o| o.by.clone())
+        .collect();
     let Early {
         bounds,
         enums,
@@ -1425,7 +1472,8 @@ fn lower_set(
             }
         }
     }
-    for (i, (c, kept)) in canons.into_iter().zip(kept_canons).enumerate() {
+    for (i, (mut c, kept)) in canons.into_iter().zip(kept_canons).enumerate() {
+        c.overrides.retain(|o| !idle.contains(&o.by));
         match kept {
             true => p.canons.push(c),
             // One no impl writes is of the program only where its type is.
@@ -1469,7 +1517,7 @@ fn lower_set(
     // What the judged files wrote that does nothing (design decision 91), reported last;
     // the set's uses taken, so a later set judges its own.
     let uses = std::mem::take(&mut env.uses);
-    uses.unread_binders(&mut unused);
+    uses.unread_binders(sources, &mut unused);
     uses.unused_imports(sources, &mut unused);
     uses.maps(sources, &mut unused);
     let warnings = unused.iter().map(|u| u.warning(sources)).collect();

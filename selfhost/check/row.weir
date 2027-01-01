@@ -1645,6 +1645,8 @@ pub struct Follow {
     fns: Buf<u32>,
     // The same of each whose code is not here (check::heads).
     heads: HashMap<FnId, usize>,
+    // The units that a call of each may run in its place (R-Override).
+    others: HashMap<FnId, Buf<usize>>,
     // What each of those, and each glue whose code is not here, was found to be where all was judged.
     shown: HashMap<usize, Shown>,
     // Those of each handler, by its number.
@@ -1751,6 +1753,7 @@ impl Follow {
             recurs: Buf::new(),
             fns: Buf::new(),
             heads: HashMap::new(),
+            others: HashMap::new(),
             shown,
             handlers: Buf::new(),
             givers: givers(cx),
@@ -1818,6 +1821,11 @@ impl Follow {
             f.endless.push(false);
             f.atoms.push(Buf::new());
             lives(&cx.row.acts, u.acts, &mut f.live)
+        };
+        for o in &cx.prog.overrides {
+            if let Some(u) = f.unit_of(o.by) {
+                f.others.get_or_insert_with(o.of, || Buf::new()).push(u)
+            }
         };
         for i in 0..cx.row.acts.len() {
             let (Did::Ends(t, _) | Did::Stores(t) | Did::Gives(_, t) | Did::Answers(_, t)) = cx.row.acts[i].did else {
@@ -2540,6 +2548,11 @@ impl Follow {
     // asks of this, and who has that of its judgement, or else of its entry, of `unit_of`.
     pub fn code_of(&self, f: FnId) -> Option<usize> {
         self.unit_of(f).or_else(|| self.heads.get(&f).copied())
+    }
+
+    // The units that a call of `f` may run in its place.
+    pub fn others(&self, f: FnId) -> &[usize] {
+        if let Some(us) = self.others.get(&f) { &us[..] } else { &[] }
     }
 
     // What unit `u`, whose code is not here, was found to be where all of the program was judged.
@@ -3487,7 +3500,10 @@ impl Follow {
     pub fn runs(&self, a: Act) -> Buf<usize> with Alloc, Panic {
         let out: Buf<usize> = Buf::new();
         match a.did {
-            Did::Call(g, _) => if let Some(v) = self.code_of(g) { out.push(v) },
+            Did::Call(g, _) => {
+                if let Some(v) = self.code_of(g) { out.push(v) };
+                out.extend_from_slice(self.others(g))
+            },
             Did::Ends(t, _) => out.extend_from_slice(self.glues_of(t)),
             Did::Install(h, _, _) => {
                 let s = self.units_of(h);
@@ -3844,7 +3860,11 @@ impl Follow {
             Did::Answers(h, t) => if self.ends_answer(cx, h) {
                 out.extend_from_slice(self.glues_of(t))
             },
-            Did::Call(f, _) => if let Some(u) = self.code_of(f) { out.push(u) },
+            Did::Call(f, _) => {
+                if let Some(u) = self.code_of(f) { out.push(u) };
+                // What std publishes of `f` says what those do (check::overrides).
+                if cx.prog.published(f).is_none() { out.extend_from_slice(self.others(f)) }
+            },
             Did::Install(h, _, _) => {
                 let s = self.units_of(h);
                 for u in usize::from(s.at)..usize::from(s.at + s.len) {
@@ -4285,6 +4305,7 @@ fn edges(cx: &mut Cx, f: &Follow) -> Buf<Buf<Edge>> with Alloc, Panic {
             let caps: Span<By> = match a.did {
                 Did::Call(g, caps) => {
                     if let Some(v) = f.unit_of(g) { plain(&mut to, v) };
+                    for &v in f.others(g) { plain(&mut to, v) };
                     caps
                 },
                 Did::Install(h, _, caps) => {

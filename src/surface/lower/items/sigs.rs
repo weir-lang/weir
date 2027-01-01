@@ -536,6 +536,88 @@ pub(super) fn provided_sig(
     (sig, provided)
 }
 
+/// The signature of method `m` of impl `imp`, written for provided method `provided` of its
+/// trait, and what `Self` is in it: function `by`, generic in the impl's parameters (as its
+/// `canon` declaration's, `tparams`, bounds and all), each region of `Self` and `m`'s own. Its
+/// capabilities, facts and limit are the provided method's where the impl serves `effect_args`,
+/// and so is each type it writes that differs from the provided method's in regions alone; what
+/// differs else is R-Override's.
+pub(super) fn override_sig(
+    env: &mut Env,
+    provided: &str,
+    m: &ast::Fn,
+    imp: &ast::Impl,
+    (tparams, effect_args): (&[TypeParam], &[(Ty, Span)]),
+    by: &str,
+) -> (FnSig, Ty) {
+    let of = (env.decls.fn_sig(provided).expect("declared")).clone();
+    let at = m.name.span;
+    let (self_ty, regions) = super::impls::own_regions(&effect_args[0].0, at);
+    let own: Vec<ast::TParam> = (imp.tparams.iter())
+        .map(|tp| ast::TParam {
+            kind: match &tp.kind {
+                ast::TParamKind::Type(bs) => ast::TParamKind::Type(
+                    (bs.iter())
+                        .filter(|b| !matches!(b, ast::TBound::Trait(..)))
+                        .cloned()
+                        .collect(),
+                ),
+                ast::TParamKind::Region => ast::TParamKind::Region,
+            },
+            ..tp.clone()
+        })
+        .collect();
+    let mut tps = own.clone();
+    tps.extend(m.tparams.iter().cloned());
+    let scope = Span {
+        lo: at.lo,
+        hi: m.body.span.hi,
+        ..at
+    };
+    if let Some(w) = &m.limit {
+        refuse_within(env, w, RowSite::TraitImpl);
+    }
+    let spans = [scope, at, m.body.span];
+    let mut sig = lower_fn_sig(env, m, &tps, Some(&self_ty), of.public, by, spans);
+    let rest = sig.tparams.split_off(own.len().min(sig.tparams.len()));
+    // The provided method's parameters here: the trait's, then its own by place.
+    let theirs = TypeParam::types(&of.tparams).map(|p| p.name.clone());
+    let served = [self_ty.clone()].into_iter();
+    let served = served.chain(effect_args[1..].iter().map(|(t, _)| t.clone()));
+    let mine = TypeParam::types(&rest).map(|p| Ty::Param(p.name.clone()));
+    let sub: Vec<(String, Ty)> = theirs.zip(served.chain(mine)).collect();
+    let mut caps: Vec<CapParam> = (of.caps.iter())
+        .map(|c| CapParam {
+            effect_args: (c.effect_args.iter())
+                .map(|(t, _)| (t.subst_ty(&sub), at))
+                .collect(),
+            span: at,
+            ..c.clone()
+        })
+        .collect();
+    // One the provided method does not perform stays, for R-Override to refuse where written.
+    let more = |c: &CapParam| !of.caps.iter().any(|x| x.effect == c.effect);
+    caps.extend(sig.caps.into_iter().filter(more));
+    sig.caps = caps;
+    let theirs = |t: &Ty, got: &mut Ty| {
+        let want = t.subst_ty(&sub);
+        if want.eq_up_to_regions(got) {
+            *got = want;
+        }
+    };
+    for (p, q) in of.params.iter().zip(&mut sig.params) {
+        theirs(&p.ty, &mut q.ty);
+    }
+    theirs(&of.ret, &mut sig.ret);
+    sig.tparams = regions;
+    sig.tparams.extend(tparams.iter().cloned());
+    sig.tparams.extend(rest);
+    sig.requires.clone_from(&of.requires);
+    sig.ensures.clone_from(&of.ensures);
+    sig.limit.clone_from(&of.limit);
+    (sig, self_ty)
+}
+
 /// Lowers the signature of function or inherent method `f` named `name`: its row, its type
 /// parameters `tps`, its parameters (a receiver of `self_ty` first) and its return. `scope` is
 /// the type parameters' scope, `at` stands for an unwritten return or bound, `span` is the sig's.

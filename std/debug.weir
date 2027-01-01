@@ -67,6 +67,12 @@ use utf8::{char_at};
 pub trait Debug {
     /// Writes `self`'s text by `Fmt::put` (`put_str`, `put_char`, a field's `debug()`).
     fn debug(&self) with Fmt;
+
+    /// The bytes `xs` is, where a slice of the type is shown as a byte string, `b"ab"`, and not as a
+    /// list, `[1, 2]`: `None` but for `u8`'s.
+    fn byte_string(xs: &[Self]) -> Option<&{xs} [u8]> {
+        None
+    }
 }
 
 /// A borrowed value shown by its [`Debug`] impl wherever a `Display` value goes:
@@ -262,42 +268,6 @@ fn put_byte(x: u8) with Fmt {
     }
 }
 
-// The bytes of a byte string literal, gathered from the `Debug` texts of its `u8`s, their decimal
-// digits, one `put` each. A generic `Buf<T>` or slice at `T = u8` prints as a byte string through it
-// (an impl for `Buf<u8>` beside the one for `Buf<T>` would be two impls for one type, S-Coherence).
-// It performs no `Fmt` of its own: `put_bytes` is also part of the code for every other `T`, and for
-// one that holds a `Buf` of itself, a tree, a handler over the `Fmt` outside would be one over
-// itself, and over that, without end.
-handler Bytes(mut run: &mut [u8; 64], mut n: &mut usize) for Fmt {
-    tail fn put(s) {
-        let x = match s.bytes() {
-            [a] => *a -% b'0',
-            [a, b] => (*a -% b'0') *% 10 +% (*b -% b'0'),
-            [a, b, c] => ((*a -% b'0') *% 10 +% (*b -% b'0')) *% 10 +% (*c -% b'0'),
-            _ => 0,
-        };
-        let n = *self.n;
-        if n < 64 {
-            self.run[n] = x;
-            *self.n = n + 1
-        }
-    }
-}
-
-// The `u8`s of `xs` as a byte string literal, 64 at a time.
-fn put_bytes<T: Debug>(xs: &[T]) with Fmt {
-    put_str("b\"");
-    while !xs.is_empty() {
-        let k = if xs.len() < 64 { xs.len() } else { 64 };
-        let (run, n) = ([0u8; 64], 0usize);
-        with Bytes(&mut run, &mut n) { for x in &xs[..k] { x.debug() } };
-        let n = n;
-        if n <= 64 { put_run(&run[..n]) };
-        xs = &xs[k..]
-    };
-    put_str("\"")
-}
-
 // Bytes inside a byte string literal, those that stand for themselves written together.
 fn put_run(b: &[u8]) with Fmt {
     let lo = 0usize;
@@ -309,11 +279,6 @@ fn put_run(b: &[u8]) with Fmt {
         lo = i + 1
     };
     if lo < b.len() { put_utf8_lossy(&b[lo..]) }
-}
-
-// What comes before element `i` of a list: `[` before the first, `, ` before the others.
-fn put_list_open(i: usize) with Fmt {
-    put_str(if i == 0 { "[" } else { ", " })
 }
 
 impl Debug for Int {
@@ -355,6 +320,10 @@ impl Debug for isize {
 impl Debug for u8 {
     fn debug(&self) with Fmt {
         self.fmt()
+    }
+
+    fn byte_string(xs: &[u8]) -> Option<&{xs} [u8]> {
+        Some(xs)
     }
 }
 
@@ -447,25 +416,36 @@ impl Debug for Utf8View {
 /// byte `\xHH`).
 impl<T: Debug> Debug for &[T] {
     fn debug(&self) with Fmt {
-        let s = *self;
-        if type_name::<T>() == "u8" { return put_bytes(s) };
-        for i in 0.., x in s {
+        let xs = *self;
+        if let Some(b) = T::byte_string(xs) { return put_byte_string(b) };
+        for x in xs, i in 0.. {
             put_list_open(i);
             x.debug()
         };
-        put_str(if s.len() == 0 { "[]" } else { "]" })
+        put_str(if xs.is_empty() { "[]" } else { "]" })
     }
 }
 
 impl<T: Debug> Debug for Buf<T> {
     fn debug(&self) with Fmt {
-        if type_name::<T>() == "u8" { return put_bytes(self.as_slice()) };
-        for i in 0.., x in self {
+        if let Some(b) = T::byte_string(self.as_slice()) { return put_byte_string(b) };
+        for x in self, i in 0.. {
             put_list_open(i);
             x.debug()
         };
-        put_str(if self.len() == 0 { "[]" } else { "]" })
+        put_str(if self.is_empty() { "[]" } else { "]" })
     }
+}
+
+// What comes before element `i` of a list: `[` before the first, `, ` before the others.
+fn put_list_open(i: usize) with Fmt {
+    put_str(if i == 0 { "[" } else { ", " })
+}
+
+fn put_byte_string(b: &[u8]) with Fmt {
+    put_str("b\"");
+    put_run(b);
+    put_str("\"")
 }
 
 // The pointee, as Rust's `Box` shows it.

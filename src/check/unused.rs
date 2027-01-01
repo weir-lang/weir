@@ -161,7 +161,9 @@ impl<'p> Checker<'p> {
         let drops = (owner.tparams().iter())
             .filter_map(|tp| tp.bound.drops.as_ref())
             .any(|ds| ds.iter().any(|(c, _)| *c == p.name));
-        if inside || drops {
+        // Those of a function that runs for another are the other's.
+        let given = matches!(owner, Owner::Fn(f) if !self.idx.runs_for(f.name).is_empty());
+        if inside || drops || given {
             return true;
         }
         let tparams: HashSet<&str> = (owner.tparams().iter())

@@ -4,7 +4,7 @@ use std::buf::{Buf};
 use ast::{Kind};
 use place::{NOWHERE};
 use table::{List, Span, rows};
-use native::types::{TyId, Ty, Binds, Region, UNIT, NEVER, ROOT};
+use native::types::{TyId, Ty, Binds, EnvId, Region, UNIT, NEVER, ROOT};
 use native::index::{Index, ExprId, FnId, VarId, Name, Call, Perform, CapUse};
 use native::index::{EffectAt, Item, Root, bound};
 use native::lower::{Cx, Bound, result_rep, in_memory, is_callback};
@@ -131,6 +131,7 @@ pub fn call(cx: &mut Cx, idx: &Index, f: FnId, c: Call, want: Option<TyId>, to: 
     let ambient = cx.around();
     let outside = cx.here.scopes.len();
     let fns: Buf<ClosureAt> = Buf::new();
+    let taken: Buf<TyId> = Buf::new();
     for i in 0..usize::from(c.args.len) {
         let p = rows(&idx.tys, decl.params)[i];
         let env = bound(&mut cx.types, &b, ambient);
@@ -143,6 +144,7 @@ pub fn call(cx: &mut Cx, idx: &Index, f: FnId, c: Call, want: Option<TyId>, to: 
         cx.wait(idx, outside, o.ty, o.val);
         if let Some(g) = g { fns.push(g) };
         b.ty(&cx.types, p, o.ty);
+        taken.push(o.ty);
         given.push(o.val)
     };
     // The callee releases what it is given.
@@ -151,12 +153,41 @@ pub fn call(cx: &mut Cx, idx: &Index, f: FnId, c: Call, want: Option<TyId>, to: 
         b.ty(&cx.types, decl.ret, w);
     };
     let env = bound(&mut cx.types, &b, ambient);
+    let (f, env) = served(cx, idx, (f, env), (&b, &supplied, &taken), ambient);
+    let decl = idx.fun(f);
     let caps = cx.insts.cap_list(&caps[..]);
     let fns = cx.insts.fn_list(&fns[..]);
     let g = cx.insts.want(Inst { what: What::Fn(f), env, caps, fns });
     let ret = cx.types.subst(decl.ret, env);
     if let Some(k) = of_call(idx, c, f) { mark(cx, supplied[k]) };
     invoke(cx, idx, g, &given[..], ret, to)
+}
+
+// What a call of the function of `of`, at its environment, runs, and at which: another where a trait
+// it is of is served by one that overrides it. `b` binds its parameters, `caps` it is given, and `taken`
+// are the types of its arguments.
+fn served(
+    cx: &mut Cx,
+    idx: &Index,
+    of: (FnId, EnvId),
+    (b, caps, taken): (&Binds, &Buf<Bound>, &Buf<TyId>),
+    ambient: Region,
+) -> (FnId, EnvId) with Alloc, Panic {
+    let types: Buf<TyId> = Buf::from_slice(cx.types.tys(cx.types.env_of(of.1).types));
+    let Some(o) = idx.override_of(&mut cx.types, of.0, &types) else { return of };
+    let ps = rows(&idx.cap_params, idx.fun(of.0).caps);
+    if let Some(i) = ps.iter().position(|p| p.effect.effect == o.effect) {
+        let Cap::Handler(h) = caps[i].cap else { return of };
+        if cx.insts.handler_of(h).handler != o.handler { return of }
+    };
+    let decl = idx.fun(o.by);
+    let to = Binds::new(usize::from(decl.generics.types), usize::from(decl.generics.regions));
+    for t in &o.types, i in 0.. { to.types[i] = Some(*t) };
+    for &r in &b.caps { to.caps.push(r) };
+    for &t in taken, i in 0.. {
+        to.ty(&cx.types, rows(&idx.tys, decl.params)[i], t);
+    };
+    (o.by, bound(&mut cx.types, &to, ambient))
 }
 
 // `f[c̄](ā)` of a callback parameter or a closure's local.

@@ -868,6 +868,7 @@ impl<'s> Builder<'s> {
             ty,
             alias,
             methods,
+            overrides: Vec::new(),
             builtins,
             types,
             consts,

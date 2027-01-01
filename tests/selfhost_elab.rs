@@ -59,11 +59,13 @@ fn differs(exe: &Path, file: &Path) -> Option<Result<(), String>> {
 fn refuses_what_it_cannot_load_or_hold() {
     let dir = Scratch::new("selfhost-refusals");
     let exe = selfhost::ASM.program("weirc");
-    let (open, end) = ("match x { 1 => ".repeat(900), ", _ => 0 }".repeat(900));
-    let guards: String = (0..1000)
-        .map(|i| format!("y if y == {i} => {i}, "))
-        .collect();
-    let cases: [(&str, Vec<u8>, &str); 6] = [
+    // Each `match` nests once itself and more for each arm before the next.
+    let arms: String = (0..3).map(|i| format!("y if y == {i} => {i}, ")).collect();
+    let (open, end) = (
+        format!("match x {{ {arms}_ => ").repeat(900),
+        " }".repeat(900),
+    );
+    let cases: [(&str, Vec<u8>, &str); 5] = [
         (
             "missing.weir",
             b"use nosuch::{f};\nfn main() -> Int { f() }\n".to_vec(),
@@ -83,11 +85,6 @@ fn refuses_what_it_cannot_load_or_hold() {
             "matches.weir",
             format!("fn main() -> Int {{ let x = 1; {open}x{end} }}\n").into(),
             "weirc: outside the slice: code nested this deep at matches.weir:1:",
-        ),
-        (
-            "guards.weir",
-            format!("fn main() -> Int {{ let x = 1; match x {{ {guards}_ => 0 }} }}\n").into(),
-            "weirc: outside the slice: code nested this deep at guards.weir:1:31 in `main`\n",
         ),
         (
             "text.txt",
