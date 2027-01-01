@@ -1235,6 +1235,9 @@ static void signal_checks(int way) {
   int64_t f = -1, g = -1, v = 0;
   uint8_t b[4];
   signal(SIGHUP, SIG_IGN);
+  /* A shell starts a job in the background ignoring these, as `just land` does its suites. */
+  signal(SIGINT, SIG_DFL);
+  signal(SIGQUIT, SIG_DFL);
   int before = open_fds();
   for (int round = 0; round < 3; round++) {
     CHECK(signals_of(way, 0, &v) == EINVAL, "%s: no signal", w);

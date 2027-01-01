@@ -42,7 +42,8 @@ launch() {
     local id=$1 cpus=$2 dir=$3 log=$4
     shift 4
     [ -z "${held[$id]:-}" ] || set -- env $(widening "$id") bash -c '"${@:2}"; c=$?; times >"$1"; exit $c' times "$logs/cpu/$id" "$@"
-    (cd "$dir" && exec taskset -c "$cpus" setsid "$@") >"$log" 2>&1 &
+    # A job of a shell's background starts ignoring these, and a test's program would with it.
+    (cd "$dir" && exec taskset -c "$cpus" setsid env --default-signal=INT,QUIT "$@") >"$log" 2>&1 &
     pid_of[$id]=$! id_of[$!]=$id running[$!]=1 began[$id]=$SECONDS
 }
 # `start_bin <id> <cpus>`: test binary `t:<name>` as cargo would have run it (its directory,
