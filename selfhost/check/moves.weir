@@ -62,6 +62,8 @@ pub enum Hold: forget copy {
     Inner(u32),
     // Something that stays on its thread, which a callback is handed.
     Handed,
+    // Values of the `.0`th type parameter of the function, which a callback is handed.
+    Values(u32),
 }
 
 impl Eq for Hold = DeriveEq;
@@ -234,6 +236,8 @@ pub struct Arg: forget copy {
     pub callback: Option<u32>,
     // What the aborts of its body carry.
     pub throws: Span<(Hold, Whose)>,
+    // Whether a value of a type parameter that its body is handed may hold a borrow.
+    pub deep: Bool,
 }
 
 pub struct Point: forget copy {
@@ -358,6 +362,7 @@ impl Moves {
             code: a.code,
             callback: a.callback,
             throws: put(&mut self.holds, rows(&from.holds, a.throws)),
+            deep: a.deep,
         }
     }
 
@@ -1344,6 +1349,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                     code,
                     callback,
                     throws,
+                    deep: body.is_none_or(|b| lent_deep(cx, c.what, k, b)),
                 })
             };
             runs
@@ -1383,6 +1389,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                     code: None,
                     callback: None,
                     throws: Span::none(),
+                    deep: true,
                 })
             };
             Runs::Op(row::whose(cx, c), op, Span::none())
@@ -1412,6 +1419,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                 code: None,
                 callback: None,
                 throws: Span::none(),
+                deep: true,
             };
             args.push(none);
             Runs::Resume
@@ -1601,6 +1609,25 @@ fn since(cx: &Cx, used: &Buf<By>, bodies: &[(usize, usize)], row: usize) -> usiz
         }
     };
     out
+}
+
+// Whether a value of a type parameter of `c` may hold a borrow where that hands one to the closure `b`, its
+// argument `k`: by the types of that closure's parameters.
+fn lent_deep(cx: &mut Cx, c: Callee, k: usize, b: usize) -> Bool with Alloc, Panic {
+    let Callee::Fn(g) = c else { return true };
+    let p = rows(&cx.prog.params, cx.prog.fun(g).params).get(k).copied() ?? return true;
+    let Ty::Fn(f) = cx.ty(p.ty) else { return true };
+    let ds = Buf::from_slice(cx.types.tys(cx.types.fn_of(f).params));
+    let ls = Buf::from_slice(cx.here.trace.params_of(b));
+    if ds.len() != ls.len() { return true };
+    for &d in &ds, i in 0usize.. {
+        if !cx.types.has_params(d) { continue };
+        // The last comes first.
+        let t = cx.local_of(ls[ls.len() - 1 - i]).ty;
+        if let (Ty::Borrow(_, _), Ty::Borrow(_, u)) = (cx.ty(d), cx.ty(t)) { t = u };
+        if cx.borrows(t) { return true }
+    };
+    false
 }
 
 // What the `k`th parameter of `c` does with code.

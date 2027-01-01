@@ -690,7 +690,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
             && fact(&pins(c), &pins(d))
             && holds.is_subset(&d.holds)
             && (!handed || d.handed)
-            && (d.handed || handed_of.is_subset(&d.handed_of))
+            && handed_of.is_subset(&d.handed_of)
             && (!locked || d.locked)
             && fact(aborts_held, &d.aborts_held)
             && tasks.is_subset(&d.tasks)
