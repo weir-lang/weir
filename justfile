@@ -93,6 +93,7 @@ quick *pats:
         scripts/rule30_test.sh
         scripts/perf_counted_test.sh
         scripts/bootstrap_test.sh
+        scripts/selfhost_tool_test.sh
         # A format error refuses the branch's `just land`; the branch sees it here first.
         cargo fmt --check
         exit $status
@@ -186,6 +187,7 @@ check:
     scripts/rule30_test.sh
     scripts/perf_counted_test.sh
     scripts/bootstrap_test.sh
+    scripts/selfhost_tool_test.sh
     just rule19-test
     just playground-test
     cargo fmt --check

@@ -1008,6 +1008,7 @@ It runs:
 - `scripts/records_test.sh` ([`just records`](#just-records));
 - `scripts/perf_counted_test.sh` (bench/perf_counted.sh, the benches' reading of `perf stat -x,`: a hybrid CPU's line per PMU, the one not run on `<not counted>`, gives the counted value, two counted lines their sum, and an event with none fails naming it);
 - `scripts/bootstrap_test.sh` (scripts/bootstrap.py's choice of what makes `weir1`, with no build: the last `weir`, the Rust one where there is none or that one is too old, and exit 2 where `from=` named it);
+- `scripts/selfhost_tool_test.sh` (scripts/selfhost_tool.py's refusals, by two programs that stand for the two `weir`: a line that differs and is not known, and an interface known to differ that does not say who looked at it);
 - and `cargo fmt --check`.
 
 All of it in the `gate` profile `check` uses (optimized, assertions and overflow checks on, never incremental: the recipe exports `CARGO_INCREMENTAL=0`; decision 6901);
@@ -1029,6 +1030,7 @@ It runs:
 - `scripts/rule30_test.sh`;
 - `scripts/perf_counted_test.sh`;
 - `scripts/bootstrap_test.sh`;
+- `scripts/selfhost_tool_test.sh`;
 - `scripts/handoff_test.sh`;
 - `scripts/records_test.sh`;
 - `just rule19-test`;
@@ -1213,6 +1215,7 @@ Its `selfhost_run` step is the interpreter written in Weir against `weir run` an
 Its `selfhost_programs` step has the Rust `weir` check every program of `selfhost/` clean and current and run its `#[test]`s.
 Its `selfhost_tool` step holds the `weir` written in Weir to the Rust one: every command line of `tests/selfhost_tool.d/*.list` (`scripts/selfhost_tool.py`) and every session of `tests/lsp-sessions/` (`scripts/lsp_replay.py`, recorded by `scripts/lsp_record.py`).
 What still differs is in `tests/selfhost_tool.d/known` and `tests/lsp-sessions/known`. What the checkers say apart is in `tests/selfhost_check/known`. A line of these lists that agrees fails too, but in a sample, which only notes it; `WEIR_BLESS=1` rewrites them, those of `selfhost_run` and `selfhost_tool` with `WEIR_SELFHOST_STEP=1`.
+A program of which the two `weir` print another interface is one where they believe something else of a function, and five holes stood behind such lines (decision 17843): a `weir interface` line of `tests/selfhost_tool.d/known` ends with who looked for one, by a caller that the difference would let through, and whether the self-hosted one says less (`# less: <name>`) or only more (`# more: <name>`). A blessing adds a new line without it, and the step refuses that.
 `WEIR_SELFHOST_STEP=<n>` has `selfhost_run`, `selfhost_tool`, `selfhost_native` and `selfhost_programs` judge every nth case, command line, program or `#[test]`: every one in `just background`, every twentieth elsewhere. `just land` runs the ten suites where the merge changes `selfhost/` or `tests/selfhost*`, on another twentieth each landing. Whole, each of the last three takes over ten minutes. Below 1 in 1 `selfhost_native` judges neither its two counts nor `weirc`'s fixed point.
 `WEIR_NATIVE_START` and `WEIR_NATIVE_N` choose the generated programs' seeds, and `WEIR_SELFHOST_REFUSALS=<file>` writes what each refused program is refused for.
 Its `checks on 4 threads` step is `--test corpus --test std` under `WEIR_CHECK_THREADS=4`, which cargo otherwise sets to 1 for every suite (.cargo/config.toml).

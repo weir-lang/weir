@@ -29,7 +29,7 @@ use check::frames::{nested_from};
 use check::gets::{handles_of, part};
 use check::limits::{bit, row_of as admitted_by};
 use check::loan::{fields_lend};
-use check::migrate::{BACKINGS, Cause, FIELDS, Mover, Sum};
+use check::migrate::{BACKINGS, Cause, Cuts, FIELDS, Mover, Sum};
 use check::moves::{Hold};
 use check::nature::{Nature, matters, says};
 use check::parts::{Part, Visit, walk};
@@ -913,6 +913,7 @@ fn held(cx: &Cx, by: &Told, of: &Of, cs: &Buf<Clause>, units: &Buf<usize>, out: 
     Panic,
 {
     let (args, pins): (Buf<(String, Why)>, Buf<(String, Why)>) = (Buf::new(), Buf::new());
+    let aborts: Buf<(String, Why)> = Buf::new();
     for c in cs, &v in units {
         if v == usize::MAX { continue };
         let op = show::text(cx, c.op);
@@ -931,6 +932,25 @@ fn held(cx: &Cx, by: &Told, of: &Of, cs: &Buf<Clause>, units: &Buf<usize>, out: 
                 _ => (),
             }
         };
+        let goes = Why::new();
+        for &(m, h) in &by.moves[v].holds {
+            if !(h is Hold::Throws(_)) { continue };
+            match m {
+                Mover::Param(i) => if !of.is(cx, i, Nature::Stays) {
+                    goes.join(&Why::of(String::from_fmt(f"{of.name(cx, i + 1)} resumes elsewhere")))
+                },
+                _ => goes.always = true,
+            }
+        };
+        // What an op that is handed the callback on does, its handler says.
+        for c in &by.moves[v].cuts {
+            if !(c.is is Cuts::Code(_)) { continue };
+            if of.is(cx, c.by, Nature::Stays) || of.is(cx, c.by, Nature::Unpinned) { continue };
+            let by = String::from_fmt(f"{of.name(cx, c.by + 1)}.{show::text(cx, c.op)}");
+            why.join(&Why::of(String::from_fmt(f"{by} pins its callback argument")));
+            goes.join(&Why::of(String::from_fmt(f"{by} moves its callback argument's abort")))
+        };
+        if goes.holds() { aborts.push((op.clone(), goes)) };
         if why.holds() { pins.push((op, why)) }
     };
     let says = |ws: &mut Buf<(String, Why)>, what: Str| {
@@ -938,7 +958,8 @@ fn held(cx: &Cx, by: &Told, of: &Of, cs: &Buf<Clause>, units: &Buf<usize>, out: 
         for (op, w) in &*ws { append_fmt(&mut *out, f"op {op} {what}: {w.text()}\n") }
     };
     says(&mut args, "holds its arguments across a migration");
-    says(&mut pins, "pins its callback argument")
+    says(&mut pins, "pins its callback argument");
+    says(&mut aborts, "moves its callback argument's abort")
 }
 
 // Adds to `why` what moves the task where unit `v` holds what `picks` tells of.

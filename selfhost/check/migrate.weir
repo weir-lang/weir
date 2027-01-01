@@ -147,6 +147,16 @@ struct Kept: forget copy {
     how: Route,
 }
 
+// Code that runs in an op of a capability that the unit's callee was given.
+enum Handed: forget copy {
+    // Argument `.0` of the call.
+    Code(u32),
+    // Of the callee itself, which may leave by an abort through `.0`, as `.1` says it.
+    Abort(By, Past),
+}
+
+impl Eq for Handed = DeriveEq;
+
 struct Judge {
     f: Follow,
     m: Moves,
@@ -391,6 +401,13 @@ impl Judge {
             self.sums[u].holds.push((m, h));
             news = true
         };
+        for &c in &self.cuts(cx, u, p) {
+            // What waits for the op is held as the callback runs in it.
+            if let Cuts::Code(g) = c.is { news |= self.clasps(cx, u, p, g) };
+            if self.sums[u].cuts.contains(&c) { continue };
+            self.sums[u].cuts.push(c);
+            news = true
+        };
         news
     }
 
@@ -464,13 +481,6 @@ impl Judge {
             if x.0 is Mover::Callback(_) && !(x.2 is Cause::Lent(_) | Cause::Token) { continue };
             if self.sums[u].whys.contains(&x) { continue };
             self.sums[u].whys.push(x);
-            news = true
-        };
-        for &c in &self.cuts(cx, u, p) {
-            // What waits for the op is held as the callback runs in it.
-            if let Cuts::Code(g) = c.is { news |= self.clasps(cx, u, p, g) };
-            if self.sums[u].cuts.contains(&c) { continue };
-            self.sums[u].cuts.push(c);
             news = true
         };
         news
@@ -575,8 +585,8 @@ impl Judge {
                     }
                 }
             };
-            // The clause of a parameter's may move the task whatever the op's kind.
-            if b is By::Param(_) || self.is_edge(cx, u, b, op) {
+            // The clause of a parameter's, a closure's own too, may move the task whatever the op's kind.
+            if b is By::Param(_) | By::Closure(_) || self.is_edge(cx, u, b, op) {
                 let by: Buf<Mover> = Buf::new();
                 self.by_cap(cx, u, b, &mut by);
                 for &m in &by {
@@ -745,25 +755,127 @@ impl Judge {
                 for &is in &self.leaving(u, a) { out.push(Cut { is, by, op }) }
             }
         };
+        for &(b, op, code) in &self.handed(cx, u, p) {
+            let By::Param(by) = b else { continue };
+            match code {
+                Handed::Abort(By::Param(j), _) => if self.aborts(cx, u, j) {
+                    out.push(Cut { is: Cuts::Cap(j), by, op })
+                },
+                Handed::Abort(_, _) => (),
+                Handed::Code(g) => {
+                    let a = args.get(usize::from(g)).copied() ?? continue;
+                    for &is in &self.leaving(u, a) { out.push(Cut { is, by, op }) }
+                },
+            }
+        };
+        out
+    }
+
+    // The ops that what runs at point `p` of unit `u` hands code to, by whichever clauses it is handed on:
+    // whose each is, and the code.
+    fn handed(&self, cx: &Cx, u: usize, p: Point) -> Buf<(By, Name, Handed)> with Alloc, Panic {
+        let out: Buf<(By, Name, Handed)> = Buf::new();
+        // The units that run, what each is given, and what its callback is.
+        let all: Buf<(usize, Buf<By>, Option<Handed>)> = Buf::new();
         for (v, caps, _) in &self.callees(cx, u, p) {
-            for &c in &self.sums[*v].cuts {
-                let Some(&By::Param(by)) = caps[..].get(usize::from(c.by)) else { continue };
+            if !self.sums[*v].cuts.is_empty() { all.push((*v, caps.clone(), None)) }
+        };
+        let k = 0usize;
+        while k < all.len() {
+            let (v, caps, of) = (all[k].0, all[k].1.clone(), all[k].2);
+            k += 1;
+            for &c in &self.sums[v].cuts {
+                let by = caps[..].get(usize::from(c.by)).copied() ?? continue;
+                let codes: Buf<Handed> = Buf::new();
                 match c.is {
+                    Cuts::Code(g) => codes.push(of ?? Handed::Code(g)),
                     Cuts::Cap(i) => {
                         let b = caps[..].get(usize::from(i)).copied() ?? continue;
-                        for &b in &self.thrown(cx, u, b) {
-                            let By::Param(j) = b else { continue };
-                            if self.aborts(cx, u, j) { out.push(Cut { is: Cuts::Cap(j), by, ..c }) }
-                        }
+                        let past = if of.is_none() { Past::Through(i) } else { Past::Itself };
+                        for &b in &self.thrown(cx, u, b) { codes.push(Handed::Abort(b, past)) }
                     },
-                    Cuts::Code(g) => {
-                        let a = args.get(usize::from(g)).copied() ?? continue;
-                        for &is in &self.leaving(u, a) { out.push(Cut { is, by, ..c }) }
-                    },
+                };
+                for &code in &codes {
+                    if out.contains(&(by, c.op, code)) { continue };
+                    out.push((by, c.op, code));
+                    let Installed(h, d, _) = by else { continue };
+                    let w = self.f.clause_of(cx, h, c.op) ?? continue;
+                    let given = check::row::supplies_of(cx, self.f.given_to(u, d));
+                    all.push((w, Buf::from_slice(given), Some(code)))
                 }
             }
         };
         out
+    }
+
+    // What the clauses of handlers that unit `u` installs hold, or carry, as they run the code that is handed to
+    // them at `p` by others (`handed`).
+    fn beside(&self, cx: &mut Cx, u: usize, p: Point) -> Buf<Kept> with Alloc, Panic {
+        let out: Buf<Kept> = Buf::new();
+        for &(b, op, code) in &self.handed(cx, u, p) {
+            let Installed(h, d, _) = b else { continue };
+            let w = self.f.clause_of(cx, h, op) ?? continue;
+            let given = Buf::from_slice(check::row::supplies_of(cx, self.f.given_to(u, d)));
+            let a = if let Handed::Code(g) = code {
+                rows(&self.m.args, p.args).get(usize::from(g)).copied()
+            } else {
+                None
+            };
+            for &(m, x) in &self.sums[w].holds {
+                let movers = match m {
+                    Mover::Callback(_) => {
+                        self.mover(cx, u, Mover::Callback(0), &given, &[a ?? continue])
+                    },
+                    _ => self.mover(cx, u, m, &given, &[]),
+                };
+                for &by in &movers {
+                    if let (Mover::Callback(_), Handed::Code(g)) = (m, code) {
+                        let is = match x {
+                            Token(By::Param(i)) => Hold::Token(
+                                given[..].get(usize::from(i)).copied() ?? continue,
+                            ),
+                            Token(_) | State(_) | Hold::Stays | Hold::Frame(_) => Hold::Stays,
+                            _ => continue,
+                        };
+                        out.push(Kept { how: Route::Beside(g), ..Kept::plain(by, is) });
+                        continue
+                    };
+                    if !(x is Throws(_)) { continue };
+                    match code {
+                        Handed::Code(g) => {
+                            let a = a ?? continue;
+                            for &(is, of) in rows(&self.m.holds, a.throws) {
+                                out.push(Kept { by, is, of, how: Route::Carried(Past::OutOf(g)) })
+                            };
+                            if let Some(q) = a.callback {
+                                out.push(Kept::plain(by, Hold::Throws(q)))
+                            }
+                        },
+                        Handed::Abort(b, past) => self.thrown_at(cx, u, (by, b, past), &mut out),
+                    }
+                }
+            }
+        };
+        out
+    }
+
+    // Adds that an abort through `b`, which goes `past`, is carried as `by` moves the task.
+    fn thrown_at(
+        &self,
+        cx: &mut Cx,
+        u: usize,
+        (by, b, past): (Mover, By, Past),
+        out: &mut Buf<Kept>,
+    ) with Alloc, Panic {
+        match b {
+            By::Param(j) => if self.aborts(cx, u, j) { out.push(Kept::plain(by, Hold::Aborts(j))) },
+            Installed(_, c, _) => {
+                let t = answers_pinned(cx, &self.f, u, c) ?? return;
+                let k = Kept::plain(by, Hold::Stays);
+                out.push(Kept { of: Whose { ty: t, ..k.of }, how: Route::Carried(past), ..k })
+            },
+            _ => (),
+        }
     }
 
     // Whose aborts may leave the code `a`.
@@ -1119,6 +1231,13 @@ impl Judge {
                 edge = self.is_edge(cx, u, By::Param(of), op);
                 let m = self.parameter(cx, u, of) ?? return;
                 for i in 0..p.args.len { given.push((m, i)) }
+            },
+            // That of a closure's own, whatever who has the closure gives it.
+            Runs::Op(By::Closure(k), op, _) => {
+                let (b, by): (By, Buf<Mover>) = (By::Closure(k), Buf::new());
+                edge = self.is_edge(cx, u, b, op);
+                self.by_cap(cx, u, b, &mut by);
+                for &m in &by { for i in 0..p.args.len { given.push((m, i)) } }
             },
             Runs::Fn(_, _)
             | Glue(_)
@@ -1911,18 +2030,7 @@ impl Judge {
                         Aborts(i) => {
                             let b = caps[..].get(usize::from(i)).copied() ?? continue;
                             for &b in &self.thrown(cx, u, b) {
-                                match b {
-                                    By::Param(j) => if self.aborts(cx, u, j) {
-                                        out.push(Kept::plain(by, Hold::Aborts(j)))
-                                    },
-                                    Installed(_, c, _) => {
-                                        let t = answers_pinned(cx, &self.f, u, c) ?? continue;
-                                        let k = Kept::plain(by, Hold::Stays);
-                                        let how = Route::Carried(Past::Through(i));
-                                        out.push(Kept { of: Whose { ty: t, ..k.of }, how, ..k })
-                                    },
-                                    _ => (),
-                                }
+                                self.thrown_at(cx, u, (by, b, Past::Through(i)), &mut out)
                             }
                         },
                         Throws(g) => if let Some(a) = args.get(usize::from(g)) {
@@ -1938,6 +2046,7 @@ impl Judge {
                 if beside is Route::Beside(_) { for k in &mut out[had..] { k.how = beside } }
             }
         };
+        out.extend_from_slice(&self.beside(cx, u, p));
         out
     }
 
