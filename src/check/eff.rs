@@ -1598,6 +1598,18 @@ pub(super) fn op_arg_env(attrs: &HandlerAttrs, role: Role, kind: Kind) -> Edges 
     }
 }
 
+/// What to write so that a callback declared `at` takes no edge but `takes`, and what its
+/// suppliers then write (R-Envelope).
+pub(super) fn to_admit(takes: Edges, at: &str) -> String {
+    let then = match takes.a {
+        true => "",
+        false => {
+            "; who hands one that may abort through a capability then narrows that, as `Alloc {alloc: tail}`"
+        }
+    };
+    format!("write `within edges {takes}` in its type {at}{then}")
+}
+
 /// A clause of an op of kind `kind` may be `terminal`, which runs the op's callback arguments
 /// under its halting frame (R-Conform's termination restriction).
 pub(super) fn may_halt(kind: Kind) -> bool {

@@ -32,7 +32,7 @@ use check::origin;
 use check::prints;
 use check::prints::{Prints};
 use check::report;
-use check::report::{Checking, Found, Report, unsaid};
+use check::report::{Checking, Found, Report, Went, left_out, unsaid};
 use check::say_bound::{Asking, Because};
 use check::schedule::{Order, circling};
 use check::row::{By, Follow, Unit_};
@@ -44,6 +44,7 @@ use check::ties::{Tie};
 use cores::{rest};
 use elab::name;
 use elab::name::{Name};
+use place::{NOWHERE};
 use many::{Ended, Many, apart, each_or, taken};
 use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 
@@ -76,6 +77,8 @@ struct Mine {
     trials: Buf<(usize, LocalId, u32)>,
     // Its rows of `Backs` and of `Prints`.
     ran: ((usize, usize), (usize, usize)),
+    // Whether it was judged, or told of that it was not.
+    whole: Bool = false,
 }
 
 struct Twin {
@@ -101,6 +104,8 @@ pub struct Told {
     pub backs: Backs,
     pub prints: Prints,
     pub ties: Buf<(usize, u32, Tie)>,
+    // The units that were judged, or told of that they were not.
+    pub whole: BitSet<usize>,
 }
 
 pub struct Twins {
@@ -173,7 +178,7 @@ impl Twins {
     pub fn new(cx: &mut Cx, f: &Follow, all: Buf<usize>, kept: Buf<Box<Kept>>) -> Twins with
         Many,
         Lock portable,
-        Alloc portable,
+        Alloc {alloc: tail} portable,
         Panic,
     {
         let of: Buf<Option<Box<Kept>>> = Buf::new();
@@ -243,7 +248,7 @@ impl Twins {
     pub fn goes(&mut self, f: &Follow, how: Pass) -> Bool with
         Many,
         Lock portable,
-        Alloc portable,
+        Alloc {alloc: tail} portable,
         Panic,
         Report,
     {
@@ -304,13 +309,14 @@ impl Twins {
     pub fn end(self, cx: &mut Cx, needs: &mut Buf<(usize, Need)>) -> Told with
         Many,
         Lock portable,
-        Alloc portable,
+        Alloc {alloc: tail} portable,
         Panic,
         Report,
     {
         let Twins { all: twins, order, of, .. } = self;
         let first = twins.remove(0);
         let found_ties: Buf<(usize, u32, Tie)> = Buf::new();
+        let judged: BitSet<usize> = BitSet::new();
         for t in &mut twins {
             for p in replace(&mut t.cx.past, Buf::new()).into_iter() { first.cx.past.push(p) };
             t.moves.carries(&mut t.way, &t.cx.types, &mut first.cx.types)
@@ -321,6 +327,9 @@ impl Twins {
             let mine = if of == 0 { &mut first.mine } else { &mut twins[of - 1].mine };
             let found = replace(&mut mine[at].found, Buf::new());
             let m = if of == 0 { &first.mine[at] } else { &twins[of - 1].mine[at] };
+            if m.whole {
+                judged.insert(u);
+            };
             unit(first.cx.names.text(m.name));
             pass();
             let at = 1u32;
@@ -353,7 +362,7 @@ impl Twins {
         each_or(cells.len(), |k| {
             let _ = taken(&cells[k]);
         });
-        Told { moves, besides, backs, prints, ties: found_ties }
+        Told { moves, besides, backs, prints, ties: found_ties, whole: judged }
     }
 }
 
@@ -454,7 +463,8 @@ impl Twin {
                     with report::Kept(&mut found, 0, false);
                     origin::leads(cx, all);
                     pass();
-                    lent::judge(cx, all);
+                    let at = cx.here.trace.rows.first().map(|r| r.line) ?? NOWHERE;
+                    if let Went::Short(why) = lent::judge(cx, all) { left_out(at, why) };
                     cx.here.trace.loaned = (0..reported()).iter().any(
                         |i| nth_report(i).is_some_and(
                             |r| r.0 is report::Rule::Loan | report::Rule::ClosureBorrow,
@@ -463,6 +473,8 @@ impl Twin {
                     cx.here.trace.shaped = (0..reported()).iter().any(
                         |i| nth_report(i).is_some_and(|r| r.0 is report::Rule::ShapeStable),
                     );
+                    // Or it is told that it was not.
+                    self.mine[i].whole = true;
                     if let Some(f) = follow(cx) {
                         pass();
                         escape::judge(cx, all, &f, &mut needs);
@@ -473,6 +485,8 @@ impl Twin {
                         beside(cx, all, &f, &mut self.besides);
                         backings::notes(cx, all, &f, &mut self.backs);
                         prints::notes(cx, &f, &mut self.prints)
+                    } else {
+                        left_out(at, "a body of this size, whose borrows are not followed")
                     }
                 };
                 self.mine[i].ran = ((from.0, self.backs.met()), (from.1, self.prints.met()));

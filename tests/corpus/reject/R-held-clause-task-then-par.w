@@ -3,7 +3,7 @@
 //~ ERROR R-Escape @8
 //~ ERROR R-Held @8
 //~ UNCHECKED violation data-race
-effect Sp { tail op spawn(f: held fn() -> Unit) -> Unit; }
+effect Sp { tail op spawn(f: held fn() -> Unit within edges {}) -> Unit; }
 handler H[th: Threads](s: Slots[Unit, once]) for Sp shared strict cross {
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)); par[th] i in 0..1 { f() } }
     finally {

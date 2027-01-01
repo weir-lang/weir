@@ -1,0 +1,34 @@
+// surface-only A-closure-stores-an-owned-value-in-a-mutex-among-elements ✅ W-ClosureBorrow clause 6: a closure handed on stores a value of an `owned` type parameter in a mutex of a `Buf`: the payload holds no borrow, and a range's node says what it depends on, not what it holds (decision 17137)
+//~ OUTCOME value 6
+use std::buf::{Buf};
+
+fn run(n: usize, f: fn(usize)) {
+    for i in 0..n { f(i) }
+}
+
+fn each<T: owned + drops {Alloc}>(n: usize, f: fn(usize) -> T) -> Buf<Mutex<Option<T>>> with
+    Lock,
+    Alloc,
+{
+    let made: Buf<Mutex<Option<T>>> = Buf::with_capacity(n);
+    made.resize_with(n, || mutex(None));
+    run(n, |i| {
+        let v = Some(f(i));
+        if let Some(to) = made.as_slice().get(i) { to.with_lock(|m| { *m = v.take() }) }
+    });
+    made
+}
+
+fn main() -> Int with Lock, Alloc, Panic {
+    let ms = each(3, |i| Box::new(Int::try_from(i).expect("small") + 1));
+    let sum = 0;
+    for m in &ms {
+        sum += m.with_lock(
+            |v| match v {
+                Some(b) => **b,
+                None => 0,
+            },
+        )
+    }
+    sum
+}

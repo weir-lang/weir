@@ -1,0 +1,104 @@
+// `std::utf16` both ways: every scalar of a sample of each width and edge is one unit or a pair, and
+// comes back; offsets in bytes and in units answer each other at every place of a text that is not
+// all UTF-8; and every run of three units out of a surrogate of each kind and a letter decodes to
+// what reading them by hand gives, a lone surrogate named at its place.
+use std::buf::{Buf};
+use std::string::{String, println};
+use std::test::{assert_eq};
+use std::utf16::{decode_utf16, encode_utf16, utf16_len, utf16_offset};
+use std::utf8::{ceil_char_boundary, floor_char_boundary};
+
+#[test]
+fn scalars_and_back() with Alloc, Panic {
+    let e = [0u8; 4];
+    for v in [
+        0u32,
+        0x41,
+        0x7F,
+        0x80,
+        0x7FF,
+        0x800,
+        0xD7FF,
+        0xE000,
+        0xFFFF,
+        0x10000,
+        0x103FF,
+        0x10400,
+        0x10FFFF,
+    ] {
+        let c = char::from_u32(v).expect("a scalar");
+        let n = c.encode_utf8(&mut e);
+        let units: Buf<u16> = encode_utf16(&e[..n]).collect();
+        assert_eq(units.len(), c.len_utf16());
+        assert_eq(utf16_len(&e[..n]), units.len());
+        let back: Buf<Result<char, u16>> = decode_utf16(&units).collect();
+        assert_eq(back, Buf::from_slice(&[Ok(c)]))
+    }
+}
+
+#[test]
+fn offsets() with Alloc, Panic {
+    // A pair, a stray byte, a cut sequence of three bytes, and one cut by the end.
+    let text: &[u8] = b"a\xf0\x9f\x98\x80\xc3\xa9\x80\xf0\x9f\x98z\xe2\x82";
+    let all: Buf<u16> = encode_utf16(text).collect();
+    assert_eq(all.len(), utf16_len(text));
+    let at = 0;
+    while at < text.len() {
+        let units = utf16_len(&text[..at]);
+        assert_eq(utf16_offset(text, units), Some(at));
+        let next = ceil_char_boundary(text, at + 1);
+        // Between the two of a pair.
+        if utf16_len(&text[..next]) == units + 2 {
+            assert_eq(utf16_offset(text, units + 1), Some(next))
+        };
+        assert_eq(floor_char_boundary(text, next - 1), at);
+        at = next
+    };
+    assert_eq(utf16_offset(text, all.len()), Some(text.len()));
+    assert_eq(utf16_offset(text, all.len() + 1), None);
+    assert_eq(utf16_offset(b"", 0), Some(0));
+    assert_eq(utf16_offset(b"", usize::MAX), None)
+}
+
+#[test]
+fn lone_surrogates() with Alloc, Panic {
+    let of: [u16; 4] = [0x61, 0xD83D, 0xDBFF, 0xDE00];
+    for k in 0..64usize {
+        let units: [u16; 3] = [of[k & 3], of[k >> 2 & 3], of[k >> 4 & 3]];
+        let want = String::new();
+        // The surrogates with no other beside them, one after another.
+        let (lone, met) = (0u64, 0u64);
+        let i = 0;
+        while i < 3 {
+            let u = u32::from(units[i]);
+            if u < 0xD800 {
+                want.push('a')
+            } else if u < 0xDC00 && i < 2 && units[i + 1] == 0xDE00 {
+                want.push(
+                    char::from_u32(0x10000 + (u - 0xD800) * 0x400 + 0x200).expect("a scalar"),
+                );
+                i += 1
+            } else {
+                want.push('\u{FFFD}');
+                lone = lone << 16 | u64::from(u)
+            };
+            i += 1
+        };
+        let got = String::new();
+        for c in decode_utf16(&units) {
+            if let Err(u) = c { met = met << 16 | u64::from(u) };
+            got.push(c.unwrap_or('\u{FFFD}'))
+        };
+        assert_eq(got.as_bytes(), want.as_bytes());
+        assert_eq(met, lone)
+    }
+}
+
+fn main() with Alloc, Stdout {
+    let units: Buf<u16> = encode_utf16("é😀".as_bytes()).collect();
+    println(f"{units:?}")
+}
+
+//> [233, 55357, 56832]
+//> outcome: value ()
+//> trace:

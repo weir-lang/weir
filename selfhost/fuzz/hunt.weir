@@ -48,6 +48,8 @@ pub struct Hunt: forget copy {
     pub loud: Bool,
     // Whether every walk only puts what names stand for in carriers (fuzz/carry.weir).
     pub carry: Bool,
+    // Whether each finding is printed, as it stands, and not the first of its class made shorter.
+    pub every: Bool,
 }
 
 // A program made, and what of.
@@ -122,6 +124,11 @@ impl Tally {
         comptime for _v in variants::<Rule>() { t.rules.push(0) };
         t
     }
+
+    // How many classes the findings are of.
+    pub fn classes(&self) -> usize {
+        self.seen.len()
+    }
 }
 
 // How many programs a walk is of: each an edit of the last one before it that was accepted, so what is
@@ -148,13 +155,30 @@ struct Walk {
     most: usize,
 }
 
+// How many loops `t` has: the checker judges what is in each twice where a loan is not settled at once,
+// and loops deep in loops, once a closure borrows there, never end.
+fn loops(t: &Toks) -> usize with Panic {
+    let n = 0usize;
+    for k in 0..t.len() { if t.at(k) is b"while" | b"loop" | b"for" { n += 1 } };
+    n
+}
+
 fn walk(h: &Hunt, seeds: &[Seed], n: u64) -> Walk with Alloc, Panic {
     with XoshiroRandom(draws(!n));
     match h.mode {
         // Of the corpus too: what no production writes has native code to be held.
         Mutate if h.carry || chance(0.1) => {
             let from = index(seeds.len()) ?? 0;
-            for _ in 0..64 { if !seeds[from].fires { from = index(seeds.len()) ?? 0 } };
+            // Some start from what is sound: a task beside a statement is a race of its own.
+            let sound = chance(0.15);
+            for _ in 0..64 {
+                let good = if sound {
+                    !seeds[from].refused && loops(&seeds[from].toks) < 12
+                } else {
+                    seeds[from].fires
+                };
+                if !good { from = index(seeds.len()) ?? 0 }
+            };
             let at = seeds[from].toks.clone();
             Walk { at, carries: true, from: Some(from), sound: false, edits: Buf::new(), most: 0 }
         },
@@ -513,6 +537,7 @@ fn moved(all: &[usize], base: &Option<Buf<usize>>, other: &Option<Buf<usize>>) -
 fn rules(t: &Toks, std: Option<&Shelf>) -> Option<Buf<usize>> with
     Lock portable,
     Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
     Panic portable,
 {
     let b: Buf<u8> = Buf::new();
@@ -574,6 +599,7 @@ fn compared(seeds: &[Seed], std: Option<&Shelf>, first: u64) -> Tally with
 fn moves(t: &Toks, f: &Finding, std: Option<&Shelf>) -> Bool with
     Lock portable,
     Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
     Panic portable,
 {
     let Wrong::Moves(_, _, was) = &f.wrong else { return false };
@@ -585,7 +611,8 @@ fn moves(t: &Toks, f: &Finding, std: Option<&Shelf>) -> Bool with
     moved(&all, &now, &rules(&c, std)).is_some()
 }
 
-fn add(t: &mut Tally, o: Tally) -> Buf<Finding> with Alloc, Panic {
+// Adds `o` to `t`, and answers what is to be told of it: the first finding of each class, or `every` one.
+fn add(t: &mut Tally, o: Tally, every: Bool) -> Buf<Finding> with Alloc, Panic {
     t.made += o.made;
     t.unread += o.unread;
     t.refused += o.refused;
@@ -613,7 +640,7 @@ fn add(t: &mut Tally, o: Tally) -> Buf<Finding> with Alloc, Panic {
     for f in found.into_iter() {
         let key = f.from.clone();
         key.extend_from_slice(f.wrong.class().as_bytes());
-        if t.seen.insert(key) { fresh.push(f) }
+        if t.seen.insert(key) || every { fresh.push(f) }
     };
     fresh
 }
@@ -650,13 +677,14 @@ pub fn hunt(h: &Hunt, seeds: &[Seed], std: Option<&Shelf>) -> Tally with
             };
             let t = Some(t);
             let some = all.with_lock(
-                |a| if let Some(t) = t.take() { add(a, t) } else { Buf::new() },
+                |a| if let Some(t) = t.take() { add(a, t, h.every) } else { Buf::new() },
             );
             for f in some.into_iter() {
                 if h.most <= found.fetch_add(1, Relaxed) { break };
                 if h.loud { eprintln(f"making {f.number} shorter") };
                 let from = with SystemClock { WallClock.now() };
-                let small = shrink(&f.toks, 3000, |t| {
+                let most = if h.every { 0usize } else { 3000 };
+                let small = shrink(&f.toks, most, |t| {
                     // Some are slow to run: what it is by then will do.
                     let now = with SystemClock { WallClock.now() };
                     if SHORTER < now - from { return false };

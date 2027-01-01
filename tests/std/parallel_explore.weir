@@ -1,0 +1,69 @@
+// Each kind of loop of `std::parallel` on two threads, small enough to run under every schedule:
+// all end in the one answer, with no race on what the threads share out.
+//
+//   weir test --explore tests/std/parallel_explore.weir
+use std::panic::{catch_panic};
+use std::parallel::{Parallel, Threaded, find, fold, for_each, for_each_mut, map};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+#[test]
+fn a_map_of_owned_values() with Alloc, Panic, Threads {
+    with Threaded(atomic(2));
+    let v = map(2, |i| String::from_fmt(f"{i}"));
+    assert(v.len() == 2 && v[0].as_bytes() == b"0" && v[1].as_bytes() == b"1", "in order")
+}
+
+// Items 1 and 2 panic; item 0 may have made a value.
+#[test]
+fn a_map_that_panics_twice() with Alloc, Panic, Threads {
+    with Threaded(atomic(2));
+    let r = catch_panic(|| {
+        let _ = map(3, |i| {
+            if i != 0 { panic(["", "low", "high"][i]) };
+            String::from_fmt(f"{i}")
+        });
+    });
+    assert_eq(r, Err("low"))
+}
+
+#[test]
+fn a_find_below_a_panic() with Alloc, Panic, Threads {
+    with Threaded(atomic(2));
+    let r = catch_panic(
+        || find(3, |i| {
+            if i == 2 { panic("above") };
+            i == 1
+        }),
+    );
+    assert_eq(r, Ok(Some(1)))
+}
+
+#[test]
+fn a_fold_whose_sides_differ() with Alloc, Panic, Threads {
+    with Threaded(atomic(2));
+    assert_eq(fold(3, || 0, |a, i| { *a = *a * 10 + i + 1 }, |a, b| { *a = *a * 10 + b }), 123)
+}
+
+#[test]
+fn a_loop_in_a_loop() with Alloc, Panic, Threads {
+    with Threaded(atomic(2));
+    let ran = atomic(0);
+    for_each(
+        2,
+        |_| for_each(2, |_| {
+            let _ = ran.fetch_add(1, Relaxed);
+        }),
+    );
+    assert_eq(ran.load(Relaxed), 4);
+    assert_eq(Parallel.width(), 2)
+}
+
+fn main() -> Int with Panic, Threads {
+    let v = [1, 2];
+    with Threaded(atomic(2)) { for_each_mut(&mut v, |i, x| { *x = *x * 10 + i.wrap::<Int>() }) };
+    v[0] * 100 + v[1]
+}
+
+//> outcome: value 1021
+//> trace:

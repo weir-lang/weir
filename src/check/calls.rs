@@ -2431,6 +2431,21 @@ impl<'p> Checker<'p> {
             .collect()
     }
 
+    /// What an op result of capability `c` that code handed it answers with may borrow of the
+    /// instance (`Ctx::op_deps`): over all its ops, by its clauses where they are known here
+    /// (R-HandOut clause 3); else its state and those of its Δ_inst.
+    fn instance_lends(&self, ctx: &Ctx, flow: &Flow, c: &CapInfo) -> BTreeSet<usize> {
+        let (Some(m), Some(e)) = (&c.results, self.idx.effect_decl(&c.sig.effect)) else {
+            let own = c.state.or(c.node).into_iter();
+            return own.chain(ctx.states_of(&c.reach)).collect();
+        };
+        (e.ops.iter())
+            .filter_map(|o| self.op_subst(&c.sig.effect, &c.sig.args, &o.name))
+            .map(|o| self.declared_result(OpProvider::Known(m), &c.sig.effect, &o))
+            .flat_map(|r| ctx.op_deps(flow, c, r))
+            .collect()
+    }
+
     /// `unseen_store` of a mutex's payload, of type `t`, that `holder` holds, at a lock whose
     /// body may store in one part of it a borrow of another. Of a payload that is an `&mut`, the
     /// parts are those of what it points to.
@@ -2610,7 +2625,20 @@ impl<'p> Checker<'p> {
                 if held.is_empty() {
                     continue;
                 }
-                for p in &this.holder_positions(st).list {
+                // A mutex reached by the type of a borrow of it lies past the handle the
+                // storage's own type says.
+                let reached = this.holder_positions(st);
+                let past = (at.as_ref().and(ctx.stood_ty(x)))
+                    .filter(|_| reached.locks_in_place().next().is_some())
+                    .map(|own| this.holder_positions(own));
+                let past = past.iter().flat_map(|own| &own.list).filter(|p| {
+                    let borrow = Ty::Borrow(Mutability::Shared, Box::new(st.clone()), None);
+                    p.kind == PosKind::Lock
+                        && this
+                            .idx
+                            .may_borrow_into(&borrow, &Ty::Mutex(Box::new(p.ty.clone())))
+                });
+                for p in reached.list.iter().chain(past) {
                     let (PosKind::Lock, false, Some(h)) = (p.kind, p.lent, &p.handle) else {
                         continue;
                     };
@@ -2689,7 +2717,18 @@ impl<'p> Checker<'p> {
             // A value of several pointers may hand what one points at to another.
             let each = within && !matches!(t, Ty::Param(_));
             let several = each && !matches!(t, Ty::Borrow(..));
-            let itself = |o: usize| !several && ctx.points_at((&own, &shapes), o) || given(o);
+            // Of what lies behind its place, one part may be stored in another: each is asked what
+            // it holds (`Again::within`). The place is storage an `into` lies in, and, where none
+            // says so, storage whose type may hide one.
+            let lies = |x: &usize| ctx.stood_ty(*x).and_then(|st| self.idx.stores(st, into));
+            let found = each && own.iter().any(|x| lies(x) == Some(true));
+            let past = |x: &usize| lies(x).map_or(found, |here| !here);
+            let behind = (ctx.own_loans(flow, o).into_iter().filter(|_| each))
+                .flat_map(|l| ctx.nodes.loans[&l].behind.iter().copied())
+                .filter(past)
+                .collect();
+            let place = &own - &behind;
+            let itself = |o: usize| !several && ctx.points_at((&place, &shapes), o) || given(o);
             let kept: BTreeSet<usize> = (handed.iter().flatten().chain(extra).copied())
                 .filter(|&o| !itself(o) || !only_here(o))
                 .collect();
@@ -2904,14 +2943,18 @@ impl<'p> Checker<'p> {
                         self.err_owned((Rule::Store, span), msg, blame, owned);
                     }
                 }
-                // What the payload already reaches it gains nothing from (decision 724), though a
-                // loop's last pass, which reports, finds there what the one before stored.
-                let has = flow.reach(&BTreeSet::from([h]));
                 // A capability's state may stand for storage `self` borrows: glue stores none there
                 // whatever that has.
                 if elided.is_empty() {
                     self.glue_store(ctx, flow, h, &kept, span);
                 }
+                // What the payload already reaches it gains nothing from (decision 724). Storage
+                // that only gains is judged by what is stored there, on every pass of a loop: the
+                // last, which reports, finds there what the one before stored.
+                let has = match ctx.only_gains(h) {
+                    true => BTreeSet::new(),
+                    false => flow.reach(&BTreeSet::from([h])),
+                };
                 let kept = &kept - &has;
                 let unclosed = &unclosed - &has;
                 if !kept.is_empty() {
@@ -4797,6 +4840,22 @@ impl<'p> Checker<'p> {
                             }
                         }
                     }
+                    // What a value of a type parameter in the payload holds has no stand-in of its
+                    // own: the payload's holds what the mutex does.
+                    let payload = (first..ctx.locals.len())
+                        .find(|&r| ctx.locals[r].kind == LocalKind::Referent);
+                    if let Some(r) = payload
+                        && let Ty::Borrow(_, t, _) = ctx.locals[first].ty().clone()
+                        && self.carries_borrow(&t)
+                        && self.idx.holds_param(&t)
+                    {
+                        let inner: BTreeSet<usize> = (holder.iter())
+                            .flat_map(|&h| ctx.held_in(flow, h).into_owned())
+                            .filter(|o| !brought.contains(o) && !holder.contains(o))
+                            .collect();
+                        flow.add_origins(&ctx.locals, r, inner.iter().copied());
+                        given.extend(inner);
+                    }
                     lent.extend(first..ctx.locals.len());
                     // The lock is a call of the body on the payload: what it writes through its
                     // parameter is its footprint (`end_lock`).
@@ -6087,11 +6146,6 @@ impl<'p> Checker<'p> {
             .collect();
         let parts = (&closures[..], &tys[..], &per_arg[..]);
         self.arg_backings_write(ctx, flow, &entered, parts, span);
-        if let Some(site) = site
-            && promises
-        {
-            self.assume_ensured(ctx, flow, (site, &ret_sub), ensured);
-        }
         for a in args {
             ctx.call_args.remove(&a.id);
             let operand = loans::reserved_operand(a);
@@ -6727,11 +6781,10 @@ impl<'p> Checker<'p> {
         // An op result of a capability argument may leave through the result or an `&mut`
         // argument: it depends on that capability's state, or on the state of one in its Δ_inst
         // (R-Escape, R-Loan); a region owner built over it holds its instance.
-        let state_of = |j: &usize| got.get(*j).and_then(|c| c.state.or(c.node));
         let node_of = |j: &usize| got.get(*j).and_then(|c| c.node);
-        let inst_of = |j: &usize| got.get(*j).map(|c| ctx.states_of(&c.reach));
-        let borrowed: BTreeSet<usize> = (summary.borrows_caps.iter().filter_map(state_of))
-            .chain(summary.borrows_caps.iter().filter_map(inst_of).flatten())
+        let borrowed: BTreeSet<usize> = (summary.borrows_caps.iter())
+            .filter_map(|j| got.get(*j))
+            .flat_map(|c| self.instance_lends(ctx, flow, c))
             .chain(summary.holds_caps.iter().filter_map(node_of))
             .collect();
         let parts = (&tys[..], &holders[..], &per_arg[..], &arg_lent[..]);
@@ -7034,8 +7087,14 @@ impl<'p> Checker<'p> {
         }
         let met = self.typed(ctx, flow, &closures, &tys, &per_arg);
         self.point_check(ctx, flow, (&here, &met), span, &what);
-        // The callee initialised `x` only if it returned: its abort edges leave `x` unset.
+        // The callee initialised `x`, and holds what it ensures, only if it returned: its abort
+        // edges leave `x` unset and learn nothing (R-EnsureFact clause 3).
         self.init_by_call(ctx, flow, &outs, span);
+        if let Some(site) = site
+            && promises
+        {
+            self.assume_ensured(ctx, flow, (site, &ret_sub), ensured);
+        }
         self.bound_calls(ctx, flow, &here.calls, span);
         eff.join(here);
         let mut ret = f
@@ -8445,9 +8504,6 @@ impl<'p> Checker<'p> {
             })
             .collect();
         self.write_puts(ctx, flow, puts, op, span);
-        if !decl.ensures.is_empty() {
-            self.assume_ensured(ctx, flow, (site, &decl.ret), ensured);
-        }
         if let Some(t) = transient {
             ctx.call_args.remove(&t.id);
         }
@@ -8864,6 +8920,10 @@ impl<'p> Checker<'p> {
         let met = self.typed(ctx, flow, &a.closures, &a.tys, &a.origins);
         let what = format!("`{cap}.{op}`");
         self.point_check(ctx, flow, (&here, &met), span, &what);
+        // An abort of the op learns nothing of its result (R-EnsureFact clause 3).
+        if !decl.ensures.is_empty() {
+            self.assume_ensured(ctx, flow, (site, &decl.ret), ensured);
+        }
         if info.sig.holds_args(op) {
             let moves = info.moves(Via::HoldsArgs(op.to_string()));
             let what = format!("the clause of `{cap}.{op}`");
@@ -9881,6 +9941,7 @@ impl<'p> Checker<'p> {
             (info, true),
             (&format!("an argument of `{cap}.{op}`"), span),
         );
+        let mut moved = BTreeSet::new();
         if let Some(c) = &closure {
             taken.join_inside(c.eff.clone());
         }
@@ -10020,7 +10081,11 @@ impl<'p> Checker<'p> {
                 RunParams::Lent((&a.origins[0], &payload[0]), &landings),
                 (&same as &dyn Fn(&str) -> String, span),
             );
-            let (ran, _) = self.run_closure_here(ctx, flow, site, &[], args);
+            let (ran, held) = self.run_closure_here(ctx, flow, site, &[], args);
+            // A value the callback moves out of the payload holds what the mutex did.
+            if self.idx.carries_borrow(&ret_ty) {
+                moved = held;
+            }
             let body = Body::Ran {
                 run: &ran,
                 made: &c.eff,
@@ -10031,7 +10096,7 @@ impl<'p> Checker<'p> {
         }
         self.bound_calls(ctx, flow, &here.calls, span);
         eff.join(here);
-        ExprInfo::new(ret_ty, eff)
+        ExprInfo::new(ret_ty, eff).with_origins(moved)
     }
 
     /// Whether declaring `c`'s handler `shared` would make its token portable
@@ -10234,6 +10299,16 @@ impl Ctx {
 }
 
 impl Ctx {
+    /// Whether `h` is storage handed to this code that only gains, so that what a store puts
+    /// there is judged where it lands: handler storage, what lies below it and capability state.
+    /// A parameter's stand-in is judged at the exits alone, whatever its value points to there
+    /// (`leave_unit`).
+    pub(super) fn only_gains(&self, h: usize) -> bool {
+        self.handler_storage(h)
+            || self.self_stands.contains(&h)
+            || self.seam_position(h) && self.locals[h].kind != LocalKind::Referent
+    }
+
     /// What an op result of capability `info`, or a store its clause makes through an `&mut`
     /// argument, may borrow of the instance, of what `r` says it may (`declared_result`): its
     /// state, what its fields borrow, or the state of a Δ_inst capability (that capability's own

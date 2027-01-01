@@ -1,0 +1,126 @@
+// `String::replace_range` of every range of texts of up to three characters, one to four bytes
+// long each, and `split_off` at every offset of them, against the same edit made on the bytes and validated: a range that
+// is not whole characters is refused and changes nothing, and so is an edit whose allocation is
+// (`FailAfter`). Then the pushes that never allocate, over every room up to the text's length.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+const CHARS: [Str; 4] = ["a", "é", "€", "😀"];
+
+// Every text of `n` of the characters, by its number below 4ⁿ.
+fn text(n: usize, k: usize) -> String with Alloc {
+    let (s, k) = (String::new(), k);
+    for _ in 0..n {
+        s.push_str(CHARS[k & 3]);
+        k >>= 2
+    };
+    // No spare room, so that an edit that grows must allocate.
+    s.shrink_to_fit();
+    s
+}
+
+// `s` with bytes `lo..hi` replaced, as bytes.
+fn edited(s: &[u8], lo: usize, hi: usize, by: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out = Buf::from_slice(&s[..lo]);
+    out.extend_from_slice(by);
+    out.extend_from_slice(&s[hi..]);
+    out
+}
+
+fn replaces(n: usize, ks: &[usize]) with Alloc, Panic {
+    let refused = 0;
+    for &k in ks {
+        let s = text(n, k);
+        for lo in 0..s.byte_len() + 2 {
+            for hi in 0..s.byte_len() + 2 {
+                for by in ["", "x", "ß", "yes, é"] {
+                    let (t, by) = (s.clone(), by.as_view());
+                    if s.get(lo, hi).is_none() {
+                        assert(!t.replace_range(lo, hi, by), "a refused range");
+                        assert_eq(t.as_bytes(), s.as_bytes());
+                        continue
+                    };
+                    if (with FailAfter(0) { Some(t.replace_range(lo, hi, by)) }).is_none() {
+                        refused += 1;
+                        assert_eq(t.as_bytes(), s.as_bytes());
+                        assert(t.replace_range(lo, hi, by), "a range of characters")
+                    };
+                    assert_eq(t.as_bytes(), &edited(s.as_bytes(), lo, hi, by.bytes())[..])
+                }
+            }
+        }
+    };
+    assert(0 < refused, "some edit grew")
+}
+
+#[test]
+fn replaces_one() with Alloc, Panic {
+    replaces(0, &[0]);
+    replaces(1, &[0, 1, 2, 3])
+}
+
+// Mixed widths, so that every range has text of another width on a side.
+#[test]
+fn replaces_in_two() with Alloc, Panic {
+    replaces(2, &[1, 6]);
+}
+
+#[test]
+fn replaces_in_three() with Alloc, Panic {
+    replaces(3, &[33]);
+}
+
+#[test]
+fn splits() with Alloc, Panic {
+    for n in 0..3usize {
+        for k in 0..1usize << (2 * n) {
+            let s = text(n, k);
+            for at in 0..s.byte_len() + 2 {
+                let t = s.clone();
+                let cut = with FailAfter(0) { Some(t.split_off(at)) };
+                if cut.is_none() { assert_eq(t.as_bytes(), s.as_bytes()) };
+                match t.split_off(at) {
+                    Some(end) => {
+                        assert_eq(t.as_bytes(), &s.as_bytes()[..at]);
+                        assert_eq(end.as_bytes(), &s.as_bytes()[at..])
+                    },
+                    None => {
+                        assert(!s.is_char_boundary(at), "a boundary");
+                        assert_eq(t.as_bytes(), s.as_bytes())
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pushes_within_the_room() with Alloc, Panic {
+    for room in 0..12usize {
+        let s = String::with_capacity(room);
+        s.push_str("é");
+        s.shrink_to_fit();
+        s.reserve(room);
+        let spare = s.capacity() - 2;
+        assert_eq(s.try_push_utf8("12-ab-34".as_view()), 8 <= spare);
+        let full = if 8 <= spare { "é12-ab-34" } else { "é" };
+        assert_eq(s.as_bytes(), full.as_bytes());
+        assert_eq(s.try_push_utf8("€€€€".as_view()), full.len() + 12 <= s.capacity());
+        assert(s.try_push_utf8("".as_view()), "nothing always fits")
+    }
+}
+
+fn main() with Alloc, Stdout {
+    let s = text(3, 27);
+    let done = s.replace_range(4, 7, "-".as_view());
+    println(f"{done} {s}");
+    let end = s.split_off(5);
+    println(f"{s} {end}")
+}
+
+//> true 😀-é
+//> 😀- Some(é)
+//> outcome: value ()
+//> trace:

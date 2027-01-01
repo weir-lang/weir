@@ -1,0 +1,141 @@
+# A candidate for a landing, on GitHub's runners before it meets `just land` (docs/process.md §8):
+# push it as `gate/<name>`. It builds the test binaries once and runs those a landing runs on many
+# machines, so what would refuse the landing is known without this repository's one host.
+#
+# It finds; `just land` decides. It leaves out: the harness lint and the records (the maintainers'
+# repository), model-diff and the route matrices, what WEIR_TEST_SMALL_HOST skips (the lowering of
+# selfhost/ in `native`), the tests that read a performance counter, and the sweeps that
+# `just background` runs.
+name: gate
+
+on:
+  push:
+    branches: ["gate/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  # Never an incremental release build (decision 3859).
+  CARGO_INCREMENTAL: "0"
+  WEIR_ALLOW_NO_PERF: "1"
+  WEIR_ALLOW_NO_USER_SCOPES: "1"
+  WEIR_TEST_SMALL_HOST: "1"
+
+jobs:
+  lint:
+    name: fmt, clippy and stable
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup toolchain install stable --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: just stable
+        if: ${{ !cancelled() }}
+
+  build:
+    name: build the test binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      base: ${{ steps.plan.outputs.base }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: ./.github/actions/clang
+      - uses: Swatinem/rust-cache@v2
+      - id: plan
+        run: |
+          echo "matrix=$(python3 scripts/gate_shards.py plan 12)" >> "$GITHUB_OUTPUT"
+          echo "base=$(git merge-base HEAD origin/master)" >> "$GITHUB_OUTPUT"
+      - run: cargo test --locked --profile gate --no-run
+      - name: the suites of selfhost/, and the programs they share
+        run: |
+          suites=$(sed -n 's/^selfhost_suites := "\(.*\)"/\1/p' justfile)
+          cargo test --locked --profile gate --no-run $(printf -- '--test %s ' $suites)
+          .github/monitor.sh cargo test --locked --profile gate --test selfhost_run -- --ignored makes_what_the_suites_run
+      # With their times, which cargo reads: a source older than what was built of it is fresh.
+      - run: tar --zstd -cf /tmp/built.tar.zst target/gate target/tmp && ls -lh /tmp/built.tar.zst
+      - uses: actions/upload-artifact@v7
+        with:
+          name: built
+          path: /tmp/built.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  tests:
+    name: ${{ matrix.part.name }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.build.outputs.matrix) }}
+    env:
+      WEIR_NATIVE_SINCE: ${{ needs.build.outputs.base }}
+      WEIR_STD_DEMAND_SINCE: ${{ needs.build.outputs.base }}
+    steps:
+      # The suites above read the changes since the base.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: ./.github/actions/clang
+      # The image has a `clang` of its own, 18, and some cases stand for a user's, found on PATH, whose
+      # objects they link by lld too.
+      - name: LLVM's own directory first on PATH, lld in it
+        run: |
+          sudo apt-get install -yq "lld-${WEIR_CLANG#clang-}"
+          dirname "$(readlink -f "$(command -v "$WEIR_CLANG")")" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        with:
+          name: built
+          path: /tmp
+      - name: Unpack, every source and directory older than the build
+        run: |
+          find . -path ./.git -prune -o -exec touch -h -d 2020-01-01 {} +
+          tar --zstd -xf /tmp/built.tar.zst && rm /tmp/built.tar.zst
+      - run: .github/monitor.sh python3 scripts/gate_shards.py run ${{ matrix.part.suites }}
+
+  # What a landing blesses it holds the branch to: a file that moves fails it, and the run keeps the patch.
+  blessed:
+    name: the generated files are the tree's
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: ./.github/actions/clang
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+      - run: .github/monitor.sh just rebless --but-model
+      # What moved, to be applied with `git apply` in place of a blessing on one's own machine.
+      - run: git add -A && git diff --cached --binary > /tmp/blessed.patch && git diff --cached --stat --exit-code
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() }}
+        with:
+          name: blessed
+          path: /tmp/blessed.patch
+          retention-days: 7
+          if-no-files-found: ignore

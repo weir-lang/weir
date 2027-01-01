@@ -469,12 +469,13 @@ Every argument is the program's, `--` and `--report` included: `./prog ARGS` see
 
 | `WEIR_RT` flag | Effect |
 |---|---|
-| `--report` | print the outcome and trace after the output, as `weir run` does, the root `Stderr` in the trace |
+| `--report` | print the outcome and trace after the output, as `weir run` does, the root `Stderr` in the trace; then, where the system refused threads, for how many branches of a `par`: `threads refused: 3` (R-Par clause 12). The first refusal is a line on standard error with or without it |
 | `--coins x`, `--coins-file x` | replay a path `weir explore` printed. A `p` item is refused, exit 2: ``weir: `--coins` item `p0` pauses a world's task after an atomic operation, which only the interpreter replays (`weir run --coins`): natively a task runs on between its suspensions``; so is a `w` item: ``weir: `--coins` item `w0` is a weak-memory choice, which store an atomic load reads or where a store goes, which only the interpreter replays (`weir run --coins`): natively the hardware makes it`` |
 | `--dir path[:name]` | as `weir run --dir`, on a real backend, exiting 2 likewise; under `WEIR_DEVICE=sim` it is set aside |
 | `--sequential-par` | run `par` on the deterministic schedule |
 | `--alloc-count-file x` | write `<allocations> <live root-heap blocks>` to `x` at exit; with it or `--report` a halt ends as the other outcomes do, under the runtime's lock and through `exit` |
 | `--stress-drain-us n` | test-only, real backend: each pump of a device worker pauses `n` microseconds (0 to 1000000, else exit 2) between issuing the cancels other threads queued and applying the completions it reaped, widening the window where a cancel is queued for an op that has already completed (decision 11700) |
+| `--stress-threads n` | test-only: the threads of `par` branches are at most `n` (0 to 256, else exit 2) at once, and one more is refused as by the system's limit (decision 17270) |
 
 Without `--report` a native binary prints only what the program writes, no outcome line, so a script that reads a native run's outcome sets `WEIR_RT=--report`.
 
@@ -1423,9 +1424,10 @@ a run with no summary line (a replay) gets no row.
 
 #### Carriers
 
-Two operators of both fuzzers, `carry-local` and `carry-param`, put what a local or a parameter names in a struct, a tuple, an array, a slice, a `Buf`, an `Option`, a `Box`, an `Rc` or a `Mutex`, by value or by `&mut`, and have every use read it there (tests/mutator/carry.rs, selfhost/fuzz/carry.weir).
-They start from the reject cases that stop when run unchecked, so a mutant that a checker accepts and that still stops is a finding.
-`just mutate-carriers [secs]` runs them against the Rust checker (findings in target/mutate-failures/), `just self-fuzz [secs] [flags]` against the one written in Weir (each finding printed, made short; `--first <n>` for other programs, `--show <n>` for one, `target/self-fuzz/fuzz --help` for the rest).
+Three operators of both fuzzers (tests/mutator/carry.rs, selfhost/fuzz/carry.weir). `carry-local` and `carry-param` put what a local or a parameter names in a struct, a tuple, an array, a slice, a `Buf`, an `Option`, a `Box`, an `Rc` or a `Mutex`, by value or by `&mut`, have a generic function answer it, or have a callback's caller, a lock or a clause lend it to the rest of the block; every use reads it there.
+`carry-code` has other code run a statement, or a block from there on: a closure, a callback (`F: Fn()` or `fn()`), a lock, a clause, a `drop`, a task, or a function that is handed what the statement uses, as it is or one borrow deeper, and does it itself, in a `drop` of its own or in a task that it leaves; any but a task may run beside a task that reads the place written.
+They start from the reject cases that stop when run unchecked, so a mutant that a checker accepts and that still stops is a finding; one walk in seven of the checker written in Weir starts from an accept case, beside whose statements a task is a race.
+`just mutate-carriers [secs]` runs them against the Rust checker (findings in target/mutate-failures/), `just self-fuzz [secs] [flags]` against the one written in Weir (each finding printed, made short; `--first <n>` for other programs, `--show <n>` for one, `--every` for each finding as it stands, `target/self-fuzz/fuzz --help` for the rest).
 Each ends with `carriers: <mutants>, <findings>, <classes>`, a class being a seed and a monitor: over an hour on 8 threads it is the measure of how near a checker is to no holes, and `just background` puts the line of five minutes of each in its report.
 `just mutate <secs>` draws them among its other operators. The sets that are the same every run, the smoke and `mutate-set`, leave them out until an hour finds nothing in either checker (`FIXED_SETS_CARRY` in tests/mutate.rs).
 
