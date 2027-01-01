@@ -246,7 +246,7 @@ enum Verdict {
 }
 
 /// Programs `weir check` accepts that weirc's `--check` refuses.
-const CORE_REFUSED: [&str; 6] = [
+const CORE_REFUSED: [&str; 10] = [
     // As docs/core.md does (R-Loan clauses 21 and 28), and `weir check` is to: an element of a
     // call's result that lends nothing (spikes/r15753-round/findings.md 45).
     "tests/rust-oracle/borrowck/issue-81365-6.weir",
@@ -261,6 +261,12 @@ const CORE_REFUSED: [&str; 6] = [
     // An array local a loop fills by a copied field's elements (selfhost/opt/recur.weir `Sum::add`)
     // has no length to weirc, which says R-EntryFact; the self-hosted `weir check` takes it.
     "selfhost/mutants.weir",
+    // R-Loan clause 30 (decision 17176) is `weir check`'s alone yet: two places of one value are
+    // apart to it where their steps are.
+    "tests/corpus/accept/A-loan-two-muts-of-one-value.w",
+    "tests/surface/accept/A-closure-performs-param-row.weir",
+    "tests/surface/accept/A-loan-exchange-of-a-pointer-beside-another.weir",
+    "tests/surface/accept/A-loan-two-muts-of-one-value-surface.weir",
 ];
 
 /// The IR the backend `exe` makes of the Core W file `file` of directory `dir`, its mid-level code
