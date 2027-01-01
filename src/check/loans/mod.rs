@@ -931,8 +931,7 @@ impl Checker<'_> {
             }
             None => LoanPlace {
                 base: ctx.self_deps.into_iter().collect(),
-                path: vec![Step::Any],
-                ..LoanPlace::default()
+                ..LoanPlace::somewhere()
             },
         };
         ctx.made_outside(tp)
@@ -1162,7 +1161,8 @@ impl Checker<'_> {
     /// `copy_reborrow` of a value read out of place `e` that holds `&mut`s without being one (a
     /// `copy` struct, an enum, an array): an exclusive loan of the storage they point to
     /// (`copied_storage`), taken through the exclusive loans `e`'s storage holds, which a later
-    /// write through `e` ends.
+    /// write through `e` ends. Each `&mut` of the copy leads somewhere there, at no path that the
+    /// one loan of them all says.
     fn holder_copy(&mut self, ctx: &mut Ctx, flow: &mut Flow, e: &Expr) -> Option<usize> {
         let lp = self.loan_place(ctx, flow, e)?;
         let behind = self.copied_storage(ctx, flow, &lp.base);
@@ -1187,7 +1187,7 @@ impl Checker<'_> {
             excl: true,
             base: BTreeSet::new(),
             behind: BTreeSet::new(),
-            path: Vec::new(),
+            path: vec![Step::Any],
             via: BTreeSet::new(),
             past: Vec::new(),
             may: BTreeMap::new(),
@@ -1208,7 +1208,7 @@ impl Checker<'_> {
             base: behind,
             may: ctx.given_whole(&through),
             through,
-            ..LoanPlace::default()
+            ..LoanPlace::somewhere()
         };
         (ctx.nodes.loans.get_mut(&l).expect("a loan just taken")).lend_instead(&lp);
         if !reserved {
