@@ -808,7 +808,7 @@ impl<'p> Checker<'p> {
             mut exits,
             facts: a_facts,
             uninit: a_uninit,
-            below: a_below,
+            routes: a_routes,
         } = a;
         let Flow {
             owned: b_owned,
@@ -825,7 +825,7 @@ impl<'p> Checker<'p> {
             exits: b_exits,
             facts: b_facts,
             uninit: b_uninit,
-            below: b_below,
+            routes: b_routes,
         } = b;
         // A map both paths still share holds the same paths: joined with itself, as it is.
         if !Shared::same(&aborted, &b_aborted) {
@@ -861,7 +861,7 @@ impl<'p> Checker<'p> {
                 exits,
                 facts: b_facts,
                 uninit: b_uninit,
-                below: b_below,
+                routes: b_routes,
             };
         }
         if b_dead {
@@ -880,11 +880,20 @@ impl<'p> Checker<'p> {
                 exits,
                 facts: a_facts,
                 uninit: a_uninit,
-                below: a_below,
+                routes: a_routes,
             };
         }
         let uninit = self.join_uninit(ctx, (a_uninit, &a_owned), (b_uninit, &b_owned), span);
         let (owned, maybe) = self.join_owned(ctx, (a_owned, a_maybe), (&b_owned, b_maybe), span);
+        // A loan one path alone took is held as that path says.
+        let taken = |l: &usize| ctx.nodes.loans.contains_key(l);
+        let mut routes = a_routes;
+        routes.retain(|l, r| b_routes.get(l) == Some(r) || taken(l) && b_origins.is_unheld(*l));
+        for (l, r) in b_routes {
+            if taken(&l) && a_origins.is_unheld(l) {
+                routes.entry(l).or_insert(r);
+            }
+        }
         // A borrow may hold what either predecessor stored, first stored where either did.
         let mut origins = a_origins;
         origins.join(&b_origins);
@@ -898,8 +907,6 @@ impl<'p> Checker<'p> {
         }
         let mut elided_gains = a_gains;
         elided_gains.extend(b_gains);
-        let mut below = a_below;
-        below.retain(|l, at| b_below.get(l) == Some(at));
         let mut abort_why = a_why;
         abort_why.union(b_why);
         let mut stale = a_stale;
@@ -920,7 +927,7 @@ impl<'p> Checker<'p> {
             owners,
             facts: factstate::Facts::join(&a_facts, &b_facts),
             uninit,
-            below,
+            routes,
             aborted,
             unwinding,
             exits,
