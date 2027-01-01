@@ -190,6 +190,13 @@ impl Spot {
         };
         self.below.retain(|b| o.below.contains(b));
         self.by.union_with(&o.by);
+        if self.part != o.part {
+            // No range is known that both are of.
+            self.part = None;
+            self.within = None
+        } else if self.within != o.within {
+            self.within = Some(NEW)
+        };
         agrees(&mut self.path, &o.path)
     }
 }
@@ -1532,7 +1539,9 @@ impl Lending {
         let bs = self.parts(b);
         self.parts(a).iter().any(
             |x| bs.iter().any(|y| {
-                x.1 == y.1 && (self.kept.contains(&(x.0, y.0)) || self.kept.contains(&(y.0, x.0)))
+                x.1 == y.1
+                    && x.1 != Some(NEW)
+                    && (self.kept.contains(&(x.0, y.0)) || self.kept.contains(&(y.0, x.0)))
             }),
         )
     }
@@ -1545,8 +1554,8 @@ impl Lending {
         while let Some(of) = d {
             let row = if of == NEW { Some(self.row) } else { self.loan(of).map(|l| l.row) };
             out.push((row ?? return out, up));
-            // A loop's pass may have taken it through itself.
-            if up.is_some_and(|u| of != NEW && u.0 >= of.0) { return out };
+            // A loop's pass may have taken it through itself, and of two ranges it is of neither.
+            if up.is_some_and(|u| u == NEW || of != NEW && u.0 >= of.0) { return out };
             d = up;
             if let Some(u) = d { up = (self.loan(u) ?? return out).at.within }
         };
@@ -2067,13 +2076,18 @@ impl Lending {
         let l = &mut self.loans[i];
         let first = l.at.base.is_empty() && l.at.through.is_empty();
         l.excl = excl;
-        let part = if s.part == Some(NEW) { Some(l.dep) } else { s.part };
+        // Cut from itself, it is cut from no range that is known, and apart from none.
+        let mine = |d: Option<Dep>| if d == Some(NEW) { Some(l.dep) } else { d };
+        let (part, within) = (mine(s.part), mine(s.within));
         if first {
             l.at.part = part;
-            l.at.within = s.within;
+            l.at.within = within;
             l.at.of = s.of
         } else if l.at.part != part {
-            l.at.part = None
+            l.at.part = None;
+            l.at.within = None
+        } else if l.at.within != within {
+            l.at.within = Some(l.dep)
         };
         let more = l.at.base.union_with(&s.base);
         more |= l.at.behind.union_with(&s.behind);
