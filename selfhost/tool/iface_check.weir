@@ -7,6 +7,8 @@ use std::buf::{Buf};
 use std::string::{String};
 use ast;
 use diag::{Diagnostic, Edit, Fix, FixClass, refuses};
+use check::over::{Runs, words};
+use check::report::{Rule};
 use elab::alone::{loaded_at, users};
 use elab::heads::{Stands};
 use elab::hir::{FileId};
@@ -14,7 +16,7 @@ use place::{Place};
 use tool::files::{Failure, Files, exists, is_file, parent, read_text};
 use tool::iface_order::{Order};
 use tool::iface_reach::{Stated, Whose, reached, rows};
-use tool::iface_text::{Change, Entry, Sort, Holds, Hunk, diff, file_text, with_entry};
+use tool::iface_text::{Change, Entry, Sort, Holds, Hunk, diff, file_text, stated, with_entry};
 use tool::names::{Names};
 use tool::package::{MANIFEST, site};
 use tool::toolchain::{Loaded};
@@ -274,6 +276,33 @@ pub fn interfaces(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) with Files, Al
         return
     };
     l.found.append(&mut found)
+}
+
+// Adds to what is found of `l`, whose entries are `es`, each function that does more than what it runs for
+// is read by: the committed entry of one of another package, else what is inferred of it.
+pub fn overridden(l: &mut Loaded, es: &Buf<Entry>, runs: &Buf<Runs>) with Files, Alloc, Panic {
+    if runs.is_empty() { return };
+    let ms = members(l);
+    let package = |file: u32| ms.iter().find(|m| m.file == file).map(|m| m.node);
+    for r in runs {
+        let (f, g): (Option<&Entry>, Option<&Entry>) = (None, None);
+        for e in es {
+            if e.name == r.of { f = Some(e) };
+            if e.name == r.by { g = Some(e) }
+        };
+        let (f, g) = (f ?? continue, g ?? continue);
+        let held: Buf<Entry> = Buf::new();
+        if package(f.at.file) != package(g.at.file) {
+            let iface = iface_of(l.sources.at(f.at.file).name.as_bytes());
+            if let Ok(text) = read_text(&iface) { held = stated(&text) }
+        };
+        let committed = held.iter().find(|e| e.name == r.of);
+        let theirs = if let Some(e) = committed { &e.lines } else { &f.lines };
+        let over = r.beyond(&g.header, &g.lines, theirs, committed.is_some()) ?? continue;
+        let text = words(&r.by, &r.of, &over, committed.is_some());
+        let text = l.names.shown(g.at.file, text.as_bytes());
+        l.found.push(Diagnostic::error(Rule::Override.name(), g.at, &text))
+    }
 }
 
 fn judged(

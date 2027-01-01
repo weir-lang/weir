@@ -154,6 +154,10 @@ def play(argv, session, cwd):
                 late.append(key)
         elif "publish" in step:
             uri, version = step["publish"]
+            if step.get("is") == "nothing":
+                # No diagnostics are to come: a wait for them lasts `LIMIT`. What comes is read by the end.
+                texts.pop(uri, None)
+                continue
             seen = lambda: uri in server.shown and version in (None, server.shown[uri].get("version"))
             if not server.until(seen):
                 late.append(uri)

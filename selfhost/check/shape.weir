@@ -514,7 +514,7 @@ fn ends(
     let hit: Buf<(Dep, Dep)> = Buf::new();
     for d in of {
         let s = r.dep(What::Shape(d.0));
-        if r.u.web.is_held(&r.u.now, s) { hit.push((d, s)) }
+        if r.u.web.is_held(&r.u.now, s) && !is_frozen(cx, r, d) { hit.push((d, s)) }
     };
     if hit.is_empty() { return };
     let keep: BitSet<Dep> = BitSet::new();
@@ -555,6 +555,14 @@ fn ends(
         };
         r.u.web.ends(&mut r.u.now, s, e, &keep)
     }
+}
+
+// Whether `d` is what the unit received a shared borrow of, which freezes its shapes: no write of the unit
+// changes one.
+fn is_frozen(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
+    let Behind(k) = r.u.web.what(d) else { return false };
+    let Ty::Borrow(Mutability::Shared, u) = cx.ty(r.u.stands[k].by) else { return false };
+    into::freezes(cx, u)
 }
 
 // Whether all that `h` borrows of the storage `d` lies apart from the places `at`, some of them there.
@@ -854,7 +862,19 @@ pub fn stays(cx: &mut Cx, r: &mut Run) with Checking {
         let d = r.dep(What::Behind(u32::try_from(k) ?? 0));
         let l = cx.local_of(s.of);
         if l.depth != 0 { continue };
-        if let Some(m) = left(r, d) {
+        let m = if cx.here.is is Unit_::Fn(_) && unowned::is_by_params(cx, s.by) {
+            // What its own values lead to, only code that knows the type stores there, which the callers
+            // are told of by the parameter that brought them (R-Store clause 18).
+            marked(r, &r.u.of(d)).iter().map(|h| r.u.web.what(h.of)).find(
+                |m| !is_brought(cx, r, *m, s.of),
+            )
+        } else {
+            // The loans that it held already freeze what it borrows shared.
+            marked(r, &r.u.of(d)).iter().map(|h| r.u.web.what(h.of)).find(
+                |m| !is_held_frozen(cx, r, *m, s.of),
+            )
+        };
+        if let Some(m) = m {
             let x = show::local(cx, s.of);
             let what = String::from_fmt(f"what {unit(cx)} stores through parameter `{x}`");
             return tells_of(cx, r, m, l.line, &what, s.by)
@@ -885,6 +905,22 @@ pub fn stays(cx: &mut Cx, r: &mut Run) with Checking {
         let what = String::from_fmt(f"what {who} stores behind field `{show::text(cx, f.name)}`");
         return tells_of(cx, r, m, line, &what, f.ty)
     }
+}
+
+// Whether `m` marks a shape in what lies behind a shared borrow that parameter `l` held when it came.
+fn is_held_frozen(cx: &mut Cx, r: &Run, m: What, l: LocalId) -> Bool with Alloc, Panic {
+    let Shape(d) = m else { return false };
+    let Behind(k) = r.u.web.what(Dep(d)) else { return false };
+    let s = r.u.stands[k];
+    s.of == l && !s.first && is_frozen(cx, r, Dep(d))
+}
+
+// Whether `m` marks a shape in what the values of a type parameter that parameter `l` brought lead to.
+fn is_brought(cx: &mut Cx, r: &Run, m: What, l: LocalId) -> Bool with Alloc, Panic {
+    let Shape(d) = m else { return false };
+    let Behind(k) = r.u.web.what(Dep(d)) else { return false };
+    let s = r.u.stands[k];
+    s.of == l && unowned::is_by_params(cx, s.by)
 }
 
 // The mark of a borrow into a shape that what a field of type `t` leads to holds.

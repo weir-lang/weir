@@ -77,6 +77,7 @@ named_enum! {
         Comptime => "R-Comptime",
         Const => "W-Const",
         Canon => "R-Canon",
+        Override => "R-Override",
         Reflect => "R-Reflect",
         FieldLoop => "W-FieldLoop",
         Align => "W-Align",

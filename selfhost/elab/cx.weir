@@ -209,8 +209,12 @@ fn left_open(d: Depth) {
 }
 
 // How deep a body may nest: the levels the parser lets a program write, and those that the tests of
-// its `match`es add, each counted once for about every 4 KiB of an 8 MiB stack that it takes.
-const LEVELS: usize = 2200;
+// its `match`es add, each counted once for about every 4 KiB of the stack that it takes (`many::STACK`).
+const LEVELS: usize = 15_000;
+
+// How deep the expressions read may nest, those that a form is made of among them: what the parser
+// lets a program write, where a chain of calls is a level a call only here.
+const EXPRS: usize = 1000;
 
 pub struct Here {
     // The item, for a refusal.
@@ -222,6 +226,8 @@ pub struct Here {
     pub below: usize,
     // How many levels of its body are being lowered, by `Cx::deeper`.
     nested: usize,
+    // How many of them are expressions.
+    exprs: usize,
     // Where it is printed, and the closures it holds after it.
     pub order: Order,
     pub self_ty: Option<TyId>,
@@ -296,6 +302,7 @@ impl Here {
             told: 0,
             below: 0,
             nested: 0,
+            exprs: 0,
             order: PRELUDE,
             self_ty: None,
             method: false,
@@ -394,6 +401,8 @@ pub struct Cx {
     // Whether a `use` is at fault, after which nothing is judged by Core W's rules: what the file
     // meant by the names it binds is not known.
     pub astray: Bool,
+    // The files whose text does not parse, by number: no other fault is of one.
+    pub garbled: Buf<u32>,
     // What each item of the files whose bodies are lowered names, of a program that breaks no rule
     // (elab::unused).
     pub named: HashMap<Item, Buf<Item>>,
@@ -454,6 +463,7 @@ impl Cx {
             run: HashSet::new(),
             made: None,
             astray: false,
+            garbled: Buf::new(),
             named: HashMap::new(),
             begun: None,
         }
@@ -494,6 +504,7 @@ impl Cx {
             run: HashSet::new(),
             made: None,
             astray: false,
+            garbled: Buf::new(),
             named: HashMap::new(),
             begun: self.begun.clone(),
         }
@@ -635,6 +646,23 @@ impl Cx {
         self.here.nested -= by
     }
 
+    // Starts an expression in the one being lowered, which `end_expr` ends; not one too deep, which is
+    // a fault.
+    pub fn start_expr(&mut self, e: ExprId) -> Bool with Refusing {
+        if self.here.exprs == EXPRS {
+            self.fault(Rule::Parse, self.hir.place(e), "nesting too deep: more than 1000 levels");
+            return false
+        };
+        self.here.exprs += 1;
+        self.deeper(1);
+        true
+    }
+
+    pub fn end_expr(&mut self) with Panic {
+        self.shallower(1);
+        self.here.exprs -= 1
+    }
+
     // Records a fault: of the item being read, also where another's reading met it (`once`).
     pub fn report(&mut self, d: Diagnostic) with Alloc {
         self.faults.push(d)
@@ -651,10 +679,17 @@ impl Cx {
         self.told_below("W-Arity", f"{what} takes {takes} argument{s}, {given} given")
     }
 
-    // Leaves of the faults said twice at one place one, in the order of the text.
+    // Where `d` is told among the others: in the order of the text, and of a file that does not parse as
+    // its reader came on it, the cause before what follows from it.
+    pub fn rank(&self, d: &Diagnostic) -> (u32, u32, u32) {
+        if self.garbled.contains(&d.at.file) { return (d.at.file, 0, 0) };
+        (d.at.file, d.at.lo, d.at.hi)
+    }
+
+    // Leaves of the faults said twice at one place one, in order.
     pub fn once(&mut self) with Alloc, Panic {
         let all = take(&mut self.faults);
-        all.sort_by_key(|d| (d.at.file, d.at.lo, d.at.hi));
+        all.sort_by_key(|d| self.rank(d));
         for d in all.into_iter() {
             let told = self.faults.iter().rev().take_while(|e| e.at == d.at).any(|e| {
                 e.code == d.code && e.text.as_bytes() == d.text.as_bytes()

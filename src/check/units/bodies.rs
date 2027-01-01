@@ -645,7 +645,9 @@ impl<'p> Checker<'p> {
             }
         }
         if f.caps.is_empty() {
-            return self.check_fn_body(f, &[]);
+            let s = self.check_fn_body(f, &[]);
+            self.check_override_interface(f, &s);
+            return s;
         }
         let from = |c: &mut Self, start: &[CapBound]| {
             c.infer(
@@ -681,6 +683,7 @@ impl<'p> Checker<'p> {
             }
             self.pub_bounds(f, &start, &b);
         }
+        self.check_override_interface(f, &s);
         InstSummary { why: b.why, ..s }
     }
 
@@ -824,6 +827,8 @@ impl<'p> Checker<'p> {
         Some(CapBound::exact(CapSig {
             row,
             attrs: link.attrs.clone(),
+            // The `_` of its op signatures is the root's, which is `heap` (R-Home clause 2).
+            region: (self.idx.carries_region(effect)).then(|| prelude::HEAP.to_string()),
             ..base
         }))
     }

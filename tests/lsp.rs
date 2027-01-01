@@ -6883,11 +6883,11 @@ fn completion_tells_a_type_parameter_from_an_unknown_and_a_shared_view_from_a_mu
         &["len"],
         &shared_view,
     );
-    assert_eq!(
-        labels(
-            "trait Mk { fn empty() -> Self; fn width(&self) -> usize; }\nimpl Mk for &[u8] {\n    fn empty() -> Self { b\"\" }\n    fn width(&self) -> usize { Self::$0 }\n}\n"
-        ),
-        ["empty"]
+    // `Eq`'s function of slices takes no receiver either, and `&[u8]` is `Eq`.
+    check(
+        "trait Mk { fn empty() -> Self; fn width(&self) -> usize; }\nimpl Mk for &[u8] {\n    fn empty() -> Self { b\"\" }\n    fn width(&self) -> usize { Self::$0 }\n}\n",
+        &["empty", "eq_slice"],
+        &["width", "eq", "len"],
     );
 }
 

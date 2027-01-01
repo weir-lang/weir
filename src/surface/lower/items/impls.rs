@@ -189,7 +189,7 @@ pub(super) fn lower_impls<'a>(
                 }
                 let item_id = i.ids[0];
                 if imp.name.is_none() && imp.alias.is_none() {
-                    let ids = &i.ids[1..i.ids.len() - 1];
+                    let ids = &i.ids[1..i.ids.len() - 1 - imp.overrides.len()];
                     let head = head_opt.as_deref();
                     let at = (&tr_core, &*tr_sig, &target_ty, span);
                     inherent_tasks.extend(static_methods(env, at, imp, head, ids));
@@ -377,6 +377,47 @@ pub(super) fn lower_impls<'a>(
                     }
                 };
                 let tparams = canon_tparams(env, &tparams, &canon_caps);
+                let ids = &i.ids[i.ids.len() - 1 - imp.overrides.len()..];
+                let mut overrides = Vec::new();
+                for (m, &item_id) in imp.overrides.iter().zip(ids) {
+                    let provided = format!("{tr_core}__{}", m.name.name);
+                    let by = format!("{handler_name}__{}", m.name.name);
+                    if env.decls.fn_sig(&provided).is_none() {
+                        // Nothing the program writes names it (`materialise`).
+                        env.decls.leave_out([by]);
+                        continue;
+                    }
+                    if !env.scope.claim_item_name(&by) {
+                        let msg = format!("method `{}` is declared more than once", m.name.name);
+                        env.err(SRule::Name, m.name.span, msg);
+                    }
+                    env.nav.record_decl(Target::Item(by.clone()), m.name.span);
+                    // `Option::m`, as an inherent method's; of a type with no name, `m`.
+                    let shown = match &target_ty {
+                        Ty::Named(n, ..) => {
+                            let head = Ty::Named(n.clone(), None, Vec::new());
+                            format!("{}::{}", crate::syntax::SurfaceTy(&head), m.name.name)
+                        }
+                        _ => m.name.name.to_string(),
+                    };
+                    env.records.local(by.clone(), shown);
+                    let served = (&tparams[..], &effect_args[..]);
+                    let (sig, self_ty) = override_sig(env, &provided, m, imp, served, &by);
+                    env.decls.declare_fn(by.clone(), Arc::new(sig));
+                    inherent_tasks.push(InherentMethodTask {
+                        item_id,
+                        file: fid,
+                        core_name: by.clone(),
+                        self_ty,
+                        method: m,
+                        provided: true,
+                    });
+                    overrides.push(Override {
+                        provided,
+                        by,
+                        span: m.name.span,
+                    });
+                }
                 canons.push((
                     *i.ids.last().expect("collect allocates the canon's id"),
                     CanonDecl {
@@ -387,6 +428,7 @@ pub(super) fn lower_impls<'a>(
                         handler: handler_name.clone(),
                         handler_span,
                         targs,
+                        overrides,
                         span,
                     },
                 ));
@@ -483,6 +525,7 @@ pub(super) fn copy_clones(env: &mut Env, d: &Decls<'_>) -> Vec<(Span, CanonDecl)
             handler: COPY_CLONE.to_string(),
             handler_span: name.span,
             targs: vec![(ty, name.span)],
+            overrides: Vec::new(),
             span: name.span,
         };
         out.push((item, canon));
@@ -622,6 +665,30 @@ fn leave_out_members(env: &mut Env, i: &ImplDecl) {
                 .map(|(_, c)| format!("{head}__{}", c.name.name)),
         );
     }
+}
+
+/// Each `_` of `t` made a region parameter of its own (`__s0`, `__s1`, …), with those
+/// parameters, declared at `span`.
+pub(super) fn own_regions(t: &Ty, span: Span) -> (Ty, Vec<TypeParam>) {
+    let n = std::cell::Cell::new(0usize);
+    let next = |r: &str| match r == AMBIENT {
+        true => format!("__s{}", n.replace(n.get() + 1)),
+        false => r.to_string(),
+    };
+    let renamed = t.map_regions(&next);
+    let params = (0..n.get())
+        .map(|i| TypeParam {
+            name: format!("__s{i}"),
+            bound: TypeBoundDecl {
+                sort: ParamSort::Region,
+                span: Some(span),
+                ..TypeBoundDecl::default()
+            },
+            default: None,
+            span,
+        })
+        .collect();
+    (renamed, params)
 }
 
 /// The head `ty_head` gives the target of `imp`, an impl the declaration passes do not take: a
@@ -781,6 +848,7 @@ fn inherent_method<'a>(
         core_name: core_fn,
         self_ty: target_ty.clone(),
         method: m,
+        provided: false,
     }
 }
 

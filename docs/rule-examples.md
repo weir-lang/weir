@@ -868,6 +868,42 @@ help: add `Panic` to the row of `bump`
   |                      +++++++++++
 ```
 
+## R-Override
+
+From tests/surface/reject/R-provided-override-result.weir.
+
+```weir
+trait Gauge {
+    fn level(&self) -> Int;
+    fn doubled(&self) -> Int {
+        self.level() *% 2
+    }
+}
+
+struct Tank {}
+
+impl Gauge for Tank {
+    fn level(&self) -> Int {
+        1
+    }
+    fn doubled(&self) -> Bool {
+        true
+    }
+}
+
+fn main() -> Int {
+    Tank {}.level()
+}
+```
+
+```text
+error[R-Override]: `Tank::doubled` runs for `Gauge::doubled`, whose result here is `Int`, not `Bool`
+  --> example.weir:14:26
+   |
+14 |     fn doubled(&self) -> Bool {
+   |                          ^^^^
+```
+
 ## R-Owner
 
 From tests/surface/reject/R-alloc-other-region-active.weir.

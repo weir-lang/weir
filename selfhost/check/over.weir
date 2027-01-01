@@ -1,0 +1,178 @@
+// What the interface of a function that runs for another says past what is read of the other
+// (docs/core.md R-Override clause 5), by the lines of the two.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::string::{String, append_fmt};
+use check::entry::{HOLDS_BORROW};
+use tool::iface_order::{Order, Signature, order};
+
+// `by` runs for `of` where a `canon` serves.
+pub struct Runs {
+    pub by: Buf<u8>,
+    pub of: Buf<u8>,
+    // Each type parameter of `of` that an argument of the trait is, and those of `by` that it names.
+    pub args: Buf<(Buf<u8>, Buf<Buf<u8>>)>,
+}
+
+impl Clone for Runs = DeriveClone;
+
+impl Runs {
+    // What the lines `mine` of `by`, whose header is `header`, say past `theirs` of `of`, if they do.
+    // What no capability says of a function that is not `is_told`, held to an entry, is of both.
+    pub fn beyond(
+        &self,
+        header: &[u8],
+        mine: &[u8],
+        theirs: &[u8],
+        is_told: Bool,
+    ) -> Option<Buf<String>> with Alloc, Panic {
+        beyond(&self.args, header, mine, theirs, is_told)
+    }
+}
+
+// What is said where `by`, which runs for `of`, does `over` more.
+pub fn words(by: &[u8], of: &[u8], over: &Buf<String>, is_told: Bool) -> String with Alloc, Panic {
+    let text = String::from_fmt(
+        f"`{by}` does more than `{of}`, which it runs for, tells its callers: ",
+    );
+    for l in over, i in 0.. {
+        text.push_str(if i == 0 { "`" } else { ", `" });
+        text.push_utf8_lossy(l.as_bytes());
+        text.push_str("`")
+    };
+    if is_told { text.push_str("; they read its committed entry, which its author may widen") };
+    text
+}
+
+fn beyond(
+    args: &[(Buf<u8>, Buf<Buf<u8>>)],
+    header: &[u8],
+    mine: &[u8],
+    theirs: &[u8],
+    is_told: Bool,
+) -> Option<Buf<String>> with Alloc, Panic {
+    let told_: Buf<u8> = Buf::new();
+    let bounds: Buf<&[u8]> = Buf::new();
+    for l in theirs.lines() {
+        if let Some(b) = l.strip_prefix(b"bound ") { bounds.push(b) };
+        spread(args, l, is_told, &mut told_)
+    };
+    let does: Buf<u8> = Buf::new();
+    for l in mine.lines() {
+        if let Some(b) = l.strip_prefix(b"bound ") {
+            let (cap, asks) = asked(b);
+            let has = b"";
+            for t in &bounds {
+                let (of, its) = asked(*t);
+                if of == cap { has = its }
+            };
+            for w in asks.split_str(b" ") {
+                if !w.is_empty() && w != b"any" && !has.split_str(b" ").any(|x| x == w) {
+                    return Some(one(String::from_fmt(f"needs more of `{cap}`")))
+                }
+            }
+        };
+        spread(&[], l, is_told, &mut does)
+    };
+    let (told_, does): (Buf<&[u8]>, Buf<&[u8]>) = (told_.lines().collect(), does.lines().collect());
+    // Of an answer whose own type shows that it holds no borrow, there is no line.
+    if !does.iter().any(|l| l.starts_with(HOLDS_BORROW)) {
+        told_.retain(|l| !l.starts_with(HOLDS_BORROW))
+    };
+    // A line that is not read is told where the `.iface` it is of is judged.
+    let Ok(Order::Wider) = order(&Signature::of(header), &does, &told_) else { return None };
+    let (over, ambient): (Buf<String>, Buf<String>) = (Buf::new(), Buf::new());
+    for l in &does {
+        if l.starts_with(b"bound ") || told_.contains(l) { continue };
+        let to = if is_ambient(*l) { &mut ambient } else { &mut over };
+        to.push(String::from_utf8_lossy(*l))
+    };
+    over.append(&mut ambient);
+    Some(over)
+}
+
+fn one(s: String) -> Buf<String> with Alloc {
+    let out: Buf<String> = Buf::new();
+    out.push(s);
+    out
+}
+
+// Whether line `l` is of what no capability says.
+fn is_ambient(l: &[u8]) -> Bool {
+    l == b"may diverge"
+        || l == b"runs foreign code"
+        || l.starts_with(b"performs with no capability: ")
+}
+
+// The capability of a `bound` line and what follows its type there.
+fn asked(b: &[u8]) -> (&[u8], &[u8]) with Panic {
+    let (cap, rest) = b.split_once_str(b": ") ?? return (b, b"");
+    let deep = 0usize;
+    for &c in rest, i in 0.. {
+        match c {
+            b'<' | b'[' | b'(' => deep += 1,
+            b'>' | b']' | b')' => deep = deep.saturating_sub(1),
+            b' ' if deep == 0 => return (cap, rest.strip_prefix(&rest[..i + 1]) ?? b""),
+            _ => (),
+        }
+    };
+    (cap, b"")
+}
+
+// Those beside type parameter `t` in `args`.
+fn given(args: &[(Buf<u8>, Buf<Buf<u8>>)], t: &[u8]) -> Option<&{args} Buf<Buf<u8>>> {
+    for (p, ns) in args { if &p[..] == t { return Some(ns) } };
+    None
+}
+
+// Adds line `l` to `out` where it is compared, each type parameter of `args` it names for those beside it.
+fn spread(args: &[(Buf<u8>, Buf<Buf<u8>>)], l: &[u8], is_told: Bool, out: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+{
+    if l.starts_with(b"residual ") { return };
+    if is_ambient(l) && !is_told { return };
+    // Its type is the signature's, and so is what it asks (`beyond`).
+    if let Some(b) = l.strip_prefix(b"bound ") {
+        let (cap, asks) = asked(b);
+        let halts = if asks.split_once_str(b"{ panic: terminal }").is_some() {
+            " { panic: terminal }"
+        } else {
+            ""
+        };
+        return append_fmt(out, f"bound {cap}: E any{halts}\n")
+    };
+    // Everything that a caller was told is written ends every loan there, those into its shape too.
+    if !args.is_empty() && l.starts_with(b"writes through ") && l.ends_with(b": everything") {
+        return append_fmt(out, f"{l} and its shape\n")
+    };
+    if let Some(r) = l.strip_prefix(b"stores ") && !l.starts_with(b"stores in ") {
+        let (t, rs) = r.split_once_str(b" in regions ") ?? return;
+        let Some(ns) = given(args, t) else { return append_fmt(out, f"{l}\n") };
+        for n in ns { append_fmt(out, f"stores {n} in regions {rs}\n") };
+        return
+    };
+    for head in [b"destroys values of ", b"reads regions ", b"writes regions "] {
+        let r = l.strip_prefix(head) ?? continue;
+        let all: Buf<(Str, &[u8])> = Buf::new();
+        for t in r.split_str(b", ") {
+            // A value of a type parameter is where it says so: `type T`.
+            let (whose, n) = if let Some(n) = t.strip_prefix(b"type ") {
+                ("type ", n)
+            } else {
+                ("", t)
+            };
+            if let Some(ns) = given(args, n) {
+                for n in ns { all.push((whose, &n[..])) }
+            } else {
+                all.push((whose, n))
+            }
+        };
+        for &(whose, n) in &all, i in 0.. {
+            append_fmt(out, f"{if i == 0 { head } else { b", " }}{whose}{n}")
+        };
+        if !all.is_empty() { out.push(b'\n') };
+        return
+    };
+    append_fmt(out, f"{l}\n")
+}

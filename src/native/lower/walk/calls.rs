@@ -164,7 +164,6 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             .fn_decl(callee)
             .ok_or_else(|| Outside::at(format!("unknown function `{callee}`"), span))?;
         let inst_targs: Vec<Ty> = targs.iter().map(|(t, _)| self.subst_ty(t)).collect();
-        let fn_tsub = subst_for(&fdecl.tparams, &inst_targs);
         let mut given = Given::default();
         for (i, c) in caps.iter().enumerate() {
             let cap = self.site_cap(c, span)?;
@@ -173,6 +172,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             }
             given.caps.push(cap);
         }
+        let canon =
+            |i: usize, h: &str| matches!(&given.caps[i].0, CapId::User(u) if u.handler == h);
+        let (fdecl, inst_targs) =
+            (self.cx.idx.overridden_by(fdecl, &inst_targs, canon)).unwrap_or((fdecl, inst_targs));
+        let fn_tsub = subst_for(&fdecl.tparams, &inst_targs);
         self.hold_operands();
         for (i, (a, p)) in args.iter().zip(&fdecl.params).enumerate() {
             let exp_pt = p.ty.subst_ty(&fn_tsub);

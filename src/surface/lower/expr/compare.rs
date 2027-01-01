@@ -13,9 +13,6 @@ use crate::syntax::{
 
 /// The Core W names of `std::cmp`'s traits and of its `Order`.
 const EQ: &str = "Eq__std__cmp";
-/// `std::cmp`'s functions over two slices of any element type (`std_compare`).
-const EQ_SLICES: &str = "eq_slices__std__cmp";
-const CMP_SLICES: &str = "cmp_slices__std__cmp";
 pub(super) const ORD: &str = "Ord__std__cmp";
 const ORDER: &str = "Order__std__cmp";
 
@@ -310,9 +307,10 @@ impl BodyLowerer<'_> {
     /// `l op r` through `std::cmp` at `Self = self_ty`, the operands `depth` borrows above it:
     /// `Eq::eq(&l, &r)`, a place borrowed where it is and any other operand bound to a
     /// temporary of `stmts` first, in order; `<` and the rest test `Ord::cmp` against `Order`'s
-    /// variants. A `&[T]` that has no impl of its own, as `&[u8]` has, is compared element by
-    /// element, by `T`'s (`eq_slices`, `cmp_slices`). `None` once `S-Type` is reported: `Self`,
-    /// or `T`, has no impl.
+    /// variants. Two `&[T]` have `std::cmp`'s impl where `T` names no type parameter; else, and
+    /// where a capability in scope serves `T`, they are compared by that of `T`, as slices of it
+    /// (`Eq::eq_slice`, `Ord::cmp_slice`), so generic code needs no more than `T`'s bound. `None`
+    /// once `S-Type` is reported: `Self`, or `T`, has no impl.
     #[allow(clippy::too_many_arguments)]
     fn std_compare(
         &mut self,
@@ -325,38 +323,33 @@ impl BodyLowerer<'_> {
     ) -> Option<Expr> {
         let eq = matches!(op, ast::BinOp::Eq | ast::BinOp::Ne);
         let tr = if eq { EQ } else { ORD };
-        let mut elements = false;
-        if !self.trait_resolves(tr, &self_ty, span) {
-            let elem = match &self_ty {
-                ITy::Borrow(_, s, _) => match self.infer.shallow_resolve(s) {
-                    ITy::Slice(t) => Some((**t).clone()),
-                    _ => None,
-                },
+        let elem = match &self_ty {
+            ITy::Borrow(_, s, _) => match self.infer.shallow_resolve(s) {
+                ITy::Slice(t) => Some((**t).clone()),
                 _ => None,
+            },
+            _ => None,
+        };
+        let by = elem.as_ref().unwrap_or(&self_ty).clone();
+        if !self.trait_resolves(tr, &by, span) {
+            let float = matches!(
+                (elem.as_ref()).map(|t| self.infer.shallow_resolve(t)),
+                Some(ITy::Float(_))
+            );
+            let msg = match float {
+                true => format!(
+                    "`{0}` on two slices compares their elements by the impl of `{1}` for the element type, which a float has none of, though `{0}` takes two of them: compare the lengths, then the elements in a loop, `for x in a, y in b {{ … }}`",
+                    op_text(op),
+                    if eq { "Eq" } else { "Ord" }
+                ),
+                false => self.missing_impl(op, &by, tr),
             };
-            elements = (elem.as_ref()).is_some_and(|t| self.trait_resolves(tr, t, span));
-            if !elements {
-                // What `op` compares alone, though no impl serves it as an element.
-                let alone = match elem.as_ref().map(|t| self.infer.shallow_resolve(t)) {
-                    Some(ITy::Float(_)) => Some("a float"),
-                    Some(ITy::Borrow(_, s, _)) => match self.infer.shallow_resolve(s) {
-                        ITy::Slice(_) => Some("a slice"),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let msg = match alone {
-                    Some(what) => format!(
-                        "`{0}` on two slices compares their elements by the impl of `{1}` for the element type, which {what} has none of, though `{0}` takes two of them: compare the lengths, then the elements in a loop, `for x in a, y in b {{ … }}`",
-                        op_text(op),
-                        if eq { "Eq" } else { "Ord" }
-                    ),
-                    None => self.missing_impl(op, elem.as_ref().unwrap_or(&self_ty), tr),
-                };
-                self.err(SRule::Type, span, msg);
-                return None;
-            }
+            self.err(SRule::Type, span, msg);
+            return None;
         }
+        let by_elements = elem.is_some_and(|t| {
+            self.infer.resolve(&t).names_param(&|_| true) || self.trait_in_scope(tr, &t, span)
+        });
         // A later operand bound before the comparison binds an earlier one too, in order.
         let r_bind = self.needs_temp(&r, depth);
         let l_bind = self.needs_temp(&l, depth) || (r_bind && !self.is_local_place(&l));
@@ -367,13 +360,22 @@ impl BodyLowerer<'_> {
         } else {
             ITy::Named(ORDER.to_string(), None, Vec::new())
         };
-        let call = if elements {
+        let method = |name: &str| ast::Ident {
+            name: name.to_string(),
+            span,
+        };
+        let call = if by_elements {
             let args = [l, r].map(|e| {
                 let view = self.deref_n(e, 1, stmts);
                 self.lowered_ast(view)
             });
-            let f = if eq { EQ_SLICES } else { CMP_SLICES };
-            self.lower_std_call(f, &args, span, Some(&ret)).0
+            let m = method(if eq { "eq_slice" } else { "cmp_slice" });
+            let p = (self.env.decls.provided(&m.name).into_iter().flatten())
+                .find(|p| p.trait_ == tr)
+                .expect("`std::cmp` provides it")
+                .clone();
+            self.lower_provided_call(&p, &by, None, &m, None, &args, span, Some(&ret))
+                .0
         } else {
             let ref_ty = ITy::Borrow(Mutability::Shared, Box::new(self_ty.clone()), None);
             let recv = LoweredRecv {
@@ -385,10 +387,7 @@ impl BodyLowerer<'_> {
                 kind: ast::ExprKind::Unit,
                 span,
             };
-            let method = ast::Ident {
-                name: (if eq { "eq" } else { "cmp" }).to_string(),
-                span,
-            };
+            let method = method(if eq { "eq" } else { "cmp" });
             let arg = self.lowered_ast(r);
             self.lower_trait_call(
                 &[tr.to_string()],
