@@ -50,7 +50,8 @@ const MORE: [&str; 1] = ["tests/corpus/accept/A-shield-around-resume-clause.w"];
 /// The tracked programs `weir run` takes another way than the two compilers past the default coins:
 /// it numbers its scheduler's choices among a program's, and answers a linked handler as its model
 /// may (W-Root clause 6).
-const OTHER_WAY: [&str; 9] = [
+const OTHER_WAY: [&str; 10] = [
+    "examples/deadlines.weir",
     "examples/ffi/sqlite/sqlite.weir",
     "tests/corpus/accept/A-exec-held-hop-moves-continuation.w",
     "tests/corpus/accept/A-exec-held-inline-stays.w",
