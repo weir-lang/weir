@@ -13,7 +13,7 @@ use std::id::{BitSet};
 use check::kind::{parts};
 use ast::{Closure, Expr, Mutability, Recv};
 use builtin::{Count, Op, Sys};
-use check::cx::{Bound, CapId, Cx, LocalId, Source};
+use check::cx::{Bound, CapId, Cx, Led, LocalId, Source};
 use check::decl::{ALL, CapParam, EffectAt, Fn, FnId, Held, Item, Lends, Param};
 use check::deferred;
 use check::footprint::{Write};
@@ -29,7 +29,7 @@ use check::fact::{Value};
 use check::ranges;
 use check::ranges::{Ranged};
 use check::stray::{Literal};
-use check::row::{Follow, Unit_, callback};
+use check::row::{Aborts, Follow, Unit_, callback};
 use check::droprow::{takers, wants};
 use check::tied::{answers_lent};
 use check::types::{EffectId, ERROR, Inst, Region, Ty, TyId};
@@ -1951,6 +1951,20 @@ pub fn is_broken(cx: &Cx) -> Bool {
     !cx.here.trace.broken.is_empty()
 }
 
+// Where the aborts may go that acts `from..to` of the unit take: each pass over it asks, and nothing that
+// says so changes while the units are judged (`Cx::aborted`).
+fn aborts_in(cx: &mut Cx, all: &Follow, from: usize, to: usize) -> Led with Alloc, Panic {
+    let key = (cx.here.row, from, to);
+    if let Some(a) = cx.aborted.get(&key) {
+        return Led { leave: a.leave, to: Buf::from_slice(&a.to) }
+    };
+    let a = all.aborts_of(cx, cx.here.row, from, to);
+    let leave = a.may_leave();
+    let Aborts { to, .. } = a;
+    cx.aborted.insert(key, Led { leave, to: Buf::from_slice(&to) });
+    Led { leave, to }
+}
+
 // Ends the unit's graph: leads the paths of its aborts, `all` saying which acts take one, to the guards
 // they run.
 pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
@@ -1961,8 +1975,8 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
     let cut: Buf<usize> = Buf::new();
     cut.resize(cx.here.trace.nodes.len() + 1, 0);
     for m in &ms {
-        let a = all.aborts_of(cx, cx.here.row, m.from, m.to);
-        let runs = a.may_leave() || a.to.iter().any(|c| usize::from(c.0) < m.around);
+        let a = aborts_in(cx, all, m.from, m.to);
+        let runs = a.leave || a.to.iter().any(|c| usize::from(c.0) < m.around);
         let start = cx.here.trace.guarded[m.guard].0;
         if a.to.iter().any(|c| usize::from(c.0) < m.around) {
             cx.here.trace.lands.insert(m.guard);
@@ -1980,8 +1994,8 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
     };
     for i in 0..cx.here.trace.breaches.len() {
         let b = cx.here.trace.breaches[i];
-        let a = all.aborts_of(cx, cx.here.row, b.from, b.to.min(all.next_act()));
-        let runs = a.may_leave() || a.to.iter().any(|c| usize::from(c.0) < b.around);
+        let a = aborts_in(cx, all, b.from, b.to.min(all.next_act()));
+        let runs = a.leave || a.to.iter().any(|c| usize::from(c.0) < b.around);
         if !runs { cut[usize::from(b.node.0)] = cx.here.trace.edges.len() }
     };
     let at = 0usize;
@@ -2010,10 +2024,10 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
         let u = cx.here.trace.unwinds[i];
         // Code gone over twice took back what it did the first time.
         let to = u.to.min(all.next_act());
-        let a = all.aborts_of(cx, cx.here.row, u.from, to);
+        let a = aborts_in(cx, all, u.from, to);
         if u.cap.0 == OUT.0 {
             let called = (u.from..to).iter().any(|a| all.act(a).did is Did::Callback(_));
-            cx.here.trace.unwinds[i].takes = called || a.may_leave();
+            cx.here.trace.unwinds[i].takes = called || a.leave;
             continue
         };
         if !a.to.contains(&u.cap) { continue };
