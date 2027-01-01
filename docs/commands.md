@@ -841,9 +841,13 @@ Serves the language server over stdio for `.w` and `.weir` files. It has no opti
 It answers diagnostics, hover (a local or an expression as `name: Type` or its type, spelled as the file writes types;
 a function, method or op by its signature and doc comment;
 other items by their interface, effects by their declaration;
+an attribute by what it does, a module in a `use` by the doc comment that opens its file;
 items named as written), completion in `.weir` files (after `e.` the fields and methods of `e`'s type as the check typed it, else as the declarations `e`'s initializer calls give it, nothing when neither does;
 those methods are its own, the ones the traits it implements give it, derived and provided ones included, and for a slice, a byte view or an iterator the std functions that are its methods (surface.md §10 "A view's methods"); a string or byte-string literal starts `e` as a local bound to it would;
+after `c.` the operations of the effect that capability `c` is of;
 after `p::` the modules under `p` and module `p`'s `pub` items, or a type's variants and associated functions, and after `T::` the associated functions and consts its traits give `T`; in a `use` before its first `::` the package's root modules, its dependencies' names and `std`;
+where one place takes few names, those: in the braces of a literal or a pattern the fields it does not name yet, after `#[` the attributes the item takes, after `within` the limits, after the `:` of a `struct`, an `enum` or a `handler` what may stand there, after the `=` of `impl Tr for T =` the derives of `Tr`, each with its `use`, after a handler's last `..` the capabilities of its row;
+where a pattern starts, in a `match` or after `is`, the variants of what is matched, first;
 elsewhere the names in scope, the built-in functions and the keywords, and once a name is begun the `pub` items of modules the file does not import, each with its `use` as an additional edit), definition, references, document highlight, rename, document symbols, formatting, code actions and work-done progress.
 In a package, completion reads every module under its root and under each `dep`'s root, whether or not a file imports it, an open file as the editor has it; a module file created or removed outside the editor is seen once the manifest, or a module file not yet seen, is next opened, saved or closed in the editor, and one changed outside it once it is.
 A begun name offers at most 100 items that need a `use`, the list then marked incomplete so the editor asks again as the name grows.
@@ -858,7 +862,7 @@ Inlay hints (`textDocument/inlayHint`, `.weir` files) show what elaboration know
 and `with A, B` where a closure passed for an `Fn` bound would write its row: such a row is never written, and elaboration infers it from what the body performs (surface.md §10, "A closure literal's row"); an empty row shows nothing, and a function's row, always written, gets no hint.
 While the buffer does not elaborate, the hints are those of its last text that did, each where the edit since leaves its whole `let` or closure unchanged.
 A request for one range supersedes only an earlier one for the same range, so a client's requests for each range it shows are all answered; a client that sets `workspace.inlayHint.refreshSupport` is sent `workspace/inlayHint/refresh` when a module's edit re-checks a document that loads it.
-Signature help (`textDocument/signatureHelp`, triggered by `(` and `,`, `.weir` files) shows, inside a call's argument list, the callee's declaration on one line with its `with` row and `requires`, its doc comment, and the parameter the position is at:
+Signature help (`textDocument/signatureHelp`, triggered by `(` and `,`, `.weir` files) shows, inside a call's argument list, the callee's declaration on one line with its `with` row and `requires`, its doc comment, and the parameter the position is at, a handler's state in `with H(` and a tuple struct's fields among them:
 the commas of the call's own list before it, never those inside a nested call, a string, a closure's parameters or type arguments; a receiver written before `.` is counted as the first; an argument past the last parameter is at the last. Outside a call the answer is `null`.
 The callee is what the name resolves to, a method its receiver's type's; while the buffer does not elaborate, it is resolved in its last text that did, at its place there, or for a call typed since by its name there, a method among those of the type its receiver, a local, has there.
 
