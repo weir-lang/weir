@@ -550,6 +550,33 @@ impl Checker<'_> {
     }
 }
 
+impl Checker<'_> {
+    /// Where an `unsafe` block, whose stores no origin follows, may leave by the types alone a
+    /// borrow of what a value of `from` lends in storage that one of `into` leads to through an
+    /// `&mut`: the places of the two, which are one value only where its parts may hold each
+    /// other's borrows (`borrows_beside`). A borrow that only a type parameter's value may hold
+    /// this code sees no storage for.
+    pub(super) fn unseen_landing(
+        &self,
+        into: &[&Ty],
+        from: &[&Ty],
+        admits: impl Fn((usize, usize)) -> bool,
+    ) -> Option<(usize, usize)> {
+        let pairs = (0..into.len()).flat_map(|i| (0..from.len()).map(move |j| (i, j)));
+        pairs.filter(|&p| admits(p)).find(|&(i, j)| {
+            let storage = match into[i] {
+                Ty::Borrow(Mutability::Mut, t, _) => &**t,
+                t => t,
+            };
+            (!std::ptr::eq(into[i], from[j]) || self.idx.borrows_beside(into[i]))
+                && self.has_mut_borrow(into[i])
+                && self.concrete_borrow(storage)
+                && !self.idx.borrows_unlike(from[j], storage)
+                && self.idx.may_borrow_of(storage, from[j])
+        })
+    }
+}
+
 /// Whether `ty` is `e`, or holds it as a type argument at any depth (`Buf<W>` holds `W`),
 /// regions aside.
 fn holds_type(ty: &Ty, e: &Ty) -> bool {
@@ -578,7 +605,7 @@ impl Ctx {
         x: usize,
         own: &BTreeSet<usize>,
     ) -> bool {
-        if self.unsafe_code {
+        if self.unsafe_code.is_some() {
             return true;
         }
         let mine = |n: &usize| *n == x || own.contains(n);

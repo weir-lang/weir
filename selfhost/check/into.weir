@@ -119,6 +119,35 @@ impl Pointing {
         self.asked(cx, Asked { by: t, into, written: false })
     }
 
+    // Whether an `unsafe` block, whose stores nothing follows, may by the types alone leave a borrow of
+    // what a value of type `from` lends in the storage that one of type `t` leads to through an `&mut`, or
+    // is itself where `written`; `same`: the two are one value. A borrow that only a type parameter's value
+    // may hold the code sees no storage for, and an allocator's block is R-UnsafeScope's to ask of.
+    pub fn lands(
+        &mut self,
+        cx: &mut Cx,
+        (t, written): (TyId, Bool),
+        from: TyId,
+        same: Bool,
+    ) -> Bool with Alloc, Panic {
+        if same && !borrows_beside(cx, t) || !written && !cx.has_mut(t) { return false };
+        if let Borrow(_, u) = cx.ty(from) && cx.ty(u) is Mem(_) { return false };
+        let into = match cx.ty(t) {
+            Borrow(Mutability::Mut, u) if !written => u,
+            _ => t,
+        };
+        let bs: Buf<TyId> = Buf::new();
+        positions(cx, into, &mut bs);
+        if bs.iter().all(|b| cx.ty(*b) is Owner(_, _, _)) { return false };
+        // No code makes an `&mut` of a shared borrow (R-Store clause 16).
+        if all_are(cx, from, Mutability::Shared) && all_are(cx, into, Mutability::Mut) {
+            return false
+        };
+        let to = led(cx, from, false);
+        for &u in &to.all { if self.reaches(cx, into, u) { return true } };
+        !to.known
+    }
+
     // Whether a borrow that a value of type `t` holds itself, and a write may go through, may point
     // at a part of storage of type `into`.
     pub fn writes(&mut self, cx: &mut Cx, t: TyId, into: TyId) -> Bool with Alloc, Panic {
@@ -141,6 +170,26 @@ impl Pointing {
         self.met.insert(a, b);
         b
     }
+}
+
+// Whether a value of type `t` holds or reaches a borrow, each of them by `m`, and nothing that hides one.
+fn all_are(cx: &mut Cx, t: TyId, m: Mutability) -> Bool with Alloc, Panic {
+    let (held, met): (Buf<TyId>, HashSet<TyId>) = (Buf::new(), HashSet::new());
+    if !adds(cx, t, &mut held, &mut met) { return false };
+    let (i, some) = (0usize, false);
+    while i < held.len() {
+        let b = held[i];
+        i += 1;
+        match cx.ty(b) {
+            Ptr(_, _) => return false,
+            Borrow(n, u) => {
+                if n != m || !adds(cx, u, &mut held, &mut met) { return false };
+                some = true
+            },
+            _ => (),
+        }
+    };
+    some
 }
 
 fn stock(cx: &mut Cx, t: TyId) -> Stock with Alloc, Panic {

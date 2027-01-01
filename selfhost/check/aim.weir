@@ -15,6 +15,7 @@ use check::excl;
 use check::expr::{bare};
 use check::fact::{Term};
 use check::hands;
+use check::into;
 use check::origin::{is_local};
 use check::path;
 use check::path::{SELF};
@@ -621,9 +622,56 @@ fn strikes(cx: &mut Cx, s: Spot, f: Option<Name>) with Alloc, Panic {
     }
 }
 
+// The borrow of type `t` that code just made is of storage with no lender, as one that `ptr_ref` makes of a
+// `static` is: what holds it may hold others that have one, so it is told by its type (R-OverflowFact clause
+// 7).
+pub fn unfollowed(cx: &mut Cx, t: TyId) with Alloc, Panic {
+    // Only a struct has fields that facts are of.
+    let Ty::Borrow(_, u) = cx.ty(t) else { return };
+    if !(cx.ty(u) is Ty::Named(_, _, _)) { return };
+    let u = cx.types.bare(u);
+    if !cx.here.unfollowed.contains(&u) { cx.here.unfollowed.push(u) }
+}
+
+// Whether field `i`, read through a borrow, may be read through such a one: one of the borrows it goes past is
+// of a type that one is of, or is read out of storage that holds no borrow that is known.
+fn may_be_unfollowed(cx: &mut Cx, i: u32) -> Bool with Alloc, Panic {
+    let q = cx.here.terms.paths[i];
+    let passed: Buf<TyId> = Buf::new();
+    let t = cx.local_of(q.root).ty;
+    let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.at(q.steps));
+    let n = 0usize;
+    loop {
+        while let Ty::Borrow(_, u) = cx.ty(t) {
+            passed.push(cx.types.bare(u));
+            t = u
+        };
+        if n == steps.len() { break };
+        let Step::Field(f) = steps[n] else { break };
+        n += 1;
+        t = terms::field_type(cx, t, f) ?? break
+    };
+    if passed.iter().any(|u| cx.here.unfollowed.contains(u)) { return true };
+    // What the root points at is its aims' to say.
+    if passed.len() < 2 { return false };
+    for a in &held(cx, q.root) {
+        let l = a.to.root;
+        if !is_local(l) || !cx.has_local(l) || cx.here.trace.params.contains(&l) { continue };
+        if !held(cx, l).is_empty() { continue };
+        let bs: Buf<TyId> = Buf::new();
+        into::positions(cx, cx.local_of(l).ty, &mut bs);
+        for &b in &bs {
+            if let Ty::Borrow(_, u) = cx.ty(b) && passed[1..].contains(&cx.types.bare(u)) {
+                return true
+            }
+        }
+    };
+    false
+}
+
 // Whether field `i`, read through a borrow, may lie at `s`.
 fn reads(cx: &mut Cx, i: u32, s: Spot) -> Bool with Alloc, Panic {
-    if s.root == ANYWHERE { return true };
+    if s.root == ANYWHERE || may_be_unfollowed(cx, i) { return true };
     let q = cx.here.terms.paths[i];
     let met = q.root == s.root && s.deref && meets(cx, q.steps, s.steps);
     let one = layers(cx, cx.local_of(q.root).ty) == 1;
@@ -638,7 +686,7 @@ fn reads(cx: &mut Cx, i: u32, s: Spot) -> Bool with Alloc, Panic {
     };
     for a in &held(cx, q.root) {
         if a.to.root == ANYWHERE {
-            if alone { continue };
+            if alone && cx.here.unfollowed.is_empty() { continue };
             return true
         };
         if a.element || a.to.root != s.root || a.to.deref != s.deref { continue };

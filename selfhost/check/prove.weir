@@ -1076,10 +1076,11 @@ pub fn destroys(cx: &mut Cx, l: LocalId, t: TyId) with Alloc, Panic {
 }
 
 // Code handed `a`, of type `t`, wrote by it what is not told: whatever an `&mut` in it leads to, too. One
-// that is no more than an `&mut` writes where it points, as its call says.
-fn wrote_by(cx: &mut Cx, a: &Expr, t: TyId) with Alloc, Panic {
+// that is no more than an `&mut` of a place writes where it points, as its call says; one that is no place, as a
+// callee answers of a borrow it is handed (`same(v)`), where that may, if the code writes there.
+fn wrote_by(cx: &mut Cx, a: &Expr, t: TyId, writes: Bool) with Alloc, Panic {
     let u = if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) { u } else { t };
-    if shows_mut(cx, u) { aim::handed(cx, a) }
+    if shows_mut(cx, u) || u != t && writes && lent(cx, a, None).is_none() { aim::handed(cx, a) }
 }
 
 // Whether a value of type `t` holds an `&mut` that the type says, or code: what one of a type parameter may
@@ -1257,7 +1258,7 @@ pub fn calls(cx: &mut Cx, args: &[Expr], ts: &[TyId], ret: TyId) with Alloc, Pan
     for a in args, &t in ts {
         if !is_unknown(cx, a, t) { continue };
         unknown = true;
-        wrote_by(cx, a, t)
+        wrote_by(cx, a, t, true)
     };
     if unknown { hidden(cx) };
     codes_run(cx, args);
@@ -1501,7 +1502,8 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId], ret: TyId) with Allo
         if !hands::is_opaque(cx, p, &met.seen) {
             if is_unknown(cx, a, t) {
                 unknown = true;
-                wrote_by(cx, a, t)
+                let writes = rows(&cx.prog.writes, f.writes).iter().any(|w| usize::from(w.param) == i);
+                wrote_by(cx, a, t, writes)
             };
             // What it is handed at a type parameter, that code writes by.
             let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);

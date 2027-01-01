@@ -1637,6 +1637,16 @@ impl<'p> Index<'p> {
         };
         self.expansive.is_empty() && all(handed, Mutability::Shared) && all(holder, Mutability::Mut)
     }
+    /// Whether a value of type `holder` may reach what a borrow that one of type `lent` holds or
+    /// reaches points at. An allocator's block is asked nothing: a `resize` clause is lent one, and
+    /// what may be made of it is R-UnsafeScope's.
+    pub(in crate::check) fn may_borrow_of(&self, holder: &Ty, lent: &Ty) -> bool {
+        let block = |t: &Ty| matches!(t, Ty::Borrow(_, v, _) if matches!(**v, Ty::Mem(..)));
+        !block(lent)
+            && (!self.expansive.is_empty()
+                || (self.pointees(lent, false))
+                    .is_none_or(|ps| ps.iter().any(|p| self.may_borrow_into(holder, p))))
+    }
     /// What the borrows among `holder`'s parts, and among theirs, point to; with `written`, what
     /// those among its own parts a write goes through do. `None` where one of them is opaque.
     fn pointees(&self, holder: &Ty, written: bool) -> Option<Arc<[Ty]>> {

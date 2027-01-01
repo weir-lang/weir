@@ -1706,9 +1706,15 @@ pub(super) struct Ctx {
     /// This code writes raw storage no node stands for (R-Footprint clause 7): a closure's
     /// raw writes are the enclosing code's (`note_raw_write`).
     pub(super) raw_writes: bool,
-    /// This code, or a closure it builds, holds an `unsafe` block, which may make a borrow no
+    /// The first `unsafe` block of this code or a closure it builds, which may make a borrow no
     /// origin follows (`ptr_ref`): what a caller may assume it stores is its signature's.
-    pub(super) unsafe_code: bool,
+    pub(super) unsafe_code: Option<Span>,
+    /// The first store of such a borrow in one of them.
+    pub(super) unsafe_store: Option<Span>,
+    /// What the borrows with no origins that code before here made point at (`ptr_ref` of a
+    /// `static`): storage that has some may hold one, so what is read through a borrow of such a
+    /// type may be read through it.
+    pub(super) unfollowed: Vec<Ty>,
     /// The locals naming each region identity, for `region_binder` (`RegionLocals`).
     pub(super) region_locals: RefCell<RegionLocals>,
     /// In a `fn` body: its block and the `&mut` parameters whose stores the exit check reports
@@ -2209,6 +2215,8 @@ impl Ctx {
             region_writes: _,
             raw_writes: _,
             unsafe_code: _,
+            unsafe_store: _,
+            unfollowed: _,
             region_locals: _,
             escaped: _,
         } = self;
@@ -2806,6 +2814,8 @@ impl Ctx {
             region_writes: _,
             raw_writes: _,
             unsafe_code: _,
+            unsafe_store: _,
+            unfollowed: _,
             region_locals: _,
         } = self;
         PassMark {

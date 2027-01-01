@@ -468,7 +468,9 @@ impl Captures {
             cap_writes: BTreeSet::new(),
             region_writes: BTreeSet::new(),
             raw_writes: false,
-            unsafe_code: false,
+            unsafe_code: None,
+            unsafe_store: None,
+            unfollowed: ctx.unfollowed.clone(),
             region_locals: RefCell::default(),
             escaped: BTreeSet::new(),
         }
@@ -3848,7 +3850,8 @@ impl<'p> Checker<'p> {
         if inner.raw_writes {
             self.note_raw_write(ctx);
         }
-        ctx.unsafe_code |= inner.unsafe_code;
+        ctx.unsafe_code = ctx.unsafe_code.or(inner.unsafe_code);
+        ctx.unsafe_store = ctx.unsafe_store.or(inner.unsafe_store);
         // So is what it does to values of this code's type parameters: destroy them
         // (R-TypeBound clause 9), or hand them to code with its own pool.
         let destroys = inner.destroyed_tparams.clone();
