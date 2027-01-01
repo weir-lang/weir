@@ -3490,6 +3490,7 @@ impl<'p> Checker<'p> {
                         below
                             .filter(|&o| !ctx.loan_marker(o) && self.may_hold(ctx, flow, typed, o)),
                     );
+                    ctx.keep_starts(origins, &mut held);
                     kept = held;
                 }
             }
@@ -4923,7 +4924,8 @@ impl Ctx {
     /// An `Element` node a pass made stands for a range of the storage it lends from and holds
     /// no value (R-Disjoint clause 1), so it ends with the iteration only as a name: on the back
     /// edge, what is declared before the loop and depends on one depends on what the node
-    /// depends on (the storage and its shape node) instead, its range forgotten. So does the
+    /// depends on (the storage and its shape node) instead, its range forgotten, which a loan
+    /// without a place says (`ElementRange::site`). So does the
     /// shared loan a range took (`element_loan`): what depends on it depends on the shared loans
     /// it refines, each of storage the range lies in, which every write that would end it ends.
     /// Not one refining an `&mut`'s loan, which a write through that `&mut` leaves, nor one
@@ -4961,6 +4963,7 @@ impl Ctx {
                 if element(x) {
                     if seen.insert(x) {
                         work.extend(back.origins(x).iter().copied());
+                        out.extend(self.nodes.elements[&x].site);
                     }
                 } else if let Some(via) = refined(x) {
                     if seen.insert(x) {

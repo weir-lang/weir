@@ -1928,7 +1928,10 @@ impl NodeFacts {
             // facts here say of the bounds: ghost terms are fixed, so it holds wherever it runs.
             elements: (elements.iter())
                 .filter_map(|(e, r)| {
+                    let lost = super::factstate::ElementRange::LOST;
                     let r = super::factstate::ElementRange {
+                        starts: (r.starts.iter()).map(|l| get(l).unwrap_or(lost)).collect(),
+                        site: None,
                         of: r.of.iter().filter_map(early).collect(),
                         within: r.within.clone(),
                         at: (r.at.iter())
@@ -2515,6 +2518,8 @@ impl Ctx {
         };
         let at = [spot].into();
         let range = ElementRange {
+            starts: BTreeSet::new(),
+            site: None,
             of,
             within,
             at,

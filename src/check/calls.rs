@@ -1667,9 +1667,14 @@ impl<'p> Checker<'p> {
                 Ty::Borrow(Mutability::Mut, u, _) => self.has_mut_borrow(u),
                 t => self.has_mut_borrow(t),
             };
-            let kept = if past {
-                // Asked only of an operand something lies behind: it walks the types beside it,
-                // and what the capabilities handed with it lend.
+            // Nor does code here know where in it a slice that the callee stores starts.
+            let sliced = match t {
+                Ty::Borrow(_, u, _) => matches!(**u, Ty::Slice(_)) || self.carries_borrow(u),
+                t => self.carries_borrow(t),
+            };
+            let kept = if past || sliced {
+                // Asked only of an operand something lies behind, or that may hold a slice: it
+                // walks the types beside it, and what the capabilities handed with it lend.
                 let beside = |ctx: &Ctx| {
                     (out.tys.iter().enumerate()).any(|(j, t)| j != i && self.stored_through(t))
                         || (ctx.scoped_caps().map(|(_, c)| c))
@@ -2689,9 +2694,10 @@ impl<'p> Checker<'p> {
                     _ => continue,
                 };
                 let typed = at.as_ref().or(ctx.stood_ty(x));
-                let held: BTreeSet<usize> = (stored.iter().copied())
+                let mut held: BTreeSet<usize> = (stored.iter().copied())
                     .filter(|&o| this.may_hold(ctx, flow, typed, o))
                     .collect();
+                ctx.keep_starts(stored, &mut held);
                 if held.is_empty() {
                     continue;
                 }
@@ -5147,9 +5153,10 @@ impl<'p> Checker<'p> {
             .collect();
         self.lock_ends(ctx, flow, run, &top);
         for &x in holder {
-            let kept: BTreeSet<usize> = (gained.iter().copied())
+            let mut kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
+            ctx.keep_starts(&gained, &mut kept);
             self.glue_store(ctx, flow, x, &kept, *span);
             self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
         }

@@ -1817,11 +1817,27 @@ impl Subject {
 /// they were lent through (`Checker::element_spots`).
 #[derive(Clone, Debug)]
 pub(super) struct ElementRange {
+    /// The bounds count from the first element of `of`, or, where the slice they index starts
+    /// nobody says where in it, from that slice's own, told by the loans that say so
+    /// (`Loan::unplaced`): bounds of two slices say nothing of each other (`same_start`).
+    pub(super) starts: BTreeSet<usize>,
+    /// The loan that stands for the range where a loop's pass forgets its bounds.
+    pub(super) site: Option<usize>,
     pub(super) of: BTreeSet<usize>,
     pub(super) within: Rc<[path::Step]>,
     pub(super) at: Rc<[loanstate::Spot]>,
     pub(super) lo: Affine,
     pub(super) hi: Affine,
+}
+
+impl ElementRange {
+    /// A start no loan here tells, the same as none.
+    pub(super) const LOST: usize = usize::MAX;
+
+    /// Whether the bounds of both count from one element.
+    pub(super) fn same_start(&self, other: &ElementRange) -> bool {
+        self.starts == other.starts && !self.starts.contains(&Self::LOST)
+    }
 }
 
 /// The field terms of one code unit, numbered as `Term::Field` names them, with their types.
