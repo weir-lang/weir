@@ -1668,7 +1668,7 @@ impl BodyLowerer<'_> {
             None => {
                 let effect = self.env.scope.declared_name(cap_entry.effect.name());
                 let msg = format!("effect `{effect}` has no op `{op_name}`");
-                self.env.report.no_field(span, msg);
+                self.env.report.below(span, msg);
                 (Vec::new(), Vec::new(), Vec::new(), ITy::Error)
             }
         };

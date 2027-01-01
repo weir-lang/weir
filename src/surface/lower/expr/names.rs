@@ -92,7 +92,7 @@ impl<'a> BodyLowerer<'a> {
         if let Some(c) = self.caps.lookup_by_name(&id.name) {
             let core = c.arg_kind.to_string();
             let msg = format!("`{}` is not a value in scope", id.name);
-            self.env.report.no_field(span, msg);
+            self.env.report.below(span, msg);
             return self.typed(ExprKind::Var(core), span, ITy::Error);
         }
         // A variant of the expected enum no name in scope is (decision 4295).
