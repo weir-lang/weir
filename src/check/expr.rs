@@ -4969,7 +4969,7 @@ impl Ctx {
 
     /// Leaves of `origins`, what the literal held by local `e` holds, out what only fields other
     /// than `field` were given. A node that came since stays, but for the loan of a copy of the
-    /// literal (`holder_copy`) where `field` holds no `&mut`.
+    /// whole literal (`holder_copy`).
     fn only_part(&self, e: &Expr, field: &str, origins: &mut BTreeSet<usize>) {
         let Some(parts) = self.var_local(e).and_then(|id| self.literal_lets.get(&id)) else {
             return;
