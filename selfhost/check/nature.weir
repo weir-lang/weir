@@ -12,7 +12,7 @@ use check::cx::{CapId, Cx};
 use check::decl::{CapParam, HandlerId, Held, Op};
 use check::portable;
 use check::portable::{Stays};
-use check::row::{By, Did, Follow, Unit_, is_one, supplies_of};
+use check::row::{Act, By, Did, Follow, Unit_, is_one, supplies_of};
 use check::types::{CapTy, EffectId, Region};
 use elab::name;
 use elab::name::{Name};
@@ -287,6 +287,29 @@ fn schedules(cx: &mut Cx, f: &Follow, h: HandlerId) -> Bool with Alloc, Panic {
     false
 }
 
+// The capabilities that `a` gives code it calls. Whoever is given one may enter any clause of it: one that
+// hands it on to a callback is not seen to.
+pub fn handed(cx: &Cx, a: Act) -> &[By] with Panic {
+    if let Did::Call(_, caps) | Did::Supplies(_, caps, _) = a.did {
+        supplies_of(cx, caps)
+    } else {
+        &[]
+    }
+}
+
+// The units that may run because of `a`, the clauses of each handler that it hands on among them.
+pub fn may_enter(cx: &mut Cx, f: &Follow, a: Act) -> Buf<usize> with Alloc, Panic {
+    let out = f.sets_off(cx, a);
+    for &b in handed(cx, a) {
+        let By::Installed(g, _, _) = b else { continue };
+        let s = f.units_of(g);
+        for w in usize::from(s.at)..usize::from(s.at + s.len) {
+            if f.units[w].is is Unit_::Clause(_, _) && !out.contains(&w) { out.push(w) }
+        }
+    };
+    out
+}
+
 // Whether unit `u`, or code it runs, runs a body or a box it does not see, or suspends on a handler
 // of its own.
 pub fn schedules_in(cx: &mut Cx, f: &Follow, u: usize) -> Bool with Alloc, Panic {
@@ -314,7 +337,7 @@ pub fn schedules_in(cx: &mut Cx, f: &Follow, u: usize) -> Bool with Alloc, Panic
             };
             // Code that is called may suspend on what it is given (R-Call).
             if f.lets_out(cx, v, a).iter().any(|b| b is By::Installed(_, _, _)) { return true };
-            for &w in &f.sets_off(cx, a) { if !left.contains(&w) { left.push(w) } }
+            for &w in &may_enter(cx, f, a) { if !left.contains(&w) { left.push(w) } }
         }
     };
     false

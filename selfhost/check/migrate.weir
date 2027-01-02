@@ -408,6 +408,12 @@ impl Judge {
             self.sums[u].holds.push((m, h));
             news = true
         };
+        for &h in &self.outs(cx, u, p) {
+            let held = (Mover::Itself, h);
+            if self.sums[u].holds.contains(&held) { continue };
+            self.sums[u].holds.push(held);
+            news = true
+        };
         for &c in &self.cuts(cx, u, p) {
             // What waits for the op is held as the callback runs in it.
             if let Cuts::Code(g) = c.is { news |= self.clasps(cx, u, p, g) };
@@ -1670,14 +1676,50 @@ impl Judge {
         }
     }
 
+    // What the aborts carry that may leave a `strict` handler's `with` at `p`, whose body may be suspended,
+    // and that the unit's callers alone know: those of its callbacks, and what the `with` of a capability
+    // it was given answers. It crosses back (clause 4).
+    fn outs(&self, cx: &Cx, u: usize, p: Point) -> Buf<Hold> with Alloc, Panic {
+        let out: Buf<Hold> = Buf::new();
+        if let Runs::Callback(g, _) = p.runs { out.push(Hold::Throws(g)) };
+        for a in rows(&self.m.args, p.args) {
+            // A task's end at its `with`.
+            if a.to is Taken::Task { continue };
+            if let Some(g) = a.callback { add_hold(&mut out, Hold::Throws(g)) }
+        };
+        let ops: Buf<(By, Name)> = Buf::new();
+        if let Runs::Op(b, op, _) = p.runs { ops.push((b, op)) };
+        for (v, caps, _) in &self.callees(cx, u, p) {
+            if *v < self.f.units.len() { ops.extend_from_slice(&self.f.ops_through(*v, caps)) }
+        };
+        let own = self.f.caps_of(cx, u);
+        for &(b, op) in &ops {
+            let By::Param(i) = b else { continue };
+            if self.f.kind_of(cx, own, b, op) is Some(Kind::Fallible) {
+                add_hold(&mut out, Hold::Aborts(i))
+            }
+        };
+        if out.is_empty() { return out };
+        let crosses = rows(&self.m.by, p.withs).iter().any(|w| {
+            let By::Installed(h, c, _) = *w else { return false };
+            cx.prog.handler(h).policy is Policy::Strict && self.suspends(cx, u, c)
+        });
+        if !crosses { out.clear() };
+        out
+    }
+
     // What the aborts taken at `p` carry that may not go to another thread, each with the capability
     // that it is through. What a callee's does is known by the type of its op alone.
     fn carried(&self, cx: &mut Cx, u: usize, p: Point) -> Buf<(By, Whose)> with Alloc, Panic {
         let out: Buf<(By, Whose)> = Buf::new();
-        if let Runs::Op(b, op, _) = p.runs && self.raises(cx, u, b, op) {
-            if let Some(v) = self.stayed(p) { out.push((b, v)) }
-        };
         let ops: Buf<(By, Name)> = Buf::new();
+        if let Runs::Op(b, op, _) = p.runs {
+            if self.raises(cx, u, b, op) {
+                if let Some(v) = self.stayed(p) { out.push((b, v)) }
+            } else {
+                ops.push((b, op))
+            }
+        };
         for (v, caps, _) in &self.callees(cx, u, p) {
             if *v < self.f.units.len() { ops.extend_from_slice(&self.f.ops_through(*v, caps)) }
         };
@@ -1697,7 +1739,15 @@ impl Judge {
             _ => (),
         };
         for &(b, op) in &ops {
-            if !self.raises(cx, u, b, op) { continue };
+            if !self.raises(cx, u, b, op) {
+                // A `fallible` one carries what the `with` of its handler answers.
+                let By::Installed(_, c, _) = b else { continue };
+                let own = self.f.caps_of(cx, u);
+                if !(self.f.kind_of(cx, own, b, op) is Some(Kind::Fallible)) { continue };
+                let ty = answers_pinned(cx, &self.f, u, c) ?? continue;
+                out.push((b, Whose { ty, ..Whose::blank(Keeper::None) }));
+                continue
+            };
             let (all, at) = self.ops_at(cx, u, b);
             for o in &all {
                 if o.name != op { continue };
@@ -2544,6 +2594,10 @@ fn rank(k: Kept) -> u8 {
 fn pins(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     if cx.types.has_error(t) || cx.types.has_params(t) || cx.ty(t) is Ty::Fn(_) { return false };
     !cx.portable(t)
+}
+
+fn add_hold(out: &mut Buf<Hold>, h: Hold) with Alloc {
+    if !out.contains(&h) { out.push(h) }
 }
 
 fn add(out: &mut Buf<Mover>, m: Mover) with Alloc {
