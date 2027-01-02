@@ -35,8 +35,8 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.16 | `data-race` | 327 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
 | 8.18 | `shape` | 90 | 51 | yes | `w4_sound` |
-| 8.19 | `fact` | 273 | 0 | no | none |
-| 8.20 | `raw` | 100 | 0 | no | none |
+| 8.19 | `fact` | 272 | 0 | no | none |
+| 8.20 | `raw` | 101 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
 | 8.22 | `effect-row` | 242 | 0 | no | none |
 | 8.23 | `frozen-referent` | 589 | 237 | yes | `w4_sound` |
