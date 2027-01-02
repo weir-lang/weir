@@ -1566,7 +1566,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
     let point = Point {
         runs,
         carried: put(&mut m.holds, &carried.done()),
-        ended: put(&mut m.holds, &borrowed(cx, s, runs, w.row)),
+        ended: put(&mut m.holds, &borrowed(cx, f, s, runs, w.row)),
         row: w.row,
         line: whole ?? cx.here.trace.rows[w.row].line,
         since: since(cx, &used, bodies, w.row),
@@ -1583,18 +1583,22 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
     m.points[cx.here.row].push(point)
 }
 
-// What the value borrows that the glue at row `row` ends, which the row before says.
-fn borrowed(cx: &mut Cx, s: &Nodes, runs: Runs, row: usize) -> Buf<(Hold, Whose)> with
+// What the value borrows that the glue at row `row` ends, which the row before says; where that says
+// nothing of it, what its type may borrow stays.
+fn borrowed(cx: &mut Cx, f: &Follow, s: &Nodes, runs: Runs, row: usize) -> Buf<(Hold, Whose)> with
     Alloc,
     Panic,
 {
     let out = Holding::new();
-    if !(runs is Runs::Glue(_)) { return out.done() };
-    if row == 0 { return out.done() };
-    let (Act::Ends(l, _) | Act::Gone(l, _)) = cx.here.trace.rows[row - 1].act else {
+    let Runs::Glue(a) = runs else { return out.done() };
+    let of: Option<LocalId> = None;
+    if row > 0 && let (Act::Ends(l, _) | Act::Gone(l, _)) = cx.here.trace.rows[row - 1].act {
+        if origin::is_local(l) { of = Some(l) }
+    };
+    let Some(l) = of else {
+        if let Did::Ends(t, _) = f.act(a).did && cx.borrows(t) { out.add(Hold::Stays) };
         return out.done()
     };
-    if !origin::is_local(l) { return out.done() };
     out.now.by = Keeper::Local(l);
     // It is gone by then.
     storages(cx, s, Node::Was(l), &mut out);
@@ -2497,7 +2501,27 @@ fn shut(cx: &Cx, n: Node) -> Node with Panic {
     if cx.here.shut.contains(p.root) { Node::Local(p.root) } else { n }
 }
 
+// What is known of a node, so that none is passed over without a word.
+enum Says: forget copy {
+    // What it holds is added.
+    Told,
+    // It is the caller's, whom the parameter that led here tells.
+    Callers,
+    // Its value went elsewhere, which has a node of its own.
+    Went,
+    // Nobody can say: it is taken to stay on its thread.
+    NotKnown,
+}
+
+// Adds what node `n` is, or owns, that may not go to another thread.
 fn storage(cx: &mut Cx, n: Node, out: &mut Holding) with Alloc, Panic {
+    match said(cx, n, out) {
+        Told | Callers | Went => (),
+        NotKnown => out.add(Hold::Stays),
+    }
+}
+
+fn said(cx: &mut Cx, n: Node, out: &mut Holding) -> Says with Alloc, Panic {
     out.now.at = if let Node::Local(l) = n { Some(l) } else { None };
     match n {
         Local(l) => {
@@ -2506,7 +2530,8 @@ fn storage(cx: &mut Cx, n: Node, out: &mut Holding) with Alloc, Panic {
             // An owner's backing is its caller's.
             if owns(cx, t) && let Some(p) = place_of(cx, l) { out.add(Hold::Behind(p)) }
         },
-        Val(v) => if v != NONE {
+        Val(v) => {
+            if v == NONE { return Says::NotKnown };
             let t = cx.here.trace.val(v).0;
             typed(cx, t, out)
         },
@@ -2538,13 +2563,15 @@ fn storage(cx: &mut Cx, n: Node, out: &mut Holding) with Alloc, Panic {
             out.add(Hold::Fields)
         },
         Fields => out.add(Hold::Fields),
-        Region(r) => owned(cx, r, out),
-        Tasks(_) | Lends(_) | Copies(_) | Was(_) | Frame | Answer => (),
-    }
+        Region(r) => return owned(cx, r, out),
+        Frame | Answer => return Says::Callers,
+        Lends(_) | Copies(_) | Was(_) => return Says::Went,
+    };
+    Says::Told
 }
 
 // The owner of region `r`: one of the unit's, or what a parameter's type names.
-fn owned(cx: &mut Cx, r: Region, out: &mut Holding) with Alloc, Panic {
+fn owned(cx: &mut Cx, r: Region, out: &mut Holding) -> Says with Alloc, Panic {
     let here = false;
     for i in 0..cx.locals.len() {
         let l = cx.locals[i];
@@ -2558,7 +2585,7 @@ fn owned(cx: &mut Cx, r: Region, out: &mut Holding) with Alloc, Panic {
     // it is no more held for that. A clause's caller is the code around the `with`, as its fields' is.
     if !here {
         if cx.here.is is Unit_::Clause(_, _) { out.add(Hold::Fields) };
-        return
+        return Says::Callers
     };
     for i in 0..cx.here.trace.params.len() {
         let l = cx.here.trace.params[i];
@@ -2568,7 +2595,8 @@ fn owned(cx: &mut Cx, r: Region, out: &mut Holding) with Alloc, Panic {
         cx.types.regions(cx.local_of(l).ty, &mut rs);
         if !rs.contains(&r) { continue };
         if let Some(p) = place_of(cx, l) { out.add(Hold::Behind(p)) }
-    }
+    };
+    Says::Told
 }
 
 fn typed(cx: &mut Cx, t: TyId, out: &mut Holding) with Alloc, Panic {
