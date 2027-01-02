@@ -82,6 +82,7 @@ impl<'p> UnitScope<'p> {
 
 #[cfg(test)]
 mod laws;
+mod led;
 mod live;
 mod loans;
 mod loanstate;
@@ -152,6 +153,7 @@ use tywalk::*;
 use value::*;
 
 use flow::*;
+use led::Led;
 use path::{Footprint, ParamFoot, Root, Step};
 use places::Site;
 use shared::Shared;

@@ -1015,13 +1015,13 @@ impl<'p> Checker<'p> {
         (foots, opaque): (&[&Footprint], &[bool]),
     ) {
         let mut unknown = puts;
-        let mut writes = BTreeSet::new();
+        let mut writes = Led::default();
         let ws = (Grain::Atoms, Writes::All);
         for &h in held {
             if !ctx.held_puts(h).all.is_empty() {
                 unknown = true;
             }
-            writes.extend(self.held_writes(ctx, flow, h, ws));
+            writes.join(self.held_writes(ctx, flow, h, ws));
         }
         for (i, ((arg, ty), c)) in args.iter().zip(tys).zip(closures).enumerate() {
             if !self.idx.may_write_through(ty) || opaque.get(i).copied().unwrap_or(false) {
@@ -1042,14 +1042,14 @@ impl<'p> Checker<'p> {
                             of - &ctx.contents(flow, of)
                         })
                         .collect();
-                    writes.extend(&self.behind_mut(ctx, flow, &at.base) - &around);
+                    writes.join(Led::only(&self.behind_mut(ctx, flow, &at.base) - &around));
                 }
                 continue;
             }
             match c {
                 Some(sig) if sig.puts.is_empty() => {
                     let o = &origins[i];
-                    writes.extend(self.value_writes(ctx, flow, (c, ty, o), ws));
+                    writes.join(self.value_writes(ctx, flow, (c, ty, o), ws));
                 }
                 // A callback parameter passed on writes what it captured, which this unit
                 // sees as its own storage (R-Loan *Handing*), and what the code calling it hands
@@ -1058,7 +1058,7 @@ impl<'p> Checker<'p> {
                     && matches!(ty, Ty::Fn(..))
                     && ctx.locals[id].closure.is_none() =>
                 {
-                    writes.extend(self.held_writes(ctx, flow, id, ws));
+                    writes.join(self.held_writes(ctx, flow, id, ws));
                     unknown = true;
                 }
                 _ => {
@@ -1070,7 +1070,7 @@ impl<'p> Checker<'p> {
                     };
                     let o = &origins[i];
                     if self.shows_mut(held) {
-                        writes.extend(self.value_writes(ctx, flow, (&None, ty, o), ws));
+                        writes.join(self.value_writes(ctx, flow, (&None, ty, o), ws));
                     } else if alone
                         && !arg.is_place()
                         && foots.get(i).is_none_or(|f| **f != *Footprint::NONE)
@@ -1085,9 +1085,7 @@ impl<'p> Checker<'p> {
         if unknown {
             self.forget_unknown_writes(ctx, flow);
         }
-        if !writes.is_empty() {
-            self.forget_reached(ctx, flow, &writes);
-        }
+        self.forget_reached(ctx, flow, &writes);
     }
 
     /// Drop glue ran for a value of type `ty` with origins `origins`: it writes through the
@@ -1140,6 +1138,7 @@ impl<'p> Checker<'p> {
                 && !matches!(ty, Ty::Fn(..))
                 && self.shows_mut(ty)
                 && !(self.value_writes(ctx, flow, (&None, ty, flow.origins(id)), ws))
+                    .named()
                     .is_disjoint(&at)
         })
     }
@@ -1217,8 +1216,13 @@ impl<'p> Checker<'p> {
         self.forget_call(ctx, flow, call, (&[], &[]), (&[], &[]));
     }
 
-    /// Forgets each field read through a borrow that reaches what `writes` holds (`reaches`).
-    pub(super) fn forget_reached(&self, ctx: &Ctx, flow: &mut Flow, writes: &BTreeSet<usize>) {
+    /// Forgets each field read through a borrow that reaches what `writes` holds (`reaches`), or
+    /// that has no origins, which any write may meet, one that no node says among them.
+    pub(super) fn forget_reached(&self, ctx: &Ctx, flow: &mut Flow, writes: &Led) {
+        if writes.is_nothing() {
+            return;
+        }
+        let (writes, _) = writes.parts();
         let past = ctx.past_payload(flow, writes);
         let writes = &(writes | &past);
         let fields = ctx.fields.borrow();
@@ -1235,15 +1239,14 @@ impl<'p> Checker<'p> {
 
     /// `forget_reached` of a write where an `&mut` points, which may lie in `writes`. One of an
     /// element writes no field of what holds it: those read through a borrow of elements alone.
-    fn forget_pointed(&self, ctx: &Ctx, flow: &mut Flow, writes: &BTreeSet<usize>) {
+    fn forget_pointed(&self, ctx: &Ctx, flow: &mut Flow, led: &Led) {
+        let (writes, rest) = led.parts();
         let element = |x: &&usize| ctx.is_element(**x);
         let whole: BTreeSet<usize> = writes.iter().filter(|x| !element(x)).copied().collect();
         if whole.len() == writes.len() {
-            return self.forget_reached(ctx, flow, writes);
+            return self.forget_reached(ctx, flow, led);
         }
-        if !whole.is_empty() {
-            self.forget_reached(ctx, flow, &whole);
-        }
+        self.forget_reached(ctx, flow, &Led::new(whole, rest));
         let fields = ctx.fields.borrow();
         flow.kill_fields(|flow, i| {
             let q = &fields.path(i);
