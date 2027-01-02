@@ -146,8 +146,8 @@ effect Device {
     fn begin(workers: i32, force: usize) -> i32;
     // Hands the program the directory `path`, whose first byte it is, as `name`; an errno, or 0.
     fn hand(name: &[u8], path: &u8) -> i32;
-    // Hands it the directories the arguments name.
-    fn hand_args(args: usize);
+    // Hands it the directories the arguments name, and where the value of `PATH` lies, 0 for none.
+    fn hand_args(args: usize, path: usize);
     // Has the kernel hold the process to the authority `held`; why it does not, or 0.
     fn confine(held: i64) -> usize;
 }
@@ -156,7 +156,7 @@ extern "C" fn c_begin(workers: i32, force: usize) -> i32 with {block} link "weir
 
 extern "C" fn c_hand(name: &[u8], path: &u8) -> i32 with {block} link "weir_dev_preopen";
 
-extern "C" fn c_hand_args(args: usize) with {block} link "weir_dev_args";
+extern "C" fn c_hand_args(args: usize, path: usize) with {block} link "weir_dev_args";
 
 extern "C" fn c_confine(held: i64) -> usize with {block} link "weir_dev_confine";
 
@@ -167,8 +167,8 @@ handler CDevice: link shared for Device {
     fn hand(name, path) {
         c_hand(name, path)
     }
-    fn hand_args(args) {
-        c_hand_args(args)
+    fn hand_args(args, path) {
+        c_hand_args(args, path)
     }
     fn confine(held) {
         c_confine(held)
@@ -195,11 +195,8 @@ export "C" fn weir_rt_init_sealed(argc: i32, argv: usize) with
 const AT_SECURE: usize = 23;
 
 // Whether whoever started the process has fewer rights than it: the kernel says so in the pairs of
-// words after the environment, whose end is 0.
-fn is_secure(environment: At<usize>) -> Bool {
-    let w = environment;
-    while *w.get() != 0 { w = w.nth(1) };
-    let pair = w.nth(1);
+// words at `pair`, after the environment, whose end is 0.
+fn is_secure(pair: At<usize>) -> Bool {
     while *pair.get() != 0 {
         if *pair.get() == AT_SECURE { return *pair.nth(1).get() != 0 };
         pair = pair.nth(2)
@@ -207,20 +204,37 @@ fn is_secure(environment: At<usize>) -> Bool {
     false
 }
 
-// Where the value of the variable is, of a program that lets one tell the runtime how to run; else 0.
-fn told_at(name: &[u8]) -> usize {
-    if start().sealed { return 0 };
-    let v = start().environment;
-    while *v.get() != 0 {
-        let at = value_at(*v.get(), name);
-        if at != 0 { return at };
-        v = v.nth(1)
-    }
-    0
+// Where the values are of the variables that a start asks for, 0 for none: those that tell the runtime how
+// to run, and `PATH`, as it was before any linked C changed it. The first of a name is the one.
+struct Told: forget {
+    cpu: usize,
+    device: usize,
+    rt: usize,
+    path: usize,
 }
 
-fn told(name: &[u8]) -> Option<&[u8]> {
-    let at = told_at(name);
+// Those of the environment at `v`, and where it ends. One walk finds them all: it may be long, and most of
+// what a program does before `main` is this.
+fn read_told(v: At<usize>) -> (Told, At<usize>) {
+    let t = Told { cpu: 0, device: 0, rt: 0, path: 0 };
+    while *v.get() != 0 {
+        let at = *v.get();
+        let first: At<u8> = At(at);
+        match *first.get() {
+            b'W' => {
+                if t.cpu == 0 { t.cpu = value_at(at, b"WEIR_CPU") };
+                if t.device == 0 { t.device = value_at(at, b"WEIR_DEVICE") };
+                if t.rt == 0 { t.rt = value_at(at, b"WEIR_RT") }
+            },
+            b'P' => if t.path == 0 { t.path = value_at(at, b"PATH") },
+            _ => (),
+        };
+        v = v.nth(1)
+    };
+    (t, v.nth(1))
+}
+
+fn told(at: usize) -> Option<&[u8]> {
     if at == 0 { None } else { Some(text_at(at)) }
 }
 
@@ -229,24 +243,26 @@ fn init(argc: i32, argv: usize, sealed: Bool) with Device, Files, Heap, Process,
     let n = if 0 < argc { usize::from(argc.wrap::<u32>()) } else { 0 };
     let s = start();
     s.environment = words.nth(n +% 1);
-    s.sealed = sealed || is_secure(s.environment);
+    let (t, pairs) = read_told(s.environment);
+    s.sealed = sealed || is_secure(pairs);
+    if s.sealed { t = Told { cpu: 0, device: 0, rt: 0, ..t } };
     set_at_once();
-    *At::of(CPU).get() = features() & (told(b"WEIR_CPU").map(|names| allowed(names)) ?? !0);
+    *At::of(CPU).get() = features() & (told(t.cpu).map(|names| allowed(names)) ?? !0);
     ignore_pipes();
     guard_first(s.environment.0);
-    if told(b"WEIR_DEVICE") != Some(b"sim") {
-        if begin(WORKERS, told_at(b"WEIR_DEVICE")) < 0 {
+    if told(t.device) != Some(b"sim") {
+        if begin(WORKERS, t.device) < 0 {
             halt("the device backend did not start (WEIR_DEVICE: sim, uring or epoll)")
         };
         set_real()
     };
-    if let Some(flags) = told(b"WEIR_RT") { read_flags(flags) };
+    if let Some(flags) = told(t.rt) { read_flags(flags) };
     if n == 0 { return };
     s.args = words.nth(1);
     s.given = n -% 1;
     if is_real() {
         s.program = *words.get();
-        hand_args(s.args.0)
+        hand_args(s.args.0, t.path)
     }
 }
 

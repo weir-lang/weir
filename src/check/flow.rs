@@ -3041,15 +3041,25 @@ impl Ctx {
 /// pseudo-local of each, by name.
 pub(super) struct SelfFields {
     by_name: BTreeMap<String, usize>,
+    /// The `copy` fields, which are no locals, by position.
+    copied: Vec<(usize, Param)>,
     /// The pseudo-locals, ascending.
     ids: Vec<usize>,
 }
 
 impl SelfFields {
-    pub(super) fn new(by_name: BTreeMap<String, usize>) -> SelfFields {
+    pub(super) fn new(by_name: BTreeMap<String, usize>, copied: Vec<(usize, Param)>) -> SelfFields {
         let mut ids: Vec<usize> = by_name.values().copied().collect();
         ids.sort_unstable();
-        SelfFields { by_name, ids }
+        SelfFields {
+            by_name,
+            copied,
+            ids,
+        }
+    }
+    /// The `copy` fields, by position.
+    pub(super) fn copied(&self) -> &[(usize, Param)] {
+        &self.copied
     }
     /// Field `f`'s pseudo-local, if it is one.
     pub(super) fn get(&self, f: &str) -> Option<usize> {

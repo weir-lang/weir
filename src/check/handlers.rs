@@ -2,7 +2,7 @@
 
 use super::calls::CallSlots;
 use super::carrier::{ChargedBy, Extent, Held};
-use super::edges::Entrant;
+use super::edges::{By, Entrant};
 use super::raw::lent_msg;
 use super::view::QuietRead;
 use super::withfacts::Precheck;
@@ -1968,7 +1968,7 @@ impl<'p> Checker<'p> {
         span: Span,
     ) {
         let of = BTreeSet::from([node]);
-        if let Some(o) = self.lost_dep(ctx, flow, (&Ty::Unit, false), &of, None) {
+        if let Some(o) = self.lost_dep(ctx, flow, (&Ty::Unit, By::Exit), &of, None) {
             let msg = format!(
                 "the exit of the `with` of `{handler}`, which {what} runs, depends on {}: let the `with` answer what to do next, and do it after the `with`",
                 ctx.locals[o].lost()
@@ -2045,7 +2045,7 @@ impl<'p> Checker<'p> {
     /// `answer` for the type's: `answer_lacks`); a body of type `!` has no value to lack one. A
     /// structured exit of the body past the `with` (`exits`) leaves a resumed body without
     /// returning to `resume`, as an abort past it does: it needs the envelope's A. The failure
-    /// needs every step the body lacks; removing their causes removes it.
+    /// needs every step the body lacks; removing their causes removes it, so they alone are told.
     fn view_check(
         &mut self,
         iface: &InstSummary,
@@ -2057,7 +2057,7 @@ impl<'p> Checker<'p> {
         let hi = iface.handler.as_ref().expect("a handler's summary");
         let valued = *bty != Ty::Never && !has_error(bty);
         let (mut lacks, mut fact, mut notes) = (Vec::new(), Fact::new(), Vec::new());
-        let (mut of_type, mut of_run) = (false, false);
+        let mut lacked = Vec::new();
         for s in hi.assumed() {
             let has = match s.is_answer() {
                 true if !valued => continue,
@@ -2066,14 +2066,13 @@ impl<'p> Checker<'p> {
             if !has.is_empty() {
                 lacks.push(self.lack_msg(s, bty));
                 fact.extend(has);
-                of_type |= s.is_answer();
-                of_run |= s.is_resume();
+                lacked.push(s);
             }
         }
         if let Some(at) = exits.filter(|_| !hi.resume.edges.a) {
             lacks.push("it may leave the `with` by `return`, `break` or `continue`".into());
             fact.extend(fixed());
-            of_run = true;
+            lacked.push(IfaceStep::ResumeWithout(ONLY_A));
             notes.push(Note {
                 span: at,
                 msg: "the body leaves the `with` here, skipping a clause's code after its `resume`"
@@ -2084,9 +2083,9 @@ impl<'p> Checker<'p> {
         if lacks.is_empty() {
             return;
         }
-        let why = iface_why(&iface.why, |s| {
-            (s.is_answer() && of_type) || (s.is_resume() && of_run)
-        });
+        // What is asked of the answer is one thing, which each of its causes says a part of.
+        let asks = |s: IfaceStep, l: IfaceStep| s.covers(l) || s.is_answer() && l.is_answer();
+        let why = iface_why(&iface.why, |s| lacked.iter().any(|&l| asks(s, l)));
         notes.splice(0..0, iface_notes(&why, handler));
         let d = self.err_blamed(
             Rule::Bound,

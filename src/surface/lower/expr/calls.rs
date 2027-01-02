@@ -1665,7 +1665,12 @@ impl BodyLowerer<'_> {
 
         let (pts, declared, tparams, op_ret) = match op_info {
             Some(info) => info,
-            None => (Vec::new(), Vec::new(), Vec::new(), ITy::Error),
+            None => {
+                let effect = self.env.scope.declared_name(cap_entry.effect.name());
+                let msg = format!("effect `{effect}` has no op `{op_name}`");
+                self.env.report.below(span, msg);
+                (Vec::new(), Vec::new(), Vec::new(), ITy::Error)
+            }
         };
 
         self.unify_expected(expected, &op_ret);

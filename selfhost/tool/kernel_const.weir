@@ -97,6 +97,21 @@ impl Reader {
                 for x in &c.args { if !self.is_written(ix, x) { return Value::Unknown } };
                 Value::Other
             },
+            // `-n` is this of 0. One that overflows the check refused, and it has no value (`Writer::constant`).
+            Expr::Call(c) if c.args.len() == 2 => {
+                let op = match c.callee.as_bytes() {
+                    b"add" | b"add_proved" => BinOp::WrapAdd,
+                    b"sub" | b"sub_proved" => BinOp::WrapSub,
+                    b"mul" | b"mul_proved" => BinOp::WrapMul,
+                    _ => return Value::Unknown,
+                };
+                match (self.expr(ix, &c.args[0]), self.expr(ix, &c.args[1])) {
+                    (Value::Int(a), Value::Int(b)) => of_ints(op, a, b),
+                    (Value::Other, Value::Other) => Value::Other,
+                    (Value::Missing, _) | (_, Value::Missing) => Value::Missing,
+                    _ => Value::Unknown,
+                }
+            },
             _ => Value::Unknown,
         }
     }
@@ -136,9 +151,16 @@ fn values_are_read_off_initialisers() with Alloc {alloc: tail}, Panic {
     own.push(const_("B", Ty::Int, next));
     own.push(const_("C", Ty::Int, Expr::Const(String::from_str("C"))));
     own.push(const_("D", Ty::Bool, Expr::Int(1)));
+    let of = Buf::new();
+    of.push(Expr::Int(0));
+    of.push(Expr::Int(3));
+    let callee = String::from_str("sub_proved");
+    let minus = ast::Call { callee, targs: Buf::new(), caps: Buf::new(), args: of };
+    own.push(const_("E", Ty::Int, Expr::Call(Box::new(minus))));
     let ix = Names::new(Buf::new(), own, Buf::new());
     let read = |n: Str| value_of(&ix, &String::from_str(n));
     assert(read("B") is Value::Int(5), "one of another's");
     assert(read("C") is Value::Missing, "one of its own");
-    assert(read("D") is Value::Unknown, "one of the wrong type")
+    assert(read("D") is Value::Unknown, "one of the wrong type");
+    assert(read("E") is Value::Int(-3), "one below 0")
 }

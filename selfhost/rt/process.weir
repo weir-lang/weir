@@ -11,7 +11,7 @@ use std::num::{};
 use rt::libc::{wide};
 use rt::linux::{CLOCK_GETTIME, EXIT_GROUP, FUTEX, MMAP, MPROTECT, MUNMAP, READS_CLOCK};
 use rt::linux::{IS_ABOVE, SET_TID_ADDRESS, call, set_thread};
-use rt::stacks::{HANDLERS, give_back, has_heap, heap_begins, heap_ends, needs_no_heap, room, sized};
+use rt::stacks::{HANDLERS, Room, give_back, has_heap, heap_begins, heap_ends, needs_no_heap, room, sized};
 use rt::sys::{At, copy};
 
 // ── The program's storage of each thread ──
@@ -365,7 +365,7 @@ export "C" fn weir_rt_start(stack: usize) with Calls {
     let argv = words.nth(1);
     read_image(argv.nth(argc +% 1));
     // Nothing of a thread's own is used before its storage is there.
-    let n = up(beside() +% size_of::<Block>() +% 128, PAGE);
+    let n = above();
     let at = map(n);
     if at == 0 { exit_now(127) };
     let b = lay_out(at +% n);
@@ -451,22 +451,37 @@ const EAGAIN: i32 = 11;
 
 const ENOMEM: i32 = 12;
 
+// By the registers the CPU has.
+extern "C" fn filled(at: usize, b: i32, n: usize) -> usize link "memset" {
+    at ^ n ^ b.wrap()
+}
+
 // The bytes past the stack of a thread's handlers.
 pub fn above() -> usize {
-    up(beside() +% size_of::<Block>() +% 128, PAGE)
+    up(laid(), PAGE)
+}
+
+// The most of those that a thread's storage and block take, at their end (`lay_out`).
+fn laid() -> usize {
+    beside() +% size_of::<Block>() +% 128
 }
 
 pub export "C" fn pthread_create(thread: usize, how: usize, run: usize, with_: usize) -> i32 {
     let above = above();
     let asks: At<usize> = At(how);
     let stacked = sized(if how == 0 { 0 } else { *asks.nth(1).get() });
-    let stack = room(stacked, above);
+    let Room { lo: stack, used } = room(stacked, above);
     if stack == 0 { return ENOMEM };
     if !has_heap() {
         give_back(stack, stacked, above);
         return ENOMEM
     };
-    let b = lay_out(stack +% stacked +% HANDLERS +% above);
+    let end = stack +% stacked +% HANDLERS +% above;
+    // No more of it is a thread's but what rounds it up to whole pages.
+    if used {
+        let _ = filled(end -% laid(), 0, laid());
+    };
+    let b = lay_out(end);
     let t = b.get();
     t.detached = how != 0 && *asks.nth(3).get() != 0;
     t.stack = stack;

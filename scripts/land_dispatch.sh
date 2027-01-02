@@ -28,8 +28,16 @@ loose() { if [ ${#free[@]} -gt 0 ]; then (IFS=,; echo "${free[*]}"); else echo "
 # seconds, where its cases go through what looks at its cpus (`costs_read <file>`).
 declare -A cost=() long=()
 costs_read() { local k v l; [ ! -s "$1" ] || while read -r k v l; do cost[$k]=$v; [ -z "$l" ] || long[$k]=$l; done <"$1"; }
+# `whole <id>`: that job samples at most landings and at this one runs all it has, several times the
+# work: it is planned by what it spent when it last did, kept as `<id>+`, or as ever until it has.
+wholes=()
+swap() {
+    local c=${cost[$1]:-} l=${long[$1]:-} w=$1+
+    cost[$1]=${cost[$w]:-$c} long[$1]=${long[$w]:-$l} cost[$w]=$c long[$w]=$l
+}
+whole() { wholes+=("$1"); swap "$1"; }
 # What each job that held cpus spent here replaces it (`costs_write <file>`).
-costs_write() { { for k in "${!spent[@]}"; do cost[$k]=${spent[$k]}; done; for k in "${!cost[@]}"; do echo "$k ${cost[$k]} ${long[$k]:-}"; done; } >"$1.new" && mv "$1.new" "$1"; }
+costs_write() { { for k in "${!spent[@]}"; do cost[$k]=${spent[$k]}; done; for k in "${wholes[@]}"; do swap "$k"; done; for k in "${!cost[@]}"; do [ -z "${cost[$k]}" ] || echo "$k ${cost[$k]} ${long[$k]:-}"; done; } >"$1.new" && mv "$1.new" "$1"; }
 
 # `widening <id>`: what lets a job run a case on each cpu it is given, however late, up to the
 # mask's (tests/common/ `par_map`, scripts/matrices.py), and leave how long its longest one took.

@@ -47,7 +47,7 @@ use check::limit::{residual};
 use check::lines;
 use check::limits;
 use check::limits::{ALL, bit};
-use check::migrate::{Cause, Cut, Cuts, Mover};
+use check::migrate::{Cause, Cut, Cuts, FIELDS, Mover};
 use check::moves::{Hold};
 use check::over::{Runs};
 use check::nature::{Nature};
@@ -322,6 +322,9 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
                 bounds(cx, &g.caps, By_::Inferred(&asked(cx, of, &[u])), None, own, &mut lines);
                 let b = Body { u, of: None, caps: of.f.caps_of(cx, u), tparams, name };
                 does(cx, &b, of, &mut lines);
+                let always = of.moves[u].is_lent(Hold::Fields);
+                let whys = held_by(cx, of, u, b.caps, FIELDS, always);
+                because("holds what its fields borrow across a migration", &mut whys, &mut lines);
                 beyond(cx, of, u, &mut more)
             } else {
                 lacking("what drop glue does", d.name.as_bytes())
@@ -892,39 +895,55 @@ fn moved(
     beside(cx, by, u, Takes { caps, params: ps, tparams: ts }, out);
     for &p in &Buf::from_slice(rows(&cx.prog.params, ps)), i in 0u32.. {
         if !cx.borrows(p.ty) && !(cx.ty(p.ty) is Ty::Fn(_)) { continue };
-        let whys: Buf<String> = Buf::new();
         let always = s.is_lent(Hold::Behind(i)) || s.is_lent(Hold::Callback(i));
-        for &(m, q, why) in &s.whys {
-            if q != i { continue };
-            let bars = if why is Cause::Crosses { Nature::Local } else { Nature::Stays };
-            let stays = if let Mover::Param(c) = m {
-                by.needs[u].iter().any(|n| n.of == c && n.is == What::Is(bars))
-            } else {
-                false
-            };
-            if stays { continue };
-            match (m, why) {
-                (Mover::Param(c), Elsewhere) => {
-                    whys.push(String::from_fmt(f"{cap(c)} resumes elsewhere"))
-                },
-                (Mover::Param(c), Cause::Given(op)) => whys.push(
-                    String::from_fmt(
-                        f"{cap(c)}.{cx.names.text(op)} holds its arguments across a migration",
-                    ),
-                ),
-                (Mover::Param(c), Cause::Crosses) => {
-                    whys.push(String::from_fmt(f"{cap(c)} not local"))
-                },
-                (Mover::Callback(_), _) => (),
-                _ => always = true,
-            }
-        };
-        if always {
-            whys.clear();
-            whys.push(String::from_str("always"))
-        };
+        let whys = held_by(cx, by, u, caps, i, always);
         because(f"holds {param_name(cx, p.name)} across a migration", &mut whys, out)
     }
+}
+
+// Why what parameter `i` of unit `u`, which takes `caps`, borrows is held there as the task moves, or what
+// its fields do; `always`: whatever its bounds say.
+fn held_by(
+    cx: &Cx,
+    by: &Told,
+    u: usize,
+    caps: Span<decl::CapParam>,
+    i: u32,
+    always: Bool,
+) -> Buf<String> with Alloc, Panic {
+    let always = always;
+    let cap = |c: u32| cx.names.text(rows(&cx.prog.caps, caps)[c].name);
+    let whys: Buf<String> = Buf::new();
+    for &(m, q, why) in &by.moves[u].whys {
+        if q != i { continue };
+        let bars = if why is Cause::Crosses { Nature::Local } else { Nature::Stays };
+        let stays = if let Mover::Param(c) = m {
+            by.needs[u].iter().any(|n| n.of == c && n.is == What::Is(bars))
+        } else {
+            false
+        };
+        if stays { continue };
+        match (m, why) {
+            (Mover::Param(c), Elsewhere) => {
+                whys.push(String::from_fmt(f"{cap(c)} resumes elsewhere"))
+            },
+            (Mover::Param(c), Cause::Given(op)) => whys.push(
+                String::from_fmt(
+                    f"{cap(c)}.{cx.names.text(op)} holds its arguments across a migration",
+                ),
+            ),
+            (Mover::Param(c), Cause::Crosses) => {
+                whys.push(String::from_fmt(f"{cap(c)} not local"))
+            },
+            (Mover::Callback(_), _) => (),
+            _ => always = true,
+        }
+    };
+    if always {
+        whys.clear();
+        whys.push(String::from_str("always"))
+    };
+    whys
 }
 
 // Which of the capabilities of unit `u` it enters beside what writes region storage.
