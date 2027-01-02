@@ -461,6 +461,8 @@ impl Captures {
             ensures: super::factstate::Ensured::default(),
             subjects: BTreeMap::new(),
             subject_lets: BTreeMap::new(),
+            literals: BTreeMap::new(),
+            literal_lets: BTreeMap::new(),
             destroyed_tparams: BTreeSet::new(),
             stored_tparams: BTreeMap::new(),
             destroy_pools: RefCell::default(),
@@ -1629,6 +1631,16 @@ impl<'p> Checker<'p> {
                 o.clone_from(flow.origins(*p));
             }
         }
+        // A shared borrow read out of a place is no borrow of what it was held in.
+        for (i, a) in args.iter().enumerate() {
+            if let (Some(own), Ty::Borrow(Mutability::Shared, ..)) = (&out.lent[i], &out.tys[i])
+                && a.is_place()
+            {
+                let there = flow.reach(own);
+                let stands = |x: &usize| ctx.locals[*x].kind == LocalKind::Referent;
+                out.origins[i].retain(|x| !stands(x) || there.contains(x));
+            }
+        }
         let literals = out.at_literal.iter_mut().flatten();
         for (id, o) in literals.filter_map(|l| l.copies.as_mut()) {
             o.clone_from(flow.origins(*id));
@@ -1683,7 +1695,10 @@ impl<'p> Checker<'p> {
                         || (ctx.scoped_caps().map(|(_, c)| c))
                             .any(|c| c.node.is_some_and(|n| held.contains(&n)) && self.cap_holds(c))
                 };
-                let behind = |ctx: &Ctx, b: &BTreeSet<usize>| self.behind_mut(ctx, flow, b);
+                let behind = |ctx: &Ctx, b: &BTreeSet<usize>| match past {
+                    true => self.behind_mut(ctx, flow, b),
+                    false => BTreeSet::new(),
+                };
                 ctx.kept_loan(flow, a, &out.origins[i], (behind, beside))
             } else {
                 None
@@ -1863,9 +1878,15 @@ impl<'p> Checker<'p> {
                     };
                     paths.iter().flat_map(below).collect()
                 });
+                // Past that place, where the `&mut`s held there lend.
+                let past = match (&c, borrows) {
+                    (Some(_), _) => BTreeSet::new(),
+                    (None, true) => ctx.held_exclusive(flow, &ctx.contents(flow, &a.origins[i])),
+                    (None, false) => ctx.held_exclusive(flow, &a.origins[i]),
+                };
                 let written = (args.get(i).filter(|_| c.is_none()))
                     .and_then(|x| self.callee_shapes(ctx, x, t));
-                self.retire_variants_by(ctx, flow, &g.writes, &writers, (written, &at));
+                self.retire_variants_by(ctx, flow, &g.writes, &writers, (written, (&at, &past)));
             }
         }
         // A capability's instance reaches region storage only through its state, which keeps
@@ -4391,6 +4412,7 @@ impl<'p> Checker<'p> {
         let mut there = ctx.storage_reach(flow, own);
         there.retain(|&s| {
             ctx.locals[s].kind != LocalKind::Frame
+                && !self.hides_only(ctx, s)
                 && (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
         });
         self.shape_of(ctx, there, false)

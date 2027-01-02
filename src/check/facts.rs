@@ -15,6 +15,9 @@ use std::fmt::Write as _;
 /// How many fields deep below a parameter a term counts as its entry value (`EntryTerms`).
 const ENTRY_FACT_DEPTH: usize = 3;
 
+/// What the name of a local that surface lowering makes starts with.
+const LOWERED: &str = "__p";
+
 impl Ctx {
     /// Local `id` itself, as a field path, and its type.
     fn local_path(&self, id: usize) -> (FieldPath, Cow<'_, Ty>) {
@@ -2818,6 +2821,21 @@ impl<'p> Checker<'p> {
                     .assume(Atom::Eq(Affine::term(t), Affine::term(*g)));
             }
         }
+    }
+
+    /// After local `id` is bound to `init`: what each field of a struct literal was given, of a
+    /// local that surface lowering names, which nothing writes or borrows (`Ctx::only_part`).
+    pub(super) fn tie_parts(&self, ctx: &mut Ctx, id: usize, init: &Expr) {
+        let parts = match &init.kind {
+            ExprKind::StructLit(_, _, fields) if ctx.locals[id].name.starts_with(LOWERED) => {
+                (fields.first()).and_then(|f| ctx.literals.get(&f.value.id).cloned())
+            }
+            _ => None,
+        };
+        match parts {
+            Some(p) => ctx.literal_lets.insert(id, p),
+            None => ctx.literal_lets.remove(&id),
+        };
     }
 
     /// After local `id` is bound to `init`, a call whose callee declares result facts: each

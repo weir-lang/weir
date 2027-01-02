@@ -232,6 +232,18 @@ impl Checker<'_> {
             && matches!(l.ty(), Ty::Borrow(Mutability::Shared, t, _) if self.idx.freezes(t))
     }
 
+    /// Whether frozen stand-in `x` holds no shape itself, and only values of type parameters may
+    /// lead on from it to one: the callers see what those borrow.
+    pub(super) fn hides_only(&self, ctx: &Ctx, x: usize) -> bool {
+        let Ty::Borrow(_, there, _) = ctx.locals[x].ty() else {
+            return false;
+        };
+        ctx.clause.is_none()
+            && self.frozen_stand_in(ctx, x)
+            && !self.idx.holds_variant(there)
+            && !self.borrows_concretely(there)
+    }
+
     /// The type parameter stand-in `x` stands for, if it is one: a parameter's referent whose
     /// type (through the borrow, for `*self` of `self: &mut Tree<T>`) holds no borrow position
     /// of its own (`*c` of `c: Tree<T>`), so whatever borrow it holds is inside a value of a

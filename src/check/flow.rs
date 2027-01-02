@@ -1653,6 +1653,10 @@ pub(super) struct Ctx {
     /// The subjects of the call a `let` bound each local to, which a `match` of the local
     /// binds while their terms still equal their ghosts (`Checker::subject_of`).
     pub(super) subject_lets: BTreeMap<usize, Rc<[super::factstate::Subject]>>,
+    /// What each field of a struct literal held once it was made, by the expression of its first
+    /// field, fresh at each evaluation; and of the local a `let` bound one to (`tie_parts`).
+    pub(super) literals: BTreeMap<ExprId, Rc<[super::factstate::Part]>>,
+    pub(super) literal_lets: BTreeMap<usize, Rc<[super::factstate::Part]>>,
     /// The type parameters of this unit a value it destroys may hold (R-TypeBound): a
     /// function's undeclared `drops` bound is checked at a call only for these.
     pub(super) destroyed_tparams: BTreeSet<String>,
@@ -2199,6 +2203,8 @@ impl Ctx {
             ensures: _,
             subjects: _,
             subject_lets: _,
+            literals: _,
+            literal_lets: _,
             destroyed_tparams: _,
             stored_tparams: _,
             destroy_pools: _,
@@ -2796,6 +2802,8 @@ impl Ctx {
             ensures: _,
             subjects: _,
             subject_lets: _,
+            literals: _,
+            literal_lets: _,
             destroyed_tparams: _,
             stored_tparams: _,
             destroy_pools: _,
