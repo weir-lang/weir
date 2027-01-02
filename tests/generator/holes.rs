@@ -467,6 +467,10 @@ holes! { |o, d|
     lock_payload_mut 30 [Loan] (o);
     handed_past_range 30 [Loan] (o);
     closure_beside_view 30 [Loan] (o);
+    payload_past_view 30 [Loan] (o);
+    holds_past_struct 30 [Loan] (o);
+    clause_keeps_past_range 30 [HandOut] (o);
+    closure_moves_handed 40 [Migrate] (o);
     told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
@@ -18323,6 +18327,165 @@ impl<S: Source> Gen<S> {
             "fn {name}[k: {kind}]() -> Int {{ let c = 1; let n = 2; let t = 3; {body} }}"
         ));
         let call = Val::int(format!("{name}[{cap}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17375 (R-Migrate clause 6): a closure handed to a function, a generic one or an
+    /// op moves the task by a handler it installs while it holds what it is handed, a borrow of
+    /// what an `Rc` holds: R-Migrate; unchecked, migration. The twins, one draw in three, hand
+    /// it a borrow of a local `Int`, or have it read that first and move with a copy: accepted,
+    /// quiet.
+    fn closure_moves_handed(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.root_cap(CapK::Alloc) else {
+            return;
+        };
+        let [e, h, f, name] = ["CmE", "CmH", "cm_f", "closure_moves_handed"].map(|n| self.fresh(n));
+        let at = self.rng.below(3);
+        // What a clause hands on pins its callback whatever it borrows.
+        let twin = match self.rng.below(6) {
+            0 if at == 2 => 1,
+            t => t,
+        };
+        let from = if twin == 0 { "&n" } else { "&*q" };
+        let x = if at == 1 { "*x" } else { "x" };
+        let body = match twin {
+            1 => format!("let c = *{x}; with h = {h} {{ h.ask(&c) }}"),
+            _ => format!("with h = {h} {{ h.ask({x}) }}"),
+        };
+        self.items
+            .push(format!("effect {e} {{ tail op ask(x: &Int) -> Int; }}"));
+        self.items.push(format!(
+            "handler {h} for {e} shared {{ tail ask(x: &Int) {{ with io = WorkStealing {{ io.readable(); *x }} }} }}"
+        ));
+        let call = match at {
+            0 => {
+                self.items.push(format!(
+                    "fn {f}(x: &Int, f: fn(&Int) -> Int) -> Int {{ f(x) }}"
+                ));
+                format!("{f}({from}, |x: &Int| -> Int {{ {body} }})")
+            }
+            1 => {
+                self.items.push(format!(
+                    "fn {f}<T: forget>(x: T, f: fn(&T) -> Int) -> Int {{ let r = f(&x); destroy x; r }}"
+                ));
+                format!("{f}<&Int>({from}, |x: &&Int| -> Int {{ {body} }})")
+            }
+            _ => {
+                let (g, r) = (self.fresh("CmG"), self.fresh("CmR"));
+                self.items.push(format!(
+                    "effect {g} {{ tail op go(x: &Int, f: fn(&Int) -> Int) -> Int; }}"
+                ));
+                self.items.push(format!(
+                    "handler {r} for {g} shared {{ tail go(x: &Int, f: fn(&Int) -> Int) {{ f(x) }} }}"
+                ));
+                format!("with g = {r} {{ g.go({from}, |x: &Int| -> Int {{ {body} }}) }}")
+            }
+        };
+        self.items.push(format!(
+            "fn {name}[k: Alloc]() -> Int {{ let n = 2; let q = rc[k](1); let v = {call}; destroy q; v +% n }}"
+        ));
+        let call = Val::int(format!("{name}[{al}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17378 (R-HandOut): a clause stores, through one argument, a borrow of what an
+    /// `&mut` in a slice points to that another lends, with no `keep` on its op: R-HandOut;
+    /// unchecked, frozen-referent. The twin, one draw in three, declares it `keep`, and what it
+    /// kept is read before the referent is written: accepted, quiet.
+    fn clause_keeps_past_range(&mut self, out: &mut Vec<String>) {
+        let Some(pn) = self.root_cap(CapK::Panic) else {
+            return;
+        };
+        let [e, h, name] = ["CkE", "CkH", "clause_keeps_past_range"].map(|n| self.fresh(n));
+        let (keep, end) = match self.rng.below(3) {
+            0 => ("keep ", "let r = *c; x = 7; r +% x"),
+            _ => ("", "x = 7; *c"),
+        };
+        self.items.push(format!(
+            "effect {e} {{ tail op put(o: &mut &Int, ps: {keep}&mut Slice &mut Int) -> Unit; }}"
+        ));
+        self.items.push(format!(
+            "handler {h}[p: Panic] for {e} {{ tail put(o: &mut &Int, ps: &mut Slice &mut Int) {{ let e = slice_ref_checked<&mut Int>[p](&*ps, 0usize); *o = &**e }} }}"
+        ));
+        self.items.push(format!(
+            "fn {name}[p: Panic]() -> Int {{ let z = 0; let x = 4; let c = &z; let a = [&mut x]; with h = {h}[p] {{ h.put(&mut c, array_view_mut(&mut a)) }}; {end} }}"
+        ));
+        let call = Val::int(format!("{name}[{pn}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17910 (R-Loan clause 32): storage comes to hold what a callee answers of `&c`,
+    /// where `c` holds an `&mut` taken through one of that storage's own, and is then handed on
+    /// whole to code that writes there: R-Loan; unchecked, frozen-referent. The twin, one draw in
+    /// three, has `c` hold an `&mut` of another storage: accepted, quiet.
+    fn holds_past_struct(&mut self, out: &mut Vec<String>) {
+        let [c, h, f, g, name] =
+            ["HsC", "HsH", "hs_f", "hs_g", "holds_past_struct"].map(|n| self.fresh(n));
+        let of = if self.rng.below(3) == 0 { "x" } else { "*h.v" };
+        let (ty, made, read) = match self.rng.below(2) {
+            0 => ("&mut Int", format!("&mut {of}"), "&*(*c).t"),
+            _ => ("&mut &mut Int", "&mut b".to_string(), "&**(*c).t"),
+        };
+        let b = match ty {
+            "&mut Int" => String::new(),
+            _ => format!("let b = &mut {of}; "),
+        };
+        self.items
+            .push(format!("struct {c}<T: forget>: forget {{ t: T }}"));
+        self.items
+            .push(format!("struct {h}: forget {{ v: &mut Int, p: &Int }}"));
+        self.items
+            .push(format!("fn {f}(c: &{c}<{ty}>) -> &Int {{ {read} }}"));
+        self.items.push(format!(
+            "fn {g}(h: &mut {h}) -> Int {{ let a = *(*h).p; *(*h).v = 9; a +% *(*h).p }}"
+        ));
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let y = 1; let x = 2; let v = 3; let h = {h} {{ v: &mut v, p: &y }}; {b}let c = {c}<{ty}> {{ t: {made} }}; h.p = {f}(&c); {g}(&mut h) }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17377 (R-Loan *Handing*): one call stores a borrow of `x` in an element, a plain
+    /// payload or a mutex, reached through a view, and the next is handed that element beside
+    /// `x` to write: R-Loan; unchecked, frozen-referent. The twin, one draw in three, writes
+    /// another local: accepted, quiet.
+    fn payload_past_view(&mut self, out: &mut Vec<String>) {
+        let (Some(lk), Some(pn)) = (self.root_cap(CapK::Lock), self.root_cap(CapK::Panic)) else {
+            return;
+        };
+        let [s, f, name] = ["PvS", "pv_f", "payload_past_view"].map(|n| self.fresh(n));
+        let to = if self.rng.below(3) == 0 { "y" } else { "x" };
+        let locks = self.rng.below(2) == 0;
+        self.items.push(format!("struct {s}: forget {{ p: &Int }}"));
+        let (made, el, call) = if locks {
+            self.items.push(format!(
+                "fn {f}[lk: Lock](m: &Mutex[{s}], w: &mut Int) -> Int {{ let a = lk.with_lock(&*m, |t: &mut {s}| -> Int {{ *(*t).p }}); *w = 9; let b = lk.with_lock(&*m, |t: &mut {s}| -> Int {{ let c = *(*t).p; (*t).p = &*w; c }}); a +% b }}"
+            ));
+            (
+                format!("mutex<{s}>({s} {{ p: &z }})"),
+                format!("Mutex[{s}]"),
+                format!("{f}[lk]"),
+            )
+        } else {
+            self.items.push(format!(
+                "fn {f}(t: &mut {s}, w: &mut Int) -> Int {{ let a = *(*t).p; *w = 9; let b = *(*t).p; (*t).p = &*w; a +% b }}"
+            ));
+            (format!("{s} {{ p: &z }}"), s.clone(), f.clone())
+        };
+        let (row, caps, lend) = if locks {
+            ("lk: Lock, ", format!("{lk}, "), "slice_ref_checked")
+        } else {
+            ("", String::new(), "slice_ref_mut_checked")
+        };
+        let of = if locks { "&*v" } else { "&mut *v" };
+        let hand = |w: &str| format!("{call}({lend}<{el}>[p]({of}, 0usize), &mut {w})");
+        self.items.push(format!(
+            "fn {name}[{row}p: Panic]() -> Int {{ let z = 1; let x = 2; let y = 3; let s = [{made}]; let v = slice_sub_mut_checked<{el}>[p](array_view_mut(&mut s), 0usize, 1usize); let a = {}; a +% {} }}",
+            hand("x"),
+            hand(to),
+        ));
+        let call = Val::int(format!("{name}[{caps}{pn}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

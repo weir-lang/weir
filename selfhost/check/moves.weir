@@ -59,6 +59,12 @@ pub enum Hold: forget copy {
     Frame(By),
     // A value of the type of the handler's `with`, where the program is published.
     Answer,
+    // What a parameter of the closure whose body is at row `.0` borrows.
+    Inner(u32),
+    // Something that stays on its thread, which a callback is handed.
+    Handed,
+    // Values of the `.0`th type parameter of the function, which a callback is handed.
+    Values(u32),
 }
 
 impl Eq for Hold = DeriveEq;
@@ -155,11 +161,19 @@ impl Eq for Whose = DeriveEq;
 struct Holding {
     all: Buf<(Hold, Whose)>,
     now: Whose,
+    // Whether who runs a closure is asked of what its own parameter borrows (`Hold::Inner`), as for what a
+    // point of its body holds or hands on.
+    asked: Bool,
 }
 
 impl Holding {
     fn new() -> Holding with Alloc {
-        Holding { all: Buf::new(), now: Whose::blank(Keeper::None) }
+        Holding { all: Buf::new(), now: Whose::blank(Keeper::None), asked: true }
+    }
+
+    // For what goes with a token, or with a value that ends, where nobody asks.
+    fn unasked() -> Holding with Alloc {
+        Holding { asked: false, ..Holding::new() }
     }
 
     fn add(&mut self, h: Hold) with Alloc {
@@ -236,6 +250,10 @@ pub struct Arg: forget copy {
     pub callback: Option<u32>,
     // What the aborts of its body carry.
     pub throws: Span<(Hold, Whose)>,
+    // Whether a value of a type parameter that its body is handed may hold a borrow.
+    pub deep: Bool,
+    // The local that it lends a part of, or the whole.
+    pub lends: Option<LocalId>,
 }
 
 pub struct Point: forget copy {
@@ -364,6 +382,8 @@ impl Moves {
             code: a.code,
             callback: a.callback,
             throws: put(&mut self.holds, rows(&from.holds, a.throws)),
+            deep: a.deep,
+            lends: a.lends,
         }
     }
 
@@ -1382,6 +1402,8 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                     code,
                     callback,
                     throws,
+                    deep: body.is_none_or(|b| lent_deep(cx, c.what, k, b)),
+                    lends: lent_of(cx, v),
                 })
             };
             runs
@@ -1421,6 +1443,8 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                     code: None,
                     callback: None,
                     throws: Span::none(),
+                    deep: true,
+                    lends: None,
                 })
             };
             Runs::Op(row::whose(cx, c), op, Span::none())
@@ -1450,6 +1474,8 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                 code: None,
                 callback: None,
                 throws: Span::none(),
+                deep: true,
+                lends: None,
             };
             args.push(none);
             Runs::Resume
@@ -1589,7 +1615,7 @@ fn borrowed(cx: &mut Cx, f: &Follow, s: &Nodes, runs: Runs, row: usize) -> Buf<(
     Alloc,
     Panic,
 {
-    let out = Holding::new();
+    let out = Holding::unasked();
     let Runs::Glue(a) = runs else { return out.done() };
     let of: Option<LocalId> = None;
     if row > 0 && let (Act::Ends(l, _) | Act::Gone(l, _)) = cx.here.trace.rows[row - 1].act {
@@ -1684,6 +1710,32 @@ fn since(cx: &Cx, used: &Buf<By>, bodies: &[(usize, usize)], row: usize) -> usiz
         }
     };
     out
+}
+
+// The local that borrow `v` lends, or a part of it.
+fn lent_of(cx: &Cx, v: ValId) -> Option<LocalId> with Panic {
+    if v == NONE { return None };
+    let p = origin::lent_place(&cx.here.trace, v)?;
+    if origin::is_local(p.root) && p.handle.is_none() { Some(p.root) } else { None }
+}
+
+// Whether a value of a type parameter of `c` may hold a borrow where that hands one to the closure `b`, its
+// argument `k`: by the types of that closure's parameters.
+fn lent_deep(cx: &mut Cx, c: Callee, k: usize, b: usize) -> Bool with Alloc, Panic {
+    let Callee::Fn(g) = c else { return true };
+    let p = rows(&cx.prog.params, cx.prog.fun(g).params).get(k).copied() ?? return true;
+    let Ty::Fn(f) = cx.ty(p.ty) else { return true };
+    let ds = Buf::from_slice(cx.types.tys(cx.types.fn_of(f).params));
+    let ls = Buf::from_slice(cx.here.trace.params_of(b));
+    if ds.len() != ls.len() { return true };
+    for &d in &ds, i in 0usize.. {
+        if !cx.types.has_params(d) { continue };
+        // The last comes first.
+        let t = cx.local_of(ls[ls.len() - 1 - i]).ty;
+        if let (Ty::Borrow(_, _), Ty::Borrow(_, u)) = (cx.ty(d), cx.ty(t)) { t = u };
+        if cx.borrows(t) { return true }
+    };
+    false
 }
 
 // What the `k`th parameter of `c` does with code.
@@ -2224,7 +2276,7 @@ fn lent(cx: &mut Cx, s: &Nodes, v: ValId) -> Buf<(Hold, Whose)> with Alloc, Pani
 
 // What the fields of instance `i` hold, whatever its clauses are given.
 fn fielded(cx: &mut Cx, s: &Nodes, i: InstId) -> Buf<(Hold, Whose)> with Alloc, Panic {
-    let out = Holding::new();
+    let out = Holding::unasked();
     for &o in &s.of(Node::State(i)) {
         if o.node == Node::Inst(i) || o.ended.is_some() { continue };
         holder(cx, s, o.node, &mut out)
@@ -2538,9 +2590,10 @@ fn said(cx: &mut Cx, n: Node, out: &mut Holding) -> Says with Alloc, Panic {
         Behind(l) => if let Some(p) = place_of(cx, l) {
             let is_code = cx.ty(cx.local_of(l).ty) is Ty::Fn(_);
             out.add(if is_code { Hold::Callback(p) } else { Hold::Behind(p) })
+        } else if let (true, Some(k)) = (out.asked, body_of(cx, l)) {
+            out.add(Hold::Inner(k))
         } else {
-            // A closure's own parameter: who runs the closure gives it, and is not asked. Its type names
-            // what it borrows.
+            // Of a closure's own parameter, whose type names what it borrows.
             out.now.at = Some(l);
             let t = cx.local_of(l).ty;
             typed(cx, t, out)
@@ -2568,6 +2621,13 @@ fn said(cx: &mut Cx, n: Node, out: &mut Holding) -> Says with Alloc, Panic {
         Lends(_) | Copies(_) | Was(_) => return Says::Went,
     };
     Says::Told
+}
+
+// The first row of the body of the closure that `l` is a parameter of.
+fn body_of(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
+    let t = &cx.here.trace;
+    let b = t.taken_by(l)?;
+    Some(origin::number(t.ran_by(b).0))
 }
 
 // The owner of region `r`: one of the unit's, or what a parameter's type names.
