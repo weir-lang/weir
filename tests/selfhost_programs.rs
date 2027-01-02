@@ -81,9 +81,9 @@ fn landing() -> Option<String> {
 /// Of `loads`, those a landing checks: a load is five minutes of a cpu, and nearly all of it is the
 /// checker's modules, which a dozen programs share. What may fail by the merge is a module it
 /// changes, or whose `.iface` it does, and one that names such a module; where it changes the Rust
-/// `weir` or std, every module, each program's own file in its turn (`selfhost::sample`). Each of
-/// those is in a load that is kept. All of them where no landing says what it changes, as on GitHub
-/// and in `just background`.
+/// `weir` or std, what the largest program reads, which is nearly every module, and every
+/// twentieth program, in turn (`selfhost::sample`). Each of those is in a load that is kept. All of
+/// them where no landing says what it changes, as on GitHub and in `just background`.
 fn owed<'a>(loads: &[&'a str], all: &[(String, String)]) -> Vec<&'a str> {
     let Some(since) = landing() else {
         return loads.to_vec();
@@ -113,19 +113,6 @@ fn picked<'a>(
         .map(module)
         .collect();
     let every = (changed.lines()).any(|f| f.starts_with("src/") || f.starts_with("std/"));
-    let turn: BTreeSet<String> = (loads.iter().enumerate())
-        .filter(|(i, _)| i % step == first)
-        .map(|(_, f)| module(f))
-        .collect();
-    let programs: BTreeSet<String> = loads.iter().map(|f| module(f)).collect();
-    let mut owed: BTreeSet<&str> = (uses.iter())
-        .filter(|(m, names)| {
-            moved.contains(*m)
-                || names.iter().any(|n| moved.contains(*n))
-                || every && (turn.contains(*m) || !programs.contains(*m))
-        })
-        .map(|(m, _)| m.as_str())
-        .collect();
     // What each load reads, itself first.
     let mut held: Vec<(&'a str, BTreeSet<&str>)> = (loads.iter())
         .map(|&f| {
@@ -141,6 +128,16 @@ fn picked<'a>(
             (f, seen)
         })
         .collect();
+    let largest = held.iter().max_by_key(|(_, h)| h.len()).expect("a program");
+    let turn = held.iter().skip(first).step_by(step);
+    let mut owed: BTreeSet<&str> = (uses.iter())
+        .filter(|(m, names)| moved.contains(*m) || names.iter().any(|n| moved.contains(*n)))
+        .map(|(m, _)| m.as_str())
+        .collect();
+    if every {
+        let itself = turn.filter_map(|(f, _)| Some(uses.get_key_value(&module(f))?.0.as_str()));
+        owed.extend(largest.1.iter().copied().chain(itself));
+    }
     let mut kept = Vec::new();
     while !owed.is_empty() {
         let most = held.iter().map(|(_, h)| h.intersection(&owed).count());
@@ -154,7 +151,8 @@ fn picked<'a>(
 }
 
 /// A landing that changes a module checks a program that reads it and each file that names it; one
-/// that changes the Rust `weir` every module; one that changes neither, nothing.
+/// that changes the Rust `weir` the largest program and the one whose turn it is; one that changes
+/// neither, nothing.
 #[test]
 fn a_landing_checks_what_it_may_break() {
     let all = [
