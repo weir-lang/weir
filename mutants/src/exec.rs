@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,8 +28,16 @@ fn stop_set() -> libc::sigset_t {
     }
 }
 
+static SCRATCH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Has a stop signal remove `scratch`, the pass's copies of the tree: two stopped passes left 293 GiB.
+pub fn clear_when_stopped(scratch: &Path) {
+    *SCRATCH.lock().unwrap_or_else(|p| p.into_inner()) = Some(scratch.to_path_buf());
+}
+
 /// Blocks the stop signals in this thread (call before any other thread starts, so all inherit
-/// it) and starts the thread that takes them: it kills every live child group and exits 130.
+/// it) and starts the thread that takes them: it kills every live child group, removes the
+/// scratch of `clear_when_stopped` and exits 130.
 pub fn handle_interrupts() {
     let set = stop_set();
     // SAFETY: masks the calling thread only; `set` is initialised.
@@ -40,6 +48,16 @@ pub fn handle_interrupts() {
         unsafe { libc::sigwait(&set, &mut sig) };
         eprintln!("weir-mutants: signal {sig}; stopping every test");
         kill_all();
+        if let Some(scratch) = &*SCRATCH.lock().unwrap_or_else(|p| p.into_inner()) {
+            // A worker may start another test before it sees its last one dead.
+            for _ in 0..50 {
+                if std::fs::remove_dir_all(scratch).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                kill_all();
+            }
+        }
         std::process::exit(130);
     });
 }

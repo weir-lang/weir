@@ -65,5 +65,5 @@ done
 if [ "$(git rev-parse --verify --quiet refs/weir/mutated || true)" = "$old" ]; then
     git update-ref refs/weir/mutated "$new" "$old"
 fi
-git reset -q --keep "$new"
+WEIR_INTEGRATOR=1 git reset -q --keep "$new"
 echo "linearize: master ${old:0:9} -> ${new:0:9}, $(git rev-list --count "$base..$new") commits since $upstream"
