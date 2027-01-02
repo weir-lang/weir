@@ -1,0 +1,73 @@
+// surface-only A-borrow-impls-std ✅ a `&T` is `Eq`, `Ord`, `Hash`, `Debug`, `Display` and `Clone` where `T` is, inside an `Option`, a tuple, a `Buf`, a set and a map's key, at any depth, and a byte view beside it keeps its own impls (decision 17707)
+//~ OUTCOME value ()
+//~ TRACE "Some(3) None (5, \"five\") [4, 8]", 9 2, "[\"apple\", \"fig\", \"pear\"] apple", 2 true, a2 b1, "\"fig\" b\"ab\" [b\"ab\", b\"c\"] [7]", Some(Point { x: 3 }) true 6
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
+use std::debug::{Debug, DeriveDebug};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert_eq};
+
+struct Point {
+    x: Int,
+}
+
+impl Debug for Point = DeriveDebug;
+
+impl Eq for Point = DeriveEq;
+
+impl Hash for Point = DeriveHash;
+
+fn show<T: Debug>(xs: &[T]) -> String with Alloc {
+    String::from_fmt(f"{xs.last():?}")
+}
+
+fn main() with Alloc, Panic {
+    let xs: Buf<Int> = Buf::from_slice(&[3, 9, 2, 4, 8]);
+    assert_eq(xs.get(0), Some(&3));
+    assert_eq(xs.get(9), None);
+    let (five, name) = (5, String::from_str("five"));
+    let even: Buf<&Int> = xs.iter().filter(|x| **x > 3 && **x < 9).collect();
+    event(String::from_fmt(f"{xs.first():?} {xs.get(9):?} {(&five, &name):?} {even:?}"));
+    event(String::from_fmt(f"{*(xs.iter().max() ?? &0)} {*(xs.iter().min() ?? &0)}"));
+    let fruit: Buf<String> = Buf::new();
+    for s in ["pear", "fig", "apple"] { fruit.push(String::from_str(s)) };
+    let names: Buf<&String> = fruit.iter().collect();
+    names.sort();
+    event(String::from_fmt(f"{names:?} {&names[0]}"));
+    let points: Buf<Point> = Buf::new();
+    for x in [1, 3, 1] { points.push(Point { x }) };
+    let seen: HashSet<&Point> = HashSet::new();
+    for p in &points {
+        seen.insert(p);
+    };
+    event(String::from_fmt(f"{seen.len()} {seen.contains(&points.last().expect("three"))}"));
+    let words: Buf<String> = Buf::new();
+    for s in ["a", "b", "a"] { words.push(String::from_str(s)) };
+    let count: HashMap<&[u8], Int> = HashMap::new();
+    let by_name: HashMap<&String, Int> = HashMap::new();
+    for w in &words {
+        *by_name.get_or_insert(w, 0) += 1;
+        *count.get_or_insert(w.as_bytes(), 0) += 1
+    };
+    assert_eq(count.len(), by_name.len());
+    let (a, b) = (&words[0], &words[1]);
+    event(String::from_fmt(f"a{by_name.get(&a).copied() ?? 0} b{by_name.get(&b).copied() ?? 0}"));
+    let view: &[u8] = b"ab";
+    let (one, two) = (&names, &view);
+    let far: Buf<& &[u8]> = Buf::new();
+    let c: &[u8] = b"c";
+    far.push(two);
+    far.push(&c);
+    let seven = 7;
+    let deep = & &seven;
+    event(String::from_fmt(f"{&one[1]:?} {two:?} {far:?} {Buf::from_slice(&[&deep]):?}"));
+    let same = even.clone();
+    assert_eq(same == even, true);
+    event(
+        String::from_fmt(
+            f"{show(&points[1..2])} {Some(&five) < Some(&6)} {Some(&6).clone().copied() ?? 0}",
+        ),
+    )
+}

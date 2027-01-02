@@ -19,6 +19,7 @@ use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{Display, String};
 use ast::{Program};
+use check::decl::{EffectAt};
 use check::order::{ordered};
 use check::quote;
 use check::quote::{AT_CALL, Quotes, Site};
@@ -253,6 +254,9 @@ pub struct Told {
     pub unlists: u32,
     // The type parameter, and its declaration, whose missing `owned` causes it (`Told::owned`).
     pub lacks: Option<(u32, String)>,
+    // The trait at the type it comes down to, regions aside, that nothing declares, and how many
+    // requirements lie between: of those of one expression, the nearest is told (`repeated`).
+    pub root: Option<(EffectAt, u32)>,
     // What a surface program would write to be rid of it, which its text shows where (elab::remedy).
     pub cures: Buf<Cure>,
     // The values that what may abort finds unguarded.
@@ -287,13 +291,29 @@ pub enum Cure {
     // bound that the text says more of.
     Bounds(u32, String),
     Narrows(Narrow),
-    // The struct or the enum of this name gets an `impl` of `Debug`, or else `Display`; `why` its fields
-    // let it derive none.
-    Implements { of: String, debug: Bool, why: Option<String> },
+    // The struct or the enum of this name gets an `impl` of the `tr`th of `STD_TRAITS`; `why` its
+    // fields let it derive none; `shows`, where it has a `Debug` for want of a `Display`.
+    Implements { of: String, tr: usize, why: Option<String>, shows: Bool },
+    // What an `&mut` reaches is handed on by a shared borrow, which has the `impl` it lacks.
+    Reborrows,
+    // The values of a type parameter are compared themselves, which its bound serves, and nothing that
+    // is built from them.
+    Compares,
     Requires(Requires),
     // The unused capability of this effect goes, whose name in the text may stand for others too.
     Unlists(String),
 }
+
+// The traits of std whose missing `impl` is written for the author: the name in Core W and in its
+// module, that, and its derive, where it has one. `Debug` is the first.
+pub const STD_TRAITS: [(Str, Str, Str, Str); 6] = [
+    ("Debug__std__debug", "Debug", "std::debug", "DeriveDebug"),
+    ("Display__std__string", "Display", "std::string", ""),
+    ("Eq__std__cmp", "Eq", "std::cmp", "DeriveEq"),
+    ("Ord__std__cmp", "Ord", "std::cmp", "DeriveOrd"),
+    ("Hash__std__cmp", "Hash", "std::cmp", "DeriveHash"),
+    ("Clone__std__clone", "Clone", "std::clone", "DeriveClone"),
+];
 
 impl Clone for Requires = DeriveClone;
 
@@ -341,6 +361,7 @@ pub fn told<T: Display>(text: &T) -> Told with Alloc {
         fixes: Buf::new(),
         unlists: NOWHERE,
         lacks: None,
+        root: None,
         cures: Buf::new(),
         bare: Buf::new(),
         instead: None,
@@ -661,6 +682,12 @@ pub fn diagnostics(
         };
         one.push(f)
     };
+    let again = repeated(&one, places);
+    let k = 0usize;
+    one.retain(|_| {
+        k += 1;
+        !again.contains(&(k - 1))
+    });
     let quotes = Quotes::new(p, surface);
     for f in &mut one { each_text(&mut f.told, |t| quotes.wants(t, places, sources)) };
     quotes.reads(p);
@@ -713,6 +740,29 @@ pub fn diagnostics(
         out.push(d)
     };
     out
+}
+
+// Those of `found` that say again what an expression lacks (`Told::root`): of `println(f"{x:?}")`'s,
+// whose every call lacks the `Debug` of `x`, all but the hole's.
+fn repeated(found: &Buf<Found>, places: &Places) -> Buf<usize> with Alloc, Panic {
+    // How far each is from what it lacks, its length and its place among them.
+    let order: Buf<(u32, u32, usize, EffectAt, Place)> = Buf::new();
+    for (i, f) in found.iter().enumerate() {
+        let (root, above) = f.told.root ?? continue;
+        let p = place(places, f.at);
+        order.push((above, p.hi - p.lo, i, root, p))
+    };
+    order.sort_by_key(|o| (o.0, o.1, o.2));
+    let (told, again): (Buf<(EffectAt, Place)>, Buf<usize>) = (Buf::new(), Buf::new());
+    let within = |p: &Place, q: &Place| p.file == q.file && q.lo <= p.lo && p.hi <= q.hi;
+    for (_, _, i, root, p) in &order {
+        if told.iter().any(|(r, q)| r == root && (within(p, q) || within(q, p))) {
+            again.push(*i)
+        } else {
+            told.push((*root, *p))
+        }
+    };
+    again
 }
 
 // The declaration of the type parameter whose name is at `p`, with its bound.
