@@ -469,6 +469,7 @@ holes! { |o, d|
     closure_beside_view 30 [Loan] (o);
     payload_past_view 30 [Loan] (o);
     holds_past_struct 30 [Loan] (o);
+    lock_keeps_from_loop 30 [ClosureBorrow] (o);
     clause_keeps_past_range 30 [HandOut] (o);
     closure_moves_handed 40 [Migrate] (o);
     told_past 30 [Loan] (o);
@@ -18411,6 +18412,29 @@ impl<S: Source> Gen<S> {
             "fn {name}[p: Panic]() -> Int {{ let z = 0; let x = 4; let c = &z; let a = [&mut x]; with h = {h}[p] {{ h.put(&mut c, array_view_mut(&mut a)) }}; {end} }}"
         ));
         let call = Val::int(format!("{name}[{pn}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17912 (W-ClosureBorrow): in a loop, a callee stores through an `&mut` in a struct
+    /// a borrow of a closure's local in a lock's payload: W-ClosureBorrow; unchecked,
+    /// borrow-liveness. The twin, one draw in three, stores one of a local that outlives the
+    /// mutex: accepted, quiet.
+    fn lock_keeps_from_loop(&mut self, out: &mut Vec<String>) {
+        let Some(lk) = self.root_cap(CapK::Lock) else {
+            return;
+        };
+        let [s, f, name] = ["LlS", "ll_f", "lock_keeps_from_loop"].map(|n| self.fresh(n));
+        let from = if self.rng.below(3) == 0 { "&z" } else { "&w" };
+        self.items.push(format!(
+            "struct {s}: forget {{ out: &mut &Int, from: &Int }}"
+        ));
+        self.items.push(format!(
+            "fn {f}(s: &mut {s}) -> Unit {{ *(*s).out = (*s).from }}"
+        ));
+        self.items.push(format!(
+            "fn {name}[l: Lock]() -> Int {{ let z = 2; let m = mutex<&Int>(&z); l.with_lock(&m, |p: &mut &Int| -> Int {{ {{ let w = 1; for i in 0usize..2usize {{ let s = {s} {{ out: &mut *p, from: {from} }}; {f}(&mut s) }} }}; **p }}) }}"
+        ));
+        let call = Val::int(format!("{name}[{lk}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

@@ -3514,7 +3514,10 @@ impl<'p> Checker<'p> {
                     || a.within.contains(&o) && (!holds || held_here(o))
             };
             let mut kept: BTreeSet<usize> = (origins.iter().copied())
-                .filter(|&o| !again.as_ref().is_some_and(|a| held_again(a, o)))
+                .filter(|&o| {
+                    !again.as_ref().is_some_and(|a| held_again(a, o))
+                        || self.never_held(ctx, flow, h, o)
+                })
                 .collect();
             match held {
                 Some(t) if !self.carries_borrow(t) => {
@@ -3542,6 +3545,27 @@ impl<'p> Checker<'p> {
             gains.entry(h).or_default().extend(kept);
         }
         gains
+    }
+
+    /// Whether node `h` may hold no borrow of `o`, which a store into it is told of
+    /// (`gain_origins`). A loop's body is checked on what its last pass left, where `h` holds
+    /// `o` by the store that is to be refused: it is none that `h` holds already.
+    fn never_held(&self, ctx: &Ctx, flow: &Flow, h: usize, o: usize) -> bool {
+        if ctx.loan_marker(o) {
+            return false;
+        }
+        if ctx.locals[h].captured {
+            return !ctx.locals[o].captured;
+        }
+        ctx.only_gains(h) && {
+            let reached = flow.reach(&BTreeSet::from([o]));
+            // What the state lends of itself is told of by another rule, where at all.
+            let own = OpResult {
+                state: true,
+                ..OpResult::default()
+            };
+            (ctx.left_behind(flow, reached.iter().copied(), own)).is_some()
+        }
     }
 
     /// Whether capability state `s` stands for holder positions: its capability's
