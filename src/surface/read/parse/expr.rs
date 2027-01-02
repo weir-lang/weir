@@ -327,7 +327,11 @@ impl<'s> Parser<'s> {
     /// An operand of `&&`: in a condition, `let pattern = scrutinee` too.
     fn and_operand(&mut self) -> PResult<()> {
         if !(self.in_cond && self.is_kw("let")) {
-            return self.cmp_expr();
+            // What the operand holds (a `return`'s value, a closure's body) is none of the chain.
+            let in_cond = std::mem::take(&mut self.in_cond);
+            let r = self.cmp_expr();
+            self.in_cond = in_cond;
+            return r;
         }
         self.sub(SyntaxKind::LetCond, |p| {
             p.bump_kw();

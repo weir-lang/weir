@@ -256,6 +256,13 @@ pub(super) struct CallbackSummary {
     /// Parameters, by index, whose referent (or a callback's captures) the body holds across a
     /// call of the callback, or hands it there (`pin_handed`).
     pub(super) holds: BTreeSet<usize>,
+    /// The body hands the callback some of what `pinned` says may not move, not only holds it
+    /// beside the call: a closure may not move the task by a handler it installs either, which
+    /// moves its own frames alone.
+    pub(super) handed: bool,
+    /// The type parameters of which the body hands it values, or a borrow of one, that may move
+    /// where the type supplied may.
+    pub(super) handed_of: BTreeSet<String>,
     /// Some call of the callback runs under a lock (`with_lock`, R-Envelope clause 8): a
     /// closure supplied for it reaches no scheduling point and does not migrate the task, even
     /// through a handler it installs.
@@ -293,6 +300,8 @@ impl PartialEq for CallbackSummary {
             given,
             pinned,
             holds,
+            handed,
+            handed_of,
             locked,
             aborts_held,
             tasks,
@@ -307,6 +316,8 @@ impl PartialEq for CallbackSummary {
             && pinned.len() == o.pinned.len()
             && (pinned.iter().zip(&o.pinned)).all(|((_, m, f), (_, n, g))| m == n && f == g)
             && *holds == o.holds
+            && *handed == o.handed
+            && *handed_of == o.handed_of
             && *locked == o.locked
             && *aborts_held == o.aborts_held
             && *tasks == o.tasks
@@ -799,6 +810,8 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
                     given: BTreeSet::new(),
                     pinned: Vec::new(),
                     holds: BTreeSet::new(),
+                    handed: false,
+                    handed_of: BTreeSet::new(),
                     locked: false,
                     aborts_held: Fact::new(),
                     tasks: BTreeSet::new(),
