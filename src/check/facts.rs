@@ -837,7 +837,7 @@ impl<'p> Checker<'p> {
         };
         root == id
             || deref
-                && (self.may_be_unfollowed(ctx, flow, &ctx.fields.borrow().path(i))
+                && (self.may_be_unfollowed(ctx, flow, ctx.fields.borrow().path(i))
                     || self.reaches(ctx, flow, root, &self.place_storage(ctx, flow, place)))
     }
 
@@ -1068,7 +1068,10 @@ impl<'p> Checker<'p> {
                     let o = &origins[i];
                     if self.shows_mut(held) {
                         writes.extend(self.value_writes(ctx, flow, (&None, ty, o), ws));
-                    } else if alone && foots.get(i).is_none_or(|f| **f != *Footprint::NONE) {
+                    } else if alone
+                        && !matches!(arg.kind, ExprKind::Field(..) | ExprKind::Deref(..))
+                        && foots.get(i).is_none_or(|f| **f != *Footprint::NONE)
+                    {
                         let there = self.value_writes(ctx, flow, (&None, ty, o), ws);
                         self.forget_pointed(ctx, flow, &there);
                     }
