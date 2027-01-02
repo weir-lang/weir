@@ -210,6 +210,8 @@ case $1 in
         if [ -n "${WEIR_BLESS:-}" ]; then { grep -v '^\*\*' docs/corpus.md; find tests/corpus -name '*.w' | sort | sed 's/.*/**&** ✅/'; } >docs/corpus.md.new; mv docs/corpus.md.new docs/corpus.md; exit 0; fi
         case " $* " in
             *" --no-run "*) for b in "$LAND_TEST_BINS"/*; do printf '{"reason":"compiler-artifact","target":{"kind":["test"],"name":"%s"},"executable":"%s"}\n' "${b##*/}" "$b"; done; exit 0 ;;
+            # Of selfhost/'s suites, which one names, there is none here.
+            *" --test "*) exit 0 ;;
             *" --config "*)
                 runner=$(sed -n "s/.*runner = \['\([^']*\)'\].*/\1/p" <<<"$*")
                 for b in "$LAND_TEST_BINS"/*; do LAND_TEST_CARGO_ENV=1 "$runner" "$b" --quiet || exit 101; done; exit 0 ;;
