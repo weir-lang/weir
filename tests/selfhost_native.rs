@@ -834,9 +834,9 @@ fn write_refusals(mut refused: Vec<String>) {
     }
 }
 
-/// A program no sample holds: its handlers make an instance of half the checker each, 613 MB of IR
-/// by weirc and more by `weir build`, all of it in this process, and GitHub's runner of 16 GB ended
-/// wherever the sample's turn drew it.
+/// A program no sample holds: its handlers make an instance of half the checker each. weirc makes
+/// 613 MB of IR of it, and `weir build`'s lowering, done in this process, passes 13 GB: GitHub's
+/// runner of 16 GB ended wherever a sample's turn drew it.
 const WIDE: &str = "selfhost/fuzz.weir";
 
 /// The part of `files` this run judges (`selfhost::sample`), and whether it is the whole: the counts
