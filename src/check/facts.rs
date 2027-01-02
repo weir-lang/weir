@@ -1072,7 +1072,7 @@ impl<'p> Checker<'p> {
                     if self.shows_mut(held) {
                         writes.extend(self.value_writes(ctx, flow, (&None, ty, o), ws));
                     } else if alone
-                        && !matches!(arg.kind, ExprKind::Field(..) | ExprKind::Deref(..))
+                        && !arg.is_place()
                         && foots.get(i).is_none_or(|f| **f != *Footprint::NONE)
                     {
                         let there = self.value_writes(ctx, flow, (&None, ty, o), ws);

@@ -58,6 +58,8 @@ record!(CallbackSummary {
     given,
     pinned,
     holds,
+    handed,
+    handed_of,
     locked,
     aborts_held,
     tasks,

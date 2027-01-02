@@ -358,6 +358,8 @@ pub struct Lending {
     // The rows whose calls lent ranges that the facts keep apart (R-Disjoint clause 3), and the row
     // that lends.
     pub kept: Buf<(u32, u32)>,
+    // The loans of what a borrow past an `Rc` leads to, which nothing writes by that one.
+    counted: BitSet<Dep>,
     row: u32,
     // What a slice that one of several paths gave may start at, which is told by its number here.
     starts: Buf<Buf<Option<Dep>>>,
@@ -409,6 +411,7 @@ impl Lending {
             ways: Buf::new(),
             captives: BitSet::new(),
             kept: Buf::new(),
+            counted: BitSet::new(),
             starts: Buf::new(),
             row: 0,
             news: false,
@@ -870,8 +873,12 @@ impl Lending {
         if own.is_empty() { own = s.base.clone() };
         for d in &own {
             let u = self.stood(cx, d) ?? return true;
-            let u = self.at_path(cx, u, &s.path) ?? return true;
-            if self.pointing.reaches(cx, t, u) { return true }
+            // Where no type tells what lies there, it does not borrow what it cannot hold a borrow of.
+            let may = match self.at_path(cx, u, &s.path) {
+                Some(u) => self.pointing.reaches(cx, t, u),
+                None => self.fits(cx, t, d),
+            };
+            if may { return true }
         };
         s.base.is_empty()
     }
@@ -1287,6 +1294,23 @@ impl Lending {
         self.walks(cx, p.root, &steps)
     }
 
+    pub fn counts(&mut self, d: Dep) with Alloc {
+        self.counted.insert(d);
+    }
+
+    // The place `p` past a handle, as what it is only read through leads there.
+    pub fn past_shared(&mut self, cx: &mut Cx, p: Place) -> Option<Spot> with Alloc, Panic {
+        let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+        let first = steps.iter().position(|s| *s is Step::Handle(_))?;
+        // The storage of any other handle is a region's, which no name here is of.
+        let Step::Handle(h) = steps[first] else { return None };
+        if !(cx.ty(h) is Ty::Rc(_, _, _)) { return None };
+        for s in &mut steps[first..] { if *s is Step::Star { *s = Step::Frozen } };
+        let (s, _) = self.walks(cx, p.root, &steps)?;
+        if s.base.is_empty() || steps.last() is Some(Step::Handle(_)) { return None };
+        Some(s)
+    }
+
     // The way to the place `p`, said though its path says as much.
     pub fn way_to(&mut self, cx: &mut Cx, p: Place) -> Option<Way> with Alloc, Panic {
         if p.root == SELF || own_field(cx, p.root).is_some() { return None };
@@ -1664,7 +1688,10 @@ impl Lending {
         while let Some(of) = d {
             if of != NEW && LOANS.0 <= of.0 { return out };
             let row = if of == NEW { Some(self.row) } else { self.loan(of).map(|l| l.row) };
-            out.push((row ?? return out, up));
+            // One of several starts that a pass before this one named may be another by now.
+            let before = of != NEW && self.loan(of).is_some_and(|l| l.before);
+            let varies = before && up.is_some_and(|u| LOANS.0 <= u.0);
+            out.push((row ?? return out, if varies { Some(NEW) } else { up }));
             // A loop's pass may have taken it through itself, and of two ranges it is of neither.
             if up.is_some_and(|u| LOANS.0 <= u.0 || of != NEW && u.0 >= of.0) { return out };
             d = up;
@@ -1983,6 +2010,10 @@ impl Lending {
             if self.captured.contains(d) || keep.contains(d) { continue };
             let apart = self.is_parted(d, at.way.as_ref());
             let l = self.loan(d) ?? continue;
+            // A copy of that borrow is refused where it is made (W-Type clause 15).
+            if self.counted.contains(d) && self.exclusive(&l.at.through).is_subset(&s.through) {
+                continue
+            };
             let frozen = !l.excl
                 && (self.freezes(l, &through) && !self.is_locked(l, &through)
                     || self.is_field(l, &at));

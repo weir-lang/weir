@@ -1926,13 +1926,29 @@ fn keeps(cx: &mut Cx, r: &mut Run, c: &Called, args: &mut Buf<Arg>, e: End) with
 fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> with Alloc, Panic {
     if a.v == NONE || cx.ty(a.ty) is Fn(_) { return None };
     // One that lends shared leads the callee through the `&mut`s behind it too, which it may read past.
-    let shared = !into::lends_mut(cx, a.ty) || leads_past_shared(cx, a.ty);
+    let far = leads_past_shared(cx, a.ty);
+    let shared = !into::lends_mut(cx, a.ty) || far;
     let past = if let Borrow(Mutability::Mut, u) = cx.ty(a.ty) { cx.has_mut(u) } else { true };
     let behind = if shared { leads_to_mut(cx, a.ty) } else { past };
     // Nor is it known where in the operand's a slice starts that the callee keeps.
     if !behind && !may_slice(cx, a.ty) { return None };
     let own = r.u.top(&r.u.exclusive(&if shared { a.reach.clone() } else { r.u.own(&a.of) }));
     let excl = !own.is_empty();
+    // The last one taken says nothing of where an `&mut` past a shared borrow leads, though it was taken
+    // through that.
+    if far {
+        let there: BitSet<Dep> = BitSet::new();
+        for d in &own {
+            let l = r.u.loan(d) ?? continue;
+            there.union_with(&l.at.storage());
+            there.union_with(&l.at.behind)
+        };
+        for d in &r.u.exclusive(&a.reach) {
+            if r.u.loan(d).is_some_and(|l| !excl::meets(&l.at.base, &there)) {
+                own.insert(d);
+            }
+        }
+    };
     if !excl && !behind { own = r.u.top(&r.u.loans_of(&a.of)) };
     let at: Option<Spot> = None;
     for l in &own {
