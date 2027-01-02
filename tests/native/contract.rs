@@ -5,15 +5,15 @@
 //! built and run by their differentials (tests/native.rs). Lowering is where `weir build`
 //! refuses (`native::emit_llvm`, exit 2), so each program is checked and lowered once, no binary
 //! built; a file with no `main` is a module some program loads, and is not loaded alone. A
-//! landing lowers the self-hosted programs, whose checks take minutes, as it runs the other sets
-//! (`Landing`).
+//! landing lowers the self-hosted programs it changes and a tenth of the rest (`sampled`): one takes
+//! up to twenty minutes, and the suites of selfhost/ check each and build two of them.
 
 use std::path::Path;
 
 use weir::native::{self, EmitOpts, Target};
 
 use super::common::{self, par_map, programs_under};
-use super::{covered, file_analysis};
+use super::{file_analysis, sampled};
 
 /// The programs `weir build` refuses though `weir check` accepts them, by path, each with the
 /// start of its refusal and why lowering cannot do better yet. The list only shrinks: a
@@ -62,7 +62,7 @@ fn checked_programs_lower() {
     if std::env::var_os("WEIR_TEST_SMALL_HOST").is_none() {
         let mut selfhost = Vec::new();
         programs_under(&root.join("selfhost"), &mut selfhost);
-        files.extend(covered(selfhost));
+        files.extend(sampled(selfhost));
     }
     files.sort();
     files.dedup();
