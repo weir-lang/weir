@@ -169,7 +169,11 @@ pub(super) struct Timers {
 impl Timers {
     /// An entry completes, `ends` whether as a timer at its deadline.
     pub(super) fn completes(&mut self, ends: bool) {
-        self.ended = if ends { self.ended.saturating_add(1) } else { 0 };
+        self.ended = if ends {
+            self.ended.saturating_add(1)
+        } else {
+            0
+        };
         self.gave = false;
     }
 }
