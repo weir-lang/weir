@@ -2,6 +2,8 @@
 //! suspension state holds and those left behind, and what a task on another thread captures.
 
 use super::*;
+use crate::check::loanstate::LoanPlace;
+use crate::check::path::is_elements;
 
 impl<'p> Checker<'p> {
     /// Whether code after the current point reads field `name` of `self`, one of `fields`.
@@ -403,6 +405,67 @@ impl<'p> Checker<'p> {
         self.non_portable_reach(ctx, flow, None, origins)
     }
 
+    /// Adds to `pin` that the callback is handed what `origins` reach, as far as that may not
+    /// move: always, or where the values of the type parameters in its type may not. Of storage
+    /// that a borrow handed there lends a field or an element of (`lent`), that one's type says
+    /// which.
+    pub(in crate::check) fn hand_over(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        origins: &BTreeSet<usize>,
+        lent: Option<&LoanPlace>,
+        pin: &mut Pin,
+    ) {
+        let reached = flow.reach(origins);
+        for d in reached.iter().copied() {
+            if !self.stays(ctx, flow, (None, origins, &reached), d) {
+                continue;
+            }
+            let l = &ctx.locals[d];
+            let plain = l.closure.is_none()
+                && !matches!(
+                    l.kind,
+                    LocalKind::State | LocalKind::SelfState | LocalKind::Instance
+                );
+            match plain.then(|| self.portable_but_for(l.ty())).flatten() {
+                Some(of) => {
+                    let plain = |s: &Step| matches!(s, Step::Field(_)) || is_elements(s);
+                    let part = (lent.filter(|p| p.base.contains(&d) && p.path.iter().all(plain)))
+                        .and_then(|p| self.ty_at_path(l.ty(), &p.path));
+                    pin.handed_of
+                        .extend(part.map_or(of, |t| self.unportable_params(&t)));
+                }
+                None => pin.handed = true,
+            }
+        }
+    }
+
+    /// The type parameters of this code that type `ty`, which may not move, may not move for:
+    /// none where it may not whatever they are.
+    pub(in crate::check) fn portable_but_for(&self, ty: &Ty) -> Option<BTreeSet<String>> {
+        let tps = self.scope.tparams.tps();
+        let of = self.unportable_params(ty);
+        let filled: Vec<_> = of.iter().map(|t| (t.as_str(), Ty::Int)).collect();
+        (!of.is_empty() && self.idx.portable_with(&ty.subst_ty(&filled), tps)).then_some(of)
+    }
+
+    /// The type parameters of this code in `ty` whose values may not move.
+    pub(in crate::check) fn unportable_params(&self, ty: &Ty) -> BTreeSet<String> {
+        fn walk(ty: &Ty, out: &mut BTreeSet<String>) {
+            if let Ty::Param(t) = ty {
+                out.insert(t.clone());
+            }
+            for t in ty.children() {
+                walk(t, out);
+            }
+        }
+        let mut of = BTreeSet::new();
+        walk(ty, &mut of);
+        of.retain(|t| !self.portable(&Ty::Param(t.clone())));
+        of
+    }
+
     /// `non_portable_dep` for what node `of` depends on (`origins`, its origins): an instance's
     /// fields, a captured local's referents.
     pub(in crate::check) fn non_portable_dep_of(
@@ -422,12 +485,21 @@ impl<'p> Checker<'p> {
         origins: &BTreeSet<usize>,
     ) -> Option<usize> {
         let reached = flow.reach(origins);
-        (reached.iter().copied()).find(|&o| {
-            !self.shallow_portable(ctx, o)
-                || (ctx.locals[o].kind == LocalKind::Instance
-                    && ctx.unportable_instances(o).next().is_some()
-                    && ctx.may_enter(flow, of, origins, &reached, o))
-        })
+        (reached.iter().copied()).find(|&o| self.stays(ctx, flow, (of, origins, &reached), o))
+    }
+
+    /// Whether node `o` may not move, among what `origins` reach.
+    fn stays(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (of, origins, reached): (Option<usize>, &BTreeSet<usize>, &BTreeSet<usize>),
+        o: usize,
+    ) -> bool {
+        !self.shallow_portable(ctx, o)
+            || (ctx.locals[o].kind == LocalKind::Instance
+                && ctx.unportable_instances(o).next().is_some()
+                && ctx.may_enter(flow, of, origins, reached, o))
     }
 
     /// Whether local `id`'s own value may move to another thread, apart from what it borrows.

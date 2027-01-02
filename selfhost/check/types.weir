@@ -681,6 +681,37 @@ impl Types {
         }
     }
 
+    // The type parameters that `t` names, in `out`, each once.
+    pub fn params(&self, t: TyId, out: &mut Buf<ParamId>) with Alloc, Panic {
+        if !self.has_params(t) { return };
+        match self.get(t) {
+            Ty::Param(p) => if !out.contains(&p) { out.push(p) },
+            Ty::Named(_, _, ts) | Ty::Owner(_, _, ts) => {
+                for &u in self.tys(ts) { self.params(u, out) }
+            },
+            Ty::Boxed(_, u) | Ty::Ref(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => {
+                self.params(u, out)
+            },
+            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) => self.params(
+                u,
+                out,
+            ),
+            Ty::Mutex(u) | Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => self.params(
+                u,
+                out,
+            ),
+            Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+                let f = self.fn_of(f);
+                for &c in self.caps.at(f.caps) {
+                    for &u in self.tys(c.args) { self.params(u, out) }
+                };
+                for &u in self.tys(f.params) { self.params(u, out) };
+                self.params(f.ret, out)
+            },
+            _ => (),
+        }
+    }
+
     fn fn_regions(&self, f: FnTyId, depth: u32, out: &mut Buf<Region>) with Alloc, Panic {
         let f = self.fn_of(f);
         let depth = if f.regions == 0 { depth } else { depth + 1 };
