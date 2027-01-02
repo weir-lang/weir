@@ -1059,6 +1059,7 @@ impl<'p> Checker<'p> {
             perform: None,
             apart: &[],
             lockless: false,
+            stored: None,
         };
         let footed = (&fpts[..], &[][..], &[][..]);
         let types = (ArgTypes::Deferred, seed);

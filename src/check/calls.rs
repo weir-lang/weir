@@ -46,6 +46,9 @@ pub(super) struct Seed<'a> {
     pub(super) apart: &'a [bool],
     /// Whether what takes the arguments is a built-in, which locks no mutex it is lent.
     pub(super) lockless: bool,
+    /// What it stores of one argument in another (`Args::gains`), where it is seen and answers no
+    /// borrow: two it stores nothing of in each other go by R-Loan clause 33.
+    pub(super) stored: Option<&'a BTreeMap<usize, BTreeSet<usize>>>,
 }
 
 impl Seed<'_> {
@@ -59,6 +62,7 @@ impl Seed<'_> {
         perform: None,
         apart: &[],
         lockless: false,
+        stored: None,
     };
 }
 
@@ -2056,6 +2060,12 @@ impl<'p> Checker<'p> {
         let by_ways = |i: usize, j: usize, w: &Foot, g: &Foot| {
             (a.origins.get(i).zip(a.origins.get(j)))
                 .is_some_and(|(x, y)| self.ways_part(ctx, flow, (&w.writes, x), (&g.reach, y)))
+                // Nor do two parts of one value, where neither comes to hold of the other
+                // (clause 33).
+                || seed.stored.is_some_and(|stored| {
+                    let none = |i: usize, j| stored.get(&i).is_some_and(|from| !from.contains(j));
+                    none(i, &j) && none(j, &i) && self.parts_handed(ctx, flow, (args, i, j))
+                })
         };
         let by_ways = &by_ways;
         let pairs: Vec<(usize, usize)> = (given.iter().enumerate())
@@ -2134,6 +2144,27 @@ impl<'p> Checker<'p> {
         let handed = (&a.tys[..], &a.origins[..], &who as &dyn Fn(usize) -> String);
         let to = (held, seed.apart, seed.perform.is_some());
         self.owners_handed(ctx, flow, handed, to, span);
+    }
+
+    /// Whether operands `i` and `j` of a call are `&mut w.a` and `&mut w.b`, two parts of one
+    /// value (R-Loan clause 33), neither holding a handle, which several parts may share.
+    pub(super) fn parts_handed(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (args, i, j): (&[Expr], usize, usize),
+    ) -> bool {
+        let part = |k: usize| match &args.get(k)?.kind {
+            ExprKind::Borrow(Mutability::Mut, p) => {
+                let mut handles = BTreeSet::new();
+                let t = self.pure_place(ctx, p)?.ty;
+                self.idx
+                    .handle_storage(&t, self.scope.tparams.tps(), &mut handles);
+                self.route(ctx, flow, p).filter(|_| handles.is_empty())
+            }
+            _ => None,
+        };
+        part(i).zip(part(j)).is_some_and(|(a, b)| a.parts(&b))
     }
 
     /// Whether operands `i` and `j` of a use, which both reach region storage `r`, the first
@@ -6156,6 +6187,7 @@ impl<'p> Checker<'p> {
             perform: None,
             apart: &apart,
             lockless: false,
+            stored: (!self.idx.carries_borrow(f.ret)).then_some(&summary.gains),
         };
         let mut a = self.check_args_footed(
             ctx,

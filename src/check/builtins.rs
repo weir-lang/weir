@@ -2178,16 +2178,20 @@ impl<'p> Checker<'p> {
         let pt = Ty::Borrow(Mutability::Mut, Box::new(t), None);
         let pts = [pt.clone(), pt];
         let reported = self.diags.len();
-        let a = self.check_args(
-            ctx,
-            flow,
-            &pts,
-            ArgTypes::Checked,
-            args,
-            span,
-            "`swap`",
-            &[],
-        );
+        let none = BTreeMap::from([(0, BTreeSet::new()), (1, BTreeSet::new())]);
+        let seed = super::calls::Seed {
+            lockless: true,
+            stored: Some(&none),
+            ..super::calls::Seed::NONE
+        };
+        let (pts_only, types) = ((&pts[..], &[][..], &[][..]), (ArgTypes::Checked, seed));
+        let mut a = self.check_args_footed(ctx, flow, pts_only, types, args, span, "`swap`", &[]);
+        // Two parts of one value exchanged, it holds what it held (R-Loan clause 33).
+        a.gains = match self.parts_handed(ctx, flow, (args, 0, 1)) {
+            true => none,
+            false => BTreeMap::from([(0, BTreeSet::from([1])), (1, BTreeSet::from([0]))]),
+        };
+        self.cross_args(ctx, flow, &a, &[], span);
         // Two `&mut` locals, as two element borrows of one buffer lower to: where R-Loan finds
         // them one place, its in-place exchange needs only the buffer's one borrow.
         if args.iter().all(|a| matches!(a.kind, ExprKind::Var(_))) {
