@@ -11,13 +11,14 @@ use std::map::{HashMap};
 use ast::{BoundAttr, Foreign, GroundAtom, Kind};
 use check::conform::{allocates, halts_well};
 use check::cx::{CapId, Cx};
-use check::decl::{AdmitsId, CapParam, Const, HandlerId, Op, Published};
+use check::decl::{Admits, AdmitsId, CapParam, Const, HandlerId, Op, Published};
 use check::droprow::{ended_in};
 use check::edge::{blamed};
 use check::ending::{ending};
 use check::extent;
 use check::extent::{Asked, Late, extents, is_said};
 use check::install::{within};
+use check::known;
 use check::limits::{bit, is_within, numbered, row_of};
 use check::nature;
 use check::nature::{NATURES, Nature, is_so, matters, says, unmoved};
@@ -86,6 +87,9 @@ pub fn supplies(
     let vouched = vouched(cx, f, places);
     for u in 0..f.units.len() {
         let ns = if f.is_head(u) { headed(cx, f, u) } else { declared(cx, f, u, vouched[u]) };
+        if let Unit_::Fn(g) = f.units[u].is && cx.prog.fun(g).is_root() {
+            given_root(cx, f, u, &mut ns)
+        };
         needed(cx, f, u, &mut ns);
         let (asked, stuck) = extents(cx, f, u);
         for &n in &asked { add(cx, f, u, n, &mut ns) };
@@ -1004,11 +1008,60 @@ fn declares(cx: &mut Cx, f: &Follow, u: usize, n: Need) -> Bool with Alloc, Pani
     }
 }
 
+// Adds to `out` what the root's capabilities give the root function `u`, by which its code is judged, so
+// that a caller's give it too (W-Export clause 3).
+fn given_root(cx: &mut Cx, f: &Follow, u: usize, out: &mut Buf<Need>) with Alloc, Panic {
+    let caps = f.caps_of(cx, u);
+    for of in 0..count(caps.count()) {
+        let t = cap_at(cx, caps, of) ?? continue;
+        let ground = 0;
+        for &i in &Buf::from_slice(rows(&cx.prog.effect_ids, cx.prog.effect(t.effect).includes)) {
+            let e = cx.prog.effect(i);
+            if let Some(r) = known::root(cx, e.name) { ground |= r.ground };
+            for k in 0..e.ops.count() {
+                let o = rows(&cx.prog.ops, e.ops)[k];
+                if aborts(o.kind) && root_meets(cx, caps, of, What::Steady(o.name)) {
+                    add(cx, f, u, Need { of, is: What::Steady(o.name) }, out)
+                }
+            }
+        };
+        // What a foreign effect's does is the linked handler's to say.
+        let is = if ground == 0 {
+            What::Terminates
+        } else {
+            let l = Admits {
+                listed: Span::none(),
+                only: true,
+                ground,
+                aborts: true,
+                suspends: true,
+            };
+            What::Row(numbered(cx, l))
+        };
+        add(cx, f, u, Need { of, is }, out);
+        for &x in &[
+            Nature::Shared,
+            Nature::Quiet,
+            Nature::Movable,
+            Nature::Forget,
+            Nature::Portable,
+            Nature::Stays,
+            Nature::Local,
+        ] {
+            let is = What::Is(x);
+            if matters(cx, t.effect, x) && foreign_is(cx, caps, of, is) {
+                add(cx, f, u, Need { of, is }, out)
+            }
+        }
+    }
+}
+
 // A `pub` function's bound is what it declares: what else its code needs is reported there (clause 5).
 fn undeclared(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Checking {
     let Unit_::Fn(g) = f.units[u].is else { return };
     let g = cx.prog.fun(g);
-    if !g.public { return };
+    // A root's is what the root gives, whoever calls it.
+    if !g.public || g.is_root() { return };
     let own = declared(cx, f, u, false);
     for i in 0..count(g.caps.count()) {
         let more: Buf<Need> = Buf::new();

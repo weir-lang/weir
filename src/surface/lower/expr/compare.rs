@@ -342,7 +342,7 @@ impl BodyLowerer<'_> {
                     op_text(op),
                     if eq { "Eq" } else { "Ord" }
                 ),
-                false => self.missing_impl(op, &by, tr),
+                false => self.missing_impl(op, &by, tr, span),
             };
             self.err(SRule::Type, span, msg);
             return None;
@@ -498,8 +498,9 @@ impl BodyLowerer<'_> {
     }
 
     /// The `S-Type` message of `op` on `self_ty` when trait `tr` (`Eq` or `Ord`) has no impl
-    /// for it: what to write. Every surface program loads `std::cmp` (decision 4365).
-    fn missing_impl(&mut self, op: ast::BinOp, self_ty: &ITy, tr: &str) -> String {
+    /// for it: what to write, for the type of the program's own that it holds and that has none
+    /// where there is one. Every surface program loads `std::cmp` (decision 4365).
+    fn missing_impl(&mut self, op: ast::BinOp, self_ty: &ITy, tr: &str, span: Span) -> String {
         let (tr_name, derive) = if tr == EQ {
             ("Eq", "DeriveEq")
         } else {
@@ -507,23 +508,42 @@ impl BodyLowerer<'_> {
         };
         let shown = self.infer.zonk_lossy(self_ty);
         let head = format!("`{}` on `{shown}` needs an `{tr_name}` impl", op_text(op));
-        let user_item = match self.infer.shallow_resolve(self_ty) {
-            ITy::Named(core, ..) => self.env.scope.declared_outside_std(core),
-            _ => false,
-        };
+        if let Some(core) = self.part_without(tr, self_ty, span) {
+            let name = self.env.scope.declared_name(&core);
+            let own =
+                matches!(self.infer.shallow_resolve(self_ty), ITy::Named(n, ..) if *n == core);
+            let of = match own {
+                true => String::new(),
+                false => format!(" of `{name}`"),
+            };
+            return format!(
+                "{head}{of}: `impl {tr_name} for {name} = {derive};` in its module, with `use std::cmp::{{{tr_name}, {derive}}};`, or an impl of its own"
+            );
+        }
         match self.infer.shallow_resolve(self_ty) {
             ITy::Param(p) => format!("{head}: bound `{p}: {tr_name}`"),
             ITy::Array(..) => format!(
                 "`{}` on `{shown}` compares views: write `&a[..] {0} &b[..]`",
                 op_text(op)
             ),
-            ITy::Named(core, ..) if user_item => {
-                let name = self.env.scope.declared_name(core);
-                format!(
-                    "{head}: `impl {tr_name} for {name} = {derive};` in its module, with `use std::cmp::{{{tr_name}, {derive}}};`, or an impl of its own"
-                )
-            }
             _ => format!("{head}, and `std::cmp` has none for it"),
+        }
+    }
+
+    /// The innermost struct or enum of the program's own that `t` is or holds, as a type argument
+    /// or behind a borrow or a box, and that trait `tr` does not serve.
+    fn part_without(&mut self, tr: &str, t: &ITy, span: Span) -> Option<String> {
+        match self.infer.resolve(t) {
+            ITy::Borrow(_, x, _) | ITy::Boxed(_, x) | ITy::Slice(x) => {
+                self.part_without(tr, &x, span)
+            }
+            ITy::Named(core, _, args) => (args.iter())
+                .find_map(|a| self.part_without(tr, a, span))
+                .or_else(|| {
+                    let own = self.env.scope.declared_outside_std(&core);
+                    (own && !self.trait_resolves(tr, t, span)).then_some(core)
+                }),
+            _ => None,
         }
     }
 }

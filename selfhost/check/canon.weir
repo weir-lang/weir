@@ -10,7 +10,7 @@ use std::cmp::{min};
 use std::map::{HashMap};
 use std::string::{String, joined};
 use ast;
-use ast::{Destr, Dispatch, Kind, Policy, Recv};
+use ast::{Destr, Dispatch, Kind, Mutability, Policy, Recv};
 use check::bound::{instantiable_under, misses, say_kind};
 use check::called::{lent_in_result};
 use check::cx::{Cx, Domain, Instance, Self_, Used};
@@ -21,7 +21,7 @@ use check::installs::{By, User, keep, note_hand};
 use check::kind;
 use check::kind::{parts_of};
 use check::pool::{note_use};
-use check::report::{Checking, Cure, Quiet, Rule, Told, told};
+use check::report::{Checking, Cure, Quiet, Rule, STD_TRAITS, Told, told};
 use check::same::{Arg, alike, args_of, same_head};
 use check::say_canon;
 use check::say_canon::{Asker, Held, Hidden};
@@ -79,10 +79,13 @@ enum Found: forget copy {
     Args(Option<List<TyId>>),
 }
 
-// Why a requirement does not resolve: `absent`, for want of an `impl` whose own fault is reported.
+// Why a requirement does not resolve: `absent`, for want of an `impl` whose own fault is reported;
+// `root`, the innermost one it comes down to, where no declaration serves that, and how many lie
+// between.
 struct Unmet {
     why: String,
     absent: Bool,
+    root: Option<(EffectAt, u32)> = None,
 }
 
 // One resolution.
@@ -102,6 +105,10 @@ pub struct Search {
     cuts: u32,
     // Whether the requirement that did not resolve lacks an `impl` left out for a fault.
     absent: Bool,
+    // The requirement that no declaration serves, which is why the others do not resolve, and how many
+    // those are.
+    root: Option<EffectAt>,
+    above: u32,
     // What it lacks (check::say_canon), and whether that is an end of the resolution.
     why: String,
     endless: Bool,
@@ -120,6 +127,8 @@ impl Search {
             cuts: 0,
             why: String::new(),
             absent: false,
+            root: None,
+            above: 0,
             endless: false,
         }
     }
@@ -138,7 +147,26 @@ impl Search {
     // The innermost requirement does not resolve, for `why`.
     fn fails(&mut self, why: String) -> Bool with Free {
         self.why = why;
+        self.above +%= 1;
         false
+    }
+
+    // `at`, the innermost, is served by no declaration.
+    fn lacks(&mut self, at: EffectAt) -> Bool with Alloc {
+        self.root = Some(at);
+        self.why = String::new();
+        self.above = 0;
+        false
+    }
+
+    fn rooted(&self) -> Option<(EffectAt, u32)> {
+        let at = self.root?;
+        Some((at, self.above))
+    }
+
+    fn unmet(self, cx: &Cx) -> Unmet with Alloc, Panic {
+        let (absent, root) = (self.absent, self.rooted());
+        Unmet { absent, root, why: self.reason(cx) }
     }
 
     // Why the search that is over did not resolve what it was for.
@@ -197,21 +225,21 @@ pub fn resolve(cx: &mut Cx, at: EffectAt, ts: &Buf<ast::Ty>, served: Region) -> 
     } else {
         Some(Unmet { why: String::new(), absent: false })
     };
-    let Some(Unmet { why, absent }) = why else {
+    let Some(Unmet { why, absent, root }) = why else {
         note_handler(cx, at);
         let s = Search::new(served);
         keep_uses(cx, &mut s, at, Some(served), NESTED, &mut Buf::new());
         return true
     };
     if absent { return false };
-    let (at, why) = as_written(cx, at, ts, served) ?? (at, why);
+    let (at, why, root) = as_written(cx, at, ts, served) ?? (at, why, root);
+    let (args, ambient) = (cx.types.list(&[]), cx.here.ambient);
+    let of = Instance { of: ParamId(0), count: 0, args, served, ambient, under: None };
     tells(
         Rule::Canon,
         cx.at,
         || if is_trait(cx, at.effect) {
-            told(
-                f"no canonical handler of `{show::cap(cx, at, None)}` is declared for every instance{why}",
-            )
+            lacking(cx, told(&say_canon::undeclared(cx, at, root, &why)), root, of)
         } else {
             untrait(&show::effect(cx, at.effect))
         },
@@ -224,6 +252,7 @@ pub fn resolve(cx: &mut Cx, at: EffectAt, ts: &Buf<ast::Ty>, served: Region) -> 
 fn as_written(cx: &mut Cx, at: EffectAt, ts: &Buf<ast::Ty>, served: Region) -> Option<(
     EffectAt,
     String,
+    Option<(EffectAt, u32)>,
 )> with Alloc, Panic {
     let own = replace(&mut cx.here.ambient, Region::Ambient);
     let args = {
@@ -234,8 +263,8 @@ fn as_written(cx: &mut Cx, at: EffectAt, ts: &Buf<ast::Ty>, served: Region) -> O
     let served = if served == own { Region::Ambient } else { served };
     let not = unresolved(cx, at, served);
     cx.here.ambient = own;
-    let Unmet { why, .. } = not?;
-    Some((at, why))
+    let Unmet { why, root, .. } = not?;
+    Some((at, why, root))
 }
 
 pub fn untrait(e: &String) -> Told with Alloc {
@@ -548,27 +577,51 @@ pub fn unserved(cx: &mut Cx, p: ParamId, t: TyId, i: &Inst, of: Instance, what: 
     let bs = cx.prog.tparam(p).canon;
     for k in 0..bs.count() {
         let need = required(cx, bound_at(cx, bs, k), t, i);
-        let Some(Unmet { why, absent }) = asked(cx, need, of) else { continue };
+        let Some(Unmet { why, absent, root }) = asked(cx, need, of) else { continue };
         if absent { continue };
         tells(Rule::Canon, cx.at, || {
-            let t = told(&say_canon::unserved(cx, need, p, &show::whom(cx, what), &why));
-            if let Some(c) = lacks_impl(cx, need, of) { t.cure(c) } else { t }
+            let what = show::whom(cx, what);
+            lacking(cx, told(&say_canon::unserved(cx, need, p, &what, root, &why)), root, of)
         })
     }
 }
 
-// The `Debug` or `Display` that a struct or an enum of the program's lacks, where `need` is one.
+// `t`, which comes down to `root`, where it does to one: with what would be written for it.
+fn lacking(cx: &mut Cx, t: Told, root: Option<(EffectAt, u32)>, of: Instance) -> Told with
+    Alloc,
+    Panic,
+{
+    let (root, above) = root ?? return t;
+    t.root = Some((EffectAt { args: cx.types.bare_all(root.args), ..root }, above));
+    if let Some(c) = lacks_impl(cx, root, of) { t.cure(c) } else { t }
+}
+
+// What is written for want of `need`, a trait of std's: its `impl` for a struct or an enum, or of a
+// type that has none of the program's to give what does instead.
 fn lacks_impl(cx: &mut Cx, need: EffectAt, of: Instance) -> Option<Cure> with Alloc, Panic {
-    let debug = match cx.names.text(cx.prog.effect(need.effect).name) {
-        b"Debug__std__debug" => true,
-        b"Display__std__string" => false,
+    let name = cx.names.text(cx.prog.effect(need.effect).name);
+    let tr = STD_TRAITS.iter().position(|r| r.0.as_bytes() == name)?;
+    let t = cx.types.tys(need.args)[0];
+    let d = match cx.ty(t) {
+        Ty::Borrow(Mutability::Mut, _) => return Some(Cure::Reborrows),
+        // A bound on a trait with no row is a capability, which serves the parameter alone.
+        Ty::Param(_) if name.ends_with(b"__std__cmp") => return Some(Cure::Compares),
+        Ty::Named(d, _, _) => d,
         _ => return None,
     };
-    let t = cx.types.tys(need.args)[0];
-    let Ty::Named(d, _, _) = cx.ty(t) else { return None };
-    let traits = put(&mut cx.prog.effect_ids, &[need.effect]);
-    let why = if debug { hides(cx, Reflect { structs_only: false, traits }, t, of) } else { None };
-    Some(Cure::Implements { of: show::text(cx, cx.prog.data(d).name), debug, why })
+    let (shows, why) = if STD_TRAITS[tr].3 == "" {
+        let debug = cx.prog.traits.iter().find(
+            |e| cx.names.text(cx.prog.effect(**e).name) == STD_TRAITS[0].0.as_bytes(),
+        ).copied();
+        let shows = debug.is_some_and(
+            |effect| asked(cx, EffectAt { effect, ..need }, of).is_none(),
+        );
+        (shows, None)
+    } else {
+        let traits = put(&mut cx.prog.effect_ids, &[need.effect]);
+        (false, hides(cx, Reflect { structs_only: false, traits }, t, of))
+    };
+    Some(Cure::Implements { of: show::text(cx, cx.prog.data(d).name), tr, why, shows })
 }
 
 // Reports that `t` does not meet the `reflect` bound of parameter `p` of `what`, where `reflects`
@@ -606,7 +659,7 @@ fn hides(cx: &mut Cx, r: Reflect, t: TyId, of: Instance) -> Option<String> with 
 fn unresolved(cx: &mut Cx, at: EffectAt, served: Region) -> Option<Unmet> with Alloc, Panic {
     let s = Search::new(served);
     let ok = with Unended { resolves(cx, &mut s, at, Link::Bound, Asker::Other) };
-    if ok { None } else { Some(Unmet { absent: s.absent, why: s.reason(cx) }) }
+    if ok { None } else { Some(s.unmet(cx)) }
 }
 
 // Why `at`, which the handler of a declaration of `under` needs by `link`, does not.
@@ -617,7 +670,7 @@ fn unresolved_under(cx: &mut Cx, at: EffectAt, under: EffectAt, link: Link) -> O
     let s = Search::new(cx.here.ambient);
     s.open.push(Open { of: under, link: Link::Cap, by: Asker::Other });
     let ok = with Unended { resolves(cx, &mut s, at, link, Asker::Other) };
-    if ok { None } else { Some(Unmet { absent: s.absent, why: s.reason(cx) }) }
+    if ok { None } else { Some(s.unmet(cx)) }
 }
 
 // Whether `at`, opened by the innermost requirement of `s` through `link`, `by` its bound or
@@ -635,7 +688,7 @@ fn resolves(cx: &mut Cx, s: &mut Search, at: EffectAt, link: Link, by: Asker) ->
             if s.served == cx.here.ambient || !may_bind(cx, at.effect) { return true };
             return s.fails(say_canon::outside(cx, p, s.served))
         };
-        if is_field(cx, p) { return s.fails(String::new()) }
+        if is_field(cx, p) { return s.lacks(at) }
     };
     // One needed again while it is resolved is met only where a handler asks for it, so by
     // recursion.
@@ -702,7 +755,7 @@ fn is_absent(cx: &Cx, at: EffectAt) -> Bool with Panic {
 fn is_served(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Bool with Alloc, Panic, Spend {
     let Some((d, sub)) = matching(cx, s, at) else {
         s.absent = is_absent(cx, at);
-        return s.fails(String::new())
+        return s.lacks(at)
     };
     if let Some(at) = split(cx, d, at) { return s.fails(say_canon::split(cx, d, at)) };
     if let Some(why) = held(cx, d, at, s.served) { return s.fails(say_canon::placed(cx, d, why)) };
@@ -727,7 +780,7 @@ fn is_served(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Bool with Alloc, Pani
             let need = required(cx, b, t, &sub);
             if !resolves(cx, s, need, Link::Bound, Asker::Declared(d.handler, p, b)) {
                 let what = say_canon::declaration(cx, d);
-                let miss = say_canon::unserved(cx, need, p, &what, &s.why);
+                let miss = say_canon::unserved(cx, need, p, &what, s.rooted(), &s.why);
                 return s.fails(say_canon::matches(cx, d, p, t, &miss))
             };
             needed.push(need)
@@ -746,7 +799,9 @@ fn is_served(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Bool with Alloc, Pani
             if is_met(cx, need, &needed, d, &sub) { continue };
             if !resolves(cx, s, need, Link::Lazy, Asker::Handler(d.handler, p, b)) {
                 let what = show::whom(cx, Whom::Handler(h.name));
-                let miss = say_canon::unserved(cx, need, p, &what, &s.why);
+                let miss = say_canon::unserved(cx, need, p, &what, s.rooted(), &s.why);
+                // What installs a handler that lacks it is named (decision 11641).
+                s.root = None;
                 return s.fails(say_canon::installs(cx, d, p, t, &miss))
             }
         }
@@ -758,6 +813,7 @@ fn is_served(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Bool with Alloc, Pani
         if is_met(cx, need, &needed, d, &sub) { continue };
         let n = rows(&cx.prog.caps, h.caps)[i].name;
         if !resolves(cx, s, need, Link::Cap, Asker::Cap(d.handler, n, c)) {
+            s.root = None;
             return s.fails(say_canon::nested(cx, d, n, need, &s.why))
         }
     };
@@ -851,7 +907,8 @@ fn matching_head(
     None
 }
 
-// Whether `t` is `p`, regions aside, at some instances of the parameters `ps`, which join `sub`.
+// Whether `t` is `p`, regions aside, at some instances of the parameters `ps`, sized types all, which
+// join `sub`.
 pub fn fits(ts: &mut Types, p: TyId, t: TyId, ps: Span<TParam>, sub: &mut Inst) -> Bool with
     Alloc,
     Panic,
@@ -860,7 +917,7 @@ pub fn fits(ts: &mut Types, p: TyId, t: TyId, ps: Span<TParam>, sub: &mut Inst) 
     if let Ty::Param(q) = ts.get(p) && is_own(ps, q) {
         for &(r, u) in &sub.types { if r == q { return alike(ts, u, t) } };
         sub.types.push((q, t));
-        return true
+        return ts.is_sized(t)
     };
     let Some((xs, ys)) = paired(ts, p, t) else { return false };
     for x in &xs, y in &ys { if !fits(ts, x.ty, y.ty, ps, sub) { return false } };
@@ -1158,6 +1215,7 @@ fn is_reflected(cx: &mut Cx, s: &mut Search, r: Reflect, t: TyId, link: Link) ->
     };
     // It is the type that lacks them, whatever becomes of an `impl` at fault.
     s.absent = false;
+    s.root = None;
     lacking.is_empty() || s.fails(String::from_fmt(f"{joined(&lacking, "; ")}"))
 }
 
@@ -1265,13 +1323,14 @@ fn overlaps(cx: &mut Cx, a: Canon, b: Canon) -> Bool with Alloc, Panic {
     unify(&mut cx.types, p, q, a.tparams, b.tparams)
 }
 
-// Whether `p` and `q` have a common instance, regions aside; a parameter named twice is not tied.
+// Whether `p` and `q` have a common instance, regions aside: a parameter stands for a sized type, and
+// one named twice is not tied.
 fn unify(ts: &mut Types, p: TyId, q: TyId, ps: Span<TParam>, qs: Span<TParam>) -> Bool with
     Alloc,
     Panic,
 {
-    if let Ty::Param(x) = ts.get(p) && is_own(ps, x) { return true };
-    if let Ty::Param(x) = ts.get(q) && is_own(qs, x) { return true };
+    if let Ty::Param(x) = ts.get(p) && is_own(ps, x) { return ts.is_sized(q) };
+    if let Ty::Param(x) = ts.get(q) && is_own(qs, x) { return ts.is_sized(p) };
     let Some((xs, ys)) = paired(ts, p, q) else { return false };
     for x in &xs, y in &ys { if !unify(ts, x.ty, y.ty, ps, qs) { return false } };
     true
@@ -1380,7 +1439,7 @@ fn declaration(cx: &mut Cx, d: Canon) with Checking {
             continue
         };
         let need = EffectAt { args: cx.types.all_at(c.args, &inst), ..c };
-        let Some(Unmet { why, absent }) = unresolved_under(cx, need, d.of, Link::Cap) else {
+        let Some(Unmet { why, absent, .. }) = unresolved_under(cx, need, d.of, Link::Cap) else {
             continue
         };
         if !absent { tells(Rule::Canon, cx.at, || say_canon::unbounded(cx, d, n, need, &why)) }

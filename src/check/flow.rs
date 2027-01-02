@@ -1653,6 +1653,10 @@ pub(super) struct Ctx {
     /// The subjects of the call a `let` bound each local to, which a `match` of the local
     /// binds while their terms still equal their ghosts (`Checker::subject_of`).
     pub(super) subject_lets: BTreeMap<usize, Rc<[super::factstate::Subject]>>,
+    /// What each field of a struct literal held once it was made, by the expression of its first
+    /// field, fresh at each evaluation; and of the local a `let` bound one to (`tie_parts`).
+    pub(super) literals: BTreeMap<ExprId, Rc<[super::factstate::Part]>>,
+    pub(super) literal_lets: BTreeMap<usize, Rc<[super::factstate::Part]>>,
     /// The type parameters of this unit a value it destroys may hold (R-TypeBound): a
     /// function's undeclared `drops` bound is checked at a call only for these.
     pub(super) destroyed_tparams: BTreeSet<String>,
@@ -1706,9 +1710,15 @@ pub(super) struct Ctx {
     /// This code writes raw storage no node stands for (R-Footprint clause 7): a closure's
     /// raw writes are the enclosing code's (`note_raw_write`).
     pub(super) raw_writes: bool,
-    /// This code, or a closure it builds, holds an `unsafe` block, which may make a borrow no
+    /// The first `unsafe` block of this code or a closure it builds, which may make a borrow no
     /// origin follows (`ptr_ref`): what a caller may assume it stores is its signature's.
-    pub(super) unsafe_code: bool,
+    pub(super) unsafe_code: Option<Span>,
+    /// The first store of such a borrow in one of them.
+    pub(super) unsafe_store: Option<Span>,
+    /// What the borrows with no origins that code before here made point at (`ptr_ref` of a
+    /// `static`): storage that has some may hold one, so what is read through a borrow of such a
+    /// type may be read through it.
+    pub(super) unfollowed: Vec<Ty>,
     /// The locals naming each region identity, for `region_binder` (`RegionLocals`).
     pub(super) region_locals: RefCell<RegionLocals>,
     /// In a `fn` body: its block and the `&mut` parameters whose stores the exit check reports
@@ -2199,6 +2209,8 @@ impl Ctx {
             ensures: _,
             subjects: _,
             subject_lets: _,
+            literals: _,
+            literal_lets: _,
             destroyed_tparams: _,
             stored_tparams: _,
             destroy_pools: _,
@@ -2209,6 +2221,8 @@ impl Ctx {
             region_writes: _,
             raw_writes: _,
             unsafe_code: _,
+            unsafe_store: _,
+            unfollowed: _,
             region_locals: _,
             escaped: _,
         } = self;
@@ -2796,6 +2810,8 @@ impl Ctx {
             ensures: _,
             subjects: _,
             subject_lets: _,
+            literals: _,
+            literal_lets: _,
             destroyed_tparams: _,
             stored_tparams: _,
             destroy_pools: _,
@@ -2806,6 +2822,8 @@ impl Ctx {
             region_writes: _,
             raw_writes: _,
             unsafe_code: _,
+            unsafe_store: _,
+            unfollowed: _,
             region_locals: _,
         } = self;
         PassMark {
@@ -3705,7 +3723,7 @@ pub(super) struct ClosureSig {
 pub(super) struct Task {
     pub(super) uid: usize,
     pub(super) deps: BTreeSet<usize>,
-    pub(super) copies: Vec<(BTreeSet<usize>, Ty)>,
+    pub(super) copies: Vec<TaskCopy>,
     pub(super) values: Vec<Ty>,
     pub(super) enters: VecSet<usize>,
     pub(super) backs: VecSet<usize>,
@@ -3713,6 +3731,10 @@ pub(super) struct Task {
     pub(super) of: Option<String>,
     pub(super) span: Span,
 }
+
+/// A value a task holds in its frame: what it holds, its type, and the way to all that leads to
+/// where one is known (`Checker::way_behind`).
+pub(super) type TaskCopy = (BTreeSet<usize>, Ty, Option<Route>);
 
 impl Task {
     /// The record the code a literal is written in inherits, its nodes renamed by `g` (those
@@ -3724,7 +3746,7 @@ impl Task {
             uid: self.uid,
             deps: names(&self.deps),
             copies: (self.copies.iter())
-                .map(|(o, t)| (names(o), t.clone()))
+                .map(|(o, t, _)| (names(o), t.clone(), None))
                 .collect(),
             values: self.values.clone(),
             enters: self.enters.clone(),
