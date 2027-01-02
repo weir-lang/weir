@@ -2,14 +2,20 @@
 """The self-hosted `weir` (selfhost/weir.weir) against the Rust one, invocation by invocation.
 
     python3 scripts/selfhost_tool.py --ours <weir> --weir <weir> [--jobs n] [--show n] [--step n]
-                                     [--again <file>] [--known <file> [--bless]] [name…]
+                                     [--files | --but-files] [--again <file>]
+                                     [--known <file> [--bless]] [name…]
 
 Each line of tests/selfhost_tool.d/*.list is a shell command, run once with each binary as `weir` in a
 fresh copy of tests/selfhost_tool/ (`$T` is the repository). Two runs agree when their stdout, their
 stderr and their exit status do. The count is printed per command, the word after `weir`; `name`
 keeps the lines of those commands, and `--step n` every nth of them, with those of
 tests/selfhost_tool.d/always, which every sample judges. `@each <glob> <command>` stands
-for one line a file, `{}` its path. The lines that differ are written to `$TMPDIR/tool-missed`, which
+for one line a file, `{}` its path.
+
+Nearly all lines are such a command of `READERS`, which reads the file and writes nothing: `--files`
+judges those alone, without a shell, a copy or a kept check, a thirtieth of a second each, so that all
+20,000 are judged wherever a case or a checker moved (tests/selfhost_lines.rs); `--but-files` the
+others (tests/selfhost_tool.rs). The lines that differ are written to `$TMPDIR/tool-missed`, which
 `--again` reads. With `--known`, the lines whose answers may differ are the file's: one that differs
 and is not there, or is there and agrees, is printed after `DRIFT ` and fails the run; `--bless`
 rewrites the file by the lines judged.
@@ -43,6 +49,15 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+# What only reads the file it is given.
+READERS = ("check", "elaborate", "interface", "kernel", "query")
+
+
+def reads(line):
+    """Whether `line` is a command of `READERS` over one file of the repository, and no more."""
+    return re.fullmatch(r"weir (?:%s)(?: [^ ;|&<>$'\"\\\\]+)* \$T/[^ ;|&<>$'\"\\\\]+" % "|".join(READERS), line) is not None
 
 
 def lines(names):
@@ -116,6 +131,18 @@ def scratch():
     return tempfile.mkdtemp(prefix=f"weir-tool-{os.getpid()}-", dir=base)
 
 
+def read(line, binary, dir, timeout):
+    """`run` of a line that `reads`, in `dir`, which it leaves as it is."""
+    argv = [os.path.abspath(binary), *line.replace("$T/", ROOT + "/").split()[1:]]
+    env = {"PATH": os.environ["PATH"], "HOME": dir, "XDG_CACHE_HOME": dir, "TMPDIR": dir, "WEIR_ROOT": ROOT,
+           "WEIR_CHECK_CACHE": "0", "WEIR_CHECK_THREADS": "1"}
+    try:
+        r = subprocess.run(argv, cwd=dir, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "timeout", b"", b""
+    return r.returncode, r.stdout.replace(ROOT.encode(), b"<tree>"), r.stderr.replace(ROOT.encode(), b"<tree>")
+
+
 @functools.lru_cache(maxsize=None)
 def digest(path):
     h = hashlib.sha256()
@@ -184,9 +211,14 @@ def main():
     ap.add_argument("--known", help="the lines known to differ")
     ap.add_argument("--bless", action="store_true", help="rewrite them")
     ap.add_argument("--again", help="a file of the lines to judge, instead of the lists")
+    which = ap.add_mutually_exclusive_group()
+    which.add_argument("--files", action="store_true", help="the lines that read one file, all of them")
+    which.add_argument("--but-files", action="store_true", help="the others")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
-    marks = read_marked(a.known) if a.known else {}
+    wanted = lambda l: reads(l) if a.files else not reads(l) if a.but_files else True
+    others = {l: m for l, m in read_marked(a.known).items() if not wanted(l)} if a.known else {}
+    marks = {l: m for l, m in read_marked(a.known).items() if wanted(l)} if a.known else {}
     known = set(marks)
     judged, differ = set(), set()
     # A sample only notes a listed line that agrees: the whole run holds the list to what is.
@@ -194,19 +226,21 @@ def main():
     if a.again:
         todo = sorted(read_marked(a.again))
     else:
-        every, always = lines(a.names), read_known(os.path.join(ROOT, "tests/selfhost_tool.d/always"))
+        every, always = [l for l in lines(a.names) if wanted(l)], read_known(os.path.join(ROOT, "tests/selfhost_tool.d/always"))
         todo = [l for i, l in enumerate(every) if l in always or i >= a.first and (i - a.first) % a.step == 0]
     kept = Kept(a.weir)
     top = scratch()
 
     def one(job):
         i, line = job
+        if reads(line):
+            return line, read(line, a.weir, top, a.timeout), read(line, a.ours, top, a.timeout)
         dir = os.path.join(top, str(i))
         theirs = kept.run(line, dir, a.timeout)
-        ours = run(line, a.ours, dir, a.timeout)
+        mine = run(line, a.ours, dir, a.timeout)
         subprocess.run(["chmod", "-R", "u+w", dir])
         shutil.rmtree(dir, ignore_errors=True)
-        return line, theirs, ours
+        return line, theirs, mine
 
     end = time.monotonic() + 60 * a.minutes
     good, total, shown = collections.Counter(), collections.Counter(), 0
@@ -239,7 +273,7 @@ def main():
         # A line that is in no list any more is stale too.
         judged |= known - set(lines([]))
         if a.bless:
-            write_known(a.known, known - judged | differ, marks)
+            write_known(a.known, known - judged | differ | set(others), marks | others)
             return
         for line in sorted(differ - known):
             print(f"DRIFT {line}: the two differ")
