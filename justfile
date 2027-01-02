@@ -862,6 +862,16 @@ matrices *args:
     export WEIR
     python3 scripts/matrices.py oracle {{args}}
 
+# What a callee's `stores in` lines say against what a run finds stored (scripts/stores_said.py, decision
+# 17865): callees drawn by a seed, each that is accepted run on arrays that differ and read back.
+# `WEIR=<binary>` (default: this tree's release build, built first).
+stores-said count="4000" seed="1":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    WEIR=$(scripts/weir.sh)
+    export WEIR
+    python3 scripts/stores_said.py {{count}} {{seed}}
+
 # The matrices' verdict differential (decision 7376): `just matrices-diff <base weir> <new weir>
 # [name…]` prints the programs by class and fails on a HOLE the known list does not hold, and on
 # any HOLE the base refused.

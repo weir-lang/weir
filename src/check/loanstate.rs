@@ -114,7 +114,9 @@ impl Route {
     /// Whether these lead to two fields of one storage: they part at a field, and go through
     /// fields alone from there, past no borrow and into no box.
     pub(super) fn fields_part(&self, o: &Route) -> bool {
-        let same = (self.at.iter().zip(&o.at)).take_while(|(a, b)| a == b).count();
+        let same = (self.at.iter().zip(&o.at))
+            .take_while(|(a, b)| a == b)
+            .count();
         let (a, b) = (&self.at[same..], &o.at[same..]);
         let field = |s: &Step| matches!(s, Step::Field(_));
         self.of == o.of
