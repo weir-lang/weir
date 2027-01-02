@@ -1,0 +1,30 @@
+// A task that polls with `sleep` beside a task of another executor, which has to run for the loop to end.
+// Each timer completes as soon as the loop's thread reaps, since no other time passes, so that thread
+// never waits: after 61 timers in a row it gives way to the one beside it (docs/core.md §4 *Device
+// turn*).
+use std::net::{Evented};
+use std::task::{Pool};
+
+fn polls(done: &Atomic<Bool>) with Alloc, Reactor, Sys, Threads {
+    with net = Evented(slots(), 1, atomic(false)) {
+        net.spawn(|| {
+            while !done.load(SeqCst) { net.sleep(100) };
+            event("polled")
+        })
+    }
+}
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    let done = atomic(false);
+    with own = Pool(slots(), 2, atomic(false)) {
+        own.yield_now();
+        own.spawn(|| {
+            event("beside");
+            done.store(true, SeqCst)
+        });
+        polls(&done)
+    }
+}
+
+//> outcome: value ()
+//> trace: beside, polled

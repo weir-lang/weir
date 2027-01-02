@@ -123,6 +123,55 @@ done >"$costs.said"
 [ "$(tr '\n' ' ' <"$costs.said")" = "100 7 100 7 900 7 120 7 " ] && grep -q '^t:a+ 950 ' "$costs" && grep -q '^t:b 5 ' "$costs" ||
     { echo "land_test: a suite's two costs mix: $(cat "$costs.said" "$costs")" >&2; exit 1; }
 rm -f "$costs" "$costs.said"
+# Landing 10 of r16610: a suite that waited for its disk held 12 cpus for 43 minutes on one's work, and
+# two more half of theirs, while native, four times its cost on record, ran on six (decision 17887).
+python3 "$here/scripts/land_sched.py" replay <<'EOF' || { echo "land_test: cpus that a job leaves idle are not handed on" >&2; exit 1; }
+t:native 6159 1188.8 22249
+t:selfhost_programs 13152 885.1
+t:std 4811 74.6
+t:examples 4373 132.1
+t:cases 2641
+t:roundtrip 2471 152.8
+t:selfhost_native 559 147 2429 2
+t:selfhost_tool 1645 - 2177 0.9
+t:selfhost_check 865 367 2061 1.4
+mats 1985 1.7
+t:metamorphic 1747 9.7
+t:selfhost 1730 106.3
+t:selfhost_elab 1254 89.4
+t:std_demand 1091 26.2
+t:lib 708
+t:selfhost_fmt 499
+t:explain 417
+t:surface 384
+t:lsp 180
+t:cli 56
+EOF
+# It is taken from one that uses a cpu of its eight, and given to one that uses all of its own; not
+# where no other could use them, nor before it was looked at; and `watch` tells the two apart.
+state() { printf '%s\n' 'mask 12 2' "free$3" 'pending 0' "run t:a 900 - 0,1/2,3/4,5/6,7 8 100 $1" "run t:b 9000 50 8,9/10,11 4 100 $2" | python3 "$here/scripts/land_sched.py" plan | paste -sd' '; }
+[ "$(state 1.0 4.0 "")" = "take t:a 2,3,4,5,6,7 grow t:b 2,3 grow t:b 4,5 grow t:b 6,7" ] && [ -z "$(state 1.0 1.9 "" | grep grow)" ] && [ -z "$(state - 4.0 "")" ] ||
+    { echo "land_test: an idle job's cpus go wrong: $(state 1.0 4.0 ""); $(state 1.0 1.9 ""); $(state - 4.0 "")" >&2; exit 1; }
+sleep 20 & idle=$!; bash -c 'for _ in 1 2; do timeout 20 sh -c "while :; do :; done" & done; wait' & busy=$!
+saw=$(python3 "$here/scripts/land_sched.py" watch 4 "t:idle=$idle" "t:busy=$busy"); kill "$idle" $(pgrep -P "$busy") "$busy" 2>/dev/null
+awk '$1 == "t:idle" { i = $3 } $1 == "t:busy" { b = $3; s = $2 } END { exit !(i < 0.5 && b > 1.5 && b < 3 && s >= 0) }' <<<"$saw" || { echo "land_test: what two jobs use is not seen: $saw" >&2; exit 1; }
+# The dispatcher does it: of two jobs alike on record one sleeps, and the other, which has a thread a
+# cpu, ends once it holds more than the half it began with.
+if [ "$(nproc)" -ge 8 ]; then
+    told=$(mktemp -d)
+    WEIR_LAND_LOOK=2 bash -c 'source "$1/land_dispatch.sh"; logs=$2; mkdir "$logs/cpu"; stopped=""
+        queue=(t:sleeps t:works); cost[t:sleeps]=9000 cost[t:works]=9000
+        start() {
+            case $1 in
+                t:sleeps) launch "$1" "$2" / "$logs/a" sleep 60 ;;
+                t:works) launch "$1" "$2" / "$logs/b" bash -c "n=\$(nproc); for i in \$(seq $widest); do timeout 60 sh -c \"while :; do :; done\" & done; for i in \$(seq 400); do [ \$(nproc) -le \$n ] || break; sleep 0.1; done; echo \$n \$(nproc); kill \$(jobs -p)" ;;
+            esac
+        }
+        hand_out; reap; echo "$ended"; cat "$logs/b"; kill -- -"${pid_of[t:sleeps]}"' - "$here/scripts" "$told" >"$told/said" 2>/dev/null || true
+    { read -r first; read -r before after; } <"$told/said" || true
+    [ "$first" = t:works ] && [ "$after" -gt "$before" ] || { echo "land_test: a working job is not given a sleeping one's cpus: $(cat "$told/said")" >&2; exit 1; }
+    rm -rf "$told"
+fi
 # A long suite waits for each short one to start, whatever order they were queued in.
 plan=$(printf '%s\n' 'mask 8 2' 'free 0,1 2,3 4,5 6,7' 'pending 0' 'queue t:native 13000 800' 'queue t:lib 600 -' 'queue t:std 3000 300' 'queue t:lsp 160 -' | python3 "$here/scripts/land_sched.py" plan)
 [ "$(cut -d' ' -f2 <<<"$plan" | head -2 | sort | tr '\n' ' ')" = "t:lib t:lsp " ] || { echo "land_test: a long suite starts before a short one: $plan" >&2; exit 1; }
@@ -161,6 +210,8 @@ case $1 in
         if [ -n "${WEIR_BLESS:-}" ]; then { grep -v '^\*\*' docs/corpus.md; find tests/corpus -name '*.w' | sort | sed 's/.*/**&** ✅/'; } >docs/corpus.md.new; mv docs/corpus.md.new docs/corpus.md; exit 0; fi
         case " $* " in
             *" --no-run "*) for b in "$LAND_TEST_BINS"/*; do printf '{"reason":"compiler-artifact","target":{"kind":["test"],"name":"%s"},"executable":"%s"}\n' "${b##*/}" "$b"; done; exit 0 ;;
+            # Of selfhost/'s suites, which one names, there is none here.
+            *" --test "*) exit 0 ;;
             *" --config "*)
                 runner=$(sed -n "s/.*runner = \['\([^']*\)'\].*/\1/p" <<<"$*")
                 for b in "$LAND_TEST_BINS"/*; do LAND_TEST_CARGO_ENV=1 "$runner" "$b" --quiet || exit 101; done; exit 0 ;;
@@ -179,7 +230,8 @@ if grep -rqs PLAYWAIT playground; then echo $$ >"$LAND_TEST_PLAYPID"; sleep 60; 
 EOF
 printf '#!/bin/sh\necho "host: x86_64-land-test"\n' >"$work/bin/rustc"
 # The test binaries, run as cargo runs them or failing: a does what the stub `cargo test` does
-# and fails on BINFAIL; b, on BINDELAY, ends two seconds later than a, saying so.
+# and fails on BINFAIL; b, on BINDELAY, ends two seconds later than a or
+# once it has every cpu, saying how many.
 cat >"$work/bins/a" <<'EOF'
 #!/usr/bin/env bash
 echo "${0##*/}" >>"$LAND_TEST_RAN"
@@ -190,7 +242,7 @@ if [ "${0##*/}" = a ]; then
     ! grep -rqs BADCASE tests && ! grep -rqs BINFAIL tests || exit 101
 else
     if grep -rqs LINGER tests; then echo $$ >"$LAND_TEST_SLOW"; sleep 60; fi
-    if grep -rqs BINDELAY tests; then sleep 2; echo "$(nproc) of $WEIR_TEST_WIDEST" >"$LAND_TEST_B_DONE"; fi
+    if grep -rqs BINDELAY tests; then sleep 2; for _ in $(seq 300); do [ "$(nproc)" = "$WEIR_TEST_WIDEST" ] && break; sleep 0.1; done; echo "$(nproc) of $WEIR_TEST_WIDEST" >"$LAND_TEST_B_DONE"; fi
 fi
 EOF
 cp "$work/bins/a" "$work/bins/b"
@@ -320,7 +372,7 @@ rm -f "$LAND_TEST_MMD" "$LAND_TEST_MODEL"
 start=$(git rev-parse HEAD)
 just land slow >"$work/out" 2>&1 &
 jpid=$!
-for _ in $(seq 100); do [ -s "$LAND_TEST_SLOW" ] && break; sleep 0.1; done
+for _ in $(seq 600); do [ -s "$LAND_TEST_SLOW" ] && break; sleep 0.1; done
 [ -s "$LAND_TEST_SLOW" ] || fail "slow: the gate's test step never started"
 kill -TERM "$jpid"
 wait "$jpid" && fail "slow: a killed landing exited 0" || true
@@ -374,7 +426,7 @@ rm -f "$LAND_TEST_SLOW"
 start=$(git rev-parse HEAD)
 just land two >"$work/out" 2>&1 &
 jpid=$!
-for _ in $(seq 100); do [ -s "$LAND_TEST_PLAYPID" ] && [ -s "$LAND_TEST_SLOW" ] && break; sleep 0.1; done
+for _ in $(seq 600); do [ -s "$LAND_TEST_PLAYPID" ] && [ -s "$LAND_TEST_SLOW" ] && break; sleep 0.1; done
 [ -s "$LAND_TEST_PLAYPID" ] && [ -s "$LAND_TEST_SLOW" ] || fail "two: the playground check and the test binary never ran at once"
 kill -TERM "$jpid"
 wait "$jpid" && fail "two: a killed landing exited 0" || true

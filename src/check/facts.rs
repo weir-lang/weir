@@ -15,6 +15,9 @@ use std::fmt::Write as _;
 /// How many fields deep below a parameter a term counts as its entry value (`EntryTerms`).
 const ENTRY_FACT_DEPTH: usize = 3;
 
+/// What the name of a local that surface lowering makes starts with.
+const LOWERED: &str = "__p";
+
 impl Ctx {
     /// Local `id` itself, as a field path, and its type.
     fn local_path(&self, id: usize) -> (FieldPath, Cow<'_, Ty>) {
@@ -835,7 +838,10 @@ impl<'p> Checker<'p> {
             let q = fields.path(i);
             (q.root, q.deref)
         };
-        root == id || deref && self.reaches(ctx, flow, root, &self.place_storage(ctx, flow, place))
+        root == id
+            || deref
+                && (self.may_be_unfollowed(ctx, flow, ctx.fields.borrow().path(i))
+                    || self.reaches(ctx, flow, root, &self.place_storage(ctx, flow, place)))
     }
 
     /// Forgets (for `WriteSpan::FromNow`, from now on) the terms a write to `place` covering
@@ -955,9 +961,10 @@ impl<'p> Checker<'p> {
                 return storage.contains(&q.root);
             }
             named(q)
-                && *met
-                    .entry(q.root)
-                    .or_insert_with(|| self.reaches(ctx, flow, q.root, &storage))
+                && (self.may_be_unfollowed(ctx, flow, q)
+                    || *met
+                        .entry(q.root)
+                        .or_insert_with(|| self.reaches(ctx, flow, q.root, &storage)))
         });
     }
 
@@ -1055,15 +1062,21 @@ impl<'p> Checker<'p> {
                     unknown = true;
                 }
                 _ => {
-                    // An `&mut` it holds may be of what a borrow here reaches; one that is no
-                    // more than an `&mut` writes beside every borrow here (R-Loan).
-                    let held = match ty {
-                        Ty::Borrow(Mutability::Mut, u, _) => u,
-                        t => t,
+                    // An `&mut` it holds may be of what a borrow here reaches, and so may one that
+                    // it is, taken by a callee of a borrow handed to it (`same(v)`).
+                    let (held, alone) = match ty {
+                        Ty::Borrow(Mutability::Mut, u, _) => (&**u, true),
+                        t => (t, false),
                     };
+                    let o = &origins[i];
                     if self.shows_mut(held) {
-                        let o = &origins[i];
                         writes.extend(self.value_writes(ctx, flow, (&None, ty, o), ws));
+                    } else if alone
+                        && !arg.is_place()
+                        && foots.get(i).is_none_or(|f| **f != *Footprint::NONE)
+                    {
+                        let there = self.value_writes(ctx, flow, (&None, ty, o), ws);
+                        self.forget_pointed(ctx, flow, &there);
                     }
                     unknown = true;
                 }
@@ -1213,18 +1226,80 @@ impl<'p> Checker<'p> {
         flow.kill_fields(|flow, i| {
             let q = &fields.path(i);
             q.deref
-                && *met
-                    .entry(q.root)
-                    .or_insert_with(|| self.reaches(ctx, flow, q.root, writes))
+                && (self.may_be_unfollowed(ctx, flow, q)
+                    || *met
+                        .entry(q.root)
+                        .or_insert_with(|| self.reaches(ctx, flow, q.root, writes)))
+        });
+    }
+
+    /// `forget_reached` of a write where an `&mut` points, which may lie in `writes`. One of an
+    /// element writes no field of what holds it: those read through a borrow of elements alone.
+    fn forget_pointed(&self, ctx: &Ctx, flow: &mut Flow, writes: &BTreeSet<usize>) {
+        let element = |x: &&usize| ctx.is_element(**x);
+        let whole: BTreeSet<usize> = writes.iter().filter(|x| !element(x)).copied().collect();
+        if whole.len() == writes.len() {
+            return self.forget_reached(ctx, flow, writes);
+        }
+        if !whole.is_empty() {
+            self.forget_reached(ctx, flow, &whole);
+        }
+        let fields = ctx.fields.borrow();
+        flow.kill_fields(|flow, i| {
+            let q = &fields.path(i);
+            q.deref
+                && flow.origins(q.root).iter().any(|x| ctx.is_element(*x))
+                && self.reaches(ctx, flow, q.root, writes)
         });
     }
 
     /// Whether what borrow local `root` reaches, `reach_atoms` of its origins, meets storage
     /// `writes` (`atoms_meet`): the one test of what a write may change behind a borrow. A
-    /// borrow with no origins meets anything.
+    /// borrow with no origins meets anything; one that storage with origins may hold does too
+    /// (`may_be_unfollowed`).
     fn reaches(&self, ctx: &Ctx, flow: &Flow, root: usize, writes: &BTreeSet<usize>) -> bool {
         let reach = ctx.reach_atoms(flow, flow.origins(root));
         reach.is_empty() || self.atoms_meet(ctx, flow, &reach, writes)
+    }
+
+    /// Whether `q` may go through a borrow with no origins: one of its borrows is of a type that
+    /// such a one is of (`Ctx::unfollowed`), or storage it passes has no origins itself, so that
+    /// a borrow read out of it is one.
+    fn may_be_unfollowed(&self, ctx: &Ctx, flow: &Flow, q: &FieldPath) -> bool {
+        let mut passed: Vec<Ty> = Vec::new();
+        let mut ty = Cow::Borrowed(ctx.locals[q.root].ty());
+        let mut steps = q.path.iter();
+        loop {
+            while let Ty::Borrow(_, t, _) = &*ty {
+                passed.push((**t).clone());
+                ty = Cow::Owned((**t).clone());
+            }
+            let (Some(Step::Field(f)), Ty::Named(n, _, args)) = (steps.next(), &*ty) else {
+                break;
+            };
+            let Some(next) = self.idx.field_ty(n, args, f) else {
+                break;
+            };
+            ty = Cow::Owned(next);
+        }
+        let same = |a: &Ty, b: &Ty| {
+            Ty::same_up_to_regions(std::slice::from_ref(a), std::slice::from_ref(b))
+        };
+        if (ctx.unfollowed.iter()).any(|u| passed.iter().any(|t| same(u, t))) {
+            return true;
+        }
+        // What the root points at is its origins' to say.
+        passed.len() > 1
+            && (ctx.reach_atoms(flow, flow.origins(q.root)).into_iter())
+                .filter(|&x| flow.origins(x).is_empty())
+                .filter_map(|x| ctx.stood_ty(x))
+                .any(|held| {
+                    let mut borrows = Vec::new();
+                    self.borrow_positions(held, &mut borrows);
+                    (borrows.iter()).any(|b| {
+                        matches!(b, Ty::Borrow(_, t, _) if passed[1..].iter().any(|p| same(t, p)))
+                    })
+                })
     }
 
     /// Whether what was read before `later` ran is still what the facts read after it: `later`
@@ -2818,6 +2893,21 @@ impl<'p> Checker<'p> {
                     .assume(Atom::Eq(Affine::term(t), Affine::term(*g)));
             }
         }
+    }
+
+    /// After local `id` is bound to `init`: what each field of a struct literal was given, of a
+    /// local that surface lowering names, which nothing writes or borrows (`Ctx::only_part`).
+    pub(super) fn tie_parts(&self, ctx: &mut Ctx, id: usize, init: &Expr) {
+        let parts = match &init.kind {
+            ExprKind::StructLit(_, _, fields) if ctx.locals[id].name.starts_with(LOWERED) => {
+                (fields.first()).and_then(|f| ctx.literals.get(&f.value.id).cloned())
+            }
+            _ => None,
+        };
+        match parts {
+            Some(p) => ctx.literal_lets.insert(id, p),
+            None => ctx.literal_lets.remove(&id),
+        };
     }
 
     /// After local `id` is bound to `init`, a call whose callee declares result facts: each

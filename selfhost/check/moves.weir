@@ -59,6 +59,12 @@ pub enum Hold: forget copy {
     Frame(By),
     // A value of the type of the handler's `with`, where the program is published.
     Answer,
+    // What a parameter of the closure whose body is at row `.0` borrows.
+    Inner(u32),
+    // Something that stays on its thread, which a callback is handed.
+    Handed,
+    // Values of the `.0`th type parameter of the function, which a callback is handed.
+    Values(u32),
 }
 
 impl Eq for Hold = DeriveEq;
@@ -81,6 +87,9 @@ pub struct Whose: forget copy {
     // Where a value that nothing names is made, and what a `with` of this handler answered.
     pub made: u32,
     pub answer: Option<HandlerId>,
+    // Of what an abort out of a closure carries: whether it is through a capability of the closure's own
+    // type, whose handler is who calls it's to give.
+    pub own: Bool,
 }
 
 pub enum Usage: forget copy {
@@ -139,6 +148,7 @@ impl Whose {
             used: None,
             made: NOWHERE,
             answer: None,
+            own: false,
         }
     }
 }
@@ -231,6 +241,10 @@ pub struct Arg: forget copy {
     pub callback: Option<u32>,
     // What the aborts of its body carry.
     pub throws: Span<(Hold, Whose)>,
+    // Whether a value of a type parameter that its body is handed may hold a borrow.
+    pub deep: Bool,
+    // The local that it lends a part of, or the whole.
+    pub lends: Option<LocalId>,
 }
 
 pub struct Point: forget copy {
@@ -358,6 +372,8 @@ impl Moves {
             code: a.code,
             callback: a.callback,
             throws: put(&mut self.holds, rows(&from.holds, a.throws)),
+            deep: a.deep,
+            lends: a.lends,
         }
     }
 
@@ -935,12 +951,20 @@ fn cuts(cx: &Cx, f: &Follow, lo: usize, hi: usize) -> Buf<(By, Bool, usize)> wit
 }
 
 // What the aborts that the rows from `lo` to `hi` may take carry past the code around them (R-Migrate
-// clause 10).
-fn carries(cx: &mut Cx, f: &Follow, s: &Nodes, lo: usize, hi: usize) -> Buf<(Hold, Whose)> with
-    Alloc,
-    Panic,
-{
+// clause 10), where they are closure `of`'s.
+fn carries(cx: &mut Cx, f: &Follow, s: &Nodes, (lo, hi): (usize, usize), of: Option<usize>) -> Buf<(
+    Hold,
+    Whose,
+)> with Alloc, Panic {
     let out = Holding::new();
+    let own: BitSet<u32> = BitSet::new();
+    if let Some(b) = of {
+        for x in &cx.here.trace.inner {
+            if x.1 == b {
+                own.insert(x.0.0);
+            }
+        }
+    };
     for &(b, answers, at) in &cuts(cx, f, lo, hi) {
         if !answers { continue };
         out.now.made = cx.here.trace.rows[at].line;
@@ -966,6 +990,7 @@ fn carries(cx: &mut Cx, f: &Follow, s: &Nodes, lo: usize, hi: usize) -> Buf<(Hol
     let inside = installed_in(cx, lo, hi);
     for r in lo..hi {
         out.now.made = cx.here.trace.rows[r].line;
+        out.now.own = false;
         match cx.here.trace.rows[r].act {
             Aborts(v) => if v != NONE {
                 let t = cx.here.trace.val(v).0;
@@ -975,13 +1000,15 @@ fn carries(cx: &mut Cx, f: &Follow, s: &Nodes, lo: usize, hi: usize) -> Buf<(Hol
                 let kind = f.kind_of(cx, f.caps_of(cx, cx.here.row), by_of(cx, c), op);
                 if v == NONE || kind is Some(Kind::Terminal) { continue };
                 let t = cx.here.trace.val(v).0;
+                out.now.own = own.contains(c.0);
                 typed(cx, t, &mut out)
             },
             Calls(k) => match cx.here.trace.calls[k].what {
                 Callee::Unseen(l) => if let Some(p) = callback(cx, s, l) {
                     out.add(Hold::Throws(p))
                 },
-                Callee::Fn(_) | Callee::Op(_, _) => for &t in &raised(cx, f, k, &inside) {
+                Callee::Fn(_) | Callee::Op(_, _) => for &(t, i) in &raised(cx, f, k, &inside) {
+                    out.now.own = own.contains(i.0);
                     typed(cx, t, &mut out)
                 },
                 _ => (),
@@ -1004,9 +1031,12 @@ fn installed_in(cx: &Cx, lo: usize, hi: usize) -> BitSet<u32> with Alloc, Panic 
 }
 
 // The types of what the `raise` ops that call `k` may perform hand their clauses, which are of `with`s around
-// the rows that install those `inside`.
-fn raised(cx: &mut Cx, f: &Follow, k: u32, inside: &BitSet<u32>) -> Buf<TyId> with Alloc, Panic {
-    let out: Buf<TyId> = Buf::new();
+// the rows that install those `inside`, each with the instance it is performed on.
+fn raised(cx: &mut Cx, f: &Follow, k: u32, inside: &BitSet<u32>) -> Buf<(TyId, InstId)> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<(TyId, InstId)> = Buf::new();
     let c = cx.here.trace.calls[k];
     let (given, only) = match c.what {
         Callee::Op(i, op) => {
@@ -1029,7 +1059,7 @@ fn raised(cx: &mut Cx, f: &Follow, k: u32, inside: &BitSet<u32>) -> Buf<TyId> wi
                 if !((f.kind_of(cx, caps, b, o.name) ?? o.kind) is Kind::Raise) { continue };
                 for j in 0..o.params.count() {
                     let t = rows(&cx.prog.params, o.params)[j].ty;
-                    out.push(cx.types.at(t, &to))
+                    out.push((cx.types.at(t, &to), i))
                 }
             }
         }
@@ -1342,7 +1372,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                 };
                 let held = put(&mut m.holds, &held);
                 let throws = if let Some((lo, hi)) = code {
-                    let of = carries(cx, f, s, lo, hi);
+                    let of = carries(cx, f, s, (lo, hi), body);
                     put(&mut m.holds, &of)
                 } else {
                     Span::none()
@@ -1362,6 +1392,8 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                     code,
                     callback,
                     throws,
+                    deep: body.is_none_or(|b| lent_deep(cx, c.what, k, b)),
+                    lends: lent_of(cx, v),
                 })
             };
             runs
@@ -1401,6 +1433,8 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                     code: None,
                     callback: None,
                     throws: Span::none(),
+                    deep: true,
+                    lends: None,
                 })
             };
             Runs::Op(row::whose(cx, c), op, Span::none())
@@ -1430,6 +1464,8 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                 code: None,
                 callback: None,
                 throws: Span::none(),
+                deep: true,
+                lends: None,
             };
             args.push(none);
             Runs::Resume
@@ -1512,13 +1548,15 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
     };
     let carried = Holding::new();
     for &(lo, hi, end) in &Buf::from_slice(&cx.here.trace.on_aborts) {
-        if lo <= w.row && w.row < hi { carried.all.extend_from_slice(&carries(cx, f, s, hi, end)) }
+        if lo <= w.row && w.row < hi {
+            carried.all.extend_from_slice(&carries(cx, f, s, (hi, end), None))
+        }
     };
     // What cuts a `with`'s body goes by its `finally`.
     if let Wanted::Done(_, Some(i)) = w.what && let Some(c) = cx.here.trace.insts[i.0].cap {
         for &(d, from, _) in &known.withs {
             if c != d { continue };
-            carried.all.extend_from_slice(&carries(cx, f, s, from, w.row));
+            carried.all.extend_from_slice(&carries(cx, f, s, (from, w.row), None));
             for r in from..w.row {
                 // A closure's own ends within it.
                 if bodies.iter().any(|b| from < b.0 && b.0 <= r && r < b.1) { continue };
@@ -1655,6 +1693,32 @@ fn since(cx: &Cx, used: &Buf<By>, bodies: &[(usize, usize)], row: usize) -> usiz
         }
     };
     out
+}
+
+// The local that borrow `v` lends, or a part of it.
+fn lent_of(cx: &Cx, v: ValId) -> Option<LocalId> with Panic {
+    if v == NONE { return None };
+    let p = origin::lent_place(&cx.here.trace, v)?;
+    if origin::is_local(p.root) && p.handle.is_none() { Some(p.root) } else { None }
+}
+
+// Whether a value of a type parameter of `c` may hold a borrow where that hands one to the closure `b`, its
+// argument `k`: by the types of that closure's parameters.
+fn lent_deep(cx: &mut Cx, c: Callee, k: usize, b: usize) -> Bool with Alloc, Panic {
+    let Callee::Fn(g) = c else { return true };
+    let p = rows(&cx.prog.params, cx.prog.fun(g).params).get(k).copied() ?? return true;
+    let Ty::Fn(f) = cx.ty(p.ty) else { return true };
+    let ds = Buf::from_slice(cx.types.tys(cx.types.fn_of(f).params));
+    let ls = Buf::from_slice(cx.here.trace.params_of(b));
+    if ds.len() != ls.len() { return true };
+    for &d in &ds, i in 0usize.. {
+        if !cx.types.has_params(d) { continue };
+        // The last comes first.
+        let t = cx.local_of(ls[ls.len() - 1 - i]).ty;
+        if let (Ty::Borrow(_, _), Ty::Borrow(_, u)) = (cx.ty(d), cx.ty(t)) { t = u };
+        if cx.borrows(t) { return true }
+    };
+    false
 }
 
 // What the `k`th parameter of `c` does with code.
@@ -2488,6 +2552,8 @@ fn storage(cx: &mut Cx, n: Node, out: &mut Holding) with Alloc, Panic {
         Behind(l) => if let Some(p) = place_of(cx, l) {
             let is_code = cx.ty(cx.local_of(l).ty) is Ty::Fn(_);
             out.add(if is_code { Hold::Callback(p) } else { Hold::Behind(p) })
+        } else if let Some(k) = body_of(cx, l) {
+            out.add(Hold::Inner(k))
         },
         Inst(i) | State(i) | Tasks(i) => {
             out.now.state = n is Node::State(_);
@@ -2510,6 +2576,13 @@ fn storage(cx: &mut Cx, n: Node, out: &mut Holding) with Alloc, Panic {
         Region(r) => owned(cx, r, out),
         Tasks(_) | Lends(_) | Copies(_) | Was(_) | Frame | Answer => (),
     }
+}
+
+// The first row of the body of the closure that `l` is a parameter of.
+fn body_of(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
+    let t = &cx.here.trace;
+    let b = t.taken_by(l)?;
+    Some(origin::number(t.ran_by(b).0))
 }
 
 // The owner of region `r`: one of the unit's, or what a parameter's type names.

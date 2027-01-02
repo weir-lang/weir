@@ -29,7 +29,7 @@ use check::say_move;
 use check::say_move::{Past, Route, Under};
 use check::spawn::{crosses, is_portable, undecided};
 use check::supply::{Need, What};
-use check::types::{Inst, Ty, TyId};
+use check::types::{INT, Inst, ParamId, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use table::{Span, rows};
@@ -84,6 +84,8 @@ pub enum Cuts: forget copy {
     Cap(u32),
     // The code is, or runs, this callback parameter.
     Code(u32),
+    // So it is, and what supplies that one the capabilities of its own type is outside the code.
+    Own(u32),
 }
 
 impl Eq for Cuts = DeriveEq;
@@ -151,6 +153,8 @@ struct Kept: forget copy {
 enum Handed: forget copy {
     // Argument `.0` of the call.
     Code(u32),
+    // The same, for its aborts through the capabilities of its own type.
+    Own(u32),
     // Of the callee itself, which may leave by an abort through `.0`, as `.1` says it.
     Abort(By, Past),
 }
@@ -382,7 +386,7 @@ impl Judge {
             // A callback's closure is judged where it is supplied, with all that is held around it.
             let known = match h {
                 Behind(_) | Hold::Callback(_) | Fields | Aborts(_) | Throws(_) => true,
-                Hold::Stays => m is Mover::Callback(_),
+                Hold::Stays | Hold::Handed | Hold::Values(_) => m is Mover::Callback(_),
                 Token(b) => match m {
                     Mover::Callback(_) => {
                         !(self.stays(cx, u, b) is Stays::Never) || self.captures(cx, u, b).is_some()
@@ -398,7 +402,7 @@ impl Judge {
                     b is By::Param(_)
                         || m is Mover::Callback(_) && !(self.stays(cx, u, b) is Stays::Never)
                 },
-                State(_) | Backing(_) | Answer => false,
+                State(_) | Backing(_) | Answer | Hold::Inner(_) => false,
             };
             if !known || self.sums[u].holds.contains(&(m, h)) { continue };
             self.sums[u].holds.push((m, h));
@@ -755,7 +759,7 @@ impl Judge {
             for &a in args {
                 // A task is not run in the clause (R-Held clause 1).
                 if a.to is Taken::Task { continue };
-                for &is in &self.leaving(cx, u, a) { out.push(Cut { is, by, op }) }
+                for &is in &self.leaving(cx, u, p, a) { out.push(Cut { is, by, op }) }
             }
         };
         for &(b, op, code) in &self.handed(cx, u, p) {
@@ -765,7 +769,7 @@ impl Judge {
                     out.push(Cut { is: Cuts::Cap(j), by, op })
                 },
                 Handed::Abort(_, _) => (),
-                Handed::Code(g) => {
+                Handed::Code(g) | Handed::Own(g) => {
                     let a = args.get(usize::from(g)).copied() ?? continue;
                     // Where its parameter's type admits no abort, none by what it captured leaves it.
                     let calm = if let Runs::Fn(f, _) = p.runs {
@@ -774,7 +778,7 @@ impl Judge {
                     } else {
                         false
                     };
-                    for &is in &self.leaving(cx, u, a) {
+                    for &is in &self.leaving(cx, u, p, a) {
                         if calm && is is Cuts::Cap(_) { continue };
                         out.push(Cut { is, by, op })
                     }
@@ -802,6 +806,7 @@ impl Judge {
                 let codes: Buf<Handed> = Buf::new();
                 match c.is {
                     Cuts::Code(g) => codes.push(of ?? Handed::Code(g)),
+                    Cuts::Own(g) => codes.push(of ?? Handed::Own(g)),
                     Cuts::Cap(i) => {
                         let b = caps[..].get(usize::from(i)).copied() ?? continue;
                         let past = if of.is_none() { Past::Through(i) } else { Past::Itself };
@@ -829,7 +834,7 @@ impl Judge {
             let Installed(h, d, _) = b else { continue };
             let w = self.f.clause_of(cx, h, op) ?? continue;
             let given = Buf::from_slice(check::row::supplies_of(cx, self.f.given_to(u, d)));
-            let a = if let Handed::Code(g) = code {
+            let a = if let Handed::Code(g) | Handed::Own(g) = code {
                 rows(&self.m.args, p.args).get(usize::from(g)).copied()
             } else {
                 None
@@ -855,9 +860,10 @@ impl Judge {
                     };
                     if !(x is Throws(_)) { continue };
                     match code {
-                        Handed::Code(g) => {
+                        Handed::Code(g) | Handed::Own(g) => {
                             let a = a ?? continue;
                             for &(is, of) in rows(&self.m.holds, a.throws) {
+                                if of.own != (code is Handed::Own(_)) { continue };
                                 out.push(Kept { by, is, of, how: Route::Carried(Past::OutOf(g)) })
                             };
                             if let Some(q) = a.callback {
@@ -891,10 +897,13 @@ impl Judge {
         }
     }
 
-    // Whose aborts may leave the code `a`: a callback's too that what it calls runs.
-    fn leaving(&self, cx: &Cx, u: usize, a: Arg) -> Buf<Cuts> with Alloc, Panic {
+    // Whose aborts may leave the code `a`, handed on at `p`: a callback's too that what it calls runs.
+    fn leaving(&self, cx: &Cx, u: usize, p: Point, a: Arg) -> Buf<Cuts> with Alloc, Panic {
         let out: Buf<Cuts> = Buf::new();
-        if let Some(g) = a.callback { out.push(Cuts::Code(g)) };
+        if let Some(g) = a.callback {
+            out.push(Cuts::Code(g));
+            out.push(Cuts::Own(g))
+        };
         for &(h, _) in rows(&self.m.holds, a.throws) {
             if let Aborts(j) = h { out.push(Cuts::Cap(j)) }
         };
@@ -903,7 +912,16 @@ impl Judge {
             if q.row < from || to <= q.row { continue };
             for &m in &self.movers(cx, u, q) {
                 let Mover::Callback(g) = m else { continue };
-                if !out.contains(&Cuts::Code(g)) { out.push(Cuts::Code(g)) }
+                if !out.contains(&Cuts::Code(g)) { out.push(Cuts::Code(g)) };
+                // What it is given by a `with` within the code ends its aborts there.
+                let leaves = match q.runs {
+                    Runs::Callback(x, caps) if x == g => rows(&self.m.by, caps).iter().any(|b| {
+                        !rows(&self.m.by, q.withs).contains(b)
+                            || rows(&self.m.by, p.withs).contains(b)
+                    }),
+                    _ => true,
+                };
+                if leaves && !out.contains(&Cuts::Own(g)) { out.push(Cuts::Own(g)) }
             }
         };
         out
@@ -991,6 +1009,9 @@ impl Judge {
                 | Backing(_)
                 | Aborts(_)
                 | Throws(_)
+                | Hold::Inner(_)
+                | Hold::Handed
+                | Hold::Values(_)
                 | Answer => false,
             };
             // What an argument borrows that is held there itself is told of as that.
@@ -1215,6 +1236,18 @@ impl Judge {
                     let t = self.says(cx, u, p, Kept { how, ..Kept::plain(m, Hold::Stays) });
                     because(cx, u, n, Rule::Migrate, p.line, &t)
                 }
+            };
+            // What the clause hands it the closure may hold across a move of its own.
+            if self.moves_handed(cx, u, a) {
+                let n = Need { of, is: What::Is(Nature::Unpinned) };
+                if self.needs.contains(&(u, n)) { continue };
+                self.needs.push((u, n));
+                let how = Route::Beside(origin::number(i));
+                let t = self.says(cx, u, p, Kept {
+                    how,
+                    ..Kept::plain(Mover::Itself, Hold::Stays)
+                });
+                because(cx, u, n, Rule::Migrate, p.line, &t)
             }
         }
     }
@@ -1564,7 +1597,7 @@ impl Judge {
             for &(h, w) in rows(&self.m.holds, a.stored) { out.push((h, w, Route::Own, fixed)) };
             // And the callbacks it calls, which its type does not say it holds.
             if a.code.is_none() { continue };
-            for &is in &self.leaving(cx, u, *a) {
+            for &is in &self.leaving(cx, u, p, *a) {
                 let Cuts::Code(g) = is else { continue };
                 out.push((Hold::Callback(g), Whose::blank(Keeper::None), Route::Own, fixed))
             }
@@ -1997,9 +2030,17 @@ impl Judge {
         let args = rows(&self.m.args, p.args);
         // The closure may hold what it is handed across a move of its own.
         if let Runs::Callback(g, _) = p.runs {
+            // A value of a type parameter may borrow what is not seen here.
+            for &t in &self.takes(cx, u, g) {
+                for &q in &unportable(cx, t) { self.values_of(cx, u, g, q, &mut out) }
+            };
             for a in args {
-                for &(is, of) in rows(&self.m.holds, a.held) {
-                    out.push(Kept { by: Mover::Callback(g), is, of, how: Route::Own })
+                for &(is, of) in rows(&self.m.holds, a.held), k in 0.. {
+                    out.push(Kept { by: Mover::Callback(g), is, of, how: Route::Own });
+                    if !(is is Hold::Stays) || k == 0 && of.at.is_none() { continue };
+                    // Of a local that it lends a part of, the part's type has told.
+                    if of.at.is_some() && a.lends == of.at && moves_filled(cx, of.ty) { continue };
+                    self.hands_on(cx, u, g, of.ty, &mut out)
                 }
             }
         };
@@ -2007,14 +2048,23 @@ impl Judge {
             for &(m, h) in &self.sums[*v].holds {
                 let beside = if let Mover::Callback(g) = m { Route::Beside(g) } else { Route::Own };
                 let had = out.len();
-                for &by in &self.mover(cx, u, m, caps, args) {
+                let by = self.mover(cx, u, m, caps, args);
+                if let (Mover::Callback(g), Behind(_) | Hold::Handed | Hold::Values(_)) = (m, h) {
+                    if args.get(usize::from(g)).is_some_and(|a| self.moves_handed(cx, u, *a)) {
+                        add(&mut by, Mover::Itself)
+                    }
+                };
+                for &by in &by {
                     match h {
                         Behind(i) | Hold::Callback(i) => if let Some(a) = args.get(usize::from(i)) {
                             for &(is, of) in rows(&self.m.holds, a.held), k in 0.. {
                                 // A borrow holds what it is of, whatever its own type.
                                 let own = k == 0 && is is Hold::Stays && of.at.is_none();
                                 if own && cx.ty(of.ty) is Ty::Borrow(_, _) { continue };
-                                out.push(Kept { by, is, of, how: Route::Arg(i) })
+                                out.push(Kept { by, is, of, how: Route::Arg(i) });
+                                if let (Mover::Callback(g), Hold::Stays, Behind(_)) = (by, is, h) {
+                                    self.hands_on(cx, u, g, of.ty, &mut out)
+                                }
                             };
                             // A closure holds the tokens it enters by too, whose bounds alone say that they
                             // may go; of one that is to be `portable` each is asked where it is supplied.
@@ -2063,7 +2113,56 @@ impl Judge {
                         Token(_) | State(_) | Hold::Stays | Hold::Frame(_) => {
                             out.push(Kept { how: beside, ..Kept::plain(by, Hold::Stays) })
                         },
-                        Backing(_) | Answer => (),
+                        Hold::Handed => {
+                            let is = if by is Mover::Callback(_) { h } else { Hold::Stays };
+                            out.push(Kept { how: beside, ..Kept::plain(by, is) })
+                        },
+                        // Those are as the closure's own parameters are; what one borrows it has from an
+                        // argument, or from a capability whose ops answer one.
+                        Hold::Values(j) => {
+                            let deep = match (by, m) {
+                                (Mover::Callback(g), _) => {
+                                    let deep = false;
+                                    for &t in &self.takes(cx, u, g) {
+                                        let t = if let Ty::Borrow(_, v) = cx.ty(t) { v } else { t };
+                                        if !cx.portable(t) { self.hands_on(cx, u, g, t, &mut out) };
+                                        for &q in &unportable(cx, t) {
+                                            self.values_of(cx, u, g, q, &mut out)
+                                        };
+                                        deep |= cx.borrows(t)
+                                    };
+                                    deep
+                                },
+                                (_, Mover::Callback(g)) => args.get(usize::from(g)).is_some_and(
+                                    |a| a.deep,
+                                ),
+                                _ => false,
+                            };
+                            if !deep { continue };
+                            for a in args, i in 0u32.. {
+                                // Code answers no borrow of what it captured.
+                                if a.code.is_some() || a.callback.is_some() { continue };
+                                for &(is, of) in rows(&self.m.holds, a.held), k in 0.. {
+                                    if k == 0 && is is Hold::Stays && of.at.is_none() { continue };
+                                    match (by, is) {
+                                        (Mover::Callback(g), Hold::Stays) => {
+                                            self.hands_on(cx, u, g, of.ty, &mut out)
+                                        },
+                                        (Mover::Callback(_), _) => (),
+                                        _ => out.push(Kept { by, is, of, how: Route::Arg(i) }),
+                                    }
+                                }
+                            };
+                            if answers(cx, p, j) {
+                                let is = if by is Mover::Callback(_) {
+                                    Hold::Handed
+                                } else {
+                                    Hold::Stays
+                                };
+                                out.push(Kept { how: beside, ..Kept::plain(by, is) })
+                            }
+                        },
+                        Backing(_) | Answer | Hold::Inner(_) => (),
                         Aborts(i) => {
                             let b = caps[..].get(usize::from(i)).copied() ?? continue;
                             for &b in &self.thrown(cx, u, b) {
@@ -2085,6 +2184,65 @@ impl Judge {
         };
         out.extend_from_slice(&self.beside(cx, u, p));
         out
+    }
+
+    // The types of what callback parameter `g` of unit `u` is handed.
+    fn takes(&self, cx: &Cx, u: usize, g: u32) -> Buf<TyId> with Alloc, Panic {
+        let p = self.f.param_of(cx, u, g) ?? return Buf::new();
+        let Ty::Fn(f) = cx.ty(p.ty) else { return Buf::new() };
+        Buf::from_slice(cx.types.tys(cx.types.fn_of(f).params))
+    }
+
+    // Adds that callback `g` of unit `u` is handed something of type `t`, which may not move, in so far as that
+    // is so whatever the type parameters in it are.
+    fn hands_on(&self, cx: &mut Cx, u: usize, g: u32, t: TyId, out: &mut Buf<Kept>) with
+        Alloc,
+        Panic,
+    {
+        if !moves_filled(cx, t) { return out.push(Kept::plain(Mover::Callback(g), Hold::Handed)) };
+        for &q in &unportable(cx, t) { self.values_of(cx, u, g, q, out) }
+    }
+
+    // The same of values of type parameter `q`; one that is none of the function's own no caller supplies.
+    fn values_of(&self, cx: &Cx, u: usize, g: u32, q: ParamId, out: &mut Buf<Kept>) with
+        Alloc,
+        Panic,
+    {
+        let is = Hold::Handed;
+        if let Unit_::Fn(f) = self.f.units[u].is {
+            for _ in rows(&cx.prog.tparams, cx.prog.fun(f).tparams), i in 0u32.. {
+                if q == ParamId(cx.prog.fun(f).tparams.at + i) { is = Hold::Values(i) }
+            }
+        };
+        let k = Kept::plain(Mover::Callback(g), is);
+        out.push(k)
+    }
+
+    // Whether the closure `a` moves the task by a `with` in it while it holds what it was handed.
+    fn moves_handed(&self, cx: &mut Cx, u: usize, a: Arg) -> Bool with Alloc, Panic {
+        let Some((from, to)) = a.code else { return false };
+        let own = Hold::Inner(origin::number(from));
+        for &q in &self.m.points[u] {
+            if q.row < from || to <= q.row { continue };
+            let movers = self.movers(cx, u, q);
+            movers.retain(|m| m is Mover::Itself);
+            // What it calls there may hold that across a move of its own, which is none of its callers'.
+            let holds = self.holds(cx, u, q, &movers);
+            if holds.iter().any(|k| k.by is Mover::Itself && k.is == own) { return true }
+            // So may the clause of an op that it is given to.
+            let args = rows(&self.m.args, q.args);
+            for (v, caps, _) in &self.callees(cx, u, q) {
+                for &(m, i, why) in &self.sums[*v].whys {
+                    let Cause::Given(op) = why else { continue };
+                    let a = args.get(usize::from(i)) ?? continue;
+                    if !rows(&self.m.holds, a.held).iter().any(|h| h.0 == own) { continue };
+                    if self.holders(cx, u, m, op, caps, args).contains(&Mover::Itself) {
+                        return true
+                    }
+                }
+            }
+        };
+        false
     }
 
     // What the clauses that the function at `p` enters by the capabilities it is given hold of their
@@ -2390,4 +2548,38 @@ fn pins(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 
 fn add(out: &mut Buf<Mover>, m: Mover) with Alloc {
     if !out.contains(&m) { out.push(m) }
+}
+
+// The type parameters in `t` whose values may not move.
+fn unportable(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
+    let all: Buf<ParamId> = Buf::new();
+    cx.types.params(t, &mut all);
+    let out: Buf<ParamId> = Buf::new();
+    for &q in &all {
+        let t = cx.types.of(Ty::Param(q));
+        if !cx.portable(t) { out.push(q) }
+    };
+    out
+}
+
+// Whether type `t`, which may not move, would where the values of its type parameters do.
+fn moves_filled(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let of = unportable(cx, t);
+    let to = Inst::new();
+    for &q in &of { to.types.push((q, INT)) };
+    let filled = cx.types.at(t, &to);
+    !of.is_empty() && cx.portable(filled)
+}
+
+// Whether a capability of the function at `p` has values of its `j`th type parameter in its ops.
+fn answers(cx: &Cx, p: Point, j: u32) -> Bool with Alloc, Panic {
+    let Runs::Fn(g, _) = p.runs else { return true };
+    let q = ParamId(cx.prog.fun(g).tparams.at + j);
+    for c in rows(&cx.prog.caps, cx.prog.fun(g).caps) {
+        let t = c.ty ?? continue;
+        let of: Buf<ParamId> = Buf::new();
+        for &a in cx.types.tys(t.args) { cx.types.params(a, &mut of) };
+        if of.contains(&q) { return true }
+    };
+    false
 }

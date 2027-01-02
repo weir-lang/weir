@@ -471,6 +471,33 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(())
     }
 
+    /// Whether in-flight entry `e` of table `t` completes with no time passing, as the device and
+    /// not the program has it: no timer, unless its cancel was requested.
+    fn lands(&self, t: Id, e: &InFlight<'p>) -> bool {
+        !e.loopback && (self.asked(t, e) || self.ready_at(t, e, None) == Some(None))
+    }
+
+    /// Whether an entry of table `t` `lands`, so that a thread waiting in its `slot_next` can go
+    /// on.
+    pub(super) fn lands_any(&self, t: Id) -> bool {
+        let inflight = self.tables[t].view().inflight.get();
+        inflight.iter().any(|e| self.lands(t, e))
+    }
+
+    /// A `slot_next` of table `t` that finds none ready beside a task that runs (§4 *device*):
+    /// the device completes every entry that `lands`, one after another. Timers stay, as their
+    /// deadlines pass only when no thread can run.
+    pub(super) fn complete_landed(&mut self, t: Id) -> R<()> {
+        loop {
+            let mut ready = self.enabled_inflight(t, None);
+            ready.retain(|&(_, j)| self.lands(t, &self.tables[t].view().inflight.get()[j]));
+            if ready.is_empty() {
+                return Ok(());
+            }
+            self.complete_first(t, ready)?;
+        }
+    }
+
     /// Completes one of `ready`, entries of table `t` in the device's order (`enabled_inflight`).
     fn complete_first(&mut self, t: Id, mut ready: Vec<(Option<i64>, usize)>) -> R<()> {
         // Below its timer resolution a real device completes in submission order: the first
@@ -517,7 +544,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             None => None,
         };
         self.tables.parts_mut(t).timed = None;
+        let ends = {
+            let e = &self.tables[t].view().inflight.get()[j];
+            self.deadline_of(t, e).is_some() && !self.asked(t, e)
+        };
         let e = (self.tables.parts_mut(t).inflight.get_mut()).remove(j);
+        if !e.loopback {
+            self.tables.parts_mut(t).timers.completes(ends);
+        }
         // A timed park's key is used up however its entry ends (R-Device clause 6).
         let timer = match e.op.kind() {
             DeviceKind::Parked => Some(self.timer_ends(t, e.slot)?),

@@ -3,7 +3,7 @@
 use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::OWNER_UNSEEN;
 use super::holders::PosKind;
-use super::loanstate::{LoanPlace, Receiver};
+use super::loanstate::{LoanPlace, Receiver, Route};
 use super::places::{Landing, RegionStore};
 use super::raw::lent_msg;
 use super::targets::Taken;
@@ -461,6 +461,8 @@ impl Captures {
             ensures: super::factstate::Ensured::default(),
             subjects: BTreeMap::new(),
             subject_lets: BTreeMap::new(),
+            literals: BTreeMap::new(),
+            literal_lets: BTreeMap::new(),
             destroyed_tparams: BTreeSet::new(),
             stored_tparams: BTreeMap::new(),
             destroy_pools: RefCell::default(),
@@ -468,7 +470,9 @@ impl Captures {
             cap_writes: BTreeSet::new(),
             region_writes: BTreeSet::new(),
             raw_writes: false,
-            unsafe_code: false,
+            unsafe_code: None,
+            unsafe_store: None,
+            unfollowed: ctx.unfollowed.clone(),
             region_locals: RefCell::default(),
             escaped: BTreeSet::new(),
         }
@@ -1557,7 +1561,7 @@ impl<'p> Checker<'p> {
                         "this writes, through the `&mut`s {i} holds, what a cross-thread child captures"
                     )
                 };
-                self.write_beside(ctx, flow, (&to, None), a.span, msg);
+                self.write_beside(ctx, flow, (&to, Some(&info.origins)), a.span, msg);
             }
             out.writers.push(writer);
             let at_literal = literal_value(a).then(|| {
@@ -1629,6 +1633,16 @@ impl<'p> Checker<'p> {
                 o.clone_from(flow.origins(*p));
             }
         }
+        // A shared borrow read out of a place is no borrow of what it was held in.
+        for (i, a) in args.iter().enumerate() {
+            if let (Some(own), Ty::Borrow(Mutability::Shared, ..)) = (&out.lent[i], &out.tys[i])
+                && a.is_place()
+            {
+                let there = flow.reach(own);
+                let stands = |x: &usize| ctx.locals[*x].kind == LocalKind::Referent;
+                out.origins[i].retain(|x| !stands(x) || there.contains(x));
+            }
+        }
         let literals = out.at_literal.iter_mut().flatten();
         for (id, o) in literals.filter_map(|l| l.copies.as_mut()) {
             o.clone_from(flow.origins(*id));
@@ -1683,7 +1697,10 @@ impl<'p> Checker<'p> {
                         || (ctx.scoped_caps().map(|(_, c)| c))
                             .any(|c| c.node.is_some_and(|n| held.contains(&n)) && self.cap_holds(c))
                 };
-                let behind = |ctx: &Ctx, b: &BTreeSet<usize>| self.behind_mut(ctx, flow, b);
+                let behind = |ctx: &Ctx, b: &BTreeSet<usize>| match past {
+                    true => self.behind_mut(ctx, flow, b),
+                    false => BTreeSet::new(),
+                };
                 ctx.kept_loan(flow, a, &out.origins[i], (behind, beside))
             } else {
                 None
@@ -1863,9 +1880,15 @@ impl<'p> Checker<'p> {
                     };
                     paths.iter().flat_map(below).collect()
                 });
+                // Past that place, where the `&mut`s held there lend.
+                let past = match (&c, borrows) {
+                    (Some(_), _) => BTreeSet::new(),
+                    (None, true) => ctx.held_exclusive(flow, &ctx.contents(flow, &a.origins[i])),
+                    (None, false) => ctx.held_exclusive(flow, &a.origins[i]),
+                };
                 let written = (args.get(i).filter(|_| c.is_none()))
                     .and_then(|x| self.callee_shapes(ctx, x, t));
-                self.retire_variants_by(ctx, flow, &g.writes, &writers, (written, &at));
+                self.retire_variants_by(ctx, flow, &g.writes, &writers, (written, (&at, &past)));
             }
         }
         // A capability's instance reaches region storage only through its state, which keeps
@@ -1981,10 +2004,16 @@ impl<'p> Checker<'p> {
                 if to.is_empty() {
                     return false;
                 }
-                let lent = match pj {
-                    Some(p) => p.base.clone(),
-                    None => ctx.contents(flow, &to),
+                // What it reaches there is the place it lends, and, past a borrow in that, what
+                // the elements hold: a payload may keep what an earlier call stored (17377).
+                let holds = |t: &Ty| match t {
+                    Ty::Borrow(_, u, ..) => self.carries_borrow(u),
+                    _ => true,
                 };
+                let mut lent = pj.map_or_else(BTreeSet::new, |p| p.base.clone());
+                if pj.is_none() || a.tys.get(j).is_none_or(holds) {
+                    lent.extend(ctx.contents(flow, &to));
+                }
                 let shared: Vec<usize> = (lent.iter().copied())
                     .filter(|x| {
                         w.writes.contains(x)
@@ -3399,6 +3428,19 @@ impl<'p> Checker<'p> {
         iflow
             .facts
             .retain_terms(|t| matches!(t, factstate::Term::Ghost(_) | factstate::Term::Zero));
+        // The ways to what they lead to (R-Loan clause 30), where they were named from, captured or
+        // not: one that may lead elsewhere by the time the body runs has none (`way_behind`).
+        let named = |x: usize| cap.inner(x).unwrap_or(Route::outside(x));
+        iflow.routes = (flow.routes.iter())
+            .filter_map(|(&l, r)| {
+                let r = Route {
+                    of: named(r.of),
+                    at: r.at.clone(),
+                    by: r.by.iter().map(|&x| named(x)).collect(),
+                };
+                Some((cap.inner(l)?, r))
+            })
+            .collect();
         // Origins of captured locals, re-indexed into the closure.
         for (nid, &id) in cap.outers() {
             iflow.set_origins(
@@ -3859,7 +3901,8 @@ impl<'p> Checker<'p> {
         if inner.raw_writes {
             self.note_raw_write(ctx);
         }
-        ctx.unsafe_code |= inner.unsafe_code;
+        ctx.unsafe_code = ctx.unsafe_code.or(inner.unsafe_code);
+        ctx.unsafe_store = ctx.unsafe_store.or(inner.unsafe_store);
         // So is what it does to values of this code's type parameters: destroy them
         // (R-TypeBound clause 9), or hand them to code with its own pool.
         let destroys = inner.destroyed_tparams.clone();
@@ -3949,6 +3992,7 @@ impl<'p> Checker<'p> {
         // the referents of the closure's own parameters: those count as held across a migration
         // point, for the closure's call sites to check (R-Migrate).
         let n_cap = cap.len();
+        let moves_params = inner.held_params(&referents);
         let mut pins = BTreeMap::new();
         for (g, pin) in &inner.pins {
             inner.mark_migrated(pin.nodes.iter().copied().filter(|&n| n >= n_cap), &fixed());
@@ -4028,6 +4072,7 @@ impl<'p> Checker<'p> {
             puts,
             captured_puts,
             holds_params,
+            moves_params,
             cap_param_uids,
             param_backs,
             own_backs,
@@ -4378,6 +4423,7 @@ impl<'p> Checker<'p> {
         let mut there = ctx.storage_reach(flow, own);
         there.retain(|&s| {
             ctx.locals[s].kind != LocalKind::Frame
+                && !self.hides_only(ctx, s)
                 && (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
         });
         self.shape_of(ctx, there, false)
@@ -4806,7 +4852,7 @@ impl<'p> Checker<'p> {
                 ctx.pin_callbacks([&g], &Pin::giving(got.iter()));
                 Unseen::Callback(&g).run(&mut here);
                 self.unseen_body_writes(ctx, flow, &declared, span);
-                self.pin_handed(ctx, flow, &here.calls, &a.origins, span);
+                self.pin_handed(ctx, flow, &here.calls, (&a.origins, &declared), span);
             }
             (None, None) if boxed => {
                 let call = (callee, &declared[..], span);
@@ -7166,6 +7212,62 @@ impl<'p> Checker<'p> {
                 }
             }
             let mut opaque = None;
+            // Of what it pinned, that which it may hand the closure, whose own frames alone move
+            // by a handler it installs: its own where it says so, an argument but for a `fn`.
+            let (mut handed, mut reached) = (Vec::new(), BTreeSet::new());
+            let mut given = Pin {
+                handed: sum.handed,
+                ..Pin::default()
+            };
+            if sum.handed {
+                handed.clone_from(&pin.why);
+            }
+            for t in &sum.handed_of {
+                let Some((_, ty)) = sub.iter().find(|(n, _)| n == t) else {
+                    continue;
+                };
+                let hands = |what: &str| {
+                    let m = format!(
+                        "`{callee}` hands the callback passed for `{}` values of `{t}`, {what}",
+                        p.name
+                    );
+                    (span, m, fixed())
+                };
+                if !self.portable(ty) {
+                    handed.push(hands(&format!("here `{ty}`, which is not portable")));
+                    match self.portable_but_for(ty) {
+                        Some(of) => given.handed_of.extend(of),
+                        None => given.handed = true,
+                    }
+                }
+                if !self.carries_borrow(ty) {
+                    continue;
+                }
+                // What such a value borrows it has from an argument, or from a capability whose
+                // ops answer one; not from code, which answers no borrow of what it captured
+                // (W-ClosureBorrow).
+                for (i, o) in per_arg.iter().enumerate() {
+                    let code = closures.get(i).is_some_and(Option::is_some)
+                        || matches!(f.params.get(i).map(|p| &p.ty), Some(Ty::Fn(_)));
+                    if code {
+                        continue;
+                    }
+                    self.hand_over(ctx, flow, o, None, &mut given);
+                    reached.extend(flow.reach(o).iter().copied());
+                    if let Some(d) = self.non_portable_dep(ctx, flow, o) {
+                        handed.push(hands(&format!(
+                            "which may borrow what argument {} does, {}",
+                            i + 1,
+                            ctx.non_portable_storage(d)
+                        )));
+                    }
+                }
+                let asks = |c: &CapParam| c.effect_args.iter().any(|(a, _)| mentions(a, t));
+                if f.caps.iter().any(asks) {
+                    handed.push(hands("which may borrow what a capability supplied holds"));
+                    given.handed = true;
+                }
+            }
             for &i in &sum.holds {
                 let (Some(arg), Some(o)) = (args.get(i), per_arg.get(i)) else {
                     continue;
@@ -7194,7 +7296,7 @@ impl<'p> Checker<'p> {
                         (w, self.portable_cause(ctx, d))
                     }),
                 };
-                pin.why.extend(why.map(|(w, f)| {
+                let why = why.map(|(w, f)| {
                     (
                         span,
                         format!(
@@ -7203,8 +7305,15 @@ impl<'p> Checker<'p> {
                         ),
                         f,
                     )
-                }));
-                pin.nodes.extend(flow.reach(o));
+                });
+                let nodes = flow.reach(o);
+                if !matches!(f.params.get(i).map(|p| &p.ty), Some(Ty::Fn(_))) {
+                    handed.extend(why.clone());
+                    self.hand_over(ctx, flow, o, None, &mut given);
+                    reached.extend(nodes.iter().copied());
+                }
+                pin.why.extend(why);
+                pin.nodes.extend(nodes);
             }
             if let Some(c) = c {
                 let who = || format!("the callback passed for `{}` of `{callee}`", p.name);
@@ -7221,18 +7330,25 @@ impl<'p> Checker<'p> {
                         vec![why],
                     );
                 }
-                // The closure may move the task while the callee holds what it pinned.
-                if c.eff.migrates() {
-                    ctx.mark_migrated(pin.nodes.iter().copied(), &c.eff.strict_why());
-                    let why = (pin.why.first().map(|(s, m, _)| (*s, m.clone()))).or_else(|| {
-                        opaque.as_ref().map(|x| {
+                // The closure may move the task while the callee holds what it pinned, or while
+                // its own frames hold what the callee hands it, which is among that.
+                if c.moves_handed() {
+                    let moves = c.moves_handed_why();
+                    let whole = c.eff.migrates();
+                    let (held, nodes) = match whole {
+                        true => (&pin.why, &pin.nodes),
+                        false => (&handed, &reached),
+                    };
+                    let opaque = opaque.as_ref().filter(|_| whole);
+                    ctx.mark_migrated(nodes.iter().copied(), &moves);
+                    let why = (held.first().map(|(s, m, _)| (*s, m.clone()))).or_else(|| {
+                        opaque.map(|x| {
                             (span, format!("`{callee}` holds callback `{x}`, whose captures are unknown here, across its calls of the callback passed for `{}`", p.name))
                         })
                     });
                     // Blame (clause 10): the closure's migration, and the state pinned there.
-                    let mut state: Fact = (pin.why.iter())
-                        .flat_map(|(_, _, f)| cause::held(f))
-                        .collect();
+                    let mut state: Fact =
+                        (held.iter()).flat_map(|(_, _, f)| cause::held(f)).collect();
                     if opaque.is_some() {
                         state.insert(Cause::Fixed);
                     }
@@ -7242,7 +7358,7 @@ impl<'p> Checker<'p> {
                             span,
                             format!("the callback passed for `{}` may move the task to another thread, and `{callee}` holds state there that may not move", p.name),
                             vec![Note { span: at, msg: m, surface: None }],
-                            vec![c.eff.strict_why(), state],
+                            vec![moves, state],
                         );
                     }
                 }
@@ -7250,6 +7366,8 @@ impl<'p> Checker<'p> {
                 here.join_here(c.eff.clone());
                 calls.extend(c.eff.calls.iter().cloned());
             }
+            pin.handed = given.handed;
+            pin.handed_of = given.handed_of;
             self.callback_cleanup(ctx, (&what, p, sum), (c.as_deref(), a), &got, &mut here);
             // Code on the path of an abort out of the closure may move the task: what each of
             // its aborts carries must move with it, and a callback of this code it passes on or
@@ -9071,14 +9189,20 @@ impl<'p> Checker<'p> {
             let why = format!(
                 "the clause of `{cap}.{op}` holds state that may not move to another thread while it runs its callback argument"
             );
-            if inline.migrates() {
+            let moves: Fact = (closures.iter().zip(&decl.params))
+                .filter(|(_, p)| !p.held)
+                .filter_map(|(c, _)| c.as_deref())
+                .filter(|c| c.moves_handed())
+                .flat_map(ClosureSig::moves_handed_why)
+                .collect();
+            if inline.migrates() || !moves.is_empty() {
                 let pins = info.moves(Via::PinsArgs(op.to_string()));
                 self.err_blamed(
                     Rule::Migrate,
                     span,
                     format!("{why}, and the callback argument may move the task"),
                     Vec::new(),
-                    vec![inline.strict_why(), pins],
+                    vec![inline.strict_why().into_iter().chain(moves).collect(), pins],
                 );
             }
             let pin = Pin {
@@ -9418,7 +9542,7 @@ impl<'p> Checker<'p> {
             };
             let (mut deps, mut copies, mut values) = (BTreeSet::new(), Vec::new(), Vec::new());
             for (o, ty) in &c.moved {
-                self.task_copy((ctx, flow), (o, ty), (&mut deps, &mut copies));
+                self.task_copy((ctx, flow), (o, ty, None), (&mut deps, &mut copies));
                 values.push(ty.clone());
             }
             // A `copy` capture is copied where the literal is written, before later arguments
@@ -9430,7 +9554,12 @@ impl<'p> Checker<'p> {
                     let origins = (at_literal.into_iter().flat_map(|l| &l.origins))
                         .find_map(|(x, o)| (*x == id).then_some(o))
                         .unwrap_or_else(|| flow.origins(id));
-                    self.task_copy((ctx, flow), (origins, l.ty()), (&mut deps, &mut copies));
+                    // By the way the local leads, if it holds still what the copy does.
+                    let way = (origins == flow.origins(id))
+                        .then(|| self.way_behind(ctx, flow, id))
+                        .flatten();
+                    let of = (origins, l.ty(), way);
+                    self.task_copy((ctx, flow), of, (&mut deps, &mut copies));
                     values.push(l.ty().clone());
                 } else {
                     deps.insert(id);
@@ -9499,8 +9628,8 @@ impl<'p> Checker<'p> {
     fn task_copy(
         &self,
         (ctx, flow): (&Ctx, &Flow),
-        (o, ty): (&BTreeSet<usize>, &Ty),
-        (deps, copies): (&mut BTreeSet<usize>, &mut Vec<(BTreeSet<usize>, Ty)>),
+        (o, ty, way): (&BTreeSet<usize>, &Ty, Option<Route>),
+        (deps, copies): (&mut BTreeSet<usize>, &mut Vec<TaskCopy>),
     ) {
         let mut named = Vec::new();
         ty.held_regions(&mut named);
@@ -9515,7 +9644,7 @@ impl<'p> Checker<'p> {
         });
         let held = o.iter().copied().chain(owners);
         if self.has_mut_borrow(ty) || !self.value_handles(ty).is_empty() {
-            copies.push((held.collect(), ty.clone()));
+            copies.push((held.collect(), ty.clone(), way));
         } else {
             deps.extend(held);
         }
@@ -9649,7 +9778,7 @@ impl<'p> Checker<'p> {
         let mut deps = &task.deps | &ctx.reentry_deps(&task.enters);
         if !ctx.withs.contains(&info.level) {
             // Its own instance outlives it, and what its bound has its `with` inside.
-            let all = (task.copies.iter().flat_map(|(o, _)| o))
+            let all = (task.copies.iter().flat_map(|(o, ..)| o))
                 .chain(&deps)
                 .copied()
                 .collect();
@@ -9712,7 +9841,7 @@ impl<'p> Checker<'p> {
             return None;
         }
         let span = task.span;
-        for (held, ty) in &task.copies {
+        for (held, ty, way) in &task.copies {
             let id = ctx.locals.len();
             ctx.locals.push(LocalInfo::new(
                 "task copy",
@@ -9723,6 +9852,9 @@ impl<'p> Checker<'p> {
             ));
             flow.set(id, true);
             flow.set_origins(&ctx.locals, id, held.clone());
+            if let Some(way) = way {
+                flow.routes.insert(id, way.clone());
+            }
             ctx.scopes[s].push(("<task copy>".into(), Binding::Local(id)));
             deps.insert(id);
         }
@@ -9866,9 +9998,11 @@ impl<'p> Checker<'p> {
                             }
                         }
                         let task = match self.has_mut_borrow(t) {
-                            true => {
-                                task(BTreeSet::new(), vec![(o.clone(), t.clone())], VecSet::new())
-                            }
+                            true => task(
+                                BTreeSet::new(),
+                                vec![(o.clone(), t.clone(), None)],
+                                VecSet::new(),
+                            ),
                             false => task(o.clone(), Vec::new(), VecSet::new()),
                         };
                         Task { backs, ..task }
@@ -9932,11 +10066,17 @@ impl<'p> Checker<'p> {
         ctx: &mut Ctx,
         flow: &Flow,
         calls: &VecSet<String>,
-        origins: &[BTreeSet<usize>],
+        (origins, tys): (&[BTreeSet<usize>], &[Ty]),
         span: Span,
     ) {
         let mut pin = Pin::default();
+        // A value of a type parameter's may borrow what this code does not see.
+        for t in tys {
+            pin.handed_of.extend(self.unportable_params(t));
+        }
         for (i, o) in origins.iter().enumerate() {
+            let lent = tys.get(i).and_then(|t| ctx.handed_place(flow, t, o));
+            self.hand_over(ctx, flow, o, lent.as_ref(), &mut pin);
             pin.nodes.extend(flow.reach(o));
             if let Some(d) = self.non_portable_dep(ctx, flow, o) {
                 let msg = format!(
