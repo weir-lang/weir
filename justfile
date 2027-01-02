@@ -1097,9 +1097,12 @@ rebless but-model="": _host-room
     # `entries <entry>…`: the interfaces each program's load reaches, the loads side by side, each in
     # a copy of what they read, and taken over in the order named: the last says a module's text.
     entries() {
-        local e k=0 line pids=()
+        local e k=0 line pids=() fit
+        # A load of selfhost's takes up to 3.3 GiB, and six at once ended a runner of 16.
+        fit=$(awk '/^MemAvailable/ { print int($2 / 4400000) }' /proc/meminfo)
         copies=$(mktemp -d "$PWD/target/bless.XXXXXX")
         for e in "$@"; do
+            [ "$k" -lt "$((fit > 1 ? fit : 1))" ] || wait -n || true
             k=$((k + 1)); mkdir "$copies/$k"; cp -a --reflink=auto std selfhost wgrep "$copies/$k/"
             (cd "$copies/$k" && exec "$OLDPWD/target/release/weir" interface --bless "$e") >"$copies/$k.log" 2>&1 &
             pids+=($!)
