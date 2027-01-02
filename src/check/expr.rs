@@ -3561,21 +3561,23 @@ impl<'p> Checker<'p> {
     /// (`gain_origins`). A loop's body is checked on what its last pass left, where `h` holds
     /// `o` by the store that is to be refused: it is none that `h` holds already.
     fn never_held(&self, ctx: &Ctx, flow: &Flow, h: usize, o: usize) -> bool {
-        if ctx.loan_marker(o) {
+        if ctx.loan_marker(o) || !ctx.locals[h].captured && !ctx.only_gains(h) {
             return false;
         }
+        let mut reached = flow.reach(&BTreeSet::from([o])).into_iter();
         if ctx.locals[h].captured {
-            return !ctx.locals[o].captured;
+            // A variant or a range of storage outside the closure is no storage of its own.
+            return reached.any(|x| {
+                let l = &ctx.locals[x];
+                !l.captured && matches!(l.kind, LocalKind::Var(_) | LocalKind::Pending)
+            });
         }
-        ctx.only_gains(h) && {
-            let reached = flow.reach(&BTreeSet::from([o]));
-            // What the state lends of itself is told of by another rule, where at all.
-            let own = OpResult {
-                state: true,
-                ..OpResult::default()
-            };
-            (ctx.left_behind(flow, reached.iter().copied(), own)).is_some()
-        }
+        // What the state lends of itself is told of by another rule, where at all.
+        let own = OpResult {
+            state: true,
+            ..OpResult::default()
+        };
+        ctx.left_behind(flow, reached, own).is_some()
     }
 
     /// Whether capability state `s` stands for holder positions: its capability's
