@@ -162,12 +162,13 @@ fn first_overlaps(list: &[&CanonDecl]) -> Vec<Option<usize>> {
 }
 
 /// Whether patterns `p` and `q`, whose type parameters are `pp` and `qp`, have a common instance
-/// up to regions (R-Canon clause 1). A parameter matches anything: a repeated one is not tied.
+/// up to regions (R-Canon clause 1). A parameter matches any sized type: a repeated one is not
+/// tied.
 fn unifies(p: &Ty, q: &Ty, pp: &[TypeParam], qp: &[TypeParam]) -> bool {
     let param =
         |t: &Ty, ps| matches!(t, Ty::Param(x) if TypeParam::types(ps).any(|tp| tp.name == *x));
-    param(p, pp)
-        || param(q, qp)
+    (param(p, pp) && q.is_sized())
+        || (param(q, qp) && p.is_sized())
         || (p.same_head_up_to_regions(q)
             && (p.args().zip(q.args())).all(|((_, a), (_, b))| unifies(a, b, pp, qp)))
 }
@@ -343,12 +344,30 @@ impl Miss<'_> {
                     rb.unwrap_or_default()
                 )
             }
-            Miss::Canon(e, args, why) => format!(
-                "no canonical handler of `{}` serves `{t}: canon({})` of {what}{}",
-                fmt_effect(e, args),
-                fmt_effect(e, &args[1..]),
-                why.because()
-            ),
+            Miss::Canon(e, args, why) => {
+                let bound = fmt_effect(e, &args[1..]);
+                why.unserved(
+                    e,
+                    args,
+                    &format!("to serve `{t}: canon({bound})` of {what}"),
+                )
+                .unwrap_or_else(|| {
+                    format!(
+                        "no canonical handler of `{}` serves `{t}: canon({bound})` of {what}{}",
+                        fmt_effect(e, args),
+                        why.because()
+                    )
+                })
+            }
+        }
+    }
+
+    /// The trait and arguments nothing declares, when that is what it comes down to, and how many
+    /// requirements lie between.
+    pub(super) fn root(&self) -> Option<Root<'_>> {
+        match self {
+            Miss::Canon(e, args, why) => why.root(e, args),
+            _ => None,
         }
     }
 
@@ -391,7 +410,46 @@ impl Miss<'_> {
     }
 }
 
+/// A requirement no declaration serves, and how many it is below the one asked for.
+pub(super) type Root<'a> = (&'a str, &'a [Ty], usize);
+
 impl Unresolved<'_> {
+    /// The innermost requirement of `canon effect<args>`, unresolved for `self`, where no
+    /// declaration serves it: what is to be written, and how many lie between.
+    pub(super) fn root<'a>(&'a self, effect: &'a str, args: &'a [Ty]) -> Option<Root<'a>> {
+        let (e, root, n) = match self {
+            Unresolved::Undeclared => return Some((effect, args, 0)),
+            Unresolved::Param { miss, .. } => miss.root()?,
+            // What installs a handler that lacks it is named (decision 11641).
+            Unresolved::Handler { .. }
+            | Unresolved::Cap { .. }
+            | Unresolved::Again { .. }
+            | Unresolved::Regions { .. }
+            | Unresolved::Bound { .. }
+            | Unresolved::Served { .. }
+            | Unresolved::Limit { .. } => return None,
+        };
+        Some((e, root, n + 1))
+    }
+
+    /// The message of `canon effect<args>`, needed `use_`, when it lacks another's: that one
+    /// first, then the use, and not what lies between them.
+    pub(super) fn unserved(&self, effect: &str, args: &[Ty], use_: &str) -> Option<String> {
+        let (e, root, n) = self.root(effect, args)?;
+        // What a borrow borrows from has no part in it.
+        let shown = |e, args: &[Ty]| {
+            let args: Vec<Ty> = args.iter().map(Ty::without_origins).collect();
+            fmt_effect(e, &args)
+        };
+        (n != 0).then(|| {
+            format!(
+                "no canonical handler of `{}`: `{}` needs it {use_}",
+                shown(e, root),
+                shown(effect, args)
+            )
+        })
+    }
+
     /// What a message that `canon E<τ̄>` does not resolve adds: nothing when no declaration
     /// serves it, else the parameter of the matching one whose instance misses its bound.
     pub(super) fn because(&self) -> String {
@@ -833,26 +891,34 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// R-Canon at `at` for `miss`: when it is a missing `std::debug::Debug` or
-    /// `std::string::Display` of a struct or enum declared in the package of `at`'s file (not
-    /// std's), the impl its author writes (`Diag::impl_help`), with why `DeriveDebug` does not
-    /// apply to the instance, if it does not.
+    /// R-Canon at `at` for want of `canon effect<args>`, which nothing declares: where it is a
+    /// trait of std's (`STD_TRAITS`) and a struct or enum declared in the package of `at`'s file (not
+    /// std's), the impl its author writes (`Diag::impl_help`), with why its derive does not
+    /// apply to the instance, if it does not; of another type, what is written instead.
     pub(super) fn missing_impl(
         &self,
-        miss: &Miss<'_>,
+        (effect, args, _): Root<'_>,
         at: Span,
         served: &str,
     ) -> Option<Box<MissingImpl>> {
-        let Miss::Canon(e, args, _) = miss else {
-            return None;
-        };
-        let debug = match e.as_str() {
-            "Debug__std__debug" => true,
-            "Display__std__string" => false,
+        let of = *STD_TRAITS.iter().find(|[core, ..]| *core == effect)?;
+        let t = args.first()?;
+        let instead = |what| Some(Box::new(MissingImpl::Instead(what)));
+        let n = match t {
+            Ty::Borrow(Mutability::Mut, ..) => {
+                return instead(
+                    "a `&mut T` has no impl of its own, as a `&T` has: hand on the shared borrow, `&*x`, or call what answers one (`get`, not `get_mut`)",
+                );
+            }
+            // A bound on a trait with no row is a capability, which serves the parameter alone.
+            Ty::Param(_) if effect.ends_with("__std__cmp") => {
+                return instead(
+                    "in generic code a bound serves values of the parameter alone, and no type built from it: compare those themselves, `a.cmp(b)`, in a loop",
+                );
+            }
+            Ty::Named(n, ..) => n,
             _ => return None,
         };
-        let t = args.first()?;
-        let Ty::Named(n, ..) = t else { return None };
         let (span, ty, tparams) = match (self.idx.struct_decl(n), self.idx.enum_decl(n)) {
             (Some(s), _) => (s.span, s.shown.as_ref().unwrap_or(&s.name), &s.tparams),
             (None, Some(d)) => (d.span, d.shown.as_ref().unwrap_or(&d.name), &d.tparams),
@@ -861,19 +927,21 @@ impl<'p> Checker<'p> {
         // std is a package of its own, so a std type is never the call's (`package_of`).
         let packages = &self.idx.program().packages;
         if packages.whose(span.file) != packages.whose(at.file) {
-            return None;
+            let shows = of[3].is_empty()
+                && (self.canon_unresolved(STD_TRAITS[0][0], args, served)).is_none();
+            return instead("it has `Debug`: show it by `{x:?}` in an `f\"…\"`").filter(|_| shows);
         }
         let derive = ReflectBound {
             structs_only: false,
-            traits: vec![(e.clone(), Span::default())],
+            traits: vec![(effect.to_string(), Span::default())],
         };
-        Some(Box::new(MissingImpl {
-            debug,
+        Some(Box::new(MissingImpl::Written {
+            of,
             ty: ty.clone(),
             params: TypeParam::types(tparams)
                 .map(|tp| tp.name.clone())
                 .collect(),
-            underivable: debug
+            underivable: (!of[3].is_empty())
                 .then(|| self.unreflectable_under(t, &derive, None, served))
                 .flatten(),
         }))
@@ -2211,18 +2279,22 @@ impl<'p> Checker<'p> {
             // The root's region is the code's `_`.
             let at = served(ctx, caps);
             let served = Some(at).filter(|r| *r != self.ambient_reg());
-            if !args.iter().any(has_error)
+            let formed = args.iter().all(|t| !has_error(t) && t.is_sized());
+            if formed
                 && let Some(why) = self.canon_unresolved(effect, &args, served.unwrap_or(AMBIENT))
             {
                 if !self.wants_absent(effect, &args, &why) {
-                    let msg = format!(
-                        "no canonical handler of `{effect}<{}>` is declared for every instance{}",
-                        show_tys(&args),
-                        why.because()
-                    );
-                    self.err(Rule::Canon, span, msg);
+                    let msg = why.unserved(effect, &args, "here").unwrap_or_else(|| {
+                        format!(
+                            "no canonical handler of `{effect}<{}>` is declared for every instance{}",
+                            show_tys(&args),
+                            why.because()
+                        )
+                    });
+                    let root = why.root(effect, &args);
+                    self.err_lacking(span, msg, None, root, served.unwrap_or(AMBIENT));
                 }
-            } else if !args.iter().any(has_error) {
+            } else if formed {
                 let at = if at == AMBIENT {
                     self.ambient_reg()
                 } else {

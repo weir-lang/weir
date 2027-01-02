@@ -257,7 +257,7 @@ pub(in crate::check) fn trait_cap(f: &FnDecl, effect: &str) -> Option<usize> {
 }
 
 /// Binds the type parameters of `tparams` in pattern `pat` so that it is `ty` up to regions; a
-/// bound parameter takes `ty`'s part with its regions.
+/// bound parameter takes `ty`'s part with its regions, and only a sized one.
 pub fn match_pattern(
     pat: &Ty,
     ty: &Ty,
@@ -271,7 +271,7 @@ pub fn match_pattern(
             Some((_, t)) => t.eq_up_to_regions(ty),
             None => {
                 sub.push((p.clone(), ty.clone()));
-                true
+                ty.is_sized()
             }
         };
     }

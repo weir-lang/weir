@@ -3,9 +3,10 @@
 use std::buf::{Buf};
 use std::map::{HashMap};
 use std::string::{String};
-use ast::{BoundAttr, BoundOptIn, Destr, Kind, Policy, Recv as Receiving};
+use ast::{BoundAttr, BoundOptIn, Destr, Kind, Mutability, Policy, Recv as Receiving};
 use diag::{Diagnostic};
 use elab::bounds::{bound, facts};
+use elab::cap;
 use elab::core::{FnId, HandlerId};
 use elab::cx::{Cx};
 use elab::fault::{Rule};
@@ -915,7 +916,7 @@ fn coheres(cx: &mut Cx, f: FileId, h: hir::Impl, p: Path, e: EffectId, target: T
         let hir::Item::Impl(m) = item_at(cx, own.order) else { return true };
         let m = cx.hir.impls[m];
         cx.here.file = FileId(own.order.file);
-        twice(cx, m, cx.types.tys(own.args)[0], h);
+        twice(cx, m, cx.types.tys(own.args)[0], h, target);
         cx.prog.blame(Item::Handler(own.handler));
         // It is no fault of this one.
         cx.turn(cx.here.unit, f);
@@ -929,22 +930,47 @@ fn coheres(cx: &mut Cx, f: FileId, h: hir::Impl, p: Path, e: EffectId, target: T
         cx.fault(Rule::Coherence, at, text)
     };
     let Some(other) = overlapping(cx, f, h, e, target) else { return true };
-    let hir::Item::Impl(m) = item_at(cx, cx.prog.canon(other).order) else { return true };
-    twice(cx, h, target, cx.hir.impls[m]);
+    let other = cx.prog.canon(other);
+    let hir::Item::Impl(m) = item_at(cx, other.order) else { return true };
+    twice(cx, h, target, cx.hir.impls[m], cx.types.tys(other.args)[0]);
     false
 }
 
-// Tells that `h`, an `impl` of a trait for `target`, is one too many beside `other`.
-fn twice(cx: &mut Cx, h: hir::Impl, target: TyId, other: hir::Impl) with Alloc, Panic {
+// Tells that `h`, an `impl` of a trait for `target`, is one too many beside `other`, one for
+// `theirs`.
+fn twice(cx: &mut Cx, h: hir::Impl, target: TyId, other: hir::Impl, theirs: TyId) with
+    Alloc,
+    Panic,
+{
     let Some((p, _)) = h.of else { return };
-    let text = f"duplicate `impl` of `{naming::written(cx, p)}` for `{show::shown(cx, target)}`";
-    let d = Diagnostic::error(Rule::Coherence.name(), impl_place(cx, h), text);
+    let at = impl_place(cx, h);
+    let tr = naming::written(cx, p);
+    let text = String::from_fmt(f"duplicate `impl` of `{tr}` for `{show::shown(cx, target)}`");
+    if let Some(x) = of_any_borrow(cx, target, theirs) {
+        let x = show::shown(cx, x);
+        text.push_fmt(
+            f": every borrow has the `{tr}` of what it borrows, so write `impl {tr} for {x}`",
+        );
+        // No module may hold it, so that this one may not is no news.
+        cx.faults.retain(|d| d.code != Rule::Coherence.name() || d.at != at)
+    };
+    let d = Diagnostic::error(Rule::Coherence.name(), at, &text);
     let there = impl_place(cx, other);
     cx.report(d.note(there, "the other `impl` is here"))
 }
 
+// What `target` borrows, where it is a borrow of one type and `other` one of any: the type whose
+// `impl` serves its borrows through the other's.
+fn of_any_borrow(cx: &Cx, target: TyId, other: TyId) -> Option<TyId> with Panic {
+    let Ty::Borrow(Mutability::Shared, x, _) = cx.types.get(target) else { return None };
+    let Ty::Borrow(Mutability::Shared, t, _) = cx.types.get(other) else { return None };
+    let any = cx.types.get(t) is Ty::Param(_) && !(cx.types.get(x) is Ty::Param(_));
+    if any { Some(x) } else { None }
+}
+
 // The `impl` of trait `e` met before `h`, one for `target`, that some type is an instance of both,
-// regions aside: one of `h`'s file `f` where there is one, and never two of std's.
+// regions aside and each type parameter a sized type: one of `h`'s file `f` where there is one, and
+// never two of std's.
 fn overlapping(
     cx: &mut Cx,
     f: FileId,
@@ -983,7 +1009,9 @@ fn overlapping(
         let of = cx.types.subst(cx.types.tys(c.args)[0], &theirs);
         let (a, b) = (cx.types.list(&[this]), cx.types.list(&[of]));
         let met = cx.infer.trial();
-        let overlap = cx.infer.matches(&cx.types, a, b);
+        let overlap = cx.infer.matches(&cx.types, a, b)
+            && cap::all_sized(cx, &own)
+            && cap::all_sized(cx, &theirs);
         cx.infer.undo(met);
         if !overlap { continue };
         found = Some(id);

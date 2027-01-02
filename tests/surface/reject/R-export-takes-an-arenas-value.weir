@@ -1,0 +1,48 @@
+// surface-only R-export-takes-an-arenas-value ❌ W-Type: what an export's signature leaves out of a type is `heap`, to a Weir caller as to its body, which puts what it is handed among the heap's: so a caller hands it no arena's buffer, in a borrow, inside another or through a closure, and none of whose region it does not know
+//~ ERROR W-Type @27
+//~ ERROR W-Type @35
+//~ ERROR W-Type @36
+//~ ERROR W-Type @37
+//~ ERROR W-Type @38
+//~ UNCHECKED violation raw
+use std::buf::{Buf};
+
+fn among_the_heaps(s: &mut Buf<i32> in heap, o: &mut Buf<i32> in heap) {
+    swap(s, o)
+}
+
+pub export "C" fn swapped(s: &mut Buf<i32>, o: &mut Buf<i32> in heap) {
+    among_the_heaps(s, o)
+}
+
+pub export "C" fn nested(s: &mut Buf<Buf<i32>>, o: &mut Buf<i32> in heap) with Alloc in heap {
+    if let Some(b) = s.pop() { *o = b }
+}
+
+pub export "C" fn length(s: &Buf<i32>) -> usize {
+    s.len()
+}
+
+pub fn of_any_region(s: &Buf<i32>) -> usize {
+    length(s)
+}
+
+fn run(o: &mut Buf<i32> in heap) with Alloc in heap {
+    let a = arena();
+    with a {
+        let s: Buf<i32> in a = Buf::from_slice(&[7i32, 8i32]);
+        let t: Buf<Buf<i32> in a> in a = Buf::new();
+        swapped(&mut s, o);
+        nested(&mut t, o);
+        let _ = length(&s);
+        let f = || { swapped(&mut s, o) };
+        f();
+        f()
+    }
+}
+
+fn main() -> usize with Alloc in heap {
+    let o: Buf<i32> in heap = Buf::from_slice(&[1i32]);
+    run(&mut o);
+    o.len()
+}

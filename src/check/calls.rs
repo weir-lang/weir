@@ -6579,10 +6579,24 @@ impl<'p> Checker<'p> {
                 || (f.tparams.iter())
                     .any(|tp| tp.bound.sort == ParamSort::Region && tp.name == slot)
         };
-        let (params, at) = (
-            f.params.iter().map(|p| &p.ty),
-            (&mut inst, CallSlots::Signature),
-        );
+        // The `_` of a root's signature is the heap, to its callers as to its body (R-Home clause 2).
+        let (mut caps_of, mut params_of) = (Cow::Borrowed(f.caps), Vec::new());
+        if f.root {
+            inst.fix(AMBIENT, prelude::HEAP, &|| ambient(callee), true);
+            for p in caps_of.to_mut() {
+                let home = p.region.take().filter(|r| r != AMBIENT);
+                p.region = Some(home.unwrap_or_else(|| prelude::HEAP.into()));
+                for (t, _) in &mut p.effect_args {
+                    *t = t.subst_region(AMBIENT, prelude::HEAP);
+                }
+            }
+            params_of = (f.params.iter())
+                .map(|p| p.ty.subst_region(AMBIENT, prelude::HEAP))
+                .collect();
+        }
+        let params = (f.params.iter().map(|p| &p.ty).enumerate())
+            .map(|(i, t)| params_of.get(i).unwrap_or(t));
+        let at = (&mut inst, CallSlots::Signature);
         // An owner argument is in the region it brings (above), a new owner's fresh one too, so
         // the brand its parameter writes is paired with that region (R-Home clause 6).
         let at_regions: Cow<[Ty]> = if owner_regions.iter().any(Option::is_some) {
@@ -6594,7 +6608,7 @@ impl<'p> Checker<'p> {
         };
         self.fix_call_slots(
             at,
-            (f.caps, &got),
+            (&caps_of, &got),
             (params, &at_regions),
             (&admits, words),
             span,

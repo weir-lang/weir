@@ -1221,7 +1221,7 @@ mod tests {
             ),
             (
                 format!("use std::fs::{{Fs}};\n{}", main("0")),
-                &["default", "device", "error", "fs", "result", "sched"],
+                &["default", "device", "error", "fs", "option", "result", "sched"],
             ),
             (
                 format!("use std::net::{{Evented}};\n{}", main("0")),

@@ -624,7 +624,16 @@ impl<'u, 'a: 'u> Typer<'u, 'a> {
         if let [p] = path[..]
             && declares(owner, src, p)
         {
-            return true;
+            // A parameter stands for a sized type: an `impl for &T` is of no `&[u8]`.
+            let slice = matches!(
+                actual,
+                Ty::Named {
+                    decl: Decl::Builtin,
+                    name: "Slice",
+                    ..
+                }
+            );
+            return !slice;
         }
         let Some(pat_decl) = self.resolve(i, &path) else {
             return false;

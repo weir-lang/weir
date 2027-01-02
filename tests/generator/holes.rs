@@ -18449,34 +18449,33 @@ impl<S: Source> Gen<S> {
     }
 
     /// Decision 17910 (R-Loan clause 32): storage comes to hold what a callee answers of `&c`,
-    /// where `c` holds an `&mut` taken through one of that storage's own, and is then handed on
-    /// whole to code that writes there: R-Loan; unchecked, frozen-referent. The twin, one draw in
-    /// three, has `c` hold an `&mut` of another storage: accepted, quiet.
+    /// where `c` holds, in a slice, an `&mut` taken through that storage's own, and is then handed
+    /// on whole to code that writes there: R-Loan; unchecked, frozen-referent. The twin, one draw
+    /// in three, has `c` hold an `&mut` of another storage: accepted, quiet.
     fn holds_past_struct(&mut self, out: &mut Vec<String>) {
-        let [c, h, f, g, name] =
-            ["HsC", "HsH", "hs_f", "hs_g", "holds_past_struct"].map(|n| self.fresh(n));
-        let of = if self.rng.below(3) == 0 { "x" } else { "*h.v" };
-        let (ty, made, read) = match self.rng.below(2) {
-            0 => ("&mut Int", format!("&mut {of}"), "&*(*c).t"),
-            _ => ("&mut &mut Int", "&mut b".to_string(), "&**(*c).t"),
+        let Some(pn) = self.root_cap(CapK::Panic) else {
+            return;
         };
-        let b = match ty {
-            "&mut Int" => String::new(),
-            _ => format!("let b = &mut {of}; "),
-        };
+        let [c, e, h, f, g, name] =
+            ["HsC", "HsE", "HsH", "hs_f", "hs_g", "holds_past_struct"].map(|n| self.fresh(n));
+        let of = if self.rng.below(3) == 0 { "u" } else { "*h.v" };
+        let ty = format!("&mut Slice &mut {e}");
         self.items
             .push(format!("struct {c}<T: forget>: forget {{ t: T }}"));
         self.items
-            .push(format!("struct {h}: forget {{ v: &mut Int, p: &Int }}"));
+            .push(format!("struct {e}: forget {{ m: &mut Int }}"));
         self.items
-            .push(format!("fn {f}(c: &{c}<{ty}>) -> &Int {{ {read} }}"));
+            .push(format!("struct {h}: forget {{ v: &mut {e}, p: &Int }}"));
         self.items.push(format!(
-            "fn {g}(h: &mut {h}) -> Int {{ let a = *(*h).p; *(*h).v = 9; a +% *(*h).p }}"
+            "fn {f}[p: Panic](c: &{c}<{ty}>) -> &Int {{ let e = slice_ref_checked<&mut {e}>[p](&*(*c).t, 0usize); &*(**e).m }}"
         ));
         self.items.push(format!(
-            "fn {name}() -> Int {{ let y = 1; let x = 2; let v = 3; let h = {h} {{ v: &mut v, p: &y }}; {b}let c = {c}<{ty}> {{ t: {made} }}; h.p = {f}(&c); {g}(&mut h) }}"
+            "fn {g}(h: &mut {h}) -> Int {{ let a = *(*h).p; *(*(*h).v).m = 9; a +% *(*h).p }}"
         ));
-        let call = Val::int(format!("{name}()")).calling(true);
+        self.items.push(format!(
+            "fn {name}[p: Panic]() -> Int {{ let y = 1; let x = 2; let z = 3; let v = {e} {{ m: &mut z }}; let u = {e} {{ m: &mut x }}; let h = {h} {{ v: &mut v, p: &y }}; let a = [&mut {of}]; let c = {c}<{ty}> {{ t: slice_sub_mut_checked<&mut {e}>[p](array_view_mut(&mut a), 0usize, 1usize) }}; h.p = {f}[p](&c); {g}(&mut h) }}"
+        ));
+        let call = Val::int(format!("{name}[{pn}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

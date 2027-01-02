@@ -1183,6 +1183,8 @@ the next `just land` reports the interrupted landing from `.git/weir-land.state`
 A branch has landed when master reaches its tip, when a commit of master has the very tree of its tip, as a landing of many commits in one leaves it, or when a branch that has landed reaches it.
 `just landed` lists, and with `--clean` removes: a worktree of a landed commit with its `target/`, unless a tracked file in it is changed, a process stands or runs in it, it is locked (`git worktree lock <path>` keeps one) or it was touched in the last day (`--idle <hours>`); the trees that the recipes keep, `<checkout>-landing` and `<checkout>-background`, never go;
 then each landed branch no worktree holds; then on GitHub each `gate/` and `bless/` branch whose commit has landed or is a week old. A worktree's files that are neither committed nor ignored go to `.git/weir-landed/<worktree>/`.
+With them goes what builds left that none will read (scripts/spent.py): of Lean's cache under `~/.elan`, what no worktree's build of model/ names and is a week old, which a build would make again; and under `/var/tmp` (`--scratch <dir>`) each `weir-mutants-<pid>` whose process is gone.
+A stream that wants to keep its worktree and the build in it locks it, `git worktree lock --reason '<why>' <path>`, and unlocks it at its close; else it has a day from its last commit, `git add` or checkout there.
 A branch comes back by `git branch <name> refs/weir/landed/<name>/<commit>`. `just land` ends with `--clean`; what goes wrong there is said and fails no landing.
 
 #### just deep
