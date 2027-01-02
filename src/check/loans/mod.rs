@@ -1131,6 +1131,7 @@ impl Checker<'_> {
         let ws = (Grain::Nodes, Writes::Places);
         let base: BTreeSet<usize> = (self
             .value_writes(ctx, flow, (&None, &info.ty, &info.origins), ws)
+            .named()
             .into_iter())
         .filter(|x| ctx.received_mut(*x) && !lent.contains(x))
         .collect();

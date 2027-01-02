@@ -1,0 +1,110 @@
+// surface-only R-spawn-a-task-over-its-half-and-more ❌ R-Spawn clauses 14, 19: a task over its half races where it also calls a closure or a callback that writes what the code beside it does, where a task of its own writes the same half, and where two tasks or a holder share one half (17863, 17864)
+//~ ERROR R-Spawn @23
+//~ ERROR R-Spawn @28
+//~ ERROR R-Spawn @47
+//~ ERROR R-Spawn @60
+//~ ERROR R-Spawn @74
+//~ ERROR R-Spawn @82
+//~ ERROR R-Spawn @84
+//~ ERROR R-Spawn @93
+//~ ERROR R-Spawn @94
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope, Tasks};
+
+struct Half {
+    s: &mut [Int],
+}
+
+fn counted(m: &mut [Int]) with Panic, Tasks {
+    let (l, r) = m.split_at_mut(2);
+    let n = 0;
+    let f = || { n += 1 };
+    with Scope(open()) {
+        fork(|| {
+            l[0] = 1;
+            f()
+        });
+        r[0] = 1;
+        n = 2
+    }
+}
+
+fn both(s: &mut [Int], g: fn() portable) with Panic, Tasks {
+    let (l, r) = s.split_at_mut(2);
+    with Scope(open()) {
+        fork(|| {
+            l[0] = 1;
+            g()
+        });
+        r[0] = 2;
+        g()
+    }
+}
+
+fn handed(m: &mut [Int], w: &mut [Int]) with Panic, Tasks {
+    let (_, r) = m.split_at_mut(2);
+    let f = || { r[0] = 2 };
+    both(w, || { f() })
+}
+
+fn each(s: &mut [Int], g: fn(&mut [Int]) portable) with Panic, Tasks {
+    let (l, r) = s.split_at_mut(2);
+    with Scope(open()) {
+        fork(|| g(&mut *l));
+        g(&mut *r)
+    }
+}
+
+fn counts(m: &mut [Int]) -> Int with Panic, Tasks {
+    let n = 0;
+    each(m, |x| {
+        x[0] = 1;
+        n += 1
+    });
+    n
+}
+
+fn nested(m: &mut [Int]) with Panic, Tasks {
+    let (l, r) = m.split_at_mut(2);
+    with Scope(open()) {
+        fork(|| {
+            with Scope(open()) { fork(|| { r[1] = 1 }) };
+            l[0] = 1
+        });
+        r[0] = 2
+    }
+}
+
+fn siblings(m: &mut [Int]) with Panic, Tasks {
+    let (l, r) = m.split_at_mut(2);
+    with Scope(open()) {
+        fork(|| { l[0] = 1 });
+        fork(|| {
+            r[0] = 2;
+            l[0] = 2
+        })
+    }
+}
+
+fn holder(m: &mut [Int]) with Panic, Tasks {
+    let (l, _) = m.split_at_mut(2);
+    let h = Half { s: &mut *l };
+    with Scope(open()) {
+        fork(|| { h.s[0] = 1 });
+        h.s[0] = 2
+    }
+}
+
+fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
+    let (xs, ys) = ([0, 0, 0, 0], [0, 0, 0, 0]);
+    let n = 0;
+    with Pool(slots(), 2, atomic(false)) {
+        counted(&mut xs[..]);
+        handed(&mut xs[..], &mut ys[..]);
+        n = counts(&mut xs[..]);
+        nested(&mut xs[..]);
+        siblings(&mut xs[..]);
+        holder(&mut xs[..])
+    };
+    n +% xs[0]
+}

@@ -1,17 +1,21 @@
-// An `export "C" fn` (docs/core.md W-Export, R-ExportRoot, R-ExportType): C calls it, which
-// supplies no capability and only C values, and to which no abort or suspension leaves. And what no
-// one answers for: an `unsafe fn` something other than an `unsafe` block runs (R-UnsafeScope
+// An `export "C" fn` (docs/core.md W-Export, R-ExportRoot, R-ExportType, R-ExportHandle): C calls
+// it, which supplies no capability and only C values, and to which no abort or suspension leaves. And
+// what no one answers for: an `unsafe fn` something other than an `unsafe` block runs (R-UnsafeScope
 // clause 12).
 use std::string::{String};
+use ast;
 use ast::{FnDecl, Foreign, Recv};
 use check::ctypes::{is_value, nullable, returns};
 use check::cx::{Cx};
 use check::decl::{Item};
+use check::handles;
 use check::report::{Checking, Rule, told};
 use check::root::{of_kind};
 use check::show;
+use check::types::{Ty};
 use elab::name;
 use elab::name::{Name};
+use print_ty::{In};
 use table::{rows};
 
 pub fn judge(cx: &mut Cx, d: &FnDecl) with Checking {
@@ -57,22 +61,45 @@ pub fn judge(cx: &mut Cx, d: &FnDecl) with Checking {
     if !d.tparams.is_empty() { return };
     for i in 0..f.params.count() {
         let p = rows(&cx.prog.params, f.params)[i];
-        if p.out || !is_value(cx, p.ty) {
+        // As the program writes it.
+        let of = &d.params[i].ty;
+        if !p.out && handles::is_handle(cx, p.ty) { continue };
+        if !p.out && is_value(cx, p.ty) && handles::is_unended(cx, p.ty) {
+            let ast::Ty::Borrow(_, v, _) = of else { continue };
+            let (ast::Ty::Slice(e) | ast::Ty::Array(_, e)) = &**v else { continue };
             tells(
                 Rule::ExportType,
                 p.ty_line,
                 || told(
-                    f"export `{n}` takes `{show::text(cx, p.name)}: {show::ty(cx, p.ty)}` from C: a parameter is an integer, a float, `Bool`, a `&`, `&mut` or `Ptr` to C storage, or a view of it, which C passes as an address and a length",
+                    f"export `{n}` takes `{show::text(cx, p.name)}: {In(of)}` from C, which makes the elements of a view or an array, and could end no `{In(e)}`",
+                ),
+            )
+        };
+        if p.out || !is_value(cx, p.ty) {
+            tells(
+                Rule::ExportType,
+                p.ty_line,
+                || handles::unmarked(
+                    cx,
+                    p.ty,
+                    told(
+                        f"export `{n}` takes `{show::text(cx, p.name)}: {In(of)}` from C: a parameter is an integer, a float, `Bool`, a `&`, `&mut` or `Ptr` to C storage, a view of it, which C passes as an address and a length, or a handle, of a `struct` or `enum` declared `export \"C\"` or a `&` or `&mut` of one",
+                    ),
                 ),
             )
         }
     };
-    if nullable(cx, f.ret).is_some() || !returns(cx, f.ret) {
+    if handles::handed(cx, f.ret).is_some() { return };
+    if nullable(cx, f.ret).is_some() || !(returns(cx, f.ret) || cx.ty(f.ret) is Ty::Str) {
         tells(
             Rule::ExportType,
             d.ret_line,
-            || told(
-                f"export `{n}` answers C a `{show::ty(cx, f.ret)}`: a result is an integer, a float, `Bool`, `Unit`, `!`, or a `Ptr[foreign] T` to C storage",
+            || handles::unmarked(
+                cx,
+                f.ret,
+                told(
+                    f"export `{n}` answers C a `{In(&d.ret)}`: a result is an integer, a float, `Bool`, `Str`, `Unit`, `!`, a `Ptr[foreign] T` to C storage, or a handle, of a `struct` or `enum` declared `export \"C\"` or an `Option` of one",
+                ),
             ),
         )
     }

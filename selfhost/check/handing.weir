@@ -1620,10 +1620,12 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
                 into.insert(d);
             }
         };
+        // The code writes by the `&mut`s that the payload holds too, those that were in it among them.
+        let beyond = if cx.has_mut(t) { r.u.behind_all(cx, &into) } else { BitSet::new() };
         lands(cx, r, &into, Some(t), &gained);
-        // The code writes by the `&mut`s that the payload holds too.
         if !cx.has_mut(t) { continue };
-        for d in &r.u.behind_all(cx, &into) {
+        beyond.union_with(&r.u.behind_all(cx, &into));
+        for d in &beyond {
             // What this unit was given leads there from the operand alone: not by what was just stored.
             let is_given = r.u.web.what(d) is What::Behind(_);
             if !r.u.is_storage(d) || is_given && !there.contains(d) { continue };
@@ -2357,15 +2359,16 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
     let excl = if own.is_empty() { into::lends_mut(cx, t) } else { !writes.is_empty() };
     // A view, or a borrow of an element that no signature names, is of what it was handed.
     if view {
-        if own.len() != 1 { return };
-        let l = own.iter().next() ?? return;
-        r.taken[c.out.0] = Some(l);
+        let lent = r.u.top(&own);
+        if lent.len() == 1 { r.taken[c.out.0] = lent.iter().next() };
         // Another's operand waits with it (clause 16).
         if excl && !(r.is_operand(c.out) && c.what is Callee::Built(Op::Array(Array::ViewMut))) {
-            let s = r.u.loan(l).expect("a loan").at.clone();
-            let keep = r.u.exclusive(&s.through);
-            keep.insert(l);
-            r.u.ends(cx, &s, &keep, e)
+            for l in &lent {
+                let s = r.u.loan(l).expect("a loan").at.clone();
+                let keep = r.u.exclusive(&s.through);
+                keep.union_with(&lent);
+                r.u.ends(cx, &s, &keep, e)
+            }
         };
         return
     };
@@ -2485,6 +2488,7 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
         let hs = r.u.of(d);
         // Nor does it lose what else it holds, as a struct does that a type parameter stands for: any loan that
         // it was not taken through, and all that such a one is of.
+        let above = r.u.above(&at.through);
         let besides: BitSet<Dep> = BitSet::new();
         for h in &hs {
             let x = r.u.loan(h.of) ?? continue;
@@ -2492,6 +2496,9 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
             if !excl::meets(&x.at.storage(), &of) {
                 besides.insert(h.of);
                 besides.union_with(&x.at.storage());
+            } else if !above.contains(h.of) {
+                // Of another part of that storage, as a field beside.
+                behind.insert(h.of);
             }
         };
         behind.union_with(&r.u.reach(&besides));

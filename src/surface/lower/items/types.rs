@@ -76,6 +76,7 @@ pub(super) fn lower_struct_decl(env: &mut Env, d: &Decl<'_, ast::Struct>) -> Str
         names.iter().map(|n| n.name.clone()).collect()
     });
     StructDecl {
+        exported: s.exported,
         name: d.cname.clone(),
         shown: shown_name(&d.cname, &s.name.name),
         destr,
@@ -168,6 +169,7 @@ pub(super) fn lower_enum_decl(env: &mut Env, d: &Decl<'_, ast::Enum>) -> EnumDec
         env.decls.set_conversions(d.cname.clone(), conversions);
     }
     EnumDecl {
+        exported: e.exported,
         name: d.cname.clone(),
         shown: shown_name(&d.cname, &e.name.name),
         destr,

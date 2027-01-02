@@ -663,6 +663,7 @@ impl<'n> Demand<'n> {
 
     pub(super) fn struct_decl(&mut self, s: &StructDecl) {
         let StructDecl {
+            exported: _,
             name: _,
             shown: _,
             destr: _,
@@ -739,6 +740,7 @@ impl<'n> Demand<'n> {
 
     fn enum_decl(&mut self, e: &EnumDecl) {
         let EnumDecl {
+            exported: _,
             name: _,
             shown: _,
             destr: _,

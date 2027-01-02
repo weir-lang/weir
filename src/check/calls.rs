@@ -1554,7 +1554,8 @@ impl<'p> Checker<'p> {
                 // One made here writes as a local holding it would; a mutex it lends is told of
                 // by its footprint (`lock_ends_loans`).
                 let ws = (Grain::Atoms, Writes::All);
-                let to = self.value_writes(ctx, flow, (&None, &info.ty, &info.origins), ws);
+                let to =
+                    (self.value_writes(ctx, flow, (&None, &info.ty, &info.origins), ws)).named();
                 let msg = || {
                     let i = crate::syntax::call_arg(span, i + 1);
                     format!(
@@ -1774,7 +1775,7 @@ impl<'p> Checker<'p> {
             let mut puts = (c.as_ref()).map_or_else(BTreeSet::new, |c| c.captured_puts.clone());
             puts.extend(glue.puts);
             let ws = (Grain::Atoms, Writes::Places);
-            let writes = self.value_writes(ctx, flow, (c, t, o), ws);
+            let writes = self.value_writes(ctx, flow, (c, t, o), ws).named();
             let mut beside_state = BTreeSet::new();
             if let Some(c) = c
                 .as_deref()
@@ -1835,7 +1836,7 @@ impl<'p> Checker<'p> {
                     let c = &a.closures[i];
                     let direct = c.as_deref().map(ClosureSig::assigned).unwrap_or_default();
                     let ws = (Grain::Atoms, Writes::Lent);
-                    let lent = self.value_writes(ctx, flow, (c, t, &a.origins[i]), ws);
+                    let lent = (self.value_writes(ctx, flow, (c, t, &a.origins[i]), ws)).named();
                     let own = (&direct, &a.origins[i]);
                     self.run_ends_loans(ctx, flow, own, (&lent, &keep), cause, span);
                 }
@@ -1916,7 +1917,7 @@ impl<'p> Checker<'p> {
             };
             given.push(Foot {
                 reach,
-                writes: self.held_writes(ctx, flow, h, (Grain::Atoms, Writes::Places)),
+                writes: (self.held_writes(ctx, flow, h, (Grain::Atoms, Writes::Places))).named(),
                 regions: BTreeSet::new(),
                 puts: puts.captured,
                 beside_state: BTreeSet::new(),
@@ -2071,11 +2072,17 @@ impl<'p> Checker<'p> {
                 })
         };
         let meet = &meet;
+        // Two that go different ways meet nowhere (clause 30).
+        let by_ways = |i: usize, j: usize, w: &Foot, g: &Foot| {
+            (a.origins.get(i).zip(a.origins.get(j)))
+                .is_some_and(|(x, y)| self.ways_part(ctx, flow, (&w.writes, x), (&g.reach, y)))
+        };
+        let by_ways = &by_ways;
         let pairs: Vec<(usize, usize)> = (given.iter().enumerate())
             .filter(|(_, w)| !w.writes.is_empty())
             .flat_map(|(i, w)| {
                 (given.iter().enumerate())
-                    .filter(move |&(j, g)| i != j && meet(i, j, w, g))
+                    .filter(move |&(j, g)| i != j && meet(i, j, w, g) && !by_ways(i, j, w, g))
                     .map(move |(j, _)| (i, j))
             })
             .collect();
@@ -4501,7 +4508,13 @@ impl<'p> Checker<'p> {
             let msg = format!(
                 "capability `{n}` serves region `{r}`, but `{unit}` declares `{n}: {e}[heap]`"
             );
-            self.err(Rule::Home, span, msg);
+            // The caller's own, which an `in heap` in its row makes the heap's.
+            let hint = if r == AMBIENT {
+                format!("; write `{n}: {e}[heap]` in the row of both, and of what calls them")
+            } else {
+                String::new()
+            };
+            self.err(Rule::Home, span, msg + &hint);
             return None;
         }
         Some((slot, r))
@@ -10217,7 +10230,7 @@ impl<'p> Checker<'p> {
         // A body not seen here may write what the payload's `&mut`s point to (R-OverflowFact
         // clause 9); a closure literal's forgets what it writes where it runs.
         if a.closures[1].is_none() && self.has_mut_borrow(&elem) {
-            self.forget_reached(ctx, flow, &ctx.past_lock(flow, &holders));
+            self.forget_reached(ctx, flow, &Led::only(ctx.past_lock(flow, &holders)));
             let cause =
                 format!("{what}'s callback, which may write through what the payload holds");
             let none = BTreeSet::new();

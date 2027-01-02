@@ -21,6 +21,9 @@ mod contract;
 mod cpu;
 #[path = "native/debug.rs"]
 mod debug;
+#[cfg(target_os = "linux")]
+#[path = "native/export.rs"]
+mod export;
 #[path = "native/floats.rs"]
 mod floats;
 #[allow(dead_code)] // generate.rs lints the generator

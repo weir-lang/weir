@@ -1,10 +1,10 @@
 // The cases known to fail, one list for every part of the gate (tests/cases/self.known). A line is the
-// part and the case as a failure names it, `corpus: tests/corpus/accept/A-x.w` or
-// `examples: docs/tutorial.md:1087`; a command line's case stands alone, which tests/selfhost_tool.rs
+// part and the case, `corpus: tests/corpus/accept/A-x.w` or, for a program of a document,
+// `examples: docs/tutorial.md:11. Regions: fn main() {` (gate/markdown.weir `named`); a command line's
+// case stands alone, which tests/selfhost_tool.rs
 // reads too. ` ?` ends a line of one that fails in some runs alone. One that is on the list and passes
 // fails the gate, so the list only shrinks.
 use std::buf::{Buf};
-use std::string::{append_fmt};
 use std::test::{assert, assert_eq};
 use gate::part::{Chosen};
 
@@ -51,13 +51,11 @@ impl Known {
         Known { lines }
     }
 
-    // Whether `part`'s failure at line `line` of `file` is one of the list; it is told of it so.
-    pub fn takes(&mut self, part: &[u8], file: &[u8], line: u32) -> Bool with Alloc {
-        let case = Buf::from_slice(file);
-        if line != 0 { append_fmt(&mut case, f":{line}") };
+    // Whether `part`'s failure of `case` is one of the list; it is told of it so.
+    pub fn takes(&mut self, part: &[u8], case: &[u8]) -> Bool {
         let found = false;
         for l in &mut self.lines {
-            if l.part.as_bytes() != part || l.case.as_bytes() != case.as_bytes() { continue };
+            if l.part.as_bytes() != part || l.case.as_bytes() != case { continue };
             l.failed = true;
             found = true
         };
@@ -96,11 +94,11 @@ impl Known {
     }
 }
 
-// The file of a case, which may name a line of it.
+// The file of a case, which may name a program of it.
 fn file_of(case: &[u8]) -> &[u8] {
-    match case.rsplit_once(b':') {
-        Some((file, n)) if n.parse_u64().is_ok() => file,
-        _ => case,
+    match case.split_once(b':') {
+        Some((file, _)) => file,
+        None => case,
     }
 }
 
@@ -112,17 +110,17 @@ fn a_case_is_of_its_part() with Alloc, Panic {
         out
     };
     let k = Known::read(
-        b"# words: of it\ntests/cases/cli/a.case\nexamples: docs/t.md:12\nfmt: a.weir\n",
+        b"# words: of it\ntests/cases/cli/a.case\nexamples: docs/t.md:a: fn\nfmt: a.weir\n",
     );
     // A line alone is a command line's.
     assert_eq(k.cases(b"cases"), one(b"tests/cases/cli/a.case"));
-    assert(k.takes(b"examples", b"docs/t.md", 12), "at its line");
-    assert(!k.takes(b"examples", b"docs/t.md", 13), "at another line");
+    assert(k.takes(b"examples", b"docs/t.md:a: fn"), "its own program");
+    assert(!k.takes(b"examples", b"docs/t.md:a: fn (2)"), "another's");
     let all = Chosen { patterns: Buf::new(), since: None };
     assert_eq(k.passing(b"examples", &all).len(), 0);
     assert_eq(k.passing(b"fmt", &all), one(b"a.weir"));
     let left = k.less().expect("one passed");
-    assert_eq(&left[..], b"# words: of it\ntests/cases/cli/a.case\nexamples: docs/t.md:12\n")
+    assert_eq(&left[..], b"# words: of it\ntests/cases/cli/a.case\nexamples: docs/t.md:a: fn\n")
 }
 
 #[test]
@@ -130,7 +128,7 @@ fn one_that_fails_at_times_may_pass() with Alloc, Panic {
     let k = Known::read(b"tests/cases/native/a.case ?\n");
     let all = Chosen { patterns: Buf::new(), since: None };
     assert_eq(k.passing(b"cases", &all).len(), 0);
-    assert(k.takes(b"cases", b"tests/cases/native/a.case", 0), "and may fail")
+    assert(k.takes(b"cases", b"tests/cases/native/a.case"), "and may fail")
 }
 
 #[test]

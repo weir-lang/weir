@@ -422,6 +422,8 @@ impl Attr {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Struct {
+    /// `export "C"`.
+    pub exported: bool,
     /// `#[on_abort = name]`.
     pub on_abort: Option<Ident>,
     pub name: Ident,
@@ -450,6 +452,8 @@ pub struct DropGlue {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Enum {
+    /// `export "C"`.
+    pub exported: bool,
     pub name: Ident,
     pub tparams: Vec<TParam>,
     pub attrs: Vec<(Attr, Span)>,
