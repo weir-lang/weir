@@ -318,7 +318,10 @@ impl<'p> Checker<'p> {
             if bad.is_empty() {
                 continue;
             }
-            let lent = CapInfo::node_lent(c);
+            let mut lent = CapInfo::node_lent(c);
+            if self.lends_no_state(c) {
+                lent.remove(&c.uid);
+            }
             let hit = hits(&lent, &entered);
             if !hit.is_empty() {
                 let whose = if hit.contains_key(&c.uid) {
@@ -475,7 +478,13 @@ impl<'p> Checker<'p> {
             if bad.is_empty() {
                 continue;
             }
-            let lent = CapInfo::lent(c);
+            let mut lent = CapInfo::lent(c);
+            if self.lends_no_state(c) {
+                lent.remove(&c.uid);
+            }
+            if lent.is_empty() {
+                continue;
+            }
             let excl = bad.iter().any(|(_, e)| *e);
             let hold = Hold::new(LoanOf::Lent, excl);
             let held: VecSet<_> = conflicting(&lent, hold).map(|u| (u, hold)).collect();

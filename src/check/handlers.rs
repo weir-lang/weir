@@ -3125,6 +3125,18 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Whether no op of capability `c` lends a state: of a trait whose ops' results name no `self`
+    /// and whose row has no effect that lends, whose state this one's node stands for too (R-HandOut
+    /// clause 5). Here it stands for what the ops reveal alone.
+    pub(super) fn lends_no_state(&self, c: &CapInfo) -> bool {
+        let names_self = |o: &OpDecl| {
+            (o.ret.declared_origins()).is_some_and(|d| d.iter().any(|p| p.path[0] == "self"))
+        };
+        self.idx.is_trait_effect(&c.sig.effect)
+            && !self.row_lends(&c.sig.row)
+            && (self.idx.effect_decl(&c.sig.effect)).is_some_and(|e| !e.ops.iter().any(names_self))
+    }
+
     /// Whether an op of `effect` at `args` may hand out a borrow of any handler's instance.
     pub(super) fn effect_lends(&self, effect: &str, args: &[Ty]) -> bool {
         (self.idx.effect_decl(effect)).is_some_and(|e| {
