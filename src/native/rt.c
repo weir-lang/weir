@@ -482,6 +482,8 @@ static int64_t seq_waiting = 0;
 // The device worker this thread owns, or -1 (`dev_*` below). Read by `rt_wake` before its definition.
 static _Thread_local int dev_w = -1;
 static int waiter_ready(const WeirWaiter *w);
+struct WeirSlotsRt;
+static int listed_lands(struct WeirSlotsRt *rt);
 static WeirWaiter *sleep_fire(int late);
 static int timer_fire(int64_t wake);
 static int64_t sleep_next(void);
@@ -2704,7 +2706,11 @@ typedef struct WeirSlotsRt {
     // atomic: the shards that ever had a timer in flight, the newest first (`next_timed`)
     WeirShard *timed;
     int64_t *killed;
-    int64_t nkilled, killed_cap;
+    int32_t nkilled, killed_cap;
+    // Under the runtime lock, on the simulated device: the timers that ended one after another, no
+    // other entry of the table between them, and whether a `slot_reap` gave way since the last
+    // (the interpreter's `Timers`).
+    int32_t timers_ended, timers_gave;
     struct WeirSlotsRt *live_next;
     struct WeirCrew *crew; // atomic: the workers of its executor that have no thread yet, or null
 } WeirSlotsRt;
@@ -3198,6 +3204,10 @@ static int next_choose(WeirSlotsRt *rt, const WeirShard *self, WeirFrame *k, uin
     return chosen;
 }
 
+// Threads in `slot_reap`'s wait (atomic): a pump that applied completions without the runtime lock
+// wakes the registry only when one may be waiting on them (`dev_apply_batch`), and so does who
+// leaves a table quiet on the simulated device (`quiet_notify`).
+static int64_t reap_waiters = 0;
 // The lock-free pass of `table_quiet`, by the last thread to finish (a `slot_done`, a failed
 // steal): it wakes every sleeper, each of which checks for itself and answers "none", unless ops
 // are in flight and none is listed (decision 1740): each then waits on a worker's ring, whose
@@ -3221,6 +3231,12 @@ static void quiet_notify(WeirSlotsRt *rt, const WeirShard *self) {
     int64_t inflight = __atomic_load_n(&rt->inflight, __ATOMIC_SEQ_CST);
     // Invariant: a table gone quiet wakes every `slot_next` sleeper unless each op in flight is on a ring.
     if (inflight == 0 || __atomic_load_n(&rt->inflight_head, __ATOMIC_SEQ_CST)) next_notify(rt, self, NULL, CHOICE_QUIET);
+    // On the simulated device a reaper may have waited for that (`listed_ready`).
+    if (!dev_real && inflight && __atomic_load_n(&reap_waiters, __ATOMIC_SEQ_CST) > 0) {
+        rt_enter();
+        rt_wake();
+        rt_leave();
+    }
 }
 
 // How long past its deadline a timer is left to its owner, which applies it as soon as it waits; then
@@ -3608,9 +3624,6 @@ RT_SHARED int dev_real = 0;
 RT_SHARED int sim_children = 0;
 // Keys in flight on every worker (atomic): while any is live, a stalled round waits for a completion.
 static int64_t dev_live_total = 0;
-// Threads in `slot_reap`'s wait (atomic): a pump that applied completions without the runtime lock
-// wakes the registry only when one may be waiting on them (`dev_apply_batch`).
-static int64_t reap_waiters = 0;
 
 // A `sys_run` op's result, on its caller's stack until `done` is set.
 typedef struct WeirSysRes {
@@ -4086,15 +4099,20 @@ static inline int64_t sim_comes(const WeirPending *p) {
     return sim_children ? weir_rt_sim_comes(p) : INT64_MAX;
 }
 
-static int waiter_ready(const WeirWaiter *w) {
+static int listed_timer(WeirSlotsRt *rt);
+
+// Whether waiter `w` can go on whatever the others do.
+static int waiter_ready_now(const WeirWaiter *w) {
     switch (w->kind) {
     case WAIT_NEXT: {
         // Of serialised threads, on their one shard, as the interpreter's `runnable` has it: with
         // none ready one goes on once none runs, and a notice of a continuation another has taken
-        // since lets none go first.
+        // since lets none go first. On the simulated device any goes on that has an entry to
+        // complete (`next_land`).
         const WeirShard *s = (const WeirShard *)w->p;
         return shard_len(s) > 0 || (serial_head ? !__atomic_load_n(&s->running, __ATOMIC_SEQ_CST)
-                                                : __atomic_load_n(&w->choice, __ATOMIC_SEQ_CST) != 0);
+                                                : __atomic_load_n(&w->choice, __ATOMIC_SEQ_CST) != 0) ||
+               (!dev_real && listed_lands(s->rt));
     }
     case WAIT_LOCK: {
         // Free, or taken since without the parked bit: the waiter takes it or sets the bit again.
@@ -4124,6 +4142,25 @@ static int waiter_ready(const WeirWaiter *w) {
     }
     }
     __builtin_unreachable(); // every `WeirWait` returns above
+}
+
+// Under the runtime lock, on the simulated device: whether a thread but the one of waiter `w`, or the
+// caller's where that is null, can go on without time passing. Threads at once.
+static int others_go_on(const WeirWaiter *w) {
+    int64_t n = w ? 0 : 1;
+    for (const WeirWaiter *o = waiters; o; o = o->next, n++) {
+        if (o != w && waiter_ready_now(o)) return 1;
+    }
+    return n < live_threads;
+}
+
+// Whether `w` can go on. On the simulated device of threads at once a reaper completes a timer of a
+// table that is not quiet only where no other thread can: two that find none ready both go to reap, and
+// the second would move the clock over the task that the first readied. Threads in turn reap as the
+// interpreter's do, whose other orders `weir explore` reaches (decision 17893).
+static int waiter_ready(const WeirWaiter *w) {
+    if (waiter_ready_now(w)) return 1;
+    return !dev_real && w->kind == WAIT_REAP && listed_timer((WeirSlotsRt *)w->p) && !others_go_on(w);
 }
 
 // When time ends the wait `z`, INT64_MAX for never: at its deadline, or as the simulated child it
@@ -4190,9 +4227,14 @@ static WeirWaiter *sleep_fire(int late) {
 // the caller's own wait is over.
 static int deadlock_check(void) {
     int64_t n = 0;
-    for (WeirWaiter *w = waiters; w; w = w->next) {
-        if (waiter_ready(w)) return 0;
-        n++;
+    for (WeirWaiter *w = waiters; w; w = w->next, n++) {
+        if (!waiter_ready(w)) continue;
+        // A reaper that waited for the others to stop: none has told it.
+        if (w->kind == WAIT_REAP && !waiter_ready_now(w)) {
+            if (w == my_waiter) return 1;
+            waiter_wake(w);
+        }
+        return 0;
     }
     if (n == 0 || n != live_threads) return 0;
     // A completion wakes the waiters it readies (`inflight_complete`'s `rt_wake`); one that
@@ -4822,6 +4864,14 @@ static int64_t next_until(WeirSlotsRt *rt, WeirShard *me, WeirWatch *w, int left
 }
 
 static WeirFrame *next_locked(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight);
+static int listed_land(WeirSlotsRt *rt);
+
+// Under the runtime lock: a thread that found none ready beside a task that runs has the simulated
+// device complete what it can with no time passing (core.md §4 *device*), as one of a real backend
+// pumps its worker before it lies down. The continuation it finds then, or null.
+static WeirFrame *next_land(WeirSlotsRt *rt, WeirShard *me) {
+    return !dev_real && listed_land(rt) ? next_take(me) : NULL;
+}
 
 // `slot_next`'s sleep on a thread that owns a device worker (decision 1240), with no lock: the
 // thread's word is open and its bit set in its table's `napping` bitmap before each scan, so a push the scan misses
@@ -4986,9 +5036,15 @@ __attribute__((noinline)) static int64_t next_wait(WeirSlotsRt *rt, WeirShard *m
     }
     while (!k) {
         if (!par_mode) {
-            if (!table_quiet(rt, NULL)) return NEXT_WAIT;
-            row_ends(me);
-            return NEXT_NONE;
+            if (table_quiet(rt, NULL)) {
+                row_ends(me);
+                return NEXT_NONE;
+            }
+            rt_enter();
+            k = next_land(rt, me);
+            rt_leave();
+            if (!k) return NEXT_WAIT;
+            break;
         }
         // A serialised thread waits in `block_on`, where it hands the run token over, and one of
         // the simulator's, whose clock no watcher's sleep moves, until it is woken.
@@ -5017,6 +5073,7 @@ __attribute__((noinline)) static int64_t next_wait(WeirSlotsRt *rt, WeirShard *m
         uint32_t on = __atomic_load_n(&rt->batches_on, __ATOMIC_SEQ_CST);
         k = to ? NULL : next_take(me);
         int quiet = !k && !to && table_quiet(rt, &inflight);
+        if (!k && !to && !quiet) k = next_land(rt, me);
         if (!k && !quiet && (serial_me || !look_again(rt, me, on))) {
             uint64_t choice = block_giving(WAIT_NEXT, me, 0, to, INT64_MAX);
             if (!serial_me) {
@@ -8061,14 +8118,15 @@ static void slot_publish(WeirSlot *s, int64_t gen, int64_t from) {
 }
 
 // Under the runtime lock, after a listed entry is submitted or an entry that reached no worker is
-// completed with the result it holds: neither touches the device, so only a reaper can be let go.
+// completed with the result it holds: neither touches the device, so only a reaper can be let go,
+// or on the simulated device one in `slot_next`, which completes it (`next_land`).
 // On a real backend a reaper in `block_on` waits for `reaped` to move, whichever thread completed
 // the entry, so it is woken here as a worker's batch wakes it (`dev_apply_batch`). A reaper woken
 // only while the entry completes now (`listed_ready`) slept on when another thread took it first,
 // and with nothing left in flight nothing woke it again (decision 3710). A simulated completion
 // wakes the registry itself (`inflight_complete`).
 static void listed_wake(void) {
-    if (__atomic_load_n(&reap_waiters, __ATOMIC_SEQ_CST) > 0) rt_wake();
+    if (!dev_real || __atomic_load_n(&reap_waiters, __ATOMIC_SEQ_CST) > 0) rt_wake();
 }
 
 // A sleep or timed park submitted by a task whose group was cancelled before it: ended here as the
@@ -8245,8 +8303,45 @@ static int listed_completes(const WeirSlot *s, int lb, int64_t wake) {
     return listed_sim(s) ? slot_completes(s, wake) : unattached_completes(s);
 }
 
-// Whether some listed entry completes now: what a `WAIT_REAP` waiter re-reads.
+// Whether simulated entry `s` completes with no time passing, as the device and not the program has
+// it: no timer, unless its cancel was requested (the interpreter's `lands`).
+static int slot_lands(const WeirSlot *s) {
+    if (__atomic_load_n(&s->loopback, __ATOMIC_RELAXED)) return 0;
+    return (s->once && s->cancel) || ((!dev_timer(s->pend.op) || s->woken) && weir_rt_sim_enabled(&s->pend));
+}
+
+// Whether some entry of `rt` lands: what a `WAIT_NEXT` waiter re-reads on the simulated device.
+static int listed_lands(WeirSlotsRt *rt) {
+    for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) {
+        if (slot_lands(slot_at(rt, j - 1))) return 1;
+    }
+    return 0;
+}
+
+// Whether the simulated clock moves as entry `s` completes: a timer's, or a wait's at its deadline,
+// whose cancel was not requested. A `Loopback` one's is the program's.
+static int slot_takes_time(const WeirSlot *s) {
+    if (dev_real || __atomic_load_n(&s->loopback, __ATOMIC_RELAXED) || (s->once && s->cancel)) return 0;
+    return slot_due(s) >= 0;
+}
+
+// Whether some listed entry completes now: what a `WAIT_REAP` waiter re-reads. With threads at once one
+// that takes time only where the table is quiet (`waiter_ready`).
 static int listed_ready(WeirSlotsRt *rt) {
+    int64_t wake = sleep_next();
+    int quiet = serial_head ? 1 : -1;
+    for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) {
+        const WeirSlot *s = slot_at(rt, j - 1);
+        if (!listed_completes(s, 0, wake)) continue;
+        if (!slot_takes_time(s)) return 1;
+        if (quiet < 0) quiet = table_quiet(rt, NULL);
+        if (quiet) return 1;
+    }
+    return 0;
+}
+
+// Whether an entry of `rt` completes now that `listed_ready` holds back.
+static int listed_timer(WeirSlotsRt *rt) {
     int64_t wake = sleep_next();
     for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) {
         if (listed_completes(slot_at(rt, j - 1), 0, wake)) return 1;
@@ -8371,6 +8466,11 @@ int64_t weir_rt_sim_full(const WeirPending *p) {
 // `device-cancel` choice, so by default the completion wins. Under the runtime lock.
 static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x) {
     WeirSlot *s = slot_at(rt, i);
+    if (!dev_real && !__atomic_load_n(&s->loopback, __ATOMIC_RELAXED)) {
+        int ends = slot_takes_time(s);
+        rt->timers_ended = !ends ? 0 : rt->timers_ended < TURN_TAKES ? rt->timers_ended + 1 : TURN_TAKES;
+        rt->timers_gave = 0;
+    }
     __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
     int64_t full;
     // The child it waits for does something before its deadline: that is now.
@@ -8430,17 +8530,29 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
 
 // Unlinks the listed entry that completes now (`listed_completes`) and comes first in the device's
 // order (the interpreter's `enabled_inflight`): what is due now, then simulated timers by deadline,
-// submission order among equals. Its index, or -1 when none completes. `turn`: at the simulated
-// device's own turn (`sim_turn`), where a `Loopback` entry waits for the program and a timer for
-// the clock to be at its deadline, whichever sleeper comes first.
-static int64_t listed_take_first(WeirSlotsRt *rt, int turn) {
-    int64_t prev = 0, best = 0, best_prev = 0, best_due = 0, wake = turn ? -1 : sleep_next();
+// submission order among equals. Its index, or -1 when none completes. `who`: TAKE_TURN at the
+// simulated device's own turn (`sim_turn`), where a `Loopback` entry waits for the program and a
+// timer for the clock to be at its deadline, whichever sleeper comes first; TAKE_NEXT in a
+// `slot_next` (`listed_land`), where every timer waits; TAKE_REAP in a `slot_reap`, where one may have to
+// (`waiter_ready`).
+enum { TAKE_REAP, TAKE_TURN, TAKE_NEXT };
+static int64_t listed_take_first(WeirSlotsRt *rt, int who) {
+    int64_t prev = 0, best = 0, best_prev = 0, best_due = 0, wake = who != TAKE_REAP ? -1 : sleep_next();
+    int passes = serial_head ? 1 : -1; // whether time may
     for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) {
         const WeirSlot *s = slot_at(rt, j - 1);
         int64_t due = listed_sim(s) ? slot_due(s) : -1;
-        int early = turn && (__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) ||
-                             (!(s->once && s->cancel) && due > weir_rt_sim_now()));
+        int early = who == TAKE_NEXT ? !slot_lands(s)
+                                     : who == TAKE_TURN && (__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) ||
+                                                            (!(s->once && s->cancel) && due > weir_rt_sim_now()));
         if (!early && listed_completes(s, 0, wake)) {
+            if (who == TAKE_REAP && slot_takes_time(s)) {
+                if (passes < 0) passes = table_quiet(rt, NULL) || !others_go_on(NULL);
+                if (!passes) {
+                    prev = j;
+                    continue;
+                }
+            }
             if (!best || due < best_due) {
                 best = j;
                 best_prev = prev;
@@ -8491,7 +8603,7 @@ static int unattached_apply(void) {
 // the device does, one that reached no worker with the result it holds. 0 when none does. Under
 // the runtime lock.
 static int listed_reap(WeirSlotsRt *rt) {
-    int64_t i = listed_take_first(rt, 0);
+    int64_t i = listed_take_first(rt, TAKE_REAP);
     if (i < 0) return 0;
     WeirSlot *s = slot_at(rt, i);
     if (listed_sim(s)) {
@@ -8503,6 +8615,27 @@ static int listed_reap(WeirSlotsRt *rt) {
     return 1;
 }
 
+// Under the runtime lock, on the simulated device: completes every entry of `rt` that lands, one
+// after another (the interpreter's `complete_landed`). Whether there was one.
+static int listed_land(WeirSlotsRt *rt) {
+    int any = 0;
+    for (int64_t i; (i = listed_take_first(rt, TAKE_NEXT)) >= 0; any = 1) inflight_complete(rt, i, FINISH_DEVICE, 0);
+    return any;
+}
+
+// Under the runtime lock: a serialised thread gives way to one beside it before it completes another
+// timer, once between two, when `TURN_TAKES` of them or more ended in a row (the interpreter's
+// `before_reap`): tasks that poll with a timer leave the table quiet each time, and never wait.
+static void reap_gives_way(WeirSlotsRt *rt, int64_t need) {
+    while (serial_me && rt->timers_ended >= TURN_TAKES && !rt->timers_gave &&
+           __atomic_load_n(&rt->inflight, __ATOMIC_SEQ_CST)) {
+        WeirSerial *to = serial_beside(rt);
+        if (!to) return;
+        rt->timers_gave = 1;
+        block_giving(WAIT_REAP, rt, need, to, INT64_MAX);
+    }
+}
+
 // What a turn of the simulated device moves its clock on by: the interpreter's `TURN`.
 enum { TURN_NS = 61000 };
 
@@ -8511,7 +8644,7 @@ enum { TURN_NS = 61000 };
 static void sim_turn_tables(WeirSlotsRt *rt) {
     if (!rt) return;
     sim_turn_tables(rt->live_next);
-    for (int64_t i; (i = listed_take_first(rt, 1)) >= 0;) inflight_complete(rt, i, FINISH_DEVICE, 0);
+    for (int64_t i; (i = listed_take_first(rt, TAKE_TURN)) >= 0;) inflight_complete(rt, i, FINISH_DEVICE, 0);
 }
 
 // The simulated device's turn (`device_turn`, the interpreter's): its clock moves on by `TURN_NS`,
@@ -8616,6 +8749,7 @@ int64_t weir_rt_slot_reap(WeirSlots *t) {
     // completion between the two reads that emptied the table left `need` equal to the final
     // count, and the reaper waited for a completion that would never come (decision 3710).
     int64_t need = __atomic_load_n(&rt->reaped, __ATOMIC_SEQ_CST);
+    reap_gives_way(rt, need);
     if (!__atomic_load_n(&rt->inflight, __ATOMIC_SEQ_CST)) {
         rt_leave();
         return 0;
@@ -8669,9 +8803,16 @@ int64_t weir_rt_slot_reap(WeirSlots *t) {
             if (__atomic_load_n(&rt->reaped, __ATOMIC_SEQ_CST) == need && !listed_reap(rt) && queued) {
                 duty_add(me, CHOICE_ANY);
             }
-        } else if (!listed_reap(rt)) {
-            rt_leave(); // a sibling completed the last entry in flight
-            return 0;
+        } else {
+            while (!listed_reap(rt)) {
+                if (!__atomic_load_n(&rt->inflight, __ATOMIC_SEQ_CST)) {
+                    rt_leave(); // a sibling completed the last entry in flight
+                    return 0;
+                }
+                __atomic_add_fetch(&reap_waiters, 1, __ATOMIC_SEQ_CST);
+                block_on(WAIT_REAP, rt, need);
+                __atomic_sub_fetch(&reap_waiters, 1, __ATOMIC_SEQ_CST);
+            }
         }
     }
     rt_leave();

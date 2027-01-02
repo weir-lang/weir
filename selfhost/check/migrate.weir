@@ -84,6 +84,8 @@ pub enum Cuts: forget copy {
     Cap(u32),
     // The code is, or runs, this callback parameter.
     Code(u32),
+    // So it is, and what supplies that one the capabilities of its own type is outside the code.
+    Own(u32),
 }
 
 impl Eq for Cuts = DeriveEq;
@@ -151,6 +153,8 @@ struct Kept: forget copy {
 enum Handed: forget copy {
     // Argument `.0` of the call.
     Code(u32),
+    // The same, for its aborts through the capabilities of its own type.
+    Own(u32),
     // Of the callee itself, which may leave by an abort through `.0`, as `.1` says it.
     Abort(By, Past),
 }
@@ -755,7 +759,7 @@ impl Judge {
             for &a in args {
                 // A task is not run in the clause (R-Held clause 1).
                 if a.to is Taken::Task { continue };
-                for &is in &self.leaving(cx, u, a) { out.push(Cut { is, by, op }) }
+                for &is in &self.leaving(cx, u, p, a) { out.push(Cut { is, by, op }) }
             }
         };
         for &(b, op, code) in &self.handed(cx, u, p) {
@@ -765,7 +769,7 @@ impl Judge {
                     out.push(Cut { is: Cuts::Cap(j), by, op })
                 },
                 Handed::Abort(_, _) => (),
-                Handed::Code(g) => {
+                Handed::Code(g) | Handed::Own(g) => {
                     let a = args.get(usize::from(g)).copied() ?? continue;
                     // Where its parameter's type admits no abort, none by what it captured leaves it.
                     let calm = if let Runs::Fn(f, _) = p.runs {
@@ -774,7 +778,7 @@ impl Judge {
                     } else {
                         false
                     };
-                    for &is in &self.leaving(cx, u, a) {
+                    for &is in &self.leaving(cx, u, p, a) {
                         if calm && is is Cuts::Cap(_) { continue };
                         out.push(Cut { is, by, op })
                     }
@@ -802,6 +806,7 @@ impl Judge {
                 let codes: Buf<Handed> = Buf::new();
                 match c.is {
                     Cuts::Code(g) => codes.push(of ?? Handed::Code(g)),
+                    Cuts::Own(g) => codes.push(of ?? Handed::Own(g)),
                     Cuts::Cap(i) => {
                         let b = caps[..].get(usize::from(i)).copied() ?? continue;
                         let past = if of.is_none() { Past::Through(i) } else { Past::Itself };
@@ -829,7 +834,7 @@ impl Judge {
             let Installed(h, d, _) = b else { continue };
             let w = self.f.clause_of(cx, h, op) ?? continue;
             let given = Buf::from_slice(check::row::supplies_of(cx, self.f.given_to(u, d)));
-            let a = if let Handed::Code(g) = code {
+            let a = if let Handed::Code(g) | Handed::Own(g) = code {
                 rows(&self.m.args, p.args).get(usize::from(g)).copied()
             } else {
                 None
@@ -855,9 +860,10 @@ impl Judge {
                     };
                     if !(x is Throws(_)) { continue };
                     match code {
-                        Handed::Code(g) => {
+                        Handed::Code(g) | Handed::Own(g) => {
                             let a = a ?? continue;
                             for &(is, of) in rows(&self.m.holds, a.throws) {
+                                if of.own != (code is Handed::Own(_)) { continue };
                                 out.push(Kept { by, is, of, how: Route::Carried(Past::OutOf(g)) })
                             };
                             if let Some(q) = a.callback {
@@ -891,10 +897,13 @@ impl Judge {
         }
     }
 
-    // Whose aborts may leave the code `a`: a callback's too that what it calls runs.
-    fn leaving(&self, cx: &Cx, u: usize, a: Arg) -> Buf<Cuts> with Alloc, Panic {
+    // Whose aborts may leave the code `a`, handed on at `p`: a callback's too that what it calls runs.
+    fn leaving(&self, cx: &Cx, u: usize, p: Point, a: Arg) -> Buf<Cuts> with Alloc, Panic {
         let out: Buf<Cuts> = Buf::new();
-        if let Some(g) = a.callback { out.push(Cuts::Code(g)) };
+        if let Some(g) = a.callback {
+            out.push(Cuts::Code(g));
+            out.push(Cuts::Own(g))
+        };
         for &(h, _) in rows(&self.m.holds, a.throws) {
             if let Aborts(j) = h { out.push(Cuts::Cap(j)) }
         };
@@ -903,7 +912,16 @@ impl Judge {
             if q.row < from || to <= q.row { continue };
             for &m in &self.movers(cx, u, q) {
                 let Mover::Callback(g) = m else { continue };
-                if !out.contains(&Cuts::Code(g)) { out.push(Cuts::Code(g)) }
+                if !out.contains(&Cuts::Code(g)) { out.push(Cuts::Code(g)) };
+                // What it is given by a `with` within the code ends its aborts there.
+                let leaves = match q.runs {
+                    Runs::Callback(x, caps) if x == g => rows(&self.m.by, caps).iter().any(|b| {
+                        !rows(&self.m.by, q.withs).contains(b)
+                            || rows(&self.m.by, p.withs).contains(b)
+                    }),
+                    _ => true,
+                };
+                if leaves && !out.contains(&Cuts::Own(g)) { out.push(Cuts::Own(g)) }
             }
         };
         out
@@ -1564,7 +1582,7 @@ impl Judge {
             for &(h, w) in rows(&self.m.holds, a.stored) { out.push((h, w, Route::Own, fixed)) };
             // And the callbacks it calls, which its type does not say it holds.
             if a.code.is_none() { continue };
-            for &is in &self.leaving(cx, u, *a) {
+            for &is in &self.leaving(cx, u, p, *a) {
                 let Cuts::Code(g) = is else { continue };
                 out.push((Hold::Callback(g), Whose::blank(Keeper::None), Route::Own, fixed))
             }

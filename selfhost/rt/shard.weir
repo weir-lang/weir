@@ -5,7 +5,8 @@
 // A thread that sleeps first says so (`sleepers`, then its bit of `napping` or its place in
 // `sleeping`) and then scans every shard; a push first queues and then reads who sleeps, with a
 // fence between. So either the scan finds what was pushed, or the push finds the sleeper.
-use rt::flags::{at_once};
+use rt::flags::{at_once, is_real};
+use rt::flight::{wake_all};
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
@@ -533,6 +534,12 @@ pub fn notify_quiet(t: At<Table>, me: At<Shard>) with Futex, Heap, Host {
     let table = t.get();
     if table.inflight.load(SeqCst) == 0 || table.first.load(SeqCst) != 0 {
         let _ = notify(t, me, At(0), QUIET);
+    };
+    // On the simulated device a reaper may have waited for that (`flight::is_reaping`).
+    if !is_real() && table.inflight.load(SeqCst) != 0 && 0 < shared().reapers.load(SeqCst) {
+        enter();
+        wake_all();
+        leave()
     }
 }
 
