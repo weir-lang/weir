@@ -1,0 +1,31 @@
+# A function that calls itself at an ever larger type is refused (W-Type), and what such a type is made of is
+# told to some depth alone: a use of one of its parts is judged without them, and stops no checker. No case of
+# tests/surface, which runs what is refused.
+-- file grows.weir
+use std::buf::Buf;
+
+struct Way<T> {
+    t: T,
+}
+
+fn grows<T>(_x: T) -> Buf<T> with Alloc, Panic {
+    let b: Buf<Buf<T>> = grows(Buf::new());
+    b[0]
+}
+
+fn main() -> Int with Alloc, Lock, Panic {
+    let q: Buf<Mutex<Option<&Int>>> = Buf::new();
+    let r: Buf<&mut Buf<Mutex<Option<&Int>>>> = grows(&mut q);
+    let m = Way { t: &mut r[..] };
+    (**&m.t[0])[0].with_lock(|o| match *o {
+        Some(x) => *x,
+        None => 0,
+    })
+}
+-- run weir check --format short grows.weir
+-- exit 1
+-- err
+grows.weir:8:26: error[W-Type]: `grows` uses `grows<Buf<T>[_]>`, which leads back to `grows` at an ever larger type argument, so monomorphisation would not terminate
+grows.weir:8:26: error[R-TypeBound]: destroying `Buf<T>` runs the drop glue of `Buf`, which needs `Free`, which `T`'s `drops` bound on `grows` does not supply: `grows` destroys values of `T` and has no `drops` bound on `T`; give it `Alloc` in its row (`with Alloc`) and `T` the bound `drops {Alloc}`, on it or on its `impl`, or the capability this names if it is another
+grows.weir:9:5: error[R-TypeBound]: `Buf<T>` is `destruct`, which does not satisfy `T: forget` of `Buf::index_checked`
+grows.weir:9:5: error[R-TypeBound]: `Buf<T>` is not `copy`, which `T: copy` of `Buf::index_checked` requires
