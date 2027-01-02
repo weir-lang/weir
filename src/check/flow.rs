@@ -3654,6 +3654,9 @@ pub(super) struct ClosureSig {
     /// Captured callback parameters, transitively: their captures are unknown here, so the
     /// closure is not portable (R-Spawn, R-Migrate).
     pub(super) opaque: Vec<String>,
+    /// Captured callback parameters, transitively, the `portable` ones too: what one enters
+    /// only the code that supplies it tells (R-NoReentry).
+    pub(super) unseen: Vec<String>,
     /// The enclosing function's callback envelopes, as narrowed by calls in the body.
     pub(super) callbacks: BTreeMap<String, Edges>,
     /// What the body holds across its calls of the enclosing function's callbacks (R-Migrate).
@@ -3825,6 +3828,7 @@ impl ClosureSig {
             cap_sigs,
             cap_tokens,
             opaque,
+            unseen,
             callbacks,
             pins,
             writes,
@@ -3853,6 +3857,7 @@ impl ClosureSig {
             cap_sigs: cap_sigs.clone(),
             cap_tokens: cap_tokens.clone(),
             opaque: opaque.clone(),
+            unseen: unseen.clone(),
             callbacks: callbacks.clone(),
             pins: (pins.iter())
                 .map(|(cb, p)| {

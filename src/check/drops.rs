@@ -1480,7 +1480,7 @@ impl<'p> Checker<'p> {
             Guard::Block(b) => b.span,
             Guard::Canonical(_, at) => *at,
         };
-        self.carried_unknown(ctx, carried, &eff, ("this guard", at), span);
+        self.carried_unknown(ctx, carried, || eff.strict_why(), ("this guard", at), span);
     }
 
     /// Holds what an abort carries (`carried`) as pending values while code on its path runs,
@@ -1494,8 +1494,8 @@ impl<'p> Checker<'p> {
         mark
     }
 
-    /// R-Migrate where code on an abort's path (`who`, at `at`), whose effect is `eff`, may
-    /// move the task while the abort, taken at `span`, carries a value this code cannot see
+    /// R-Migrate where code on an abort's path (`who`, at `at`) may move the task (`moves`,
+    /// empty where it does not) while the abort, taken at `span`, carries a value this code cannot see
     /// (`InFlight::unknown`, `InFlight::callbacks`): one an abort through a capability of this
     /// unit, or out of a callback parameter's closure, carries is the supplier's to judge
     /// (`defer_abort_hold`, `defer_callback_abort`), any other may not be portable. Event, the
@@ -1504,14 +1504,17 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &Ctx,
         carried: &InFlight,
-        eff: &Eff,
+        moves: impl FnOnce() -> Fact,
         (who, at): (&str, Span),
         span: Span,
     ) {
-        if (carried.unknown.is_empty() && carried.callbacks.is_empty()) || !eff.migrates() {
+        if carried.unknown.is_empty() && carried.callbacks.is_empty() {
             return;
         }
-        let moves = eff.strict_why();
+        let moves = moves();
+        if moves.is_empty() {
+            return;
+        }
         let unknown: Fact = (carried.unknown.iter())
             .filter(|c| match c {
                 Cause::Cap(uid, Narrowing::Kind(..)) => !self.defer_abort_hold(ctx, *uid, &moves),

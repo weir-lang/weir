@@ -1,0 +1,67 @@
+// surface-only A-migrate-abort-leaves-a-moved-with ✅ R-Migrate: the neighbours: what the abort carries is portable, and an abort that carries an `Rc` ends within the callback (decision 17911)
+//~ OUTCOME value 2
+use std::sched::{migrate};
+
+effect Ys {
+    linear fn ys();
+}
+
+handler Hop: shared strict for Ys {
+    linear fn ys() cont k {
+        migrate();
+        resume k(())
+    }
+}
+
+// What `f` runs, and so what leaves it, may be on the thread `ys` moved to.
+fn run(f: fn() -> Int portable) -> Int {
+    with Hop;
+    ys();
+    f()
+}
+
+effect Run {
+    fn go(f: fn() -> Int portable) -> Int;
+}
+
+handler Moves: shared for Run {
+    fn go(f) {
+        with Hop;
+        ys();
+        f()
+    }
+}
+
+fn via(g: fn() -> Int portable) -> Int with Run {
+    go(g)
+}
+
+effect Leave {
+    raise fn leave(r: Int);
+}
+
+handler Ends: shared for Leave {
+    raise fn leave(r) {
+        r
+    }
+}
+
+effect Toss {
+    raise fn toss(r: Rc<Int>);
+}
+
+handler Tossed: shared for Toss with Free {
+    raise fn toss(r) {
+        *r
+    }
+}
+
+fn main() -> Int with Alloc {
+    with Ends;
+    with Moves;
+    let a = run(|| {
+        with Tossed;
+        toss(rc(4))
+    });
+    a +% via(|| leave(2))
+}

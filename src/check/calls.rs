@@ -3896,6 +3896,7 @@ impl<'p> Checker<'p> {
             }
         }
         let (mut captured_locals, mut opaque) = (Vec::new(), Vec::new());
+        let mut unseen = Vec::new();
         // Inside, a written capture is its copy: the summary names the enclosing code's local.
         let outer = |w: &CapWrite| w.renamed(&|n| cap.outer(n));
         let mut writes: BTreeSet<CapWrite> = inner.cap_writes.iter().filter_map(outer).collect();
@@ -3937,16 +3938,21 @@ impl<'p> Checker<'p> {
                 Some(c) => {
                     captured_locals.extend(c.captured.iter().cloned());
                     opaque.extend(c.opaque.iter().cloned());
+                    unseen.extend(c.unseen.iter().cloned());
                     writes.extend(c.writes.iter().filter_map(outer));
                     puts.extend(c.puts.iter().cloned());
                     captured_puts.extend(c.captured_puts.iter().cloned());
                 }
                 // A local bound to a callback parameter stands for it (W-FnValue clause 1).
-                None if matches!(l.ty(), Ty::Fn(..)) && !l.portable_cb => opaque.push(
-                    (l.callback.clone())
+                None if matches!(l.ty(), Ty::Fn(..)) => {
+                    let g = (l.callback.clone())
                         .filter(|g| inner.callbacks.contains_key(g))
-                        .unwrap_or_else(|| n.clone()),
-                ),
+                        .unwrap_or_else(|| n.clone());
+                    if !l.portable_cb {
+                        opaque.push(g.clone());
+                    }
+                    unseen.push(g);
+                }
                 None => {}
             }
         }
@@ -4072,6 +4078,7 @@ impl<'p> Checker<'p> {
             cap_sigs,
             cap_tokens,
             opaque,
+            unseen,
             callbacks: inner.callbacks,
             pins,
             writes,
@@ -7073,7 +7080,7 @@ impl<'p> Checker<'p> {
             let handed = |g: &str| {
                 let i = f.params.iter().position(|p| p.name == g);
                 let c = i.and_then(|i| closures.get(i)?.as_deref());
-                let mut calls = c.map_or_else(Vec::new, |c| c.opaque.clone());
+                let mut calls = c.map_or_else(Vec::new, |c| c.unseen.clone());
                 let passed = i.and_then(|i| args.get(i));
                 calls.extend(
                     passed
@@ -8934,7 +8941,7 @@ impl<'p> Checker<'p> {
                     };
                     self.handed_on(ctx, flow, c, to, a.span, &mut eff);
                 }
-                let mut calls = c.as_deref().map_or_else(Vec::new, |c| c.opaque.clone());
+                let mut calls = c.as_deref().map_or_else(Vec::new, |c| c.unseen.clone());
                 calls.extend(ctx.callback_args(std::slice::from_ref(a)));
                 let code = (c.as_deref().map(|c| &c.eff), &calls[..]);
                 let at = KeptAt { who: &what, span };

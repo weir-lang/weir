@@ -154,6 +154,7 @@ impl<'p> Checker<'p> {
             captured: _,
             self_fields: _,
             opaque: _,
+            unseen: _,
             callbacks: _,
             pins: _,
             // The enclosing capabilities it uses: `outer`, below, from `at_call`'s instances.

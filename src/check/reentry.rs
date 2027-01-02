@@ -97,7 +97,7 @@ impl Checker<'_> {
     ) {
         let hold = Hold::new(LoanOf::Receiver, any_mode);
         let mut calls: BTreeSet<String> = ctx.callback_args(std::slice::from_ref(a));
-        calls.extend(c.into_iter().flat_map(|c| c.opaque.iter().cloned()));
+        calls.extend(c.into_iter().flat_map(|c| c.unseen.iter().cloned()));
         let none = VecSet::default();
         let run = Run {
             enters: c.map_or(&none, |c| &c.eff.enters),

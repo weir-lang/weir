@@ -605,9 +605,8 @@ impl<'p> Checker<'p> {
             };
             let why = |does: &str| format!("`{callee}` holds {of} {at} {does}");
             let mut calls = passed;
-            // A `portable` callback captures no exclusive instance (`ClosureSig::opaque`).
             match closure.filter(|_| hold.of == LoanOf::Receiver) {
-                Some(c) => calls.extend(c.opaque.iter().cloned()),
+                Some(c) => calls.extend(c.unseen.iter().cloned()),
                 None => calls.extend(e.calls.iter().cloned()),
             }
             let run = Run {

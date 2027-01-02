@@ -28,7 +28,7 @@ struct Node: forget copy { v: Int }
 struct Two<A, B>: forget copy { a: A, b: B }
 effect Vis { tail op visit(f: fn(&Node) -> Int within edges {} portable) -> Int; }
 handler S[l: Lock](m: &Mutex[&Node]) for Vis shared {
-    tail visit(f: fn(&Node) -> Int within edges {} portable) { l.with_lock(self.m, |c: &mut &Node| -> Int { f(*c) }) }
+    tail visit(f: fn(&Node) -> Int within edges {} portable) { l.with_lock(self.m, |c: &mut &Node| -> Int { (**c).v }) }
 }
 fn rw<q: region>[gt: Vis shared, th: Threads, al: Alloc](h: Ref[q] Node) -> Unit {
     with t = Exec[th](slots[al]()) {
