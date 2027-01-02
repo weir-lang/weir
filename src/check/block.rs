@@ -532,6 +532,12 @@ impl<'p> Checker<'p> {
             // Below a shared deref the path borrows no state, but still lies in what its field
             // carries (`self_root_field`).
             let mut out = ctx.self_origins(field, whole);
+            // What the fields borrow is nothing to a field that can hold no borrow of it.
+            if let Some(d) = ctx.self_deps
+                && self_field_path(place).is_some_and(|f| self.holds_own_alone(ctx, f))
+            {
+                out.remove(&d);
+            }
             out.extend(ctx.self_backs_of(super::walk::self_root_field(place), false));
             // Past a counted handle it still lies in what the owned field keeps, as `&*r` of a
             // local does.
@@ -558,6 +564,17 @@ impl<'p> Checker<'p> {
             out.insert(id);
         }
         out
+    }
+
+    /// Whether field `f` of the state a clause runs on leads nowhere but into itself: it holds no
+    /// borrow, no owner, and no handle into storage its type names.
+    fn holds_own_alone(&self, ctx: &Ctx, f: &str) -> bool {
+        let field = (ctx.clause.as_ref()).and_then(|c| c.fields.iter().find(|p| p.name == f));
+        field.is_some_and(|p| {
+            let mut named = BTreeSet::new();
+            (self.idx).named_storage(&p.ty, self.scope.tparams.tps(), &mut named);
+            named.is_empty() && !self.carries_borrow(&p.ty) && !self.idx.may_carry(&p.ty)
+        })
     }
 
     /// Design decision 84 [from Rust: a reborrow through `&'a mut &'b mut T` lives for `'a`]:

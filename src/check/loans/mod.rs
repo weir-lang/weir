@@ -3085,12 +3085,16 @@ impl Ctx {
 
     /// Of `reached`, what lies outside the storage of place `p`; nothing where elements lie on the
     /// way to it, whose range says more than their storage does (R-Disjoint), or a field of
-    /// `self`, whose borrows lend at no known place.
+    /// `self`, whose borrows lend at no known place, nor where a loan among them ended, whose
+    /// place `p` no longer names.
     pub(super) fn past_place<'a>(
         &self,
         p: &LoanPlace,
-        reached: impl Iterator<Item = &'a usize>,
+        reached: impl Iterator<Item = &'a usize> + Clone,
     ) -> BTreeSet<usize> {
+        if (reached.clone()).any(|x| self.ended_loan(*x).is_some()) {
+            return BTreeSet::new();
+        }
         let to: BTreeSet<usize> = (self.place_spots(p).iter())
             .flat_map(|s| s.base.iter().copied())
             .collect();

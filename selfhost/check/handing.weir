@@ -67,6 +67,8 @@ struct Arg {
     at: Option<Spot>,
     // The place that lends, where that one is a whole local.
     inner: Option<Spot>,
+    // Whether a loan that it may hold ended.
+    lost: Bool,
     code: Option<usize>,
     // The loan below it that the callee may keep (`keeps`).
     kept: Option<Held>,
@@ -677,9 +679,11 @@ fn operands(cx: &mut Cx, r: &mut Run, vs: &Buf<ValId>) -> Buf<Arg> with Alloc, P
         let borrow = cx.ty(ty) is Ty::Borrow(_, _);
         // An `&mut` to elements whose loan a write ended is one to them still.
         let to = of.clone();
+        let lost = false;
         if borrow {
             let had = r.of(v);
             to.union_with(&r.u.lost_parts(&had));
+            lost = r.u.has_ended(&had)
         };
         let writes = if let Some(fields) = made_of(cx, r, v) {
             written_by_fields(cx, r, &fields, &to)
@@ -692,7 +696,7 @@ fn operands(cx: &mut Cx, r: &mut Run, vs: &Buf<ValId>) -> Buf<Arg> with Alloc, P
         let inner = if let Some(s) = &at { content_at(cx, r, s) } else { None };
         let (reach, apart) = reaches(cx, r, code, &of);
         let cells = if let Some(b) = code { cells(cx, r, b, &of) } else { BitSet::new() };
-        args.push(Arg { v, ty, reach, apart, writes, cells, at, inner, code, of, kept: None })
+        args.push(Arg { v, ty, reach, apart, writes, cells, at, inner, lost, code, of, kept: None })
     };
     args
 }
@@ -892,6 +896,7 @@ fn instance(cx: &mut Cx, r: &mut Run, i: InstId) -> Arg with Alloc, Panic {
         cells: BitSet::new(),
         at: None,
         inner: None,
+        lost: false,
         code: None,
         of,
         kept: None,
@@ -963,6 +968,7 @@ fn beside(cx: &mut Cx, r: &mut Run, l: LocalId, b: usize, args: &Buf<Arg>, e: En
         cells: cells(cx, r, b, &of),
         at: None,
         inner: None,
+        lost: false,
         code: Some(b),
         of,
         kept: None,
@@ -1227,11 +1233,11 @@ fn met(cx: &mut Cx, r: &Run, a: &Arg, b: &Arg) -> Bool with Alloc, Panic {
 }
 
 // Adds what `a` reaches outside the place it lends, where that is a borrow of storage that holds none: code
-// given it gets no further.
+// given it gets no further. Nothing where a loan that it may hold ended, whose place that one no longer names.
 fn past_place(cx: &mut Cx, r: &Run, a: &Arg, out: &mut BitSet<Dep>) with Alloc, Panic {
     let Borrow(_, t) = cx.ty(a.ty) else { return };
     let Some(s) = &a.at else { return };
-    if cx.borrows(t) { return };
+    if cx.borrows(t) || a.lost { return };
     out.union_with(&r.u.past_place(s, &a.apart));
     out.union_with(&r.u.past_place(s, &a.writes));
 }
