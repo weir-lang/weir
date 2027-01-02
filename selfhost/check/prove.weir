@@ -1299,6 +1299,7 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
             match w {
                 Wrote::Under(_, _) => repeats(cx, w),
                 Wrote::Behind(_) | Wrote::Made | Wrote::Hidden => behind = true,
+                Wrote::Locked => aim::relocks(cx),
                 Wrote::Backed => (),
             }
         }
@@ -1309,7 +1310,7 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
 // A lock's callback, a literal, is judged next, which runs as it is made: its parameter leads to the mutex
 // that `m` borrows. Answers what the callback of a lock around it wrote so far.
 pub fn enters_lock(cx: &mut Cx, m: &Expr) -> Option<Buf<(Spot, Option<Name>)>> with Alloc, Panic {
-    let to = aim::within(cx, m);
+    let to = aim::locked(cx, m);
     cx.here.terms.payload = Some(to);
     replace(&mut cx.here.terms.struck, None)
 }
@@ -1335,7 +1336,11 @@ pub fn locks(
     if let Some(around) = around {
         cx.here.terms.payload = None;
         let all = replace(&mut cx.here.terms.struck, around);
-        for &(s, f) in &(all ?? Buf::new()) { aim::repeats(cx, s, f) }
+        for &(s, f) in &(all ?? Buf::new()) { aim::repeats(cx, s, f) };
+        if mutable {
+            cx.here.terms.wrote.push(Wrote::Locked);
+            cx.here.relocked = true
+        }
     } else if mutable {
         aim::opened(cx, m)
     };
@@ -1393,7 +1398,7 @@ pub fn reruns(cx: &mut Cx, l: LocalId) with Alloc, Panic {
     let ws = code(cx, l) ?? return;
     for i in 0..ws.count() {
         let w = rows(&cx.here.terms.closed, ws)[i];
-        repeats(cx, w)
+        if w is Wrote::Locked { aim::relocks(cx) } else { repeats(cx, w) }
     }
 }
 

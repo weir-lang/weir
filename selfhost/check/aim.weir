@@ -372,7 +372,7 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
                 Some(Op::Array(_) | Op::View(_)) => if !c.args.is_empty() {
                     for a in &within(cx, &c.args[0]) { add(out, Aim { element: true, ..*a }) }
                 },
-                // A mutex holds what it is made of.
+                // A mutex holds what it is made of, or what code under its lock put there since (`locked`).
                 Some(Op::Mutex) => for x in &c.args { gather(cx, x, out) },
                 // These answer numbers.
                 Some(Op::Arith(_) | Op::Bits(_) | Op::Convert(_) | Op::Float(_) | Op::Reduce(_) | Op::Word(_) | Op::Lanes(_),) => (),
@@ -593,12 +593,34 @@ pub fn repeats(cx: &mut Cx, s: Spot, f: Option<Name>) with Alloc, Panic {
     cx.here.terms.wrote.push(w)
 }
 
-// Code that is not seen wrote whatever the locals that `e` leads to reach.
-pub fn opened(cx: &mut Cx, e: &Expr) with Alloc, Panic {
-    for a in &within(cx, e) {
+// What the payload of the mutex that `m` borrows may point to: an earlier lock may have put there an `&mut`
+// of anything.
+pub fn locked(cx: &mut Cx, m: &Expr) -> Buf<Aim> with Alloc, Panic {
+    let all = within(cx, m);
+    if cx.here.relocked {
+        let any = anywhere(cx);
+        add(&mut all, any)
+    };
+    all
+}
+
+// A closure that locks a mutex ran, which an earlier lock may have given an `&mut` of anything.
+pub fn relocks(cx: &mut Cx) with Alloc, Panic {
+    cx.here.terms.wrote.push(Wrote::Locked);
+    if !cx.here.relocked { return };
+    let any = anywhere(cx);
+    repeats(cx, any.to, None)
+}
+
+// Code that is not seen locked the mutex that `m` borrows, or that is in it, and wrote whatever its payload
+// reaches.
+pub fn opened(cx: &mut Cx, m: &Expr) with Alloc, Panic {
+    for a in &locked(cx, m) {
         repeats(cx, a.to, None);
         if is_local(a.to.root) { wields(cx, a.to.root, None) }
-    }
+    };
+    cx.here.terms.wrote.push(Wrote::Locked);
+    cx.here.relocked = true
 }
 
 // Code that is not seen was handed the value `e` and wrote by the `&mut`s that this holds. `further`: what it
