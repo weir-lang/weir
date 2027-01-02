@@ -12,7 +12,7 @@ use weir::doc::Target as DocTarget;
 use weir::doc::lookup::Query as DocQuery;
 use weir::exit::Exit;
 use weir::interp::{ExploreBudget, Host, Limits, Progress, Rare, Snapshot, Steer, StopOn, Watch};
-use weir::native::{ClaimMode, DebugInfo, Feature, OptLevel, Remarks, Sanitizer};
+use weir::native::{ClaimMode, DebugInfo, Feature, LibraryKind, OptLevel, Remarks, Sanitizer};
 use weir::package::{self, FetchMode, FsLoader, Packages};
 use weir::por::Reduction;
 use weir::query::Query;
@@ -363,7 +363,8 @@ const COMMANDS: &[Help] = &[
         usage: "usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
                   [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
                   [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
-                  [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
+                  [--instances] [--cost-report[=json]] [--manifest <path>]
+                  [--lib shared|static [--header <path>]] [-o <out>]
                   [--format human|short] <file.w|file.weir>",
         options: &[
             (
@@ -410,7 +411,18 @@ const COMMANDS: &[Help] = &[
                 "--manifest <path>",
                 "also write the build's manifest: its root authority, trusted code and options",
             ),
-            ("-o <out>", "the output file (default a.out)"),
+            (
+                "--lib shared|static",
+                "a library of the program's `export \"C\" fn`s for a C host, not an executable",
+            ),
+            (
+                "--header <path>",
+                "with --lib: also write the library's C header",
+            ),
+            (
+                "-o <out>",
+                "the output file (default a.out; lib<name>.so or lib<name>.a of a library)",
+            ),
             LAYOUT,
         ],
     },
@@ -915,6 +927,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             cost: None,
             out: None,
             manifest: None,
+            header: None,
         }),
         // `fmt`, `query` and an unknown command are read below.
         _ => None,
@@ -1101,11 +1114,12 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     cost,
                     out,
                     manifest,
+                    header,
                 }),
                 flag @ ("--tsan" | "--confine" | "--assume-claims" | "--check-claims" | "-g"
                 | "--remarks" | "--remarks=all" | "--target-cpu" | "--target-feature"
                 | "--link-lib" | "--emit-llvm" | "--instances" | "--cost-report"
-                | "--cost-report=json" | "--manifest" | "-o"),
+                | "--cost-report=json" | "--manifest" | "--lib" | "--header" | "-o"),
             ) => match flag {
                 "--tsan" => args.sanitizer = Some(Sanitizer::Thread),
                 "--confine" => args.confine = true,
@@ -1150,6 +1164,20 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     if cost.replace(form).is_some_and(|f| f != form) {
                         excluded =
                             Some("`--cost-report` and `--cost-report=json` exclude each other");
+                    }
+                }
+                "--lib" => {
+                    let v = value(a)?;
+                    let kind = LibraryKind::from_name(v)
+                        .ok_or_else(|| format!("`--lib` takes `shared` or `static`, not `{v}`"))?;
+                    if args.library.replace(kind).is_some_and(|k| k != kind) {
+                        excluded = Some("`--lib shared` and `--lib static` exclude each other");
+                    }
+                }
+                "--header" => {
+                    let v = value(a)?;
+                    if header.replace(v.clone()).is_some() {
+                        return Err("`--header` given twice".into());
                     }
                 }
                 "--manifest" => {
@@ -1312,12 +1340,37 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         {
             return Err(weir::native::confine::UNSUPPORTED.into());
         }
+        (_, Some(Command::Build { args, header, .. }))
+            if args.library.is_none() && header.is_some() =>
+        {
+            return Err("`--header` is of the library `--lib` makes".into());
+        }
+        (_, Some(Command::Build { args, .. })) if args.library.is_some() && args.confine => {
+            return Err("`--lib` and `--confine` exclude each other: a process is confined whole, and the library's is its host's".into());
+        }
+        (_, Some(Command::Build { args, .. }))
+            if args.library.is_some() && !weir::native::library::SUPPORTED =>
+        {
+            return Err(weir::native::library::UNSUPPORTED.into());
+        }
+        (
+            _,
+            Some(Command::Build {
+                emit_llvm: true,
+                header: Some(_),
+                ..
+            }),
+        ) => {
+            return Err("`--header` is of a library, which `--emit-llvm` does not make".into());
+        }
         (_, Some(cmd)) => cmd,
         (other, None) => return Err(unknown_command(other)),
     };
     // A test file needs no `main` (systems.md §13.1), nor do the interfaces of a file's `pub`
-    // items (decision 4213).
-    let lib = lib || matches!(cmd, Command::Test { .. } | Command::Interface(_));
+    // items (decision 4213), nor a library.
+    let lib = lib
+        || matches!(cmd, Command::Test { .. } | Command::Interface(_))
+        || matches!(&cmd, Command::Build { args, .. } if args.library.is_some());
     Ok(Invocation::File(cmd, lib, path, dirs, layout))
 }
 

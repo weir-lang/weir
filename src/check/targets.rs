@@ -993,15 +993,22 @@ impl<'p> Checker<'p> {
 
     /// What a value may write when the code it is handed to runs: a closure's written and `&mut`
     /// captures, what an `&mut` or an instance given one reaches, through `&mut`s only; with
-    /// `Writes::Places`, not the allocator state of an owner the closure allocates through.
+    /// `Writes::Places`, not the allocator state of an owner the closure allocates through. An
+    /// `&mut` it writes through that names no lender leads where no node says (`Led`): told where
+    /// one of its captures, or the value, holds an `&mut` and leads to no storage, or this code has
+    /// made such a borrow (`Ctx::unfollowed`), which the value may hold beside others.
     pub(super) fn value_writes(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         (c, ty, origins): (&Option<Rc<ClosureSig>>, &Ty, &BTreeSet<usize>),
         (grain, which): (Grain, Writes),
-    ) -> BTreeSet<usize> {
+    ) -> Led {
         let mutable = |x: &usize| self.holds_mut(ctx, flow, *x);
+        let holds = match c {
+            Some(c) => c.captured.iter().any(|(_, t)| self.has_mut_borrow(t)),
+            None => self.has_mut_borrow(ty),
+        };
         // A write through a value lands on its frontier, judged by the value's type (but for an
         // instance given an `&mut`, which no type describes); past it, `mut_reach`.
         let instance = Ty::Borrow(Mutability::Mut, Box::new(Ty::Unit), None);
@@ -1061,7 +1068,9 @@ impl<'p> Checker<'p> {
             None if matches!(ty, Ty::Param(_)) && self.is_copy(ty) => BTreeSet::new(),
             None => reach(origins).into_iter().filter(mutable).collect(),
         };
-        self.mut_reach(ctx, flow, seen)
+        let to = self.mut_reach(ctx, flow, seen);
+        let rest = holds && (to.is_empty() || !ctx.unfollowed.is_empty());
+        Led::new(to, rest)
     }
 
     /// What local `id` may write when the code holding it runs. A Δ_inst instance in handler
@@ -1073,17 +1082,17 @@ impl<'p> Checker<'p> {
         flow: &Flow,
         id: usize,
         grain: (Grain, Writes),
-    ) -> BTreeSet<usize> {
+    ) -> Led {
         let l = &ctx.locals[id];
         match &l.closure {
             // A cross-thread child's own writes are R-Spawn's at its spawn.
-            _ if l.elsewhere => BTreeSet::new(),
-            _ if ctx.delta_nodes.contains(&id) => BTreeSet::new(),
+            _ if l.elsewhere => Led::default(),
+            _ if ctx.delta_nodes.contains(&id) => Led::default(),
             // A callback's captures are unknown unless it is portable (which writes no capture).
             None if matches!(l.ty(), Ty::Fn(..)) && !l.portable_cb => {
-                flow.reach(&BTreeSet::from([id]))
+                Led::new(flow.reach(&BTreeSet::from([id])), true)
             }
-            None if matches!(l.ty(), Ty::Fn(..)) => BTreeSet::new(),
+            None if matches!(l.ty(), Ty::Fn(..)) => Led::default(),
             c => self.value_writes(ctx, flow, (c, l.ty(), flow.origins(id)), grain),
         }
     }
@@ -1092,13 +1101,13 @@ impl<'p> Checker<'p> {
     /// it took (R-Spawn clause 19), by element range. A `held` task's copies of its `&mut`
     /// captures, and a callee's task's of what it was lent, are storage it holds
     /// (`Checker::hold_task`).
-    pub(super) fn child_writes(&self, ctx: &Ctx, flow: &Flow, id: usize) -> BTreeSet<usize> {
+    pub(super) fn child_writes(&self, ctx: &Ctx, flow: &Flow, id: usize) -> Led {
         let l = &ctx.locals[id];
         // One that writes a capture itself was rejected where it was spawned; a callback's
         // captures are portable, so it writes none.
         match &l.closure {
-            Some(c) if !c.writes.is_empty() => BTreeSet::new(),
-            None if matches!(l.ty(), Ty::Fn(..)) => BTreeSet::new(),
+            Some(c) if !c.writes.is_empty() => Led::default(),
+            None if matches!(l.ty(), Ty::Fn(..)) => Led::default(),
             c => {
                 let (o, ws) = (flow.origins(id), (Grain::Atoms, Writes::All));
                 // It holds the `&mut`s it took, those it only reads through too (clause 19).

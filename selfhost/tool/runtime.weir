@@ -5,7 +5,8 @@
 //
 // Whichever makes the object, this toolchain's linker links it with the runtime written in Weir
 // (selfhost/rt), which it carries compiled, or compiles once and keeps in the user's cache. The runtime
-// in C is there for the thread sanitizer alone, whose checks that has.
+// in C is there for the thread sanitizer, whose checks that has, and for a library, which that knows how
+// to be: both are linked by clang.
 //
 // A program that calls none of C's functions but those the runtime has itself is linked with nothing
 // else. One that calls others, or names a library, is linked with C's library, which then starts it
@@ -26,15 +27,17 @@ use tool::request::{BuildOptions, Remarks};
 use tool::exec::{Exec, temp_path};
 use tool::files::{Entry, Failure, Files, Kind, Unread, is_dir, is_file, join, remove_all, unread};
 use tool::home::{root};
+use tool::library::{exports};
 use tool::libs::{Library, named, of_c};
 use tool::toolchain::{Compiled, Toolchain};
 
 // The libraries the runtime in Weir is made of, each a file of `selfhost/rt`.
-pub const PARTS: [Str; 15] = [
+pub const PARTS: [Str; 16] = [
     "alone",
     "beside",
     "arena",
     "files",
+    "handles",
     "heap",
     "lock",
     "malloc",
@@ -101,7 +104,8 @@ impl Runtime {
             }
         };
         let other = if host == Some(t) { None } else { Some(t) };
-        if of.tsan {
+        // A library is of the runtime in C too.
+        if of.tsan || of.library.is_some() {
             if other.is_some() {
                 return Err(
                     Unlinked(
@@ -112,9 +116,10 @@ impl Runtime {
                 )
             };
             let clang = self.clang(None).map_err(|Unusable { why, .. }| Unlinked(why))?;
+            let exports = exports(core);
             return match compile(core, texts, options) {
                 Compiled::Ir(program, facts) => {
-                    match clang.linked(&program.ir(&program.whole(), options), to, of) {
+                    match clang.linked(&program.ir(&program.whole(), options), to, of, &exports) {
                         Ok(said) => Ok((facts, said)),
                         Err(why) => Err(Unlinked(why)),
                     }

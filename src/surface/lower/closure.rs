@@ -504,6 +504,7 @@ impl Closure {
             ty_span: span,
         });
         StructDecl {
+            exported: false,
             name: name.to_string(),
             shown: None,
             destr: Destr::Forget,

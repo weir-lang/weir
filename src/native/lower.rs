@@ -16,9 +16,10 @@ use crate::native::manifest::Reached;
 use crate::native::mir::{
     self, AtomicRmwOp, BasicBlock, BitOp, BlockId, BranchHint, CPass, Callee, CasStrength, Claimed,
     ConvertKind, FnRoles, FnShape, ForeignDecl, Inline, InstanceCount, IrFn, LayoutId, LayoutKey,
-    LayoutKind, Layouts, LocalId, MainOut, MirFn, MirParam, MirProgram, MirTy, NumTy, Operand,
-    OverflowOp, ParVerdict, Place, PlaceElem, RetShape, RtFn, Rvalue, SaturatingOp, Shape, SimdRv,
-    StaticItem, StaticLinkage, Stmt as MirStmt, TagRead, Terminator, VariantField, VariantLayout,
+    LayoutKind, Layouts, LocalId, Main, MainOut, MirFn, MirParam, MirProgram, MirTy, NumTy,
+    Operand, OverflowOp, ParVerdict, Place, PlaceElem, RetShape, RtFn, Rvalue, SaturatingOp, Shape,
+    SimdRv, StaticItem, StaticLinkage, Stmt as MirStmt, TagRead, Terminator, VariantField,
+    VariantLayout,
 };
 use crate::prelude::{CpuSet, Feature, Level};
 use crate::syntax::RootEffect;
@@ -55,6 +56,7 @@ mod closures;
 mod drops;
 mod dynbox;
 mod exits;
+mod handles;
 mod hframe;
 mod layout;
 mod moved;
@@ -607,16 +609,24 @@ enum UnitKey {
     },
 }
 
+/// Where a program is entered. Its exports are entered beside either.
+#[derive(Clone, Copy, Debug)]
+pub enum Root<'a> {
+    /// The binary runs this function as `main`: `main`, or a `#[test]` (`weir test --native`).
+    Fn(&'a str),
+    /// A library: C calls its exports and nothing else, a `main` in it is not compiled.
+    Exports,
+}
+
 /// Lowers the accepted program `idx` (`Analysis::accepted`), whose source map is `sources`, from
-/// its root function `entry`: `main`, or a `#[test]` (`weir test --native`), which the binary
-/// runs as it runs `main`.
+/// `root`.
 ///
 /// With `cost` it notes what each unit costs, which it returns beside the program for the cost
 /// report (`cost::report`).
 pub fn lower<'a>(
     idx: &'a Index<'_>,
     sources: &'a SourceMap,
-    entry: &str,
+    root: Root<'_>,
     cost: bool,
 ) -> Res<(MirProgram, Option<cost::Lowered>)> {
     let groups = Groups::of(idx);
@@ -677,94 +687,9 @@ pub fn lower<'a>(
         origins: Vec::new(),
         cost: cost.then(CostNotes::default),
     };
-    let main_decl = idx
-        .fn_decl(entry)
-        .ok_or_else(|| format!("the program has no `{entry}`"))?;
-    if !main_decl.tparams.is_empty() {
-        return Err(outside(format_args!("generic `{entry}`"), main_decl.span));
-    }
-    let mut main_caps = Vec::new();
-    let mut main_throw_idx = None;
-    let mut main_exit_idx = None;
-    // Root `Reactor`/`Threads` tokens lower like any root capability; performing one of their
-    // ops is what leaves the slice. A foreign effect is its `link` handler, which the root
-    // installs around `main` (`root_entry`).
-    let mut foreign = false;
-    for (i, cp) in main_decl.caps.iter().enumerate() {
-        let Some(eff) = RootEffect::from_name(&cp.effect) else {
-            main_caps.push(cx.root_linked(cp)?);
-            foreign = true;
-            continue;
-        };
-        if eff == RootEffect::Throw {
-            main_throw_idx = Some(i);
-        }
-        if eff == RootEffect::Exit {
-            main_exit_idx = Some(i);
-        }
-        main_caps.push(CapId::Root(eff));
-    }
-    let main_ret = cx.mir_ty(&main_decl.ret, main_decl.ret_span)?;
-    let main_out = match &main_decl.ret {
-        Ty::Named(n, _, args) if idx.enum_decl(n).is_some() => {
-            let en = idx.enum_decl(n).expect("an enum");
-            let id = cx.ensure_enum_layout(en, args)?;
-            let row = &cx.layouts[id];
-            let vars = (en.variants.iter())
-                .zip(row.variants())
-                .map(|(v, l)| {
-                    let label = if v.fields.is_empty() {
-                        v.name.clone()
-                    } else {
-                        format!("{}(..)", v.name)
-                    };
-                    (row.tag_case(l), label)
-                })
-                .collect();
-            MainOut::Enum(vars)
-        }
-        Ty::Never => MainOut::Unit,
-        // Each element as `main` returning one shows it (R-Array): the interpreter's `show`,
-        // an array of arrays level by level.
-        Ty::Array(..) => {
-            let (mut dims, mut t) = (Vec::new(), &main_decl.ret);
-            while let Ty::Array(n, e) = t {
-                dims.push((n.value().expect("a checked array length"), idx.layout(e).0));
-                t = e;
-            }
-            let elem = match shown_as(idx, t) {
-                // An element is a struct, not the run's exit code.
-                Some(MainOut::Exit) => MainOut::Tag("ExitCode { .. }".into()),
-                Some(out) => out,
-                None => {
-                    return Err(outside(
-                        format_args!(
-                            "`main` returning `{}`: an array's value prints only for elements of a scalar, `Str` or opaque type, not `{t}`",
-                            main_decl.ret
-                        ),
-                        main_decl.ret_span,
-                    ));
-                }
-            };
-            MainOut::Array {
-                dims,
-                elem: Box::new(elem),
-            }
-        }
-        other => shown_as(idx, other)
-            .ok_or_else(|| outside(format_args!("`{other}` type"), main_decl.ret_span))?,
-    };
-
-    // `main`'s ambient region is `heap`.
-    let spec = CallSpec {
-        reg_args: vec![(AMBIENT.to_string(), HEAP_REG.to_string())],
-        ..CallSpec::default()
-    };
-    let main_sym = cx.instantiate_fn(main_decl, &[], &main_caps, spec)?;
-    let entry = if foreign {
-        cx.root_entry(main_decl, &main_sym, &main_caps, main_ret, None)?
-    } else {
-        main_sym.clone()
+    let main = match root {
+        Root::Fn(name) => Some(cx.main(name)?),
+        Root::Exports => None,
     };
     for f in &idx.program().fns {
         if let Some(sym) = &f.export {
@@ -811,11 +736,14 @@ pub fn lower<'a>(
         }
     }
     let srcs = std::mem::take(&mut cx.frame_srcs);
-    let layout = frame::lay_out_frames(&mut fns, &srcs, &mut cx.layouts, &main_sym);
-    if let Some(path) = layout? {
-        return Err(cx.entry_suspends(main_decl, &path));
+    let run = main.as_ref().map(|(run, _)| run.sym.as_str());
+    let layout = frame::lay_out_frames(&mut fns, &srcs, &mut cx.layouts, run);
+    if let (Some(path), Some((run, _))) = (layout?, &main) {
+        return Err(cx.entry_suspends(run.decl, &path));
     }
-    crate::native::passes::unwind::narrow(&mut fns, &entry);
+    let main = main.map(|(_, main)| main);
+    let entry = main.as_ref().map(|m| m.entry.as_str());
+    crate::native::passes::unwind::narrow(&mut fns, entry);
     crate::native::passes::tails::share(&mut fns);
     cx.fns = fns;
     let instances = instance_counts(cx.instances.keys());
@@ -825,12 +753,7 @@ pub fn lower<'a>(
     let prog = MirProgram {
         layouts: cx.layouts,
         fns: cx.fns,
-        entry,
-        main_ret,
-        main_out,
-        main_cap_count: main_caps.len(),
-        main_throw_idx,
-        main_exit_idx,
+        main,
         pars: cx.pars,
         foreign: cx.foreign,
         statics: cx.statics,
@@ -840,6 +763,122 @@ pub fn lower<'a>(
         origins: cx.origins,
     };
     Ok((prog, cost))
+}
+
+/// The function the binary runs, and its instance.
+struct Run<'p> {
+    decl: &'p FnDecl,
+    sym: String,
+}
+
+impl<'p> LowerCtx<'_, 'p> {
+    /// Instantiates the program's root function `name` with the root's capabilities, and what C
+    /// `main` calls and prints of it.
+    fn main(&mut self, name: &str) -> Res<(Run<'p>, Main)> {
+        let idx = self.idx;
+        let main_decl = idx
+            .fn_decl(name)
+            .ok_or_else(|| format!("the program has no `{name}`"))?;
+        if !main_decl.tparams.is_empty() {
+            return Err(outside(format_args!("generic `{name}`"), main_decl.span));
+        }
+        let mut caps = Vec::new();
+        let mut throw_idx = None;
+        let mut exit_idx = None;
+        // Root `Reactor`/`Threads` tokens lower like any root capability; performing one of their
+        // ops is what leaves the slice. A foreign effect is its `link` handler, which the root
+        // installs around `main` (`root_entry`).
+        let mut foreign = false;
+        for (i, cp) in main_decl.caps.iter().enumerate() {
+            let Some(eff) = RootEffect::from_name(&cp.effect) else {
+                caps.push(self.root_linked(cp)?);
+                foreign = true;
+                continue;
+            };
+            if eff == RootEffect::Throw {
+                throw_idx = Some(i);
+            }
+            if eff == RootEffect::Exit {
+                exit_idx = Some(i);
+            }
+            caps.push(CapId::Root(eff));
+        }
+        let ret = self.mir_ty(&main_decl.ret, main_decl.ret_span)?;
+        let out = match &main_decl.ret {
+            Ty::Named(n, _, args) if idx.enum_decl(n).is_some() => {
+                let en = idx.enum_decl(n).expect("an enum");
+                let id = self.ensure_enum_layout(en, args)?;
+                let row = &self.layouts[id];
+                let vars = (en.variants.iter())
+                    .zip(row.variants())
+                    .map(|(v, l)| {
+                        let label = if v.fields.is_empty() {
+                            v.name.clone()
+                        } else {
+                            format!("{}(..)", v.name)
+                        };
+                        (row.tag_case(l), label)
+                    })
+                    .collect();
+                MainOut::Enum(vars)
+            }
+            Ty::Never => MainOut::Unit,
+            // Each element as `main` returning one shows it (R-Array): the interpreter's `show`,
+            // an array of arrays level by level.
+            Ty::Array(..) => {
+                let (mut dims, mut t) = (Vec::new(), &main_decl.ret);
+                while let Ty::Array(n, e) = t {
+                    dims.push((n.value().expect("a checked array length"), idx.layout(e).0));
+                    t = e;
+                }
+                let elem = match shown_as(idx, t) {
+                    // An element is a struct, not the run's exit code.
+                    Some(MainOut::Exit) => MainOut::Tag("ExitCode { .. }".into()),
+                    Some(out) => out,
+                    None => {
+                        return Err(outside(
+                            format_args!(
+                                "`main` returning `{}`: an array's value prints only for elements of a scalar, `Str` or opaque type, not `{t}`",
+                                main_decl.ret
+                            ),
+                            main_decl.ret_span,
+                        ));
+                    }
+                };
+                MainOut::Array {
+                    dims,
+                    elem: Box::new(elem),
+                }
+            }
+            other => shown_as(idx, other)
+                .ok_or_else(|| outside(format_args!("`{other}` type"), main_decl.ret_span))?,
+        };
+
+        // `main`'s ambient region is `heap`.
+        let spec = CallSpec {
+            reg_args: vec![(AMBIENT.to_string(), HEAP_REG.to_string())],
+            ..CallSpec::default()
+        };
+        let sym = self.instantiate_fn(main_decl, &[], &caps, spec)?;
+        let entry = if foreign {
+            self.root_entry(main_decl, &sym, &caps, ret, None)?
+        } else {
+            sym.clone()
+        };
+        let main = Main {
+            entry,
+            ret,
+            out,
+            cap_count: caps.len(),
+            throw_idx,
+            exit_idx,
+        };
+        let run = Run {
+            decl: main_decl,
+            sym,
+        };
+        Ok((run, main))
+    }
 }
 
 impl LowerCtx<'_, '_> {
@@ -2571,7 +2610,10 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             ..CallSpec::default()
         };
         let inner = self.instantiate_fn(f, &[], &caps, spec)?;
-        let ret = self.mir_ty(&f.ret, f.ret_span)?;
+        let ret = match self.idx.handed(&f.ret) {
+            Some(_) => handles::HANDLE,
+            None => self.mir_ty(&f.ret, f.ret_span)?,
+        };
         self.mark_fn(sym, FnRoles::EXPORT);
         self.root_entry(f, &inner, &caps, ret, Some(sym))?;
         Ok(())
@@ -2623,8 +2665,8 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
     /// linked symbol after inlining (research/ffi.md §6 E1).
     ///
     /// With `c`, the entry is what C calls an export by instead: `c` is its symbol, its
-    /// parameters are the export's own, and nothing unwinds out of it, the root's `Panic` and
-    /// `Fatal` ending the process.
+    /// parameters are the export's own as C has them (`handles`), `ret` is what C gets, and
+    /// nothing unwinds out of it, the root's `Panic` and `Fatal` ending the process.
     pub(super) fn root_entry(
         &mut self,
         main: &FnDecl,
@@ -2643,7 +2685,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         };
         let params = match c {
             Some(_) => (main.params.iter())
-                .map(|p| self.mir_ty(&p.ty, p.ty_span))
+                .map(|p| self.c_param(&p.ty, p.ty_span))
                 .collect::<Res<Vec<_>>>()?,
             None => Vec::new(),
         };
@@ -2679,8 +2721,13 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             args.push(Operand::local(frame_ptr, MirTy::Ptr));
             installed.push((hdecl, inst, frame_ptr));
         }
-        args.extend(params);
-        let (dst, unw) = fb.call_fallible(ret, Callee::Fn(main_sym.to_string()), args);
+        let (given, lent) = match c {
+            Some(c) => fb.taken_from_c(main, c, params)?,
+            None => (Vec::new(), Vec::new()),
+        };
+        args.extend(given);
+        let answer = fb.cx.mir_ty(&main.ret, main.ret_span)?;
+        let (dst, unw) = fb.call_fallible(answer, Callee::Fn(main_sym.to_string()), args);
         // Innermost first, as nested `with`s end; `main`'s unwind runs them too.
         for (hdecl, inst, frame_ptr) in installed.into_iter().rev() {
             let Some(fin) = &hdecl.finally else { continue };
@@ -2698,7 +2745,12 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             fb.cur = Some(done);
         }
         fb.check_unw(unw)?;
-        fb.emit_return_ok(Operand::local(dst, ret));
+        fb.give_back(lent);
+        let answer = match c.and_then(|_| fb.cx.idx.handed(&main.ret)) {
+            Some(_) => fb.given_to_c(dst, &main.ret, main.ret_span)?,
+            None => Operand::local(dst, ret),
+        };
+        fb.emit_return_ok(answer);
         let f = fb.finish();
         self.push_fn(f);
         Ok(sym)

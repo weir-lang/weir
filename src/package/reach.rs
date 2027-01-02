@@ -114,6 +114,7 @@ fn says<'a>(i: ItemRef<'a>, mark: Mark, hidden: &[String], to: &mut dyn FnMut(Sa
             span: _,
         }) => {}
         ItemRef::Struct(StructDecl {
+            exported: _,
             name: _,
             shown: _,
             destr: _,
@@ -148,6 +149,7 @@ fn says<'a>(i: ItemRef<'a>, mark: Mark, hidden: &[String], to: &mut dyn FnMut(Sa
             }
         }
         ItemRef::Enum(EnumDecl {
+            exported: _,
             name: _,
             shown: _,
             destr: _,

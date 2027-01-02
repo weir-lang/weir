@@ -184,7 +184,8 @@ impl<'s> Parser<'s> {
         let public = self.eat_kw("pub");
         // `const fn` (R-Comptime clause 8): the `const` stays in the item's node.
         self.fn_marks();
-        if attrs.contains(&ItemAttr::OnAbort) && !self.is_kw("struct") {
+        let at = if self.is_kw("export") { 2 } else { 0 };
+        if attrs.contains(&ItemAttr::OnAbort) && self.word_at(at) != "struct" {
             return self.err_here("`#[on_abort = …]` applies only to struct declarations");
         }
         let storage = self.is_kw("static") || self.is_kw("extern") && self.word_at(1) == "static";
@@ -254,14 +255,18 @@ impl<'s> Parser<'s> {
                     return self.expected("the ABI string `\"C\"` after `export`");
                 }
                 self.bump();
-                if !self.is_kw("fn") {
-                    return self.expected("`fn` after `export \"C\"`");
+                match self.word() {
+                    "struct" => (SyntaxKind::Struct, Self::struct_decl),
+                    "enum" => (SyntaxKind::Enum, Self::enum_decl),
+                    "fn" => (SyntaxKind::Fn, |p| {
+                        p.fn_head(false, false)?;
+                        p.extern_link(false)?;
+                        p.body()
+                    }),
+                    _ => {
+                        return self.expected("`fn`, `struct` or `enum` after `export \"C\"`");
+                    }
                 }
-                (SyntaxKind::Fn, |p| {
-                    p.fn_head(false, false)?;
-                    p.extern_link(false)?;
-                    p.body()
-                })
             }
             "static" | "extern" if storage => {
                 if self.is_kw("extern") {

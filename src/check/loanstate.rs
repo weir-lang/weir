@@ -111,6 +111,19 @@ impl Route {
         written.contains(&self.of) || !written.is_disjoint(&self.by)
     }
 
+    /// Whether these lead to two fields of one storage: they part at a field, and go through
+    /// fields alone from there, past no borrow and into no box.
+    pub(super) fn fields_part(&self, o: &Route) -> bool {
+        let same = (self.at.iter().zip(&o.at)).take_while(|(a, b)| a == b).count();
+        let (a, b) = (&self.at[same..], &o.at[same..]);
+        let field = |s: &Step| matches!(s, Step::Field(_));
+        self.of == o.of
+            && !self.at[..same].contains(&Step::Any)
+            && !a.is_empty()
+            && !b.is_empty()
+            && a.iter().chain(b).all(field)
+    }
+
     /// Whether two places these lead to share nothing.
     pub(super) fn parts(&self, o: &Route) -> bool {
         self.of == o.of && !paths_meet(&self.at, &o.at)

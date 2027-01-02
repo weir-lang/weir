@@ -1558,7 +1558,8 @@ impl<'p> Checker<'p> {
                 // One made here writes as a local holding it would; a mutex it lends is told of
                 // by its footprint (`lock_ends_loans`).
                 let ws = (Grain::Atoms, Writes::All);
-                let to = self.value_writes(ctx, flow, (&None, &info.ty, &info.origins), ws);
+                let to =
+                    (self.value_writes(ctx, flow, (&None, &info.ty, &info.origins), ws)).named();
                 let msg = || {
                     let i = crate::syntax::call_arg(span, i + 1);
                     format!(
@@ -1778,7 +1779,7 @@ impl<'p> Checker<'p> {
             let mut puts = (c.as_ref()).map_or_else(BTreeSet::new, |c| c.captured_puts.clone());
             puts.extend(glue.puts);
             let ws = (Grain::Atoms, Writes::Places);
-            let writes = self.value_writes(ctx, flow, (c, t, o), ws);
+            let writes = self.value_writes(ctx, flow, (c, t, o), ws).named();
             let mut beside_state = BTreeSet::new();
             if let Some(c) = c
                 .as_deref()
@@ -1839,7 +1840,7 @@ impl<'p> Checker<'p> {
                     let c = &a.closures[i];
                     let direct = c.as_deref().map(ClosureSig::assigned).unwrap_or_default();
                     let ws = (Grain::Atoms, Writes::Lent);
-                    let lent = self.value_writes(ctx, flow, (c, t, &a.origins[i]), ws);
+                    let lent = (self.value_writes(ctx, flow, (c, t, &a.origins[i]), ws)).named();
                     let own = (&direct, &a.origins[i]);
                     self.run_ends_loans(ctx, flow, own, (&lent, &keep), cause, span);
                 }
@@ -1920,7 +1921,7 @@ impl<'p> Checker<'p> {
             };
             given.push(Foot {
                 reach,
-                writes: self.held_writes(ctx, flow, h, (Grain::Atoms, Writes::Places)),
+                writes: (self.held_writes(ctx, flow, h, (Grain::Atoms, Writes::Places))).named(),
                 regions: BTreeSet::new(),
                 puts: puts.captured,
                 beside_state: BTreeSet::new(),
@@ -2152,8 +2153,9 @@ impl<'p> Checker<'p> {
         self.owners_handed(ctx, flow, handed, to, span);
     }
 
-    /// Whether operands `i` and `j` of a call are `&mut w.a` and `&mut w.b`, two parts of one
-    /// value (R-Loan clause 33), neither holding a handle, which several parts may share.
+    /// Whether operands `i` and `j` of a call are `&mut w.a` and `&mut w.b`, two fields of one
+    /// storage reached by one name (R-Loan clause 33), neither holding a handle, which several
+    /// may share. A place past a borrow that one of the two holds is no field of `w`.
     pub(super) fn parts_handed(
         &self,
         ctx: &Ctx,
@@ -2166,11 +2168,12 @@ impl<'p> Checker<'p> {
                 let t = self.pure_place(ctx, p)?.ty;
                 self.idx
                     .handle_storage(&t, self.scope.tparams.tps(), &mut handles);
-                self.route(ctx, flow, p).filter(|_| handles.is_empty())
+                let way = self.route(ctx, flow, p).filter(|_| handles.is_empty())?;
+                Some((ctx.place_root_local(p)?, way))
             }
             _ => None,
         };
-        part(i).zip(part(j)).is_some_and(|(a, b)| a.parts(&b))
+        (part(i).zip(part(j))).is_some_and(|((x, a), (y, b))| x == y && a.fields_part(&b))
     }
 
     /// Whether operands `i` and `j` of a use, which both reach region storage `r`, the first
@@ -4525,7 +4528,13 @@ impl<'p> Checker<'p> {
             let msg = format!(
                 "capability `{n}` serves region `{r}`, but `{unit}` declares `{n}: {e}[heap]`"
             );
-            self.err(Rule::Home, span, msg);
+            // The caller's own, which an `in heap` in its row makes the heap's.
+            let hint = if r == AMBIENT {
+                format!("; write `{n}: {e}[heap]` in the row of both, and of what calls them")
+            } else {
+                String::new()
+            };
+            self.err(Rule::Home, span, msg + &hint);
             return None;
         }
         Some((slot, r))
@@ -10242,7 +10251,7 @@ impl<'p> Checker<'p> {
         // A body not seen here may write what the payload's `&mut`s point to (R-OverflowFact
         // clause 9); a closure literal's forgets what it writes where it runs.
         if a.closures[1].is_none() && self.has_mut_borrow(&elem) {
-            self.forget_reached(ctx, flow, &ctx.past_lock(flow, &holders));
+            self.forget_reached(ctx, flow, &Led::only(ctx.past_lock(flow, &holders)));
             let cause =
                 format!("{what}'s callback, which may write through what the payload holds");
             let none = BTreeSet::new();

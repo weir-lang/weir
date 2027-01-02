@@ -1,0 +1,109 @@
+# A library that grows keeps its header: exports added before and between others, of the types they have
+# and of one that none had, add their own lines and neither change nor move one, and a type is a handle by
+# its own declaration alone. What C or C++ could not read is refused: two things of one name, which the
+# header would have to call one of them another way, and a field of no elements before another.
+-- file log.weir
+use std::buf::{Buf};
+
+/// What was said.
+pub struct Log {
+    lines: Buf<i32>,
+}
+
+/// A place to say it.
+pub export "C" struct Room {
+    of: Buf<i32>,
+}
+
+pub export "C" fn log_add(l: &mut Log, n: i32) with Alloc {
+    l.lines.push(n)
+}
+
+pub export "C" fn room_new() -> Room with Alloc {
+    Room { of: Buf::new() }
+}
+
+pub export "C" fn room_end(_r: Room) with Alloc {}
+-- run weir build --lib shared --header before.h log.weir
+-- edit log.weir
+ pub export "C" struct Room {
+     of: Buf<i32>,
+ }
+ 
++pub export "C" fn mark_put(l: &mut Log, m: &Mark) with Alloc {
++    l.lines.push(m.at.of)
++}
++
+ pub export "C" fn log_add(l: &mut Log, n: i32) with Alloc {
+-- edit log.weir
+ pub export "C" fn room_new() -> Room with Alloc {
+     Room { of: Buf::new() }
+ }
++
++/// Another, of as many.
++pub export "C" fn room_like(r: &Room) -> Room with Alloc {
++    Room { of: r.of.clone() }
++}
+-- edit log.weir
+ pub export "C" fn room_end(_r: Room) with Alloc {}
++
++pub struct Mark {
++    n: i32,
++    at: At,
++}
++
++pub struct At {
++    of: i32,
++}
+-- run weir build --lib shared --header after.h log.weir
+-- run bash -c 'diff before.h after.h | grep "^[<>]"; grep "log_add\|opaque\|What was\|A place" after.h'
+-- out
+> typedef struct log_At log_At;
+> typedef struct log_Mark log_Mark;
+> struct log_At {
+>     int32_t of;
+> };
+> WEIR_LOG_LAID(sizeof(log_At) == 4
+>     && offsetof(log_At, of) == 0);
+> 
+> struct log_Mark {
+>     int32_t n;
+>     log_At at;
+> };
+> WEIR_LOG_LAID(sizeof(log_Mark) == 8
+>     && offsetof(log_Mark, n) == 0
+>     && offsetof(log_Mark, at) == 4);
+> 
+> void mark_put(log_Log_opaque *l, const log_Mark *m);
+> 
+> 
+> /* Another, of as many.
+>  * It reads the value of `r`. */
+> log_Room room_like(log_Room r);
+typedef struct log_Log_opaque log_Log_opaque;
+/* A place to say it. */
+void mark_put(log_Log_opaque *l, const log_Mark *m);
+void log_add(log_Log_opaque *l, int32_t n);
+-- edit log.weir
+-    n: i32,
+-    at: At,
++    none: [u8; 0],
++    at: At,
+-- run weir build --lib shared --header after.h log.weir
+-- exit 2
+-- err
+log.weir: the header cannot say `log_Mark`: its `none` has no elements, which C++ takes at the end of a struct alone
+-- edit log.weir
+-pub export "C" fn mark_put(l: &mut Log, m: &Mark) with Alloc {
+-    l.lines.push(m.at.of)
+-}
++pub export "C" fn mark_put(l: &mut Log) with Alloc {
++    l.lines.push(0)
++}
+-- edit log.weir
+-pub export "C" fn room_end(_r: Room) with Alloc {}
++pub export "C" fn log_Room(_r: Room) with Alloc {}
+-- run weir build --lib shared --header after.h log.weir
+-- exit 2
+-- err
+log.weir: the header would call two things `log_Room`: give one of them another name, an export by `link "…"`

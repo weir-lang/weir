@@ -865,16 +865,6 @@ fn the_compiler_compiles_or_refuses_every_program() {
     let (files, whole) = sampled(surface_programs());
     let programs = par_map(&files, |f| Program::file(f));
     let programs: Vec<Program> = programs.into_iter().flatten().collect();
-    // What its checker alone refuses, which tests/selfhost_check.rs holds to this list.
-    let known = root().join("tests/selfhost_check/known");
-    let known = std::fs::read_to_string(known).expect("the verdicts given apart");
-    let apart = |name: &str| {
-        (known.lines()).any(|l| {
-            l.strip_prefix("accepted ")
-                .and_then(|l| l.split(' ').next())
-                == Some(name)
-        })
-    };
     let verdicts = judge_ir(&programs, |p| {
         // It is run at the root, where `std/` is.
         match emitted(&exe, &p.name, root(), &p.name) {
@@ -886,7 +876,6 @@ fn the_compiler_compiles_or_refuses_every_program() {
                     Default::default(),
                 );
                 Err(match an.accepted() {
-                    Some(_) if apart(&p.name) => Verdict::Rejected,
                     Some(_) => Verdict::Wrong(format!("{}: refused without a name: {why}", p.name)),
                     // What its `--check` says of a program `weir check` rejects too.
                     None => Verdict::Rejected,

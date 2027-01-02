@@ -585,13 +585,13 @@ pub struct StepLink {
 
 /// Decides the step functions, rewrites their calls of each other and lays out every frame,
 /// from each function's `roles` (`FnRoles`) and the cancel-flag local the lowering made
-/// (`MirFn::cancel`). Where `entry`, which nothing resumes, would be a step function, it lays out
-/// nothing and answers the way to what makes it one.
+/// (`MirFn::cancel`). Where `entry`, the instance of the function a binary runs, which nothing
+/// resumes, would be a step function, it lays out nothing and answers the way to what makes it one.
 pub fn lay_out_frames(
     fns: &mut [MirFn],
     srcs: &HashMap<String, FrameSrc>,
     layouts: &mut Layouts,
-    entry: &str,
+    entry: Option<&str>,
 ) -> Result<Option<Vec<StepLink>>, String> {
     // A closure value reaches an indirect call only from a binding that holds it without its
     // literal, and only one of its own signature: types are monomorphic.
@@ -664,7 +664,7 @@ pub fn lay_out_frames(
             }
         }
     }
-    if let Some(&e) = index.get(entry)
+    if let Some(&e) = entry.and_then(|e| index.get(e))
         && step[e]
     {
         return Ok(Some(step_path(fns, &why, e)));

@@ -526,6 +526,7 @@ impl<'p> Checker<'p> {
             }
         }
         self.check_links();
+        self.check_handles();
         self.check_uncalled_unsafe();
         self.check_foreign();
         evals
@@ -649,7 +650,7 @@ impl<'p> Checker<'p> {
             for p in &x.params {
                 if !self.idx.c_param(&p.ty) {
                     let msg = format!(
-                        "`{}` passes `{}: {}` to C: a linked extern's parameter is an integer, a float, `Bool`, `Str`, a `&`, `&mut` or `Ptr` to C storage (a number, an `Atomic` of one, a `Ptr` to C storage, or an array or struct of these), an `Option` of such a pointer (null for `None`), or a view of C storage (`&Slice T`, passed as its address and length)",
+                        "`{}` passes `{}: {}` to C: a linked extern's parameter is an integer, a float, `Bool`, `Str`, a `&`, `&mut` or `Ptr` to C storage (a number, an `Atomic` of one, a `Ptr` to C storage, or an array or struct of these, not declared `export \"C\"`), an `Option` of such a pointer (null for `None`), or a view of C storage (`&Slice T`, passed as its address and length)",
                         x.name, p.name, p.ty
                     );
                     self.err(Rule::Link, p.ty_span, msg);
@@ -731,20 +732,34 @@ impl<'p> Checker<'p> {
             return;
         }
         for p in &f.params {
-            if !self.idx.c_value(&p.ty) || p.out {
+            let unended = (self.idx.c_made(&p.ty))
+                .filter(|e| self.idx.c_value(&p.ty) && !self.idx.c_plain(e));
+            if let Some(e) = unended {
                 let msg = format!(
-                    "export `{name}` takes `{}: {}` from C: a parameter is an integer, a float, `Bool`, a `&`, `&mut` or `Ptr` to C storage, or a view of it, which C passes as an address and a length",
+                    "export `{name}` takes `{}: {}` from C, which makes the elements of a view or an array, and could end no `{e}`",
                     p.name, p.ty
                 );
                 self.err(Rule::ExportType, p.ty_span, msg);
+            } else if p.out || self.idx.handle(&p.ty).is_none() && !self.idx.c_value(&p.ty) {
+                let msg = format!(
+                    "export `{name}` takes `{}: {}` from C: a parameter is an integer, a float, `Bool`, a `&`, `&mut` or `Ptr` to C storage, a view of it, which C passes as an address and a length, or a handle, of a `struct` or `enum` declared `export \"C\"` or a `&` or `&mut` of one",
+                    p.name, p.ty
+                );
+                let mark = self.idx.unmarked(&p.ty, f.span);
+                self.err_helped(Rule::ExportType, p.ty_span, msg, mark);
             }
         }
-        if !self.idx.c_result(&f.ret) || ctypes::c_nullable(&f.ret).is_some() {
+        if self.idx.handed(&f.ret).is_some() {
+            return;
+        }
+        let c = self.idx.c_result(&f.ret) || f.ret == Ty::Str;
+        if !c || ctypes::c_nullable(&f.ret).is_some() {
             let msg = format!(
-                "export `{name}` answers C a `{}`: a result is an integer, a float, `Bool`, `Unit`, `!`, or a `Ptr[foreign] T` to C storage",
+                "export `{name}` answers C a `{}`: a result is an integer, a float, `Bool`, `Str`, `Unit`, `!`, a `Ptr[foreign] T` to C storage, or a handle, of a `struct` or `enum` declared `export \"C\"` or an `Option` of one",
                 f.ret
             );
-            self.err(Rule::ExportType, f.ret_span, msg);
+            let mark = self.idx.unmarked(&f.ret, f.span);
+            self.err_helped(Rule::ExportType, f.ret_span, msg, mark);
         }
     }
 

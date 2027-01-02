@@ -2764,9 +2764,10 @@ impl<'p> Checker<'p> {
         let mut written = self.value_writes(ctx, flow, (&None, ty, origins), ws);
         if let Ty::Owner(RegionClass::Tracked | RegionClass::Pool, _, ts) = ty {
             for t in ts {
-                written.extend(self.value_writes(ctx, flow, (&None, t, origins), ws));
+                written.join(self.value_writes(ctx, flow, (&None, t, origins), ws));
             }
         }
+        let written = written.named();
         if !written.is_empty() {
             // Its body is not followed here: it may write whatever a parameter lent the value.
             ctx.note_reaches_all(&flow.reach(origins));
@@ -2854,9 +2855,9 @@ impl<'p> Checker<'p> {
         shapes: Option<(&[usize], Option<&Ty>)>,
         span: Span,
     ) {
-        let t = self.held_writes(ctx, flow, id, (Grain::Nodes, Writes::All));
+        let t = (self.held_writes(ctx, flow, id, (Grain::Nodes, Writes::All))).named();
         if !t.is_empty() {
-            let atoms = self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::All));
+            let atoms = (self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::All))).named();
             let by = BTreeSet::from([id]);
             self.write_beside(ctx, flow, (&atoms, Some(&by)), span, ctx.via(id));
             let l = &ctx.locals[id];
@@ -4355,6 +4356,7 @@ impl<'p> Checker<'p> {
     fn struct_view(&self, s: &StructDecl, span: Span) -> EnumDecl {
         let fields = (s.fields.iter()).map(|f| (f.ty.clone(), f.span)).collect();
         EnumDecl {
+            exported: s.exported,
             name: s.name.clone(),
             shown: s.shown.clone(),
             destr: s.destr,

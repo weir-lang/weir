@@ -42,7 +42,8 @@ pub fn index(prog: &mut Program, texts: &Sources) -> (Index, Types) with Alloc, 
     (idx, types)
 }
 
-// The mid-level code of a program and the function it starts at.
+// The mid-level code of a program, or of a library for C, and the function it starts at, or by which
+// the library fills its `const`s once it is loaded.
 pub fn lowered(idx: &Index, types: Types, of: &Options) -> (Mir, FunId, Facts) with
     Many,
     Lock portable,
@@ -52,7 +53,8 @@ pub fn lowered(idx: &Index, types: Types, of: &Options) -> (Mir, FunId, Facts) w
     Fault,
 {
     let from: Buf<FnId> = Buf::new();
-    for name in of.entries {
+    let entries: &[&[u8]] = if of.library.is_some() { &[] } else { of.entries };
+    for name in entries {
         match idx.item(*name) {
             Some(Item::Fn(f)) => from.push(f),
             _ => refuse("a program with no function to start at,", *name),
@@ -69,8 +71,9 @@ pub fn lowered(idx: &Index, types: Types, of: &Options) -> (Mir, FunId, Facts) w
     measure(&mut cx, idx);
     lower::program(&mut cx, idx, &from, &mut mir);
     // C calls the exports of the program built, and none of a test's, which is no `main`'s.
-    let built = of.entries.len() == 1 && of.entries[0] == b"main";
+    let built = of.library.is_some() || entries.len() == 1 && entries[0] == b"main";
     let given = if built { exports(&mut cx, idx) } else { Buf::new() };
+    mir.hosted = of.library.is_some();
     lower::wanted(&mut cx, idx, &mut mir);
     let first = start(&mut cx, idx, of.confine, &mut mir);
     enter(&mut cx, idx, &given, &mut mir);
