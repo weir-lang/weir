@@ -5,7 +5,7 @@ use std::cmp::{Ordinal};
 use std::rand::{Xoshiro, XoshiroRandom, chance, coin, index};
 use std::map::{HashMap};
 use std::set::{HashSet};
-use std::string::{String, append_fmt, eprintln, println};
+use std::string::{String, append_fmt, eprintln};
 use std::time::{SystemClock, WallClock};
 use check::report::{Rule};
 use fuzz::batch::{broken, together};
@@ -19,6 +19,7 @@ use fuzz::shrink::{shrink};
 use fuzz::tokens::{Shape, Toks};
 use std::clone::{Clone};
 use fuzz::verdict::{Verdict, Wrong, judged};
+use fuzz::watch::{Sums, begun, done};
 use interp::stop::{Monitor};
 use many::{Many};
 
@@ -50,6 +51,12 @@ pub struct Hunt: forget copy {
     pub carry: Bool,
     // Whether each finding is printed, as it stands, and not the first of its class made shorter.
     pub every: Bool,
+    // Whether what is begun and done is told for who watches (fuzz/watch.weir).
+    pub watched: Bool,
+    // Whether the programs are judged one after another, each by itself.
+    pub single: Bool,
+    // A program that halts whoever judges it, which those after it in its walk do without.
+    pub past: Option<u64>,
 }
 
 // A program made, and what of.
@@ -65,6 +72,15 @@ pub struct Finding {
     pub edits: Buf<Edit>,
     pub wrong: Wrong,
     pub toks: Toks,
+}
+
+impl Finding {
+    // The case it is from and its kind, which findings that are likely the same share.
+    fn class(&self) -> Buf<u8> with Alloc {
+        let key = self.from.clone();
+        key.extend_from_slice(self.wrong.class().as_bytes());
+        key
+    }
 }
 
 pub struct Tally {
@@ -96,7 +112,7 @@ pub struct Tally {
 // How many programs are judged as one, each of a walk of its own.
 const WALKS: u64 = 16;
 // How many a thread takes at a time.
-const TAKEN: u64 = WALKS * STEPS;
+pub const TAKEN: u64 = WALKS * STEPS;
 
 impl Tally {
     fn new() -> Tally with Alloc {
@@ -125,9 +141,34 @@ impl Tally {
         t
     }
 
-    // How many classes the findings are of.
-    pub fn classes(&self) -> usize {
-        self.seen.len()
+    // Its numbers, and the classes that the findings are of.
+    pub fn sums(&self) -> Sums with Alloc, Panic {
+        let s = Sums {
+            made: self.made,
+            unread: self.unread,
+            refused: self.refused,
+            unjudged: self.unjudged,
+            clean: self.clean,
+            open: self.open,
+            paths: self.paths,
+            alone: self.alone,
+            same: self.same,
+            wrong: self.wrong,
+            apart: self.apart.clone(),
+            edits: self.edits.clone(),
+            rules: self.rules.clone(),
+            changes: self.changes.clone(),
+            left: Buf::new(),
+            classes: Buf::new(),
+        };
+        for (why, n) in &self.left { s.left.push((why.clone(), n.0, n.1)) };
+        for c in &self.seen { s.classes.push(String::from_utf8_lossy(c)) };
+        // Of a batch that is not yet among the others.
+        for f in &self.found {
+            s.wrong += 1;
+            s.classes.push(String::from_utf8_lossy(&f.class()))
+        };
+        s
     }
 }
 
@@ -244,18 +285,27 @@ pub fn program(h: &Hunt, seeds: &[Seed], std: Option<&Shelf>, n: u64) -> Made wi
         let toks = if let Some((t, _)) = other { t } else { base };
         return Made { toks, from, edits: Buf::new() }
     };
+    let w = reached(h, seeds, std, n);
+    let (toks, edits) = w.step(seeds, std.is_some(), n);
+    let all = w.edits.clone();
+    all.extend_from_slice(&edits);
+    Made { toks, from: w.from, edits: all }
+}
+
+// The walk that program `n` is a step of, before that step.
+fn reached(h: &Hunt, seeds: &[Seed], std: Option<&Shelf>, n: u64) -> Walk with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
+    Panic quiet portable,
+{
     let w = walk(h, seeds, n / STEPS);
-    let k = n - n % STEPS;
-    loop {
+    for k in n - n % STEPS..n {
+        if h.past == Some(k) { continue };
         let (toks, edits) = w.step(seeds, std.is_some(), k);
-        if k == n {
-            let all = w.edits.clone();
-            all.extend_from_slice(&edits);
-            return Made { toks, from: w.from, edits: all }
-        };
-        if (judged(&text(&toks), std, h.blind) is Verdict::Clean { .. }) { w.took(toks, &edits) };
-        k += 1
-    }
+        if (judged(&text(&toks), std, h.blind) is Verdict::Clean { .. }) { w.took(toks, &edits) }
+    };
+    w
 }
 
 // Whether `w` may be the fault of `unsafe` code or of a model of C's that the program has.
@@ -460,6 +510,33 @@ impl Tally {
     }
 }
 
+// Program `n` of `h`, judged by itself; `on`: the walk that the last one was a step of, where it goes on.
+fn single(
+    h: &Hunt,
+    seeds: &[Seed],
+    std: Option<&Shelf>,
+    on: &mut Option<Walk>,
+    n: u64,
+) -> Tally with
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Fatal terminates quiet,
+    Panic quiet portable,
+    Stderr,
+{
+    let t = Tally::new();
+    t.made = 1;
+    if h.mode is Mode::Meta {
+        t.unjudged = 1;
+        return t
+    };
+    let w = on.take() ?? reached(h, seeds, std, n);
+    let (toks, edits) = w.step(seeds, std.is_some(), n);
+    t.judge(h, seeds, std, &mut w, n, toks, edits, None);
+    if (n + 1) % STEPS != 0 { *on = Some(w) };
+    t
+}
+
 // Program `n` in `Mode::Meta`: every `STEPS`th is one of the corpus or a drawn one, and those after it are
 // that one changed; the changes of it, by their places among `CHANGES`.
 fn pair(seeds: &[Seed], surface: Bool, n: u64) -> (
@@ -625,12 +702,15 @@ fn add(t: &mut Tally, o: Tally, every: Bool) -> Buf<Finding> with Alloc, Panic {
     let fresh: Buf<Finding> = Buf::new();
     let Tally { found, .. } = o;
     t.wrong += found.len().wrap::<u64>();
-    for f in found.into_iter() {
-        let key = f.from.clone();
-        key.extend_from_slice(f.wrong.class().as_bytes());
-        if t.seen.insert(key) || every { fresh.push(f) }
-    };
+    for f in found.into_iter() { if t.seen.insert(f.class()) || every { fresh.push(f) } };
     fresh
+}
+
+// Writes the line `l` past what the process holds back; where nobody reads any more it goes to nobody.
+pub fn at_once(l: &[u8]) with Alloc, Stdout {
+    let b: Buf<u8> = Buf::from_slice(l);
+    b.push(b'\n');
+    let _ = Stdout.try_write(&b);
 }
 
 // Runs `h`, of programs of the surface where `std` is there, and answers what it came to; each finding is printed as it is met, made shorter.
@@ -648,21 +728,30 @@ pub fn hunt(h: &Hunt, seeds: &[Seed], std: Option<&Shelf>) -> Tally with
     let next: Atomic<u64> = atomic(0);
     let found: Atomic<usize> = atomic(0);
     let began = with SystemClock { WallClock.now() };
-    run(width(), |_| {
+    // A line is told whole, and at once: what is held back is lost with a process that halts.
+    let out = mutex(());
+    let says = |l: &String| out.with_lock(|_| at_once(l.as_bytes()));
+    let taken = if h.single { 1 } else { TAKEN };
+    run(if h.single { 1 } else { width() }, |_| {
+        let on: Option<Walk> = None;
         loop {
-            let k = next.fetch_add(TAKEN, Relaxed);
+            let k = next.fetch_add(taken, Relaxed);
             if h.count <= k || h.most <= found.load(Relaxed) { break };
             let now = with SystemClock { WallClock.now() };
             if h.time <= now - began { break };
-            let first = h.first / TAKEN * TAKEN + k;
+            let first = h.first / taken * taken + k;
+            if h.watched { says(&begun(first)) };
             let t = {
                 with Named(first);
-                if h.mode is Mode::Meta {
+                if h.single {
+                    single(h, seeds, std, &mut on, first)
+                } else if h.mode is Mode::Meta {
                     compared(seeds, std, first)
                 } else {
                     batch(h, seeds, std, first / STEPS)
                 }
             };
+            let sums = if h.watched { Some(t.sums()) } else { None };
             let t = Some(t);
             let some = all.with_lock(
                 |a| if let Some(t) = t.take() { add(a, t, h.every) } else { Buf::new() },
@@ -694,13 +783,14 @@ pub fn hunt(h: &Hunt, seeds: &[Seed], std: Option<&Shelf>) -> Tally with
                 let said = shown(&f, h.blind);
                 let f = Some(f);
                 all.with_lock(|a| if let Some(f) = f.take() { a.found.push(f) });
-                println(&said)
-            }
+                says(&said)
+            };
+            if let Some(s) = &sums { says(&done(first, s)) }
         }
     });
-    let out = Tally::new();
-    all.with_lock(|a| { out = replace(a, Tally::new()) });
-    out
+    let whole = Tally::new();
+    all.with_lock(|a| { whole = replace(a, Tally::new()) });
+    whole
 }
 
 // `f` as a case of the corpus.

@@ -25,7 +25,7 @@ impl<'a> Emitter<'a> {
                 slot: (0..f.locals.len() as u32).collect(),
             };
             self.emit_fn(&mut b);
-            if f.name == prog.entry {
+            if prog.main.as_ref().is_some_and(|m| f.name == m.entry) {
                 entry_sub = b.sub;
             }
             fns = b.text.out;
@@ -33,9 +33,13 @@ impl<'a> Emitter<'a> {
             spans.push(start..fns.len());
         }
         let main_at = fns.len();
-        let mut main = Located::new(fns);
-        self.emit_c_main(&mut main, entry_sub);
-        fns = main.out;
+        let mut c = Located::new(fns);
+        match (&prog.main, self.library) {
+            (Some(main), _) => self.emit_c_main(&mut c, main, entry_sub),
+            (None, Some(lib)) => emit_hook(&mut c, lib.name, self.fn_attrs),
+            (None, None) => unreachable!("a program with no `main` is a library"),
+        }
+        fns = c.out;
         let mut claims = String::new();
         self.claim_helper(&mut claims);
         let backings = (prog.fns.iter()).any(|f| f.name.starts_with("w.backing."));
@@ -173,11 +177,13 @@ impl<'a> Emitter<'a> {
         }
         for s in &self.prog.statics {
             let thread = match s.thread {
-                true => "thread_local(initialexec) ",
+                true => self.tls(),
                 false => "",
             };
             let (head, init) = match s.linkage {
                 StaticLinkage::Internal => ("internal ", " zeroinitializer"),
+                // Its name is for the C code linked in with it, not for the library's host.
+                StaticLinkage::Defined if self.library.is_some() => ("hidden ", " zeroinitializer"),
                 StaticLinkage::Defined => ("", " zeroinitializer"),
                 StaticLinkage::External => ("external ", ""),
             };
@@ -190,7 +196,7 @@ impl<'a> Emitter<'a> {
             );
         }
         if self.helpers.contains(&IrFn::Comm) {
-            ir!(out, "{COMM_FAST}");
+            out.push_str(&comm_fast(self.tls()));
         }
         if self.cpu_word {
             ir!(out, "@weir_rt_cpu = external global i64");
@@ -200,7 +206,7 @@ impl<'a> Emitter<'a> {
         if self.helpers.contains(&IrFn::Direct)
             || (self.prog.fns.iter()).any(|f| f.step.as_ref().is_some_and(|s| s.notes))
         {
-            out.push_str(&inner_note(&self.helpers));
+            out.push_str(&inner_note(&self.helpers, self.tls()));
         }
         for (id, s) in self.string_list.iter().enumerate() {
             let len = s.len() + 1;
@@ -242,10 +248,17 @@ impl<'a> Emitter<'a> {
         out
     }
 
+    fn tls(&self) -> &'static str {
+        match self.library {
+            Some(_) => TLS_LIBRARY,
+            None => TLS_PROGRAM,
+        }
+    }
+
     /// C `main`: starts the runtime, calls the entry and prints its result. With debug
     /// locations it is an artificial subprogram at the entry's (`entry`) line, so the code LLVM
     /// inlines into it from the entry keeps its Weir lines (`Meta::wrapper`).
-    fn emit_c_main(&mut self, s: &mut Located, entry: Option<Sub>) {
+    fn emit_c_main(&mut self, s: &mut Located, main: &'a Main, entry: Option<Sub>) {
         let prog = self.prog;
         let sub = (self.meta.as_mut().zip(entry)).map(|(meta, of)| meta.wrapper("main", of, true));
         match sub {
@@ -266,19 +279,19 @@ impl<'a> Emitter<'a> {
         }
         ir!(s, "entry:");
         // A result in memory is written through `%out`, the first argument, not returned.
-        let ret_ty = self.ret_ty(prog.main_ret, FnShape::Fallible);
+        let ret_ty = self.ret_ty(main.ret, FnShape::Fallible);
         let inline = ret_ty.value.is_none();
         let mut args = String::new();
         if inline {
             args.push_str("ptr %out");
         }
-        for i in 0..prog.main_cap_count {
+        for i in 0..main.cap_count {
             arg_sep(&mut args);
-            if prog.main_throw_idx == Some(i) {
+            if main.throw_idx == Some(i) {
                 ir!(s, "  %throw_slot = alloca ptr, align 8");
                 ir!(s, "  store ptr null, ptr %throw_slot, align 8");
                 args.push_str("ptr %throw_slot");
-            } else if prog.main_exit_idx == Some(i) {
+            } else if main.exit_idx == Some(i) {
                 // The root `Exit`'s slot: the code its `exit` raises (W-Root clause 4).
                 ir!(s, "  %exit_slot = alloca i8, align 1");
                 ir!(s, "  store i8 0, ptr %exit_slot, align 1");
@@ -299,19 +312,19 @@ impl<'a> Emitter<'a> {
             self.call_rt(s, None, RtFn::Confine, &[&prog.authority.bits()]);
         }
         if inline {
-            self.emit_alloca(s, "%out", prog.main_ret);
+            self.emit_alloca(s, "%out", main.ret);
         }
-        ir!(s, "  %res = call {ret_ty} @{}({args})", prog.entry);
+        ir!(s, "  %res = call {ret_ty} @{}({args})", main.entry);
         ir!(s, "  %unw = extractvalue {ret_ty} %res, 0");
         if !inline {
             ir!(s, "  %val = extractvalue {ret_ty} %res, 1");
         }
         let shown = if inline { "%out" } else { "%val" };
-        if prog.main_throw_idx.is_some() || prog.main_exit_idx.is_some() {
+        if main.throw_idx.is_some() || main.exit_idx.is_some() {
             ir!(s, "  %is_unw = icmp ne ptr %unw, null");
             ir!(s, "  br i1 %is_unw, label %on_unw, label %on_ok");
             ir!(s, "on_unw:");
-            if prog.main_exit_idx.is_some() {
+            if main.exit_idx.is_some() {
                 ir!(s, "  %is_exit = icmp eq ptr %unw, %exit_slot");
                 ir!(s, "  br i1 %is_exit, label %on_exit, label %on_throw");
                 ir!(s, "on_exit:");
@@ -320,22 +333,21 @@ impl<'a> Emitter<'a> {
                 ir!(s, "  unreachable");
                 ir!(s, "on_throw:");
             }
-            if prog.main_throw_idx.is_some() {
+            if main.throw_idx.is_some() {
                 ir!(s, "  %msg = load ptr, ptr %throw_slot, align 8");
                 self.call_rt(s, None, RtFn::Unwind, &[&"%msg"]);
             }
             ir!(s, "  unreachable");
             ir!(s, "on_ok:");
         }
-        self.emit_main_print(s, shown, inline);
+        self.emit_main_print(s, main, shown, inline);
         ir!(s, "  ret i32 0");
         ir!(s, "}}");
     }
 
     /// `inline`: `val` is the address of a result that holds `Bytes`, so it is read in place.
-    fn emit_main_print(&mut self, s: &mut Located, val: &str, inline: bool) {
-        let prog = self.prog;
-        match &prog.main_out {
+    fn emit_main_print(&mut self, s: &mut Located, main: &'a Main, val: &str, inline: bool) {
+        match &main.out {
             MainOut::Unit => self.call_rt(s, None, RtFn::OutUnit, &[]),
             MainOut::Int => self.call_rt(s, None, RtFn::OutInt, &[&val]),
             MainOut::Fixed(it) => {
@@ -379,10 +391,10 @@ impl<'a> Emitter<'a> {
                 self.call_rt(s, None, RtFn::OutTag, &[&ptr]);
             }
             MainOut::Enum(variants) => {
-                let MirTy::Struct(id) = prog.main_ret else {
+                let MirTy::Struct(id) = main.ret else {
                     unreachable!("an enum is a laid-out row")
                 };
-                let ety = self.ir(prog.main_ret);
+                let ety = self.ir(main.ret);
                 let (t, discr) = match self.layouts[id].tag() {
                     // One variant: it is the one returned.
                     Tag::Implied => ("i8", "0"),
@@ -430,7 +442,7 @@ impl<'a> Emitter<'a> {
                 ir!(s, "enum_out_end:");
             }
             MainOut::Exit => {
-                let ety = self.ir(prog.main_ret);
+                let ety = self.ir(main.ret);
                 if inline {
                     ir!(
                         s,
@@ -463,13 +475,20 @@ impl<'a> Emitter<'a> {
 }
 
 /// `weir_rt_comm`'s hit test, inlined at each call: the calling thread's last (frame, comm area)
-/// pair sits in initial-exec thread-locals that `rt.c` defines, so a drive's repeated lookups of
+/// pair sits in thread-locals that `rt.c` defines, so a drive's repeated lookups of
 /// one frame are a load and a compare. The miss path stores the pair here, not in `rt.c`:
 /// `weir_rt_comm` is declared `memory(none)`, so a store inside it would be invisible to LLVM,
 /// which could then forward a stale key across the call.
+fn comm_fast(tls: &str) -> String {
+    let hidden = if tls == TLS_LIBRARY { "hidden " } else { "" };
+    format!(
+        "@weir_rt_comm_key = external {hidden}{tls}global ptr\n\
+         @weir_rt_comm_val = external {hidden}{tls}global ptr\n\
+         {COMM_FAST}\n"
+    )
+}
+
 const COMM_FAST: &str = "\
-@weir_rt_comm_key = external thread_local(initialexec) global ptr
-@weir_rt_comm_val = external thread_local(initialexec) global ptr
 define internal ptr @weir.comm(ptr %frame, i64 %size, i64 %align) nounwind \"probe-stack\"=\"inline-asm\" alwaysinline {
   %k = load ptr, ptr @weir_rt_comm_key, align 8
   %hit = icmp eq ptr %k, %frame
@@ -484,11 +503,40 @@ slow:
   ret ptr %s
 }";
 
+/// How an executable's thread-locals are reached: at an offset known once it is loaded.
+const TLS_PROGRAM: &str = "thread_local(initialexec) ";
+/// A library's: that offset is taken from the little storage a C library keeps for libraries
+/// loaded late, which one Weir library uses up, so each access asks where they are.
+const TLS_LIBRARY: &str = "thread_local ";
+
+/// The runtime's way to the host's panic hook `<lib>_panic` (`weir_rt_host_panic` in rt.c):
+/// whether the host has one, which it may lack, and has returned from it.
+fn emit_hook(s: &mut Located, lib: &str, attrs: &str) {
+    ir!(s, "declare extern_weak void @{lib}_panic(ptr, i64)");
+    ir!(
+        s,
+        "@weir_rt_library = hidden constant [{} x i8] c\"{lib}\\00\"",
+        lib.len() + 1
+    );
+    ir!(
+        s,
+        "define hidden i8 @weir_rt_host_panic(ptr %msg, i64 %len) {attrs} {{"
+    );
+    ir!(s, "  %some = icmp ne ptr @{lib}_panic, null");
+    ir!(s, "  br i1 %some, label %has, label %none");
+    ir!(s, "has:");
+    ir!(s, "  call void @{lib}_panic(ptr %msg, i64 %len)");
+    ir!(s, "  ret i8 1");
+    ir!(s, "none:");
+    ir!(s, "  ret i8 0");
+    ir!(s, "}}");
+}
+
 /// The thread-locals of `INNER_FRAME`, and the helpers of them `helpers` uses.
-fn inner_note(helpers: &BTreeSet<IrFn>) -> String {
+fn inner_note(helpers: &BTreeSet<IrFn>, tls: &str) -> String {
     let mut ir = format!(
-        "@{INNER_FRAME} = internal thread_local(initialexec) global ptr null, align 8\n\
-         @{INNER_STEP} = internal thread_local(initialexec) global ptr null, align 8\n"
+        "@{INNER_FRAME} = internal {tls}global ptr null, align 8\n\
+         @{INNER_STEP} = internal {tls}global ptr null, align 8\n"
     );
     for (h, g) in [(IrFn::Inner, INNER_FRAME), (IrFn::InnerStep, INNER_STEP)] {
         if helpers.contains(&h) {

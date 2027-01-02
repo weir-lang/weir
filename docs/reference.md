@@ -1583,7 +1583,7 @@ Items may appear in any order and refer to each other freely. `pub` makes an ite
 
 A linked extern that declares a non-empty row before `link`, `extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";`, has **authority**: it ends in `;`, with no model of its own, and only the clauses of a `link` handler call it (W-Link). Such a C library is a **foreign effect**, an ordinary `effect` whose `handler …: link for E` calls the externs and whose `handler …: model for E` simulates them (§6.3). `main` names the effect in its row as it names `Alloc`, and the root supplies it: `weir build` installs the `link` handler, `weir run`, `weir explore` and the playground the `model` (a `main` whose effect has no model ends `inconclusive`). No `with` of yours installs a `link` handler, and the root supplies the effect to `main` and to an export, never to a test; any other handler of the effect, the model as a mock included, is installed as any handler is. The last section of the tutorial's lesson 19 builds one.
 
-An **export** goes the other way (W-Export): `export "C" fn total(v: &[Int]) -> Int with Alloc link "sum_of" { … }` is an ordinary function that C also calls, by the symbol its `link` names or by its own name. It takes no type parameters, the values C holds (numbers, `Bool`, pointers to the storage above and views of it; no `Str`, whose UTF-8 C cannot promise), and only the effects the root can supply on any thread with nothing to catch an abort: `Alloc`, `Free`, `Panic`, `Fatal`, `Process`, `Stdout`, `Stderr`, `Cpu`, and foreign effects whose `link` handler is `shared`. `std::raw`'s `fn_addr(total)` is the address of an export or a linked extern, for a C function that takes a callback, and `extern "C" fn call(run: Ptr<u8> in foreign, n: Int) -> Int with {block} link *run;` calls the C function at one: its first parameter, which is not passed.
+An **export** goes the other way (W-Export): `export "C" fn total(v: &[Int]) -> Int with Alloc link "sum_of" { … }` is an ordinary function that C also calls, by the symbol its `link` names or by its own name. It takes no type parameters, the values C holds (numbers, `Bool`, pointers to the storage above and views of it; no `Str`, whose UTF-8 C cannot promise, though it may answer one) and, by a *handle*, a type declared `export "C" struct Bag { … }` or `enum` (R-ExportHandle: an export takes `Bag`, `&Bag` or `&mut Bag` and answers `Bag` or `Option<Bag>`, which C has as a number that the entry checks), and only the effects the root can supply on any thread with nothing to catch an abort: `Alloc`, `Free`, `Panic`, `Fatal`, `Process`, `Stdout`, `Stderr`, `Cpu`, and foreign effects whose `link` handler is `shared`. What its signature leaves without an `in` is the heap's (§7), to Weir callers too. So `main` calls one `with Alloc` as it calls any function, and another function that does writes `with Alloc in heap`, and with it the export and what calls them. `std::raw`'s `fn_addr(total)` is the address of an export or a linked extern, for a C function that takes a callback, and `extern "C" fn call(run: Ptr<u8> in foreign, n: Int) -> Int with {block} link *run;` calls the C function at one: its first parameter, which is not passed. `weir build --lib shared` makes a library of a file's exports, for a program that is not Weir's (`examples/embed/`).
 
 A **static** is storage that no call owns (W-Static): `static HITS: Atomic<u64>;` is the process's, `#[thread_local] static MINE: Mine;` each thread's. It has no initialiser and starts as zeros, so its type is one whose zeros are a value: numbers, `Bool`, `char`, a `Ptr` (null), an `Atomic`, arrays and structs of these, and an enum whose first variant is empty. An `Option` is refused, since its zeros are `Some`; `enum Held { Nothing, Device(Sim) }` says "not made yet". Its name is its address, a `Ptr<T> in foreign`, and only `unsafe` code reads or writes through that:
 
@@ -1754,9 +1754,9 @@ A *hole* `?name` stands for an expression not written yet. The program is refuse
 ### 5.2 Structs and destruction kinds
 
 ```ebnf
-struct = [ "#[" "on_abort" "=" name "]" ] "struct" Name [ tparams ] [ ":" sattr+ ] [ "invariant" fact ( "," fact )* ]
+struct = [ "#[" "on_abort" "=" name "]" ] [ "export" "\"C\"" ] "struct" Name [ tparams ] [ ":" sattr+ ] [ "invariant" fact ( "," fact )* ]
          "{" ( [ "pub" ] name ":" ty [ "=" expr ] ),* "}" [ "drop" [ "within" bexpr ] [ row ] block ]
-       | [ "#[" "on_abort" "=" name "]" ] "struct" Name [ tparams ] "(" ( [ "pub" ] ty ),+ ")" [ ":" sattr+ ]
+       | [ "#[" "on_abort" "=" name "]" ] [ "export" "\"C\"" ] "struct" Name [ tparams ] "(" ( [ "pub" ] ty ),+ ")" [ ":" sattr+ ]
          ( ";" | "drop" [ "within" bexpr ] [ row ] block ) ;     (* a tuple struct *)
 sattr  = "copy" | "forget" | "destruct" | "linear" | "fix" | "affine" | "align" "(" int ")" ;
 literal = path inits ;
@@ -1908,7 +1908,7 @@ fn main() -> Int with Alloc {
 ### 5.3 Enums
 
 ```ebnf
-enum    = "enum" Name [ tparams ] [ ":" sattr+ ] "{" ( [ "from" ] Name [ payload ] ),* "}" ;
+enum    = [ "export" "\"C\"" ] "enum" Name [ tparams ] [ ":" sattr+ ] "{" ( [ "from" ] Name [ payload ] ),* "}" ;
 payload = "(" ty,* ")" | "{" ( name ":" ty [ "=" expr ] ),+ "}" ;
 ```
 

@@ -1,0 +1,100 @@
+// What crosses an export as a handle (docs/core.md R-ExportHandle): a value of a type declared `export
+// "C"`, which the library keeps for C between calls and C has by a number.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Destr};
+use check::ctypes::{nullable};
+use check::cx::{Cx};
+use check::decl::{Data};
+use check::raw::{opaque};
+use check::report::{Checking, Exports, Rule, Told, told};
+use check::show;
+use check::types::{DataId, Region, Ty, TyId};
+use elab::name::{Name};
+use table::{rows};
+
+// The type declared `export "C"` that `t` is of.
+fn exported(cx: &Cx, t: TyId) -> Option<DataId> with Panic {
+    let Ty::Named(d, _, _) = cx.ty(t) else { return None };
+    if cx.prog.data(d).exported { Some(d) } else { None }
+}
+
+// Whether an export takes a `t` by a handle.
+pub fn is_handle(cx: &Cx, t: TyId) -> Bool with Panic {
+    let of = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { t };
+    exported(cx, of).is_some()
+}
+
+// The type whose value an export that answers a `t` hands C by a handle.
+pub fn handed(cx: &Cx, t: TyId) -> Option<DataId> with Panic {
+    exported(cx, nullable(cx, t) ?? t)
+}
+
+// What `say` tells of an export that takes or answers a `t`, which C cannot have, with the mark for its
+// type, an `Option` or a borrow of which `t` may be.
+pub fn unmarked(cx: &Cx, t: TyId, say: Told) -> Told with Alloc, Panic {
+    let of = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { nullable(cx, t) ?? t };
+    let Ty::Named(d, _, _) = cx.ty(of) else { return say };
+    if cx.prog.data(d).exported { return say };
+    say.cure(Exports(show::text(cx, cx.prog.data(d).name)))
+}
+
+// Whether the elements of the view or the array `t` borrows, which C makes, hold a value C has no way to
+// end, a `drop`'s or a `linear` one.
+pub fn is_unended(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let Ty::Borrow(_, u) = cx.ty(t) else { return false };
+    let (Ty::Slice(e) | Ty::Array(_, e)) = cx.ty(u) else { return false };
+    cx.destr(e) is Destr::Linear || cx.must_destroy(e)
+}
+
+// Judges the type `d`, declared `export "C"` at `line`: C may keep its values between calls, and end
+// each that an export answers it.
+pub fn judge(cx: &mut Cx, d: DataId, line: u32) with Checking {
+    let of = cx.prog.data(d);
+    let args = cx.types.list(&[]);
+    let t = cx.types.of(Ty::Named(d, if of.homed { Some(Region::Heap) } else { None }, args));
+    if let Some(why) = unkept(cx, of, t) {
+        tells(
+            Rule::ExportHandle,
+            line,
+            || told(f"C may keep a `{show::text(cx, of.name)}` between calls, and it {why}"),
+        )
+    };
+    let made: Option<Name> = None;
+    for k in 0..cx.prog.fns.len() {
+        let f = cx.prog.fns.as_slice()[k];
+        if !f.exported { continue };
+        if made.is_none() && handed(cx, f.ret) == Some(d) { made = Some(f.name) };
+        for p in rows(&cx.prog.params, f.params) { if exported(cx, p.ty) == Some(d) { return } }
+    };
+    let Some(f) = made else { return };
+    tells(
+        Rule::ExportHandle,
+        line,
+        || told(
+            f"export `{show::text(cx, f)}` hands C a `{show::text(cx, of.name)}`, and no export ends one: write one that takes it by value, or answer an integer that says which it is",
+        ),
+    )
+}
+
+// Why C may not keep a `t`, of the type `of`, between calls.
+fn unkept(cx: &mut Cx, of: Data, t: TyId) -> Option<String> with Alloc, Panic {
+    if of.tparams.count() != 0 {
+        return Some(
+            String::from_str(
+                "is generic, which C has no name for: export a struct that holds the one it means",
+            ),
+        )
+    };
+    if let Some(what) = opaque(cx, t) {
+        return Some(String::from_fmt(f"holds {what}, which ends with the call"))
+    };
+    if cx.borrows(t) {
+        return Some(String::from_str("may hold a borrow, which the value would outlive"))
+    };
+    if cx.is_fix(t) {
+        return Some(String::from_str("may not move, and a handle's value lives in a box"))
+    };
+    if cx.portable(t) { return None };
+    Some(String::from_str("is not portable, and C may call on any thread"))
+}

@@ -496,7 +496,7 @@ fn struct_decl(out: &mut Out, s: &StructDecl) {
     if let Some(g) = &s.on_abort {
         put!(out; "#[on_abort = ", Name::plain(g), "]\n");
     }
-    put!(out; "struct ", Name::plain(&s.name));
+    put!(out; exported(s.exported), "struct ", Name::plain(&s.name));
     shown(out, s.shown.as_deref());
     type_params(out, &s.tparams);
     _ = write!(out, ": {}", s.destr);
@@ -528,7 +528,7 @@ fn struct_decl(out: &mut Out, s: &StructDecl) {
 }
 
 fn enum_decl(out: &mut Out, e: &EnumDecl) {
-    put!(out; "enum ", Name::plain(&e.name));
+    put!(out; exported(e.exported), "enum ", Name::plain(&e.name));
     shown(out, e.shown.as_deref());
     type_params(out, &e.tparams);
     _ = write!(out, ": {}", e.destr);
@@ -729,6 +729,11 @@ fn fact_clause<T>(out: &mut Out, kw: &str, facts: &[T], fact: impl FnMut(&mut Ou
         put!(out; " ", kw);
         list(out, " ", facts, "", fact);
     }
+}
+
+/// What an item of C's starts with.
+fn exported(is: bool) -> &'static str {
+    if is { "export \"C\" " } else { "" }
 }
 
 /// A struct's or enum's ` fix affine copy` attributes, those it has.

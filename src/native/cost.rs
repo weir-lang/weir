@@ -285,7 +285,10 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::SlotHandBool
         | RtFn::ParEscape
         | RtFn::LockAcquire
-        | RtFn::LockRelease => Nothing,
+        | RtFn::LockRelease
+        | RtFn::HandleClaim
+        | RtFn::HandleRelease
+        | RtFn::HandleEnd => Nothing,
         RtFn::HeapAlloc
         | RtFn::HeapRealloc
         | RtFn::HeapFree
@@ -332,7 +335,8 @@ pub fn rt_mem(f: RtFn) -> RtMem {
         | RtFn::Resolves
         | RtFn::SysRun
         | RtFn::SysTry
-        | RtFn::SysRunIn => Runtime,
+        | RtFn::SysRunIn
+        | RtFn::HandleNew => Runtime,
     }
 }
 

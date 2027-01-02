@@ -385,6 +385,7 @@ impl<'s> Builder<'s> {
             .child_node(SyntaxKind::UnsafePortable)
             .map(|u| (self.ident_toks(u), u.span(self.file)));
         Struct {
+            exported: self.has_kw(n, "export"),
             on_abort,
             name,
             tparams,
@@ -476,6 +477,7 @@ impl<'s> Builder<'s> {
             })
             .collect();
         Enum {
+            exported: self.has_kw(n, "export"),
             name,
             tparams,
             attrs,

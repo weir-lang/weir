@@ -589,7 +589,7 @@ impl Checker<'_> {
                 .filter(|(_, l)| !l.via.is_disjoint(&fields))
                 .map(|(&l, _)| l),
         );
-        let written = self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::Places));
+        let written = (self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::Places))).named();
         let own = (&own, &written, &keep);
         self.writer_ends_loans(ctx, flow, own, cause, span);
     }

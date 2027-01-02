@@ -82,12 +82,14 @@ impl<'p> UnitScope<'p> {
 
 #[cfg(test)]
 mod laws;
+mod led;
 mod live;
 mod loans;
 mod loanstate;
 mod overrides;
 mod units;
 use units::consts::EvalSlot;
+pub(crate) use units::handles::HandleUse;
 use units::{declared, driver, memo};
 mod names;
 mod path;
@@ -152,6 +154,7 @@ use tywalk::*;
 use value::*;
 
 use flow::*;
+use led::Led;
 use path::{Footprint, ParamFoot, Root, Step};
 use places::Site;
 use shared::Shared;
@@ -1160,8 +1163,14 @@ impl<'p> Checker<'p> {
     /// A diagnostic whose message names `rewrite` in the author's text (`Diag::rewrite`).
     #[track_caller]
     fn err_rewrite(&mut self, rule: Rule, span: Span, msg: String, rewrite: Rewrite) {
+        self.err_helped(rule, span, msg, Some(rewrite));
+    }
+
+    /// The same, where there may be no rewrite to name.
+    #[track_caller]
+    fn err_helped(&mut self, rule: Rule, span: Span, msg: String, rewrite: Option<Rewrite>) {
         if let Some(i) = self.err_blamed(rule, span, msg, Vec::new(), Blame::new()) {
-            self.diags[i].rewrite = Some(Box::new(rewrite));
+            self.diags[i].rewrite = rewrite.map(Box::new);
         }
     }
 

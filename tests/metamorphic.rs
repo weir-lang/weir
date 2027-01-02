@@ -2606,6 +2606,7 @@ impl Collector<'_> {
                         mangle_inst(g, &args)
                     });
                     out.structs.push(StructDecl {
+                        exported: decl.exported,
                         name: inst,
                         // Reflection yields the generic declaration's name.
                         shown: Some(decl.shown_name().to_string()),
@@ -2641,6 +2642,7 @@ impl Collector<'_> {
                         })
                         .collect();
                     out.enums.push(EnumDecl {
+                        exported: decl.exported,
                         name: inst,
                         shown: Some(decl.shown_name().to_string()),
                         tparams: Vec::new(),

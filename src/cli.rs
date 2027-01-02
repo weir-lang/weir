@@ -18,7 +18,9 @@ use crate::interp::{self, Exploration, ExploreBudget, Forced, Limits, Step, Stop
 use crate::kept;
 use crate::native::manifest::{About, Origin};
 use crate::native::mir::InstanceCount;
-use crate::native::{BuildError, BuildOpts, DebugInfo, EmitOpts, Feature, OptLevel, Remarks};
+use crate::native::{
+    BuildError, BuildOpts, DebugInfo, EmitOpts, Feature, Library, LibraryKind, OptLevel, Remarks,
+};
 use crate::native::{ClaimMode, Sanitizer, Target};
 use crate::package::Packages;
 use crate::por::Reduction;
@@ -107,6 +109,8 @@ pub enum Command {
         out: Option<String>,
         /// `--manifest <path>`: the build's assumption ledger (systems.md §26.7).
         manifest: Option<String>,
+        /// `--header <path>`: the C header of the library `--lib` makes.
+        header: Option<String>,
     },
     /// Prints one fact of the check about an item or a position.
     Query(Query),
@@ -146,6 +150,8 @@ pub struct BuildArgs {
     /// `--assume-claims`, `--check-claims`: what the binary does with each claim
     /// (`native::ClaimMode`).
     pub claims: ClaimMode,
+    /// `--lib`: a library of the exports.
+    pub library: Option<LibraryKind>,
 }
 
 impl BuildArgs {
@@ -160,6 +166,7 @@ impl BuildArgs {
         libs: Vec::new(),
         confine: false,
         claims: ClaimMode::Stated,
+        library: None,
     };
 
     fn opts(&self) -> BuildOpts<'_> {
@@ -177,6 +184,7 @@ impl BuildArgs {
             sealed: false,
             claims: self.claims,
             cost: false,
+            library: None,
         }
     }
 }
@@ -776,11 +784,29 @@ fn command(
             cost,
             out: path,
             manifest,
+            header,
         } => {
             let idx = index(Gate::Checked, err)?;
+            let name = library_name(entry, packages.package_name(an.entry_file()));
+            let library = args.library.map(|kind| Library { kind, name });
+            if let Some(why) = library.and_then(|lib| not_a_library(&idx, lib)) {
+                let _ = writeln!(err, "{entry}: {why}");
+                return Ok(Exit::Refused);
+            }
+            let text = match header {
+                Some(to) => match crate::native::header::text(&idx, sources, name) {
+                    Ok(text) => Some((to, text)),
+                    Err(why) => {
+                        let _ = writeln!(err, "{entry}: {why}");
+                        return Ok(Exit::Refused);
+                    }
+                },
+                None => None,
+            };
             let opts = BuildOpts {
                 cost: cost.is_some(),
                 sealed: packages.sealed(an.entry_file()),
+                library,
                 ..args.opts()
             };
             let reports = Reports {
@@ -821,15 +847,37 @@ fn command(
                 origin: &origin,
             };
             let manifest = manifest.as_deref().map(|m| (m, &about));
-            build(
+            let file = library.map(|lib| lib.kind.file(lib.name));
+            let built = build(
                 &idx,
                 opts,
                 reports,
-                path.as_deref(),
+                path.as_deref().or(file.as_deref()),
                 manifest,
                 sources,
                 (out, err),
-            )
+            );
+            if built == Exit::Ok
+                && args.library == Some(LibraryKind::Static)
+                && !args.libs.is_empty()
+            {
+                let libs: Vec<String> = args.libs.iter().map(|l| format!("`-l{l}`")).collect();
+                let _ = writeln!(
+                    err,
+                    "note: a program that links this library links {} too",
+                    libs.join(", ")
+                );
+            }
+            let Some((to, text)) = text.filter(|_| built == Exit::Ok) else {
+                return Ok(built);
+            };
+            match std::fs::write(to, text) {
+                Ok(()) => Exit::Ok,
+                Err(e) => {
+                    let _ = writeln!(err, "{to}: {e}");
+                    Exit::Toolchain
+                }
+            }
         }
         Command::Query(q) => match pkg.is_empty().then(|| query::answer(an, q)) {
             Some(Ok(text)) => {
@@ -846,6 +894,40 @@ fn command(
             }
         },
     })
+}
+
+/// The library's name of the program at `entry`: its package's, or the file's in no package.
+fn library_name<'a>(entry: &'a str, package: Option<&'a str>) -> &'a str {
+    let stem = || (std::path::Path::new(entry).file_stem()).and_then(|s| s.to_str());
+    package.or_else(stem).unwrap_or_default()
+}
+
+/// Why `prog` makes no library `lib`; `None` where it does.
+fn not_a_library(prog: &Index<'_>, lib: Library<'_>) -> Option<String> {
+    let name = lib.name;
+    let word = |c: char| c == '_' || c.is_ascii_alphanumeric();
+    if !name.chars().all(word) || name.starts_with(|c: char| c.is_ascii_digit()) || name.is_empty()
+    {
+        return Some(format!(
+            "a library's C names start with its own, and `{name}` is no C identifier: name the file or the package so that it is one"
+        ));
+    }
+    let mut exports = prog.program().fns.iter().filter_map(|f| f.export.as_ref());
+    if let Some(s) = exports.clone().find(|s| crate::native::header::is_taken(s)) {
+        return Some(format!(
+            "C or C++ has the word `{s}` itself, so no host could call the export: give it another name by `link \"…\"`"
+        ));
+    }
+    let hook = format!("{name}_panic");
+    match exports.next() {
+        None => Some(
+            "`--lib` makes a library of the functions C may call, and there is none: write `export \"C\" fn`".into(),
+        ),
+        Some(first) if std::iter::once(first).chain(exports).any(|s| *s == hook) => Some(format!(
+            "`{hook}` is the function the host defines to hear of a panic: name the export another way"
+        )),
+        Some(_) => None,
+    }
 }
 
 /// `weir test`'s options: how each test runs, and which do.

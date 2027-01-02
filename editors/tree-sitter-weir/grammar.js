@@ -485,6 +485,7 @@ module.exports = grammar({
     struct_item: $ => seq(
       repeat($.attribute_item),
       optional($.visibility_modifier),
+      optional($._exported),
       'struct',
       field('name', alias($.identifier, $.type_identifier)),
       optional(field('type_parameters', $.type_parameters)),
@@ -540,6 +541,7 @@ module.exports = grammar({
     enum_item: $ => seq(
       repeat($.attribute_item),
       optional($.visibility_modifier),
+      optional($._exported),
       'enum',
       field('name', alias($.identifier, $.type_identifier)),
       optional(field('type_parameters', $.type_parameters)),
@@ -719,12 +721,14 @@ module.exports = grammar({
       seq('*', field('pointer', $.identifier)),
     )),
 
+    // Before a `fn` C calls (W-Export), or a type C has by a handle (R-ExportHandle).
+    _exported: $ => seq('export', field('abi', $.string_literal)),
+
     // `export "C" fn f(…) { … }`: a function C calls by name (W-Export).
     export_item: $ => seq(
       repeat($.attribute_item),
       optional($.visibility_modifier),
-      'export',
-      field('abi', $.string_literal),
+      $._exported,
       $._function_head,
       optional($.extern_link),
       field('body', $.block),

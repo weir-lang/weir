@@ -3,7 +3,9 @@
 //
 //   weir test --native selfhost/fuzz/fuzz_test.weir
 use std::buf::{Buf};
+use std::deque::{Deque};
 use std::rand::{Xoshiro, XoshiroRandom};
+use std::string::{String};
 use std::test::{assert, assert_eq};
 use check::report::{Rule};
 use fuzz::batch::{broken, together};
@@ -13,6 +15,7 @@ use fuzz::mutate::{Edit, edit};
 use fuzz::shrink::{shrink};
 use fuzz::tokens::{Shape, Toks};
 use fuzz::verdict::{Verdict, judged};
+use fuzz::watch::{Children, Sums, begun, done, watched};
 
 const STALE: &[u8] = b"fn main() -> Int { let a = 1; let r = &a; let unread = 7; a = 2; if unread < 8 { *r } else { 0 } }";
 
@@ -102,4 +105,91 @@ fn a_number_is_always_the_same_program() with Alloc, Panic {
         let (a, b) = (drawn(), drawn());
         assert(a == b && Shape::of(&Toks::of(&a)).is_some(), "it has a shape")
     }
+}
+
+// Children that judge 4 programs at a time, two such at once, and halt on 9 and on what is made of it, 10 and 11.
+// `said`: what the one that runs has to say yet, and whether it comes to its end.
+handler Halting(mut ran: &mut Int, mut said: Deque<Buf<u8>>, mut well: Bool) for Children with
+    Alloc,
+    Panic,
+{
+    tail fn starts(a) {
+        *self.ran += 1;
+        self.well = true;
+        let size = if a.single { 1 } else { 4 };
+        let one = Sums::new();
+        one.made = size;
+        one.rules.push(size);
+        let n = a.first;
+        while n < a.first + a.count {
+            // The one beside it is begun too, and its end is lost with the other's.
+            let two = [n, n + size];
+            let both = if a.single { &two[..1] } else { &two[..] };
+            for &b in both { self.said.push_back(line(&begun(b))) };
+            let halts = if a.single {
+                n == 9 || a.past != Some(9) && 9 < n && n < 12
+            } else {
+                n <= 9 && 9 < n + 2 * size
+            };
+            if halts {
+                self.well = false;
+                return
+            };
+            for &b in both { self.said.push_back(line(&done(b, &one))) };
+            if n == 0 { self.said.push_back(Buf::from_slice(b"// a finding")) };
+            n += size * both.len().wrap::<u64>()
+        }
+    }
+    tail fn says(to) {
+        let Some(l) = self.said.pop_front() else { return false };
+        to.clear();
+        to.extend_from_slice(&l);
+        true
+    }
+    tail fn ends() {
+        self.well
+    }
+}
+
+fn line(s: &String) -> Buf<u8> with Alloc {
+    Buf::from_slice(s.as_bytes())
+}
+
+#[test]
+fn a_halt_costs_the_program_it_is_on() with Alloc, Panic {
+    let (ran, told) = (0, 0);
+    let w = {
+        with Halting(&mut ran, Deque::new(), true);
+        watched(0, 24, 4, |l| if l == b"// a finding" { told += 1 })
+    };
+    assert_eq(&w.halts[..], &[9]);
+    assert(w.stuck.is_none(), "it goes to the end");
+    assert_eq(w.sums.made, 23);
+    assert_eq(&w.sums.rules[..], &[23]);
+    assert_eq(told, 1);
+    // At once, the two lost by themselves, one of them again past 9, and the rest.
+    assert_eq(ran, 5)
+}
+
+// One that ends before it begins a program.
+handler Gone(mut ran: &mut Int) for Children {
+    tail fn starts(_a) {
+        *self.ran +%= 1
+    }
+    tail fn says(_to) {
+        false
+    }
+    tail fn ends() {
+        false
+    }
+}
+
+#[test]
+fn one_that_ends_at_no_program_is_not_run_for_ever() with Alloc, Panic {
+    let ran = 0;
+    let w = {
+        with Gone(&mut ran);
+        watched(0, 24, 4, |_| ())
+    };
+    assert(w.stuck.is_some() && ran == 1, "it says so")
 }
