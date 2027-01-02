@@ -3,7 +3,7 @@
 use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::OWNER_UNSEEN;
 use super::holders::PosKind;
-use super::loanstate::{LoanPlace, Receiver};
+use super::loanstate::{LoanPlace, Receiver, Route};
 use super::places::{Landing, RegionStore};
 use super::raw::lent_msg;
 use super::targets::Taken;
@@ -461,6 +461,8 @@ impl Captures {
             ensures: super::factstate::Ensured::default(),
             subjects: BTreeMap::new(),
             subject_lets: BTreeMap::new(),
+            literals: BTreeMap::new(),
+            literal_lets: BTreeMap::new(),
             destroyed_tparams: BTreeSet::new(),
             stored_tparams: BTreeMap::new(),
             destroy_pools: RefCell::default(),
@@ -468,7 +470,9 @@ impl Captures {
             cap_writes: BTreeSet::new(),
             region_writes: BTreeSet::new(),
             raw_writes: false,
-            unsafe_code: false,
+            unsafe_code: None,
+            unsafe_store: None,
+            unfollowed: ctx.unfollowed.clone(),
             region_locals: RefCell::default(),
             escaped: BTreeSet::new(),
         }
@@ -1557,7 +1561,7 @@ impl<'p> Checker<'p> {
                         "this writes, through the `&mut`s {i} holds, what a cross-thread child captures"
                     )
                 };
-                self.write_beside(ctx, flow, (&to, None), a.span, msg);
+                self.write_beside(ctx, flow, (&to, Some(&info.origins)), a.span, msg);
             }
             out.writers.push(writer);
             let at_literal = literal_value(a).then(|| {
@@ -1629,6 +1633,16 @@ impl<'p> Checker<'p> {
                 o.clone_from(flow.origins(*p));
             }
         }
+        // A shared borrow read out of a place is no borrow of what it was held in.
+        for (i, a) in args.iter().enumerate() {
+            if let (Some(own), Ty::Borrow(Mutability::Shared, ..)) = (&out.lent[i], &out.tys[i])
+                && a.is_place()
+            {
+                let there = flow.reach(own);
+                let stands = |x: &usize| ctx.locals[*x].kind == LocalKind::Referent;
+                out.origins[i].retain(|x| !stands(x) || there.contains(x));
+            }
+        }
         let literals = out.at_literal.iter_mut().flatten();
         for (id, o) in literals.filter_map(|l| l.copies.as_mut()) {
             o.clone_from(flow.origins(*id));
@@ -1683,7 +1697,10 @@ impl<'p> Checker<'p> {
                         || (ctx.scoped_caps().map(|(_, c)| c))
                             .any(|c| c.node.is_some_and(|n| held.contains(&n)) && self.cap_holds(c))
                 };
-                let behind = |ctx: &Ctx, b: &BTreeSet<usize>| self.behind_mut(ctx, flow, b);
+                let behind = |ctx: &Ctx, b: &BTreeSet<usize>| match past {
+                    true => self.behind_mut(ctx, flow, b),
+                    false => BTreeSet::new(),
+                };
                 ctx.kept_loan(flow, a, &out.origins[i], (behind, beside))
             } else {
                 None
@@ -1863,9 +1880,15 @@ impl<'p> Checker<'p> {
                     };
                     paths.iter().flat_map(below).collect()
                 });
+                // Past that place, where the `&mut`s held there lend.
+                let past = match (&c, borrows) {
+                    (Some(_), _) => BTreeSet::new(),
+                    (None, true) => ctx.held_exclusive(flow, &ctx.contents(flow, &a.origins[i])),
+                    (None, false) => ctx.held_exclusive(flow, &a.origins[i]),
+                };
                 let written = (args.get(i).filter(|_| c.is_none()))
                     .and_then(|x| self.callee_shapes(ctx, x, t));
-                self.retire_variants_by(ctx, flow, &g.writes, &writers, (written, &at));
+                self.retire_variants_by(ctx, flow, &g.writes, &writers, (written, (&at, &past)));
             }
         }
         // A capability's instance reaches region storage only through its state, which keeps
@@ -3405,6 +3428,19 @@ impl<'p> Checker<'p> {
         iflow
             .facts
             .retain_terms(|t| matches!(t, factstate::Term::Ghost(_) | factstate::Term::Zero));
+        // The ways to what they lead to (R-Loan clause 30), where they were named from, captured or
+        // not: one that may lead elsewhere by the time the body runs has none (`way_behind`).
+        let named = |x: usize| cap.inner(x).unwrap_or(Route::outside(x));
+        iflow.routes = (flow.routes.iter())
+            .filter_map(|(&l, r)| {
+                let r = Route {
+                    of: named(r.of),
+                    at: r.at.clone(),
+                    by: r.by.iter().map(|&x| named(x)).collect(),
+                };
+                Some((cap.inner(l)?, r))
+            })
+            .collect();
         // Origins of captured locals, re-indexed into the closure.
         for (nid, &id) in cap.outers() {
             iflow.set_origins(
@@ -3865,7 +3901,8 @@ impl<'p> Checker<'p> {
         if inner.raw_writes {
             self.note_raw_write(ctx);
         }
-        ctx.unsafe_code |= inner.unsafe_code;
+        ctx.unsafe_code = ctx.unsafe_code.or(inner.unsafe_code);
+        ctx.unsafe_store = ctx.unsafe_store.or(inner.unsafe_store);
         // So is what it does to values of this code's type parameters: destroy them
         // (R-TypeBound clause 9), or hand them to code with its own pool.
         let destroys = inner.destroyed_tparams.clone();
@@ -4386,6 +4423,7 @@ impl<'p> Checker<'p> {
         let mut there = ctx.storage_reach(flow, own);
         there.retain(|&s| {
             ctx.locals[s].kind != LocalKind::Frame
+                && !self.hides_only(ctx, s)
                 && (ctx.stood_ty(s)).is_none_or(|t| self.idx.may_borrow_into_own_shape(ret, t))
         });
         self.shape_of(ctx, there, false)
@@ -6579,10 +6617,24 @@ impl<'p> Checker<'p> {
                 || (f.tparams.iter())
                     .any(|tp| tp.bound.sort == ParamSort::Region && tp.name == slot)
         };
-        let (params, at) = (
-            f.params.iter().map(|p| &p.ty),
-            (&mut inst, CallSlots::Signature),
-        );
+        // The `_` of a root's signature is the heap, to its callers as to its body (R-Home clause 2).
+        let (mut caps_of, mut params_of) = (Cow::Borrowed(f.caps), Vec::new());
+        if f.root {
+            inst.fix(AMBIENT, prelude::HEAP, &|| ambient(callee), true);
+            for p in caps_of.to_mut() {
+                let home = p.region.take().filter(|r| r != AMBIENT);
+                p.region = Some(home.unwrap_or_else(|| prelude::HEAP.into()));
+                for (t, _) in &mut p.effect_args {
+                    *t = t.subst_region(AMBIENT, prelude::HEAP);
+                }
+            }
+            params_of = (f.params.iter())
+                .map(|p| p.ty.subst_region(AMBIENT, prelude::HEAP))
+                .collect();
+        }
+        let params = (f.params.iter().map(|p| &p.ty).enumerate())
+            .map(|(i, t)| params_of.get(i).unwrap_or(t));
+        let at = (&mut inst, CallSlots::Signature);
         // An owner argument is in the region it brings (above), a new owner's fresh one too, so
         // the brand its parameter writes is paired with that region (R-Home clause 6).
         let at_regions: Cow<[Ty]> = if owner_regions.iter().any(Option::is_some) {
@@ -6594,7 +6646,7 @@ impl<'p> Checker<'p> {
         };
         self.fix_call_slots(
             at,
-            (f.caps, &got),
+            (&caps_of, &got),
             (params, &at_regions),
             (&admits, words),
             span,
@@ -9490,7 +9542,7 @@ impl<'p> Checker<'p> {
             };
             let (mut deps, mut copies, mut values) = (BTreeSet::new(), Vec::new(), Vec::new());
             for (o, ty) in &c.moved {
-                self.task_copy((ctx, flow), (o, ty), (&mut deps, &mut copies));
+                self.task_copy((ctx, flow), (o, ty, None), (&mut deps, &mut copies));
                 values.push(ty.clone());
             }
             // A `copy` capture is copied where the literal is written, before later arguments
@@ -9502,7 +9554,12 @@ impl<'p> Checker<'p> {
                     let origins = (at_literal.into_iter().flat_map(|l| &l.origins))
                         .find_map(|(x, o)| (*x == id).then_some(o))
                         .unwrap_or_else(|| flow.origins(id));
-                    self.task_copy((ctx, flow), (origins, l.ty()), (&mut deps, &mut copies));
+                    // By the way the local leads, if it holds still what the copy does.
+                    let way = (origins == flow.origins(id))
+                        .then(|| self.way_behind(ctx, flow, id))
+                        .flatten();
+                    let of = (origins, l.ty(), way);
+                    self.task_copy((ctx, flow), of, (&mut deps, &mut copies));
                     values.push(l.ty().clone());
                 } else {
                     deps.insert(id);
@@ -9571,8 +9628,8 @@ impl<'p> Checker<'p> {
     fn task_copy(
         &self,
         (ctx, flow): (&Ctx, &Flow),
-        (o, ty): (&BTreeSet<usize>, &Ty),
-        (deps, copies): (&mut BTreeSet<usize>, &mut Vec<(BTreeSet<usize>, Ty)>),
+        (o, ty, way): (&BTreeSet<usize>, &Ty, Option<Route>),
+        (deps, copies): (&mut BTreeSet<usize>, &mut Vec<TaskCopy>),
     ) {
         let mut named = Vec::new();
         ty.held_regions(&mut named);
@@ -9587,7 +9644,7 @@ impl<'p> Checker<'p> {
         });
         let held = o.iter().copied().chain(owners);
         if self.has_mut_borrow(ty) || !self.value_handles(ty).is_empty() {
-            copies.push((held.collect(), ty.clone()));
+            copies.push((held.collect(), ty.clone(), way));
         } else {
             deps.extend(held);
         }
@@ -9721,7 +9778,7 @@ impl<'p> Checker<'p> {
         let mut deps = &task.deps | &ctx.reentry_deps(&task.enters);
         if !ctx.withs.contains(&info.level) {
             // Its own instance outlives it, and what its bound has its `with` inside.
-            let all = (task.copies.iter().flat_map(|(o, _)| o))
+            let all = (task.copies.iter().flat_map(|(o, ..)| o))
                 .chain(&deps)
                 .copied()
                 .collect();
@@ -9784,7 +9841,7 @@ impl<'p> Checker<'p> {
             return None;
         }
         let span = task.span;
-        for (held, ty) in &task.copies {
+        for (held, ty, way) in &task.copies {
             let id = ctx.locals.len();
             ctx.locals.push(LocalInfo::new(
                 "task copy",
@@ -9795,6 +9852,9 @@ impl<'p> Checker<'p> {
             ));
             flow.set(id, true);
             flow.set_origins(&ctx.locals, id, held.clone());
+            if let Some(way) = way {
+                flow.routes.insert(id, way.clone());
+            }
             ctx.scopes[s].push(("<task copy>".into(), Binding::Local(id)));
             deps.insert(id);
         }
@@ -9938,9 +9998,11 @@ impl<'p> Checker<'p> {
                             }
                         }
                         let task = match self.has_mut_borrow(t) {
-                            true => {
-                                task(BTreeSet::new(), vec![(o.clone(), t.clone())], VecSet::new())
-                            }
+                            true => task(
+                                BTreeSet::new(),
+                                vec![(o.clone(), t.clone(), None)],
+                                VecSet::new(),
+                            ),
                             false => task(o.clone(), Vec::new(), VecSet::new()),
                         };
                         Task { backs, ..task }

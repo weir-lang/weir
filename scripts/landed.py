@@ -18,6 +18,9 @@ keep, `<checkout>-landing` and `<checkout>-background`, never do. What its `.git
 `refs/weir/landed/<branch>/<commit>`: `git branch <name> <that ref>` has it back. Nothing is forced.
 
 On GitHub a run's branch goes once its commit has landed, or after a week, when what the run kept is gone.
+
+With them goes what builds left on this host that none will read again (scripts/spent.py): what no worktree
+uses of Lean's cache, a week old, and the copies of a mutation pass that was killed.
 """
 
 import argparse
@@ -29,9 +32,12 @@ import subprocess
 import sys
 import time
 
+import spent
+
 # As long as gate.yml keeps what a run leaves.
 RUN_DAYS = 7
 RUNS = ("gate/", "bless/")
+SPENT_DAYS = 7
 # The trees that `just land` and `just background` make beside the checkout and build in again each time.
 RECIPES = ("-landing", "-background")
 
@@ -109,6 +115,12 @@ def worktrees() -> list[Worktree]:
     return found
 
 
+def tree_paths() -> list[str]:
+    """Every worktree, the checkout too."""
+    found = git("worktree", "list", "--porcelain").splitlines()
+    return [l.removeprefix("worktree ") for l in found if l.startswith("worktree ")]
+
+
 def stands() -> list[tuple[str, str]]:
     """Where each process stands, and what it runs: (path, `<name> <pid>`)."""
     found = []
@@ -154,6 +166,15 @@ def retire(b: Branch) -> bool:
     return subprocess.run(["git", "update-ref", "-d", f"refs/heads/{b.name}", b.tip]).returncode == 0
 
 
+def size(paths: list[pathlib.Path]) -> float:
+    """In GiB, by the blocks of each file: clones share some, and less comes free."""
+    total = 0
+    for p in paths:
+        each = p.rglob("*") if p.is_dir() else [p]
+        total += sum(f.stat(follow_symlinks=False).st_blocks * 512 for f in each)
+    return total / 2**30
+
+
 def runs(landed: Landed, into: str) -> list[str]:
     """The branches of runs on GitHub that are of no more use."""
     done = []
@@ -173,6 +194,7 @@ def main() -> int:
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--idle", type=float, default=24)
     ap.add_argument("--into", default="master")
+    ap.add_argument("--scratch", type=pathlib.Path, default="/var/tmp", help="where mutation passes work")
     o = ap.parse_args()
     common = pathlib.Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").strip())
     remote = "origin" in git("remote").split()
@@ -201,6 +223,8 @@ def main() -> int:
     old = time.time() - o.idle * 3600
     done = [b for b in all_branches if b.tip in landed and b.name not in held and b.touched < old]
     on_github = runs(landed, o.into) if remote else []
+    leaving = {w.path for w in going}
+    left = spent.spent([t for t in tree_paths() if t not in leaving], o.scratch, SPENT_DAYS)
 
     if not o.clean:
         for what, names in (
@@ -215,6 +239,9 @@ def main() -> int:
             f"landed: {len(going)} worktrees, {len(done)} branches and {len(on_github)} on GitHub would go"
             f" (--clean); {len(staying)} worktrees of landed commits stay"
         )
+        for what, paths in left.items():
+            if paths:
+                print(f"spent: {len(paths)} files and directories {what}, {size(paths):.0f} GiB, would go")
         return 0
 
     free = shutil.disk_usage(common).free
@@ -223,11 +250,13 @@ def main() -> int:
     retired = [b for b in done if b.name not in stuck and retire(b)]
     if on_github and subprocess.run(["git", "push", "-q", "origin", "--delete", *on_github]).returncode != 0:
         on_github = []
+    for paths in left.values():
+        spent.remove(paths)
     freed = (shutil.disk_usage(common).free - free) / 2**30
     lately = sum(why.startswith("touched") for _, why in staying)
     print(
-        f"landed: {len(gone)} worktrees ({freed:.0f} GiB), {len(retired)} branches and {len(on_github)} on GitHub"
-        f" removed; {len(staying)} worktrees of landed commits stay, {lately} touched lately"
+        f"landed: {len(gone)} worktrees, {len(retired)} branches and {len(on_github)} on GitHub removed,"
+        f" {freed:.0f} GiB freed; {len(staying)} worktrees of landed commits stay, {lately} touched lately"
     )
     return 0
 

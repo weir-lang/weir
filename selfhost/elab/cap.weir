@@ -19,7 +19,7 @@ use elab::infer::{Lit};
 use elab::name::{ALLOC, FREE, HEAP, HOME, LOCK, MAIN, Name, PANIC, THROW};
 use elab::place::{bind_types};
 use elab::naming::{renumber};
-use elab::prog::{CanonId, Effect, Fn, HandlerText, Item, Kin, PRELUDE, Sort, TParam};
+use elab::prog::{CanonId, Effect, Fn, HandlerText, Head, Item, Kin, PRELUDE, Sort, TParam};
 use elab::rowtab::{Row, row_here, supplies};
 use elab::show;
 use elab::sig::{head};
@@ -792,7 +792,7 @@ fn serves(cx: &mut Cx, id: CanonId, want: List<TyId>, depth: Option<u32>) -> Boo
     let s = cx.infer.trial();
     let b = fresh(cx, c.tparams);
     let got = cx.types.subst_all(c.args, &b);
-    if cx.infer.matches(&cx.types, want, got) {
+    if cx.infer.matches(&cx.types, want, got) && all_sized(cx, &b) {
         determine(cx, c.tparams, &b);
         if depth.is_none_or(|d| bounds_hold(cx, c.tparams, &b, d)) {
             cx.infer.keep(s);
@@ -842,9 +842,23 @@ pub fn may_serve(cx: &mut Cx, e: EffectId, t: TyId) -> Bool with Alloc, Panic {
         let c = cx.prog.canon(id);
         next = c.next;
         let target = cx.types.tys(c.args)[0];
-        if cx.types.get(target) is Ty::Param(_) || head(cx, target) == of { return true }
+        if cx.types.get(target) is Ty::Param(_) || is_formed(cx, target, of, t) { return true }
     };
     false
+}
+
+// Whether `target`, an impl's, is of the form of `t`, whose head is `of`: a borrow has none, nor has
+// an array, and a `&T` is no view.
+fn is_formed(cx: &mut Cx, target: TyId, of: Option<Head>, t: TyId) -> Bool with Alloc, Panic {
+    if head(cx, target) != of { return false };
+    match (cx.types.get(target), cx.form_of(t)) {
+        (_, Ty::Var(_)) => true,
+        (Ty::Borrow(_, a, _), Ty::Borrow(_, b, _)) => {
+            !(cx.types.get(a) is Ty::Param(_) && cx.form_of(b) is Ty::Slice(_))
+        },
+        (Ty::Borrow(_, _, _), _) | (_, Ty::Borrow(_, _, _)) => false,
+        _ => true,
+    }
 }
 
 // The types that the impls of trait `e` for a target of the form of `t` take as argument `j`.
@@ -856,7 +870,7 @@ pub fn taken(cx: &mut Cx, e: EffectId, t: TyId, j: usize) -> Buf<TyId> with Allo
         let c = cx.prog.canon(id);
         next = c.next;
         let target = cx.types.tys(c.args)[0];
-        if !(cx.types.get(target) is Ty::Param(_) || head(cx, target) == of) { continue };
+        if !(cx.types.get(target) is Ty::Param(_) || is_formed(cx, target, of, t)) { continue };
         if let Some(&t) = cx.types.tys(c.args).get(j) { out.push(t) }
     };
     out
@@ -878,6 +892,12 @@ pub fn serves_method(cx: &mut Cx, f: FnId, this: TyId) -> Bool with Alloc, Panic
     };
     cx.infer.undo(s);
     ok
+}
+
+// Whether each type parameter of `b` stands for a sized type, as one does: an `impl for &T` serves
+// no `&[u8]`.
+pub fn all_sized(cx: &Cx, b: &Binds) -> Bool with Panic {
+    b.types.iter().all(|x| !(cx.form_of(x.1) is Ty::Slice(_)))
 }
 
 // The parameters `ps` at variables.

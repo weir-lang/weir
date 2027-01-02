@@ -1,0 +1,38 @@
+// surface-only R-write-through-an-mut-held-beside-a-view-of-it ❌ what another value borrows of the storage that the held `&mut` lends ends at the call (R-Loan clause 14, decision 17856)
+//~ ERROR R-Loan @30
+use std::buf::{Buf};
+
+struct Reader {
+    text: Buf<Int>,
+    plan: Buf<Int>,
+}
+
+struct Row {
+    text: &[Int],
+    plan: &mut Buf<Int>,
+}
+
+fn first(s: &[Int]) -> Int {
+    if let [x, ..] = s { *x } else { 0 }
+}
+
+fn touch(row: &mut Row) -> Int with Alloc {
+    for _ in 0..9 { row.plan.push(1) };
+    first(row.text)
+}
+
+impl Reader {
+    fn row(&mut self) -> Int with Alloc {
+        let w = Row { text: &self.text[..], plan: &mut self.plan };
+        let seen = &w.plan[..];
+        let n = touch(&mut w);
+        // `seen` may lie in the elements that `plan` had before they moved.
+        n +% first(seen)
+    }
+}
+
+fn main() -> Int with Alloc {
+    let r = Reader { text: Buf::new(), plan: Buf::new() };
+    r.plan.push(2);
+    r.row()
+}

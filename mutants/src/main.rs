@@ -188,6 +188,9 @@ fn pass() -> Result<u8, String> {
     let threads = (cores / jobs).max(1);
     let scratch = std::env::temp_dir().join(format!("weir-mutants-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+    if !o.keep {
+        exec::clear_when_stopped(&scratch);
+    }
     let result = run_pass(&o, &root, &scratch, cores, jobs, threads);
     if o.keep {
         eprintln!("weir-mutants: scratch trees kept in {}", scratch.display());

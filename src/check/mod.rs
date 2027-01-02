@@ -1200,6 +1200,25 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// R-Canon that comes down to `root`, a trait and the arguments nothing declares it at, when
+    /// it does (`Diag::lacks`, `Diag::missing_impl`).
+    #[track_caller]
+    fn err_lacking(
+        &mut self,
+        span: Span,
+        msg: String,
+        surface: Option<String>,
+        root: Option<reflect::Root<'_>>,
+        served: &str,
+    ) {
+        let missing = root.and_then(|r| self.missing_impl(r, span, served));
+        let lacks = root.map(|(e, args, n)| Box::new((e.to_string(), args.to_vec(), n)));
+        if let Some(i) = self.err_blamed(Rule::Canon, span, msg, Vec::new(), Blame::new()) {
+            let d = &mut self.diags[i];
+            (d.surface, d.missing_impl, d.lacks) = (surface, missing, lacks);
+        }
+    }
+
     /// A failure that needs the capability facts `blame` (R-Bound): where inference may
     /// narrow a bound to remove one of them, the failure becomes a constraint instead. Returns
     /// the index of the diagnostic it is reported in, if reported.

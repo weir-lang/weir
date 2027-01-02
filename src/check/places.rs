@@ -1165,7 +1165,7 @@ impl<'p> Checker<'p> {
         flow: &mut Flow,
         targets: &BTreeSet<usize>,
     ) {
-        self.retire_variants_by(ctx, flow, targets, &[], (None, &[]));
+        self.retire_variants_by(ctx, flow, targets, &[], (None, (&[], &BTreeSet::new())));
     }
 
     /// `retire_variants` for a write made through the `&mut` borrows `writers` (R-ShapeStable
@@ -1186,7 +1186,7 @@ impl<'p> Checker<'p> {
         flow: &mut Flow,
         targets: &BTreeSet<usize>,
         writers: &[usize],
-        (written, at): (Option<&Ty>, &[loanstate::Spot]),
+        (written, (at, past)): (Option<&Ty>, (&[loanstate::Spot], &BTreeSet<usize>)),
     ) {
         ctx.note_shape_write(targets);
         let hit: Vec<usize> = (targets.iter())
@@ -1344,7 +1344,7 @@ impl<'p> Checker<'p> {
                 apart.extend(holders.map(|h| (v, h)));
             }
         }
-        if !at.is_empty() {
+        if !at.is_empty() || !past.is_empty() {
             let at = self.shape_spots(ctx, at);
             for &t in targets {
                 let Some(&v) = ctx.nodes.variants.get(&t) else {
@@ -1353,8 +1353,22 @@ impl<'p> Checker<'p> {
                 let holders = (0..ctx.locals.len())
                     .filter(|h| flow.origins(*h).contains(&v) && !keep.contains(h))
                     .filter(|&h| {
-                        (ctx.borrowed_spots(flow, h, t)).is_some_and(|held| {
-                            loanstate::spots_apart(&self.shape_spots(ctx, &held), &at, Some(t))
+                        // Nothing else that `h` borrows lies where an `&mut` it holds lends.
+                        let own = flow.reach(flow.origins(h));
+                        let by: BTreeSet<usize> = past.intersection(&own).copied().collect();
+                        let lands = ctx.lent_spots(past);
+                        (ctx.borrowed_spots(flow, (h, t), &by)).is_some_and(|held| {
+                            let held = self.shape_spots(ctx, &held);
+                            let others = ctx.lent_spots(past.difference(&by));
+                            let others = self.shape_spots(ctx, &others);
+                            let there = |s: &loanstate::Spot| s.base.contains(&t);
+                            let apart = |at: &[loanstate::Spot]| {
+                                !at.iter().any(there) || loanstate::spots_apart(&held, at, Some(t))
+                            };
+                            held.iter().any(there)
+                                && at.iter().chain(&lands).any(there)
+                                && apart(&at)
+                                && apart(&others)
                         })
                     });
                 apart.extend(holders.map(|h| (v, h)));

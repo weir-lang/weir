@@ -446,9 +446,14 @@ impl<'p> Checker<'p> {
                     to
                 }
                 Ty::Borrow(_, to, _) => {
-                    let held = (matches!(b.kind, ExprKind::Var(_)) && n == 0)
-                        .then(|| self.held_route(ctx, flow, ctx.var_local(b)?))
-                        .flatten();
+                    let held = match &b.kind {
+                        _ if n > 0 => None,
+                        ExprKind::Var(_) => {
+                            (ctx.var_local(b)).and_then(|x| self.held_route(ctx, flow, x))
+                        }
+                        ExprKind::Field(..) => self.held_by(ctx, flow, b),
+                        _ => None,
+                    };
                     if let Some(held) = held {
                         r = held;
                     } else {
@@ -473,7 +478,118 @@ impl<'p> Checker<'p> {
         Some(r)
     }
 
-    /// The route of the one loan local `x`, a borrow, holds, where it points nowhere else.
+    /// The way to what the one `&mut` that a local holds leads to, `b` being its place there: no
+    /// field of the local says more than the loan the `&mut` holds.
+    fn held_by(&self, ctx: &Ctx, flow: &Flow, b: &Expr) -> Option<Route> {
+        let mut root = b;
+        while let ExprKind::Field(of, _) = &root.kind {
+            root = of;
+        }
+        let x = ctx.var_local(root).filter(|&x| !ctx.locals[x].captured)?;
+        if flow.routes.is_empty() || flow.routes.contains_key(&x) {
+            return None;
+        }
+        let mut held = Vec::new();
+        self.borrow_positions(ctx.locals[x].ty(), &mut held);
+        matches!(held[..], [Ty::Borrow(Mutability::Mut, ..)])
+            .then(|| self.way_behind(ctx, flow, x))
+            .flatten()
+    }
+
+    /// The way to all that the value in local `x` leads to by the `&mut`s it holds: some steps,
+    /// unknown, past where that value was named from, or past what the one loan it holds lends.
+    /// `None` where it holds several that do not say the same, one that says nothing, or one it
+    /// may hold or not (`Loan::repoint`).
+    pub(super) fn way_behind(&self, ctx: &Ctx, flow: &Flow, x: usize) -> Option<Route> {
+        // One that was given another `&mut`, or may have been, leads there too.
+        if flow.routes.is_empty() || flow.origins(x).iter().any(|l| ctx.may_hold_only(l)) {
+            return None;
+        }
+        let mut r = match flow.routes.get(&x) {
+            Some(part) => part.clone(),
+            None => self.held_route(ctx, flow, x)?,
+        };
+        if r.at.last() != Some(&Step::Any) {
+            r.at.push(Step::Any);
+        }
+        Some(r)
+    }
+
+    /// Of `atoms`, what code holding `by` reaches by a known way alone, with each way, and the rest:
+    /// what is `lost`, and what something it holds leads to by no way known. A local leads where
+    /// the `&mut`s in it do (`way_behind`), a loan where it lends.
+    pub(super) fn ways_to(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (by, lost): (&BTreeSet<usize>, &BTreeSet<usize>),
+        atoms: &BTreeSet<usize>,
+    ) -> (BTreeSet<usize>, Vec<(BTreeSet<usize>, Route)>) {
+        let mut rest = atoms.clone();
+        let mut ways = Vec::new();
+        if flow.routes.is_empty() {
+            return (rest, ways);
+        }
+        let holds = |x: &usize| {
+            let l = &ctx.locals[*x];
+            matches!(l.kind, LocalKind::Var(_)) && self.has_mut_borrow(l.ty())
+        };
+        // A closure leads where what it captured does.
+        let mut by = by.clone();
+        let mut work: Vec<usize> = by.iter().copied().collect();
+        while let Some(x) = work.pop() {
+            if matches!(ctx.locals[x].ty(), Ty::Fn(..)) {
+                work.extend((flow.origins(x).iter().copied()).filter(|&o| by.insert(o)));
+            }
+        }
+        let holders: Vec<usize> = by.iter().copied().filter(holds).collect();
+        let held: BTreeSet<usize> = (holders.iter())
+            .flat_map(|&x| flow.reach(flow.origins(x)))
+            .collect();
+        let loans: Vec<usize> = (by.iter().copied())
+            .filter(|x| ctx.nodes.loans.contains_key(x) && !held.contains(x))
+            .collect();
+        // What else it holds says nothing of its way.
+        let mut lost = lost.clone();
+        for x in by
+            .iter()
+            .filter(|x| !holds(x) && !ctx.nodes.loans.contains_key(x))
+        {
+            lost.extend(flow.reach(flow.origins(*x)));
+        }
+        let mut leads = |reached: BTreeSet<usize>, way: Option<Route>| {
+            let led: BTreeSet<usize> = (reached.intersection(atoms).copied())
+                .filter(|&x| ctx.locals[x].kind != LocalKind::Loan)
+                .collect();
+            match way {
+                _ if led.is_empty() => {}
+                Some(way) => ways.push((led, way)),
+                None => lost.extend(led),
+            }
+        };
+        for &x in &holders {
+            let reached = flow.reach(flow.origins(x));
+            leads(reached, self.way_behind(ctx, flow, x));
+        }
+        for l in ctx.top_loans(&loans) {
+            let loan = &ctx.nodes.loans[&l];
+            let mut reached = ctx.contents(flow, &loan.base);
+            reached.extend(loan.base.union(&loan.behind));
+            let way = flow.routes.get(&l).cloned().map(|mut r| {
+                r.at.push(Step::Any);
+                r
+            });
+            leads(reached, way);
+        }
+        for (led, _) in &mut ways {
+            led.retain(|x| !lost.contains(x));
+            rest.retain(|x| !led.contains(x));
+        }
+        ways.retain(|(led, _)| !led.is_empty());
+        (rest, ways)
+    }
+
+    /// The route of the one loan local `x` holds, where it points nowhere else.
     fn held_route(&self, ctx: &Ctx, flow: &Flow, x: usize) -> Option<Route> {
         if flow.routes.is_empty() {
             return None;
@@ -490,11 +606,7 @@ impl<'p> Checker<'p> {
         let lent = |x: &usize| {
             matches!(
                 ctx.locals[*x].kind,
-                LocalKind::Var(_)
-                    | LocalKind::Element
-                    | LocalKind::Variant
-                    | LocalKind::Generation
-                    | LocalKind::Loan
+                LocalKind::Element | LocalKind::Variant | LocalKind::Generation | LocalKind::Loan
             ) || r.by.contains(x)
                 || own.iter().any(|l| ctx.nodes.loans[l].base.contains(x))
         };
@@ -1131,7 +1243,12 @@ impl Ctx {
     /// where one of them lends storage `t` only behind an `&mut`, or `h` reaches a node that
     /// depends on itself (R-Escape clause 4), whose store put its own node where the loans it
     /// stored were.
-    pub(super) fn borrowed_spots(&self, flow: &Flow, h: usize, t: usize) -> Option<Vec<Spot>> {
+    pub(super) fn borrowed_spots(
+        &self,
+        flow: &Flow,
+        (h, t): (usize, usize),
+        but: &BTreeSet<usize>,
+    ) -> Option<Vec<Spot>> {
         let own = |n: &usize| flow.origins(*n).contains(n);
         let mut held: Vec<Spot> = Vec::new();
         if let Some(r) = self.nodes.elements.get(&h) {
@@ -1145,6 +1262,9 @@ impl Ctx {
                 .filter(|l| self.nodes.loans.contains_key(l))
                 .collect();
             for l in self.lent_from(&loans) {
+                if but.contains(&l) {
+                    continue;
+                }
                 let loan = &self.nodes.loans[&l];
                 if loan.behind.contains(&t) {
                     return None;
@@ -1156,6 +1276,34 @@ impl Ctx {
             }
         }
         Some(held)
+    }
+
+    /// The exclusive loans a value holding `origins` reaches: it writes past its own storage where
+    /// they lend.
+    pub(super) fn held_exclusive(&self, flow: &Flow, origins: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let excl = |l: &usize| self.nodes.loans.get(l).is_some_and(|l| l.excl);
+        flow.reach(origins).into_iter().filter(excl).collect()
+    }
+
+    /// Where exclusive loans `of` lend, what lies behind one at no known path. A call's result taken
+    /// through several of them lends below their places, and nowhere else.
+    pub(super) fn lent_spots<'a>(&self, of: impl IntoIterator<Item = &'a usize>) -> Vec<Spot> {
+        let of: BTreeSet<usize> = of.into_iter().copied().collect();
+        let mut out = Vec::new();
+        for loan in of.iter().map(|l| &self.nodes.loans[l]) {
+            let several = loan.path == [Step::Any] && loan.via.len() > 1;
+            if several && loan.behind.is_empty() && loan.via.is_subset(&of) {
+                continue;
+            }
+            out.extend(self.spots_of((&loan.base, &loan.path), loan.may.values()));
+            if !loan.behind.is_empty() {
+                out.push(Spot {
+                    base: loan.behind.clone(),
+                    path: Vec::new(),
+                });
+            }
+        }
+        out
     }
 
     /// The loans of `own` no other of them is taken through.

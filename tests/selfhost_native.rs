@@ -267,7 +267,7 @@ enum Verdict {
 }
 
 /// Programs `weir check` accepts that weirc's `--check` refuses.
-const CORE_REFUSED: [&str; 12] = [
+const CORE_REFUSED: [&str; 13] = [
     // As docs/core.md does (R-Loan clauses 21 and 28), and `weir check` is to: an element of a
     // call's result that lends nothing (spikes/r15753-round/findings.md 45).
     "tests/rust-oracle/borrowck/issue-17263.weir",
@@ -289,6 +289,7 @@ const CORE_REFUSED: [&str; 12] = [
     "tests/surface/accept/A-closure-performs-param-row.weir",
     "tests/surface/accept/A-loan-elements-of-two-halves.weir",
     "tests/surface/accept/A-loan-exchange-of-a-pointer-beside-another.weir",
+    "tests/surface/accept/A-loan-half-written-by-what-holds-it.weir",
     "tests/surface/accept/A-loan-two-muts-of-one-value-surface.weir",
 ];
 

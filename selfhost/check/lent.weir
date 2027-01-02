@@ -20,7 +20,7 @@ use check::drawn::{Drawn};
 use check::again;
 use check::again::{Again};
 use check::entering;
-use check::excl::{At, Below, Lending, Site, Spot, Stand, meets, only, own_field, param_at};
+use check::excl::{At, Lending, Site, Spot, Stand, Way, meets, only, own_field, param_at};
 use check::handing;
 use check::holds;
 use check::into;
@@ -29,7 +29,7 @@ use check::kind::{parts_of};
 use check::meets::{By, Hold, Meet, Whose, clause_of};
 use check::origin;
 use check::origin::{Act, Callee, Covers, InstId, Loan, NONE, NodeId, Row, ValId};
-use check::path::{ANY_FIELD, Place, SELF, Step, is_inline};
+use check::path::{Place, SELF, Step, is_inline};
 use check::ranges;
 use check::nature::{Nature};
 use check::report;
@@ -458,6 +458,12 @@ fn follow(cx: &mut Cx, all: &Follow) -> Option<(Run, Buf<Option<Path>>)> with Al
     };
     r.u.pointing = replace(&mut cx.pointing, Pointing::new());
     r.u.kept = ranges::apart(cx);
+    for x in &Buf::from_slice(&cx.here.trace.rows) {
+        let Takes(_, l) = x.act else { continue };
+        if l.capture && origin::is_local(l.place.root) {
+            r.u.captives.insert(r.dep(slot(l.place.root)));
+        }
+    };
     r.plans(cx);
     r.loops = loops(cx);
     enters(cx, &mut r);
@@ -564,11 +570,13 @@ fn passes(
         while let Some((to, s)) = goes.pop() {
             // A loop's next pass makes its values anew.
             if to <= i {
-                let first = cx.here.trace.nodes[to].vals;
+                let (first, last) = cx.here.trace.made_by(to, i);
                 r.u.web.forgets(
                     &mut s,
                     |w| match w {
-                        What::Made(v) | What::Copies(v) => usize::from(v) < first,
+                        What::Made(v) | What::Copies(v) => {
+                            usize::from(v) < first || last <= usize::from(v)
+                        },
                         _ => true,
                     },
                 )
@@ -935,7 +943,8 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             if v != NONE && !(cx.ty(t) is Ty::Borrow(_, _)) && cx.has_mut(t) {
                 let d = r.dep(slot(l));
                 let of = r.u.live(d);
-                r.u.used_whole(&of, ends);
+                let from = r.u.starts(d);
+                r.u.used_whole(&of, from.as_ref(), ends);
                 // A call judges its own operands (clause 16), and no copy is made of an `&mut` that only a
                 // type parameter holds.
                 let held: Buf<TyId> = Buf::new();
@@ -997,8 +1006,12 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
         Binds(l, v) | Passes(l, v) => {
             let to = r.dep(slot(l));
             let hs = r.of(v);
+            r.u.rebinds(to);
             r.u.put(to, kept(cx, r, cx.local_of(l).ty, &hs));
             r.moved(cx, v)
+        },
+        Act::Parts(ls, v, n, i) => {
+            parts(cx, r, ls, v, if i == NOWHERE { At::Field(n) } else { At::Payload(n, i) }, at)
         },
         Pays(l, v, n, i) => pays(cx, r, l, v, At::Payload(n, i), ends),
         Stores(p, v, covers) => stores(cx, r, p, v, covers, ends),
@@ -1575,7 +1588,6 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
     for d in &served::retaken(cx, r, v) {
         r.u.captured.insert(*d);
     };
-    r.u.below = below_cursor(cx, r, p);
     let d = r.u.takes(cx, Site { row: e.row, nth: 0 }, &s, u, excl, reserved, e);
     r.u.captured = was;
     r.u.goes_past(d, &went);
@@ -1612,27 +1624,31 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
     r.u.holds(to, d)
 }
 
-// Where `p` is written below a local that a loop re-pointed, by fields alone: two such places are apart
-// where their fields are, whichever storage it points to by now (clause 29). A closure that has the local may
-// re-point it when it runs.
-fn below_cursor(cx: &Cx, r: &mut Run, p: Place) -> Option<Below> with Alloc, Panic {
-    if p.steps.len == 0 || !origin::is_local(p.root) { return None };
-    let Ty::Borrow(Mutability::Mut, u) = cx.ty(cx.local_of(p.root).ty) else { return None };
-    if cx.ty(u) is Ty::Borrow(_, _) { return None };
-    let path: Buf<At> = Buf::new();
-    for s in rows(&cx.here.trace.steps, p.steps), i in 0usize.. {
-        match *s {
-            Star if i == 0 => (),
-            // A field that is not said may be any.
-            Field(f) if i != 0 && f != ANY_FIELD => path.push(At::Field(f)),
-            _ => return None,
-        }
-    };
-    let taken = cx.here.trace.rows.iter().any(
-        |x| if let Takes(_, l) = x.act { l.capture && l.place.root == p.root } else { false },
+// `l` is the part at `a` of `v`, which a pattern took apart at row `at`: of the place that `v` was moved out of, or
+// of a value no name has, which stands under the first local bound to a part of it.
+fn parts(cx: &mut Cx, r: &mut Run, (l, first): (LocalId, LocalId), v: ValId, a: At, at: usize) with
+    Alloc,
+    Panic,
+{
+    let from = cx.here.trace.rows[..at].iter().rev().find_map(
+        |x| match x.act {
+            Gone(y, w) if w == v => Some(Place {
+                root: y,
+                steps: Span::none(),
+                past: false,
+                handle: None,
+                at: NOWHERE,
+            }),
+            Act::Reads(w, p) if w == v => Some(p),
+            _ => None,
+        },
     );
-    if taken { return None };
-    r.u.below_cursor(r.dep(slot(p.root)), path)
+    let way = match from {
+        Some(p) => r.u.way_to(cx, p),
+        None => Some(Way::to(r.dep(slot(first)))),
+    };
+    if let Some(w) = &mut way { w.goes(a) };
+    r.u.comes_by(r.dep(slot(l)), way.as_ref())
 }
 
 // The place of the `Rc` that `p` goes on past: it is held while what it holds is lent (clause 24).
@@ -1881,9 +1897,7 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
     let keep = r.u.exclusive(&s.through);
     keep.union_with(&r.u.holders(cx, t));
     if p.steps.len != 0 && !s.base.iter().any(|d| r.u.is_storage(d)) { r.u.writes_raw(cx) };
-    r.u.below = below_cursor(cx, r, p);
     r.u.written(cx, &s, &keep, e);
-    r.u.below = None;
     shape::assigned(cx, r, p, t, &s, e);
     let hs = r.of(v);
     let hs = kept(cx, r, t, &hs);
@@ -1924,6 +1938,25 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
             r.over.push(s.clone());
             pair::gains(cx, r, root, &mut hs, false);
             r.over.clear();
+            // What a part beside it holds still, though the value that is stored was taken through that (clause 29).
+            let brought: BitSet<Dep> = BitSet::new();
+            for h in &hs {
+                if h.end == LIVE {
+                    brought.insert(h.of);
+                }
+            };
+            for &d in &r.u.still(&r.u.live(root), &brought) {
+                let may = if let Some((_, beside)) = &place {
+                    let some = false;
+                    for &u in beside {
+                        some = some || cx.has_mut(u) && r.u.may_hold(cx, Some(u), d)
+                    };
+                    some
+                } else {
+                    true
+                };
+                if may { r.u.holds(root, r.dep(What::Past(d.0))) }
+            };
             r.u.add(root, &hs)
         };
         return

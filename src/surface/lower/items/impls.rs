@@ -219,19 +219,6 @@ pub(super) fn lower_impls<'a>(
                     });
                     continue;
                 }
-                // Coherence module rule (surface.md §10, §11): written in the module of `Tr` or of `X`
-                if tr_sig.file != fid && ty_owner != Some(fid) {
-                    let written = (sources.text(imp.ty.span.file))
-                        .and_then(|t| t.get(imp.ty.span.lo as usize..imp.ty.span.hi as usize))
-                        .map_or_else(|| target_ty.to_string(), str::to_string);
-                    env.err(
-                        SRule::Coherence,
-                        span,
-                        format!(
-                            "`impl {tr_id} for {written}` must be written in the module of `{tr_id}` or of `{written}`"
-                        ),
-                    );
-                }
                 let head = match &target_ty {
                     Ty::Param(p) if impl_tp_names.contains(p) => None,
                     t => Head::of(&ITy::from_ty(t)),
@@ -243,14 +230,34 @@ pub(super) fn lower_impls<'a>(
                     (impls.candidates(head.as_ref()).into_iter())
                         .filter(|other| impl_targets_overlap(&target_ty, &impl_tp_names, other))
                         .min_by_key(|other| other.span.file != span.file)
-                        .map(|other| other.span)
+                        .map(|other| {
+                            let borrowed = served_as_any_borrow(&target_ty, other).cloned();
+                            (other.span, borrowed)
+                        })
                 });
-                if let Some(other) = other {
-                    let mut e = SurfaceError::new(
+                // Coherence module rule (surface.md §10, §11): written in the module of `Tr` or of
+                // `X`; no module may hold one for a borrow every borrow's impl serves.
+                let served = matches!(other, Some((_, Some(_))));
+                if tr_sig.file != fid && ty_owner != Some(fid) && !served {
+                    let written = (sources.text(imp.ty.span.file))
+                        .and_then(|t| t.get(imp.ty.span.lo as usize..imp.ty.span.hi as usize))
+                        .map_or_else(|| target_ty.to_string(), str::to_string);
+                    env.err(
                         SRule::Coherence,
                         span,
-                        format!("duplicate `impl` of `{tr_id}` for `{target_ty}`"),
+                        format!(
+                            "`impl {tr_id} for {written}` must be written in the module of `{tr_id}` or of `{written}`"
+                        ),
                     );
+                }
+                if let Some((other, borrowed)) = other {
+                    let mut msg = format!("duplicate `impl` of `{tr_id}` for `{target_ty}`");
+                    if let Some(x) = borrowed {
+                        msg.push_str(&format!(
+                            ": every borrow has the `{tr_id}` of what it borrows, so write `impl {tr_id} for {x}`"
+                        ));
+                    }
+                    let mut e = SurfaceError::new(SRule::Coherence, span, msg);
                     // Both sides of the collision: a reader, and a doc test's `error` block whose
                     // own impl is the earlier one, needs the other (cli::testing::judge).
                     if other != Span::default() {
@@ -1108,8 +1115,22 @@ fn named_impl_targs(
     Some((named.handler_name, targs))
 }
 
+/// Whether `target` and `other`, a duplicate's two targets, are `&X` and `&T` of any `T`: the
+/// borrowed type `X`, whose impl serves its borrows through the other.
+fn served_as_any_borrow<'t>(target: &'t Ty, other: &TraitImplInfo) -> Option<&'t Ty> {
+    let (Ty::Borrow(Mutability::Shared, x, _), Ty::Borrow(Mutability::Shared, t, _)) =
+        (target, &other.target_ty)
+    else {
+        return None;
+    };
+    let any =
+        matches!(&**t, Ty::Param(p) if TypeParam::types(&other.tparams).any(|tp| tp.name == *p));
+    (any && !matches!(**x, Ty::Param(_))).then_some(x)
+}
+
 /// Whether one type is an instance of both `target` (of an impl over type parameters `tps`) and
-/// `other`'s target, regions aside: the two impls overlap (`S-Coherence`).
+/// `other`'s target, regions aside and each parameter a sized type: the two impls overlap
+/// (`S-Coherence`).
 fn impl_targets_overlap(target: &Ty, tps: &[String], other: &TraitImplInfo) -> bool {
     if *target == other.target_ty {
         return true;
@@ -1122,14 +1143,13 @@ fn impl_targets_overlap(target: &Ty, tps: &[String], other: &TraitImplInfo) -> b
         return false;
     }
     let mut infer = InferTable::new();
-    let mut inst = |ty: &Ty, tps: Vec<&String>| {
-        let sub: Vec<(String, ITy)> = (tps.into_iter())
-            .map(|tp| (tp.clone(), infer.fresh_var(Span::default(), false)))
-            .collect();
-        subst_ty_to_ity(ty, &sub)
-    };
-    let a = inst(target, tps.iter().collect());
-    let other_tps = TypeParam::types(&other.tparams).map(|tp| &tp.name);
-    let b = inst(&other.target_ty, other_tps.collect());
+    let mut fresh = |tp: &String| (tp.clone(), infer.fresh_var(Span::default(), false));
+    let own: Vec<(String, ITy)> = tps.iter().map(&mut fresh).collect();
+    let others: Vec<(String, ITy)> = TypeParam::types(&other.tparams)
+        .map(|tp| fresh(&tp.name))
+        .collect();
+    let a = subst_ty_to_ity(target, &own);
+    let b = subst_ty_to_ity(&other.target_ty, &others);
     infer.unify_up_to_regions(&a, &b)
+        && (own.iter().chain(&others)).all(|(_, t)| infer.shallow_resolve(t).is_sized())
 }
