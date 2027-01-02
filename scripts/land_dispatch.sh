@@ -103,9 +103,9 @@ bin_ended() {
     }
 }
 
-# A short suite (scripts/land_sched.py `SHORT`), by what it spent last.
-most_short=$(python3 "$sched" short)
-short() { [ "${1#t:}" != "$1" ] && [ -n "${cost[$1]:-}" ] && [ "${cost[$1]}" -le "$most_short" ]; }
+# A short suite (scripts/land_sched.py `SHORT`), by what it spent last, or one that runs with them.
+read -r most_short early <<<"$(python3 "$sched" short)"
+short() { case " $early " in *" $1 "*) return ;; esac; [ "${1#t:}" != "$1" ] && [ -n "${cost[$1]:-}" ] && [ "${cost[$1]}" -le "$most_short" ]; }
 # `below <pid>…`: every process they started, however deep and in whatever group.
 below() { ps -eo pid=,ppid= | awk -v of="$*" 'BEGIN { n = split(of, q, " "); for (i = 1; i <= n; i++) in_[q[i]] = 1 } { p[NR] = $1; pp[NR] = $2 } END { do { more = 0; for (i = 1; i <= NR; i++) if (!(p[i] in in_) && (pp[i] in in_)) { in_[p[i]] = 1; print p[i]; more = 1 } } while (more) }'; }
 # Ends each job and what it started: a case runs its programs in groups of their own, and one that

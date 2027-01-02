@@ -30,7 +30,8 @@ a busy host is not taken for one that waits for a disk, a clock or its last case
 most>]]]` lines and
 prints, for widths fixed at the start and for this hand-out, the makespan and idle cpu-seconds of
 those jobs on 12, 24 and 32 cpus and on 24 of which other steps hold 8 for the first 300 s; it
-exits 1 when this one misses its bound. `short` prints the CPU-s up to which a suite is a short one.
+exits 1 when this one misses its bound. `short` prints the CPU-s up to which a suite is a short one, and those that
+run with them.
 """
 
 import math
@@ -44,6 +45,8 @@ from dataclasses import dataclass
 # most of what a change breaks. They run before any long one starts, so the cheap failures of a
 # landing are known in its first minutes.
 SHORT = 650.0
+# With them runs what finds the commonest fault of a merge, whatever it costs.
+EARLY = ("t:selfhost_lines",)
 # How often the running jobs are looked at, in seconds.
 TICK = 30.0
 
@@ -56,7 +59,7 @@ class Job:
 
     @property
     def short(self) -> bool:
-        return self.id.startswith("t:") and self.cost is not None and self.cost <= SHORT
+        return self.id in EARLY or self.id.startswith("t:") and self.cost is not None and self.cost <= SHORT
 
 
 @dataclass(frozen=True)
@@ -377,7 +380,7 @@ def main(argv) -> int:
     if argv == ["replay"]:
         return replay(sys.stdin)
     if argv == ["short"]:
-        print(int(SHORT))
+        print(int(SHORT), *EARLY)
         return 0
     print("usage: land_sched.py plan|replay <state or jobs on standard input>, watch <s> <id>=<pid>..., or short", file=sys.stderr)
     return 2
