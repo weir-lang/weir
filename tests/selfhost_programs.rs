@@ -72,8 +72,10 @@ fn no_faults(what: &str, bad: Vec<String>) {
     assert!(bad.is_empty(), "{} {what}", bad.len());
 }
 
-/// The commit a landing lands on, where this is one (`selfhost::sample`).
+/// The commit a landing lands on, where this is one: `just land` alone sets `WEIR_LANDING`, and GitHub's
+/// gate, which names its base in `WEIR_NATIVE_SINCE` too, is to do what a landing leaves out.
 fn landing() -> Option<String> {
+    std::env::var_os("WEIR_LANDING")?;
     let since = std::env::var("WEIR_NATIVE_SINCE").ok();
     since.filter(|_| selfhost::sample().1 != 1)
 }
