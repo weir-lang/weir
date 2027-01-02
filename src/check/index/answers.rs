@@ -1637,6 +1637,16 @@ impl<'p> Index<'p> {
         };
         self.expansive.is_empty() && all(handed, Mutability::Shared) && all(holder, Mutability::Mut)
     }
+    /// Whether a value of type `holder` may reach what a borrow that one of type `lent` holds or
+    /// reaches points at. An allocator's block is asked nothing: a `resize` clause is lent one, and
+    /// what may be made of it is R-UnsafeScope's.
+    pub(in crate::check) fn may_borrow_of(&self, holder: &Ty, lent: &Ty) -> bool {
+        let block = |t: &Ty| matches!(t, Ty::Borrow(_, v, _) if matches!(**v, Ty::Mem(..)));
+        !block(lent)
+            && (!self.expansive.is_empty()
+                || (self.pointees(lent, false))
+                    .is_none_or(|ps| ps.iter().any(|p| self.may_borrow_into(holder, p))))
+    }
     /// What the borrows among `holder`'s parts, and among theirs, point to; with `written`, what
     /// those among its own parts a write goes through do. `None` where one of them is opaque.
     fn pointees(&self, holder: &Ty, written: bool) -> Option<Arc<[Ty]>> {
@@ -1849,6 +1859,10 @@ impl<'p> Index<'p> {
     /// holds no cell and no handle on the way to them. A type parameter is a part of its own,
     /// since nothing borrows past a lock that one of its values holds.
     pub(in crate::check) fn freezes(&self, t: &Ty) -> bool {
+        // The parts of a type that grows in its argument have no end (W-Type clause 13).
+        if !self.expansive.is_empty() {
+            return false;
+        }
         let mut params = Vec::new();
         super::tywalk::ty_params(t, &mut params);
         let closed: Vec<&str> = params.iter().map(|p| p.as_ref()).collect();
@@ -1907,10 +1921,8 @@ impl<'p> Index<'p> {
                 }
                 Ty::Fd | Ty::Group | Ty::Mem(_) => {}
                 Ty::Borrow(Mutability::Shared, t, _) if own => {
-                    let cell = |p: &(Ty, bool)| matches!(p.0, Ty::Mutex(_) | Ty::Atomic(_));
-                    let there = self.parts_of(t, closed, false)?;
-                    if there.iter().any(cell) {
-                        work.extend(there);
+                    if !self.freezes(t) {
+                        work.extend(self.parts_of(t, closed, false)?);
                     }
                 }
                 Ty::Borrow(_, t, _) => work.push(((**t).clone(), false)),

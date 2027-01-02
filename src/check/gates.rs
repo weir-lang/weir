@@ -2,7 +2,7 @@
 //! leads to is written under its lock, so two codes that reach it through that mutex alone do not
 //! race there. Every compare of what runs beside other code asks `Checker::races`.
 
-use super::loanstate::Loan;
+use super::loanstate::{Loan, Route};
 use super::*;
 
 /// How a walk came to a node. Where nothing says, `Open`.
@@ -151,6 +151,30 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Whether two codes meet nowhere, by the ways each reaches what it does (R-Loan clause 30):
+    /// what both reach, each reaches by known ways alone, which part.
+    fn ways_part(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (a, a_by): (&BTreeSet<usize>, &BTreeSet<usize>),
+        (b, b_by): (&BTreeSet<usize>, &BTreeSet<usize>),
+    ) -> bool {
+        let none = BTreeSet::new();
+        let (a_rest, a_ways) = self.ways_to(ctx, flow, (a_by, &none), a);
+        let (b_rest, b_ways) = self.ways_to(ctx, flow, (b_by, &none), b);
+        let storage = |mut s: BTreeSet<usize>| {
+            s.retain(|&x| !ctx.loan_marker(x));
+            s
+        };
+        let part = |(_, r): &(_, Route)| b_ways.iter().all(|(_, o)| r.parts(o));
+        !a_ways.is_empty()
+            && !b_ways.is_empty()
+            && a_ways.iter().all(part)
+            && !self.atoms_meet(ctx, flow, &storage(a_rest), b)
+            && !self.atoms_meet(ctx, flow, a, &storage(b_rest))
+    }
+
     /// Whether what `written` writes meets what `used` uses, as two codes that run beside each
     /// other do (`atoms_meet`), but where one lock keeps them apart.
     pub(super) fn races(&self, ctx: &Ctx, flow: &Flow, written: Side<'_>, used: Side<'_>) -> bool {
@@ -160,6 +184,9 @@ impl<'p> Checker<'p> {
         let (Some(a), Some(b)) = (written.1, used.1) else {
             return true;
         };
+        if self.ways_part(ctx, flow, (written.0, a), (used.0, b)) {
+            return false;
+        }
         let gates = (self.gates(ctx, flow, a), self.gates(ctx, flow, b));
         let left = |s: &BTreeSet<usize>| -> BTreeSet<usize> {
             (s.iter().copied())

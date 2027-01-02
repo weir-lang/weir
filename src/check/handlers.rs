@@ -4473,6 +4473,9 @@ impl<'p> Checker<'p> {
         let left = self.leave_unit(ctx, &exits, entry::Leave::Clause(&cl.op), &all);
         let who = format!("clause `{}` of `{}`", cl.op, fields.1);
         self.leave_self(ctx, &exits, &who, fields.0);
+        if let Some(at) = ctx.unsafe_code {
+            self.unseen_clause_store(ctx, (cl, op, fields.0), &params, at);
+        }
         // A parameter the op does not declare `keep` is stored nowhere past the perform.
         let mut unkept = BTreeSet::new();
         for (id, reached) in left.reached {
@@ -4515,6 +4518,43 @@ impl<'p> Checker<'p> {
             handed,
         };
         (out, within)
+    }
+
+    /// R-HandOut clause 4 and R-Store of what the `unsafe` block at `at` may store, which no
+    /// origin follows: the clause may leave a borrow of what each of its parameters `params`
+    /// lends where the types of another, or of the fields, admit one. A perform is told of none
+    /// but what the op declares `keep`.
+    fn unseen_clause_store(
+        &mut self,
+        ctx: &Ctx,
+        (cl, op, fields): (&Clause, &OpDecl, &[Param]),
+        params: &[usize],
+        at: Span,
+    ) {
+        let tys: Vec<&Ty> = params.iter().map(|&p| ctx.locals[p].ty()).collect();
+        let keeps = |j: usize| op.params.get(j).is_some_and(|p| p.keep);
+        let kept = self.unseen_landing(&tys, &tys, |(i, j)| i != j && !keeps(j));
+        if let Some((i, j)) = kept {
+            let msg = format!(
+                "clause `{}` may store parameter `{}` through parameter `{}`, past the perform, in its `unsafe` block, whose borrows nothing here follows: `{}` does not declare it `keep`",
+                cl.op,
+                ctx.locals[params[j]].label(),
+                ctx.locals[params[i]].label(),
+                cl.op
+            );
+            self.err(Rule::HandOut, at, msg);
+        }
+        let fields: Vec<Ty> = (fields.iter())
+            .map(|f| match f.mutable {
+                true => Ty::Borrow(Mutability::Mut, Box::new(f.ty.clone()), None),
+                false => f.ty.clone(),
+            })
+            .collect();
+        let fields: Vec<&Ty> = fields.iter().collect();
+        if self.unseen_landing(&fields, &tys, |_| true).is_some() {
+            let at = ctx.unsafe_store.unwrap_or(at);
+            self.err(Rule::Store, at, super::expr::UNCONFINED);
+        }
     }
 
     /// R-Escape at the end of `with c = H(..)` (`end`), whose value has type `ty` and holds

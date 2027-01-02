@@ -316,6 +316,15 @@ impl<'p> Checker<'p> {
         }
         info.eff.mark_sites(e.span, e.id);
         self.keep_origins(ctx, &info.ty, &mut info.origins);
+        // Only a struct has fields that facts name.
+        if let Ty::Borrow(_, t, _) = &info.ty
+            && info.origins.is_empty()
+            && matches!(**t, Ty::Named(..))
+            && !matches!(e.kind, ExprKind::Const(..))
+            && !ctx.unfollowed.contains(t)
+        {
+            ctx.unfollowed.push((**t).clone());
+        }
         if self.mute == 0 {
             let ty = if flow.dead { &Ty::Never } else { &info.ty };
             types::note_literal(&mut self.literals, e, ty);
@@ -711,7 +720,10 @@ impl<'p> Checker<'p> {
                 ctx.shield = outer;
                 r
             }
-            ExprKind::Unsafe(b) => self.check_unsafe(ctx, flow, b, exp),
+            ExprKind::Unsafe(b) => {
+                ctx.unsafe_code.get_or_insert(span);
+                self.check_unsafe(ctx, flow, b, exp)
+            }
             // A `Str`, or a borrow of bytes, traced as its text (decision 4509).
             ExprKind::Event(x) => {
                 let ix = self.check_expr(ctx, flow, x);
@@ -1318,14 +1330,37 @@ impl<'p> Checker<'p> {
         }
         let mark = ctx.pending.len();
         let sub = self.literal_subst(ctx, &s.tparams, targs);
+        let mut parts = Vec::new();
         for fi in fields {
             let (f, x) = (&fi.name, &fi.value);
             let dty = declared.get(f.as_str()).copied();
             let at = PayloadAt::Field { lit: n, field: f };
+            let (from, others) = (ctx.pending.len(), std::mem::take(&mut acc.origins));
             self.check_payload(ctx, flow, x, dty, &sub, (&mut home, hint), &mut acc, at);
+            parts.push((f.clone(), from..ctx.pending.len(), acc.origins.clone()));
+            acc.origins.extend(others);
             if dty.is_none() {
                 self.err(Rule::Name, fi.span, format!("`{n}` has no field `{f}`"));
             }
+        }
+        // What each field came to hold, once all are evaluated.
+        if let Some(first) = fields.first()
+            && parts.iter().filter(|(_, _, o)| !o.is_empty()).count() > 1
+        {
+            let parts = parts.into_iter().map(|(f, held, mut o)| {
+                let ids = &ctx.pending[held];
+                o.extend(ids.iter().flat_map(|&id| flow.origins(id)));
+                let muts = ids
+                    .iter()
+                    .any(|&id| self.has_mut_borrow(ctx.locals[id].ty()));
+                super::factstate::Part {
+                    field: f,
+                    held: o,
+                    muts,
+                }
+            });
+            let parts = parts.collect();
+            ctx.literals.insert(first.value.id, parts);
         }
         let lit = (n, &s.tparams[..]);
         self.finish_literal(ctx, flow, mark, acc, lit, targs, home, Some(fields), span)
@@ -2516,6 +2551,9 @@ impl<'p> Checker<'p> {
                 }
                 let (pt, pe, _) = self.place_ty(ctx, flow, place);
                 self.site_owns = None;
+                if ctx.unsafe_depth > 0 && origins.is_empty() && self.carries_borrow(&pt) {
+                    ctx.unsafe_store.get_or_insert(span);
+                }
                 self.place_region_writes(ctx, flow, &pe.gets, span);
                 eff.join(pe);
                 if !self.field_escape(&rt, &pt, span) && !self.home_store(ctx, place, &rt, rhs.span)
@@ -2585,7 +2623,7 @@ impl<'p> Checker<'p> {
                     let written = (!raw).then_some(&pt);
                     let lp = self.loan_place(ctx, flow, place);
                     let at = lp.map_or_else(Vec::new, |lp| ctx.place_spots(&lp));
-                    let by = (written, &at[..]);
+                    let by = (written, (&at[..], &BTreeSet::new()));
                     self.retire_variants_by(ctx, flow, &t, writer.as_slice(), by);
                 }
                 // `*p = v` replaces a whole referent or payload, through a borrow (`&T` is
@@ -2817,7 +2855,13 @@ impl<'p> Checker<'p> {
             if let Some((writers, written)) = shapes
                 && (l.closure.is_some() || l.kind.is_node() || self.idx.writes_variant(l.ty()))
             {
-                self.retire_variants_by(ctx, flow, &atoms, writers, (written, &[]));
+                self.retire_variants_by(
+                    ctx,
+                    flow,
+                    &atoms,
+                    writers,
+                    (written, (&[], &BTreeSet::new())),
+                );
             }
         }
         for r in ctx.held_puts(id).all {
@@ -4123,6 +4167,12 @@ impl<'p> Checker<'p> {
                 self.bind_home(ctx, id);
                 bound_ids.push(id);
                 let mut b_origins = s_origins.clone();
+                // Nor what another field of the literal taken apart was given.
+                if let (MatchMode::Value, Some(s)) = (mode, strukt)
+                    && let Some(f) = s.fields.get(i)
+                {
+                    ctx.only_part(scrutinee, &f.name, &mut b_origins);
+                }
                 self.keep_origins(ctx, &bty, &mut b_origins);
                 // R-Loan: a payload binder borrows the payload's field of the scrutinee's place.
                 if let (Some(of), Some(v)) = (s_loan, vdecl) {
@@ -4895,6 +4945,21 @@ impl Ctx {
         (self.pending[mark..].iter())
             .flat_map(|&id| flow.origins(id).iter().copied())
             .collect()
+    }
+
+    /// Leaves of `origins`, what the literal held by local `e` holds, out what only fields other
+    /// than `field` were given. A node that came since stays, but for the loan of a copy of the
+    /// literal (`holder_copy`) where `field` holds no `&mut`.
+    fn only_part(&self, e: &Expr, field: &str, origins: &mut BTreeSet<usize>) {
+        let Some(parts) = self.var_local(e).and_then(|id| self.literal_lets.get(&id)) else {
+            return;
+        };
+        let given = |own: bool, o: &usize| {
+            (parts.iter()).any(|p| (p.field == field) == own && p.held.contains(o))
+        };
+        let muts = parts.iter().any(|p| p.field == field && p.muts);
+        let copied = |o: &usize| self.nodes.loans.get(o).is_some_and(|l| l.excl);
+        origins.retain(|o| given(true, o) || !given(false, o) && (muts || !copied(o)));
     }
 
     /// A deferred run an iteration declared in an outer scope (a `held` task)

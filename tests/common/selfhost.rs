@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use weir::native;
 
+use crate::common::Scratch;
+
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -173,4 +175,24 @@ impl Asm {
         }
         exe
     }
+}
+
+/// The self-hosted `weir`.
+#[allow(dead_code, reason = "of the suites that run a script of theirs")]
+pub fn ours() -> String {
+    let weir = ASM.program("weir");
+    weir.to_str().expect("a UTF-8 path").to_string()
+}
+
+/// Runs `script` with `args`, its output the test's; it lists what differs on `DRIFT` lines.
+#[allow(dead_code, reason = "of the suites that run a script of theirs")]
+pub fn judged(script: &str, args: &mut dyn Iterator<Item = String>) {
+    let dir = Scratch::new("selfhost-tool");
+    let mut cmd = Command::new("python3");
+    cmd.current_dir(root())
+        .env("TMPDIR", dir.path())
+        .arg(script)
+        .args(args);
+    let status = cmd.status().expect("run python3");
+    assert!(status.success(), "{script}: {status}");
 }

@@ -101,6 +101,8 @@ pub(super) struct TableParts<'p> {
     /// order every step that changes it: a push and a hand-out change `ready`, a `slot_next` that
     /// ends the row finds `ready` empty, and two of those commute.
     row: Row,
+    /// Unrecorded as `row` is: each step that changes it takes an entry out of `inflight`.
+    pub(super) timers: Timers,
     /// Device ops in flight: each keeps its continuation until `slot_reap` completes it.
     pub(super) inflight: Res<Vec<InFlight<'p>>>,
     /// Of the waits with a deadline in `inflight`, the last one asked for by its number and its
@@ -155,6 +157,27 @@ struct Row {
     way: Way,
 }
 
+/// The timers of a table that ended one after another, no other entry of its between them (§4
+/// *Device turn*).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Timers {
+    ended: u32,
+    /// A `slot_reap` gave way since the last one ended.
+    gave: bool,
+}
+
+impl Timers {
+    /// An entry completes, `ends` whether as a timer at its deadline.
+    pub(super) fn completes(&mut self, ends: bool) {
+        self.ended = if ends {
+            self.ended.saturating_add(1)
+        } else {
+            0
+        };
+        self.gave = false;
+    }
+}
+
 /// Whether a `slot_next` gives way to a thread beside it before it hands one out.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Way {
@@ -197,6 +220,7 @@ impl<'p> SlotTable<'p> {
                 hands: Total::new(Field::Hands(t), log),
                 running: Total::new(Field::Running(t), log),
                 row: Row::default(),
+                timers: Timers::default(),
                 inflight: Res::new(Vec::new(), Key::At(Field::Inflight, t), log),
                 timed: None,
                 blocking: Res::new(Blocking::default(), Key::At(Field::Asked, t), log),
@@ -1077,10 +1101,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         })
     }
 
-    /// What comes before a `slot_next` of table `t` looks for a continuation (§4 *Device turn*):
-    /// the device's turn after `TURN_YIELDS` tasks put themselves back in a row, and, from the
-    /// row's first turn on, the thread beside the running one that this one gives way to, once
-    /// between two hand-outs.
+    /// What comes before a `slot_next` of table `t` looks for a continuation (§4 *device*,
+    /// *Device turn*): the device's turn after `TURN_YIELDS` tasks put themselves back in a row;
+    /// from the row's first turn on, the thread beside the running one that this one gives way
+    /// to, once between two hand-outs; and, where none is ready beside a task that runs, what the
+    /// device completes with no time passing, as a real thread polls it before it waits.
     pub(super) fn before_next(&mut self, t: Id) -> R<Option<usize>> {
         let row = &mut self.tables.parts_mut(t).row;
         if row.yields >= TURN_YIELDS {
@@ -1091,7 +1116,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             self.device_turn()?;
         }
         let p = self.tables[t].view();
-        if p.row.way != Way::Give || p.ready.is_empty() {
+        if p.ready.is_empty() {
+            if p.running_count(self.sims.len()) > 0 {
+                self.complete_landed(t)?;
+            }
+            return Ok(None);
+        }
+        if p.row.way != Way::Give {
             return Ok(None);
         }
         let to = self.next_beside(t);
@@ -1099,6 +1130,19 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             self.tables.parts_mut(t).row.way = Way::Gave;
         }
         Ok(to)
+    }
+
+    /// The thread that a `slot_reap` of table `t` gives way to first (§4 *Device turn*): once
+    /// between two timers, when `TURN_YIELDS` of them or more ended in a row. Tasks that poll with
+    /// a timer leave the table idle each time and never a thread waiting, as time passes for them.
+    pub(super) fn before_reap(&mut self, t: Id) -> Option<usize> {
+        let p = self.tables[t].view();
+        if p.timers.ended < TURN_YIELDS || p.timers.gave || p.inflight.get().is_empty() {
+            return None;
+        }
+        let to = self.next_beside(t)?;
+        self.tables.parts_mut(t).timers.gave = true;
+        Some(to)
     }
 
     /// A `slot_next` that finds table `t` idle (nothing ready, nothing running) or its

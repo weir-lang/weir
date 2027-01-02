@@ -13,11 +13,12 @@ use check::branch;
 use check::canon::{is_trait};
 use check::cx::{Cx, LocalId, OfCaps, Self_, Source};
 use check::decl;
-use check::decl::{ALL, FnId, Held, Item, Op};
+use check::decl::{ALL, FnId, Held, Item, Op, Shape};
 use check::excl::{param_at};
 use check::feet;
 use check::deferred::{admits, learns, next_call};
 use check::holds::{positions, readers};
+use check::into::{Pointing};
 use check::kind::{Owns, parts_of};
 use check::gain::{Gain, carries_owner, class_of, gaining, names_lender};
 use check::beside::{owner_of};
@@ -144,8 +145,72 @@ pub fn judge(cx: &mut Cx, all: &Follow, f: &Followed, needs: &mut Buf<(usize, Ne
     // The regions whose lost owner is reported.
     let told: Buf<Region> = Buf::new();
     let out = Outs { literals: cx.here.trace.literals(), by: BitSet::new(), past: Buf::new() };
-    with Judged(h, all, &mut told, needs, &mut out);
-    f.replay(cx)
+    { with Judged(h, all, &mut told, needs, &mut out) { f.replay(cx) } };
+    unfollowed(cx, all)
+}
+
+// Judges what the code's first `unsafe` block may store, which nothing follows: in a clause one parameter
+// through another, where the op does not declare it `keep` (R-HandOut clause 4), or behind the fields, and in
+// drop glue one field through another (R-Store clause 19). A perform and a drop tell no one of it.
+fn unfollowed(cx: &mut Cx, all: &Follow) with Checking {
+    let Some(a) = all.written(cx.here.row).iter().find(|a| a.did is Did::Vouches).copied() else {
+        return
+    };
+    let p = Pointing::new();
+    // A store there that something follows is told where it is.
+    let stored = (0..reported()).iter().any(|i| nth_report(i).is_some_and(|r| r.0 is Rule::Store));
+    let fs: Buf<(TyId, Bool)> = Buf::new();
+    match cx.here.self_ {
+        Self_::State(h, _) => for f in rows(&cx.prog.params, cx.prog.handler(h).fields) {
+            fs.push((f.ty, f.mutable))
+        },
+        Self_::Dropped(t) => {
+            let Ty::Named(d, _, _) = cx.ty(t) else { return };
+            let Shape::Struct(s) = cx.prog.data(d).shape else { return };
+            for f in rows(&cx.prog.params, s) { fs.push((f.ty, false)) }
+        },
+        Self_::None => return,
+    };
+    if cx.here.self_ is Self_::Dropped(_) {
+        if stored { return };
+        for &into in &fs, i in 0usize.. {
+            for &(from, _) in &fs, j in 0usize.. {
+                if p.lands(cx, into, from, i == j) {
+                    return tells(Rule::Store, a.line, || say_escape::unconfined())
+                }
+            }
+        };
+        return
+    };
+    let o = op_of(cx) ?? return;
+    let ls: Buf<(LocalId, TyId)> = Buf::new();
+    for i in 0..cx.here.trace.params.len() {
+        let l = cx.here.trace.params[i];
+        if cx.local_of(l).depth == 0 { ls.push((l, cx.local_of(l).ty)) }
+    };
+    ls.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+    let keeps = |cx: &Cx, j: usize| -> Bool {
+        j < o.params.count() && rows(&cx.prog.params, o.params)[j].keep
+    };
+    let past: Option<(LocalId, LocalId)> = None;
+    for &(into, t) in &ls, i in 0usize.. {
+        for &(from, u) in &ls, j in 0usize.. {
+            if past.is_some() { break };
+            if i == j || keeps(cx, j) || !p.lands(cx, (t, false), u, false) { continue };
+            past = Some((from, into))
+        }
+    };
+    if let Some((from, into)) = past {
+        tells(Rule::HandOut, a.line, || say_escape::unfollowed(cx, from, into))
+    };
+    if stored { return };
+    for &into in &fs {
+        for &(_, u) in &ls {
+            if p.lands(cx, into, u, false) {
+                return tells(Rule::Store, a.line, || say_escape::unconfined())
+            }
+        }
+    }
 }
 
 // The closures of the unit, and those by which a borrow of what lies in a region gets out.

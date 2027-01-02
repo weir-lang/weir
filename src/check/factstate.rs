@@ -8,6 +8,13 @@
 use super::*;
 use std::borrow::Cow;
 
+/// What a field of a struct literal held once that was made, and whether by its type an `&mut`.
+pub(super) struct Part {
+    pub(super) field: String,
+    pub(super) held: std::collections::BTreeSet<usize>,
+    pub(super) muts: bool,
+}
+
 /// A term of the fragment: an integer local of the code unit, an integer field read through a
 /// path from a local (`FieldTerms` numbers them), or the constant zero, against which a
 /// constant bound `x ≤ c` is written `x − 0 ≤ c`.

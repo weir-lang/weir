@@ -91,14 +91,54 @@ impl Checker<'_> {
             .chain(captured)
             .filter(|l| !written_by(l));
         let mut keep: BTreeSet<usize> = through.chain(keep.iter().copied()).collect();
-        let lp = LoanPlace {
-            base: written.clone(),
+        let (mut whole, ways) = self.ways_to(ctx, flow, (own, direct), written);
+        let place = |base: BTreeSet<usize>, route: Option<Route>| LoanPlace {
+            base,
             through: keep.clone(),
             may: ctx.given_whole(&keep),
+            route,
             ..LoanPlace::default()
         };
+        let mut places: Vec<LoanPlace> = Vec::with_capacity(ways.len() + 1);
+        for (base, route) in ways {
+            places.push(place(base, Some(route)));
+        }
+        if places.is_empty() {
+            whole.clone_from(written);
+        }
+        if !whole.is_empty() {
+            places.push(place(whole, None));
+        }
         keep.extend(ctx.frontier_holders(flow, written, direct));
-        self.end_loans(ctx, flow, &lp, &keep, (cause(), span));
+        let cause = cause();
+        let ways = flow.routes.clone();
+        for lp in places {
+            self.end_loans(ctx, flow, &lp, &keep, (cause.clone(), span));
+        }
+        if ways.is_empty() {
+            return;
+        }
+        // It writes through the pointers it captured, and leaves each where it leads but one it
+        // assigns or lends `&mut` (`direct`).
+        let pointed = |x: &usize| {
+            let l = &ctx.locals[*x];
+            l.kind == LocalKind::Loan
+                || own.contains(x)
+                    && matches!(l.kind, LocalKind::Var(_))
+                    && matches!(l.ty(), Ty::Borrow(Mutability::Mut, ..))
+        };
+        let moved = ctx.may_lie_in(&LoanPlace {
+            base: (written.iter().copied())
+                .filter(|x| direct.contains(x) || !pointed(x))
+                .collect(),
+            may: ctx.given_whole(&keep),
+            ..LoanPlace::default()
+        });
+        for (l, r) in ways {
+            if !moved.contains(&l) && !r.is_lost(&moved) {
+                flow.routes.entry(l).or_insert(r);
+            }
+        }
     }
 
     /// Code a value holding `own` runs here writes through the `&mut`s it holds (an instance's
@@ -394,10 +434,19 @@ impl Checker<'_> {
             .collect();
         let keep: BTreeSet<usize> = keep.union(&ctx.gone_through(&held)).copied().collect();
         let through: BTreeSet<usize> = target.through.union(&held).copied().collect();
+        // By the way of what the one local written there holds, if it has one.
+        let mut local = target.base.iter().copied();
+        let route = match (local.next(), local.next()) {
+            (Some(x), None) if matches!(ctx.locals[x].kind, LocalKind::Var(_)) => {
+                self.way_behind(ctx, flow, x)
+            }
+            _ => None,
+        };
         let lp = LoanPlace {
             base: behind,
             may: ctx.given_whole(&through),
             through,
+            route,
             ..LoanPlace::default()
         };
         self.end_loans(ctx, flow, &lp, &keep, cause);
