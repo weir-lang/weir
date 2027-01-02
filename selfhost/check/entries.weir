@@ -50,7 +50,7 @@ use check::limits::{ALL, bit};
 use check::migrate::{Cause, Cut, Cuts, FIELDS, Mover};
 use check::moves::{Hold};
 use check::over::{Runs};
-use check::nature::{Nature};
+use check::nature::{Nature, says};
 use check::pool::{destroyed};
 use check::portable;
 use check::prints;
@@ -1262,11 +1262,13 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
     // A borrow before what an owner's backing meets, and that before a receiver.
     let held: Buf<(u32, u32, u32, Bool)> = Buf::new();
     for &(c, d, excl) in &by.moves[b.u].loans { held.push((c, d, 0, excl)) };
+    // Under the receiver of one known to be `shared` any other may be entered.
+    let excludes = |m: &meets::Meet| m.excl || !is_shared(cx, b, by, m.of);
     for m in &known {
         let meets::By::Cap(d) = m.by else { continue };
         let how = match m.how {
             Reach => 1,
-            Receiver => 2,
+            Receiver if excludes(m) => 2,
             _ => continue,
         };
         if m.of != d { held.push((m.of, d, how, m.excl)) }
@@ -1294,7 +1296,7 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
         }
     };
     for m in &known {
-        if let (Receiver, Callback(p)) = (m.how, m.by) {
+        if let (Receiver, Callback(p)) = (m.how, m.by) && excludes(m) {
             loans.push((m.of, false, cx.names.text(ps[p].name), true, m.excl))
         }
     };
@@ -1310,6 +1312,13 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
         let p: &[u8] = if p == b"__self" { b"self" } else { p };
         append_fmt(out, f"{of} of {cap_name(cx, b.caps, c)}{is} across {across} of {p}\n")
     }
+}
+
+// Whether capability parameter `i` of `b` is to be `shared`, by its bound or by what the body needs.
+fn is_shared(cx: &Cx, b: &Body, by: &Told, i: u32) -> Bool with Panic {
+    let t = rows(&cx.prog.caps, b.caps)[i].ty;
+    t.is_some_and(|t| says(cx, t, false, Nature::Shared))
+        || by.needs[b.u].contains(&(Need { of: i, is: What::Is(Nature::Shared) }))
 }
 
 // The lines of the type parameters `ps` whose values the code ends, and of those it puts in raw storage.
