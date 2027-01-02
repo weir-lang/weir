@@ -12,5 +12,6 @@ pub(super) mod declarations;
 pub(super) mod declared;
 pub(super) mod driver;
 pub(super) mod finite;
+pub(crate) mod handles;
 pub(super) mod memo;
 pub(super) mod workers;

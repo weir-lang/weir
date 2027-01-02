@@ -11,7 +11,8 @@ use native::options::{Options};
 use native::parts::{Part};
 use native::program::{Unwritten};
 use tool::cache::{cache_dir, cached, hash, store};
-use tool::request::{BuildOptions, Remarks};
+use tool::library::{joins, script, shares};
+use tool::request::{BuildOptions, Library, Remarks};
 use tool::exec::{Child, Exec, Program, Ran, append, temp_path};
 use tool::files::{Failure, Files, join, remove_all};
 use tool::home::{on_disk};
@@ -60,19 +61,20 @@ impl Clang {
     }
 
     // Compiles `ir` and links it with the runtime into the program `out`: what clang said, or why
-    // there is none.
-    pub fn linked(&self, ir: &[u8], out: &[u8], of: &BuildOptions) -> Result<String, String> with
-        Files,
-        Exec,
-        Env,
-        Alloc {alloc: tail},
-    {
+    // there is none. A library shows `exports`.
+    pub fn linked(
+        &self,
+        ir: &[u8],
+        out: &[u8],
+        of: &BuildOptions,
+        exports: &[Buf<u8>],
+    ) -> Result<String, String> with Files, Exec, Env, Alloc {alloc: tail} {
         // A signal finds nothing to leave behind.
         hold();
         let stop: Option<i32> = None;
         let r = match make_fresh_dir(&temp_path(b"weir-build-")) {
             Ok(dir) => {
-                let r = self.within(&dir, ir, out, of, &mut stop);
+                let r = self.within(&dir, ir, out, of, exports, &mut stop);
                 remove_all(&dir);
                 r
             },
@@ -255,6 +257,7 @@ impl Clang {
         ir: &[u8],
         out: &[u8],
         of: &BuildOptions,
+        exports: &[Buf<u8>],
         stop: &mut Option<i32>,
     ) -> Result<String, String> with Files, Exec, Env, Alloc {
         let rt = self.runtime(dir, of, &mut *stop)?;
@@ -266,12 +269,65 @@ impl Clang {
         told(&mut p, of);
         p.arg(&at);
         for o in &rt { p.arg(o) };
+        match of.library {
+            Some(Library::Static) => return self.archived(&mut p, dir, out, exports, stop),
+            Some(Library::Shared) => {
+                let at = join(dir, b"exports.map");
+                if let Err(e) = write_file(&at, &script(exports)) {
+                    return Err(String::from_fmt(f"cannot write {at}: {Failure(e)}"))
+                };
+                // The sanitizer's functions are the host's program's.
+                shares(&mut p, &at, out, !of.tsan)
+            },
+            None => (),
+        };
         p.args(&["-Wl,--gc-sections"]);
         for l in &of.libs { p.arg(String::from_fmt(f"-l{l}").as_bytes()) };
         // libm only where something before it calls it, a library included.
         p.args(&["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed", "-o"]);
         p.arg(out);
         Ok(String::from_utf8_lossy(&ran_until(&mut p, stop)?.err))
+    }
+
+    // Joins what `p` compiles and links into the static library `out`, `dir` for what is between.
+    fn archived(
+        &self,
+        p: &mut Program,
+        dir: &[u8],
+        out: &[u8],
+        exports: &[Buf<u8>],
+        stop: &mut Option<i32>,
+    ) -> Result<String, String> with Files, Exec, Alloc {
+        let joined = join(dir, b"joined.o");
+        joins(&mut *p, exports);
+        p.args(&["-o"]);
+        p.arg(&joined);
+        let said = String::from_utf8_lossy(&ran_until(p, &mut *stop)?.err);
+        let keep = self.tool("objcopy", &mut *stop)?;
+        for e in exports { keep.arg(String::from_fmt(f"--keep-global-symbol={e}").as_bytes()) };
+        keep.arg(&joined);
+        ran_until(&mut keep, &mut *stop)?;
+        let archive = join(dir, b"lib.a");
+        let ar = self.tool("ar", &mut *stop)?;
+        ar.args(&["rcsD"]);
+        ar.arg(&archive);
+        ar.arg(&joined);
+        ran_until(&mut ar, stop)?;
+        let bytes: Buf<u8> = Buf::new();
+        if let Err(e) = read_file(&archive, &mut bytes) {
+            return Err(String::from_fmt(f"cannot read {archive}: {Failure(e)}"))
+        };
+        match write_file(out, &bytes) {
+            Ok(_) => Ok(said),
+            Err(e) => Err(String::from_fmt(f"cannot write {out}: {Failure(e)}")),
+        }
+    }
+
+    // The program `name` of GNU binutils that clang would run.
+    fn tool(&self, name: Str, stop: &mut Option<i32>) -> Result<Program, String> with Exec, Alloc {
+        let p = Program::new(&self.name);
+        p.arg(String::from_fmt(f"-print-prog-name={name}").as_bytes());
+        Ok(Program::new(ran_until(&mut p, stop)?.out.trim()))
     }
 
     // The paths of the runtime's objects by the flags of `of`, from the cache or compiled into it.
@@ -286,7 +342,7 @@ impl Clang {
         let key = {
             // A NUL ends each part.
             let whole: Buf<u8> = self.version.clone();
-            for w in self.with_flags(of).words() {
+            for w in self.of_runtime(of).words() {
                 whole.push(0);
                 whole.extend_from_slice(w)
             };
@@ -336,13 +392,20 @@ impl Clang {
         stop: &mut Option<i32>,
     ) -> Result<Buf<u8>, String> with Exec, Alloc {
         let at = join(to, String::from_fmt(f"{unit}.o").as_bytes());
-        let p = self.with_flags(of);
+        let p = self.of_runtime(of);
         p.args(&["-c"]);
         p.arg(&join(src, String::from_fmt(f"{unit}.c").as_bytes()));
         p.args(&["-o"]);
         p.arg(&at);
         ran_until(&mut p, stop)?;
         Ok(at)
+    }
+
+    // The same for the runtime, which is a library's own.
+    fn of_runtime(&self, of: &BuildOptions) -> Program with Alloc {
+        let p = self.with_flags(of);
+        if of.library.is_some() { p.args(&["-fvisibility=hidden", "-DWEIR_RT_LIBRARY"]) };
+        p
     }
 
     // It with the flags the program and the runtime are both compiled by.
@@ -364,6 +427,7 @@ impl Clang {
         };
         if of.debug { p.args(&["-gline-tables-only"]) };
         if of.tsan { p.args(&["-fsanitize=thread", "-g"]) };
+        if of.library.is_some() { p.args(&["-fPIC"]) };
         p
     }
 }

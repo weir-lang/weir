@@ -246,8 +246,8 @@ fn built_here(root: &Path) {
 
 /// The Core W (`w`) or surface (`weir`) programs of `examples/` and `tests/examples-extra/`,
 /// sorted within each directory; the surface ones include the foreign-effect programs of
-/// `examples/ffi/` and the landing page's samples (`playground/landing/`). `examples/pkg/` is
-/// a package tree, checked by its own test.
+/// `examples/ffi/`, the library of `examples/embed/` and the landing page's samples
+/// (`playground/landing/`). `examples/pkg/` is a package tree, checked by its own test.
 pub fn example_files(ext: &str) -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dirs: &[&str] = match ext {
@@ -267,6 +267,7 @@ pub fn example_files(ext: &str) -> Vec<PathBuf> {
             "examples/raft",
             "examples/redis",
             "examples/ffi/sqlite",
+            "examples/embed",
             "examples/sql",
             "tests/sql",
             "playground/landing",

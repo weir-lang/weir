@@ -214,6 +214,7 @@ impl<'p> W<'p> {
         for e in user_enums() {
             let attrs = [
                 (!e.tparams.is_empty(), "generic `enum`"),
+                (e.exported, "`export` enum"),
                 (e.fix, "`fix` enum"),
                 (e.affine, "`affine` enum"),
                 (e.align.is_some(), "`align` enum"),
@@ -420,6 +421,7 @@ impl<'p> W<'p> {
 
     fn struct_decl(&mut self, s: &'p StructDecl) -> Res {
         let StructDecl {
+            exported,
             name,
             shown: _,
             destr,
@@ -442,6 +444,7 @@ impl<'p> W<'p> {
         // A census goes on into a generic struct, whose `T`s are its parameters.
         self.tparams = tparams;
         let attrs = [
+            (*exported, "`export` struct"),
             (*fix, "`fix` struct"),
             (*affine, "`affine` struct"),
             (on_abort.is_some(), "`on_abort =` struct"),
@@ -522,6 +525,7 @@ impl<'p> W<'p> {
     fn enum_decl(&mut self, e: &'p EnumDecl) -> Res {
         // `fix`, `affine`, `align` and `tparams` are gated in `program`.
         let EnumDecl {
+            exported: _,
             name,
             shown: _,
             destr,

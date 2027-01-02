@@ -6,21 +6,24 @@
 // Each of `Claims` is served as it is: the backend tells LLVM none of the checker's facts, so there is
 // none to assume further or to test.
 use std::buf::{Buf};
-use std::string::{eprint, eprintln};
+use std::string::{String, eprint, eprintln};
 use ast;
 use diag::{refuses};
 use native::cpu::{Family, NONE};
 use native::facts::{Facts, NOTED};
 use native::options::{Lines, Options, Purpose, Size};
 use place::{Sources};
-use tool::request::{BuildOptions, Remarks, Target};
+use tool::header;
+use tool::library;
+use tool::library::{exports};
+use tool::request::{BuildOptions, Library, Remarks, Target};
 use tool::asked::{Asking};
 use tool::cost::{report};
 use tool::cpus::{taken};
 use tool::exec::{Exec};
 use tool::exit::{Exit};
 use tool::files::{Failure, Files};
-use tool::home::{on_disk};
+use tool::home::{on_disk, own_text};
 use tool::manifest;
 use tool::remarks::{told};
 use tool::runtime::{Runtime};
@@ -42,7 +45,7 @@ pub fn build(file: &Target, of: &BuildOptions) -> Exit with
         file: Target { path: file.path.clone(), layout: file.layout },
         text: None,
         reads: Reads::Program,
-        lib: false,
+        lib: of.library.is_some(),
     };
     let (l, reading) = match read(&of_file) {
         Ok(r) => r,
@@ -58,6 +61,30 @@ pub fn build(file: &Target, of: &BuildOptions) -> Exit with
     complete(&mut l);
     let core = l.core.take() ?? return Exit::Refused;
     let own = l.graph.package_of(l.sources.at(0).name.as_bytes());
+    let name = library::name(&file.path, match own {
+        Some(n) => Some(l.graph.nodes[n].package.name.as_bytes()),
+        None => None,
+    });
+    if of.library.is_some() && let Some(why) = library::refusal(name, &exports(&core)) {
+        eprintln(f"{file.path}: {why}");
+        return Exit::Refused
+    };
+    let header = match &of.header {
+        Some(_) => match own_text("src/native/library.h") {
+            Ok(template) => match header::text(&l, &core, name, &template) {
+                Ok(text) => Some(text),
+                Err(why) => {
+                    eprintln(f"{file.path}: {why}");
+                    return Exit::Refused
+                },
+            },
+            Err(why) => {
+                eprintln(f"weir: {why}");
+                return Exit::Toolchain
+            },
+        },
+        None => None,
+    };
     // Where files are named from, which only lines ask for.
     let (here, std) = if traced(of) {
         (real(b"."), on_disk("std"))
@@ -86,6 +113,7 @@ pub fn build(file: &Target, of: &BuildOptions) -> Exit with
             X86_64 => Family::X86,
             Aarch64 => Family::A64,
         },
+        library: if of.library.is_some() { Some(name) } else { None },
         sealed: own.is_some_and(|n| l.graph.nodes[n].package.sealed),
         costs: of.cost.is_some(),
         lines: if traced(of) {
@@ -101,28 +129,47 @@ pub fn build(file: &Target, of: &BuildOptions) -> Exit with
         },
         ..options(of)
     };
-    let made = made(&mut core, &l.sources, of, &given);
+    let usual = match of.library {
+        Some(kind) => library::file(kind, name),
+        None => b"a.out".to_buf(),
+    };
+    let made = made(&mut core, &l.sources, of, &given, &usual);
     let facts = match made {
         Ok(f) => f,
         Err(e) => return e,
     };
     note(of, &facts);
     if let Some(how) = of.cost { Stdout.write_bytes(&report(&l, &core, &facts, how)) };
-    let Some(to) = &of.manifest else { return Exit::Done };
-    if let Err(e) = write_file(to, manifest::text(&l, &core, of, cpu, &facts).as_bytes()) {
+    if let Some(to) = &of.manifest
+        && let Err(e) = write_file(to, manifest::text(&l, &core, of, name, cpu, &facts).as_bytes())
+    {
         eprintln(f"{to}: {Failure(e)}");
         return Exit::Toolchain
+    };
+    if of.library is Some(Library::Static) && !of.libs.is_empty() {
+        let libs = String::new();
+        for l in &of.libs, i in 0.. {
+            if i != 0 { libs.push_str(", ") };
+            libs.push_fmt(f"`-l{l}`")
+        };
+        eprintln(f"note: a program that links this library links {libs} too")
+    };
+    if let (Some(to), Some(text)) = (&of.header, header)
+        && let Err(e) = written(to, text.as_bytes())
+    {
+        return e
     };
     Exit::Done
 }
 
-// Writes the binary or the IR of `core`, whose places are of `texts`, and answers what the build
-// knows of it.
+// Writes the binary, at `usual` where no other file is asked for, or the IR of `core`, whose places are
+// of `texts`, and answers what the build knows of it.
 fn made(
     core: &mut ast::Program,
     texts: &Sources,
     of: &BuildOptions,
     given: &Options,
+    usual: &[u8],
 ) -> Result<Facts, Exit> with
     Files,
     Exec,
@@ -148,7 +195,7 @@ fn made(
     };
     let out = match &of.out {
         Some(o) => &o[..],
-        None => b"a.out",
+        None => usual,
     };
     match Runtime::new().program(core, texts, given, of, out) {
         Ok((facts, said)) => {

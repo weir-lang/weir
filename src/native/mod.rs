@@ -5,6 +5,8 @@ pub mod budget;
 mod cgu;
 pub mod confine;
 pub mod cost;
+pub mod header;
+pub mod library;
 pub mod llvm;
 pub mod lower;
 pub mod manifest;
@@ -408,6 +410,48 @@ pub struct BuildOpts<'a> {
     /// `--cost-report`: lowering notes what each instance costs (`cost::Report`); the IR is the
     /// same.
     pub cost: bool,
+    /// `--lib`: a library of the program's exports, not an executable.
+    pub library: Option<Library<'a>>,
+}
+
+/// The library `weir build --lib` makes (systems.md §29).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Library<'a> {
+    pub kind: LibraryKind,
+    /// Its C names' prefix: its host's hook for a panic is `<name>_panic`.
+    pub name: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryKind {
+    Shared,
+    Static,
+}
+
+impl LibraryKind {
+    /// Of `--lib`'s operand.
+    pub fn from_name(name: &str) -> Option<LibraryKind> {
+        match name {
+            "shared" => Some(LibraryKind::Shared),
+            "static" => Some(LibraryKind::Static),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LibraryKind::Shared => "shared",
+            LibraryKind::Static => "static",
+        }
+    }
+
+    /// The file a library named `name` is without `-o`, which `cc -l<name>` finds.
+    pub fn file(self, name: &str) -> String {
+        match self {
+            LibraryKind::Shared => format!("lib{name}.so"),
+            LibraryKind::Static => format!("lib{name}.a"),
+        }
+    }
 }
 
 impl<'a> BuildOpts<'a> {
@@ -423,6 +467,7 @@ impl<'a> BuildOpts<'a> {
         sealed: false,
         claims: ClaimMode::Stated,
         cost: false,
+        library: None,
     };
 
     pub(crate) fn artifact<'k>(
@@ -505,6 +550,8 @@ pub struct EmitOpts<'a> {
     pub hint_all: Option<HintAll>,
     /// Report what each instance costs (`Emitted::cost`), which changes no IR.
     pub cost: bool,
+    /// The module is this library's: no C `main`, `entry` is not read.
+    pub library: Option<Library<'a>>,
 }
 
 /// Hints the native differentials put on a lowered program's units as if the user had written
@@ -573,6 +620,7 @@ impl<'a> EmitOpts<'a> {
             claims: ClaimMode::Stated,
             hint_all: None,
             cost: false,
+            library: None,
         }
     }
 
@@ -597,6 +645,7 @@ impl<'a> EmitOpts<'a> {
             claims: opts.claims,
             hint_all: None,
             cost: opts.cost,
+            library: opts.library,
         }
     }
 }
@@ -615,6 +664,8 @@ pub struct Emitted {
     pub authority: confine::Authority,
     pub demoted: Vec<budget::Demoted>,
     pub always: Vec<(String, String)>,
+    /// The C symbols of the program's exports (W-Export).
+    pub exports: Vec<String>,
     /// What each instance costs, when `EmitOpts::cost` asked.
     pub cost: Option<cost::Report>,
 }
@@ -629,8 +680,11 @@ pub const INSTANCE_NOTE: usize = 64;
 
 /// Lowers an accepted program (`Analysis::accepted`) to textual LLVM IR.
 pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outside> {
-    let (mut mir, cost) =
-        lower::lower(prog, opts.sources, opts.entry.unwrap_or("main"), opts.cost)?;
+    let root = match opts.library {
+        Some(_) => lower::Root::Exports,
+        None => lower::Root::Fn(opts.entry.unwrap_or("main")),
+    };
+    let (mut mir, cost) = lower::lower(prog, opts.sources, root, opts.cost)?;
     if let Some(all) = opts.hint_all {
         all.mark(&mut mir);
     }
@@ -665,6 +719,10 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
         passes::loops::merge(&mut mir.fns, &mir.layouts);
         passes::loops::count(&mut mir.fns, &mir.layouts);
     }
+    let exports = (mir.fns.iter())
+        .filter(|f| f.roles.has(mir::FnRoles::EXPORT))
+        .map(|f| f.name.clone())
+        .collect();
     let pars = std::mem::take(&mut mir.pars);
     let instances = std::mem::take(&mut mir.instances);
     let reached = std::mem::take(&mut mir.reached);
@@ -676,6 +734,7 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
         authority: mir.authority,
         demoted,
         always,
+        exports,
         cost,
     })
 }
@@ -695,8 +754,8 @@ pub struct Built {
     pub cost: Option<cost::Report>,
 }
 
-/// Compiles `prog`, whose source map is `sources`, to a native executable at `out_path` using
-/// the system `clang`.
+/// Compiles `prog`, whose source map is `sources`, to a native executable, or `opts`' library, at
+/// `out_path` using the system `clang`.
 pub fn build_executable(
     prog: &Index<'_>,
     sources: &SourceMap,
@@ -769,7 +828,8 @@ impl<'a> Build<'a> {
         let (stderr, keys) = if cgu::eligible(&emitted.ir, opts) {
             cgu::compile(clang, &emitted.ir, out_path, opts)?
         } else {
-            (compile_with(clang, &emitted.ir, out_path, opts)?, None)
+            let made = compile_with(clang, &emitted.ir, &emitted.exports, out_path, opts)?;
+            (made, None)
         };
         let clang = report(&stderr, opts.remarks, &emitted.always);
         Ok((
@@ -906,7 +966,7 @@ pub fn run_test(
 /// returns what clang wrote to stderr compiling the IR.
 pub fn compile_llvm(ir: &str, out_path: &Path, opts: BuildOpts<'_>) -> Result<String, BuildError> {
     refuse_confine(opts)?;
-    compile_with(&Clang::for_objects(opts.target)?, ir, out_path, opts)
+    compile_with(&Clang::for_objects(opts.target)?, ir, &[], out_path, opts)
 }
 
 /// `--confine` on a host whose kernel has no confinement the runtime installs (seccomp and
@@ -931,6 +991,7 @@ const LOOPS: [&str; 3] = [
 fn compile_with(
     clang: &Clang,
     ir: &str,
+    exports: &[String],
     out_path: &Path,
     opts: BuildOpts<'_>,
 ) -> Result<String, BuildError> {
@@ -939,7 +1000,6 @@ fn compile_with(
     let ll_path = tmp.write("prog.ll", ir.as_bytes())?;
     let mut cmd = Command::new(&clang.cmd);
     cmd.args(flags(clang, opts).iter().map(|f| f.as_ref()));
-    let clang = clang.cmd.as_str();
     match opts.opt {
         // The program's loops start on a 64-byte boundary, so the fetch windows a loop spans
         // follow from its own size, not from how much code the linker put before it: at clang's
@@ -966,7 +1026,10 @@ fn compile_with(
         ]);
     }
     cmd.arg(&ll_path).args(&rt);
-    link(clang, &mut cmd, opts, out_path)
+    match opts.library {
+        None => link(&clang.cmd, &mut cmd, opts, out_path),
+        Some(lib) => library::make(clang, cmd, opts, lib, exports, &tmp, out_path),
+    }
 }
 
 fn link(
@@ -1194,6 +1257,9 @@ fn flags<'a>(clang: &'a Clang, opts: BuildOpts<'a>) -> Vec<Cow<'a, str>> {
         // `.ll` input is instrumented only where functions carry `sanitize_thread`.
         f.extend(["-fsanitize=thread".into(), "-g".into()]);
     }
+    if opts.library.is_some() {
+        f.push("-fPIC".into());
+    }
     f
 }
 
@@ -1228,7 +1294,10 @@ fn runtime_objects(
     owner: Option<u32>,
 ) -> Result<Vec<std::path::PathBuf>, BuildError> {
     const UNITS: [(&str, &str); 2] = [("rt", RT_C), ("rt_dev", RT_DEV_C)];
-    let flags = flags(clang, opts);
+    let mut flags = flags(clang, opts);
+    if opts.library.is_some() {
+        flags.extend(library::RUNTIME_FLAGS.map(Cow::from));
+    }
     let Clang {
         cmd: clang,
         version,

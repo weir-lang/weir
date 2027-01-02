@@ -86,6 +86,7 @@ named_enum! {
         Export => "W-Export",
         ExportRoot => "R-ExportRoot",
         ExportType => "R-ExportType",
+        ExportHandle => "R-ExportHandle",
     }
 }
 
@@ -433,6 +434,9 @@ pub(super) enum Rewrite {
     /// the local, `test` the entry fact with the local as `LOCAL_MARK`, which the author's text
     /// names by a name it never spells (`fresh_name`), as `Bind` names its local.
     Name { at: Span, test: Option<String> },
+    /// R-ExportType at a `struct` or an `enum` (`of`) of the program's own that is not declared
+    /// `export "C"`: a surface program is told the mark, with no edit.
+    Export { of: &'static str, name: String },
 }
 
 /// Where an argument's local stands in `Rewrite::Name`'s test, until a name is chosen.
@@ -737,12 +741,18 @@ impl Diag {
     /// (machine-applicable) or are a suggestion; `None` where the author's text is not the
     /// shape the rewrite needs or no edit makes it.
     pub fn rewrite(&self, sm: &SourceMap) -> Option<RewriteFix> {
+        if let Some(Rewrite::Export { of, name }) = self.rewrite.as_deref() {
+            let title =
+                format!("declare it `export \"C\" {of} {name}`, and C has a `{name}` by a handle");
+            return sm.surface().then_some((title, Vec::new(), false));
+        }
         let r = self.rewritten(sm)?;
         (!r.edits.is_empty()).then_some((r.title, r.edits, r.machine))
     }
 
     fn rewritten(&self, sm: &SourceMap) -> Option<Rewritten> {
         match *self.rewrite.as_deref()? {
+            Rewrite::Export { .. } => None,
             Rewrite::Replace {
                 assign,
                 place,

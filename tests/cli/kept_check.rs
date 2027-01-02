@@ -239,6 +239,7 @@ fn kept_build(
         cost,
         out: Some(out.to_str().expect("utf-8 path").to_string()),
         manifest: None,
+        header: None,
     };
     let src = std::fs::read_to_string(path).expect("read program");
     let shown = path.to_str().expect("utf-8 path");

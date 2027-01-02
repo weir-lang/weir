@@ -4488,7 +4488,13 @@ impl<'p> Checker<'p> {
             let msg = format!(
                 "capability `{n}` serves region `{r}`, but `{unit}` declares `{n}: {e}[heap]`"
             );
-            self.err(Rule::Home, span, msg);
+            // The caller's own, which an `in heap` in its row makes the heap's.
+            let hint = if r == AMBIENT {
+                format!("; write `{n}: {e}[heap]` in the row of both, and of what calls them")
+            } else {
+                String::new()
+            };
+            self.err(Rule::Home, span, msg + &hint);
             return None;
         }
         Some((slot, r))

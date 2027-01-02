@@ -10,13 +10,13 @@ use crate::fxhash::FxMap;
 use crate::layout::{StoredTag, Tag};
 use crate::native::mir::{
     AtomicRmwOp, BitOp, BlockId, BranchHint, CPass, Callee, CasStrength, ConstData, ConvertKind,
-    DONE, Direct, FnRoles, FnShape, ForeignDecl, Inline, IrFn, LayoutId, LayoutKind, Layouts,
+    DONE, Direct, FnRoles, FnShape, ForeignDecl, Inline, IrFn, LayoutId, LayoutKind, Layouts, Main,
     MainOut, MirFn, MirProgram, MirTy, NumTy, Operand, OverflowOp, PAGE_ALIGN, Pass, Place,
     PlaceElem, Reloc, RetShape, RtFn, RtTy, Rvalue, STEP_START, SaturatingOp, SimdRv, Stmt,
     Terminator,
 };
 use crate::native::visit;
-use crate::native::{ClaimMode, EmitOpts, Isa, OptLevel, Sanitizer};
+use crate::native::{ClaimMode, EmitOpts, Isa, Library, OptLevel, Sanitizer};
 use crate::prelude::Feature as CpuFeature;
 use crate::syntax::{AtomicOrd, BinOp, BitsOp, FloatOp, FloatTy, IntTy, Lane, SimdOp};
 use debug::{Meta, Sub};
@@ -48,6 +48,7 @@ pub fn emit(prog: &MirProgram, opts: EmitOpts<'_>) -> String {
         .collect();
     e.confine = opts.confine;
     e.sealed = opts.sealed;
+    e.library = opts.library;
     e.claim_mode = opts.claims;
     e.vec_mem = (prog.fns.iter()).any(|f| e.extra_features(f) != 0);
     e.emit_program()
@@ -103,6 +104,7 @@ fn emitter(prog: &MirProgram, sanitizer: Option<Sanitizer>, opt: OptLevel) -> Em
         fn_isa: Isa::default(),
         confine: false,
         sealed: false,
+        library: None,
         cpu_word: false,
         vec_mem: false,
         target_features: Vec::new(),
@@ -1028,6 +1030,7 @@ struct Emitter<'a> {
     confine: bool,
     /// C `main` starts the runtime with `weir_rt_init_sealed` (`BuildOpts::sealed`).
     sealed: bool,
+    library: Option<Library<'a>>,
     /// Some `Rvalue::CpuHas` reads `@weir_rt_cpu`, the word of features the runtime filled.
     cpu_word: bool,
     /// Some function is compiled with a feature the target lacks, so every vector argument and
@@ -1333,7 +1336,17 @@ impl<'a> Emitter<'a> {
                         }
                         Pass::Pair => {
                             let a = format!("%arg.{i}");
-                            ir!(b, "  {a}.half = insertvalue {ty} poison, ptr {a}.ptr, 0");
+                            let mut at = format!("{a}.ptr");
+                            if f.roles.has(FnRoles::EXPORT) {
+                                // C says "no elements" by a null pointer, which is no borrow.
+                                ir!(b, "  {a}.no = icmp eq ptr {at}, null");
+                                ir!(
+                                    b,
+                                    "  {a}.at = select i1 {a}.no, ptr inttoptr (i64 {PAGE_ALIGN} to ptr), ptr {at}"
+                                );
+                                at = format!("{a}.at");
+                            }
+                            ir!(b, "  {a}.half = insertvalue {ty} poison, ptr {at}, 0");
                             ir!(b, "  {a} = insertvalue {ty} {a}.half, i64 {a}.len, 1");
                         }
                         Pass::Reg => {}
