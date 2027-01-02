@@ -58,6 +58,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIST = os.path.join(ROOT, "tests/matrices/list.txt")
 KNOWN = os.environ.get("WEIR_KNOWN_HOLES") or os.path.join(ROOT, "tests/matrices/known-holes.txt")
 OUT = os.path.join(ROOT, "target/matrices")
+# How many builds' answers stay in the cache.
+KEPT = 8
 FUEL, TIMEOUT, DATA_KIB = "300000", 120, 8 * 1024 * 1024
 VIOLATION = re.compile(r"violation\[([a-z-]+)\]")
 RULE = re.compile(r"error\[([A-Za-z0-9-]+)\]")
@@ -207,6 +209,16 @@ class Cache:
                     continue  # a line an interrupted run left half written
                 (self.c if "c" in e else self.m)[e["k"]] = e.get("c", e.get("m"))
         self.fh = open(self.path, "a")
+        # Each build the matrices run on leaves some 200 MB here, and only the last few are asked again.
+        os.utime(self.path)
+        keys = sorted(
+            (os.path.getmtime(f"{OUT}/cache/{f}"), f.split(".")[0]) for f in os.listdir(f"{OUT}/cache") if f.endswith("jsonl")
+        )
+        kept = {k for _, k in keys[-KEPT:]}
+        for f in os.listdir(f"{OUT}/cache"):
+            at = f"{OUT}/cache/{f}"
+            if f.split(".")[0] not in kept and os.path.getmtime(at) < time.time() - 86400:
+                os.remove(at)
 
     def put(self, kind, key, value):
         getattr(self, kind)[key] = value

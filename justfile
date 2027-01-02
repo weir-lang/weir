@@ -564,7 +564,7 @@ land branch: _host-room
         exit 1
     fi
     # The checkout is what it was when the gating began, or nothing lands.
-    if ! { [ "$(git rev-parse HEAD)" = "$start" ] && git diff --quiet && git diff --cached --quiet && git merge -q --ff-only "$m"; }; then
+    if ! { [ "$(git rev-parse HEAD)" = "$start" ] && git diff --quiet && git diff --cached --quiet && WEIR_INTEGRATOR=1 git merge -q --ff-only "$m"; }; then
         rm -f "$state"; echo "land: FAILED: the checkout moved or changed while {{branch}} was gated; it stays as it is, land again" >&2; exit 1
     fi
     rm -f "$state"
