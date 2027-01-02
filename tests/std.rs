@@ -1534,8 +1534,7 @@ struct Timed {
 /// (`tests/std/pool_timed_race.weir`, 11 on every path, as its native runs print), and where
 /// (`tests/std/timed_race_paths.weir`, the paths of each outcome counted, since on some the
 /// value comes between the wait leaving the queue and `recv_timeout`'s last look, which alone
-/// takes it there: without the last look 218 paths answered 11 in place of 229, before a wait's
-/// look at `Notify`'s last ticket ahead of its lock added three); a
+/// takes it there and without it those answer 110); a
 /// `stop()` landing anywhere among a timed receive, a timed notification wait, the send, the
 /// notify and the wakes loses neither, and a channel closed under a timed receive answers
 /// `Closed`, or `Timeout` where the device ran the timer out first, never a value and never a
@@ -1554,9 +1553,9 @@ const TIMED_WAITS: [Timed; 6] = [
         path: "tests/std/timed_race_paths.weir",
         counted: true,
         want: &[
-            "value 1100: 323 paths",
-            "value 110: 367 paths",
-            "value 11: 232 paths",
+            "value 1100: 356 paths",
+            "value 110: 420 paths",
+            "value 11: 335 paths",
         ],
     },
     Timed {
@@ -1921,7 +1920,7 @@ fn scope_cancel_tests_explore_to_a_pass() {
             &idx,
             test,
             Limits::default(),
-            ExploreBudget::paths(4096),
+            ExploreBudget::paths(8192),
             Reduction::None,
             None,
         );

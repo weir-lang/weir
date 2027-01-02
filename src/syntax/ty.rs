@@ -813,6 +813,12 @@ impl Ty {
         matches!(self, Ty::Borrow(Mutability::Mut, ..) | Ty::Ptr(..))
     }
 
+    /// Whether a type parameter may stand for it: an unsized view is written behind a borrow
+    /// alone (W-Type), so `&T` and `&Slice U` have no common instance (R-Canon clause 1).
+    pub fn is_sized(&self) -> bool {
+        !matches!(self, Ty::Slice(_))
+    }
+
     pub fn u8_slice() -> Ty {
         Ty::Slice(Box::new(Ty::Fixed(IntTy::U8)))
     }

@@ -282,6 +282,8 @@ weir explore --stop-on-failure examples/bank/search.weir
 
 One `#[test]` is explored by `weir test --explore --filter <name>`, which takes none of `--reduction`, `--preemptions`, `--io-faults` or `--stop-on-failure`: for those, explore a copy of the program whose `main` calls the test's function.
 
+**What `(all)` leaves out.** `paths: n (all)` is every path within the bounds above, on the simulated device. Its time passes only when no task can run, so a timer never ends while another task still computes: of `net.sleep(5)` beside a task that on a machine runs for longer than that, no path shows the order in which the sleep ends first (docs/core.md §4 *Device clock*). Write the work's length as a `sleep` of its own, or run the built program.
+
 **Budgets.** A path that spends its own fuel is counted inconclusive, and the summary says so: ``outcome: inconclusive (<k> of <n> paths exhausted fuel, depth or memory, or deadlocked; <j> out of fuel: per-path limit n; raise it with `--max-fuel <n>`)`` (the part after `;` when some ran out of their own fuel).
 The default total is a thousand paths at the default per-path fuel, sized for `Draws::Search(2)` over a `net_world` program the size of tutorial lesson 25's, whose 8288 paths it runs whole.
 The total is checked between paths, so the last path may overrun it by its own fuel; raising `--max-fuel` alone does not raise the total.
@@ -1183,6 +1185,8 @@ the next `just land` reports the interrupted landing from `.git/weir-land.state`
 A branch has landed when master reaches its tip, when a commit of master has the very tree of its tip, as a landing of many commits in one leaves it, or when a branch that has landed reaches it.
 `just landed` lists, and with `--clean` removes: a worktree of a landed commit with its `target/`, unless a tracked file in it is changed, a process stands or runs in it, it is locked (`git worktree lock <path>` keeps one) or it was touched in the last day (`--idle <hours>`); the trees that the recipes keep, `<checkout>-landing` and `<checkout>-background`, never go;
 then each landed branch no worktree holds; then on GitHub each `gate/` and `bless/` branch whose commit has landed or is a week old. A worktree's files that are neither committed nor ignored go to `.git/weir-landed/<worktree>/`.
+With them goes what builds left that none will read (scripts/spent.py): of Lean's cache under `~/.elan`, what no worktree's build of model/ names and is a week old, which a build would make again; and under `/var/tmp` (`--scratch <dir>`) each `weir-mutants-<pid>` whose process is gone.
+A stream that wants to keep its worktree and the build in it locks it, `git worktree lock --reason '<why>' <path>`, and unlocks it at its close; else it has a day from its last commit, `git add` or checkout there.
 A branch comes back by `git branch <name> refs/weir/landed/<name>/<commit>`. `just land` ends with `--clean`; what goes wrong there is said and fails no landing.
 
 #### just deep

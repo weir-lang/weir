@@ -334,6 +334,7 @@ impl<'p> Checker<'p> {
                     self.bind_len_fact(ctx, flow, id, len);
                     self.bind_view_fact(ctx, flow, id, view);
                     self.tie_subjects(ctx, flow, id, init);
+                    self.tie_parts(ctx, id, init);
                     flow.record_stores(id, &origins, *span, true);
                     flow.set_origins(&ctx.locals, id, origins);
                     flow.set_owner(id, owner);

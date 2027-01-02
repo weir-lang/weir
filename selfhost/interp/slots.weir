@@ -50,6 +50,8 @@ pub fn made(m: &mut Machine, backing: InstId, state: Value) -> Value with Alloc,
         labels: Buf::new(),
         running: 0,
         row: NO_ROW,
+        timers: 0,
+        gave: false,
         killed: Buf::new(),
         groups: Table::new(),
         stopping: false,
@@ -326,6 +328,17 @@ fn unused(m: &mut Machine, t: BoardId) with Panic {
 // How many tasks put themselves back in a table before the device has a turn.
 const TURN: u32 = 61;
 
+// The thread that a `slot_reap` of table `t` gives way to first: once between two timers, when `TURN`
+// of them or more ended in a row. Tasks that poll with a timer leave the table idle each time, and
+// their thread never waits.
+pub fn before_reap(m: &mut Machine, t: BoardId) -> Option<u32> with Stepping {
+    let b = board(m, t);
+    if b.timers < TURN || b.gave { return None };
+    let j = next_beside(m, t)?;
+    board(m, t).gave = true;
+    Some(j)
+}
+
 const NO_ROW: Taken = Taken { yields: 0, way: Way::Keep };
 
 // `slot_next`: waits where none is ready and one runs, which may make another ready. In a long row
@@ -345,10 +358,12 @@ pub fn next(m: &mut Machine, t: BoardId) -> Next with Watching, Choose, World {
             board(m, t).row.way = Way::Gave;
             rests(m, Rest::Next(t));
             m.mode = Mode::Give(Value::Unit);
-            gives_way(m, j, t);
+            gives_way(m, j, Wait::Next(t));
             return Next::Go
         }
     };
+    // None is ready beside a task that runs: the device completes what it can with no time passing.
+    if board(m, t).ready.is_empty() && 0 < board(m, t).running { device::land(m, t) };
     if board(m, t).hand(me).is_some() { halt("`slot_next` with a continuation in hand") };
     let Some(k) = board(m, t).ready.pop_front() else {
         if 0 < board(m, t).running {

@@ -7,6 +7,10 @@
 //! whole program's check instantiates, so an under-approximation fails here. Its std bodies
 //! beyond those units, the reach's over-approximation, are counted and printed.
 //!
+//! Each std module is also loaded by a program that names it and nothing else, `std::m (named
+//! alone)`: a module that calls a method of `Option` with no `use option::{};` of its own elaborates
+//! only where the program happens to name one too.
+//!
 //! One case per load, `<path> (headers)` or `<path> (bodies)`, run one per worker. Under
 //! `WEIR_STD_DEMAND_SINCE=<rev>`, as `just land` sets it to the commit it lands on, only the loads
 //! naming a std module changed since (`moved`).
@@ -29,6 +33,8 @@ use weir::syntax::{ItemRef, Program, Ty};
 struct Load {
     name: String,
     path: PathBuf,
+    /// Its text, where no file holds it.
+    text: Option<String>,
     /// Std read as headers, as `weir check` reads it; its bodies otherwise.
     headers: bool,
 }
@@ -88,7 +94,10 @@ fn key(i: ItemRef) -> String {
 /// units, and its std bodies.
 fn cut(load: &Load) -> Result<(usize, usize), String> {
     let shown = load.path.to_string_lossy();
-    let src = std::fs::read_to_string(&load.path).map_err(|e| e.to_string())?;
+    let src = match &load.text {
+        Some(t) => t.clone(),
+        None => std::fs::read_to_string(&load.path).map_err(|e| e.to_string())?,
+    };
     let analysis = |std| {
         let opts = LoadOptions {
             headers: load.headers,
@@ -197,14 +206,28 @@ fn main() -> ExitCode {
         programs(Path::new(dir), &mut paths);
     }
     paths.sort();
+    let mut modules = Vec::new();
+    programs(Path::new("std"), &mut modules);
+    let mut modules: Vec<String> = (modules.iter())
+        .map(|p| p.with_extension("").to_string_lossy().replace('/', "::"))
+        .filter(|m| m != "std::prelude")
+        .collect();
+    modules.sort();
     if let Ok(rev) = std::env::var("WEIR_STD_DEMAND_SINCE") {
-        let modules = moved(&rev);
-        paths.retain(|p| names(p, &modules));
-        println!("std_demand: {} programs name {modules:?}", paths.len());
-        if paths.is_empty() {
+        let moved = moved(&rev);
+        paths.retain(|p| names(p, &moved));
+        modules.retain(|m| moved.contains(m));
+        println!("std_demand: {} programs name {moved:?}", paths.len());
+        if paths.is_empty() && modules.is_empty() {
             return ExitCode::SUCCESS;
         }
     }
+    let alone = modules.into_iter().map(|m| Load {
+        name: format!("{m} (named alone)"),
+        path: PathBuf::from("alone.weir"),
+        text: Some(format!("use {m};\nfn main() -> Int {{ 0 }}\n")),
+        headers: false,
+    });
     let loads: Vec<Load> = (paths.into_iter())
         .flat_map(|path| {
             [true, false].map(|headers| Load {
@@ -214,9 +237,11 @@ fn main() -> ExitCode {
                     if headers { "headers" } else { "bodies" }
                 ),
                 path: path.clone(),
+                text: None,
                 headers,
             })
         })
+        .chain(alone)
         .filter(|l| sel.selects(&l.name))
         .collect();
     if sel.listed(loads.iter().map(|l| l.name.as_str())) {

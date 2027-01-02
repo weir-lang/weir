@@ -8,7 +8,7 @@ use std::string::{String, joined};
 use std::cmp::{max};
 use ast::{Expr, Program};
 use check::parts::{Part, Visit, walk};
-use check::report::{Bare, Cure, Found, Narrow, Requires, Rule, Told, diagnostics};
+use check::report::{Bare, Cure, Found, Narrow, Requires, Rule, STD_TRAITS, Told, diagnostics};
 use diag::{Diagnostic, Edit, Fix, FixClass};
 use elab::cap::{inserted, row_atom, Need};
 use elab::cx::{Cx};
@@ -16,7 +16,7 @@ use elab::hir;
 use elab::hir::{Extent, FnRow, Text};
 use elab::name::{ALLOC, PANIC};
 use elab::named_row;
-use elab::prog::{HandlerText, Item, Sort};
+use elab::prog::{HandlerText, Item, PRELUDE, Sort};
 use elab::reading::{lockstep, named, read};
 use elab::show;
 use place::{NOWHERE, Place};
@@ -111,7 +111,21 @@ fn cures(cx: &mut Cx, prog: &Program, t: &mut Told, at: Place, out: &mut Buf<Fix
                 };
                 Some(fix)
             },
-            Implements { of, debug, why } => implemented(cx, &of, debug, &why),
+            Implements { of, tr, why, shows } => implemented(cx, &of, STD_TRAITS[tr], &why, shows),
+            Reborrows => Some(
+                said(
+                    String::from_str(
+                        "a `&mut T` has no impl of its own, as a `&T` has: hand on the shared borrow, `&*x`, or call what answers one (`get`, not `get_mut`)",
+                    ),
+                ),
+            ),
+            Compares => Some(
+                said(
+                    String::from_str(
+                        "in generic code a bound serves values of the parameter alone, and no type built from it: compare those themselves, `a.cmp(b)`, in a loop",
+                    ),
+                ),
+            ),
             Requires(r) => required(cx, prog, at, &r),
             Unlists(e) => {
                 let Some(Item::Effect(e)) = cx.prog.item(cx.names.of(e.as_bytes())) else {
@@ -237,16 +251,27 @@ fn atom_of(x: &Fix) -> Option<String> with Alloc, Panic {
     Some(String::from_utf8_lossy(&rest[..rest.find(b"`")?]))
 }
 
-// The `impl` of `Debug`, or else `Display`, to write beside the declaration of `of`, one of the
-// program's own; `why` its fields let it derive none.
-fn implemented(cx: &mut Cx, of: &String, debug: Bool, why: &Option<String>) -> Option<Fix> with
-    Alloc,
-    Panic,
-{
+// A help with no edit.
+fn said(title: String) -> Fix with Alloc {
+    Fix { class: FixClass::Suggestion, title, edits: Buf::new() }
+}
+
+// The `impl` of a trait of std's (`STD_TRAITS`) to write beside the declaration of `of`, one of the
+// program's own; `why` its fields let it derive none. Of std's own, what `shows` it instead.
+fn implemented(
+    cx: &mut Cx,
+    of: &String,
+    (_, tr, module, derive): (Str, Str, Str, Str),
+    why: &Option<String>,
+    shows: Bool,
+) -> Option<Fix> with Alloc, Panic {
     let Some(Item::Data(d)) = cx.prog.item(cx.names.of(of.as_bytes())) else { return None };
     let row = cx.prog.data(d);
-    if cx.scopes.module(row.file).std { return None };
-    let (t, tr) = (show::name(cx, row.name), if debug { "Debug" } else { "Display" });
+    if row.order.file == PRELUDE.file || cx.scopes.module(row.file).std {
+        let text = "it has `Debug`: show it by `{x:?}` in an `f\"…\"`";
+        return if shows { Some(said(String::from_str(text))) } else { None }
+    };
+    let t = show::name(cx, row.name);
     let (ps, args): (Buf<String>, Buf<String>) = (Buf::new(), Buf::new());
     for p in rows(&cx.prog.tparams, row.tparams) {
         if !(p.sort is Sort::Type) { continue };
@@ -259,18 +284,26 @@ fn implemented(cx: &mut Cx, of: &String, debug: Bool, why: &Option<String>) -> O
     } else {
         String::from_fmt(f"impl<{joined(&ps, ", ")}> {tr} for {t}<{joined(&args, ", ")}>")
     };
-    let title = match why {
-        _ if !debug => String::from_fmt(
-            f"`Display` has no derive: write `{head} {{ fn fmt(&self) with Fmt {{ … }} }}` beside `{t}`'s declaration, with `use std::string::{{Display, Fmt}};`",
-        ),
-        None => String::from_fmt(
-            f"write `{head} = DeriveDebug;` beside `{t}`'s declaration, with `use std::debug::{{Debug, DeriveDebug}};`",
-        ),
-        Some(why) => String::from_fmt(
-            f"`DeriveDebug` does not apply to `{t}`: {why}; write `{head} {{ fn debug(&self) with Fmt {{ … }} }}` by hand, with `use std::debug::{{Debug}};` and `use std::string::{{Fmt}};`",
-        ),
-    };
-    Some(Fix { class: FixClass::Suggestion, title, edits: Buf::new() })
+    Some(
+        said(match why {
+            _ if derive == "" => String::from_fmt(
+                f"`{tr}` has no derive: write `{head} {{ fn fmt(&self) with Fmt {{ … }} }}` beside `{t}`'s declaration, with `use {module}::{{{tr}, Fmt}};`",
+            ),
+            None => String::from_fmt(
+                f"write `{head} = {derive};` beside `{t}`'s declaration, with `use {module}::{{{tr}, {derive}}};`",
+            ),
+            Some(why) => {
+                let (method, fmt) = if tr == "Debug" {
+                    ("fn debug(&self) with Fmt { … }", " and `use std::string::{Fmt};`")
+                } else {
+                    ("…", "")
+                };
+                String::from_fmt(
+                    f"`{derive}` does not apply to `{t}`: {why}; write `{head} {{ {method} }}` by hand, with `use {module}::{{{tr}}};`{fmt}",
+                )
+            },
+        }),
+    )
 }
 
 fn one(class: FixClass, title: String, at: Place, text: String) -> Fix with Alloc {

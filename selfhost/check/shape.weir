@@ -291,7 +291,7 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
         if at.is_empty() { at.push(s.clone()) };
         // It changes the shapes inside that storage alone where that holds no borrow (clause 14).
         let written = if holds { None } else { Some(viewed(cx, u)) };
-        ends(cx, r, &s.base, by, written, &at, e);
+        ends(cx, r, &s.base, by, written, (&at, &BitSet::new()), e);
         r.u.put(m, had.clone())
     };
     if !past { return };
@@ -303,6 +303,8 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
     };
     if hit.is_empty() { return };
     for d in &hit { r.u.reshapes(cx, d) };
+    let lent = r.u.held(&s.base);
+    let ways = r.u.exclusive(&r.u.reach(&lent));
     // Past it, those of what the `&mut`s held there point to: of a view, not which elements it has.
     let held: Buf<TyId> = Buf::new();
     into::positions(cx, u, &mut held);
@@ -312,7 +314,7 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
             Ty::Borrow(Mutability::Shared, _) => if cx.has_mut(b) { None } else { continue },
             _ => None,
         };
-        ends(cx, r, &hit, by, written, &Buf::new(), e)
+        ends(cx, r, &hit, by, written, (&Buf::new(), &ways), e)
     };
     r.u.put(m, had)
 }
@@ -349,7 +351,9 @@ fn retires(cx: &Cx, r: &mut Run, s: &Spot, by: Option<Dep>) with Alloc, Panic {
 
 // Code that is handed closure `b` runs it, which may change the shapes that it does where it is written.
 pub fn ran(cx: &mut Cx, r: &mut Run, b: usize, e: End) with Alloc, Panic {
-    for (d, by) in &r.strays.turned_by(b) { ends(cx, r, &only(*d), *by, None, &Buf::new(), e) }
+    for (d, by) in &r.strays.turned_by(b) {
+        ends(cx, r, &only(*d), *by, None, (&Buf::new(), &BitSet::new()), e)
+    }
 }
 
 // Whether the body of what is called, or what std says of it, may change a shape behind parameter `i`.
@@ -387,7 +391,7 @@ pub fn reached(cx: &mut Cx, r: &mut Run, by: &BitSet<Dep>, past: &BitSet<Dep>, e
             r.u.reshapes(cx, d)
         }
     };
-    ends(cx, r, &hit, None, None, &places, e)
+    ends(cx, r, &hit, None, None, (&places, &BitSet::new()), e)
 }
 
 // The place `p` of type `t`, which is `at`, is assigned.
@@ -434,7 +438,7 @@ pub fn assigned(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, at: &Spot, e: End) 
     if written.is_none() && let Some(p) = places.last_mut() {
         p.path.pop();
     };
-    ends(cx, r, &hit, by, written, &places, e)
+    ends(cx, r, &hit, by, written, (&places, &BitSet::new()), e)
 }
 
 // Whether a value of type `t` holds a borrow that its type shows: one in a type parameter's value
@@ -501,14 +505,15 @@ fn lies_at(cx: &mut Cx, t: TyId, path: &[At]) -> Option<TyId> with Alloc, Panic 
 // The shapes that the storages `of` hold may change, those in a value of type `written` alone where it is
 // known. What cannot point into one keeps its borrow, as does `by`, the `&mut` written through, and what
 // that was made from: the write lands inside what it points to (clauses 9 and 11). So does what borrows
-// apart from the places `at` that are written, where those of a storage are known.
+// apart from the places `at` that are written, where those of a storage are known, or from what the `&mut`s
+// of the loans `ways` lend, through which it is written, but for its own.
 fn ends(
     cx: &mut Cx,
     r: &mut Run,
     of: &BitSet<Dep>,
     by: Option<Dep>,
     written: Option<TyId>,
-    at: &Buf<Spot>,
+    (at, ways): (&Buf<Spot>, &BitSet<Dep>),
     e: End,
 ) with Alloc, Panic {
     let hit: Buf<(Dep, Dep)> = Buf::new();
@@ -549,7 +554,7 @@ fn ends(
     for &(d, s) in &hit {
         let keep = keep.clone();
         for &h in &r.u.web.holders(&r.u.now) {
-            if lies_apart(cx, r, d, h, at) {
+            if lies_apart(cx, r, d, h, at) || lies_beside(cx, r, d, h, ways) {
                 keep.insert(h);
             }
         };
@@ -591,6 +596,38 @@ fn lies_apart(cx: &mut Cx, r: &mut Run, d: Dep, h: Dep, at: &Buf<Spot>) -> Bool 
         }
     };
     some
+}
+
+// Whether all that `h` borrows of the storage `d`, some of it there, lies apart from what the loans `ways`
+// lend, but for those of them that are its own: what it holds beside one of them lies apart from that
+// (R-Loan clause 32).
+fn lies_beside(cx: &mut Cx, r: &mut Run, d: Dep, h: Dep, ways: &BitSet<Dep>) -> Bool with
+    Alloc,
+    Panic,
+{
+    if ways.is_empty() { return false };
+    let live = r.u.live(h);
+    let loans = r.u.loans_of(&live);
+    let above = r.u.above(&loans);
+    let (there, written): (Bool, Buf<Buf<At>>) = (false, Buf::new());
+    for x in ways {
+        let l = r.u.loan(x).expect("a loan").at.clone();
+        if !l.base.contains(d) { continue };
+        there = true;
+        if loans.contains(x) { continue };
+        written.push(if l.behind.contains(d) { Buf::new() } else { above_raw(cx, r, d, &l.path) })
+    };
+    let some = false;
+    for x in &loans {
+        if ways.contains(x) || above.contains(x) && r.u.is_excl(x) { continue };
+        let l = r.u.loan(x).expect("a loan").at.clone();
+        if !l.base.contains(d) { continue };
+        if l.behind.contains(d) { return false };
+        some = true;
+        let path = above_raw(cx, r, d, &l.path);
+        if written.iter().any(|w| meet(w, &path)) { return false }
+    };
+    there && some
 }
 
 // The path `at` in storage `d`, as far as the first struct that holds elements raw: what a write of its
@@ -675,7 +712,7 @@ pub fn own(cx: &mut Cx, r: &mut Run, e: End) with Alloc, Panic {
     let of: BitSet<Dep> = BitSet::new();
     of.insert(r.dep(What::Own));
     of.insert(r.dep(What::Fields));
-    ends(cx, r, &of, None, None, &Buf::new(), e)
+    ends(cx, r, &of, None, None, (&Buf::new(), &BitSet::new()), e)
 }
 
 // `to` is made of what `v` holds: what that lost before row `at`, it lost too.

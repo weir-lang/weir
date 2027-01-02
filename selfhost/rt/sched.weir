@@ -15,7 +15,7 @@ use rt::block::{gives_way, is_turn_due, turn_beside};
 use rt::crew::{arrive};
 use rt::due::{keep_no_more, keep_on, note, take, tell};
 use rt::flight::{How, complete, count_timed, each_loopback, is_all_simulated, is_cancelled, is_faultable};
-use rt::flight::{list, reap_listed, submit_loose, nth_until, take_loopback, wake_reapers};
+use rt::flight::{land_listed, list, reap_listed, submit_loose, nth_until, take_loopback, wake_reapers};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::group::{};
 use rt::host::{Host, PARK_TIMEOUT, POLL, READ_AT, RECV, RECV_FROM, SEND, SEND_TO, TIMEOUT, WRITE_AT, Working, is_timer};
@@ -164,7 +164,12 @@ fn taken(t: At<Table>, me: At<Shard>, k: At<Frame>) -> i64 with Futex, Heap, Hos
 fn found_none(t: At<Table>, me: At<Shard>) -> i64 with Working {
     let s = me.get();
     if *in_par() == 0 {
-        if quiet(t).is_none() { return WAIT };
+        if quiet(t).is_none() {
+            enter();
+            let k = find_landed(t, me);
+            leave();
+            return if k.is_none() { WAIT } else { taken(t, me, k) }
+        };
         s.row_ends();
         return NONE
     };
@@ -210,6 +215,12 @@ fn find_at_turn(me: At<Shard>) -> At<Frame> with Working {
     if gives_way(s) { At(0) } else { next(me) }
 }
 
+// What the simulated device completes with no time passing, where none was ready beside a task that
+// runs: its continuation, or none. Under the runtime's lock.
+fn find_landed(t: At<Table>, me: At<Shard>) -> At<Frame> with Working {
+    if !is_real() && land_listed(t) { next(me) } else { At(0) }
+}
+
 // Waits for a continuation, on a thread of a `par`, or, `Err`, until the table is quiet with so many
 // in flight. One that is to give way waits first, though a continuation is ready. What the thread was
 // chosen for meanwhile it serves before it leaves.
@@ -236,6 +247,7 @@ fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working
         let on = table.batches_on.load(SeqCst);
         let k = if to.is_none() { next(me) } else { At(0) };
         let rest = if k.is_none() && to.is_none() { quiet(t) } else { None };
+        if k.is_none() && to.is_none() && rest.is_none() { k = find_landed(t, me) };
         if k.is_none() && rest.is_none() {
             if !serial.is_none() {
                 let _ = block_giving(NEXT, me.0, 0, to, i64::MAX);
@@ -788,6 +800,7 @@ export "C" fn weir_rt_slot_reap(t: usize) -> i64 with Working {
     // Before the count in flight, which an op leaves before it is in this: so one seen in flight
     // moves it past `need`.
     let need = table.reaped.load(SeqCst);
+    reap_gives_way(t, need);
     if table.inflight.load(SeqCst) == 0 {
         leave();
         return 0
@@ -826,12 +839,30 @@ export "C" fn weir_rt_slot_reap(t: usize) -> i64 with Working {
     if completed || is_real() { 1 } else { 0 }
 }
 
-// Whether, once the wait was over, an op was completed: by another, or now by this thread.
+// On the simulated device a thread that takes turns gives way before it completes another timer, once
+// between two, when `TURN` of them or more ended in a row (docs/core.md §4 *Device turn*): tasks that
+// poll with a timer leave the table quiet each time, and their thread never waits.
+fn reap_gives_way(t: At<Table>, need: i64) with Working {
+    let table = t.get();
+    while table.timers == TURN && 0 < table.inflight.load(SeqCst) {
+        if mine().serial.is_none() { return };
+        let to = turn_beside(t);
+        if to.is_none() { return };
+        table.timers = TURN +% 1;
+        let _ = block_giving(REAP, t.0, need, to, i64::MAX);
+    }
+}
+
+// Whether, once the wait was over, an op was completed: by another, or now by this thread. On the
+// simulated device it waits on while one is in flight that it may not complete.
 fn reap_wait(t: At<Table>, need: i64) -> Bool with Working {
-    shared().reapers.fetch_add(1, SeqCst);
-    block_on(REAP, t.0, need);
-    shared().reapers.fetch_sub(1, SeqCst);
-    is_real() && t.get().reaped.load(SeqCst) != need || reap_listed(t)
+    loop {
+        shared().reapers.fetch_add(1, SeqCst);
+        block_on(REAP, t.0, need);
+        shared().reapers.fetch_sub(1, SeqCst);
+        if is_real() && t.get().reaped.load(SeqCst) != need || reap_listed(t) { return true };
+        if is_real() || t.get().inflight.load(SeqCst) == 0 { return false }
+    }
 }
 
 // The same for a thread that may be chosen for work. Counted as a sleeper it scans the shards, as

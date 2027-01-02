@@ -1256,8 +1256,17 @@ impl Checker<'_> {
             .filter(excl)
             .flat_map(|l| ctx.nodes.loans[&l].base.iter().copied())
             .collect();
+        // Of a literal, nor what only its fields that hold no `&mut` lead to.
+        let of = |muts: bool| -> BTreeSet<usize> {
+            (base.iter().filter_map(|b| ctx.literal_lets.get(b)))
+                .flat_map(|parts| parts.iter().filter(|p| p.muts == muts))
+                .flat_map(|p| flow.reach(&p.held))
+                .collect()
+        };
+        let (shared, muts) = (of(false), of(true));
         (behind.into_iter())
             .filter(|x| !matches!(ctx.locals[*x].kind, LocalKind::Var(_)) || lent.contains(x))
+            .filter(|x| !shared.contains(x) || muts.contains(x))
             .collect()
     }
 

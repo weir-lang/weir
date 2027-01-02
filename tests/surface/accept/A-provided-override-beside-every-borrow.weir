@@ -1,0 +1,74 @@
+// surface-only A-provided-override-beside-every-borrow ✅ an impl for every borrow forwards what it must write alone: a view behind more borrows opens the view's impl, so a method the element's impl wrote in the trait's place runs; a slice of borrows is no slice of what they lead to, so there the trait's own body does, one element after another (decisions 17705 and 17707, R-Override clause 7)
+//~ OUTCOME value ()
+//~ TRACE 200 200 200 200, 7 7 7, 200 7
+use std::buf::{Buf};
+use std::string::{String};
+
+trait Mark {
+    fn one(&self) -> Int;
+    fn many(xs: &[Self]) -> Int {
+        let n = 0;
+        for x in xs { n = n +% x.one() };
+        n
+    }
+}
+
+struct Tank {
+    v: Int,
+}
+
+impl Mark for Tank {
+    fn one(&self) -> Int {
+        self.v
+    }
+    fn many(xs: &[Tank]) -> Int {
+        xs.len().wrap::<Int>() *% 100
+    }
+}
+
+impl<T: Mark> Mark for &T {
+    fn one(&self) -> Int {
+        (**self).one()
+    }
+}
+
+impl<T: Mark> Mark for &[T] {
+    fn one(&self) -> Int {
+        T::many(*self)
+    }
+}
+
+impl<T: Mark> Mark for Buf<T> {
+    fn one(&self) -> Int {
+        T::many(self.as_slice())
+    }
+}
+
+impl<T: Mark> Mark for Option<T> {
+    fn one(&self) -> Int {
+        match self {
+            Some(x) => x.one(),
+            None => 0,
+        }
+    }
+}
+
+fn of<T: Mark>(x: &T) -> Int {
+    x.one()
+}
+
+fn all<T: Mark>(xs: &[T]) -> Int {
+    T::many(xs)
+}
+
+fn main() with Alloc, Panic {
+    let tanks: Buf<Tank> = Buf::new();
+    for v in [3, 4] { tanks.push(Tank { v }) };
+    let view: &[Tank] = &tanks[..];
+    let far = &view;
+    let farther = &far;
+    event(String::from_fmt(f"{of(&view)} {of(&far)} {of(&farther)} {of(&Some(view))}"));
+    let borrows: Buf<&Tank> = tanks.iter().collect();
+    event(String::from_fmt(f"{all(&borrows[..])} {of(&borrows)} {of(& &borrows[..])}"));
+    event(String::from_fmt(f"{of(& &tanks)} {of(&Some(&borrows))}"));
+}

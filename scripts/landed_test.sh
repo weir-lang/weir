@@ -3,7 +3,8 @@
 # whose tree a commit of master has, and a stream's that such a one merged, go with their worktrees, their
 # notes kept aside and their tips under refs/weir/landed; one that has not landed, one with a changed file, one
 # that is locked, in use or just touched, a recipe's tree and the checkout itself stay; on GitHub what landed and what is old
-# goes. Without --clean nothing does.
+# goes, and what builds left that none will read: of Lean's cache what no worktree's build names, and the
+# copies of a mutation pass whose process is gone. Without --clean nothing does.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
@@ -53,15 +54,28 @@ git push -q origin "$(cat "$work/old"):refs/heads/gate/old" "$(cat "$work/old"):
 # All were left alone for two days but one.
 find .git/worktrees .git/logs -not -path '*fresh*' -exec touch -d '2 days ago' {} +
 
-landed() { python3 "$here/scripts/landed.py" "$@" > "$work/out" 2>&1 || fail "$*: exit $?"; }
+# A cache of Lean's: what a build here names, what was made lately, another project's, and the rest.
+export HOME=$work/home
+lean=$HOME/.elan/toolchains/lean/lake/cache
+mkdir -p "$lean/outputs/kw" "$lean/outputs/other" "$lean/artifacts" model/.lake/build "$work/scratch/a/b"
+answer() { echo "{\"data\": {\"o\": [\"$2.olean\"], \"m\": true}}" > "$lean/outputs/$1.json"; echo proof > "$lean/artifacts/$2.olean"; }
+answer kw/used 1; answer kw/young 2; answer kw/spent 3; answer other/theirs 4; answer kw/shares 1
+echo '{"depHash": "used"}' > model/.lake/build/M.trace
+find "$lean" -type f -not -name young.json -not -name 2.olean -exec touch -d '9 days ago' {} +
+: & gone=$!; wait $gone
+mkdir "$work/scratch/a/b/weir-mutants-$gone" "$work/scratch/a/weir-mutants-$stays" "$work/scratch/weir-mutants-notes"
+
+landed() { python3 "$here/scripts/landed.py" --scratch "$work/scratch" "$@" > "$work/out" 2>&1 || fail "$*: exit $?"; }
 names() { git for-each-ref --format='%(refname:short)' "$1" | tr '\n' ' '; }
 touch "$work/out"
-before="$(names refs/heads) $(git -C "$work/origin" for-each-ref) $(ls "$work")"
+before="$(names refs/heads) $(git -C "$work/origin" for-each-ref) $(find "$work" -not -path '*/.git/*' | sort)"
 landed
 grep -q "^worktree: $work/merged$" "$work/out" || fail "it does not say that merged would go"
 grep -q "^stays: $work/changed: 1 files changed: changed.txt$" "$work/out" || fail "no reason for changed"
 grep -q "^stays: $work/used: in use: sleep $stays$" "$work/out" || fail "no reason for used"
-[ "$before" = "$(names refs/heads) $(git -C "$work/origin" for-each-ref) $(ls "$work")" ] || fail "it removed something unasked"
+grep -q "^spent: 1 files and directories of stopped mutation passes" "$work/out" && grep -q "^spent: 3 files and directories of Lean's cache" "$work/out" \
+    || fail "it does not say what is spent"
+[ "$before" = "$(names refs/heads) $(git -C "$work/origin" for-each-ref) $(find "$work" -not -path '*/.git/*' | sort)" ] || fail "it removed something unasked"
 
 tip=$(git rev-parse merged)
 landed --clean
@@ -73,8 +87,11 @@ for b in open changed locked used fresh; do [ -e "$work/$b/target/weir" ] || fai
 [ "$(cat .git/weir-landed/merged/proposed-decisions-Merged.md)" = notes ] || fail "merged's notes are gone"
 [ "$(git -C "$work/origin" for-each-ref --format='%(refname:lstrip=2)' | tr '\n' ' ')" = "gate/open master other/old " ] \
     || fail "on origin: $(git -C "$work/origin" for-each-ref)"
-grep -qx "landed: 3 worktrees ([0-9-]* GiB), 5 branches and 3 on GitHub removed; 4 worktrees of landed commits stay, 1 touched lately" "$work/out" \
+grep -qx "landed: 3 worktrees, 5 branches and 3 on GitHub removed, [0-9-]* GiB freed; 4 worktrees of landed commits stay, 1 touched lately" "$work/out" \
     || fail "the line it ends with"
+[ "$(ls "$lean/outputs/kw" "$lean/artifacts" | grep json | tr '\n' ' ')" = "used.json young.json " ] || fail "answers of Lean's: $(ls "$lean/outputs/kw")"
+[ "$(ls "$lean/artifacts" | tr '\n' ' ')" = "1.olean 2.olean 4.olean " ] || fail "files of Lean's: $(ls "$lean/artifacts")"
+[ "$(ls "$work/scratch" "$work/scratch/a" "$work/scratch/a/b" | grep -c weir-mutants-)" = 2 ] || fail "passes: $(find "$work/scratch")"
 landed --clean
-grep -q "^landed: 0 worktrees .* 0 branches and 0 on GitHub" "$work/out" || fail "a second time it finds more"
+grep -q "^landed: 0 worktrees, 0 branches and 0 on GitHub" "$work/out" || fail "a second time it finds more"
 echo "landed_test: ok"

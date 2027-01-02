@@ -67,24 +67,24 @@ note: `main` runs within `realtime` here
 
 ## R-Canon
 
-From tests/surface/reject/R-interp-borrowed-sink.weir.
+From tests/surface/reject/R-interp-spec-no-radix-impl.weir.
 
 ```weir
-use std::string::{println};
-
-fn main() with Stdout {
-    let n = 1;
-    println(&f"{n} items");
+use std::string::{String};
+fn main() -> Int with Alloc {
+    let s = String::from_fmt(f"<{"ab":x}>");
+    destroy s;
+    0
 }
 ```
 
 ```text
-error[R-Canon]: no canonical handler of `std::string::Display<&std::string::Formatted<Int, Str>>`
-                serves `T: canon(std::string::Display)` of `println`
- --> example.weir:5:5
+error[R-Canon]: no canonical handler of `std::string::FmtInt<Str>` serves
+                `T: canon(std::string::FmtInt)` of `std::string::int_fmt`
+ --> example.weir:3:34
   |
-5 |     println(&f"{n} items");
-  |     ^^^^^^^^^^^^^^^^^^^^^^
+3 |     let s = String::from_fmt(f"<{"ab":x}>");
+  |                                  ^^^^^^
 ```
 
 ## R-Canonical

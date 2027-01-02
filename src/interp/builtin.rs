@@ -589,7 +589,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if op == SlotOp::Next
             && let Some(j) = self.before_next(t)?
         {
-            return self.give_way(j, t, env.clone());
+            return self.give_way(j, SimState::SlotNext(t), env.clone());
+        }
+        if op == SlotOp::Reap
+            && let Some(j) = self.before_reap(t)
+        {
+            return self.give_way(j, SimState::ReapWait(t), env.clone());
         }
         let v = match op {
             SlotOp::New => return self.slot_new(t, false),
