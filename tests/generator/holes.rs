@@ -471,6 +471,7 @@ holes! { |o, d|
     holds_past_struct 30 [Loan] (o);
     clause_keeps_past_range 30 [HandOut] (o);
     closure_moves_handed 40 [Migrate] (o);
+    abort_leaves_moved_with 40 [Migrate] (o);
     told_past 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
@@ -18327,6 +18328,39 @@ impl<S: Source> Gen<S> {
             "fn {name}[k: {kind}]() -> Int {{ let c = 1; let n = 2; let t = 3; {body} }}"
         ));
         let call = Val::int(format!("{name}[{cap}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17911 (R-Migrate clauses 4 and 10): a function runs its callback in a `with`
+    /// whose body moves the task, and an abort out of the callback carries an `Rc` past that
+    /// `with`: R-Migrate; unchecked, migration. The twin, one draw in three, carries an `Int`:
+    /// accepted, quiet.
+    fn abort_leaves_moved_with(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.root_cap(CapK::Alloc) else {
+            return;
+        };
+        let [e, h, f, g, name] =
+            ["AlE", "AlH", "al_f", "al_g", "abort_leaves_moved_with"].map(|n| self.fresh(n));
+        let (ty, x) = match self.rng.below(3) {
+            0 => ("Int", "5"),
+            _ => ("Rc[_] Int", "rc[k](5)"),
+        };
+        let to = if self.rng.below(2) == 0 { &f } else { &g };
+        self.items
+            .push(format!("effect {e}<T> {{ raise op out(x: T) -> Int; }}"));
+        self.items.push(format!(
+            "handler {h}<T: owned drops {{k}}>[k: Alloc] for {e}<T> {{ raise out(x: T) {{ destroy[k] x; 1 }} }}"
+        ));
+        self.items.push(format!(
+            "fn {f}(f: fn() -> Int portable) -> Int {{ with io = WorkStealing {{ io.readable(); f() }} }}"
+        ));
+        self.items.push(format!(
+            "fn {g}(f: fn() -> Int portable) -> Int {{ {f}(f) }}"
+        ));
+        self.items.push(format!(
+            "fn {name}[k: Alloc]() -> Int {{ let q = rc[k](2); let n = *q; let r = with h = {h}<{ty}>[k] {{ {to}(|| -> Int {{ h.out({x}) }}) }}; destroy q; r +% n }}"
+        ));
+        let call = Val::int(format!("{name}[{al}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

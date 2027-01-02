@@ -4610,6 +4610,7 @@ impl<'p> Checker<'p> {
             )
         };
         let fin_what = format!("the `finally` of `{}`", run.handler);
+        let left = format!("the body of this `with` of `{}`", run.handler);
         let mut exit =
             |c: &mut Self, ctx: &mut Ctx, ab: &mut Flow, (carried, at): (&InFlight, Span)| {
                 let values: Vec<_> = (carried.values.iter())
@@ -4628,8 +4629,16 @@ impl<'p> Checker<'p> {
                 for &g in &end.gone {
                     ab.set(g, false);
                 }
-                c.carried_unknown(ctx, carried, run.eff, (&fin_what, end.span), at);
+                c.carried_unknown(
+                    ctx,
+                    carried,
+                    || run.eff.strict_why(),
+                    (&fin_what, end.span),
+                    at,
+                );
                 if end.moved {
+                    // What only the supplier of a callback or a capability sees is its to judge.
+                    c.carried_unknown(ctx, carried, cause::fixed, (&left, end.span), at);
                     let what = ("the value the abort carries", handler.as_str());
                     for (t, o, s) in &carried.values {
                         c.crossing_check(ctx, ab, (t, o), what, *s);
