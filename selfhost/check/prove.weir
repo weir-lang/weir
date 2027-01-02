@@ -1079,9 +1079,20 @@ pub fn destroys(cx: &mut Cx, l: LocalId, t: TyId) with Alloc, Panic {
 // that is no more than an `&mut` of a place writes where it points, as its call says; one that is no place, as a
 // callee answers of a borrow it is handed (`same(v)`), where that may, if the code writes there.
 fn wrote_by(cx: &mut Cx, a: &Expr, t: TyId, writes: Bool) with Alloc, Panic {
+    // By a mutex it writes what this was made of, though the borrow of it is shared.
+    if holds_lock(cx, t) { return aim::opened(cx, a) };
     let u = if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) { u } else { t };
-    let is_place = value::root(a) is Expr::Var(_) | Expr::Borrow(_, _);
-    if shows_mut(cx, u) || u != t && writes && !is_place { aim::handed(cx, a) }
+    let further = shows_mut(cx, u);
+    if further || u != t && writes && !is_placed(a) { aim::handed(cx, a, further) }
+}
+
+// Whether `a` is a place that a name reaches, or a borrow of one: of a value that it makes there, as `&mut [v]`,
+// it lends what this holds.
+fn is_placed(a: &Expr) -> Bool {
+    match bare(a) {
+        Expr::Borrow(_, p) => value::root(p) is Expr::Var(_),
+        e => value::root(e) is Expr::Var(_),
+    }
 }
 
 // Whether a value of type `t` holds an `&mut` that the type says, or code: what one of a type parameter may
@@ -1103,11 +1114,12 @@ fn notes(cx: &mut Cx, w: Wrote) with Alloc, Panic {
 // Whether code handed `a`, of type `t`, may write by it what is not told: not what an `&mut` place lends,
 // nor what a closure known here writes.
 fn is_unknown(cx: &mut Cx, a: &Expr, t: TyId) -> Bool with Alloc, Panic {
-    let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
-    // The `&mut`s among a buffer's elements go with it.
-    if !hands::may_write(cx, t) && (is_mut || !shows_mut(cx, t)) { return false };
+    let held = if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) { u } else { t };
+    let is_mut = held != t;
+    // The `&mut`s among a buffer's elements go with it, and among those of an array that it lends.
+    if !hands::may_write(cx, t) && !shows_mut(cx, held) { return false };
     match bare(a) {
-        Expr::Borrow(Mutability::Mut, _) => !is_mut || holds_lock(cx, t),
+        Expr::Borrow(Mutability::Mut, _) => !is_mut || !is_placed(a) || holds_lock(cx, t),
         Expr::Var(x) => {
             if is_mut { return holds_lock(cx, t) };
             let x = cx.names.of(x.as_bytes());
@@ -1287,6 +1299,7 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
             match w {
                 Wrote::Under(_, _) => repeats(cx, w),
                 Wrote::Behind(_) | Wrote::Made | Wrote::Hidden => behind = true,
+                Wrote::Locked => aim::relocks(cx),
                 Wrote::Backed => (),
             }
         }
@@ -1297,7 +1310,7 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
 // A lock's callback, a literal, is judged next, which runs as it is made: its parameter leads to the mutex
 // that `m` borrows. Answers what the callback of a lock around it wrote so far.
 pub fn enters_lock(cx: &mut Cx, m: &Expr) -> Option<Buf<(Spot, Option<Name>)>> with Alloc, Panic {
-    let to = aim::within(cx, m);
+    let to = aim::locked(cx, m);
     cx.here.terms.payload = Some(to);
     replace(&mut cx.here.terms.struck, None)
 }
@@ -1323,7 +1336,11 @@ pub fn locks(
     if let Some(around) = around {
         cx.here.terms.payload = None;
         let all = replace(&mut cx.here.terms.struck, around);
-        for &(s, f) in &(all ?? Buf::new()) { aim::repeats(cx, s, f) }
+        for &(s, f) in &(all ?? Buf::new()) { aim::repeats(cx, s, f) };
+        if mutable {
+            cx.here.terms.wrote.push(Wrote::Locked);
+            cx.here.relocked = true
+        }
     } else if mutable {
         aim::opened(cx, m)
     };
@@ -1381,7 +1398,7 @@ pub fn reruns(cx: &mut Cx, l: LocalId) with Alloc, Panic {
     let ws = code(cx, l) ?? return;
     for i in 0..ws.count() {
         let w = rows(&cx.here.terms.closed, ws)[i];
-        repeats(cx, w)
+        if w is Wrote::Locked { aim::relocks(cx) } else { repeats(cx, w) }
     }
 }
 
