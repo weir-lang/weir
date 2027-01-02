@@ -6,6 +6,7 @@
 use super::resolve::{CANON_BOUND_DEPTH, MISSING_CAP, perform_target};
 use super::types::{BUF, Inst};
 use super::{BodyLowerer, PlaceUse, wrap};
+use crate::prelude::HEAP;
 use crate::surface::lower::caps::resolve_cap_param;
 use crate::surface::lower::closure::FN_TRAITS;
 use crate::surface::lower::env::{
@@ -16,8 +17,8 @@ use crate::surface::nav::Target;
 use crate::surface::read::ast;
 use crate::surface::{EditFix, SRule, SurfaceError};
 use crate::syntax::{
-    ArrayOp, CapArg, CapParam, Expr, ExprKind, FileId, IntTy, Mutability, Param, ParamSort, Span,
-    Ty, TypeParam,
+    AMBIENT, ArrayOp, CapArg, CapParam, Expr, ExprKind, FileId, IntTy, Mutability, Param,
+    ParamSort, Span, Ty, TypeParam,
 };
 
 /// The parts of a function's or method's signature a call reads.
@@ -26,6 +27,8 @@ struct CallSig<'s> {
     caps: &'s [CapParam],
     params: &'s [Param],
     ret: &'s Ty,
+    /// Whether C calls it too, so that its own `Alloc` is the heap's (R-Home clause 2).
+    export: bool,
 }
 
 /// A method call's receiver, lowered as a place or a value before the method is chosen.
@@ -124,12 +127,14 @@ impl BodyLowerer<'_> {
                 caps: &f.caps,
                 params: &f.params,
                 ret: &f.ret,
+                export: f.export.is_some(),
             },
             (None, Some(x)) => CallSig {
                 tparams: &[],
                 caps: &[],
                 params: &x.params,
                 ret: &x.ret,
+                export: false,
             },
             (None, None) => unreachable!("`{callee_name}` is a function or an extern"),
         };
@@ -229,6 +234,20 @@ impl BodyLowerer<'_> {
                 e.at_call = true;
                 if let Some(l) = e.lack.as_deref_mut() {
                     l.by = Some(callee.to_string());
+                    let serves =
+                        |r| (self.caps.providing(&l.cap)).any(|c| c.region.as_deref() == Some(r));
+                    let cap = &l.cap;
+                    if l.region.as_deref() == Some(HEAP) && serves(AMBIENT) {
+                        let hint = format!(
+                            "; the `{cap}` in scope is the caller's: write `{cap} in heap` in the row it is of"
+                        );
+                        e.msg.push_str(&hint);
+                    } else if sig.export && l.region.is_none() && serves(HEAP) {
+                        let hint = format!(
+                            "; the `{cap}` in scope is the heap's: write `{cap} in heap` in the row of `{callee}` too"
+                        );
+                        e.msg.push_str(&hint);
+                    }
                 }
             }
         }
@@ -598,6 +617,7 @@ impl BodyLowerer<'_> {
             caps: &fsig.caps,
             params: &fsig.params,
             ret: &fsig.ret,
+            export: fsig.export.is_some(),
         };
         let mut core_targs = self.fresh_targs(type_tparams, span);
         match targs {
@@ -798,6 +818,7 @@ impl BodyLowerer<'_> {
             caps: &fsig.caps,
             params: &fsig.params,
             ret: &fsig.ret,
+            export: fsig.export.is_some(),
         };
         // A literal receiver is `Int`, as `lower_trait_call` has it for a required method of the
         // same trait: the trait was picked at that type (`pick_provided`).

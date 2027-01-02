@@ -76,8 +76,10 @@ impl Index<'_> {
             },
             Ty::Atomic(e) => number(e),
             Ty::Named(n, _, args) if !seen.iter().any(|s| **s == **n) => {
-                // C keeps no `invariant`, whose facts every read of the struct assumes.
-                if !self.struct_decl(n).is_some_and(|s| s.invariant.is_empty()) {
+                // C keeps no `invariant`, whose facts every read of the struct assumes, and has one
+                // that is exported by a handle alone.
+                let laid = |s: &StructDecl| s.invariant.is_empty() && !s.exported;
+                if !self.struct_decl(n).is_some_and(laid) {
                     return false;
                 }
                 let fields = self.fields_at(n, args).unwrap_or_default();
@@ -103,6 +105,17 @@ impl Index<'_> {
                 matches!(&**inner, Ty::Slice(e) if self.c_storage(e))
             }
             _ => false,
+        }
+    }
+
+    /// The elements of a view or a borrowed array, which C makes.
+    pub(super) fn c_made<'t>(&self, t: &'t Ty) -> Option<&'t Ty> {
+        match t {
+            Ty::Borrow(_, inner, _) => match &**inner {
+                Ty::Slice(e) | Ty::Array(_, e) => Some(e),
+                _ => None,
+            },
+            _ => None,
         }
     }
 

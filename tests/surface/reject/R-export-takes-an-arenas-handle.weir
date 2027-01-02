@@ -1,0 +1,58 @@
+// surface-only R-export-takes-an-arenas-handle ❌ W-Type: a type declared `export "C"` is one like another to a Weir caller, so what an export's signature leaves out of it is `heap`: a caller hands over no arena's, by a borrow, by value or in a variant, and ends none
+//~ ERROR W-Type @41
+//~ ERROR W-Type @43
+//~ ERROR W-Type @45
+//~ ERROR W-Type @47
+//~ ERROR W-Type @49
+//~ UNCHECKED violation region-identity
+pub export "C" struct Seen {
+    words: Box<Int>,
+}
+
+pub export "C" enum Mood {
+    Calm,
+    Loud(Seen),
+}
+
+pub export "C" fn swapped(a: &mut Seen, b: &mut Seen in heap) {
+    swap(&mut a.words, &mut b.words)
+}
+
+pub export "C" fn passed(s: Seen) -> Seen in heap {
+    s
+}
+
+pub export "C" fn louder(s: Seen) -> Option<Mood in heap> {
+    Some(Loud(s))
+}
+
+pub export "C" fn calmed(m: Mood) -> Option<Seen in heap> {
+    if let Loud(s) = m { Some(s) } else { None }
+}
+
+pub export "C" fn seen_end(_s: Seen) with Alloc in heap {}
+
+pub export "C" fn mood_end(_m: Mood) with Alloc in heap {}
+
+fn in_an_arena(kept: &mut Seen in heap) -> Int with Alloc in heap {
+    let a = arena();
+    with a {
+        let s: Seen in a = Seen { words: Box::new(7) };
+        swapped(&mut s, kept);
+        let t: Seen in a = Seen { words: Box::new(8) };
+        let t = passed(t);
+        let m: Seen in a = Seen { words: Box::new(9) };
+        let _ = louder(m);
+        let l: Mood in a = Loud(Seen { words: Box::new(10) });
+        let _ = calmed(l);
+        let e: Seen in a = Seen { words: Box::new(11) };
+        seen_end(e);
+        *t.words
+    }
+}
+
+fn main() -> Int with Alloc in heap {
+    let kept = Seen { words: Box::new(1) };
+    let n = in_an_arena(&mut kept);
+    n +% *kept.words
+}

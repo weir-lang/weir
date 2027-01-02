@@ -12,7 +12,7 @@
 use std::buf::{Buf};
 use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, from_env, opt};
 use std::env::{var_or};
-use std::string::{String, eprintln, println};
+use std::string::{String, append_fmt, eprintln, println};
 use cores::{processors};
 use gate::child::{Command, End, Processes, run};
 use gate::corpus::{corpus};
@@ -21,6 +21,7 @@ use gate::fixes::{fixes};
 use gate::known::{Known, LIST};
 use gate::layout::{layout};
 use gate::library::{library};
+use gate::markdown::{named};
 use gate::native::{native};
 use gate::oracle::{oracle};
 use gate::part::{Chosen, Judge};
@@ -31,7 +32,7 @@ use gate::shelf::{Shelf};
 use gate::spec::{spec};
 use gate::surface::{surface};
 use many::{Threaded};
-use tool::files::{OnDisk, read_text};
+use tool::files::{Files, OnDisk, read_text};
 use tool::os::{Os};
 use tool::whole::{Whole};
 
@@ -114,13 +115,13 @@ handler Tally(
     mut failed: &mut usize,
     mut expected: &mut usize,
     mut skipped: &mut usize,
-) for Judge with Stdout, Alloc {
+) for Judge with Stdout, Files, Alloc, Panic {
     fn passed(n) {
         *self.passed +%= n
     }
     fn failed(file, line, why) {
         let hole = is_hole(self.of, why.as_bytes());
-        if self.known.takes(self.of.name().as_bytes(), file, line) && !hole {
+        if self.known.takes(self.of.name().as_bytes(), &case_of(file, line)) && !hole {
             *self.expected +%= 1;
             return
         };
@@ -131,6 +132,18 @@ handler Tally(
         *self.skipped +%= n;
         println(f"{n} skipped: {why}")
     }
+}
+
+// What the list of those known to fail calls the case at line `line` of `file`, or `file` where that is 0.
+fn case_of(file: &[u8], line: u32) -> Buf<u8> with Files, Alloc, Panic {
+    let case = Buf::from_slice(file);
+    if line == 0 { return case };
+    let text = if file.ends_with(b".md") { read_text(file).ok() } else { None };
+    match text.and_then(|t| named(&t, line)) {
+        Some(program) => append_fmt(&mut case, f":{program}"),
+        None => append_fmt(&mut case, f":{line}"),
+    };
+    case
 }
 
 // The files that are not as they are in `commit`, those that git does not know among them.

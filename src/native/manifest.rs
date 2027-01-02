@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use crate::check::Index;
 use crate::prelude::Feature as CpuFeature;
 use crate::sha256::Sha256;
-use crate::syntax::{Block, ExprKind, FileId, SourceMap, Span};
+use crate::syntax::{Block, ExprKind, FileId, FnDecl, SourceMap, Span};
 
 use super::{BuildOpts, Built, ClaimMode, DebugInfo};
 
@@ -114,14 +114,34 @@ pub fn text(prog: &Index<'_>, about: &About<'_>, opts: BuildOpts<'_>, built: &Bu
     line(&mut out, "link-libs", &listed(opts.libs, ", "));
 
     out.push_str("root authority\n");
-    let main = prog.fn_decl("main").expect("a built program has `main`");
-    let takes: Vec<String> = (main.caps.iter())
-        .map(|c| match &c.region {
-            Some(r) => format!("{}[{r}]", shown(sm, &c.effect)),
-            None => shown(sm, &c.effect).to_string(),
-        })
-        .collect();
-    line(&mut out, "main-takes", &listed(&takes, ", "));
+    let roots: Vec<&FnDecl> = match opts.library {
+        Some(_) => (prog.program().fns.iter())
+            .filter(|f| f.export.is_some())
+            .collect(),
+        None => vec![prog.fn_decl("main").expect("a built program has `main`")],
+    };
+    if let Some(lib) = opts.library {
+        line(
+            &mut out,
+            "library",
+            &format!("{} {}", lib.kind.name(), lib.name),
+        );
+    }
+    for f in &roots {
+        let takes: Vec<String> = (f.caps.iter())
+            .map(|c| match &c.region {
+                Some(r) => format!("{}[{r}]", shown(sm, &c.effect)),
+                None => shown(sm, &c.effect).to_string(),
+            })
+            .collect();
+        let takes = listed(&takes, ", ");
+        match &f.export {
+            Some(sym) if opts.library.is_some() => {
+                line(&mut out, "export", &format!("{sym} takes {takes}"));
+            }
+            _ => line(&mut out, "main-takes", &takes),
+        }
+    }
     let classes = [
         (built.authority.net, "network"),
         (built.authority.files, "files"),
@@ -136,7 +156,12 @@ pub fn text(prog: &Index<'_>, about: &About<'_>, opts: BuildOpts<'_>, built: &Bu
     };
     line(&mut out, "enforced", enforced);
 
-    out.push_str("trusted code reached from main\n");
+    let from = if opts.library.is_some() {
+        "the exports"
+    } else {
+        "main"
+    };
+    let _ = writeln!(out, "trusted code reached from {from}");
     let reached = &built.reached;
     let mut unsafes: BTreeMap<(Origin, &str), usize> = BTreeMap::new();
     let mut count = |b: &Block| {
@@ -186,7 +211,7 @@ pub fn text(prog: &Index<'_>, about: &About<'_>, opts: BuildOpts<'_>, built: &Bu
         })
         .collect();
     entries(&mut out, "linked-extern", &linked);
-    let foreign: Vec<String> = (main.caps.iter())
+    let foreign: Vec<String> = (roots.iter().flat_map(|f| &f.caps))
         .filter_map(|c| {
             let h = prog.foreign_handler(&c.effect, crate::syntax::Foreign::Link)?;
             let (effect, name) = (shown(sm, &c.effect), shown(sm, &h.name));

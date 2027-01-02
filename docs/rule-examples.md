@@ -393,6 +393,98 @@ error[R-Escape]: the result of `bad` borrows parameter `x`, which ends with the 
   |                          ^^
 ```
 
+## R-ExportType
+
+From tests/surface/reject/R-export-view-of-owned.weir.
+
+```weir
+use std::buf::{Buf};
+
+export "C" struct Kept: linear {
+    n: i32,
+}
+
+struct Bag {
+    b: Buf<u8>,
+}
+
+export "C" fn all(v: &[Kept]) -> usize {
+    v.len()
+}
+
+export "C" fn two(v: &mut [Kept; 2]) -> i32 {
+    v[0].n
+}
+
+export "C" fn one(_p: Ptr<Kept> in foreign) -> Bool {
+    true
+}
+
+export "C" fn all_push(v: &mut [Bag]) with Alloc {
+    for b in v { b.b.push(1) }
+}
+
+export "C" fn two_push(v: &mut [Bag; 2]) with Alloc {
+    v[0].b.push(1)
+}
+
+export "C" fn bufs(v: &[Buf<u8>]) -> usize {
+    v.len()
+}
+
+fn main() {}
+```
+
+```text
+error[R-ExportType]: export `all` takes `v: &[Kept]` from C
+  --> example.weir:11:22
+   |
+11 | export "C" fn all(v: &[Kept]) -> usize {
+   |                      ^^^^^^^
+   = a parameter is an integer, a float, `Bool`, a `&`, `&mut` or `Ptr` to C storage, a view of it,
+     which C passes as an address and a length, or a handle, of a `struct` or `enum` declared
+     `export "C"` or a `&` or `&mut` of one
+
+error[R-ExportType]: export `two` takes `v: &mut [Kept; 2]` from C
+  --> example.weir:15:22
+   |
+15 | export "C" fn two(v: &mut [Kept; 2]) -> i32 {
+   |                      ^^^^^^^^^^^^^^
+   = a parameter is an integer, a float, `Bool`, a `&`, `&mut` or `Ptr` to C storage, a view of it,
+     which C passes as an address and a length, or a handle, of a `struct` or `enum` declared
+     `export "C"` or a `&` or `&mut` of one
+
+error[R-ExportType]: export `one` takes `_p: Ptr<Kept> in foreign` from C
+  --> example.weir:19:23
+   |
+19 | export "C" fn one(_p: Ptr<Kept> in foreign) -> Bool {
+   |                       ^^^^^^^^^^^^^^^^^^^^
+   = a parameter is an integer, a float, `Bool`, a `&`, `&mut` or `Ptr` to C storage, a view of it,
+     which C passes as an address and a length, or a handle, of a `struct` or `enum` declared
+     `export "C"` or a `&` or `&mut` of one
+
+error[R-ExportType]: export `all_push` takes `v: &mut [Bag]` from C, which makes the elements of a
+                     view or an array, and could end no `Bag`
+  --> example.weir:23:27
+   |
+23 | export "C" fn all_push(v: &mut [Bag]) with Alloc {
+   |                           ^^^^^^^^^^
+
+error[R-ExportType]: export `two_push` takes `v: &mut [Bag; 2]` from C, which makes the elements of
+                     a view or an array, and could end no `Bag`
+  --> example.weir:27:27
+   |
+27 | export "C" fn two_push(v: &mut [Bag; 2]) with Alloc {
+   |                           ^^^^^^^^^^^^^
+
+error[R-ExportType]: export `bufs` takes `v: &[Buf<u8>]` from C, which makes the elements of a view
+                     or an array, and could end no `Buf<u8>`
+  --> example.weir:31:23
+   |
+31 | export "C" fn bufs(v: &[Buf<u8>]) -> usize {
+   |                       ^^^^^^^^^^
+```
+
 ## R-FFI-Unwind
 
 From tests/surface/reject/R-abort-closure-extern-c.weir.
