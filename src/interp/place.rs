@@ -11,6 +11,9 @@ use std::mem;
 #[derive(Clone)]
 pub(super) struct FrozenHit {
     raw: bool,
+    /// Of a `static`'s storage, which `unsafe` code alone reaches: what follows, a false fact
+    /// among it, follows from that code's broken obligation (R-UnsafeScope clause 5).
+    in_static: bool,
     detail: String,
     span: Span,
     trace: usize,
@@ -882,7 +885,21 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// passed a slot of storage at `root` written at `seen`, after it. The run's first such hit
     /// is noted, not raised: it ends the run only if no other monitor does (`frozen_report`).
     fn frozen(&self, since: Option<u64>, seen: u64, root: Root) {
-        if since.is_none_or(|t| seen <= t) || self.frozen.borrow().is_some() {
+        if since.is_none_or(|t| seen <= t) {
+            return;
+        }
+        let in_static = match root {
+            Root::Raw(a, _) | Root::RawSlice(a, ..) => {
+                // The slots of an array's view are where the array is.
+                let at = self.raw[a].elems.and_then(|o| self.home(o)).map(|p| p.root);
+                match at.unwrap_or(root) {
+                    Root::Raw(a, _) => self.is_static_raw(a),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if (self.frozen.borrow().as_ref()).is_some_and(|h| h.in_static || !in_static) {
             return;
         }
         // A view of an array (`array_view`, a byte view of one) is safe code's, an element of it
@@ -892,6 +909,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             _ => None,
         };
         let what = match (root, elems) {
+            _ if in_static => "a `static`".to_string(),
             (_, Some(o)) | (Root::Obj(o), _) => match self.objs[o].kind {
                 ObjKind::Array(..) => "an array".to_string(),
                 _ => format!("a `{}`", self.ty(o)),
@@ -903,7 +921,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             (Root::Raw(..) | Root::RawSlice(..), _) => "a raw slot".into(),
         };
         *self.frozen.borrow_mut() = Some(FrozenHit {
-            raw: elems.is_none() && matches!(root, Root::Raw(..) | Root::RawSlice(..)),
+            raw: in_static || elems.is_none() && matches!(root, Root::Raw(..) | Root::RawSlice(..)),
+            in_static,
             detail: format!("a shared borrow is used after {what}, which it freezes, was written"),
             span: self.span,
             trace: self.trace.len(),
@@ -916,6 +935,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn static_written(&self) {
         self.frozen.borrow_mut().get_or_insert_with(|| FrozenHit {
             raw: false,
+            in_static: false,
             detail: "a constant's static, which every borrow of it freezes, is written".into(),
             span: self.span,
             trace: self.trace.len(),
@@ -924,18 +944,22 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Ends a run that ended in `r` with its frozen-referent hit, as the run stood when it was
-    /// noted, unless another monitor's violation ended it or a sleep set cut it short.
+    /// noted, unless another monitor's violation ended it or a sleep set cut it short. One of a
+    /// `static` is a `raw` violation, whatever ended the run after it.
     pub(super) fn frozen_report<T>(&mut self, r: R<T>) -> R<T> {
         let Some(hit) = self.frozen.take() else {
             return r;
         };
-        if matches!(r, Err(Stop::Violation(..) | Stop::Pruned)) {
-            return r;
-        }
+        let by = match r {
+            Err(Stop::Pruned) => return r,
+            _ if hit.in_static => Monitor::Raw,
+            Err(Stop::Violation(..)) => return r,
+            _ => Monitor::FrozenReferent,
+        };
         self.span = hit.span;
         self.trace.truncate(hit.trace);
         self.stdout.truncate(hit.stdout);
-        viol_on(Monitor::FrozenReferent, hit.raw, hit.detail)
+        viol_on(by, hit.raw, hit.detail)
     }
 
     /// The write stamp of slot `s` itself (`stamp_write`); of an object whole, of anything in it.

@@ -49,6 +49,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(ptr_to(a, 0))
     }
 
+    /// Whether raw allocation `a` is a `static`'s storage.
+    pub(super) fn is_static_raw(&self, a: Id) -> bool {
+        self.static_raws.values().any(|&b| a == b)
+    }
+
     /// What the `static` stored as raw allocation `a` holds.
     pub(super) fn static_ty(&self, a: Id) -> Option<&'p Ty> {
         let (name, _) = (self.static_raws.iter()).find(|&(_, &b)| a == b)?.0;

@@ -60,9 +60,10 @@ impl State {
 
     // Slots `a..a + n` are used through `by`: those written since it froze them are a hit.
     fn used(&mut self, m: &Machine, a: At, n: u32, by: Option<Access>) with Alloc, Panic {
-        if self.late.is_some() { return };
         let by = by ?? return;
         if !self.written_since(a, n, way::frozen(m, by) ?? return) { return };
+        if in_static(m, a.obj) { return self.hit_static(m) };
+        if self.late.is_some() { return };
         let what = match (m.ways.of(by).pointed, m.mem.obj(a.obj).is) {
             // An element of an array, by the address in a view of it.
             (true, Is::Array(_)) => String::from_str("an array"),
@@ -77,6 +78,15 @@ impl State {
         self.late = Some(Hit::now(m, String::from_fmt(what)))
     }
 
+    // The same of a `static`, which goes before one of other storage.
+    fn hit_static(&mut self, m: &Machine) with Alloc {
+        if self.late.as_ref().is_some_and(|h| h.in_static) { return };
+        let what = "a shared borrow is used after a `static`, which it freezes, was written";
+        let h = Hit::now(m, String::from_str(what));
+        h.in_static = true;
+        self.late = Some(h)
+    }
+
     // What `v` names is borrowed through `by`, and with it what that holds in place.
     fn whole(&mut self, m: &Machine, v: Value, by: Option<Access>) with Alloc, Panic {
         let (a, n) = match v {
@@ -84,10 +94,12 @@ impl State {
             Value::View(a, n, _) => (a, n),
             _ => return,
         };
-        if self.late.is_some() { return };
         let since = way::frozen(m, by ?? return) ?? return;
         if self.inside(a.obj) <= since { return };
+        let is_static = in_static(m, a.obj);
+        if self.late.is_some() && !is_static { return };
         if self.written_since(a, n, since) {
+            if is_static { return self.hit_static(m) };
             // The elements of a view are an array's by whatever way it was made.
             let what = if v is Value::View(_, _, _) && m.mem.obj(a.obj).is is Is::Array(_) {
                 String::from_str("an array")
@@ -99,6 +111,7 @@ impl State {
         for slot in a.slot..a.slot + n {
             let Value::Obj(o) = m.mem.get(At { slot, ..a }) else { continue };
             if since < self.inside(o) {
+                if is_static { return self.hit_static(m) };
                 self.hit(m, &called::storage(m, o));
                 return
             }
@@ -140,6 +153,13 @@ impl State {
 }
 
 const CLEAR: Stamps = Stamps { slots: NO_RUN, inside: 0 };
+
+// Whether `o` lies in the storage of a `static`.
+fn in_static(m: &Machine, o: ObjId) -> Bool with Panic {
+    if m.stores.made.is_empty() { return false };
+    while let Some(at) = m.mem.home(o) { o = at.obj };
+    m.stores.made.iter().any(|s| s.obj == o)
+}
 
 pub handler Frozen(state: &mut State) for Watch with Watch, Alloc, Panic {
     fallible fn begun(m, o) {
