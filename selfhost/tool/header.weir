@@ -1,0 +1,514 @@
+// The C header of `weir build --lib --header` (docs/systems.md §29.8): the exports' prototypes, the
+// structs they point to, the host's hook, and what the host promises, which no checker sees.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::string::{String};
+use ast::{Destr, Expr, FnDecl, Item, Len, Mutability, Program, StructDecl, Ty};
+use print_ty::{In};
+use token::{FloatTy, IntTy};
+use tool::toolchain::{Loaded};
+
+// What is read.
+struct From: copy {
+    core: &Program,
+    // The program as it was read: what its author calls its items, and its text.
+    l: &Loaded,
+    name: &[u8],
+}
+
+// What is written so far.
+struct Header {
+    // The C name of each struct pointed to, by its type as Core W writes it, and those in use.
+    names: HashMap<String, String>,
+    taken: Buf<String>,
+    // What else the header declares, which no type of it is called.
+    used: Buf<String>,
+    // The first reason there is no header.
+    refused: Option<String>,
+    structs: Buf<Struct>,
+    // How deep what was last declared holds structs, one in another.
+    holds: u32,
+}
+
+// A struct of the header. Its place among the others is its type's alone, so that none moves when an
+// export is added: what one holds comes before it, and then they are as their declarations are.
+struct Struct {
+    holds: u32,
+    file: String,
+    lo: u32,
+    name: String,
+    text: String,
+}
+
+// The header of the library `name`, the exports of `l`'s program, whose Core W is `core`: `template`
+// (src/native/library.h) with those in it; or why there is none: a name in it is one thing's for good,
+// whatever else is exported.
+pub fn text(l: &Loaded, core: &Program, name: &[u8], template: &[u8]) -> Result<String, String> with
+    Alloc,
+    Panic,
+{
+    let from = From { core, l, name };
+    let h = Header {
+        names: HashMap::new(),
+        taken: Buf::new(),
+        used: Buf::new(),
+        refused: None,
+        structs: Buf::new(),
+        holds: 0,
+    };
+    let used: Buf<String> = Buf::new();
+    used.push(String::from_fmt(f"{name}_panic"));
+    for i in &core.items {
+        if let Item::Fn(f) = i && let Some(s) = &f.export { used.push(String::from_utf8_lossy(s)) }
+    };
+    h.used = used;
+    let fns = String::new();
+    for i in &core.items {
+        if let Item::Fn(f) = i && let Some(symbol) = &f.export {
+            from.function(&mut h, f, symbol, &mut fns)
+        }
+    };
+    if let Some(why) = &h.refused { return Err(why.clone()) };
+    h.structs.sort_by(|a, b| {
+        (a.holds, a.file.as_bytes(), a.lo, a.name.as_bytes()).cmp(
+            &(b.holds, b.file.as_bytes(), b.lo, b.name.as_bytes()),
+        )
+    });
+    let out = String::new();
+    let loud = name.to_buf();
+    for c in &mut loud { if *c is b'a'..=b'z' { *c -%= 32 } };
+    for line in template.lines() {
+        if line == b"@body@" {
+            h.taken.sort_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
+            for s in &h.taken { out.push_fmt(f"\ntypedef struct {s} {s};") };
+            if !h.taken.is_empty() { out.push_str("\n") };
+            for s in &h.structs { out.push_string(&s.text) };
+            out.push_string(&fns);
+            continue
+        };
+        let said = line;
+        while let Some((before, rest)) = said.split_once(b'@') {
+            let (word, after) = rest.split_once(b'@') ?? (b"", rest);
+            out.push_fmt(f"{before}{if word == b"NAME" { &loud[..] } else { name }}");
+            said = after
+        };
+        out.push_fmt(f"{said}\n")
+    };
+    Ok(out)
+}
+
+impl From {
+    fn function(self, h: &mut Header, f: &FnDecl, symbol: &[u8], out: &mut String) with
+        Alloc,
+        Panic,
+    {
+        let list = String::new();
+        let docs = self.docs(f.line);
+        let used: Buf<String> = Buf::new();
+        for p in &f.params {
+            let name = self.c_name(p.name.as_bytes(), &used);
+            used.push(name)
+        };
+        for p in &f.params, at in 0usize.. {
+            if !list.is_empty() { list.push_str(", ") };
+            let name = used[at].clone();
+            if let Some((of, how)) = self.handle(&p.ty) {
+                docs.push(String::from_fmt(f"It {how} the value of `{name}`."));
+                list.push_fmt(f"{self.handled(&mut *h, of)} {name}");
+                continue
+            };
+            let said = match &p.ty {
+                Ty::Borrow(m, v, _) => {
+                    let fixed = m is Mutability::Shared;
+                    match &**v {
+                        Ty::Slice(e) => {
+                            let at = self.pointer(&mut *h, e, String::from_fmt(f"*{name}"), fixed);
+                            let len = self.c_name(
+                                String::from_fmt(f"{name}_len").as_bytes(),
+                                &used,
+                            );
+                            used.push(len.clone());
+                            String::from_fmt(f"{at}, size_t {len}")
+                        },
+                        // C has no array of nothing.
+                        Ty::Array(_, e) if is_none_of(self, v) => {
+                            self.pointer(&mut *h, e, String::from_fmt(f"*{name}"), fixed)
+                        },
+                        // Written as the array, which says how many there are.
+                        Ty::Array(_, _) => self.declared(&mut *h, v, name, fixed),
+                        _ => self.declared(&mut *h, &p.ty, name, false),
+                    }
+                },
+                t => self.declared(&mut *h, t, name, false),
+            };
+            list.push_string(&said)
+        };
+        let whole = String::from_fmt(
+            f"{symbol}({if list.is_empty() { "void" } else { "" }}{list})",
+        );
+        let line = match self.handed(&f.ret) {
+            Some(of) => String::from_fmt(f"{self.handled(&mut *h, of)} {whole}"),
+            None => self.declared(&mut *h, &f.ret, whole, false),
+        };
+        if let Ty::Named(n, _, _) = &f.ret && n.eq_str("Option") {
+            docs.push(String::from_str("It answers a `handle` of 0 where there is none."))
+        };
+        out.push_str("\n");
+        comment(&mut *out, &docs);
+        out.push_fmt(f"{line};\n")
+    }
+
+    // The type whose value an export that takes a `t` is handed by a handle, and what it does with it.
+    fn handle(self, t: &Ty) -> Option<(&Ty, Str)> {
+        let (of, how) = match t {
+            Ty::Borrow(Mutability::Shared, of, _) => (&**of, "reads"),
+            Ty::Borrow(Mutability::Mut, of, _) => (&**of, "changes"),
+            t => (t, "ends"),
+        };
+        if self.exported(of).is_some() { Some((of, how)) } else { None }
+    }
+
+    // The type of the value that an export which answers a `t` hands C by a handle.
+    fn handed(self, t: &Ty) -> Option<&Ty> {
+        let some = match t {
+            Ty::Named(n, _, args) if n.eq_str("Option") => args.first() ?? t,
+            t => t,
+        };
+        if self.exported(some).is_some() { Some(some) } else { None }
+    }
+
+    // The place of the declaration of `t`'s type, one that is `export "C"`.
+    fn exported(self, t: &Ty) -> Option<u32> {
+        let Ty::Named(n, _, _) = t else { return None };
+        for i in &self.core.items {
+            match i {
+                Item::Struct(d) if d.exported && d.name == *n => return Some(d.line),
+                Item::Enum(d) if d.exported && d.name == *n => return Some(d.line),
+                _ => (),
+            }
+        };
+        None
+    }
+
+    // `name` for a parameter or a member, with a `_` behind it until C and C++ can take it: it is no
+    // word of theirs, no name of the library's types' and none of `used`.
+    fn c_name(self, name: &[u8], used: &[String]) -> String with Alloc {
+        let own = String::from_fmt(f"{self.name}_");
+        let more = name.starts_with(own.as_bytes()) || is_taken(name);
+        let name = String::from_fmt(f"{name}{if more { "_" } else { "" }}");
+        while used.contains(&name) { name.push_str("_") };
+        name
+    }
+
+    // Whether nothing in a `t`, C storage, is C's to end, a `drop`'s or a `linear` value.
+    fn is_plain(self, t: &Ty) -> Bool with Alloc, Panic {
+        match t {
+            Ty::Array(_, u) => self.is_plain(u),
+            Ty::Named(n, _, args) => {
+                let Some(d) = structure(self.core, n) else { return true };
+                !(d.drop.is_some() || d.destr is Destr::Linear)
+                    && d.fields.iter().all(|p| self.is_plain(&at(d, args, &p.ty)))
+            },
+            _ => true,
+        }
+    }
+
+    // The C declaration of `name` as a `t`; `fixed`: C may not write it.
+    fn declared(self, h: &mut Header, t: &Ty, name: String, fixed: Bool) -> String with
+        Alloc,
+        Panic,
+    {
+        let base = match t {
+            Ty::Array(n, e) => {
+                let whole = String::from_fmt(f"{name}[{self.length(n)}]");
+                return self.declared(&mut *h, e, whole, fixed)
+            },
+            Ty::Ptr(_, to) => {
+                let whole = String::from_fmt(f"{if fixed { "*const " } else { "*" }}{name}");
+                return self.pointer(&mut *h, to, whole, false)
+            },
+            Ty::Borrow(m, to, _) => {
+                let whole = String::from_fmt(f"*{name}");
+                return self.pointer(&mut *h, to, whole, m is Mutability::Shared)
+            },
+            Ty::Str => return String::from_fmt(f"const char *{name}"),
+            Ty::Never => return String::from_fmt(f"__attribute__((noreturn)) void {name}"),
+            Ty::Atomic(e) => return self.declared(&mut *h, e, name, fixed),
+            Ty::Bool => String::from_str("bool"),
+            Ty::Int => String::from_str("int64_t"),
+            Ty::Fixed(it) => String::from_str(integer(*it)),
+            Ty::Float(F32) => String::from_str("float"),
+            Ty::Float(F64) => String::from_str("double"),
+            Ty::Named(n, _, args) => self.laid_out(&mut *h, n, t, args),
+            _ => String::from_str("void"),
+        };
+        String::from_fmt(f"{if fixed { "const " } else { "" }}{base} {name}")
+    }
+
+    fn pointer(self, h: &mut Header, to: &Ty, name: String, fixed: Bool) -> String with
+        Alloc,
+        Panic,
+    {
+        let of = to;
+        while let Ty::Array(_, e) = of { of = e };
+        // What C could not end it has no layout of, nor of an array of them.
+        if let Ty::Named(n, _, args) = of && !self.is_plain(of) {
+            let (of, _) = self.named(&mut *h, n, of, args, "_opaque");
+            return String::from_fmt(f"{if fixed { "const " } else { "" }}{of} {name}")
+        };
+        let name = if to is Ty::Array(_, _) { String::from_fmt(f"({name})") } else { name };
+        // A pointer asks for no more than the name, but C has an array only of what it has read.
+        let holds = h.holds;
+        let said = self.declared(&mut *h, to, name, fixed);
+        if !(to is Ty::Array(_, _)) { h.holds = holds };
+        said
+    }
+
+    // The name of the handles of a `t`: C has no more of it than which one it is.
+    fn handled(self, h: &mut Header, t: &Ty) -> String with Alloc, Panic {
+        let Ty::Named(n, _, args) = t else { Panic.panic("a handle is of a struct or an enum") };
+        let (name, first) = self.named(&mut *h, n, t, args, "");
+        if first {
+            let at = self.exported(t) ?? 0;
+            let text = String::from_str("\n");
+            comment(&mut text, &self.docs(at));
+            text.push_fmt(f"struct {name} {{\n    uint64_t handle;\n}};\n");
+            self.write(&mut *h, 1, at, &name, text)
+        };
+        name
+    }
+
+    fn write(self, h: &mut Header, holds: u32, line: u32, name: &String, text: String) with
+        Alloc,
+        Panic,
+    {
+        let p = self.core.places.get(line).expect("a declaration's place");
+        let file = self.l.sources.at(p.file).name.clone();
+        h.structs.push(Struct { holds, file, lo: p.lo, name: name.clone(), text })
+    }
+
+    // The C name of the type `t`, `n` at `args`, before `end`, and whether this is the first time it is
+    // asked.
+    fn named(self, h: &mut Header, n: &String, t: &Ty, args: &[Ty], end: Str) -> (String, Bool) with
+        Alloc,
+        Panic,
+    {
+        let key = settled(t);
+        key.push_str(end);
+        if let Some(n) = h.names.get(&key) { return (n.clone(), false) };
+        let path = self.l.names.shown(u32::MAX, n.as_bytes());
+        let (_, last) = path.as_bytes().rsplit_once_str(b"::") ?? (b"", path.as_bytes());
+        let name = String::from_fmt(f"{self.name}_{last}");
+        for a in args {
+            let text = String::from_fmt(&In(a)).into_bytes();
+            name.push_str("_");
+            text.retain(|c| *c is b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
+            name.push_utf8_lossy(&text)
+        };
+        name.push_str(end);
+        if h.refused.is_none() && (h.taken.contains(&name) || h.used.contains(&name)) {
+            h.refused = Some(
+                String::from_fmt(
+                    f"the header would call two things `{name}`: give one of them another name, an export by `link \"…\"`",
+                ),
+            )
+        };
+        h.taken.push(name.clone());
+        h.names.insert(key, name.clone());
+        (name, true)
+    }
+
+    // The name of the struct `n` at `args`, the type `t`, whose members it writes the first time.
+    fn laid_out(self, h: &mut Header, n: &String, t: &Ty, args: &[Ty]) -> String with Alloc, Panic {
+        let (name, first) = self.named(&mut *h, n, t, args, "");
+        let Some(d) = structure(self.core, n) else { return name };
+        if !first {
+            let known = h.structs.iter().find(|s| s.name == name);
+            if let Some(s) = known { h.holds = h.holds.max(s.holds) };
+            return name
+        };
+        let around = replace(&mut h.holds, 0);
+        let members = String::new();
+        let laid = String::from_fmt(f"sizeof({name}) == {self.room(t).0}");
+        let end = 0u64;
+        let used: Buf<String> = Buf::new();
+        for p in &d.fields, i in 1usize.. {
+            let t = at(d, args, &p.ty);
+            if h.refused.is_none() && is_none_of(self, &t) && i != d.fields.len() {
+                h.refused = Some(
+                    String::from_fmt(
+                        f"the header cannot say `{name}`: its `{p.name}` has no elements, which C++ takes at the end of a struct alone",
+                    ),
+                )
+            };
+            let own = self.c_name(p.name.as_bytes(), &used);
+            used.push(own.clone());
+            let (size, align) = self.room(&t);
+            let to = end.next_multiple_of(align);
+            end = to + size;
+            laid.push_fmt(f"\n    && offsetof({name}, {own}) == {to}");
+            let said = self.declared(&mut *h, &t, own, false);
+            // A member of no size is GNU's, which this says to a compiler that asks for the standard's.
+            let gnu = if is_none_of(self, &t) { "__extension__ " } else { "" };
+            members.push_fmt(
+                f"    {gnu}{said};{if t is Ty::Atomic(_) { " /* atomic */" } else { "" }}\n",
+            )
+        };
+        let text = String::from_fmt(f"\nstruct {name} {{\n{members}}}");
+        if let Some(n) = d.align { text.push_fmt(f" __attribute__((aligned({n})))") };
+        let loud = self.name.to_buf();
+        for c in &mut loud { *c = c.to_ascii_uppercase() };
+        text.push_fmt(f";\nWEIR_{String::from_utf8_lossy(&loud)}_LAID({laid});\n");
+        let holds = h.holds + 1;
+        self.write(&mut *h, holds, d.line, &name, text);
+        h.holds = around.max(holds);
+        name
+    }
+
+    // The size and the alignment of a `t`, C storage.
+    fn room(self, t: &Ty) -> (u64, u64) with Alloc, Panic {
+        match t {
+            Ty::Array(n, e) => {
+                let (size, align) = self.room(e);
+                (size * self.length(n), align)
+            },
+            Ty::Atomic(e) => self.room(e),
+            Ty::Fixed(it) => (u64::from(it.bits()) / 8, u64::from(it.bits()) / 8),
+            Ty::Float(F32) => (4, 4),
+            Ty::Named(n, _, args) => {
+                let Some(d) = structure(self.core, n) else { return (8, 8) };
+                let (size, most) = (0u64, d.align ?? 1);
+                for p in &d.fields {
+                    let (own, align) = self.room(&at(d, args, &p.ty));
+                    size = size.next_multiple_of(align) + own;
+                    most = most.max(align)
+                };
+                (size.next_multiple_of(most), most)
+            },
+            _ => (8, 8),
+        }
+    }
+
+    fn length(self, n: &Len) -> u64 with Panic {
+        match n {
+            Len::Lit(n) => *n,
+            Len::Const(name) => {
+                for i in &self.core.items {
+                    let Item::Const(c) = i else { continue };
+                    if c.name != *name { continue };
+                    if let Some(e) = &c.body.tail && let Expr::Int(n) = &**e {
+                        return n.wrap::<u64>()
+                    }
+                };
+                Panic.panic("an array's length is known")
+            },
+        }
+    }
+
+    // The `///` lines above the item at `line`.
+    fn docs(self, line: u32) -> Buf<String> with Alloc, Panic {
+        let out: Buf<String> = Buf::new();
+        let Some(p) = self.core.places.get(line) else { return out };
+        let file = self.l.sources.at(p.file);
+        let above: Buf<&[u8]> = file.text.lines().take(
+            usize::from(file.loc(p.lo).line) - 1,
+        ).collect();
+        let k = above.len();
+        while 0 < k && above[k - 1].trim().starts_with(b"#[") { k -= 1 };
+        let end = k;
+        while 0 < k && above[k - 1].trim().starts_with(b"///") { k -= 1 };
+        for l in &above[k..end] {
+            let text = l.trim().strip_prefix(b"///") ?? b"";
+            out.push(String::from_utf8_lossy(text.trim()))
+        };
+        out
+    }
+}
+
+fn structure(core: &Program, name: &String) -> Option<&{core} StructDecl> {
+    for i in &core.items { if let Item::Struct(d) = i && d.name == *name { return Some(d) } };
+    None
+}
+
+// The type of a field of `d` written `t`, where `d` is at `args`.
+fn at(d: &StructDecl, args: &[Ty], t: &Ty) -> Ty with Alloc, Panic {
+    match t {
+        Ty::Param(n) => {
+            for p in &d.tparams, a in args { if p.name == *n { return a.clone() } };
+            t.clone()
+        },
+        Ty::Array(n, u) => Ty::Array(n.clone(), Box::new(at(d, args, u))),
+        Ty::Ptr(r, u) => Ty::Ptr(r.clone(), Box::new(at(d, args, u))),
+        Ty::Named(n, home, of) => {
+            Ty::Named(n.clone(), home.clone(), of.iter().map(|u| at(d, args, u)).collect())
+        },
+        _ => t.clone(),
+    }
+}
+
+fn integer(t: IntTy) -> Str {
+    match t {
+        I8 => "int8_t",
+        I16 => "int16_t",
+        I32 => "int32_t",
+        I64 => "int64_t",
+        Isize => "ptrdiff_t",
+        U8 => "uint8_t",
+        U16 => "uint16_t",
+        U32 => "uint32_t",
+        U64 => "uint64_t",
+        Usize => "size_t",
+    }
+}
+
+// What a function, a parameter or a member of a C or C++ host's cannot be called: the keywords of C23
+// and C++23, gcc's macros, and what the header includes; as src/native/header.rs has them.
+const WORDS: Str = "NULL _Alignas _Alignof _Atomic _BitInt _Bool _Complex _Decimal128 _Decimal32 _Decimal64 _Generic _Imaginary _Noreturn _Static_assert _Thread_local alignas alignof and and_eq asm auto bitand bitor bool break case catch char char16_t char32_t char8_t class co_await co_return co_yield compl concept const const_cast consteval constexpr constinit continue decltype default delete do double dynamic_cast else enum errno explicit export extern false float for friend goto i386 if inline int int16_t int32_t int64_t int8_t int_fast16_t int_fast32_t int_fast64_t int_fast8_t int_least16_t int_least32_t int_least64_t int_least8_t intmax_t intptr_t linux long max_align_t mutable namespace new noexcept not not_eq nullptr nullptr_t offsetof operator or or_eq private protected ptrdiff_t public register reinterpret_cast requires restrict return short signed size_t sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename typeof typeof_unqual uint16_t uint32_t uint64_t uint8_t uint_fast16_t uint_fast32_t uint_fast64_t uint_fast8_t uint_least16_t uint_least32_t uint_least64_t uint_least8_t uintmax_t uintptr_t union unix unreachable unsigned using virtual void volatile wchar_t while xor xor_eq";
+
+// Whether C or C++ has the word `name` itself.
+pub fn is_taken(name: &[u8]) -> Bool {
+    WORDS.as_bytes().split(b' ').any(|w| w == name)
+}
+
+// Writes `docs` as a comment, nothing where there are none.
+fn comment(out: &mut String, docs: &[String]) with Alloc {
+    for d in docs, i in 0.. {
+        out.push_str(if i == 0 { "/* " } else { "\n * " });
+        // No word of it ends the comment, nor starts one.
+        let safe = String::new();
+        let rest = d.as_bytes();
+        while let Some((before, after)) = rest.split_once_str(b"/*") {
+            safe.push_utf8_lossy(before);
+            safe.push_str("/ *");
+            rest = after
+        };
+        safe.push_utf8_lossy(rest);
+        let rest = safe.as_bytes();
+        while let Some((before, after)) = rest.split_once_str(b"*/") {
+            out.push_fmt(f"{before}* /");
+            rest = after
+        };
+        out.push_utf8_lossy(rest)
+    };
+    if !docs.is_empty() { out.push_str(" */\n") }
+}
+
+// Whether `t` is an array that holds nothing.
+fn is_none_of(from: From, t: &Ty) -> Bool with Panic {
+    let Ty::Array(n, e) = t else { return false };
+    from.length(n) == 0 || is_none_of(from, e)
+}
+
+// `t` as Core W writes it, its `_` the heap, which it is to an export.
+fn settled(t: &Ty) -> String with Alloc {
+    let text = String::from_fmt(&In(t));
+    let out = String::new();
+    let rest = text.as_bytes();
+    while let Some((before, after)) = rest.split_once_str(b"[_]") {
+        out.push_utf8_lossy(before);
+        out.push_str("[heap]");
+        rest = after
+    };
+    out.push_utf8_lossy(rest);
+    out
+}

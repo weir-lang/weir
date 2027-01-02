@@ -1,0 +1,159 @@
+// The values C has of an export's by a handle (docs/core.md R-ExportHandle clause 5), as src/native/rt.c
+// keeps them. A handle is the number of a slot and the generation of its value, from 1 on, so 0 is
+// none; a slot's state is one word, the same generation above how its value is held: 0 by nobody, a
+// count of `&`s, `ALONE`, or `FREE` where the slot has no value. So one compare-and-swap finds the handle
+// good and claims the value, and no call can end it in between. Chunks never move, so a claim takes no
+// lock.
+use std::num::{};
+use std::raw::{ptr_addr};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::sys::{At, Heap, halt_by, out_of_memory, text_of, zero};
+
+struct Slot: forget {
+    state: Atomic<u64>,
+    block: usize,
+    kind: i64,
+    // Of a slot of no value: the next such, by its number and 1.
+    next: u32,
+}
+
+const ALONE: u32 = 0xFFFF_FFFF;
+
+const FREE: u32 = 0xFFFF_FFFE;
+
+// Chunk `k` has `64 << k` slots.
+const FIRST_LOG: u32 = 6;
+
+const CHUNKS: u32 = 26;
+
+struct Table: forget {
+    held: Atomic<u32>,
+    // How many slots were ever used, and one of those that are of no value again.
+    count: u32,
+    free: u32,
+    chunks: [Atomic<usize>; 26],
+}
+
+static TABLE: Table;
+
+fn table() -> (Word, &mut Table) {
+    let at = ptr_addr(TABLE);
+    let t: At<Table> = At(at);
+    // The lock is its first word.
+    (Word::new(at), t.get())
+}
+
+// Which chunk slot `i` is in, and where there.
+fn place(i: u32) -> (u32, usize) {
+    let n = u64::from(i) + (1 << FIRST_LOG);
+    let log = 63 -% n.leading_zeros().wrap::<u32>();
+    (log -% FIRST_LOG, (n ^ 1 << (log & 63)).wrap::<usize>())
+}
+
+// Slot `i`, none where there is no such yet.
+fn slot(i: u32) -> At<Slot> {
+    let (k, n) = place(i);
+    let (_, t) = table();
+    let first: At<Slot> = match t.chunks.get(usize::from(k)) {
+        Some(c) => At(c.load(Acquire)),
+        None => At::none(),
+    };
+    if first.is_none() { first } else { first.nth(n) }
+}
+
+// Halts for the handle that `who` was given.
+#[cold]
+fn bad(who: usize, why: Str) -> ! {
+    // Cut where rt.c's is.
+    let line = [0u8; 511];
+    let n = 0usize;
+    for part in [text_of(who), b" is a handle ", why.as_bytes()] {
+        for &b in part {
+            if n < line.len() {
+                line[n] = b;
+                n += 1
+            }
+        }
+    };
+    halt_by(if n < line.len() { &line[..n] } else { &line })
+}
+
+// The block of the value the handle `id` names, of the type numbered `kind`, held until
+// `weir_rt_handle_release` or `weir_rt_handle_end`; `alone`: by nobody else. `who` asks, a `Str`.
+export "C" fn weir_rt_handle_claim(id: u64, kind: i64, alone: u8, who: usize) -> usize {
+    let of = id >> 32 << 32;
+    let at = if of == 0 { At::none() } else { slot(id.wrap::<u32>()) };
+    if at.is_none() { bad(who, "of no value") };
+    let s = at.get();
+    let was = s.state.load(Relaxed);
+    loop {
+        if was >> 32 != id >> 32 { bad(who, "of a value that is gone") };
+        let held = was.wrap::<u32>();
+        if held == FREE { bad(who, "of no value") };
+        if FREE - 1 <= held || alone != 0 && held != 0 { bad(who, "in use") };
+        let next = if alone != 0 { of | u64::from(ALONE) } else { was +% 1 };
+        match s.state.compare_exchange_weak(was, next, Acquire, Relaxed) {
+            Ok(_) => break,
+            Err(now) => was = now,
+        }
+    };
+    if s.kind != kind { bad(who, "of a value of another type") };
+    s.block
+}
+
+export "C" fn weir_rt_handle_release(id: u64, alone: u8) {
+    let s = slot(id.wrap::<u32>()).get();
+    if alone != 0 {
+        s.state.store(id >> 32 << 32, Release)
+    } else {
+        let _ = s.state.fetch_sub(1, Release);
+    }
+}
+
+// Ends the handle `id`, claimed alone: its slot is another value's, whose generation no handle of
+// this one has; one whose generations are spent is nobody's.
+export "C" fn weir_rt_handle_end(id: u64) with Futex {
+    let i: u32 = id.wrap();
+    let s = slot(i).get();
+    let next = (id >> 32) + 1;
+    let (l, t) = table();
+    lock(l);
+    s.state.store(next << 32 | u64::from(FREE), Release);
+    if next <= u64::from(ALONE) {
+        s.next = t.free;
+        t.free = i +% 1
+    };
+    unlock(l)
+}
+
+export "C" fn weir_rt_handle_new(block: usize, kind: i64) -> u64 with Futex, Heap {
+    let (l, t) = table();
+    lock(l);
+    let i = if t.free != 0 { t.free -% 1 } else { t.count };
+    let at = slot(i);
+    if at.is_none() { at = grown(&mut *t, place(i).0) };
+    if at.is_none() {
+        unlock(l);
+        out_of_memory()
+    };
+    let s = at.get();
+    if t.free != 0 { t.free = s.next } else { t.count +%= 1 };
+    s.block = block;
+    s.kind = kind;
+    let of = s.state.load(Relaxed) >> 32 << 32;
+    s.state.store(of, Release);
+    unlock(l);
+    of | u64::from(i)
+}
+
+// Makes chunk `k`: its first slot, none where there is no memory for it. Under the lock.
+fn grown(t: &mut Table, k: u32) -> At<Slot> with Heap {
+    let count = 64usize << (k & 31);
+    let bytes = count *% size_of::<Slot>();
+    let first: At<Slot> = At(if k < CHUNKS { malloc(bytes) } else { 0 });
+    if first.is_none() { return first };
+    zero(first.0, bytes);
+    for i in 0..count { first.nth(i).get().state.store(1 << 32 | u64::from(FREE), Relaxed) };
+    if let Some(c) = t.chunks.get(usize::from(k)) { c.store(first.0, Release) };
+    first
+}

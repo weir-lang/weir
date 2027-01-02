@@ -273,7 +273,7 @@ impl<'p> Checker<'p> {
         let mut used = ctx.reach_atoms(flow, flow.origins(id));
         used.insert(id);
         for c in children {
-            let written = self.child_writes(ctx, flow, c);
+            let written = self.child_writes(ctx, flow, c).named();
             let task = Some(flow.origins(c));
             if self.races(ctx, flow, (&written, task), (&used, Some(&by))) {
                 let l = &ctx.locals[id];
@@ -314,12 +314,12 @@ impl<'p> Checker<'p> {
             return;
         }
         let (writes, uses) = (
-            self.child_writes(ctx, flow, id),
+            self.child_writes(ctx, flow, id).named(),
             ctx.reach_atoms(flow, flow.origins(id)),
         );
         let mine = Some(flow.origins(id));
         for c in later {
-            let other = self.child_writes(ctx, flow, c);
+            let other = self.child_writes(ctx, flow, c).named();
             let by = Some(flow.origins(c));
             let reach = ctx.reach_atoms(flow, flow.origins(c));
             if self.races(ctx, flow, (&writes, mine), (&reach, by))
@@ -1143,7 +1143,7 @@ impl<'p> Checker<'p> {
         flow: &mut Flow,
         id: usize,
     ) -> BTreeSet<usize> {
-        let atoms = self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::All));
+        let atoms = (self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::All))).named();
         // Writing elements through an `Element` node keeps the storage's shape. A callback
         // parameter changes none of what it is handed beside this code's other operands: its
         // caller's handing check kept that apart from what they borrow.

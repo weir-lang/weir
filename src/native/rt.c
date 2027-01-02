@@ -311,7 +311,15 @@ static int out_failed = 0, err_failed = 0;
 static int sigpipe_ignored = 0;
 
 // Whether a kept failure `e` ends the process by SIGPIPE.
-static int pipe_fatal(int e) { return e == EPIPE && !sigpipe_ignored; }
+static int pipe_fatal(int e) {
+#if defined(WEIR_RT_LIBRARY)
+    // SIGPIPE is the host's here: where it ends the process it has.
+    (void)e;
+    return 0;
+#else
+    return e == EPIPE && !sigpipe_ignored;
+#endif
+}
 
 // Ends the process as a C program whose stdout or stderr is a pipe nobody reads ends: by SIGPIPE,
 // its default action given back (the runtime ignores it, so that a device's pipe or socket
@@ -328,10 +336,17 @@ __attribute__((noreturn)) static void die_by_sigpipe(void) {
     _exit(128 + SIGPIPE);
 }
 
-// Under the lock, after a stdio call on `f` that set `errno` as `e`: a failure is kept in
-// `*failed` unless one is, and what stdio still holds of `f` is dropped, so it is not written
-// after bytes written later. A pipe nobody reads ends the process when `fatal`.
-static void stream_check(FILE *f, int *failed, int e, int fatal) {
+// Under the lock, after a stdio call on `f` that set `errno` as `e` and failed if `bad`: a failure
+// is kept in `*failed` unless one is, and what stdio still holds of `f` is dropped, so it is not
+// written after bytes written later. A pipe nobody reads ends the process when `fatal`. In a
+// library the stream is the host's, and so are its mark of an error and what it holds.
+static void stream_check(FILE *f, int bad, int *failed, int e, int fatal) {
+#if defined(WEIR_RT_LIBRARY)
+    if (bad && !*failed) *failed = e ? e : EIO;
+    (void)f, (void)fatal;
+    return;
+#endif
+    (void)bad;
     if (!ferror(f)) return;
     if (!*failed) *failed = e ? e : EIO;
     clearerr(f);
@@ -350,8 +365,8 @@ static void out_flush_locked(void) {
     __atomic_store_n(&out_dirty, 0, __ATOMIC_RELAXED);
     int saved = errno;
     errno = 0;
-    fflush(stdout);
-    stream_check(stdout, &out_failed, errno, 0);
+    int bad = fflush(stdout) != 0;
+    stream_check(stdout, bad, &out_failed, errno, 0);
     errno = saved;
 }
 
@@ -360,10 +375,15 @@ static void out_flush_locked(void) {
 // met now or before, ends the process.
 static void stream_put(FILE *f, int *failed, const void *p, size_t n) {
     if (pipe_fatal(*failed)) die_by_sigpipe();
+#if defined(WEIR_RT_LIBRARY)
+    // The host may mend its stream, and hears of no kept failure as an executable's end tells one.
+    if (n == 0) return;
+#else
     if (*failed || n == 0) return;
+#endif
     errno = 0;
-    fwrite(p, 1, n, f);
-    stream_check(f, failed, errno, 1);
+    int bad = fwrite(p, 1, n, f) < n;
+    stream_check(f, bad, failed, errno, 1);
 }
 
 // `out_flush_locked` for a thread without the lock. Every thread flushes before it waits for
@@ -498,8 +518,10 @@ static void waiter_wake(WeirWaiter *w) {
 
 // The lock is kept to the process's end, so only this thread prints.
 static void rt_exit_begin(void) {
+#if !defined(WEIR_RT_LIBRARY)
     rt_enter();
     exiting = 1;
+#endif
 }
 
 #if defined(WEIR_RT_REPORT)
@@ -930,8 +952,8 @@ __attribute__((noreturn)) static void halt_now(Text s) {
 // halt naming the stream and the error. A run ending with another status keeps it.
 static void streams_end(int status) {
     errno = 0;
-    fflush(stdout);
-    stream_check(stdout, &out_failed, errno, 0);
+    int bad = fflush(stdout) != 0;
+    stream_check(stdout, bad, &out_failed, errno, 0);
     int e = out_failed ? out_failed : err_failed;
     if (status != 0 || e == 0) return;
     if (pipe_fatal(e)) die_by_sigpipe();
@@ -941,6 +963,66 @@ static void streams_end(int status) {
     halt_now(c_text(msg));
 }
 
+#if defined(WEIR_RT_LIBRARY)
+// The library's name, and the host's hook for its panics: 0 where the host has none, 1 where it
+// returned. The program's module has both (`emit_hook` in llvm/program.rs).
+extern const char weir_rt_library[];
+uint8_t weir_rt_host_panic(const char *msg, size_t len);
+
+// Ends the process for a library, whose every end this is: the host's hook, handed `s`, and ` at
+// <site>` when `at` names one, NUL-terminated, on this thread and with none of the library's locks
+// held; then `abort`, after a line on fd 2 where there is no hook. A panic of the hook's own is
+// not handed to it.
+__attribute__((noreturn)) static void library_end(const char *what, Text s, const char *at) {
+    static _Thread_local char ending = 0;
+    if (rt_depth > 0) {
+        rt_depth = 0;
+        pthread_mutex_unlock(&rt_lock);
+    }
+    if (__atomic_load_n(&out_dirty, __ATOMIC_RELAXED) && ftrylockfile(stdout) == 0) {
+        fflush(stdout);
+        funlockfile(stdout);
+    }
+    char small[HALT_LINE_MAX];
+    size_t site = at ? strlen(at) + 4 : 0;
+    char *msg = s.n + site < sizeof small ? small : (char *)malloc(s.n + site + 1);
+    if (!msg) {
+        // Out of memory: as much of it as there is room for.
+        msg = small;
+        if (site + 1 > sizeof small) site = 0;
+        s.n = sizeof small - 1 - site;
+    }
+    memcpy(msg, s.p, s.n);
+    if (site) {
+        memcpy(msg + s.n, " at ", 4);
+        memcpy(msg + s.n + 4, at, site - 4);
+    }
+    size_t n = s.n + site;
+    msg[n] = 0;
+    if (!ending) {
+        ending = 1;
+        if (weir_rt_host_panic(msg, n)) abort();
+    }
+    // As `halt_now` writes it, in one write.
+    char line[HALT_LINE_MAX];
+    size_t o = (size_t)snprintf(line, sizeof line / 2, "%s: %s \"", weir_rt_library, what);
+    if (o >= sizeof line / 2) o = sizeof line / 2 - 1;
+    for (size_t i = 0; i < n; i++) {
+        if (o + 6 + 5 > sizeof line) {
+            memcpy(line + o, "\xe2\x80\xa6", 3);
+            o += 3;
+            break;
+        }
+        o += quote_byte(line + o, (unsigned char)msg[i]);
+    }
+    line[o++] = '"';
+    line[o++] = '\n';
+    ssize_t w = write(2, line, o);
+    (void)w;
+    abort();
+}
+#endif
+
 // Ends the run with outcome `what` (`halt`, `unwind`, `inconclusive (deadlock)`, …), message `s`
 // quoted after it when given, then ` at <site>` when `at` names one (a root panic, decision
 // 4441), and `status`: with `--report` its outcome line and the trace on stdout, else the same
@@ -948,6 +1030,10 @@ static void streams_end(int status) {
 // after it.
 __attribute__((noreturn)) static void exit_with(const char *what, const Text *s, const char *at,
                                                 int status) {
+#if defined(WEIR_RT_LIBRARY)
+    (void)status;
+    library_end(s ? what : "halt", s ? *s : c_text(what), at);
+#endif
     rt_exit_begin();
     weir_dev_children_end();
     FILE *to = report ? stdout : stderr;
@@ -980,6 +1066,9 @@ __attribute__((noreturn)) static void exit_with(const char *what, const Text *s,
 // pipe, whose buffered output is then lost, as C's `abort` loses it. Another thread may still
 // write in the instant before the `_exit`.
 __attribute__((noreturn)) static void halt_text(Text s) {
+#if defined(WEIR_RT_LIBRARY)
+    library_end("halt", s, NULL);
+#endif
     if (report || alloc_count_path) exit_with("halt", &s, NULL, STATUS_FAILED);
 #if defined(WEIR_RT_SCHED)
     int in = weir_rt_enter_now();
@@ -1046,8 +1135,8 @@ static void *rt_malloc(size_t n) {
 // maps and unmaps them every time, and faults their pages in again. Starting at glibc's own
 // ceiling keeps such blocks in the heap (decision 14221).
 // Darwin's allocator has no such thresholds to set (`mallopt` is glibc's): its large blocks come
-// from its own cache of mappings.
-#if !defined(__APPLE__)
+// from its own cache of mappings. A library's heap is its host's to tune.
+#if !defined(__APPLE__) && !defined(WEIR_RT_LIBRARY)
 #define RT_MMAP_THRESHOLD ((int)32 << 20)
 #define RT_TRIM_THRESHOLD ((int)64 << 20)
 
@@ -1102,7 +1191,7 @@ static void write_alloc_count(void) {
 // where none reached it), as the interpreter's `Stop::Fatal` does.
 __attribute__((noreturn)) static void fatal_text(Text s, const char *at) {
     rt_exit_begin();
-    push_fmt("fatal:", s);
+    if (report) push_fmt("fatal:", s);
     exit_with("halt", &s, at, STATUS_FAILED);
 }
 
@@ -11074,14 +11163,14 @@ void weir_rt_stream_try(const char *b, int64_t n, int8_t err, WeirResult *out) {
     if (!err && len > 0) out_last = (unsigned char)b[len - 1];
     if (!*failed && len > 0) {
         errno = 0;
-        fwrite(b, 1, len, f);
-        stream_check(f, failed, errno, 0);
+        int bad = fwrite(b, 1, len, f) < len;
+        stream_check(f, bad, failed, errno, 0);
     }
     if (!*failed) {
         if (!err) __atomic_store_n(&out_dirty, 0, __ATOMIC_RELAXED);
         errno = 0;
-        fflush(f);
-        stream_check(f, failed, errno, 0);
+        int bad = fflush(f) != 0;
+        stream_check(f, bad, failed, errno, 0);
     }
     *out = *failed ? result_err(*failed) : (WeirResult){0, 0};
     *failed = 0;
@@ -11172,6 +11261,123 @@ static void rt_flag(const char *flag, const char *arg) {
 
 #endif
 
+// The values C has of an export's by a handle (R-ExportHandle clause 5). A handle is the number of
+// a slot and the generation of its value, from 1 on, so 0 is none; a slot's state is one word, the
+// same generation above how its value is held: 0 by nobody, a count of `&`s, `HANDLE_ALONE`, or
+// `HANDLE_FREE` where the slot has no value. So one compare-and-swap finds the handle good and claims the
+// value, and no call can end it in between. Chunks never move, so a claim takes no lock.
+typedef struct WeirHandle {
+    uint64_t state; // atomic
+    void *block;
+    uint32_t kind;
+    uint32_t next; // of a slot of no value: the next such, by its number and 1
+} WeirHandle;
+#define HANDLE_ALONE UINT32_MAX
+#define HANDLE_FREE (UINT32_MAX - 1)
+#define HANDLE_CHUNK_LOG 6
+#define HANDLE_CHUNKS 26
+static WeirHandle *handle_chunks[HANDLE_CHUNKS]; // atomic; chunk k has 64 << k slots
+static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t handle_count = 0, handle_free = 0;
+
+// The generation of a slot's first value. A library's is from where it was loaded, so that a handle
+// of another library, or of another copy of this one, is hardly ever one of its own: C's types tell
+// them apart where the host has any.
+static uint64_t handle_first(void) {
+#if defined(WEIR_RT_LIBRARY)
+    return ((uint64_t)(uintptr_t)&handle_count * UINT64_C(0x9E3779B97F4A7C15) >> 33) + 1;
+#else
+    return 1;
+#endif
+}
+
+// The slot of number `i`, NULL where none was made so far.
+static WeirHandle *handle_at(uint32_t i) {
+    uint64_t n = (uint64_t)i + (1 << HANDLE_CHUNK_LOG);
+    int k = 63 - __builtin_clzll(n) - HANDLE_CHUNK_LOG;
+    if (k >= HANDLE_CHUNKS) return NULL;
+    WeirHandle *c = __atomic_load_n(&handle_chunks[k], __ATOMIC_ACQUIRE);
+    return c ? c + (n - ((uint64_t)1 << (k + HANDLE_CHUNK_LOG))) : NULL;
+}
+
+__attribute__((noreturn, cold)) static void handle_bad(const char *who, const char *why) {
+    char line[512];
+    snprintf(line, sizeof line, "%s is a handle %s", who, why);
+    rt_halt(line);
+}
+
+// The block of the value the handle `id` names, of the type numbered `kind`, held until
+// `weir_rt_handle_release` or `weir_rt_handle_end`; `alone`: by nobody else. `who` asks, a `Str`.
+void *weir_rt_handle_claim(uint64_t id, int64_t kind, uint8_t alone, const char *who) {
+    uint64_t of = id >> 32 << 32;
+    WeirHandle *h = of ? handle_at((uint32_t)id) : NULL;
+    if (!h) handle_bad(who, "of no value");
+    uint64_t was = __atomic_load_n(&h->state, __ATOMIC_RELAXED);
+    for (;;) {
+        if (was >> 32 != id >> 32) handle_bad(who, "of a value that is gone");
+        uint32_t held = (uint32_t)was;
+        if (held == HANDLE_FREE) handle_bad(who, "of no value");
+        if (held >= HANDLE_FREE - 1 || (alone && held)) handle_bad(who, "in use");
+        uint64_t next = alone ? of | HANDLE_ALONE : was + 1;
+        if (__atomic_compare_exchange_n(&h->state, &was, next, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+    }
+    if (h->kind != (uint32_t)kind) handle_bad(who, "of a value of another type");
+    return h->block;
+}
+
+void weir_rt_handle_release(uint64_t id, uint8_t alone) {
+    WeirHandle *h = handle_at((uint32_t)id);
+    if (alone) {
+        __atomic_store_n(&h->state, id >> 32 << 32, __ATOMIC_RELEASE);
+    } else {
+        __atomic_fetch_sub(&h->state, 1, __ATOMIC_RELEASE);
+    }
+}
+
+// Ends the handle `id`, claimed alone: its slot is another value's, whose generation no handle of
+// this one has; one whose generations are spent is nobody's.
+void weir_rt_handle_end(uint64_t id) {
+    WeirHandle *h = handle_at((uint32_t)id);
+    uint64_t next = (id >> 32) + 1;
+    pthread_mutex_lock(&handle_lock);
+    __atomic_store_n(&h->state, next << 32 | HANDLE_FREE, __ATOMIC_RELEASE);
+    if (next <= UINT32_MAX) {
+        h->next = handle_free;
+        handle_free = (uint32_t)id + 1;
+    }
+    pthread_mutex_unlock(&handle_lock);
+}
+
+uint64_t weir_rt_handle_new(void *block, int64_t kind) {
+    pthread_mutex_lock(&handle_lock);
+    uint32_t i = handle_free ? handle_free - 1 : handle_count;
+    WeirHandle *h = handle_at(i);
+    if (!h) {
+        // The first slot of the next chunk.
+        int k = 63 - __builtin_clzll((uint64_t)i + (1 << HANDLE_CHUNK_LOG)) - HANDLE_CHUNK_LOG;
+        size_t n = (size_t)1 << (k + HANDLE_CHUNK_LOG);
+        WeirHandle *c = k < HANDLE_CHUNKS ? (WeirHandle *)calloc(n, sizeof *c) : NULL;
+        if (!c) {
+            pthread_mutex_unlock(&handle_lock);
+            rt_halt("out of memory");
+        }
+        for (size_t j = 0; j < n; j++) c[j].state = handle_first() << 32 | HANDLE_FREE;
+        __atomic_store_n(&handle_chunks[k], c, __ATOMIC_RELEASE);
+        h = c;
+    }
+    if (handle_free) {
+        handle_free = h->next;
+    } else {
+        handle_count++;
+    }
+    h->block = block;
+    h->kind = (uint32_t)kind;
+    uint64_t of = __atomic_load_n(&h->state, __ATOMIC_RELAXED) >> 32 << 32;
+    __atomic_store_n(&h->state, of, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&handle_lock);
+    return of | i;
+}
+
 // The CPU features the root's `Cpu` answers present (systems.md §18.4), one bit each as
 // `prelude::Feature::bit` numbers them: `Sse42` 1, `Avx2` 2, `Bmi2` 4, `Avx512` 8. Filled once
 // by `weir_rt_init`, before `main`'s body, and read by every `Cpu` query the build's target does
@@ -11249,6 +11455,16 @@ static uint64_t cpu_detect(void) {
     return 0;
 #endif
 }
+
+#if defined(WEIR_RT_LIBRARY)
+// A library starts nothing, and asks the CPU once it is loaded: what a host's own constructors
+// call before that finds no feature. `WEIR_CPU` is not a library's to read.
+// 1: before any constructor of the host's own, which start at 101.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wprio-ctor-dtor"
+__attribute__((constructor(1), used)) static void library_cpu(void) { weir_rt_cpu = cpu_detect(); }
+#pragma clang diagnostic pop
+#endif
 
 // Whether the program's package says `runtime sealed`: the runtime reads no variable then.
 static int env_sealed;

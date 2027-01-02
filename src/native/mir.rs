@@ -1586,6 +1586,15 @@ rt_fns! {
     /// its length written through the second operand.
     MapBytes = "weir_rt_map_bytes" (Ptr, Ptr) -> Ptr;
     HeapFree = "weir_rt_heap_free" (Ptr) -> Void;
+    /// The value a handle of C's names, claimed: the handle, its type's kind, whether the claim
+    /// is alone, and who asks (R-ExportHandle clause 5). It ends the process where it fails.
+    HandleClaim = "weir_rt_handle_claim" (I64, I64, I8, Ptr) -> Ptr;
+    /// Gives back a claim: the handle, and whether it was alone.
+    HandleRelease = "weir_rt_handle_release" (I64, I8) -> Void;
+    /// Ends the handle, claimed alone, of a value taken out.
+    HandleEnd = "weir_rt_handle_end" (I64) -> Void;
+    /// A handle of a value: its block and its type's kind.
+    HandleNew = "weir_rt_handle_new" (Ptr, I64) -> I64;
     /// A root-heap frame back to the freeing thread's frame magazine (decision 1742).
     FrameFree = "weir_rt_frame_free" (Ptr, I64) -> Void;
     /// rt.c never stores the arena pointer, so the arena header does not escape.
@@ -1912,19 +1921,26 @@ pub enum MainOut {
     },
 }
 
+/// What C `main` starts and prints the result of.
+#[derive(Clone, Debug)]
+pub struct Main {
+    /// What C `main` calls with `main`'s root capabilities: `main`'s instance, or the root
+    /// installing a foreign effect's `link` handler around it (`root_entry`).
+    pub entry: String,
+    pub ret: MirTy,
+    pub out: MainOut,
+    pub cap_count: usize,
+    pub throw_idx: Option<usize>,
+    /// Which of `main`'s capabilities is the root `Exit`, whose slot holds the code it raises.
+    pub exit_idx: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct MirProgram {
     pub layouts: Layouts,
     pub fns: Vec<MirFn>,
-    /// What C `main` calls with `main`'s root capabilities: `main`'s instance, or the root
-    /// installing a foreign effect's `link` handler around it (`root_entry`).
-    pub entry: String,
-    pub main_ret: MirTy,
-    pub main_out: MainOut,
-    pub main_cap_count: usize,
-    pub main_throw_idx: Option<usize>,
-    /// Which of `main`'s capabilities is the root `Exit`, whose slot holds the code it raises.
-    pub main_exit_idx: Option<usize>,
+    /// None in a library, whose exports are its roots.
+    pub main: Option<Main>,
     pub pars: Vec<ParVerdict>,
     /// Native instances per source item (a `fn`, a handler's clause or `finally`, a type's drop
     /// glue), most first: what `weir build` reports past `INSTANCE_NOTE`.

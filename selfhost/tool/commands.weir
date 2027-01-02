@@ -7,7 +7,7 @@ use std::string::{String};
 use diag::{Layout};
 use machine::target;
 use native::parts::{Cut};
-use tool::request::{COINS, BindMode, BindOptions, BuildOptions, CheckMode, Claims, CoinPath, CostFormat, Documented, Draws, ExploreOptions, FmtMode, IfaceMode, Remarks, Request, RunOptions, Runner, Target, TestOptions, misuse};
+use tool::request::{COINS, BindMode, BindOptions, BuildOptions, CheckMode, Claims, CoinPath, CostFormat, Documented, Draws, ExploreOptions, FmtMode, IfaceMode, Library, Remarks, Request, RunOptions, Runner, Target, TestOptions, misuse};
 use word::{is_name, is_path, is_word};
 
 // `weir <command>`, in the order `weir --help` lists them.
@@ -520,6 +520,8 @@ struct Build {
     instances: Bool,
     cost_report: Buf<Costs>,
     manifest: Buf<Buf<u8>>,
+    lib: Buf<Kind>,
+    header: Buf<Buf<u8>>,
     out: Option<Buf<u8>>,
     // A program is unchecked only where the toolchain makes itself (scripts/bootstrap.py), which
     // checks it once and builds it at each stage.
@@ -548,11 +550,18 @@ enum Costs {
 
 impl FromArg for Costs = DeriveChoice;
 
+enum Kind {
+    Shared,
+    Static,
+}
+
+impl FromArg for Kind = DeriveChoice;
+
 impl Args for Build = DeriveArgs;
 
 impl Options for Build {
     fn options() -> &[Opt] {
-        const OPTS: [Opt; 22] = [
+        const OPTS: [Opt; 24] = [
             opt(
                 "optimize",
                 "0|1|2|3|s|z",
@@ -607,7 +616,17 @@ impl Options for Build {
                 "<path>",
                 "also write the build's manifest: its root authority, trusted code and options",
             ),
-            opt("out", "<out>", "the output file (default a.out)").only('o'),
+            opt(
+                "lib",
+                "shared|static",
+                "a library of the program's `export \"C\" fn`s for a C host, not an executable",
+            ),
+            opt("header", "<path>", "with --lib: also write the library's C header"),
+            opt(
+                "out",
+                "<out>",
+                "the output file (default a.out; lib<name>.so or lib<name>.a of a library)",
+            ).only('o'),
             flag("unchecked", ""),
             opt("target", "<machine>", ""),
             FORMAT,
@@ -622,13 +641,14 @@ impl Command for Build {
                   [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
                   [--whole | --parts <n>] [--parts-copy <percent>]
                   [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
-                  [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
+                  [--instances] [--cost-report[=json]] [--manifest <path>]
+                  [--lib shared|static [--header <path>]] [-o <out>]
                   [--format human|short] <file.w|file.weir>";
 }
 
 impl Build {
     pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
-        let Build { optimize, debug, remarks, target_cpu, target_feature, tsan, confine, assume_claims, check_claims, link_lib, emit_llvm, instances, cost_report, manifest, out, unchecked, whole, parts, parts_copy, target, format, file } = self;
+        let Build { optimize, debug, remarks, target_cpu, target_feature, tsan, confine, assume_claims, check_claims, link_lib, emit_llvm, instances, cost_report, manifest, lib, header, out, unchecked, whole, parts, parts_copy, target, format, file } = self;
         // clang's flags.
         const LEVELS: [Str; 6] = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"];
         let asked = optimize ?? Buf::from_slice(b"0");
@@ -678,6 +698,8 @@ impl Build {
             instances,
             cost: cost_format(&cost_report),
             manifest: once(manifest, "--manifest"),
+            library: library(&lib),
+            header: once(header, "--header"),
             out,
             unchecked,
             cut: Cut {
@@ -702,6 +724,15 @@ impl Build {
         };
         judge_build(&of);
         Request::Build { file: Target { path: file, layout: format.layout("build") }, of }
+    }
+}
+
+fn library(asked: &[Kind]) -> Option<Library> with Alloc, Throw<String> migrates {
+    match (asked.iter().any(|k| k is Kind::Shared), asked.iter().any(|k| k is Kind::Static)) {
+        (true, true) => misuse("`--lib shared` and `--lib static` exclude each other"),
+        (true, _) => Some(Library::Shared),
+        (_, true) => Some(Library::Static),
+        _ => None,
     }
 }
 
@@ -748,11 +779,25 @@ fn judge_build(of: &BuildOptions) with Alloc, Throw<String> migrates {
         misuse("`--target` says which machine a binary is for, which `--emit-llvm` does not build")
     };
     if let Some(flag) = of.cuts {
-        if of.level == "-O0" || of.tsan || of.emit_llvm {
+        if of.level == "-O0" || of.tsan || of.emit_llvm || of.library.is_some() {
             misuse(
-                f"`{flag}` says how the clangs of an optimised build share a program, which `-O0`, `--tsan` and `--emit-llvm` have whole",
+                f"`{flag}` says how the clangs of an optimised build share a program, which `-O0`, `--tsan`, `--lib` and `--emit-llvm` have whole",
             )
         }
+    };
+    if of.library.is_none() && of.header.is_some() {
+        misuse("`--header` is of the library `--lib` makes")
+    };
+    if of.library.is_some() && of.confine {
+        misuse(
+            "`--lib` and `--confine` exclude each other: a process is confined whole, and the library's is its host's",
+        )
+    };
+    if of.emit_llvm && of.header.is_some() {
+        misuse("`--header` is of a library, which `--emit-llvm` does not make")
+    };
+    if of.library.is_some() && of.machine.is_some() {
+        misuse("`--lib` makes libraries for the machine it runs on alone")
     };
     if of.confine && of.tsan {
         misuse(

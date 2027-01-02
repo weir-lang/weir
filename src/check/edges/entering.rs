@@ -129,7 +129,7 @@ impl<'p> Checker<'p> {
         let writes = match c {
             Some(_) => {
                 let ws = (Grain::Nodes, Writes::Places);
-                self.value_writes(ctx, flow, (c, ty, origins), ws)
+                self.value_writes(ctx, flow, (c, ty, origins), ws).named()
             }
             None => BTreeSet::new(),
         };
