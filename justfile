@@ -14,7 +14,7 @@ export WEIR_BY := by
 
 # The suites that hold what selfhost/ writes in Weir to the Rust it mirrors (Cargo.toml's
 # `test = false`): `just background` runs them whole, a landing that changes selfhost/ a sample.
-selfhost_suites := "selfhost selfhost_fmt selfhost_elab selfhost_native selfhost_check selfhost_run selfhost_x86 selfhost_rt selfhost_wasm selfhost_programs selfhost_tool"
+selfhost_suites := "selfhost selfhost_fmt selfhost_elab selfhost_native selfhost_check selfhost_run selfhost_x86 selfhost_rt selfhost_wasm selfhost_programs selfhost_lines selfhost_tool"
 
 # Tier 1, the edit loop: the corpus, spec, examples, CLI, formatter, law tests, a 600-program
 # generator sweep, a 1000-mutant fuzzer smoke, the harness lint and its line budget's test
@@ -379,8 +379,10 @@ land branch: _host-room
     # `--test metamorphic` or another unrun binary sees (decision 7327).
     ! changed src std tests selfhost || plan tests "cargo test --profile gate --no-fail-fast"
     # Those of selfhost/, which `cargo test` leaves out, where the merge moves what they judge: a
-    # change of the Rust side alone that selfhost/ does not mirror yet is no landing's failure.
-    selfhost=""; ! changed selfhost 'tests/selfhost*' tests/lsp-sessions playground || selfhost="$(printf -- '--test %s ' {{selfhost_suites}})"
+    # change of the Rust side alone that selfhost/ does not mirror yet is no landing's failure, but
+    # where the two say apart of a case what tests/selfhost_tool.d/known does not hold.
+    selfhost=""; ! changed src/check src/surface std examples tests/corpus tests/surface tests/std tests/cli/query.weir || selfhost="--test selfhost_lines "
+    ! changed selfhost 'tests/selfhost*' tests/lsp-sessions playground || selfhost="$(printf -- '--test %s ' {{selfhost_suites}})"
     # Two faults of a std module's lowering on demand landed while no landing ran its cases
     # (decision 16407): one that moves a module runs those naming it (`WEIR_STD_DEMAND_SINCE`).
     ! changed 'std/*.weir' || later=${later/ std_demand / }
@@ -390,11 +392,11 @@ land branch: _host-room
     costs=$common/weir-land-costs
     costs_read "$costs"
     # What tests/native.rs runs whole for (`RUNS_ON`).
-    ! changed src/native src/layout.rs 'src/interp*' 'src/prelude*' std || whole t:native
+    ! changed src/native src/layout.rs 'src/interp*' 'src/prelude*' || whole t:native
     suites_cost() {
         local k; tcost=0
         for k in "${!cost[@]}"; do
-            case $k in *+) continue ;; t:selfhost*) [ -n "$selfhost" ] || continue ;; t:*) ;; *) continue ;; esac
+            case $k in *+) continue ;; t:selfhost*) case " $selfhost" in *" ${k#t:} "*) ;; *) continue ;; esac ;; t:*) ;; *) continue ;; esac
             case $later in *" ${k#t:} "*) continue ;; esac
             [ -n "${kept[$k]:-}" ] || tcost=$((tcost + ${cost[$k]:-0}))
         done

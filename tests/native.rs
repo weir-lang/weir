@@ -67,7 +67,7 @@ use weir::native::{
     self, BuildOpts, ClaimMode, EmitOpts, Isa, LocKind, Locations, OptLevel, Remarks, Sanitizer,
     Target,
 };
-use weir::syntax::Foreign;
+use weir::syntax::{FileId, Foreign};
 
 /// Paths the differential explores for a program without scheduler choices.
 const DIFF_MAX_PATHS: usize = 64;
@@ -77,23 +77,92 @@ const PAR_MAX_PATHS: usize = common::MAX_PATHS;
 /// What the suite covers for `just land`, which sets `WEIR_NATIVE_SINCE` to the commit it lands
 /// on: the differential's -O0 build alone; and of the sets of whole programs (the corpus,
 /// tests/std, the surface cases, the generated seeds), all where the merge changes what every
-/// program runs on (`RUNS_ON`), else what it changed and a tenth that turns with each landing.
-/// Everything otherwise, as in `just background`.
+/// program runs on (`RUNS_ON`), else what it changed, what holds an item of std that it changed
+/// (`MovedStd`), and a tenth that turns with each landing. Everything otherwise, as in `just
+/// background`.
 struct Landing {
     changed: BTreeSet<PathBuf>,
+    std: MovedStd,
     /// The turn of this landing's tenth; none when it covers the sets whole.
     tenth: Option<u64>,
 }
 
-/// The backend and its runtime, the interpreter each run is held to, and the libraries: a change
-/// to one reaches programs whose own text did not change.
-const RUNS_ON: [&str; 5] = [
-    "src/native/",
-    "src/layout.rs",
-    "src/interp",
-    "src/prelude",
-    "std/",
-];
+/// The backend and its runtime, the interpreter each run is held to, and the prelude: a change to
+/// one reaches every program.
+const RUNS_ON: [&str; 4] = ["src/native/", "src/layout.rs", "src/interp", "src/prelude"];
+
+/// What a diff changed of std, by module file (`std/buf.weir`).
+#[derive(Default)]
+struct MovedStd(HashMap<String, MovedModule>);
+
+#[derive(Default)]
+struct MovedModule {
+    /// The lines as they are now, first and last, that a change touches; of a deletion, those on
+    /// its two sides. A change of comments alone is none: no program is lowered otherwise by it.
+    lines: Vec<(u32, u32)>,
+    /// A `use` or a `type` changed: no item holds the line, and any may read it.
+    whole: bool,
+}
+
+impl MovedStd {
+    /// From what `git diff -U0` prints.
+    fn of(diff: &str) -> MovedStd {
+        let mut moved = MovedStd::default();
+        let (mut file, mut hunk) = (String::new(), None);
+        for l in diff.lines() {
+            if let Some(f) = l.strip_prefix("+++ ") {
+                file = f.strip_prefix("b/").unwrap_or(f).to_string();
+                hunk = None;
+            } else if let Some(at) = l.strip_prefix("@@ ") {
+                let new = (at.split(' ').nth(1)).and_then(|n| n.strip_prefix('+'));
+                let (first, n) = new.map_or(("", "1"), |n| n.split_once(',').unwrap_or((n, "1")));
+                let number = |s: &str| s.parse::<u32>().expect("a hunk's lines");
+                let (first, n) = (number(first), number(n));
+                hunk = Some((first, if n == 0 { first + 1 } else { first + n - 1 }));
+            } else if let (Some(lines), Some(text)) = (hunk, l.strip_prefix(['+', '-'])) {
+                let text = text.trim_start();
+                if l.starts_with("--- ") || text.is_empty() || text.starts_with("//") {
+                    continue;
+                }
+                let module = moved.0.entry(file.clone()).or_default();
+                let text = text.strip_prefix("pub ").unwrap_or(text);
+                module.whole |= text.starts_with("use ") || text.starts_with("type ");
+                if module.lines.last() != Some(&lines) {
+                    module.lines.push(lines);
+                }
+            }
+        }
+        moved
+    }
+
+    /// Whether `an`'s program, which has of std the items it reaches and no other, has one that
+    /// changed. What one no longer reaches, or reaches now, is so by an item that changed.
+    fn in_program(&self, an: &weir::Analysis) -> bool {
+        let (sm, Ok(program)) = (an.sources(), an.program()) else {
+            return true;
+        };
+        // By file, since finding a span's lines reads its file up to there.
+        let moved: HashMap<FileId, &MovedModule> = (program.std_files.iter())
+            .filter_map(|&f| {
+                let name = sm.name(f);
+                let name = name.strip_prefix("<std>/").unwrap_or(name);
+                Some((f, self.0.get(&format!("std/{name}"))?))
+            })
+            .collect();
+        program.items().any(|i| {
+            let Some(module) = moved.get(&i.span().file) else {
+                return false;
+            };
+            let (file, from, to) = sm.range(i.span());
+            // An attribute is above its item's span.
+            let above = |l: &&&str| l.starts_with("#[") || l.starts_with("//");
+            let text = sm.text(file).unwrap_or_default();
+            let before: Vec<&str> = text.lines().take(from.line as usize - 1).collect();
+            let from = from.line - before.iter().rev().take_while(above).count() as u32;
+            module.whole || (module.lines.iter()).any(|&(a, b)| a <= to.line && from <= b)
+        })
+    }
+}
 
 static LANDING: LazyLock<Option<Landing>> = LazyLock::new(|| {
     let since = std::env::var("WEIR_NATIVE_SINCE").ok()?;
@@ -110,14 +179,34 @@ static LANDING: LazyLock<Option<Landing>> = LazyLock::new(|| {
     let landings = git(&["rev-list", "--count", "--first-parent", &since]);
     let changed = git(&["diff", "--name-only", &since]);
     let whole = (changed.lines()).any(|l| RUNS_ON.iter().any(|r| l.starts_with(r)));
+    let diff = git(&["diff", "-U0", "--no-ext-diff", &since, "--", "std/*.weir"]);
     Some(Landing {
+        std: MovedStd::of(&diff),
         changed: changed.lines().map(|l| root.join(l)).collect(),
         tenth: (!whole).then(|| landings.trim().parse::<u64>().expect("a count") % 10),
     })
 });
 
 /// The programs of `files` this run covers (`Landing`).
-fn covered(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+fn covered(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let Some(l) = LANDING.as_ref().filter(|l| l.tenth.is_some()) else {
+        return files;
+    };
+    let in_turn: BTreeSet<PathBuf> = sampled(files.clone()).into_iter().collect();
+    let reached = common::par_map(&files, |path| {
+        in_turn.contains(path)
+            || !l.std.0.is_empty() && {
+                let src = std::fs::read_to_string(path).expect("read program");
+                l.std.in_program(&file_analysis(path, &src))
+            }
+    });
+    (files.into_iter().zip(reached))
+        .filter_map(|(p, r)| r.then_some(p))
+        .collect()
+}
+
+/// Those of `files` that the landing changed, and its tenth; all where it covers the sets whole.
+fn sampled(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
     if let Some(l) = &*LANDING
         && let Some(tenth) = l.tenth
     {
@@ -129,6 +218,36 @@ fn covered(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
         files.retain(|p| l.changed.contains(p) || turn(p) == tenth);
     }
     files
+}
+
+/// A landing that changes `Buf::push` runs a program that pushes, whose own text names no `push`
+/// of std's other modules, and not one that only reads a slice; a comment's change runs neither; a
+/// `use` line's every program that holds an item of the module.
+#[test]
+fn a_landing_runs_what_holds_a_changed_item_of_std() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("std/buf.weir");
+    let text = std::fs::read_to_string(file).expect("read std::buf");
+    let at = text
+        .lines()
+        .position(|l| l.contains("pub fn push("))
+        .expect("`Buf::push`")
+        + 1;
+    let diff = |at: usize, line: &str| {
+        MovedStd::of(&format!(
+            "--- a/std/buf.weir\n+++ b/std/buf.weir\n@@ -{at} +{at} @@ impl\n-{line} old\n+{line} new\n"
+        ))
+    };
+    let pushes = surface_analysis(
+        "use std::buf::{Buf};\nfn main() -> usize with Alloc { let v = Buf::new(); v.push(1); v.len() }",
+    );
+    let clears = surface_analysis(
+        "use std::buf::{Buf};\nfn main() -> usize with Alloc { let v: Buf<Int> = Buf::new(); v.clear(); v.len() }",
+    );
+    let plain = surface_analysis("fn main() -> Int { let a = [1, 2]; a[0] }");
+    let held = |m: MovedStd| [&pushes, &clears, &plain].map(|an| m.in_program(an));
+    assert_eq!(held(diff(at + 1, "    let x = 1;")), [true, false, false]);
+    assert_eq!(held(diff(at + 1, "    // a word")), [false; 3]);
+    assert_eq!(held(diff(1, "use std::mem::{a};")), [true, true, false]);
 }
 
 /// The programs of `tests/std`. What has no `main` there has only tests, which
