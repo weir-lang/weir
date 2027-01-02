@@ -1,0 +1,48 @@
+// surface-only R-canon-closure-hands-on-a-handler-that-waits ❌ a closure passed for an `Fn` bound gives a function a handler whose clause moves the task, and that function runs a callback with it: who is given a capability may enter it, whether the op is seen or not, so the closure is not `quiet` (R-Canon clause 3, decision 17896)
+//~ ERROR R-Canon @43
+//~ UNCHECKED violation migration
+use std::sched::{migrate};
+
+effect Ys {
+    linear fn ys();
+}
+
+handler Hop: shared strict for Ys {
+    linear fn ys() cont k {
+        migrate();
+        resume k(())
+    }
+}
+
+effect Read {
+    fn read(x: &Int) -> Int;
+}
+
+handler Late: shared for Read {
+    fn read(x) {
+        with Hop;
+        ys();
+        *x
+    }
+}
+
+fn runs(f: fn() -> Int with Read) -> Int with Read {
+    f()
+}
+
+fn lends(x: &Int) -> Int with Read {
+    runs(|| read(x))
+}
+
+fn own<T, R: owned, F: Fn(&mut T) -> R>(x: T, f: F) -> R with F::E {
+    f(&mut x)
+}
+
+fn main() -> Int with Alloc {
+    let q = rc(1);
+    own(&mut q, |r| {
+        with Late;
+        let c = &***r;
+        lends(c)
+    })
+}
