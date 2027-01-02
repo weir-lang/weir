@@ -282,6 +282,8 @@ weir explore --stop-on-failure examples/bank/search.weir
 
 One `#[test]` is explored by `weir test --explore --filter <name>`, which takes none of `--reduction`, `--preemptions`, `--io-faults` or `--stop-on-failure`: for those, explore a copy of the program whose `main` calls the test's function.
 
+**What `(all)` leaves out.** `paths: n (all)` is every path within the bounds above, on the simulated device. Its time passes only when no task can run, so a timer never ends while another task still computes: of `net.sleep(5)` beside a task that on a machine runs for longer than that, no path shows the order in which the sleep ends first (docs/core.md §4 *Device clock*). Write the work's length as a `sleep` of its own, or run the built program.
+
 **Budgets.** A path that spends its own fuel is counted inconclusive, and the summary says so: ``outcome: inconclusive (<k> of <n> paths exhausted fuel, depth or memory, or deadlocked; <j> out of fuel: per-path limit n; raise it with `--max-fuel <n>`)`` (the part after `;` when some ran out of their own fuel).
 The default total is a thousand paths at the default per-path fuel, sized for `Draws::Search(2)` over a `net_world` program the size of tutorial lesson 25's, whose 8288 paths it runs whole.
 The total is checked between paths, so the last path may overrun it by its own fuel; raising `--max-fuel` alone does not raise the total.

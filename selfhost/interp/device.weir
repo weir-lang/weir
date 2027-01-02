@@ -18,7 +18,7 @@ use interp::state::task::{Key, Wait};
 use interp::stop::{Stepping, Stopped, halt, ill, later};
 use interp::strand::{Sync, synced};
 use interp::task;
-use interp::thread::{after, block, can_run, point};
+use interp::thread::{after, block, can_run, gives_way, point};
 use interp::value::{BoardId, ContId, Value};
 use interp::watch::{Charge, How, Noted, Shared, Watch, Watching};
 use interp::world::{Choice, Choose, World, pick};
@@ -556,7 +556,13 @@ enum Way: forget copy {
 // what becomes of it.
 fn takes(m: &mut Machine, i: usize, how: End) -> (Flight, For, Way) with Watching, Choose {
     m.device.timed = None;
+    let at_end = due(m, m.device.flights[i]).is_some() && !is_asked(m, m.device.flights[i]);
     let f = m.device.flights.remove(i);
+    if !f.loopback {
+        let b = m.tasks.boards.at_mut(f.table);
+        b.timers = if at_end { b.timers +| 1 } else { 0 };
+        b.gave = false
+    };
     Watch.reaches(m, Shared::Device);
     Watch.reaches(m, Shared::Table(f.table));
     let args = Buf::from_slice(m.kept(f.args));
@@ -804,6 +810,12 @@ fn reaps(m: &mut Machine, t: BoardId, b: Builtin, loopback: Bool, again: Bool) -
     World,
 {
     if flying(m, t).is_empty() { return after(m, Value::Int(0)) };
+    if let Some(j) = slots::before_reap(m, t) {
+        let n = rests(m, Rest::Reap { call: b, of: t, loopback });
+        m.mode = Mode::Give(Value::Unit);
+        gives_way(m, j, Wait::Device(n));
+        return Next::Go
+    };
     hears(m, None, Some(0));
     let of = completing(m, t, false);
     // What the host's children do before the first is due comes first.
@@ -814,6 +826,33 @@ fn reaps(m: &mut Machine, t: BoardId, b: Builtin, loopback: Bool, again: Bool) -
     if of.is_empty() { return waits(m, Rest::Reap { call: b, of: t, loopback }) };
     completes_one(m, of, loopback);
     after(m, Value::Int(1))
+}
+
+// Whether `f` completes with no time passing, as the device and not the program has it: no timer,
+// unless its cancel was asked for.
+fn is_landing(m: &Machine, f: Flight) -> Bool with Stepping {
+    if f.loopback { return false };
+    is_asked(m, f) || due(m, f).is_none() && request::enabled(m, f.op.op, m.kept(f.args))
+}
+
+// Whether one of table `t` is, so that a thread that waits in its `slot_next` can go on.
+pub fn is_any_landing(m: &Machine, t: BoardId) -> Bool with Stepping {
+    for &f in &m.device.flights { if f.table == t && is_landing(m, f) { return true } };
+    false
+}
+
+// A `slot_next` of table `t` found none ready beside a task that runs (docs/core.md §4 *device*):
+// each that completes with no time passing does, one after another.
+pub fn land(m: &mut Machine, t: BoardId) with Watching, Choose, World {
+    Watch.reaches(m, Shared::Device);
+    loop {
+        let of: Buf<usize> = Buf::new();
+        for f in &m.device.flights, i in 0.. {
+            if f.table == t && is_landing(m, *f) { of.push(i) }
+        };
+        if of.is_empty() { return };
+        completes_one(m, of, false)
+    }
 }
 
 // What a turn of the device moves its clock on by, in nanoseconds: a microsecond for each task that

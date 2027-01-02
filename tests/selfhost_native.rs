@@ -75,8 +75,10 @@ const SCHEDULED: [&str; 7] = [
 ];
 
 /// The programs whose trace on threads is the schedule's and whose value is not: tests/native.rs's
-/// `par_threaded_membership` holds the corpus ones' order to the model.
-const TRACED: [&str; 6] = [
+/// `par_threaded_membership` holds the corpus ones' order to the model. A client of the HTTP
+/// self-test is a task of its own, which prints its label once it is answered.
+const TRACED: [&str; 7] = [
+    "examples/http/evented_selftest.weir",
     "tests/corpus/accept/A-exit-serve-nursery.w",
     "tests/corpus/accept/A-framealloc-slots-backing.w",
     "tests/corpus/accept/A-io-timers-before-sleeper-tie.w",
