@@ -111,8 +111,9 @@ pub enum Keeper: forget copy {
     // One that is only released there.
     Freed(LocalId),
     Value(TyId),
-    // The value whose glue runs there.
+    // The value whose glue runs there, of which not all is seen; and that the glue that is uses it.
     Ended(TyId),
+    Ending(TyId),
     // A capability that later code names, and one that it uses unnamed.
     Cap(By),
     Used(By),
@@ -289,6 +290,7 @@ impl Carry for Whose {
         let keeper = match self.by {
             Keeper::Value(t) => Keeper::Value(t.carried(by, of, to)),
             Ended(t) => Keeper::Ended(t.carried(by, of, to)),
+            Ending(t) => Keeper::Ending(t.carried(by, of, to)),
             None | Local(_) | Freed(_) | Cap(_) | Used(_) | Glue(_, _) | Frees(_, _) => self.by,
             Guard(_) | Finally(_) | Uses(_, _) | State | Task(_) => self.by,
         };
@@ -1467,8 +1469,11 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
         ends.now.by = Keeper::Ended(t);
         ends.now.made = cx.here.trace.rows[w.row].line;
         typed(cx, t, &mut ends);
-        // What is not seen of it may use any that the parameter's `drops` names, past its own move.
+        // What is not seen of it may use any that the parameter's `drops` names, past its own move; and
+        // what is uses what it is supplied.
         for &b in &seen { ends.add(Hold::Token(b)) };
+        ends.now.by = Keeper::Ending(t);
+        for (_, caps) in f.supplied(cx, f.act(a)) { for &b in caps { ends.add(Hold::Token(b)) } };
         held.extend_from_slice(&ends.done())
     };
     let withs: Buf<By> = Buf::new();
@@ -2508,6 +2513,12 @@ fn storage(cx: &mut Cx, n: Node, out: &mut Holding) with Alloc, Panic {
         Behind(l) => if let Some(p) = place_of(cx, l) {
             let is_code = cx.ty(cx.local_of(l).ty) is Ty::Fn(_);
             out.add(if is_code { Hold::Callback(p) } else { Hold::Behind(p) })
+        } else {
+            // A closure's own parameter: who runs the closure gives it, and is not asked. Its type names
+            // what it borrows.
+            out.now.at = Some(l);
+            let t = cx.local_of(l).ty;
+            typed(cx, t, out)
         },
         Inst(i) | State(i) | Tasks(i) => {
             out.now.state = n is Node::State(_);

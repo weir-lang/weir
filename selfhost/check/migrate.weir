@@ -408,6 +408,12 @@ impl Judge {
             self.sums[u].holds.push((m, h));
             news = true
         };
+        for &g in &self.outs(cx, u, p) {
+            let held = (Mover::Itself, Hold::Throws(g));
+            if self.sums[u].holds.contains(&held) { continue };
+            self.sums[u].holds.push(held);
+            news = true
+        };
         for &c in &self.cuts(cx, u, p) {
             // What waits for the op is held as the callback runs in it.
             if let Cuts::Code(g) = c.is { news |= self.clasps(cx, u, p, g) };
@@ -1653,6 +1659,25 @@ impl Judge {
                 }
             }
         }
+    }
+
+    // The callback parameters whose aborts may leave a `strict` handler's `with` at `p`, whose body may be
+    // suspended: what they carry crosses back (clause 4), which their closures alone know.
+    fn outs(&self, cx: &Cx, u: usize, p: Point) -> Buf<u32> with Alloc, Panic {
+        let out: Buf<u32> = Buf::new();
+        if let Runs::Callback(g, _) = p.runs { out.push(g) };
+        for a in rows(&self.m.args, p.args) {
+            // A task's end at its `with`.
+            if a.to is Taken::Task { continue };
+            if let Some(g) = a.callback && !out.contains(&g) { out.push(g) }
+        };
+        if out.is_empty() { return out };
+        let crosses = rows(&self.m.by, p.withs).iter().any(|w| {
+            let By::Installed(h, c, _) = *w else { return false };
+            cx.prog.handler(h).policy is Policy::Strict && self.suspends(cx, u, c)
+        });
+        if !crosses { out.clear() };
+        out
     }
 
     // What the aborts taken at `p` carry that may not go to another thread, each with the capability
