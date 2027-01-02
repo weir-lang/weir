@@ -602,9 +602,11 @@ impl BodyLowerer<'_> {
             Some(args) => args,
             None => imp.trait_args.iter().map(|t| inst.ty(t)).collect(),
         };
+        // A type parameter stands for a sized type: an `impl for &T` serves no `&[u8]`.
         let matches = (self.infer).unify_up_to_regions(this, &inst.ty(&imp.target_ty))
             && (rest.iter().zip(&imp_args))
-                .all(|(want_t, imp_t)| self.infer.unify_up_to_regions(want_t, imp_t));
+                .all(|(want_t, imp_t)| self.infer.unify_up_to_regions(want_t, imp_t))
+            && (inst.targs.iter()).all(|(t, _)| self.infer.shallow_resolve(t).is_sized());
         if matches {
             self.determine_through_bounds(&imp.tparams, &inst, span);
             let holds = match bounds {
