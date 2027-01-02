@@ -2059,11 +2059,17 @@ impl<'p> Checker<'p> {
                 })
         };
         let meet = &meet;
+        // Two that go different ways meet nowhere (clause 30).
+        let by_ways = |i: usize, j: usize, w: &Foot, g: &Foot| {
+            (a.origins.get(i).zip(a.origins.get(j)))
+                .is_some_and(|(x, y)| self.ways_part(ctx, flow, (&w.writes, x), (&g.reach, y)))
+        };
+        let by_ways = &by_ways;
         let pairs: Vec<(usize, usize)> = (given.iter().enumerate())
             .filter(|(_, w)| !w.writes.is_empty())
             .flat_map(|(i, w)| {
                 (given.iter().enumerate())
-                    .filter(move |&(j, g)| i != j && meet(i, j, w, g))
+                    .filter(move |&(j, g)| i != j && meet(i, j, w, g) && !by_ways(i, j, w, g))
                     .map(move |(j, _)| (i, j))
             })
             .collect();

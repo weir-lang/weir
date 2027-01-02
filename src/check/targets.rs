@@ -411,7 +411,13 @@ impl<'p> Checker<'p> {
     pub(super) fn route(&self, ctx: &Ctx, flow: &Flow, place: &Expr) -> Option<Route> {
         match &place.kind {
             ExprKind::Var(_) => {
-                let of = ctx.var_local(place).filter(|&x| !ctx.locals[x].captured)?;
+                // A captured one leads where it did outside, if nothing may have been put there
+                // since: another run of the body, or other code that reaches it (`Loan::repoint`).
+                let led = |x: &usize| {
+                    !ctx.locals[*x].captured
+                        || !flow.origins(*x).iter().any(|l| ctx.may_hold_only(l))
+                };
+                let of = ctx.var_local(place).filter(led)?;
                 Some(match flow.routes.get(&of) {
                     Some(part) => part.clone(),
                     None => Route::to(of),
@@ -551,10 +557,10 @@ impl<'p> Checker<'p> {
             .collect();
         // What else it holds says nothing of its way.
         let mut lost = lost.clone();
-        for x in by
-            .iter()
-            .filter(|x| !holds(x) && !ctx.nodes.loans.contains_key(x))
-        {
+        let told = |x: &usize| {
+            holds(x) || ctx.nodes.loans.contains_key(x) || matches!(ctx.locals[*x].ty(), Ty::Fn(..))
+        };
+        for x in by.iter().filter(|x| !told(x)) {
             lost.extend(flow.reach(flow.origins(*x)));
         }
         let mut leads = |reached: BTreeSet<usize>, way: Option<Route>| {
@@ -575,10 +581,23 @@ impl<'p> Checker<'p> {
             let loan = &ctx.nodes.loans[&l];
             let mut reached = ctx.contents(flow, &loan.base);
             reached.extend(loan.base.union(&loan.behind));
-            let way = flow.routes.get(&l).cloned().map(|mut r| {
-                r.at.push(Step::Any);
-                r
-            });
+            // One of a holder whole reaches what that leads to, and the holder itself, which no
+            // way says.
+            let mut lent = loan.base.iter().copied();
+            let whole = match (lent.next(), lent.next()) {
+                (Some(x), None) if holds(&x) => Some(x),
+                _ => None,
+            };
+            let way = match flow.routes.get(&l).cloned() {
+                Some(mut r) => {
+                    r.at.push(Step::Any);
+                    Some(r)
+                }
+                None => whole.and_then(|x| {
+                    reached.remove(&x);
+                    self.way_behind(ctx, flow, x)
+                }),
+            };
             leads(reached, way);
         }
         for (led, _) in &mut ways {
