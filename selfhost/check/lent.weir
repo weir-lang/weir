@@ -1575,13 +1575,21 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
     } else {
         // One that may not write there is refused, and holds back no write.
         if l.mode is Mutability::Mut { return };
-        let s = held_at(cx, r, p) ?? return;
-        placed(r, &out, &mut s);
-        let d = r.u.begins(Site { row: e.row, nth: 0 });
-        r.u.lends(d, &s, false);
-        r.u.held_by(d);
-        r.taken[v.0] = Some(d);
-        r.u.holds(to, d);
+        if let Some(s) = held_at(cx, r, p) {
+            placed(r, &out, &mut s);
+            let d = r.u.begins(Site { row: e.row, nth: 0 });
+            r.u.lends(d, &s, false);
+            r.u.held_by(d);
+            r.taken[v.0] = Some(d);
+            r.u.holds(to, d)
+        };
+        // What a borrow in there leads to is lent as well, which no write of it by another name leaves.
+        if let Some(s) = r.u.past_shared(cx, p) {
+            let d = r.u.takes(cx, Site { row: e.row, nth: 5 }, &s, UNIT, false, false, e);
+            r.u.counts(d);
+            r.taken[v.0] = Some(d);
+            r.u.holds(to, d)
+        };
         return
     };
     placed(r, &out, &mut s);
@@ -1944,25 +1952,7 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
             r.over.push(s.clone());
             pair::gains(cx, r, root, &mut hs, false);
             r.over.clear();
-            // What a part beside it holds still, though the value that is stored was taken through that (clause 29).
-            let brought: BitSet<Dep> = BitSet::new();
-            for h in &hs {
-                if h.end == LIVE {
-                    brought.insert(h.of);
-                }
-            };
-            for &d in &r.u.still(&r.u.live(root), &brought) {
-                let may = if let Some((_, beside)) = &place {
-                    let some = false;
-                    for &u in beside {
-                        some = some || cx.has_mut(u) && r.u.may_hold(cx, Some(u), d)
-                    };
-                    some
-                } else {
-                    true
-                };
-                if may { r.u.holds(root, r.dep(What::Past(d.0))) }
-            };
+            stays_beside(cx, r, root, &hs, &place);
             r.u.add(root, &hs)
         };
         return
@@ -2020,6 +2010,9 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         for h in &ended_on(cx, r, p) { if !own.contains(h) { own.push(*h) } };
         used(cx, r, Who::Local(p.root), &own, at)
     };
+    if !s.path.is_empty() {
+        for d in &s.base { if r.u.is_storage(d) { stays_beside(cx, r, d, &hs, &place) } }
+    };
     if let Some((d, beside)) = place {
         if !beside.is_empty() {
             let left = r.u.of(d);
@@ -2035,6 +2028,30 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
     r.over.push(s.clone());
     lands(cx, r, &s.base, Some(t), &hs);
     r.over.clear()
+}
+
+// `hs` is stored in a part of `to`, at `place` where that is known: what a part beside it holds it does still,
+// though what is stored was taken through that (clause 29).
+fn stays_beside(
+    cx: &mut Cx,
+    r: &mut Run,
+    to: Dep,
+    hs: &[Held],
+    place: &Option<(Dep, Buf<TyId>)>,
+) with Alloc, Panic {
+    let brought: BitSet<Dep> = BitSet::new();
+    for h in hs {
+        if h.end == LIVE {
+            brought.insert(h.of);
+        }
+    };
+    for &d in &r.u.still(&r.u.live(to), &brought) {
+        let may = place.is_none();
+        if let Some((_, beside)) = place {
+            for &u in beside { may = may || cx.has_mut(u) && r.u.may_hold(cx, Some(u), d) }
+        };
+        if may { r.u.holds(to, r.dep(What::Past(d.0))) }
+    }
 }
 
 // The loans that a write ended by which the pointers that the way of `p` goes through, past the first, lead
@@ -2291,7 +2308,15 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
             spare.insert(d);
         }
     };
+    // Nor is what such a borrow is of, which came with the mutex.
+    let lent_there: BitSet<Dep> = BitSet::new();
     for d in &its {
+        if let Some(o) = r.u.loan(d) && !o.excl && usize::from(o.row) < from {
+            lent_there.union_with(&o.at.base);
+        }
+    };
+    for d in &its {
+        if lent_there.contains(d) { continue };
         // A shared borrow that the payload holds is no less the mutex's.
         let shared = r.u.loan(d).is_some_and(|o| !o.excl && usize::from(o.row) < from);
         let given = if let What::Behind(k) = r.u.web.what(d) {

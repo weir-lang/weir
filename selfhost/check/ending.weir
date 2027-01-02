@@ -5,7 +5,7 @@
 // Which code ends a value is known once every body is judged, when the scope the value came from is
 // gone: what of that scope matters is kept here (`end`), for `judge`.
 use std::buf::{Buf};
-use check::cx::{Bound, CapId, Cx};
+use check::cx::{Bound, CapId, Cx, Self_};
 use check::droprow::{From, Supply, ended_in, glues, row, supplied};
 use check::fix::{Given, serves_as};
 use check::nature::{schedules_in};
@@ -16,7 +16,7 @@ use check::report::{Checking, Rule};
 use check::row::{Follow};
 use check::say_drop;
 use check::say_drop::{Stock};
-use check::types::{EffectId, Region, TyId};
+use check::types::{EffectId, ParamId, Region, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use table::{Span, put, rows};
@@ -83,14 +83,25 @@ pub fn end(cx: &mut Cx, t: TyId, line: u32, declared: Bool) -> End with Alloc, P
     for &r in &named { if owner_of(cx, r).is_some() { owned.push(r) } };
     let needs: Buf<Need> = Buf::new();
     for &p in &ended_in(cx, ty) {
-        let ns = cx.prog.tparam(p).drops ?? continue;
-        for &n in rows(&cx.prog.names, ns) {
-            needs.push(if declared { atom(cx, n) } else { held(cx, n) } ?? continue)
-        }
+        let ns = names_of(cx, p) ?? continue;
+        for &n in &ns { needs.push(if declared { atom(cx, n) } else { held(cx, n) } ?? continue) }
     };
     let owned = put(&mut cx.over.owned, &owned);
     let needs = put(&mut cx.over.needs, &needs);
     End { ty, line, owned, needs }
+}
+
+// The capabilities that may end a value of type parameter `p`: a type's own parameter names none, and its glue
+// may give any that it takes.
+pub fn names_of(cx: &Cx, p: ParamId) -> Option<Buf<Name>> with Alloc, Panic {
+    if let Some(ns) = cx.prog.tparam(p).drops {
+        return Some(Buf::from_slice(rows(&cx.prog.names, ns)))
+    };
+    let Self_::Dropped(t) = cx.here.self_ else { return None };
+    let Ty::Named(d, _, _) = cx.ty(t) else { return None };
+    let out: Buf<Name> = Buf::new();
+    for c in rows(&cx.prog.caps, cx.prog.data(d).drop?) { out.push(c.name) };
+    Some(out)
 }
 
 fn atom(cx: &Cx, n: Name) -> Option<Need> {
