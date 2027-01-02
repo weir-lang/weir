@@ -1,0 +1,106 @@
+# `weir build --lib`: the exports of a program linked and loaded by C, and by Python. The example says
+# what its own `main` says under `weir run`; the other's exports are one of each sort, called on nine
+# threads, and end the host by its hook or without one.
+-- copy examples/embed/stats.weir stats.weir
+-- copy examples/embed/host.c stats.c
+-- copy examples/embed/host.py stats.py
+-- copy tests/native/library/edges.weir edges.weir
+-- copy tests/native/library/host.c edges.c
+-- file go.sh
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+ulimit -c 0
+own() { nm -D --defined-only "$1" | awk '{ print $3 }' | xargs; }
+
+weir run stats.weir > said || exit 1
+head -n -2 said > expected
+weir build -O --lib shared --header stats.h stats.weir || exit 1
+cc -Wall -Wextra -Werror stats.c -L. -lstats -Wl,-rpath,"$PWD" -o stats || exit 1
+./stats | cmp - expected && echo "linked: as weir run"
+python3 stats.py ./libstats.so | cmp - expected && echo "python: as weir run"
+own libstats.so
+readelf -d libstats.so | grep -o 'soname: .*'
+
+weir build -O --lib static --header stats.h stats.weir || exit 1
+cc stats.c libstats.a -o stats || exit 1
+./stats | cmp - expected && echo "static: as weir run"
+
+for how in shared static; do
+    weir build --lib $how --header edges.h -o libedges.so edges.weir || exit 1
+    [ $how = shared ] || mv libedges.so libedges.a
+    for hook in "" -DHOOK=3 -DHOOK=0; do
+        with=./libedges.so; [ $how = shared ] || with=libedges.a
+        cc -pthread -Wall -Wextra -Werror $hook edges.c $with -Wl,-rpath,"$PWD" -o edges || exit 1
+        [ -n "$hook" ] || ./edges
+        for end in overflow abort; do
+            ./edges $end 2> err | tail -n +10; echo "$how $hook $end ${PIPESTATUS[0]}"; cat err
+        done
+    done
+    rm libedges.*
+done
+echo '#include "edges.h"' | c++ -Wall -Werror -x c++ -fsyntax-only -I. - && echo "C++ reads the header"
+-- run bash go.sh
+-- out
+linked: as weir run
+python: as weir run
+stats_about stats_median stats_normalise stats_parse stats_sample_add stats_sample_end stats_sample_median stats_sample_new stats_total
+soname: [libstats.so]
+static: as weir run
+42 -0.5 abc
+-0.5
+255 300 0 1 0.25
+3 0 6
+none some 7 1
+host before
+weir says 1
+host after
+1 8000
+weir says 2
+done
+weir says 2
+shared  overflow 134
+edges: halt "integer overflow at 58:18"
+weir says 2
+shared  abort 134
+edges: halt "abort"
+weir says 2
+hook: integer overflow at 58:18 (25, 25)
+shared -DHOOK=3 overflow 3
+weir says 2
+hook: abort (5, 5)
+shared -DHOOK=3 abort 3
+weir says 2
+hook: integer overflow at 58:18 (25, 25)
+shared -DHOOK=0 overflow 134
+weir says 2
+hook: abort (5, 5)
+shared -DHOOK=0 abort 134
+42 -0.5 abc
+-0.5
+255 300 0 1 0.25
+3 0 6
+none some 7 1
+host before
+weir says 1
+host after
+1 8000
+weir says 2
+done
+weir says 2
+static  overflow 134
+edges: halt "integer overflow at 58:18"
+weir says 2
+static  abort 134
+edges: halt "abort"
+weir says 2
+hook: integer overflow at 58:18 (25, 25)
+static -DHOOK=3 overflow 3
+weir says 2
+hook: abort (5, 5)
+static -DHOOK=3 abort 3
+weir says 2
+hook: integer overflow at 58:18 (25, 25)
+static -DHOOK=0 overflow 134
+weir says 2
+hook: abort (5, 5)
+static -DHOOK=0 abort 134
+C++ reads the header

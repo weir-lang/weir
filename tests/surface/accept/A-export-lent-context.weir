@@ -1,0 +1,56 @@
+// surface-only A-export-lent-context ✅ R-ExportHandle, W-Link: a struct with a `drop` that is not declared `export "C"` crosses by its address, which C hands back to the export it calls, by a pointer or by the export's own symbol
+//~ OUTCOME value 1236
+use std::buf::{Buf};
+use std::raw::{fn_addr};
+
+struct Log {
+    seen: Buf<i32>,
+    calls: i32,
+}
+
+export "C" fn compare(a: &i32, b: &i32, log: &mut Log) -> i32 with Alloc {
+    log.seen.push(*a);
+    log.calls = 1;
+    if *a < *b { -1 } else if *a > *b { 1 } else { 0 }
+}
+
+export "C" fn log_some(log: &Log) -> i32 {
+    log.calls
+}
+
+extern "C" fn by_symbol(log: &Log) -> i32 with {} link "log_some" {
+    log.calls
+}
+
+effect Sort {
+    tail fn sort(v: &mut [i32], log: &mut Log in heap);
+}
+
+extern "C" fn qsort_r(
+    v: &mut [i32],
+    size: usize,
+    by: Ptr<u8> in foreign,
+    log: &mut Log,
+) with {block, heap} link "qsort_r";
+
+handler ByLibc: shared link for Sort {
+    fn sort(v, log) {
+        qsort_r(v, 4, fn_addr(compare), log)
+    }
+}
+
+handler ByHand: shared model for Sort {
+    fn sort(v, log) {
+        log.calls = 1;
+        for x in v, k in 0.. { *x = k.wrap::<i32>() +% 1 }
+    }
+}
+
+fn main() -> Int with Alloc, Sort {
+    let v = [3i32, 1, 2];
+    let log = Log { seen: Buf::new(), calls: 0 };
+    sort(&mut v, &mut log);
+    let n = 0;
+    for x in &v { n = n *% 10 +% Int::from(*x) };
+    n +% 1112 +% Int::from(by_symbol(&log))
+}

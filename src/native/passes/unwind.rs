@@ -16,8 +16,8 @@ use crate::native::visit::{Access, FnUse, Visit, remove_unreached, visit_stmt, v
 /// Narrows the program's shapes: every function's checks of an unwind no call can return are
 /// folded, the blocks only they reached are removed, and a fallible function that never
 /// unwinds and that no caller outside the program's direct calls reaches becomes plain.
-/// `entry` is what C `main` calls, with the fallible shape.
-pub fn narrow(fns: &mut [MirFn], entry: &str) {
+/// `entry` is what C `main` calls, with the fallible shape, if there is one.
+pub fn narrow(fns: &mut [MirFn], entry: Option<&str>) {
     let graph = Graph::of(fns, entry);
     let may = graph.may_unwind(fns);
     let plain = graph.plain(fns, &may);
@@ -49,14 +49,16 @@ struct Graph {
 }
 
 impl Graph {
-    fn of(fns: &[MirFn], entry: &str) -> Self {
+    fn of(fns: &[MirFn], entry: Option<&str>) -> Self {
         let index: HashMap<String, usize> = (fns.iter().enumerate())
             .map(|(i, f)| (f.name.clone(), i))
             .collect();
         let Escapes { addr, value, .. } = escapes(fns, &index);
         let mut pinned: Vec<bool> = (fns.iter().zip(&addr))
             .map(|(f, &a)| {
-                a || f.step.is_some() || f.name == entry || f.roles.has(FnRoles::FOREIGN)
+                a || f.step.is_some()
+                    || Some(f.name.as_str()) == entry
+                    || f.roles.has(FnRoles::FOREIGN)
             })
             .collect();
         // The arity an indirect call reaching a closure value's function would have.

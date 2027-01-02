@@ -4347,6 +4347,7 @@ impl<'p> Checker<'p> {
     fn struct_view(&self, s: &StructDecl, span: Span) -> EnumDecl {
         let fields = (s.fields.iter()).map(|f| (f.ty.clone(), f.span)).collect();
         EnumDecl {
+            exported: s.exported,
             name: s.name.clone(),
             shown: s.shown.clone(),
             destr: s.destr,

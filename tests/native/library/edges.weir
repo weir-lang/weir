@@ -1,0 +1,112 @@
+// The exports of tests/native/library/host.c and tests/native/export.rs: each sort of value that
+// crosses, what the library's root supplies, and each way a run ends.
+use std::raw::{ptr_ref};
+use std::string::{println};
+
+static CALLS: Atomic<u64>;
+
+pub struct Point {
+    x: i32,
+    y: f64,
+    tag: [u8; 4],
+}
+
+pub struct Node {
+    next: Ptr<Node> in foreign,
+    at: Point,
+}
+
+/// Moves `p`, whose tag it reads from `tag`.
+pub export "C" fn edges_move(p: &mut Point, by: &[i16; 2], tag: &[u8]) {
+    p.x +%= i32::from(by[0]);
+    p.y += f64::from(by[1]);
+    for to in &mut p.tag, c in 0.. { *to = tag.get(c).copied() ?? 0 }
+}
+
+pub export "C" fn edges_y(n: &Node) -> f64 {
+    n.at.y
+}
+
+pub export "C" fn edges_low(x: u32) -> u8 {
+    x.wrap::<u8>()
+}
+
+pub export "C" fn edges_negated(x: i16) -> i16 {
+    0 -% x
+}
+
+pub export "C" fn edges_not(b: Bool) -> Bool {
+    !b
+}
+
+pub export "C" fn edges_half(x: f32) -> f32 {
+    x / 2.0
+}
+
+// A null view has no elements and is a view: an `Option` of it is `Some`.
+pub export "C" fn edges_len(v: &[i64]) -> i64 {
+    let some = Some(v);
+    match some {
+        Some(v) => v.len().wrap::<i64>(),
+        None => -1,
+    }
+}
+
+// Panics where the sum is past an `i64`.
+pub export "C" fn edges_sum(v: &[i64]) -> i64 with Panic {
+    let sum = 0i64;
+    for x in v { sum += *x }
+    sum
+}
+
+pub export "C" fn edges_name(n: i32) -> Str {
+    if n == 0 { "none" } else { "some" }
+}
+
+pub export "C" fn edges_say(n: i64) with Stdout {
+    println(f"weir says {n}")
+}
+
+pub export "C" fn edges_give_up() with Process {
+    Process.abort()
+}
+
+// A box a turn from the heap, and one count over all threads.
+pub export "C" fn edges_boxes(turns: i64) -> i64 with Alloc {
+    let sum = 0i64;
+    for i in 0..turns {
+        let b = Box::new(i);
+        sum +%= *b
+    }
+    // SAFETY: `CALLS` is an `Atomic`, only ever borrowed shared.
+    let calls = unsafe { ptr_ref(CALLS) };
+    calls.fetch_add(1, SeqCst);
+    sum
+}
+
+pub export "C" fn edges_calls() -> u64 {
+    // SAFETY: as above.
+    let calls = unsafe { ptr_ref(CALLS) };
+    calls.load(SeqCst)
+}
+
+effect Libc {
+    tail fn magnitude(n: i32) -> i32;
+}
+
+extern "C" fn c_abs(n: i32) -> i32 with {block} link "abs";
+
+handler ByC: shared link for Libc {
+    fn magnitude(n) {
+        c_abs(n)
+    }
+}
+
+pub export "C" fn edges_magnitude(n: i32) -> i32 with Libc {
+    Libc.magnitude(n)
+}
+
+// Whether the CPU has what each since 2013 has, asked at run time.
+pub export "C" fn edges_wide() -> Bool with Cpu {
+    Cpu.avx2()
+}

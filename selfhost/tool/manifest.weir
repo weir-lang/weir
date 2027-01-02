@@ -14,7 +14,7 @@ use native::cpu::{Feature, Features};
 use native::facts::{Facts};
 use print;
 use tool::cache::{hash};
-use tool::request::{BuildOptions, Claims};
+use tool::request::{BuildOptions, Claims, Library};
 use tool::files::{Files};
 use tool::home::{VERSION};
 use tool::reach::{Words};
@@ -47,11 +47,13 @@ const NOT_COMPUTED: Str = "  certified whether the program is inside the Lean mo
   paths the directories a held `files` class reaches are the working directory, the `--dir` preopens and the directories of the paths its arguments name, known only then
 ";
 
-// The manifest of `l`'s program, whose Core W is `core`, built by the options `of`.
+// The manifest of `l`'s program, whose Core W is `core`, built by the options `of`; `name`: what a
+// library of it is called.
 pub fn text(
     l: &Loaded,
     core: &Program,
     of: &BuildOptions,
+    name: &[u8],
     cpu: Features,
     facts: &Facts,
 ) -> String with Files, Alloc {alloc: tail}, Panic {
@@ -59,20 +61,31 @@ pub fn text(
     let homes = homes(&l.sources, &l.graph);
     built(&mut out, l, &homes, of, cpu, facts.parts);
     out.push_str("root authority\n");
-    let main = main_of(core);
+    let roots = roots(core, of.library.is_some());
     // An item by its path, whichever file it is in.
     let named = |core: &String| l.names.shown(u32::MAX, core.as_bytes());
-    let takes: Buf<String> = Buf::new();
-    if let Some(main) = main {
-        for c in &main.caps {
+    match of.library {
+        Some(Library::Shared) => line(&mut out, "library", f"shared {name}"),
+        Some(Library::Static) => line(&mut out, "library", f"static {name}"),
+        None => (),
+    };
+    for f in &roots {
+        let takes: Buf<String> = Buf::new();
+        for c in &f.caps {
             let effect = named(&c.effect);
             takes.push(match &c.region {
                 Some(r) => String::from_fmt(f"{effect}[{r}]"),
                 None => effect,
             })
+        };
+        let takes = listed(&takes, ", ");
+        match &f.export {
+            Some(symbol) if of.library.is_some() => {
+                line(&mut out, "export", f"{symbol} takes {takes}")
+            },
+            _ => line(&mut out, "main-takes", &takes),
         }
     };
-    line(&mut out, "main-takes", &listed(&takes, ", "));
     line(&mut out, "device-classes", match (facts.holds.net, facts.holds.files) {
         (true, true) => "network, files",
         (true, false) => "network",
@@ -88,7 +101,9 @@ pub fn text(
             "no: listed only (--confine has the kernel enforce it)"
         },
     );
-    out.push_str("trusted code reached from main\n");
+    out.push_fmt(
+        f"trusted code reached from {if of.library.is_some() { "the exports" } else { "main" }}\n",
+    );
     let printed: Buf<u8> = Buf::new();
     print::program(&mut printed, core);
     let reached = reached(&printed, core, facts);
@@ -117,8 +132,8 @@ pub fn text(
     };
     entries(&mut out, "linked-extern", &linked);
     let foreign: Buf<String> = Buf::new();
-    if let Some(main) = main {
-        for c in &main.caps {
+    for f in &roots {
+        for c in &f.caps {
             for i in &core.items {
                 let Item::Handler(h) = i else { continue };
                 if !(h.foreign is Some(Foreign::Link)) || h.effect != c.effect { continue };
@@ -140,9 +155,14 @@ pub fn text(
     out
 }
 
-fn main_of(core: &Program) -> Option<&FnDecl> {
-    for i in &core.items { if let Item::Fn(f) = i && f.name.eq_str("main") { return Some(f) } };
-    None
+// Where the binary starts: `main`, or each export of a library.
+fn roots(core: &Program, library: Bool) -> Buf<&FnDecl> with Alloc {
+    let out: Buf<&FnDecl> = Buf::new();
+    for i in &core.items {
+        let Item::Fn(f) = i else { continue };
+        if if library { f.export.is_some() } else { f.name.eq_str("main") } { out.push(f) }
+    };
+    out
 }
 
 // The program's files and the options.

@@ -1,0 +1,205 @@
+// The fuzzer runs itself as another process, so that a halt costs the program it is on and not the run:
+// what stops the interpreter, or runs out of stack, ends a process. The child says which programs it
+// begins and what it made of them; those it was at when it halted are judged again one at a time, which
+// finds the one, and another child goes on after them.
+use std::buf::{Buf};
+use std::bytes::{parse_u64, split_once_str};
+use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode, from_json, to_json};
+use std::string::{String};
+
+// What a child is asked for: the programs `first..first + count`, all at once or one after another, and
+// then without the one that is known to halt it.
+pub struct Ask: forget copy {
+    pub first: u64,
+    pub count: u64,
+    pub single: Bool,
+    pub past: Option<u64>,
+}
+
+// What was judged, in numbers (`fuzz::hunt::Tally`).
+pub struct Sums {
+    pub made: u64,
+    pub unread: u64,
+    pub refused: u64,
+    pub unjudged: u64,
+    pub clean: u64,
+    pub open: u64,
+    pub paths: u64,
+    pub alone: u64,
+    pub same: u64,
+    pub wrong: u64,
+    pub apart: Buf<u64>,
+    pub edits: Buf<(u64, u64, u64)>,
+    pub rules: Buf<u64>,
+    pub changes: Buf<(u64, u64)>,
+    pub left: Buf<(String, u64, u64)>,
+    // The case and the kind of each finding.
+    pub classes: Buf<String>,
+}
+
+impl Encode for Sums = DeriveEncode;
+impl Decode for Sums = DeriveDecode;
+
+impl Sums {
+    pub fn new() -> Sums with Alloc {
+        Sums {
+            made: 0,
+            unread: 0,
+            refused: 0,
+            unjudged: 0,
+            clean: 0,
+            open: 0,
+            paths: 0,
+            alone: 0,
+            same: 0,
+            wrong: 0,
+            apart: Buf::new(),
+            edits: Buf::new(),
+            rules: Buf::new(),
+            changes: Buf::new(),
+            left: Buf::new(),
+            classes: Buf::new(),
+        }
+    }
+
+    pub fn adds(&mut self, o: Sums) with Alloc, Panic {
+        self.made += o.made;
+        self.unread += o.unread;
+        self.refused += o.refused;
+        self.unjudged += o.unjudged;
+        self.clean += o.clean;
+        self.open += o.open;
+        self.paths += o.paths;
+        self.alone += o.alone;
+        self.same += o.same;
+        self.wrong += o.wrong;
+        self.apart.extend_from_slice(&o.apart);
+        if self.edits.len() < o.edits.len() { self.edits.resize(o.edits.len(), (0, 0, 0)) };
+        for &(n, no, ok) in &o.edits, i in 0usize.. {
+            let to = &mut self.edits[i];
+            to.0 += n;
+            to.1 += no;
+            to.2 += ok
+        };
+        if self.rules.len() < o.rules.len() { self.rules.resize(o.rules.len(), 0) };
+        for &n in &o.rules, i in 0usize.. { self.rules[i] += n };
+        if self.changes.len() < o.changes.len() { self.changes.resize(o.changes.len(), (0, 0)) };
+        for &(n, bad) in &o.changes, i in 0usize.. {
+            let to = &mut self.changes[i];
+            to.0 += n;
+            to.1 += bad
+        };
+        for (why, n, one) in &o.left {
+            if let Some(i) = self.left.iter().position(|l| l.0 == *why) {
+                self.left[i].1 += *n
+            } else {
+                self.left.push((why.clone(), *n, *one))
+            }
+        };
+        for c in &o.classes { if !self.classes.contains(c) { self.classes.push(c.clone()) } }
+    }
+}
+
+// The line that says that the programs from `n` on are begun, and the one that says what came of them.
+pub fn begun(n: u64) -> String with Alloc {
+    String::from_fmt(f"@begun {n}")
+}
+
+pub fn done(n: u64, s: &Sums) -> String with Alloc {alloc: tail}, Panic {
+    let said = to_json(s).expect("numbers and texts");
+    String::from_fmt(f"@done {n} {String::from_utf8_lossy(&said)}")
+}
+
+// What the children said.
+pub struct Watched {
+    pub sums: Sums,
+    // The programs that halted one.
+    pub halts: Buf<u64>,
+    // Why it did not go to the end, where it did not.
+    pub stuck: Option<String>,
+    // Those begun and not done.
+    open: Buf<u64>,
+    // Past the last begun.
+    next: u64,
+}
+
+impl Watched {
+    // What one that nobody watched came to.
+    pub fn whole(sums: Sums) -> Watched with Alloc {
+        Watched { sums, halts: Buf::new(), stuck: None, open: Buf::new(), next: 0 }
+    }
+
+    fn hears(&mut self, line: &[u8], taken: u64, tell: fn(&[u8])) with Alloc, Panic {
+        if let Some(n) = line.strip_prefix(b"@begun ") {
+            let n: u64 = parse_u64(n).expect("a number");
+            self.open.push(n);
+            self.next = self.next.max(n + taken);
+            return
+        };
+        let Some(said) = line.strip_prefix(b"@done ") else { return tell(line) };
+        let (n, said) = split_once_str(said, b" ").expect("a number and what came of it");
+        let n: u64 = parse_u64(n).expect("a number");
+        self.open.retain(|o| *o != n);
+        self.sums.adds(from_json(said).expect("what a child of this program says"))
+    }
+}
+
+// The process that judges for another.
+pub effect Children {
+    // Starts one, for `a`.
+    tail fn starts(a: Ask);
+    // The next line that it says, in `to`; whether there is one.
+    tail fn says(to: &mut Buf<u8>) -> Bool;
+    // Whether it came to its end, which it is waited for.
+    tail fn ends() -> Bool;
+}
+
+// Runs a child for `a`, of whose lines those for who reads go to `tell`. Whether it came to its end.
+fn heard(w: &mut Watched, a: Ask, taken: u64, tell: fn(&[u8])) -> Bool with Alloc, Panic, Children {
+    w.open.clear();
+    starts(a);
+    let line: Buf<u8> = Buf::new();
+    while says(&mut line) { w.hears(&line, taken, tell) };
+    ends()
+}
+
+// Has children judge the programs `first..first + count`, `taken` at a time; what one says to who reads goes to
+// `tell`.
+pub fn watched(first: u64, count: u64, taken: u64, tell: fn(&[u8])) -> Watched with
+    Alloc,
+    Panic,
+    Children,
+{
+    let w = Watched {
+        sums: Sums::new(),
+        halts: Buf::new(),
+        stuck: None,
+        open: Buf::new(),
+        next: first / taken * taken,
+    };
+    let end = w.next +| count;
+    while w.next < end {
+        let a = Ask { first: w.next, count: end - w.next, single: false, past: None };
+        if heard(&mut w, a, taken, tell) { break };
+        let lost = w.open.clone();
+        if w.next == a.first {
+            w.stuck = Some(String::from_fmt(f"it ended at no program, from {a.first} on"));
+            break
+        };
+        let next = w.next;
+        for &b in &lost { one_by_one(&mut w, b, taken, tell) };
+        w.next = next
+    };
+    w
+}
+
+// The `taken` programs from `b` on, each by itself.
+fn one_by_one(w: &mut Watched, b: u64, taken: u64, tell: fn(&[u8])) with Alloc, Panic, Children {
+    let a = Ask { first: b, count: taken, single: true, past: None };
+    while a.count != 0 {
+        if heard(&mut *w, a, 1, tell) { return };
+        let Some(&n) = w.open.last() else { return };
+        w.halts.push(n);
+        a = Ask { first: n + 1, count: b + taken - n - 1, single: true, past: Some(n) }
+    }
+}

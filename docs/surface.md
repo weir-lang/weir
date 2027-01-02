@@ -69,10 +69,10 @@ bexpr    = bterm ( "+" bterm )* ;    (* `+` meets its terms *)
 bterm    = atom    (* a `limit` item *)
          | [ "names" ( "any" | ( "only" | "except" ) "{" atom,* "}" ) ] [ "ground" [ "except" ] "{" gatom,* "}" ] [ "edges" "{" ( "A" | "S" ),* "}" ] ;    (* at least one component, in this order; an omitted one is unconstrained; `names` lists effects *)
 gatom    = (* a ground atom: `heap`, `block`, `io`, `halt`, `thread`, `diverge` or `foreign` (S-Parse otherwise) *) ;
-struct   = "struct" Name tparams? [ ":" sattr+ ] [ invariant ]
+struct   = [ "export" "\"C\"" ] "struct" Name tparams? [ ":" sattr+ ] [ invariant ]
            "{" ( [ "pub" ] name ":" ty [ "=" expr ] ),* "}" [ "drop" [ "within" bexpr ] [ row ] block ] ;    (* `pub`: the field is visible outside the struct's module (§11); `= expr`: the field's default, a `const` (below) *)
-         | "struct" Name tparams? "(" ( [ "pub" ] ty ),+ ")" [ ":" sattr+ ] ( ";" | "drop" [ "within" bexpr ] [ row ] block ) ;    (* a tuple struct [from Rust]: fields `_0`, `_1`, … by position, each `pub` or not; no `invariant`, no default *)
-enum     = "enum" Name tparams? [ ":" eattr+ ] "{" ( [ "from" ] Name [ "(" ty,* ")" | vfields ] ),* "}" ;    (* `from`: a conversion variant, contextual (see below) *)
+         | [ "export" "\"C\"" ] "struct" Name tparams? "(" ( [ "pub" ] ty ),+ ")" [ ":" sattr+ ] ( ";" | "drop" [ "within" bexpr ] [ row ] block ) ;    (* a tuple struct [from Rust]: fields `_0`, `_1`, … by position, each `pub` or not; no `invariant`, no default *)
+enum     = [ "export" "\"C\"" ] "enum" Name tparams? [ ":" eattr+ ] "{" ( [ "from" ] Name [ "(" ty,* ")" | vfields ] ),* "}" ;    (* `from`: a conversion variant, contextual (see below) *)
 vfields  = "{" ( name ":" ty [ "=" expr ] ),+ "}" ;    (* a variant's named fields, a struct's without `pub`: they are as visible as the enum (S-Parse) *)
 attr     = "forget" | "destruct" | "linear" | "fix" | "affine" | "copy" ;
 eattr    = attr | "align" "(" int ")" ;    (* systems.md §19: the type's alignment is at least the literal, a power of two from 1 to 4096 (Core W W-Align); elaborated unchanged *)

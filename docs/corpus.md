@@ -17265,9 +17265,17 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 **R-export-form** ❌ W-Export, W-Link: an export is no `main`, test or generic function, and its symbol is a C identifier no other item defines and every extern of it types alike
 
+**A-export-handle** ✅ R-ExportHandle: a value of a type declared `export "C"` crosses an export as a handle, made by one export, read and changed by others and ended by the one that takes it by value; to Weir code each is a function of values and borrows
+
+**R-export-handle** ❌ R-ExportHandle: a type declared `export "C"` holds nothing that ends with a call, that one thread alone may use or that may not move, is not generic, and is ended by some export where one answers it
+
+**R-export-handle-not-portable** ❌ R-ExportHandle, R-Par: C may have two threads in exports that borrow one handle's value, so a value that is not portable is none C keeps
+
 **R-export-root** ❌ R-ExportRoot: the root supplies an export's capabilities, and only those no abort leaves by, that need no start, and that several of C's threads may use at once
 
-**R-export-types** ❌ R-ExportType: what crosses an export is what C holds: numbers, `Bool`, pointers to C storage and views of it; C promises no UTF-8, calls no closure, and lays out no struct of Weir's by value
+**A-export-text** ✅ R-ExportType clause 2: an export answers C a `Str`, a pointer to static bytes that end in a NUL, as C has its own literals
+
+**R-export-types** ❌ R-ExportType: what crosses an export is what C holds: numbers, `Bool`, pointers to C storage and views of it; C promises no UTF-8, calls no closure, and neither takes nor is given a struct of Weir's by value
 
 **R-link-c-unwind** ❌ W-Link: only `extern "C"` links a symbol: a `"C-unwind"` symbol's unwinding would need landing pads native code does not have
 
