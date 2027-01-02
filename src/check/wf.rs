@@ -529,7 +529,8 @@ impl<'p> Checker<'p> {
             Vec::new()
         };
         for (i, (tp, arg)) in non_reg().zip(&mut args).enumerate() {
-            if has_error(arg) {
+            // A parameter stands for a sized type: W-Type told of any other.
+            if has_error(arg) || !arg.is_sized() {
                 continue;
             }
             let at = targs.at(i, span);
@@ -559,10 +560,10 @@ impl<'p> Checker<'p> {
                     continue;
                 }
                 let (rule, msg, surface) = report(m);
-                let missing = self.missing_impl(m, at, served);
-                if let Some(i) = self.err_blamed(rule, at, msg, Vec::new(), Blame::new()) {
-                    self.diags[i].surface = surface;
-                    self.diags[i].missing_impl = missing;
+                if rule == Rule::Canon {
+                    self.err_lacking(at, msg, surface, m.root(), served);
+                } else {
+                    self.err_surface(rule, at, msg, surface);
                 }
             }
             // A function installing `canon E<T>` at its bounded `T` reaches the handler serving

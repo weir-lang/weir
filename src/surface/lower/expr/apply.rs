@@ -1183,9 +1183,14 @@ impl BodyLowerer<'_> {
 
     /// The canonical impls of trait `tr` whose target may be `self_ty` by its head.
     fn impl_candidates(&self, tr: &str, self_ty: &ITy) -> Vec<&TraitImplInfo> {
-        let head = Head::of(self.infer.shallow_resolve(self_ty));
+        let of = self.infer.shallow_resolve(self_ty);
+        let view = |t: &ITy| !self.infer.shallow_resolve(t).is_sized();
+        let view = matches!(of, ITy::Borrow(_, t, _) if view(t));
+        let any = |t: &Ty| matches!(t, Ty::Borrow(_, t, _) if matches!(**t, Ty::Param(_)));
+        // An `impl for &T` is of no view.
         (self.env.decls.impls_of(tr).into_iter())
-            .flat_map(|i| i.candidates(head.as_ref()))
+            .flat_map(|i| i.candidates(Head::of(of).as_ref()))
+            .filter(|i| !(view && any(&i.target_ty)))
             .collect()
     }
 

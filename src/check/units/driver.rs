@@ -488,6 +488,7 @@ impl<'p> Driver<'p> {
         }
         let mut seen = FxSet::default();
         out.retain(|d| seen.insert((d.rule, d.span, d.msg.clone())));
+        drop_repeated_wants(&mut out);
         // A program redeclaring a prelude name makes the prelude's own uses of it ambiguous
         // (`FixedBuffer`'s clauses of a user `Alloc`): only the redeclaration is reported.
         if !twice.is_empty() {
@@ -1208,6 +1209,41 @@ impl<'p> Driver<'p> {
 impl Ctx {}
 
 impl Ctx {}
+
+/// Leaves of the diagnostics that one expression lacks an impl (`Diag::lacks`) the nearest to it:
+/// of `println(f"{x:?}")`'s, whose every call lacks `x`'s `Debug`, the hole's.
+fn drop_repeated_wants(out: &mut Vec<Diag>) {
+    let mut order: Vec<usize> = (0..out.len()).filter(|&i| out[i].lacks.is_some()).collect();
+    order.sort_by_key(|&i| {
+        let (d, n) = (&out[i], out[i].lacks.as_ref().map(|l| l.2));
+        (n, d.span.hi - d.span.lo, i)
+    });
+    let mut told: Vec<usize> = Vec::new();
+    let mut again = FxSet::default();
+    for i in order {
+        let nested =
+            |a: Span, b: Span| (a.file, a.item) == (b.file, b.item) && a.lo <= b.lo && b.hi <= a.hi;
+        let same = |&j: &usize| {
+            let (a, b) = (&out[i], &out[j]);
+            let (Some(x), Some(y)) = (&a.lacks, &b.lacks) else {
+                return false;
+            };
+            (nested(a.span, b.span) || nested(b.span, a.span))
+                && x.0 == y.0
+                && Ty::same_up_to_regions(&x.1, &y.1)
+        };
+        if told.iter().any(same) {
+            again.insert(i);
+        } else {
+            told.push(i);
+        }
+    }
+    let mut i = 0;
+    out.retain(|_| {
+        i += 1;
+        !again.contains(&(i - 1))
+    });
+}
 
 #[cfg(test)]
 mod tests {

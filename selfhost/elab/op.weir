@@ -21,7 +21,7 @@ use elab::name::{BITS, CMP, CMP_SLICE, EQ, EQ_OP, EQ_SLICE, INT as INT_NAME, MAX
 use elab::name::{ORDER, PANIC};
 use elab::name::{SIMD};
 use elab::place::{one_borrow, one_deref};
-use elab::prog::{Item};
+use elab::prog::{Item, PRELUDE};
 use elab::show;
 use elab::show::{shown};
 use elab::trait_call;
@@ -842,7 +842,7 @@ fn through_std(cx: &mut Cx, o: BinOp, l: NodeId, r: NodeId, t: TyId, depth: usiz
     let equal = o == BinOp::Eq || o == BinOp::Ne;
     let by = std_trait(cx, if equal { EQ } else { ORD });
     let of = element(cx, t);
-    if !trait_call::implements(cx, by, of ?? t) { return no_impl(cx, o, t) };
+    if !trait_call::implements(cx, by, of ?? t) { return no_impl(cx, o, by, t) };
     if let Some(u) = of {
         let fixed = cx.infer.fixed(&mut cx.types, u);
         if !cx.types.has(fixed, PARAMS) && !in_scope(cx, by, u) { of = None }
@@ -867,8 +867,9 @@ fn through_std(cx: &mut Cx, o: BinOp, l: NodeId, r: NodeId, t: TyId, depth: usiz
     cx.mk(Node::Match(MatchMode::Value, call, arms), BOOL)
 }
 
-// Tells that `t` has no impl for `o` to compare by, and what to write.
-fn no_impl(cx: &mut Cx, o: BinOp, t: TyId) -> NodeId with Alloc, Panic {
+// Tells that `t` has no impl of `e` for `o` to compare by, and what to write, for the type of the
+// program's own that it holds and that has none where there is one.
+fn no_impl(cx: &mut Cx, o: BinOp, e: EffectId, t: TyId) -> NodeId with Alloc, Panic {
     let (text, _) = written_as(o);
     let (by, derive) = if o == BinOp::Eq || o == BinOp::Ne {
         ("Eq", "DeriveEq")
@@ -885,6 +886,18 @@ fn no_impl(cx: &mut Cx, o: BinOp, t: TyId) -> NodeId with Alloc, Panic {
         }
     };
     let ty = shown(cx, of);
+    if let Some(d) = part_without(cx, e, of) {
+        let name = show::name(cx, cx.prog.data(d).name);
+        let whose = if let Ty::Named(w, _, _) = cx.form_of(of) && w == d {
+            String::new()
+        } else {
+            String::from_fmt(f" of `{name}`")
+        };
+        return cx.wrong(
+            Rule::Type,
+            f"`{text}` on `{ty}` needs an `{by}` impl{whose}: `impl {by} for {name} = {derive};` in its module, with `use std::cmp::{{{by}, {derive}}};`, or an impl of its own",
+        )
+    };
     match cx.form_of(of) {
         Ty::Param(p) => {
             let p = show::name(cx, p);
@@ -893,17 +906,28 @@ fn no_impl(cx: &mut Cx, o: BinOp, t: TyId) -> NodeId with Alloc, Panic {
         Ty::Array(_, _) => {
             cx.wrong(Rule::Type, f"`{text}` on `{ty}` compares views: write `&a[..] {text} &b[..]`")
         },
-        Ty::Named(d, _, _) if !cx.scopes.module(cx.prog.data(d).file).std => {
-            let name = show::name(cx, cx.prog.data(d).name);
-            cx.wrong(
-                Rule::Type,
-                f"`{text}` on `{ty}` needs an `{by}` impl: `impl {by} for {name} = {derive};` in its module, with `use std::cmp::{{{by}, {derive}}};`, or an impl of its own",
-            )
-        },
         _ => cx.wrong(
             Rule::Type,
             f"`{text}` on `{ty}` needs an `{by}` impl, and `std::cmp` has none for it",
         ),
+    }
+}
+
+// The innermost struct or enum of the program's own that `t` is or holds, as a type argument or
+// behind a borrow or a box, and that trait `e` does not serve.
+fn part_without(cx: &mut Cx, e: EffectId, t: TyId) -> Option<DataId> with Alloc, Panic {
+    match cx.form_of(t) {
+        Ty::Borrow(_, x, _) | Ty::Boxed(_, x) | Ty::Slice(x) => part_without(cx, e, x),
+        Ty::Named(d, _, args) => {
+            for i in 0..cx.types.tys(args).len() {
+                let found = part_without(cx, e, cx.types.tys(args)[i]);
+                if found.is_some() { return found }
+            };
+            let row = cx.prog.data(d);
+            let own = row.order.file != PRELUDE.file && !cx.scopes.module(row.file).std;
+            if own && !trait_call::implements(cx, e, t) { Some(d) } else { None }
+        },
+        _ => None,
     }
 }
 
