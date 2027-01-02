@@ -1759,7 +1759,7 @@ impl<'p> Checker<'p> {
                 (me.destroy_here(ctx, flow, None, (&ty, origins), (&var, &how), span)).eff
             });
             ctx.release(flow, mark);
-            self.carried_unknown(ctx, &carried, &destroy, (&how, span), span);
+            self.carried_unknown(ctx, &carried, || destroy.strict_why(), (&how, span), span);
         }
         (ctx.pending.len(), destroy)
     }
