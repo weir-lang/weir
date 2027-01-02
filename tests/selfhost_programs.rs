@@ -9,7 +9,7 @@ mod common;
 #[path = "common/selfhost.rs"]
 mod selfhost;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -72,6 +72,113 @@ fn no_faults(what: &str, bad: Vec<String>) {
     assert!(bad.is_empty(), "{} {what}", bad.len());
 }
 
+/// The commit a landing lands on, where this is one (`selfhost::sample`).
+fn landing() -> Option<String> {
+    let since = std::env::var("WEIR_NATIVE_SINCE").ok();
+    since.filter(|_| selfhost::sample().1 != 1)
+}
+
+/// Of `loads`, those a landing checks: a load is five minutes of a cpu, and nearly all of it is the
+/// checker's modules, which a dozen programs share. What may fail by the merge is a module it
+/// changes, or whose `.iface` it does, and one that names such a module; where it changes the Rust
+/// `weir` or std, every module, each program's own file in its turn (`selfhost::sample`). Each of
+/// those is in a load that is kept. All of them where no landing says what it changes, as on GitHub
+/// and in `just background`.
+fn owed<'a>(loads: &[&'a str], all: &[(String, String)]) -> Vec<&'a str> {
+    let Some(since) = landing() else {
+        return loads.to_vec();
+    };
+    let out = Command::new("git")
+        .current_dir(root())
+        .args(["diff", "--name-only", &since])
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "{out:?}");
+    let changed = String::from_utf8_lossy(&out.stdout);
+    picked(loads, all, &changed, selfhost::sample())
+}
+
+fn picked<'a>(
+    loads: &[&'a str],
+    all: &[(String, String)],
+    changed: &str,
+    (first, step): (usize, usize),
+) -> Vec<&'a str> {
+    let uses: BTreeMap<String, BTreeSet<&str>> = (all.iter())
+        .map(|(f, src)| (module(f), used(src).collect()))
+        .collect();
+    let moved: BTreeSet<String> = (changed.lines())
+        .filter(|f| f.starts_with("selfhost/"))
+        .filter_map(|f| f.strip_suffix(".weir").or(f.strip_suffix(".iface")))
+        .map(module)
+        .collect();
+    let every = (changed.lines()).any(|f| f.starts_with("src/") || f.starts_with("std/"));
+    let turn: BTreeSet<String> = (loads.iter().enumerate())
+        .filter(|(i, _)| i % step == first)
+        .map(|(_, f)| module(f))
+        .collect();
+    let programs: BTreeSet<String> = loads.iter().map(|f| module(f)).collect();
+    let mut owed: BTreeSet<&str> = (uses.iter())
+        .filter(|(m, names)| {
+            moved.contains(*m)
+                || names.iter().any(|n| moved.contains(*n))
+                || every && (turn.contains(*m) || !programs.contains(*m))
+        })
+        .map(|(m, _)| m.as_str())
+        .collect();
+    // What each load reads, itself first.
+    let mut held: Vec<(&'a str, BTreeSet<&str>)> = (loads.iter())
+        .map(|&f| {
+            let (mut seen, mut todo) = (BTreeSet::new(), vec![module(f)]);
+            while let Some(m) = todo.pop() {
+                let Some((m, names)) = uses.get_key_value(&m) else {
+                    continue;
+                };
+                if seen.insert(m.as_str()) {
+                    todo.extend(names.iter().map(|n| n.to_string()));
+                }
+            }
+            (f, seen)
+        })
+        .collect();
+    let mut kept = Vec::new();
+    while !owed.is_empty() {
+        let most = held.iter().map(|(_, h)| h.intersection(&owed).count());
+        let (at, n) = (most.enumerate().max_by_key(|&(_, n)| n)).expect("a program");
+        assert!(n > 0, "no program reads {owed:?}");
+        let (f, read) = held.swap_remove(at);
+        owed.retain(|m| !read.contains(m));
+        kept.push(f);
+    }
+    kept
+}
+
+/// A landing that changes a module checks a program that reads it and each file that names it; one
+/// that changes the Rust `weir` every module; one that changes neither, nothing.
+#[test]
+fn a_landing_checks_what_it_may_break() {
+    let all = [
+        ("a", "use m::{x};\nfn main() {}"),
+        ("b", "use m::{x};\nuse n::{y};\nfn main() {}"),
+        ("c", "use n::{y};\nfn main() {}"),
+        ("m", "use deep::{z};"),
+        ("n", ""),
+        ("deep", ""),
+    ]
+    .map(|(m, src)| (format!("selfhost/{m}.weir"), src.to_string()));
+    let loads = ["selfhost/a.weir", "selfhost/b.weir", "selfhost/c.weir"];
+    let kept = |changed: &str| {
+        let mut kept = picked(&loads, &all, changed, (2, 20));
+        kept.sort_unstable();
+        kept.concat().replace("selfhost/", "").replace(".weir", "")
+    };
+    assert_eq!(kept("selfhost/deep.weir\ndocs/x.md"), "b");
+    assert_eq!(kept("selfhost/m.iface"), "ab");
+    assert_eq!(kept("selfhost/c.weir"), "c");
+    assert_eq!(kept("src/lib.rs"), "bc");
+    assert_eq!(kept("docs/x.md"), "");
+}
+
 #[test]
 fn every_program_checks_clean() {
     let all = modules();
@@ -85,6 +192,7 @@ fn every_program_checks_clean() {
         })
         .collect();
     assert!(10 < loads.len(), "{loads:?}");
+    let loads = owed(&loads, &all);
     let bad = par_map(&loads, |&file| {
         let mut out = weir(&["check", "--format", "short", file]);
         if String::from_utf8_lossy(&out.stderr).contains(": no `main` function") {
@@ -142,6 +250,10 @@ fn samples(all: &[(String, String)], named: &BTreeSet<&str>) -> Vec<(bool, Vec<S
         .collect()
 }
 
+/// A landing's are built by the self-hosted `weir` alone: the Rust one takes seventeen minutes of a
+/// cpu over three tests, most of it to check and lower the whole program once more for each run,
+/// and the other two minutes and a half, then twenty seconds for each that finds the first one's
+/// check kept. GitHub's gate and `just background` build them by the Rust one.
 #[test]
 fn every_test_passes() {
     let all = modules();
@@ -150,7 +262,14 @@ fn every_test_passes() {
     let ours = selfhost::ASM.program("weir");
     let rust = Path::new(env!("CARGO_BIN_EXE_weir"));
     let mut runs: Vec<(&str, &Path, Vec<String>)> = (samples(&all, &named).into_iter())
-        .map(|(wide, filters)| (TESTS, if wide { &*ours } else { rust }, filters))
+        .map(|(wide, filters)| {
+            let weir = if wide || landing().is_some() {
+                &*ours
+            } else {
+                rust
+            };
+            (TESTS, weir, filters)
+        })
         .collect();
     for (file, src) in &all {
         let path = module(file);
@@ -159,7 +278,7 @@ fn every_test_passes() {
             runs.push((file, &ours, Vec::new()));
         }
     }
-    let bad = par_map(&runs, |(file, weir, filters)| {
+    let run = |(file, weir, filters): &(&str, &Path, Vec<String>)| {
         let out = Command::new(weir)
             .current_dir(root())
             .args(["test", "--native", file])
@@ -173,7 +292,10 @@ fn every_test_passes() {
         let said = said.concat();
         let first = (said.lines()).find(|l| !l.is_empty() && !l.ends_with(": ok"));
         Some(format!("{file}: {}", first.unwrap_or("no word")))
-    });
+    };
+    // The first by itself: the others find its check kept.
+    let (alone, rest) = runs.split_at(usize::from(landing().is_some()));
+    let bad = [par_map(alone, run), par_map(rest, run)].concat();
     no_faults(
         "programs have a test that fails",
         bad.into_iter().flatten().collect(),

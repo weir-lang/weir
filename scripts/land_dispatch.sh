@@ -45,7 +45,7 @@ widening() { echo "WEIR_TEST_WIDEST=$widest WEIR_TEST_LONGEST=$logs/cpu/$1.longe
 # `launch <id> <cpus> <dir> <log> <command…>`: the job in <dir> on those cpus, in its own process
 # group (each job is one, so a signal reaches all of it), its output in <log>; a job holding cpus
 # leaves what its process tree spent, its children's line of `times`.
-declare -A running=() pid_of=() id_of=() held=() rc=() began=() spent=() workers=() used=() since=() capdir=() planned=()
+declare -A running=() pid_of=() id_of=() held=() rc=() began=() spent=() workers=() ran=() uses=() capdir=() planned=()
 launch() {
     local id=$1 cpus=$2 dir=$3 log=$4
     shift 4
@@ -139,11 +139,14 @@ stop_at_failure() {
 }
 
 # `reap`: waits for a job to end; `ended` names it, `rc[<id>]` is its status, its cpus are free.
+# Meanwhile what the jobs use is looked at, and cpus that one leaves idle go to the others.
 reap() {
     local p c u s
     ended=""
     until [ -n "$ended" ]; do
         p=""
+        [ -z "$watcher" ] || kill -0 "$watcher" 2>/dev/null || looked
+        [ -n "$watcher" ] || [ ${#planned[@]} = 0 ] || look
         # The `wait -n` of bash 5.2 never names a job that ended while the shell did something else,
         # which keeps its status: a landing there waited for one for ever.
         for u in "${!running[@]}"; do kill -0 "$u" 2>/dev/null || { p=$u; break; }; done
@@ -157,6 +160,7 @@ reap() {
         [ -z "${running[$p]:-}" ] || ended=${id_of[$p]}
     done
     rc[$ended]=$c; unset "running[$p]" "planned[$ended]"
+    [ ${#planned[@]} != 0 ] || [ -z "$watcher" ] || { kill "$watcher" 2>/dev/null; watcher=""; }
     [ -n "${held[$ended]:-}" ] || return 0
     give "${held[$ended]}"
     # One stopped in the middle says nothing of what it costs.
@@ -166,35 +170,58 @@ reap() {
     { read -r _; read -r u s; } 2>/dev/null <"$logs/cpu/$ended" &&
         spent[$ended]=$(awk -v u="$u" -v s="$s" 'function t(x) { split(x, a, "m"); return a[1] * 60 + a[2] } BEGIN { printf "%d", t(u) + t(s) + 1 }')
 }
+# `look`: starts half a minute's look at the jobs that hold cpus; `looked` reads what it saw, what
+# each spent (`ran`) and the cpus' worth it used (`uses`), and hands out by it.
+watcher=""
+look() {
+    local id of=()
+    for id in "${!planned[@]}"; do of+=("$id=${pid_of[$id]}"); done
+    (exec 9>&-; exec python3 "$sched" watch "${WEIR_LAND_LOOK:-30}" "${of[@]}") >"$logs/cpu/looks" 2>/dev/null &
+    watcher=$!
+}
+looked() {
+    local id s u
+    wait "$watcher" 2>/dev/null
+    watcher=""
+    while read -r id s u; do [ -z "${planned[$id]:-}" ] || { ran[$id]=$s uses[$id]=$u; }; done <"$logs/cpu/looks"
+    hand_out
+}
+# `cored <list>`: those cpus, a core's joined by `,` and the cores by `/`.
+cored() { local c k=""; for c in ${1//,/ }; do [ "${core[$c]}" = "$k" ] && printf ',%s' "$c" || printf '%s%s' "${k:+/}" "$c"; k=${core[$c]}; done; }
+# `pin <id>`: the job's processes on the cpus it holds now. What a case runs in a group of its own
+# ends where it began: it may have asked how many cpus there are.
+pin() { local p; for p in $(pgrep -g "${pid_of[$1]}"); do taskset -apc "${held[$1]}" "$p" >/dev/null 2>&1; done; }
 # `facts <id>`: a job's CPU-seconds and its longest case.
 facts() { echo "${cost[$1]:--} ${long[$1]:--}"; }
 # `hand_out`: what `plan` decides for the queued jobs and the running ones it started, `pending`
-# CPU-seconds still to be queued; a job takes freed cpus, its processes re-pinned. A job starts through the caller's `start <id> <cpus>`. A plan that fails stops this
-# shell with SIGTERM (the landing's interruption), not a landing waiting on nothing.
+# CPU-seconds still to be queued; a job takes freed cpus or leaves some, its processes re-pinned. A
+# job starts through the caller's `start <id> <cpus>`. A plan that fails stops this shell with
+# SIGTERM (the landing's interruption), not a landing waiting on nothing.
 hand_out() {
-    local id k c w p n out
+    local id k c w p out
     [ ${#queue[@]} -gt 0 ] || [ ${#planned[@]} -gt 0 ] || return 0
     out=$({
         echo "mask ${#cpus[@]} $percore"
         printf 'free'; for c in "${free[@]}"; do [ "${core[$c]}" = "${k:-}" ] && printf ',%s' "$c" || printf ' %s' "$c"; k=${core[$c]}; done; echo
         echo "pending ${pending:-0}"
         for id in "${queue[@]}"; do echo "queue $id $(facts "$id")"; done
-        for id in "${!planned[@]}"; do
-            n=$(( $(tr -cd , <<<"${held[$id]}" | wc -c) + 1 ))
-            echo "run $id $(facts "$id") $n ${workers[$id]} $(( used[$id] + (SECONDS - since[$id]) * n ))"
-        done
+        for id in "${!planned[@]}"; do echo "run $id $(facts "$id") $(cored "${held[$id]}") ${workers[$id]} ${ran[$id]:-0} ${uses[$id]:--}"; done
     } | python3 "$sched" plan) || { echo "land: $sched plan failed" >&2; kill -TERM $$; return 1; }
     [ -n "$out" ] || return 0
     while read -r k id c w; do
+        if [ "$k" = take ]; then
+            held[$id]=$(for p in ${held[$id]//,/ }; do case ,$c, in *",$p,"*) ;; *) echo "$p" ;; esac; done | paste -sd,)
+            give "$c"; pin "$id"
+            continue
+        fi
         claim "$c"
         if [ "$k" = start ]; then
             queue=($(for p in "${queue[@]}"; do [ "$p" = "$id" ] || echo "$p"; done))
-            held[$id]=$c workers[$id]=$w used[$id]=0 since[$id]=$SECONDS planned[$id]=1
+            held[$id]=$c workers[$id]=$w planned[$id]=1
             start "$id" "$c"
         else
-            used[$id]=$(( used[$id] + (SECONDS - since[$id]) * ($(tr -cd , <<<"${held[$id]}" | wc -c) + 1) )) since[$id]=$SECONDS
             held[$id]+=",$c"
-            for p in $(pgrep -g "${pid_of[$id]}"); do taskset -apc "${held[$id]}" "$p" >/dev/null 2>&1; done
+            pin "$id"
         fi
     done <<<"$out"
 }

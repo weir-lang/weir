@@ -387,7 +387,7 @@ land branch: _host-room
     costs=$common/weir-land-costs
     costs_read "$costs"
     # What tests/native.rs runs whole for (`RUNS_ON`).
-    ! changed src/native src/layout.rs 'src/interp*' 'src/prelude*' std || whole t:native
+    ! changed src/native src/layout.rs 'src/interp*' 'src/prelude*' || whole t:native
     suites_cost() {
         local k; tcost=0
         for k in "${!cost[@]}"; do
