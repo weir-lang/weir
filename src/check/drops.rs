@@ -104,6 +104,14 @@ impl<'p> Checker<'p> {
         reach
     }
 
+    /// The type parameters whose values destroying one of type `t` destroys, as
+    /// `destroyed_instances` reads them.
+    pub(super) fn destroyed_within(&mut self, t: &Ty) -> BTreeSet<String> {
+        let dr = self.drop_row(t);
+        let glued = self.idx.glue_of(&self.reflect.owners(t));
+        dr.params.iter().chain(&glued.1).cloned().collect()
+    }
+
     fn drop_row_in(&mut self, ty: &Ty, seen: Seen<'_>) -> DropRow<'p> {
         let mut out = DropRow::default();
         match ty {

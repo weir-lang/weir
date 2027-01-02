@@ -209,8 +209,12 @@ fn left_open(d: Depth) {
 }
 
 // How deep a body may nest: the levels the parser lets a program write, and those that the tests of
-// its `match`es add, each counted once for about every 4 KiB of an 8 MiB stack that it takes.
-const LEVELS: usize = 2200;
+// its `match`es add, each counted once for about every 4 KiB of the stack that it takes (`many::STACK`).
+const LEVELS: usize = 15_000;
+
+// How deep the expressions read may nest, those that a form is made of among them: what the parser
+// lets a program write, where a chain of calls is a level a call only here.
+const EXPRS: usize = 1000;
 
 pub struct Here {
     // The item, for a refusal.
@@ -222,6 +226,8 @@ pub struct Here {
     pub below: usize,
     // How many levels of its body are being lowered, by `Cx::deeper`.
     nested: usize,
+    // How many of them are expressions.
+    exprs: usize,
     // Where it is printed, and the closures it holds after it.
     pub order: Order,
     pub self_ty: Option<TyId>,
@@ -296,6 +302,7 @@ impl Here {
             told: 0,
             below: 0,
             nested: 0,
+            exprs: 0,
             order: PRELUDE,
             self_ty: None,
             method: false,
@@ -637,6 +644,23 @@ impl Cx {
 
     pub fn shallower(&mut self, by: usize) with Panic {
         self.here.nested -= by
+    }
+
+    // Starts an expression in the one being lowered, which `end_expr` ends; not one too deep, which is
+    // a fault.
+    pub fn start_expr(&mut self, e: ExprId) -> Bool with Refusing {
+        if self.here.exprs == EXPRS {
+            self.fault(Rule::Parse, self.hir.place(e), "nesting too deep: more than 1000 levels");
+            return false
+        };
+        self.here.exprs += 1;
+        self.deeper(1);
+        true
+    }
+
+    pub fn end_expr(&mut self) with Panic {
+        self.shallower(1);
+        self.here.exprs -= 1
     }
 
     // Records a fault: of the item being read, also where another's reading met it (`once`).

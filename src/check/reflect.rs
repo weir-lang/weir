@@ -1026,6 +1026,7 @@ impl<'p> Checker<'p> {
             }
             self.check_canon_determined(c);
             self.check_canon_decl(c);
+            self.check_overrides(c);
         }
         self.scope = UnitScope::default();
     }

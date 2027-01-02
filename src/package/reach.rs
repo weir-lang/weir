@@ -258,6 +258,8 @@ fn says<'a>(i: ItemRef<'a>, mark: Mark, hidden: &[String], to: &mut dyn FnMut(Sa
             handler: _,
             handler_span: _,
             targs,
+            // Held to the interface of what it runs for (R-Override).
+            overrides: _,
             span: _,
         }) => {
             to(Says::Effect(effect));

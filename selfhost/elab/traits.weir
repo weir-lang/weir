@@ -505,8 +505,9 @@ fn provided(cx: &mut Cx, e: EffectId, i: u32, t: hir::Trait, fns: &mut Buf<Signe
         let row = cx.prog.fns.at_mut(id);
         row.public = t.public;
         row.outer = outer;
+        row.provides = Some(e);
         cx.prog.declare_method(m.name, e);
-        fns.push(Signed { id, provides: Some(e) });
+        fns.push(Signed { id, provides: Some(e), serves: None });
         out.push(id)
     };
     let provided = put(&mut cx.prog.provided, &out);
@@ -798,7 +799,7 @@ pub fn implement(
         to.outer = h.tparams;
         to.types = h.types;
         cx.prog.loose_fns.push((id, e, g.name));
-        fns.push(Signed { id, provides: None })
+        fns.push(Signed { id, provides: None, serves: None })
     };
     let id = blank_handler(cx, core, f, i, HandlerText::Impl(text));
     cx.prog.handlers.at_mut(id).effect = e;
@@ -834,6 +835,27 @@ pub fn implement(
         if let Sort::Type = p.sort { targs.push(cx.types.of(Ty::Param(p.name))) }
     };
     let (args, targs) = (cx.types.list(&of), cx.types.list(&targs));
+    let mine: Buf<FnId> = Buf::new();
+    for k in 0..h.methods.len {
+        let g = cx.hir.fn_row(FnRow(h.methods.at + k));
+        let Some(of) = provider(cx, tr, g.name) else { continue };
+        if tr.row.is_some() { continue };
+        let row = named_alike(cx, p, g, of);
+        let name = cx.names.joined(core, g.name);
+        let id = add_method(cx, f, order(f, i, part), name, row, target);
+        part += 1;
+        let public = cx.prog.fn_of(of).public;
+        let outer = unbounded(cx, h.tparams);
+        let to = cx.prog.fns.at_mut(id);
+        to.public = public;
+        to.outer = outer;
+        to.types = h.types;
+        to.runs_for = Some(of);
+        fns.push(Signed { id, provides: None, serves: Some(cx.prog.canons.next_id()) });
+        mine.push(id)
+    };
+    let overrides = put(&mut cx.prog.provided, &mine);
+    cx.hir.impls[m].own = overrides.len;
     let canon = cx.add_canon(Canon {
         order: order(f, i, part),
         tparams: bounded,
@@ -841,6 +863,7 @@ pub fn implement(
         args,
         handler: id,
         targs,
+        overrides,
         next: None,
         kin: None,
     });
@@ -1009,6 +1032,139 @@ pub fn binders(cx: &Cx, h: hir::Impl) -> Buf<Name> with Alloc, Panic {
     out
 }
 
+// The method `n` that trait `tr` provides.
+fn provider(cx: &Cx, tr: Trait, n: Name) -> Option<FnId> with Panic {
+    for &f in rows(&cx.prog.provided, tr.provided) {
+        let from = cx.prog.fn_of(f).from ?? continue;
+        if cx.hir.fn_row(from).name == n { return Some(f) }
+    };
+    None
+}
+
+// The text of `g`, a method of an `impl` of `p` that runs for `f`, its parameters named as `f`'s are:
+// one written `_` or `_x` for `x` is, and any other is told.
+fn named_alike(cx: &mut Cx, p: Path, g: hir::Fn, f: FnId) -> FnRow with Alloc, Panic {
+    let of = cx.hir.fn_row(cx.prog.fn_of(f).from.expect("a provided method has its text"));
+    let out: Buf<hir::Param> = Buf::new();
+    for k in 0..g.params.count() {
+        let q = rows(&cx.hir.params, g.params)[k];
+        if let Some(&want) = rows(&cx.hir.params, of.params).get(k) && want.name != q.name {
+            let written = cx.names.text(q.name);
+            let bare = written.strip_prefix(b"_") ?? b"?";
+            if bare.is_empty() || bare == cx.names.text(want.name) {
+                q.name = want.name;
+                q.unread = true
+            } else {
+                let (n, shown) = (show::name(cx, want.name), show::name(cx, g.name));
+                let text = f"`{naming::written(cx, p)}` calls this parameter of `{shown}` `{n}`: its `requires`, its `ensures` and its interface speak of it by that name, and hold of this body";
+                cx.fault(Rule::Name, cx.named_at(q.name, q.at), text)
+            }
+        };
+        out.push(q)
+    };
+    g.params = put(&mut cx.hir.params, &out);
+    let at = put(&mut cx.hir.fns, &Buf::from_slice(&[g]));
+    FnRow(at.at)
+}
+
+// What one of an `impl`'s own provided methods is declared with.
+pub struct Served {
+    pub tparams: Span<TParam>,
+    pub caps: List<CapParam>,
+    pub params: Span<Param>,
+    pub ret: TyId,
+}
+
+// `t` with each `_` it names a region parameter of its own, `__s0`, `__s1`, …, and those.
+pub fn own_regions(cx: &mut Cx, t: TyId) -> (TyId, Buf<TParam>) with Alloc, Panic {
+    let (n, params): (usize, Buf<TParam>) = (0, Buf::new());
+    {
+        with Counted(&mut n);
+        cx.types.rebuild(t, REGIONS)
+    };
+    let rs: Buf<Region> = Buf::new();
+    rs.resize(n, Region::Ambient);
+    {
+        with Swap(&mut rs, 0);
+        cx.types.rebuild(t, REGIONS)
+    };
+    for r in &mut rs {
+        if *r != Region::Ambient { continue };
+        let name = String::from_fmt(f"__s{params.len()}");
+        let name = cx.names.of(name.as_bytes());
+        params.push(open(name, Sort::Region));
+        *r = Region::Named(name)
+    };
+    let this = with Swap(&mut rs, 0) { cx.types.rebuild(t, REGIONS) };
+    (this, params)
+}
+
+handler Flat for Leaves {
+    fn var(_v) {
+        None
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(_r) {
+        Region::Ambient
+    }
+}
+
+// Whether `a` and `b` are one type but for their regions.
+fn is_alike(cx: &mut Cx, a: TyId, b: TyId) -> Bool with Alloc, Panic {
+    with Flat;
+    cx.types.rebuild(a, REGIONS) == cx.types.rebuild(b, REGIONS)
+}
+
+// How a method that runs for `f` where `c` serves its trait's arguments is declared, `Self` being
+// `this` in it: with `regions`, the parameters of `c`, then those of `tps` past the first `outer`, its
+// own. Its capabilities are `f`'s and those of `caps` that `f` has not, which R-Override tells of; a
+// type that differs from `f`'s in regions alone is `f`'s.
+pub fn served(
+    cx: &mut Cx,
+    f: FnId,
+    c: CanonId,
+    (this, regions): (TyId, &Buf<TParam>),
+    (tps, outer): (Span<TParam>, usize),
+    caps: &Buf<CapParam>,
+    (params, ret): (Span<Param>, TyId),
+) -> Served with Alloc, Panic {
+    let (of, c) = (cx.prog.fn_of(f), cx.prog.canon(c));
+    let rest: Buf<TParam> = Buf::new();
+    for &p in rows(&cx.prog.tparams, tps), i in 0.. { if i >= outer { rest.push(p) } };
+    let at: Buf<TyId> = Buf::from_slice(cx.types.tys(c.args));
+    at[0] = this;
+    for p in &rest { if let Sort::Type = p.sort { at.push(cx.types.of(Ty::Param(p.name))) } };
+    let b = Binds::new();
+    let k = 0usize;
+    for p in rows(&cx.prog.tparams, of.tparams) {
+        if !(p.sort is Sort::Type) { continue };
+        if k < at.len() { b.types.push((p.name, at[k])) };
+        k += 1
+    };
+    let theirs = cx.types.subst_caps(of.caps, &b);
+    let taken: Buf<CapParam> = Buf::from_slice(cx.types.caps.at(theirs));
+    for &x in caps { if !taken.iter().any(|t| t.effect == x.effect) { taken.push(x) } };
+    let out: Buf<Param> = Buf::from_slice(rows(&cx.prog.params, params));
+    for i in 0..out.len() {
+        let Some(&p) = rows(&cx.prog.params, of.params).get(i) else { break };
+        let want = cx.types.subst(p.ty, &b);
+        if is_alike(cx, want, out[i].ty) { out[i].ty = want }
+    };
+    let want = cx.types.subst(of.ret, &b);
+    let ret = if is_alike(cx, want, ret) { want } else { ret };
+    let all: Buf<TParam> = Buf::from_slice(regions);
+    all.extend_from_slice(rows(&cx.prog.tparams, c.tparams));
+    all.extend_from_slice(&rest);
+    Served {
+        tparams: put(&mut cx.prog.tparams, &all),
+        caps: cx.types.caps.id(&taken),
+        params: put(&mut cx.prog.params, &out),
+        ret,
+    }
+}
+
 // Whether `h`, an `impl` of trait `e`, gives what the trait asks an `impl` for and nothing it
 // provides itself: each departure is told.
 fn fits(cx: &mut Cx, h: hir::Impl, tr: Trait) -> Bool with Alloc, Panic {
@@ -1046,11 +1202,19 @@ fn fits(cx: &mut Cx, h: hir::Impl, tr: Trait) -> Bool with Alloc, Panic {
         let of = asked.iter().find(|o| o.name == m.name);
         let provided = if let Some(o) = of { o.body.is_some() } else { false };
         if provided {
-            cx.fault(
-                Rule::Name,
-                at,
-                f"`{shown}` is a provided method of `{name}`, which no impl overrides",
-            )
+            if h.name.is_some() {
+                cx.fault(
+                    Rule::Name,
+                    at,
+                    f"`{shown}` is a provided method of `{name}`, and a named impl writes none: it serves many types, so write the method in an `impl {name} for T` of the type",
+                )
+            } else if tr.row.is_some() {
+                cx.fault(
+                    Rule::Name,
+                    at,
+                    f"`{shown}` is a provided method of `{name}`, a trait with an associated row, whose provided methods no impl writes",
+                )
+            }
         } else if m.tparams.len != 0 {
             if let Some(o) = of && o.tparams.len != 0 {
                 if !same_shape(*o, *m) {
@@ -1170,7 +1334,7 @@ fn clause_text(cx: &mut Cx, f: FileId, e: EffectId, h: hir::Impl) -> hir::Impl w
     let of = cx.prog.effect(e);
     let tr = of.of_trait.expect("a trait");
     let t = cx.hir.traits[tr.text];
-    // One the trait provides, and a `const` it has not, are told (`fits`).
+    // One the trait provides is a function, and a `const` it has not is told (`fits`).
     for &m in rows(&cx.hir.fns, h.methods) {
         let provided = asked(cx, tr, m.name).map(|o| o.body.is_some()) ?? false;
         if m.tparams.len == 0 && !provided { out.push(m) }

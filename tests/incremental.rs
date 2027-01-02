@@ -340,6 +340,40 @@ fn a_canon_edit_reevaluates_the_consts_reaching_it() {
     assert_eq!(evals(&warm), cold);
 }
 
+/// What a `canon` declaration's braces name runs wherever a generic caller calls what it runs for
+/// (R-Override), which no check of the caller reads: a `const` through one runs again when a
+/// declaration comes to name a function, when it names none any more, and when that one changes.
+#[test]
+fn an_override_edit_reevaluates_the_consts_through_a_generic_caller() {
+    let own = "effect Num<Self_> { tail op num(__self: &Self_) -> Int row {}; }\nfn Num__two<Self_: canon(Num)>(x: &Self_) -> Int { with h = canon Num<Self_> { h.num(x) } }\nhandler A for Num<Int> shared { tail num(__self: &Int) { 1 } }\nfn Num__Int__two(x: &Int) -> Int { 7 }\ncanon Num<Int> = A { Num__two = Num__Int__two };\nfn get<T: canon(Num)>(x: &T) -> Int { Num__two<T>(x) }\nfn pick() -> Int { let i = 1; get<Int>(&i) }\nconst X: Int = pick();\nfn main() -> Int { X }\n";
+    let none = own.replace(" { Num__two = Num__Int__two }", "");
+    let other = own.replace("{ 7 }", "{ 8 }");
+    let evals = |an: &Analysis| format!("{:?}", an.program().expect("parses").consts[0].eval);
+    let values = [&none, own, &other].map(|s| evals(&Analysis::new("over.w", s)));
+    assert!(
+        values[0] != values[1] && values[1] != values[2],
+        "{values:?}"
+    );
+    for (from, to, value) in [
+        (none.as_str(), own, &values[1]),
+        (own, none.as_str(), &values[0]),
+        (own, other.as_str(), &values[2]),
+    ] {
+        edit_cold("over.w", from, to).expect("same as cold");
+        let warm = (Analysis::new("over.w", from))
+            .reanalyse(
+                "over.w",
+                to,
+                &weir::package::FsLoader,
+                Default::default(),
+                None,
+            )
+            .ok()
+            .expect("uncancelled");
+        assert_eq!(&evals(&warm), value);
+    }
+}
+
 /// An effect-generic handler's instances (surface.md §3) count their spans from the surface item
 /// holding the `with` that first installs them, as every elaborated item does: a line shift above
 /// them rechecks nothing (`emit_instances`' anchor; the surface line-shift sweep checks every

@@ -1948,12 +1948,13 @@ pub enum Op {
     CarryLocal,
     CarryParam,
     CarryCode,
+    CarryOver,
     SpliceItem,
     SpliceStmt,
 }
 
 impl Op {
-    pub const ALL: [Op; 46] = [
+    pub const ALL: [Op; 47] = [
         Op::StmtDel,
         Op::StmtDup,
         Op::StmtSwap,
@@ -1998,13 +1999,17 @@ impl Op {
         Op::CarryLocal,
         Op::CarryParam,
         Op::CarryCode,
+        Op::CarryOver,
         Op::SpliceItem,
         Op::SpliceStmt,
     ];
 
     /// Whether it edits text (`carry`), a surface program's too.
     pub fn is_carry(self) -> bool {
-        matches!(self, Op::CarryLocal | Op::CarryParam | Op::CarryCode)
+        matches!(
+            self,
+            Op::CarryLocal | Op::CarryParam | Op::CarryCode | Op::CarryOver
+        )
     }
 
     pub fn name(self) -> &'static str {
@@ -2053,6 +2058,7 @@ impl Op {
             Op::CarryLocal => "carry-local",
             Op::CarryParam => "carry-param",
             Op::CarryCode => "carry-code",
+            Op::CarryOver => "carry-over",
             Op::SpliceItem => "splice-item",
             Op::SpliceStmt => "splice-stmt",
         }
@@ -2099,6 +2105,7 @@ impl Op {
             | Op::CarryLocal
             | Op::CarryParam
             | Op::CarryCode
+            | Op::CarryOver
             | Op::BinderRename => 4,
             Op::StmtSink | Op::StmtSpawn | Op::AliasLet => 5,
             Op::StmtGuard | Op::VarRename | Op::WriteInsert => 6,
@@ -2222,7 +2229,7 @@ pub fn apply(op: Op, p: &mut Program, m: &mut Mut<'_>) -> Option<Applied> {
         Op::BinderRename => {
             with_cx(p, |p, cx| binder_rename(p, cx, m)).map(|h| Some(h.to_string()))
         }
-        Op::CarryLocal | Op::CarryParam | Op::CarryCode => {
+        Op::CarryLocal | Op::CarryParam | Op::CarryCode | Op::CarryOver => {
             let (text, how) = carried(op, &weir::print::program(p), false, &mut m.rng)?;
             *p = weir::Analysis::new("seed.w", &text).into_program().ok()?;
             Some(Some(how))
@@ -2238,6 +2245,7 @@ fn carried(op: Op, text: &str, surface: bool, rng: &mut Rng) -> Option<(String, 
     match op {
         Op::CarryLocal => carry::local(text, surface, rng),
         Op::CarryCode => carry::code(text, surface, rng),
+        Op::CarryOver => carry::over(text, surface, rng),
         _ => carry::param(text, surface, rng),
     }
 }

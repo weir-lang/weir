@@ -540,8 +540,9 @@ impl Unused {
 impl Uses {
     /// The binders recorded as never read, in source order: one variable per span (a binder
     /// lowered more than once has an id per binding) joined with each alike span (the
-    /// alternatives of an or-pattern), read where any of its bindings is.
-    pub fn unread_binders(&self, out: &mut Vec<Unused>) {
+    /// alternatives of an or-pattern), read where any of its bindings is. One written `_x`, which
+    /// an impl's own body for a provided method binds as the trait names it, says so itself.
+    pub fn unread_binders(&self, sm: &SourceMap, out: &mut Vec<Unused>) {
         let mut spans = self.binders.clone();
         spans.sort_unstable();
         spans.dedup();
@@ -560,7 +561,8 @@ impl Uses {
                 read[group[index(s)]] = true;
             }
         }
-        for r in (0..spans.len()).filter(|&i| group[i] == i && !read[i]) {
+        let meant = |s: Span| sm.slice(s).is_some_and(|x| x.starts_with('_'));
+        for r in (0..spans.len()).filter(|&i| group[i] == i && !read[i] && !meant(spans[i])) {
             let at = (0..spans.len())
                 .filter(|&i| group[i] == r)
                 .map(|i| (spans[i], self.shorthands.contains(&spans[i])))
