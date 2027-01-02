@@ -4947,6 +4947,26 @@ impl Ctx {
             .collect()
     }
 
+    /// `only_part` of the field of a literal that `place` is, or lies in.
+    pub(super) fn only_field(&self, place: &Expr, origins: &mut Cow<'_, BTreeSet<usize>>) {
+        if self.literal_lets.is_empty() {
+            return;
+        }
+        let mut at = place;
+        while let ExprKind::Field(of, f) = &at.kind {
+            if matches!(of.kind, ExprKind::Var(_)) {
+                let known = self
+                    .var_local(of)
+                    .is_some_and(|x| self.literal_lets.contains_key(&x));
+                if known {
+                    self.only_part(of, f, origins.to_mut());
+                }
+                return;
+            }
+            at = of;
+        }
+    }
+
     /// Leaves of `origins`, what the literal held by local `e` holds, out what only fields other
     /// than `field` were given. A node that came since stays, but for the loan of a copy of the
     /// literal (`holder_copy`) where `field` holds no `&mut`.
@@ -4957,9 +4977,8 @@ impl Ctx {
         let given = |own: bool, o: &usize| {
             (parts.iter()).any(|p| (p.field == field) == own && p.held.contains(o))
         };
-        let muts = parts.iter().any(|p| p.field == field && p.muts);
         let copied = |o: &usize| self.nodes.loans.get(o).is_some_and(|l| l.excl);
-        origins.retain(|o| given(true, o) || !given(false, o) && (muts || !copied(o)));
+        origins.retain(|o| given(true, o) || !given(false, o) && !copied(o));
     }
 
     /// A deferred run an iteration declared in an outer scope (a `held` task)

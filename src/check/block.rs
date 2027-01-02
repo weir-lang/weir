@@ -2,6 +2,7 @@
 
 use super::edges::{By, Left};
 use super::*;
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 impl<'p> Checker<'p> {
@@ -751,7 +752,9 @@ impl<'p> Checker<'p> {
         let Some(id) = ctx.place_root_local(place) else {
             return BTreeSet::new();
         };
-        let origins = flow.origins(id);
+        let mut part = Cow::Borrowed(flow.origins(id));
+        ctx.only_field(place, &mut part);
+        let origins = &*part;
         // Of a running `with_lock`'s parameter, the payload (W-ClosureBorrow clause 9).
         let payload = || {
             let run = ctx.locks.iter().find(|run| run.lent.first() == Some(&id))?;

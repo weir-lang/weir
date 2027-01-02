@@ -20,7 +20,7 @@ use check::drawn::{Drawn};
 use check::again;
 use check::again::{Again};
 use check::entering;
-use check::excl::{At, Lending, Site, Spot, Stand, Way, meets, only, own_field, param_at};
+use check::excl::{At, Lending, Part, Site, Spot, Stand, Way, meets, only, own_field, param_at};
 use check::handing;
 use check::holds;
 use check::into;
@@ -52,6 +52,7 @@ use check::stray;
 use check::stray::{Strays};
 use check::types::{Region, Ty, TyId, UNIT};
 use check::web::{Dep, End, Held, How, LIVE, Path, What, inst, made, slot};
+use elab::name::{Name};
 use place::{NOWHERE};
 use table::{Span, rows};
 
@@ -977,7 +978,10 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
                 };
                 r.moved(cx, k)
             };
-            if cx.here.trace.is_whole(v) { pair::makes(cx, r, v) }
+            if cx.here.trace.is_whole(v) {
+                literal(cx, r, v, vs);
+                pair::makes(cx, r, v)
+            }
         },
         Calls(i) => {
             handing::calls(cx, r, usize::from(i), ends);
@@ -1008,6 +1012,8 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             let hs = r.of(v);
             r.u.rebinds(to);
             r.u.put(to, kept(cx, r, cx.local_of(l).ty, &hs));
+            // One that the surface makes to take a value apart is written and borrowed by nothing.
+            if cx.names.text(cx.local_of(l).name).starts_with(b"__p") { r.u.is_literal(l, v) };
             r.moved(cx, v)
         },
         Act::Parts(ls, v, n, i) => {
@@ -1551,6 +1557,9 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
     };
     let t = cx.here.trace.val(v).0;
     let out = origins(cx, r, p, t, true);
+    if let Some(Step::Field(f)) = rows(&cx.here.trace.steps, p.steps).first() {
+        r.u.only_part(p.root, *f, &mut out)
+    };
     let lost = is_lost(r, &out);
     r.u.add(to, &out);
     if let Some(u) = into::referent(cx, t) { shape::lent(cx, r, v, p, u) };
@@ -1643,12 +1652,33 @@ fn parts(cx: &mut Cx, r: &mut Run, (l, first): (LocalId, LocalId), v: ValId, a: 
             _ => None,
         },
     );
+    // Of a literal taken apart, a field holds what that was given.
+    if let (Some(p), At::Field(f)) = (from, a) && p.steps.len == 0 {
+        let to = r.dep(slot(l));
+        let hs = r.u.of(to);
+        r.u.only_part(p.root, f, &mut hs);
+        r.u.put(to, hs)
+    };
+    if !cx.has_mut(cx.local_of(l).ty) { return };
     let way = match from {
         Some(p) => r.u.way_to(cx, p),
         None => Some(Way::to(r.dep(slot(first)))),
     };
     if let Some(w) = &mut way { w.goes(a) };
     r.u.comes_by(r.dep(slot(l)), way.as_ref())
+}
+
+// What each field of literal `v`, made of `vs`, was given.
+fn literal(cx: &mut Cx, r: &mut Run, v: ValId, vs: Span<ValId>) with Alloc, Panic {
+    let out: Buf<Part> = Buf::new();
+    for i in 0..vs.count() {
+        let k = rows(&cx.here.trace.lists, vs)[i];
+        if k == NONE { continue };
+        let field = cx.here.trace.field_of(k) ?? return;
+        let muts = cx.has_mut(cx.here.trace.val(k).0);
+        out.push(Part { field, held: r.live(k), muts })
+    };
+    if out.len() > 1 { r.u.made_of(v, out) }
 }
 
 // The place of the `Rc` that `p` goes on past: it is held while what it holds is lent (clause 24).
@@ -1679,6 +1709,9 @@ fn reads(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, e: End) with Alloc, Panic
     let t = cx.here.trace.val(v).0;
     let to = r.dep(made(v));
     let hs = origins(cx, r, p, t, false);
+    if let Some(Step::Field(f)) = rows(&cx.here.trace.steps, p.steps).first() {
+        r.u.only_part(p.root, *f, &mut hs)
+    };
     // A value of a type parameter's that lies there is one the code was given: it borrows no part of that.
     if cx.ty(t) is Ty::Param(_) { hs.retain(|h| !(r.u.web.what(h.of) is What::Shape(_))) };
     if !cx.borrows(t) { return r.u.add(to, &hs) };
@@ -1692,10 +1725,12 @@ fn reads(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, e: End) with Alloc, Panic
     let Some((from, _)) = r.u.place(cx, p) else { return };
     let went = r.u.passed(cx, p);
     let s = r.u.reborrowed(cx, &from);
+    if p.steps.len == 0 { r.u.past_muts(p.root, &mut s.base) };
     if s.base.is_empty() { return };
     // The copy's `&mut`s are those that the place holds still.
     went.push(from);
-    let d = r.u.takes(cx, Site { row: e.row, nth: 1 }, &s, UNIT, true, false, e);
+    let spared = if p.steps.len == 0 { r.u.given_shared(p.root) } else { BitSet::new() };
+    let d = r.u.copies(cx, Site { row: e.row, nth: 1 }, &s, &spared, e);
     r.u.goes_past(d, &went);
     r.u.holds(to, d)
 }

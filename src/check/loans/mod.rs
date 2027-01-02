@@ -3083,6 +3083,30 @@ impl Ctx {
             .collect()
     }
 
+    /// Of `reached`, what lies outside the storage of place `p`; nothing where elements lie on the
+    /// way to it, whose range says more than their storage does (R-Disjoint), or a field of
+    /// `self`, whose borrows lend at no known place.
+    pub(super) fn past_place<'a>(
+        &self,
+        p: &LoanPlace,
+        reached: impl Iterator<Item = &'a usize>,
+    ) -> BTreeSet<usize> {
+        let to: BTreeSet<usize> = (self.place_spots(p).iter())
+            .flat_map(|s| s.base.iter().copied())
+            .collect();
+        // The places themselves name the ranges, which `to` holds the storage of instead.
+        let vague = |x: &usize| self.is_element(*x) || self.self_deps == Some(*x);
+        let may = p.may.values().flat_map(|s| &s.base);
+        let lent = (p.through.iter())
+            .filter_map(|l| self.nodes.loans.get(l))
+            .flat_map(|l| &l.base);
+        let named = (p.base.iter()).chain(may).chain(lent);
+        if to.is_empty() || named.chain(&to).any(vague) || p.path.iter().any(path::is_elements) {
+            return BTreeSet::new();
+        }
+        reached.filter(|x| !to.contains(x)).copied().collect()
+    }
+
     /// Of `both`, what a value holding `origins` and no `&mut` reaches and other code writes
     /// (an `&mut` of place `p`, if one), the storage it does not reach where that is written
     /// (R-Loan *Handing*). A borrow of storage this code may write is a loan wherever it is

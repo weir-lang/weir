@@ -1952,6 +1952,16 @@ impl<'p> Checker<'p> {
         let contents: Vec<Option<LoanPlace>> = (places.iter())
             .map(|p| p.as_ref().and_then(|p| self.content_place(ctx, flow, p)))
             .collect();
+        // Code handed a borrow of storage that holds none gets to the place it lends and no
+        // further, whatever else lies there.
+        let past: Vec<BTreeSet<usize>> = (places.iter().enumerate())
+            .map(|(i, p)| match (p, &a.tys[i]) {
+                (Some(p), Ty::Borrow(_, t, _)) if !self.carries_borrow(t) => {
+                    ctx.past_place(p, given[i].reach.union(&given[i].writes))
+                }
+                _ => BTreeSet::new(),
+            })
+            .collect();
         let meet = |i: usize, j: usize, w: &Foot, g: &Foot| {
             // The mark of a parameter's borrow is no storage: what both reach through it is
             // beside it.
@@ -1971,6 +1981,9 @@ impl<'p> Checker<'p> {
                 if let (Some(p), Some(q)) = (p, q) {
                     apart.extend(ctx.places_apart(flow, p, q));
                 }
+            }
+            for k in [i, j] {
+                apart.extend(past.get(k).into_iter().flatten());
             }
             // An argument that neither is, holds nor borrows an owner writes no owner: one it
             // depends on lends the storage it writes, which the owner's own `Alloc` handles as

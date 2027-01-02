@@ -5,6 +5,7 @@
 
 use super::*;
 use loanstate::{Below, Loan, LoanPlace, Repoint, Route, Spot, Way, join_spot, known};
+use std::borrow::Cow;
 
 /// What the origins `frontier` reads are (`Checker::frontier`).
 #[derive(Clone, Copy, PartialEq)]
@@ -764,10 +765,11 @@ impl<'p> Checker<'p> {
                 from.retain(stores);
             }
         }
-        let origins = match walk::self_field(b).is_some() {
-            true => BTreeSet::new(),
-            false => ctx.held_directly(flow, &from),
+        let mut origins = match walk::self_field(b).is_some() {
+            true => Cow::Owned(BTreeSet::new()),
+            false => Cow::Owned(ctx.held_directly(flow, &from)),
         };
+        ctx.only_field(b, &mut origins);
         let frozen = walk::self_field(b).is_some_and(|f| ctx.frozen_field(f));
         let LoanPlace { base, through, .. } = held;
         // An `&mut` read out of the place (`u = *e`) is judged by its type (`target_of`); a shared

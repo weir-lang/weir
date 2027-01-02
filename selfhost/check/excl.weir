@@ -382,6 +382,10 @@ pub struct Lending {
     pub keepers: Buf<(u32, u32)>,
     // The locals that lead to an `&mut` under a lock alone.
     pub locked: BitSet<Dep>,
+    // What each field of a struct literal held once that was made, by its value, and that by the local bound to
+    // it.
+    made_of: HashMap<u32, Buf<Part>>,
+    literals: HashMap<u32, u32>,
 }
 
 pub fn meets(a: &BitSet<Dep>, b: &BitSet<Dep>) -> Bool {
@@ -392,6 +396,13 @@ pub fn only(d: Dep) -> BitSet<Dep> with Alloc {
     let s: BitSet<Dep> = BitSet::new();
     s.insert(d);
     s
+}
+
+// What a field of a struct literal held once that was made, and whether by its type an `&mut`.
+pub struct Part {
+    pub field: Name,
+    pub held: BitSet<Dep>,
+    pub muts: Bool,
 }
 
 impl Lending {
@@ -422,6 +433,8 @@ impl Lending {
             lockers: Buf::new(),
             keepers: Buf::new(),
             locked: BitSet::new(),
+            made_of: HashMap::new(),
+            literals: HashMap::new(),
         }
     }
 
@@ -1354,6 +1367,19 @@ impl Lending {
                         BitSet::new()
                     } else {
                         self.pointing_from(&from)
+                    };
+                    // Where that is a field of a literal taken apart, of what it was given.
+                    if let (Some(f), Some(v)) = (field, self.literals.get(&l.0))
+                        && !steps[..i].iter().any(|s| *s is Star | Frozen)
+                        && let Some(parts) = self.made_of.get(v)
+                    {
+                        let all = held.clone();
+                        held.clear();
+                        for d in &all {
+                            if self.is_of(parts, f, d) {
+                                held.insert(d);
+                            }
+                        }
                     };
                     let to = self.target(cx, &held, t, &from, &s.through);
                     // One that no code re-points borrows what is frozen while the instance lives.
@@ -2325,10 +2351,34 @@ impl Lending {
                 self.pierces(cx, s, &keep, true, e)
             }
         };
-        // What no borrow leads to its path says.
-        let said = s.is_vague() || s.way.as_ref().is_some_and(|w| w.is_deep);
-        self.comes_by(d, s.way.as_ref().filter(|w| said && !w.by.is_empty()));
+        self.comes_as(d, s);
         d
+    }
+
+    // The reborrow that a copy of a value holding `&mut`s is, of `s`, as `takes`: it ends none of `spared`.
+    pub fn copies(
+        &mut self,
+        cx: &mut Cx,
+        site: Site,
+        s: &Spot,
+        spared: &BitSet<Dep>,
+        e: End,
+    ) -> Dep with Alloc, Panic {
+        self.row = site.row;
+        let d = self.begins(site);
+        self.lends(d, s, true);
+        if let What::Loan(i) = self.web.what(d) { self.loans[i].reserved = false };
+        let keep = self.exclusive(&s.through);
+        keep.union_with(spared);
+        self.ends(cx, s, &keep, e);
+        self.comes_as(d, s);
+        d
+    }
+
+    // Loan `d` is of a place that was reached as `s` says: what no borrow leads to its path says.
+    fn comes_as(&mut self, d: Dep, s: &Spot) with Alloc, Panic {
+        let said = s.is_vague() || s.way.as_ref().is_some_and(|w| w.is_deep);
+        self.comes_by(d, s.way.as_ref().filter(|w| said && !w.by.is_empty()))
     }
 
     // `d`, a loan or the value of a local, was reached by way `w`.
@@ -2355,6 +2405,85 @@ impl Lending {
     // Whether the ways to what loan `d` lends and to a place reached by `w` part.
     fn is_parted(&self, d: Dep, w: Option<&Way>) -> Bool with Panic {
         if let (Some(a), Some(b)) = (self.way(d), w) { a.parts(b) } else { false }
+    }
+
+    pub fn made_of(&mut self, v: ValId, parts: Buf<Part>) with Alloc {
+        self.made_of.insert(v.0, parts);
+    }
+
+    // `l` is bound to `v`, which nothing writes or borrows there.
+    pub fn is_literal(&mut self, l: LocalId, v: ValId) with Alloc {
+        if self.made_of.get(&v.0).is_some() {
+            self.literals.insert(l.0, v.0);
+        } else {
+            self.literals.remove(&l.0);
+        }
+    }
+
+    // Leaves of `hs`, what field `f` of `l` may hold, out what only other fields of the literal there were given.
+    // What came since stays, but for the loan of a copy of it all.
+    pub fn only_part(&self, l: LocalId, f: Name, hs: &mut Buf<Held>) with Free, Panic {
+        let v = self.literals.get(&l.0) ?? return;
+        let parts = self.made_of.get(v) ?? return;
+        hs.retain(|h| self.is_of(parts, f, h.of))
+    }
+
+    fn is_of(&self, parts: &Buf<Part>, f: Name, d: Dep) -> Bool with Panic {
+        if parts.iter().any(|p| p.field == f && p.held.contains(d)) { return true };
+        !parts.iter().any(|p| p.field != f && p.held.contains(d)) && !self.is_excl(d)
+    }
+
+    // Leaves of `to`, what a copy of the literal in `l` reborrows, out what only its fields that hold no `&mut`
+    // lead to.
+    pub fn past_muts(&self, l: LocalId, to: &mut BitSet<Dep>) with Alloc, Panic {
+        let v = self.literals.get(&l.0) ?? return;
+        let parts = self.made_of.get(v) ?? return;
+        let (shared, muts): (BitSet<Dep>, BitSet<Dep>) = (BitSet::new(), BitSet::new());
+        for p in parts {
+            let all = self.reach(&p.held);
+            if p.muts {
+                muts.union_with(&all);
+            } else {
+                shared.union_with(&all);
+            }
+        };
+        shared.difference_with(&muts);
+        to.difference_with(&shared)
+    }
+
+    // The loans that only the fields of the literal in `l` that hold no `&mut` were given. What its others were
+    // lies apart: the one taken last would have ended the other.
+    pub fn given_shared(&self, l: LocalId) -> BitSet<Dep> with Alloc, Panic {
+        let (shared, muts): (BitSet<Dep>, BitSet<Dep>) = (BitSet::new(), BitSet::new());
+        let v = self.literals.get(&l.0) ?? return shared;
+        let parts = self.made_of.get(v) ?? return shared;
+        for p in parts {
+            if p.muts {
+                muts.union_with(&p.held);
+            } else {
+                shared.union_with(&self.loans_in(&p.held));
+            }
+        };
+        shared.difference_with(&muts);
+        shared
+    }
+
+    // Of `reached`, what lies outside the storage of place `s`. Nothing where elements lie on the way to it, which
+    // a loan says more of than their storage does, or a field of `self`, whose borrows lend at no known place.
+    pub fn past_place(&self, s: &Spot, reached: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        let vague = s.part.is_some()
+            || s.within.is_some()
+            || s.through.iter().any(|d| self.loan(d).is_some_and(|l| l.at.part.is_some()));
+        let to = s.base.clone();
+        for x in &s.also {
+            to.union_with(&x.base);
+        };
+        if vague || to.is_empty() || to.iter().any(|d| self.web.what(d) is What::Fields) {
+            return BitSet::new()
+        };
+        let out = reached.clone();
+        out.difference_with(&to);
+        out
     }
 
     // Another value is bound to local `d`.
