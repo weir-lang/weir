@@ -834,13 +834,20 @@ fn write_refusals(mut refused: Vec<String>) {
     }
 }
 
+/// A program no sample holds: its handlers make an instance of half the checker each, 613 MB of IR
+/// by weirc and more by `weir build`, all of it in this process, and GitHub's runner of 16 GB ended
+/// wherever the sample's turn drew it.
+const WIDE: &str = "selfhost/fuzz.weir";
+
 /// The part of `files` this run judges (`selfhost::sample`), and whether it is the whole: the counts
 /// are judged only then.
 fn sampled(files: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
     let (first, step) = selfhost::sample();
+    let whole = step == 1;
+    let turn = files.into_iter().skip(first).step_by(step);
     (
-        files.into_iter().skip(first).step_by(step).collect(),
-        step == 1,
+        turn.filter(|f| whole || !f.ends_with(WIDE)).collect(),
+        whole,
     )
 }
 

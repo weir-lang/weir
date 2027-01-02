@@ -428,7 +428,7 @@ land branch: _host-room
             mmd) set -- env MODEL_MATRICES_JOBS="$widest" just model-matrices-diff $mmd ;;
             mats) set -- env -u WEIR just matrices $mats ;;
             # Builds the binaries and records how cargo runs each (the runner), running none.
-            tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_NATIVE_SINCE="$start" WEIR_STD_DEMAND_SINCE="$start" WEIR_LAND_CAPTURE="$cap/run" SELFHOST_SUITES="$selfhost" bash -c 'cargo test -q --profile gate --no-fail-fast "$@" && { [ -z "$SELFHOST_SUITES" ] || cargo test -q --profile gate --no-fail-fast $SELFHOST_SUITES "$@"; }' tests --config "target.$host.runner = ['$logs/runner']" ;;
+            tests) set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 XDG_CACHE_HOME="$tree/target/test-cache" WEIR_LANDING=1 WEIR_NATIVE_SINCE="$start" WEIR_STD_DEMAND_SINCE="$start" WEIR_LAND_CAPTURE="$cap/run" SELFHOST_SUITES="$selfhost" bash -c 'cargo test -q --profile gate --no-fail-fast "$@" && { [ -z "$SELFHOST_SUITES" ] || cargo test -q --profile gate --no-fail-fast $SELFHOST_SUITES "$@"; }' tests --config "target.$host.runner = ['$logs/runner']" ;;
             t:*) start_bin "$id" "$cpus"; return ;;
         esac
         launch "$id" "$cpus" "$tree" "$log" "$@"
