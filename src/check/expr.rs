@@ -2121,8 +2121,8 @@ impl<'p> Checker<'p> {
             })
             .collect();
         let mut grew = (0..n0).any(|id| joined[id] != *head.origins(id));
-        (next.routes).retain(|l, r| routes.get(l).is_some_and(|o| r.join(o)));
-        grew |= next.routes != head.routes;
+        next.routes.retain(|l, r| routes.get(l) == Some(r));
+        grew |= next.routes.len() != head.routes.len();
         next.origins.reset(&ctx.locals, joined);
         for id in (0..n0).filter(|&id| back.may_own(id) && !head.may_own(id)) {
             if self.local_releases(&ctx.locals[id]) {
@@ -2694,7 +2694,10 @@ impl<'p> Checker<'p> {
         } else {
             BTreeSet::from([root])
         };
-        let by = through.then(|| BTreeSet::from([root]));
+        // Who writes it, where that says the way: an `&mut` of a lock needs none to what it guards.
+        let l = &ctx.locals[root];
+        let leads = || self.has_mut_borrow(l.ty()) && !self.holder_positions(l.ty()).holds_lock();
+        let by = (through || leads()).then(|| BTreeSet::from([root]));
         self.write_beside(ctx, flow, (&targets, by.as_ref()), span, ctx.via(root));
     }
 
@@ -4153,12 +4156,8 @@ impl<'p> Checker<'p> {
                     .iter()
                     .any(|&(id, _)| self.has_mut_borrow(ctx.locals[id].ty()))
             {
-                let whole = (self.route(ctx, &arm_flow, scrutinee)).unwrap_or_else(|| {
-                    super::loanstate::Route {
-                        above: self.held_way(ctx, &arm_flow, &s_origins).map(Box::new),
-                        ..super::loanstate::Route::to(first)
-                    }
-                });
+                let whole = (self.route(ctx, &arm_flow, scrutinee))
+                    .unwrap_or_else(|| super::loanstate::Route::to(first));
                 for (id, i) in parts {
                     let mut r = whole.clone();
                     r.at.push(match strukt.and_then(|s| s.fields.get(i)) {

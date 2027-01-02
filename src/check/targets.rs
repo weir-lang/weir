@@ -420,10 +420,7 @@ impl<'p> Checker<'p> {
                 let of = ctx.var_local(place).filter(led)?;
                 Some(match flow.routes.get(&of) {
                     Some(part) => part.clone(),
-                    None => Route {
-                        above: self.way_behind(ctx, flow, of).map(Box::new),
-                        ..Route::to(of)
-                    },
+                    None => Route::to(of),
                 })
             }
             ExprKind::Field(b, f) => {
@@ -560,10 +557,10 @@ impl<'p> Checker<'p> {
             .collect();
         // What else it holds says nothing of its way.
         let mut lost = lost.clone();
-        for x in by
-            .iter()
-            .filter(|x| !holds(x) && !ctx.nodes.loans.contains_key(x))
-        {
+        let told = |x: &usize| {
+            holds(x) || ctx.nodes.loans.contains_key(x) || matches!(ctx.locals[*x].ty(), Ty::Fn(..))
+        };
+        for x in by.iter().filter(|x| !told(x)) {
             lost.extend(flow.reach(flow.origins(*x)));
         }
         let mut leads = |reached: BTreeSet<usize>, way: Option<Route>| {
@@ -584,10 +581,23 @@ impl<'p> Checker<'p> {
             let loan = &ctx.nodes.loans[&l];
             let mut reached = ctx.contents(flow, &loan.base);
             reached.extend(loan.base.union(&loan.behind));
-            let way = flow.routes.get(&l).cloned().map(|mut r| {
-                r.at.push(Step::Any);
-                r
-            });
+            // One of a holder whole reaches what that leads to, and the holder itself, which no
+            // way says.
+            let mut lent = loan.base.iter().copied();
+            let whole = match (lent.next(), lent.next()) {
+                (Some(x), None) if holds(&x) => Some(x),
+                _ => None,
+            };
+            let way = match flow.routes.get(&l).cloned() {
+                Some(mut r) => {
+                    r.at.push(Step::Any);
+                    Some(r)
+                }
+                None => whole.and_then(|x| {
+                    reached.remove(&x);
+                    self.way_behind(ctx, flow, x)
+                }),
+            };
             leads(reached, way);
         }
         for (led, _) in &mut ways {
@@ -600,14 +610,10 @@ impl<'p> Checker<'p> {
 
     /// The route of the one loan local `x` holds, where it points nowhere else.
     fn held_route(&self, ctx: &Ctx, flow: &Flow, x: usize) -> Option<Route> {
-        self.held_way(ctx, flow, flow.origins(x))
-    }
-
-    /// `held_route` of a value holding `held`.
-    pub(super) fn held_way(&self, ctx: &Ctx, flow: &Flow, held: &BTreeSet<usize>) -> Option<Route> {
         if flow.routes.is_empty() {
             return None;
         }
+        let held = flow.origins(x);
         let own = ctx.own_loans(flow, held);
         // One of two branches took each: they say the same, or nothing.
         let own = match ctx.direct_loan(&own) {

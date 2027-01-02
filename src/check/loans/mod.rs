@@ -1760,7 +1760,7 @@ impl Checker<'_> {
         // A value written may lead elsewhere from here on.
         if !flow.routes.is_empty() {
             let written = ctx.may_lie_in(lp);
-            (flow.routes).retain(|l, r| !written.contains(l) && r.keep_past(&written));
+            (flow.routes).retain(|l, r| !written.contains(l) && !r.is_lost(&written));
         }
         if ended.is_empty() {
             return;

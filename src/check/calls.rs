@@ -3409,7 +3409,14 @@ impl<'p> Checker<'p> {
         // not: one that may lead elsewhere by the time the body runs has none (`way_behind`).
         let named = |x: usize| cap.inner(x).unwrap_or(Route::outside(x));
         iflow.routes = (flow.routes.iter())
-            .filter_map(|(&l, r)| Some((cap.inner(l)?, r.renamed(&named))))
+            .filter_map(|(&l, r)| {
+                let r = Route {
+                    of: named(r.of),
+                    at: r.at.clone(),
+                    by: r.by.iter().map(|&x| named(x)).collect(),
+                };
+                Some((cap.inner(l)?, r))
+            })
             .collect();
         // Origins of captured locals, re-indexed into the closure.
         for (nid, &id) in cap.outers() {
