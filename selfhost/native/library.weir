@@ -11,6 +11,7 @@ use native::emit::{letters, operands, result};
 use native::expr::{signed};
 use native::index::{FnId, Index};
 use native::insts::{Cap, HandlerAt, Inst as Instance, NO_FNS, What};
+use native::handles::{from_c, give_back, handed, handle, to_c};
 use native::foreign::{kept, named, root_finallies, supplied};
 use native::lower::{Cx, result_rep};
 use native::parts::{Part};
@@ -53,9 +54,10 @@ pub fn enter(cx: &mut Cx, idx: &Index, entries: &[Entry], m: &mut Mir) with
     Refuse,
 {
     for e in entries {
-        let given = false;
+        let given = !e.finallies.is_empty() || handed(cx, idx, idx.fun(e.of).ret).is_some();
         for &c in cx.insts.caps_of(e.caps) { given |= cx.insts.held(c) };
-        let fun = if given || !e.finallies.is_empty() { installed(cx, idx, e, m) } else { e.fun };
+        for &t in rows(&idx.tys, idx.fun(e.of).params) { given |= handle(cx, idx, t).is_some() };
+        let fun = if given { installed(cx, idx, e, m) } else { e.fun };
         let signed = signed(cx, idx.fun(e.of).ret);
         m.exports.push(Export { symbol: m.text(&e.symbol), fun, signed })
     };
@@ -76,20 +78,36 @@ fn installed(cx: &mut Cx, idx: &Index, e: &Entry, m: &mut Mir) -> FunId with
     let f = m.funs.next_id();
     let d = idx.fun(e.of);
     let reps: Buf<Rep> = Buf::new();
-    for &t in rows(&idx.tys, d.params) { reps.push(cx.layout(idx, t).rep) };
+    for &t in rows(&idx.tys, d.params) {
+        reps.push(if handle(cx, idx, t).is_some() { Rep::I64 } else { cx.layout(idx, t).rep })
+    };
+    let kept = handed(cx, idx, d.ret).is_some();
     let ret = result_rep(cx, idx, d.ret);
-    m.start(&e.symbol, &reps, ret);
+    m.start(&e.symbol, &reps, if kept { Some(Rep::I64) } else { ret });
     {
         with Build(m);
         let args: Buf<Val> = Buf::new();
+        // An answer in memory is one that C has by a handle.
+        let whole = if ret.is_none() && kept { Some(cx.room(idx, d.ret)) } else { None };
+        if let Some(p) = whole { args.push(p) };
         let laid = supply(cx, idx, e.caps, &mut args);
-        for k in 0..d.params.len { args.push(Val::Param(k)) };
+        let lent = from_c(cx, idx, &d, &e.symbol, &mut args);
         let value = if ret.is_some() { Some(reg()) } else { None };
         let u = reg();
         Code.call(e.fun, &args, u, value);
         // Nothing the root gives an export unwinds.
         ended(Val::Reg(u), &e.finallies, &laid);
-        put(Inst::Return(Val::Null, value.map(|v| Val::Reg(v))))
+        give_back(&lent);
+        let answer = match (whole, value) {
+            (Some(p), _) => Some(p),
+            (_, Some(v)) => Some(Val::Reg(v)),
+            _ => None,
+        };
+        let answer = match answer {
+            Some(v) if kept => Some(to_c(cx, idx, v, d.ret)),
+            _ => answer,
+        };
+        put(Inst::Return(Val::Null, answer))
     };
     m.finish();
     f
@@ -105,11 +123,11 @@ fn export(cx: &mut Cx, idx: &Index, f: FnId, name: &[u8], symbol: Buf<u8>) -> En
     let finallies = root_finallies(cx, idx, &caps);
     let caps = cx.insts.cap_list(&caps);
     for &t in rows(&idx.tys, d.params) {
-        if cx.layout(idx, t).rep is Rep::Memory {
+        if handle(cx, idx, t).is_none() && cx.layout(idx, t).rep is Rep::Memory {
             refuse_name("a value in memory taken from C by", name, name)
         }
     };
-    if cx.layout(idx, d.ret).rep is Rep::Memory | Rep::View {
+    if handed(cx, idx, d.ret).is_none() && cx.layout(idx, d.ret).rep is Rep::Memory | Rep::View {
         refuse_name("a value in memory given to C by", name, name)
     };
     let fun = cx.insts.want(Instance { what: What::Fn(f), env: ROOT, caps, fns: NO_FNS });
@@ -164,19 +182,28 @@ pub fn declared(m: &Mir, p: &Part, i: Import, c: Imported) with Fmt, Panic {
         Means::Through => (),
         Means::Address => f"declare void @{of}()\n".fmt(),
         Kept { thread, whose: Theirs, .. } => {
-            let how = if thread { "thread_local(initialexec) " } else { "" };
+            let how = match (thread, m.hosted) {
+                (false, _) => "",
+                (true, false) => "thread_local(initialexec) ",
+                (true, true) => "thread_local ",
+            };
             f"@{of} = external {how}global i8\n".fmt()
         },
         Kept { room: Room { size, align }, thread, whose } => {
             let own = whose is Whose::Own;
-            let internal = match (own, p.only, p.first) {
-                (true, true, _) => "internal ",
+            let internal = match (own || m.hosted, p.only, p.first) {
+                // A library's has a name for the C code that is linked in with it.
+                (true, true, _) => if own { "internal " } else { "hidden " },
                 (true, false, true) => "hidden ",
                 (true, false, false) => "external hidden ",
                 (false, _, true) => "",
                 (false, _, false) => "external ",
             };
-            let how = if thread { "thread_local(localexec) " } else { "" };
+            let how = match (thread, m.hosted) {
+                (false, _) => "",
+                (true, false) => "thread_local(localexec) ",
+                (true, true) => "thread_local ",
+            };
             let value = if p.first { " zeroinitializer" } else { "" };
             f"@{if own { "weir." } else { "" }}{of} = {internal}{how}global [{size} x i8]{value}, align {align}\n".fmt()
         },
@@ -230,7 +257,17 @@ pub fn exported(m: &Mir, e: Export) with Fmt, Panic {
         }
     }
     f") nounwind \"probe-stack\"=\"inline-asm\"{attributes(m)} {{\n".fmt();
-    for &r in reps, k in 0.. { if r is I1 { f"  %a{k} = icmp ne i8 %p{k}, 0\n".fmt() } };
+    for &r in reps, k in 0.. {
+        match r {
+            I1 => f"  %a{k} = icmp ne i8 %p{k}, 0\n".fmt(),
+            // C says "no elements" by a null pointer, which is no borrow.
+            View => {
+                f"  %c{k} = icmp eq ptr %p{k}, null\n".fmt();
+                f"  %a{k} = select i1 %c{k}, ptr inttoptr (i64 4096 to ptr), ptr %p{k}\n".fmt()
+            },
+            _ => (),
+        }
+    };
     put_str("  %u = call ");
     match f.ret {
         Some(r) => f"{{ ptr, {r} }}".fmt(),
@@ -240,7 +277,7 @@ pub fn exported(m: &Mir, e: Export) with Fmt, Panic {
     for &r in reps, k in 0.. {
         if 0 < k { put_str(", ") };
         match r {
-            View => f"ptr %p{k}, i64 %n{k}".fmt(),
+            View => f"ptr %a{k}, i64 %n{k}".fmt(),
             I1 => f"i1 %a{k}".fmt(),
             _ => f"{r} %p{k}".fmt(),
         }
@@ -258,6 +295,20 @@ pub fn exported(m: &Mir, e: Export) with Fmt, Panic {
         },
     };
     put_str("}\n")
+}
+
+// What the library `name` has for its host and the runtime: `start` run once it is loaded, before what
+// the host's own constructors do, and the way to the hook `<name>_panic` of a host that has one, which
+// answers whether it did (`weir_rt_host_panic` in src/native/rt.c).
+pub fn hosted(start: FunId, name: &[u8]) with Fmt, Panic {
+    f"\n@llvm.global_ctors = appending global [1 x {{ i32, ptr, ptr }}] [{{ i32, ptr, ptr }} {{ i32 1, ptr {Val::Fun(start)}, ptr null }}]\n".fmt();
+    f"declare extern_weak void @{name}_panic(ptr, i64)\n".fmt();
+    f"@weir_rt_library = hidden constant [{name.len() + 1} x i8] c\"{name}\\00\"\n".fmt();
+    put_str("define hidden i8 @weir_rt_host_panic(ptr %msg, i64 %len) nounwind {\n");
+    f"  %some = icmp ne ptr @{name}_panic, null\n".fmt();
+    put_str("  br i1 %some, label %has, label %none\nhas:\n");
+    f"  call void @{name}_panic(ptr %msg, i64 %len)\n".fmt();
+    put_str("  ret i8 1\nnone:\n  ret i8 0\n}\n")
 }
 
 // How C has a value held as `r`: a truth is a byte.

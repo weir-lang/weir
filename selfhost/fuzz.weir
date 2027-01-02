@@ -2,22 +2,30 @@
 // interpreter, on every core. It prints each finding as a case of the corpus, made short, and then how
 // much was judged.
 //
+// It judges in a process of its own, which is started again after a program that halts it
+// (fuzz/watch.weir): that one is told, kept and counted.
+//
 //   weir build -O selfhost/fuzz.weir -o fuzz && ./fuzz --seconds 60
 //
 // Exit: 0 when nothing was found, 1 when something was.
 use std::buf::{Buf};
+use std::bytes::{find_byte};
+use std::command;
+use std::command::{Child, ChildPipe, Command, Processes, Program, Stdio};
 use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, flag, from_env, opt};
-use std::fs::{Blocking};
+use std::env::{program};
+use std::fs::{Blocking, Dir, Fs, cwd, named};
 use std::string::{String, eprintln, print, println};
 use std::time::{SystemClock, WallClock};
 use check::report::{Rule};
 use cores::{processors};
 use fuzz::hunt;
-use fuzz::hunt::{Hunt, Made, Tally, hunt};
+use fuzz::hunt::{Hunt, Made, TAKEN, at_once, hunt};
 use fuzz::meta::{CHANGES};
 use fuzz::mutate::{EDITS};
 use fuzz::seeds::{load};
 use fuzz::shelf::{Shelf};
+use fuzz::watch::{Ask, Children, Sums, Watched, watched};
 use many::{Threaded};
 
 enum Mode {
@@ -45,13 +53,16 @@ struct Asked {
     loud: Bool,
     carry: Bool,
     every: Bool,
+    watched: Bool,
+    single: Bool,
+    past: Option<u64>,
 }
 
 impl Args for Asked = DeriveArgs;
 
 impl Options for Asked {
     fn options() -> &[Opt] {
-        const OPTS: [Opt; 15] = [
+        const OPTS: [Opt; 18] = [
             opt(
                 "mode",
                 "MODE",
@@ -85,6 +96,9 @@ impl Options for Asked {
                 "only put locals and parameters of the cases that stop when run in structs, arrays, `Buf`s and the like, and have other code run their statements",
             ),
             flag("every", "print each finding as it stands, not the first of a class made shorter"),
+            flag("watched", "say what is begun and done, for the fuzzer that started this one"),
+            flag("single", "judge one program after another, each by itself"),
+            opt("past", "N", "do without program N, which halts this one"),
         ];
         &OPTS
     }
@@ -99,6 +113,7 @@ fn rules() -> Buf<Rule> with Alloc {
 
 fn main() -> ExitCode with Sys, Threads, Env, Exit, Lock, Alloc, Fatal, Panic, Stdout, Stderr {
     with Blocking;
+    with command::Blocking;
     let o: Asked = from_env("fuzz", "judge programs that nobody wrote");
     let blind = match &o.without {
         None => None,
@@ -131,6 +146,9 @@ fn main() -> ExitCode with Sys, Threads, Env, Exit, Lock, Alloc, Fatal, Panic, S
         loud: o.loud,
         carry: o.carry,
         every: o.every,
+        watched: o.watched,
+        single: o.single,
+        past: o.past,
     };
     if let Some(n) = o.show {
         let Made { toks, from, edits } = hunt::program(&h, &seeds, shelf.as_ref(), n);
@@ -145,23 +163,151 @@ fn main() -> ExitCode with Sys, Threads, Env, Exit, Lock, Alloc, Fatal, Panic, S
     let threads = o.threads ?? processors();
     with SystemClock;
     let began = WallClock.now();
-    let t = {
-        with Threaded(threads);
-        hunt(&h, &seeds, shelf.as_ref())
+    let itself = if o.watched { None } else { itself() };
+    let w = if let Some((prog, dir)) = &itself {
+        let until = began + h.time;
+        with Itself(&o, threads, until, prog, dir, None, Buf::new());
+        let w = watched(h.first, h.count, TAKEN, |l| at_once(l));
+        let line: Buf<u8> = Buf::new();
+        for &n in &w.halts {
+            println(f"// {n}: the fuzzer halts on it");
+            starts(Ask { first: n, count: 0, single: true, past: None });
+            while says(&mut line) { at_once(&line) };
+            ends();
+        };
+        w
+    } else {
+        if !o.watched {
+            eprintln("fuzz: a halt ends this run: start it by its path beneath this directory")
+        };
+        let t = {
+            with Threaded(threads);
+            hunt(&h, &seeds, shelf.as_ref())
+        };
+        if o.watched { return ExitCode::SUCCESS };
+        Watched::whole(t.sums())
     };
     let took = (WallClock.now() - began) / 1_000_000;
-    told(&t, seeds.len(), threads, took.max(1), o.rates);
-    if o.carry { println(f"carriers: {t.made}, {t.wrong}, {t.classes()}") };
-    if t.found.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    let t = &w.sums;
+    told(t, seeds.len(), threads, took.max(1), o.rates);
+    if !w.halts.is_empty() { println(f"halted by {w.halts.len()}: {&w.halts[..]:?}") };
+    if let Some(why) = &w.stuck { println(f"stopped early: {why}") };
+    if o.carry { println(f"carriers: {t.made}, {t.wrong}, {t.classes.len()}") };
+    let fine = t.wrong == 0 && w.halts.is_empty() && w.stuck.is_none();
+    if fine { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-fn told(t: &Tally, seeds: usize, threads: usize, took: Int, rates: Bool) with Alloc, Panic, Stdout {
+// This program, and where it runs; `None` where it was started by another name than its file's beneath there,
+// which alone may be opened.
+fn itself() -> Option<(Program, Dir)> with Sys, Fs, Alloc, Env {
+    let name = program()?;
+    let (d, rest) = named(&name).ok()?;
+    Some((Program::open(&d, rest).ok()?, cwd().ok()?))
+}
+
+// Runs this program for another of it: until `until`, where it judges many programs at once. With none to judge it
+// shows the first. `held`: what it said past the last line.
+handler Itself(
+    o: &Asked,
+    threads: usize,
+    until: Int,
+    prog: &Program,
+    dir: &Dir,
+    mut it: Option<(Child, ChildPipe)>,
+    mut held: Buf<u8>,
+) for Children with
+    Alloc portable,
+    Env,
+    Fs {close_errno: tail},
+    Panic,
+    Processes {spawn_errno: tail, child_recv_errno: tail, child_pipe_errno: tail},
+    WallClock,
+{
+    tail fn starts(a) {
+        let left = (self.until - WallClock.now()).max(0) / 1_000_000_000;
+        let words = asked(self.o, &a, if a.single { 1_000_000 } else { left }, self.threads);
+        let c = Command::new(b"fuzz").inherit_vars(&[]);
+        for w in &words { c = c.arg(w) };
+        let it = c.stdout(Stdio::Piped).spawn(self.prog, self.dir).expect(
+            "this program runs again",
+        );
+        let pipe = it.take_stdout().expect("what it says");
+        self.held.clear();
+        self.it = Some((it, pipe))
+    }
+    // What is after the last line goes to nobody: its writer was stopped there.
+    tail fn says(to) {
+        if self.it.is_none() { return false };
+        loop {
+            if let Some(k) = find_byte(&self.held, b'\n') {
+                to.clear();
+                to.extend_from_slice(&self.held[..k]);
+                self.held.remove_range_checked(0, k + 1);
+                return true
+            };
+            let b = [0u8; 65536];
+            // Lent here alone: the Rust checker takes a write of `held` for one of `it` too (R-Loan).
+            let Some((_, pipe)) = &self.it else { return false };
+            let n = pipe.read(&mut b, None).expect("what it says");
+            if n == 0 { return false };
+            self.held.extend_from_slice(&b[..n])
+        }
+    }
+    tail fn ends() {
+        let Some((it, _)) = self.it.take() else { return false };
+        it.wait(None).expect("its end").success()
+    }
+}
+
+// The command line that has the fuzzer judge what `a` asks.
+fn asked(o: &Asked, a: &Ask, secs: Int, threads: usize) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    let mode = match &o.mode {
+        Mutate => "mutate",
+        Core => "core",
+        Native => "native",
+        Meta => "meta",
+    };
+    let word = |s: String| out.push(Buf::from_slice(s.as_bytes()));
+    word(String::from_fmt(f"--mode={mode}"));
+    if a.count == 0 {
+        word(String::from_fmt(f"--show={a.first}"))
+    } else {
+        word(String::from_str("--watched"));
+        word(String::from_fmt(f"--first={a.first}"));
+        word(String::from_fmt(f"--count={a.count}"));
+        word(String::from_fmt(f"--seconds={secs}"));
+        word(String::from_fmt(f"--threads={if a.single { 1 } else { threads }}"));
+        word(String::from_fmt(f"--findings={o.findings}"))
+    };
+    if let Some(n) = a.past { word(String::from_fmt(f"--past={n}")) };
+    for (is, flag) in [
+        (a.single, "--single"),
+        (o.surface, "--surface"),
+        (o.loud, "--loud"),
+        (o.carry, "--carry"),
+        (o.every, "--every"),
+    ] { if is { word(String::from_str(flag)) } };
+    for (flag, of) in [
+        ("--std", Some(&o.std)),
+        ("--corpus", o.corpus.as_ref()),
+        ("--without", o.without.as_ref()),
+    ] {
+        if let Some(v) = of {
+            word(String::from_str(flag));
+            out.push(v.clone())
+        }
+    };
+    out
+}
+
+fn told(t: &Sums, seeds: usize, threads: usize, took: Int, rates: Bool) with Alloc, Panic, Stdout {
     let made = t.made.wrap::<Int>();
     println(
         f"{t.made} programs of {seeds} cases in {took / 1000}.{took % 1000 / 100} s on {threads} threads, {made * 1000 / took} a second",
     );
     println(
-        f"{t.clean} accepted and clean ({t.paths} paths, {t.open} not run whole), {t.refused} refused, {t.unread} no program, {t.unjudged} not judged; {t.alone} judged alone; {t.classes()} findings",
+        f"{t.clean} accepted and clean ({t.paths} paths, {t.open} not run whole), {t.refused} refused, {t.unread} no program, {t.unjudged} not judged; {t.alone} judged alone; {t.classes.len()} findings",
     );
     if !t.apart.is_empty() {
         println(f"judged otherwise beside others: {&t.apart[..t.apart.len().min(20)]:?}")
@@ -171,7 +317,7 @@ fn told(t: &Tally, seeds: usize, threads: usize, took: Int, rates: Bool) with Al
     for (name, _) in &CHANGES, &(n, bad) in &t.changes {
         if n != 0 { println(f"{name:<10} {n:>8} {bad:>8}") }
     };
-    for (why, (n, one)) in &t.left { println(f"  {n} not held, {one} for one: {why}") };
+    for (why, n, one) in &t.left { println(f"  {n} not held, {one} for one: {why}") };
     for (_, name, _) in &EDITS, &(n, no, ok) in &t.edits {
         println(f"{name:<10} {n:>8} {no:>8} {ok:>8}")
     };

@@ -1,5 +1,6 @@
 // What of a document the gate judges: its fenced blocks, and the headings they are under.
 use std::buf::{Buf};
+use std::string::{append_fmt};
 use std::test::{assert, assert_eq};
 
 pub enum Piece: copy {
@@ -63,6 +64,42 @@ pub fn pieces(text: &[u8]) -> Buf<Piece> with Alloc, Panic {
         n += k
     };
     out
+}
+
+// What the block that opens at line `line` of `text` is known by, which an edit elsewhere leaves: the
+// heading it is under and its first line, and of several alike there which one.
+pub fn named(text: &[u8], line: u32) -> Option<Buf<u8>> with Alloc, Panic {
+    let ps = pieces(text);
+    let under: &[u8] = b"";
+    let firsts: Buf<&[u8]> = Buf::new();
+    for p in &ps {
+        match *p {
+            Heading(_, h) => {
+                under = h;
+                firsts.clear()
+            },
+            Block(b) => {
+                let first = (b.body.lines().next() ?? b"").trim();
+                firsts.push(first);
+                if b.line != line { continue };
+                let name = Buf::new();
+                append_fmt(&mut name, f"{under}: {first}");
+                let n = firsts.iter().filter(|f| **f == first).count();
+                if 1 < n { append_fmt(&mut name, f" ({n})") };
+                return Some(name)
+            },
+        }
+    };
+    None
+}
+
+#[test]
+fn a_block_is_named_by_what_is_about_it() with Alloc, Panic {
+    let text = b"# a\n```w\nx\ny\n```\n```w\nx\n```\n## b\n```w\n x \n```\n";
+    assert_eq(&named(text, 2).expect("a block")[..], b"a: x");
+    assert_eq(&named(text, 6).expect("a block")[..], b"a: x (2)");
+    assert_eq(&named(text, 10).expect("a block")[..], b"b: x");
+    assert(named(text, 3).is_none(), "no block opens there")
 }
 
 #[test]

@@ -1,0 +1,102 @@
+// What `weir build --lib` makes of a program (docs/systems.md §29): a library of its `export "C" fn`s,
+// for a host written in C. This says its name, why there is none, and how clang and GNU binutils link
+// one from its object and the runtime's.
+use std::buf::{Buf};
+use std::string::{String};
+use ast::{Item, Program};
+use tool::exec::{Program as Command};
+use tool::files::{file_name};
+use tool::header::{is_taken};
+use tool::request::{Library};
+
+// The library's name of the program at `entry`: its package's, or the file's in no package.
+pub fn name(entry: &[u8], package: Option<&[u8]>) -> &[u8] {
+    if let Some(n) = package { return n };
+    let file = file_name(entry);
+    match file.rsplit_once(b'.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => file,
+    }
+}
+
+// What C calls of `core`, by its names.
+pub fn exports(core: &Program) -> Buf<Buf<u8>> with Alloc {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for i in &core.items {
+        if let Item::Fn(f) = i && let Some(s) = &f.export { out.push(s.clone()) }
+    };
+    out
+}
+
+// Why `exports` make no library `name`, where that is so.
+pub fn refusal(name: &[u8], exports: &[Buf<u8>]) -> Option<String> with Alloc {
+    let word = |c: u8| c is b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z';
+    if !name.iter().all(|c| word(*c)) || name.first().is_none_or(|c| *c is b'0'..=b'9') {
+        return Some(
+            String::from_fmt(
+                f"a library's C names start with its own, and `{name}` is no C identifier: name the file or the package so that it is one",
+            ),
+        )
+    };
+    if exports.is_empty() {
+        return Some(
+            String::from_str(
+                "`--lib` makes a library of the functions C may call, and there is none: write `export \"C\" fn`",
+            ),
+        )
+    };
+    if let Some(s) = exports.iter().find(|s| is_taken(s.as_bytes())) {
+        return Some(
+            String::from_fmt(
+                f"C or C++ has the word `{s}` itself, so no host could call the export: give it another name by `link \"…\"`",
+            ),
+        )
+    };
+    let hook = String::from_fmt(f"{name}_panic");
+    if exports.iter().any(|e| e.as_bytes() == hook.as_bytes()) {
+        return Some(
+            String::from_fmt(
+                f"`{hook}` is the function the host defines to hear of a panic: name the export another way",
+            ),
+        )
+    };
+    None
+}
+
+// The file a library is without `-o`, which `cc -l<name>` finds.
+pub fn file(kind: Library, name: &[u8]) -> Buf<u8> with Alloc {
+    let end = match kind {
+        Shared => "so",
+        Static => "a",
+    };
+    String::from_fmt(f"lib{name}.{end}").into_bytes()
+}
+
+// The version script that shows `exports` alone: it holds back what a `--link-lib` archive brings too.
+pub fn script(exports: &[Buf<u8>]) -> Buf<u8> with Alloc {
+    let out = String::from_str("{ global: ");
+    for e in exports { out.push_fmt(f"{e}; ") };
+    out.push_str("local: *; };\n");
+    out.into_bytes()
+}
+
+// Has `p` link the shared library `out`, whose symbols the script at `script` says; `closed`: one that
+// nothing defines is refused here and not at the host's first call.
+pub fn shares(p: &mut Command, script: &[u8], out: &[u8], closed: Bool) with Alloc {
+    p.args(&["-shared"]);
+    p.arg(String::from_fmt(f"-Wl,--version-script={script}").as_bytes());
+    // The name a host built against the file asks the loader for.
+    p.arg(String::from_fmt(f"-Wl,-soname,{file_name(out)}").as_bytes());
+    // Inside the library its exports are its own, whatever the host defines. `dlclose` leaves it
+    // mapped: a thread that ends later still runs its destructor of the runtime's caches, and the host
+    // may hold its `Str`s.
+    p.args(&["-Wl,-Bsymbolic-functions", "-Wl,-z,nodelete"]);
+    if closed { p.args(&["-Wl,-z,defs"]) }
+}
+
+// Has `p` join what it links into one object, so that `exports` alone are left to clash with another
+// library's; what they do not reach is left out here, since a host's own link may not.
+pub fn joins(p: &mut Command, exports: &[Buf<u8>]) with Alloc {
+    p.args(&["-r", "-nostdlib", "-fuse-ld=bfd", "-Wl,--gc-sections"]);
+    for e in exports { p.arg(String::from_fmt(f"-Wl,-u,{e}").as_bytes()) }
+}

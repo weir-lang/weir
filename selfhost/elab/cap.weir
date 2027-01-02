@@ -487,7 +487,46 @@ pub fn needed_by(cx: &mut Cx, from: usize, f: FnId) with Alloc, Panic {
             "; the type `_` is not known at this call, as inference does not read a later use: write it, on the `let` (`let m: Mutex<HashMap<char, usize>> = …`) or as the call's type arguments (`HashMap::<char, usize>::new()`)",
         )
     };
-    for l in &mut cx.here.lacks { if from <= l.fault { l.by = Some(String::from_fmt(&by)) } }
+    for i in 0..cx.here.lacks.len() {
+        let l = &cx.here.lacks[i];
+        let fault = l.fault;
+        if fault < from { continue };
+        if let Some(c) = &l.cap && let Some(hint) = homed(cx, c, f, &by) {
+            cx.faults[fault].text.push_fmt(&hint)
+        };
+        cx.here.lacks[i].by = Some(String::from_fmt(&by))
+    }
+}
+
+// What to write where the capability `c` is missing at a call of `f`, called `by`, and one in scope is
+// the heap's or the caller's instead: an export's own are the heap's (R-Home clause 2).
+fn homed(cx: &Cx, c: &String, f: FnId, by: &String) -> Option<String> with Alloc, Panic {
+    for &n in &[ALLOC, FREE] {
+        let e = cx.prelude_effect(n);
+        let serves = |r: Region| cx.here.caps.iter().any(
+            |c| cx.prog.includes(c.effect, e) && cx.infer.region(c.region ?? Region::Ambient) == r,
+        );
+        let cap = show::effect(cx, e, NO_TYS);
+        let heaps = String::from_fmt(f"{cap} in heap");
+        if c.as_bytes() == heaps.as_bytes() && serves(Region::Ambient) {
+            return Some(
+                String::from_fmt(
+                    f"; the `{cap}` in scope is the caller's: write `{heaps}` in the row it is of",
+                ),
+            )
+        };
+        if c.as_bytes() == cap.as_bytes()
+            && cx.prog.fn_of(f).export.is_some()
+            && serves(Region::Heap)
+        {
+            return Some(
+                String::from_fmt(
+                    f"; the `{cap}` in scope is the heap's: write `{heaps}` in the row of `{by}` too",
+                ),
+            )
+        }
+    };
+    None
 }
 
 // Says what supplies the capability last found missing.
