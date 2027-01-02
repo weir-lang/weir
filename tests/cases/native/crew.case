@@ -9,8 +9,16 @@ use std::task::{Scope};
 use std::thread::{set_name};
 use std::time::{Duration, sleep};
 
-// How many threads run tasks: those with the name `main` took, among all of the process's, where this runs.
+// How many threads run tasks. One that is over is joined a moment before the kernel has it out of the
+// process's list, so it is the least of many looks.
 fn workers() -> usize with Alloc, Panic, Sys {
+    let least = named();
+    for _ in 0..50 { least = least.min(named()) };
+    least
+}
+
+// The threads with the name `main` took, among all of the process's, where this runs.
+fn named() -> usize with Alloc, Panic, Sys {
     with fs::Blocking;
     let dir = cwd().unwrap().open_dir(b"task").unwrap();
     let n = 0usize;
@@ -22,13 +30,14 @@ fn workers() -> usize with Alloc, Panic, Sys {
     n
 }
 
-// `n` tasks that all wait for a client in the kernel, then the clients, which go in turn.
+// `n` tasks that all wait for a client in the kernel, then the clients, once each task has its thread.
 fn held(n: usize) with Net, Panic {
     let l = Listener::bind(SocketAddr::loopback(0), 64).unwrap();
     let at = l.local_addr().unwrap();
+    let up = atomic(0usize);
     with Scope(open());
-    for _ in 0..n { fork(|| { let _ = l.accept(None); }) };
-    sleep(Duration::from_millis(20));
+    for _ in 0..n { fork(|| { up.fetch_add(1, SeqCst); let _ = l.accept(None); }) };
+    while up.load(SeqCst) < n { sleep(Duration::from_millis(1)) };
     for _ in 0..n { let _ = Socket::connect(at, None); }
 }
 
@@ -56,7 +65,8 @@ fn main() with Alloc, Panic, Reactor, Stdout, Sys, Threads {
         held(8);
         workers()
     };
-    println(f"8 that wait: {if 9 <= few <= 10 { "as many threads" } else { "other" }}");
+    // A thread each and one for `main`; one that goes idle as another is started is a spare.
+    if 9 <= few <= 16 { println("8 that wait: a thread each") } else { println(f"8 that wait: {few} threads") };
     let most = with Blocking(slots(), 10, atomic(false)) {
         held(9);
         workers()
@@ -74,10 +84,10 @@ for d in uring epoll; do (cd /proc/self && WEIR_DEVICE=$d exec "$here/crew"); do
 -- run bash go.sh
 -- out
 one task: 1, 1 thread
-8 that wait: as many threads
+8 that wait: a thread each
 at most 10: 10
 a sleep ends beside a wait
 one task: 1, 1 thread
-8 that wait: as many threads
+8 that wait: a thread each
 at most 10: 10
 a sleep ends beside a wait
