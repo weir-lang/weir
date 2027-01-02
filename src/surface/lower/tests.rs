@@ -287,6 +287,7 @@ fn reference_elaboration_1() {
     let file_struct = item(
         1,
         ast::ItemKind::Struct(ast::Struct {
+            exported: false,
             on_abort: None,
             name: id("File"),
             tparams: Vec::new(),
@@ -421,6 +422,7 @@ fn reference_elaboration_2() {
     let parse_error = item(
         1,
         ast::ItemKind::Enum(ast::Enum {
+            exported: false,
             name: id("ParseError"),
             tparams: Vec::new(),
             attrs: vec![(ast::Attr::Copy, sp(1, 2))],
@@ -445,6 +447,7 @@ fn reference_elaboration_2() {
     let ast_struct = item(
         20,
         ast::ItemKind::Struct(ast::Struct {
+            exported: false,
             on_abort: None,
             name: id("Ast"),
             tparams: Vec::new(),
@@ -627,6 +630,7 @@ fn capability_resolution_and_regions() {
     let link_struct = item(
         1,
         ast::ItemKind::Struct(ast::Struct {
+            exported: false,
             on_abort: None,
             name: id("Link"),
             tparams: Vec::new(),

@@ -1,0 +1,112 @@
+// A library for a host that is not written in Weir: `host.c` links or loads it, `host.py` loads it.
+//
+//     weir build -O --lib shared --header stats.h examples/embed/stats.weir
+//     cc examples/embed/host.c -I. -L. -lstats -Wl,-rpath,. -o host && ./host
+//     python3 examples/embed/host.py ./libstats.so
+//
+// `weir build --lib` needs clang and is for Linux.
+//
+// Each `export "C" fn` is a function of C's: what it takes is numbers and views of the host's
+// memory, which are lent for the call, and what its row names is the library's own, the heap and
+// what a panic does. A `Sample`, an `export "C" struct`, stays in the library between
+// calls: C has a handle of it, which each call checks. `main` is no part of the library: it calls the
+// exports as a host does, so that `weir run` and `weir test` see what a C program would get.
+use std::buf::{Buf};
+use std::panic::{catch_panic};
+use std::string::{println};
+
+/// The middle of `v`, the mean of the two in the middle of an even number, NaN of none.
+/// It copies `v` to sort it.
+pub export "C" fn stats_median(v: &[f64]) -> f64 with Alloc {
+    let sorted = Buf::from_slice(v);
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let s = sorted.as_slice();
+    let half = s.len() / 2;
+    match (s.get(half.saturating_sub(1)), s.get(half)) {
+        (Some(low), Some(high)) => if s.len() % 2 == 0 { (*low + *high) / 2.0 } else { *high },
+        _ => 0.0 / 0.0,
+    }
+}
+
+/// Scales `v` in place so that its largest magnitude is 1. All zeros stay as they are.
+pub export "C" fn stats_normalise(v: &mut [f64]) {
+    let most = 0.0;
+    for x in &*v { most = most.max(x.abs()) };
+    if most > 0.0 { for x in v { *x /= most } }
+}
+
+/// Reads the numbers of `text`, apart by blanks and line ends, into `out`. It answers how many, or
+/// -1 at the first word that is no number. Those `out` has no room for are counted and left out.
+pub export "C" fn stats_parse(text: &[u8], out: &mut [f64]) -> i64 {
+    let count = 0i64;
+    for word in text.split_ascii_whitespace() {
+        let Ok(x) = word.parse_f64() else { return -1 };
+        if let Some(to) = out.get_mut(count.wrap::<usize>()) { *to = x };
+        count +|= 1
+    }
+    count
+}
+
+/// The sum of `v`, or -1 where it is past what an `int64_t` holds. A panic would end the host, so
+/// what may go wrong is answered instead.
+pub export "C" fn stats_total(v: &[i64]) -> i64 {
+    let sum = catch_panic(|| {
+        let sum = 0i64;
+        for x in v { sum += *x }
+        sum
+    });
+    sum.unwrap_or(-1)
+}
+
+/// Numbers that come a few at a time. C has a handle of one, and the library the numbers.
+pub export "C" struct Sample {
+    seen: Buf<f64>,
+}
+
+pub export "C" fn stats_sample_new() -> Sample with Alloc {
+    Sample { seen: Buf::new() }
+}
+
+/// Adds the numbers of `v`.
+pub export "C" fn stats_sample_add(s: &mut Sample, v: &[f64]) with Alloc {
+    s.seen.extend_from_slice(v)
+}
+
+/// The middle of all that were added, as `stats_median` has it.
+pub export "C" fn stats_sample_median(s: &Sample) -> f64 with Alloc {
+    stats_median(&s.seen)
+}
+
+/// Frees the numbers and answers how many there were.
+pub export "C" fn stats_sample_end(s: Sample) -> u64 with Alloc {
+    u64::from(s.seen.len())
+}
+
+/// What the library is.
+pub export "C" fn stats_about() -> Str {
+    "stats 1.0"
+}
+
+fn main() with Alloc, Stdout {
+    println(stats_about());
+    let v = [0.0; 4];
+    let n = stats_parse(b"3 -8 1.5\n4", &mut v);
+    println(f"{n} numbers, median {stats_median(&v):.2}");
+    stats_normalise(&mut v);
+    println(f"{v[0]:.2} {v[1]:.2} {v[2]:.2} {v[3]:.2}");
+    println(
+        f"{stats_parse(b"12 x", &mut v)} {stats_total(&[1, 2, 3])} {stats_total(&[i64::MAX, 1])}",
+    );
+    let s = stats_sample_new();
+    stats_sample_add(&mut s, &[5.0, 1.0]);
+    stats_sample_add(&mut s, &[2.0]);
+    println(f"{stats_sample_median(&s):.2} of {stats_sample_end(s)}")
+}
+
+//> stats 1.0
+//> 4 numbers, median 2.25
+//> 0.38 -1.00 0.19 0.50
+//> -1 6 -1
+//> 2.00 of 3
+//> outcome: value ()
+//> trace:

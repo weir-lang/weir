@@ -174,6 +174,7 @@ impl Parser {
             align,
         } = shape;
         Ok(StructDecl {
+            exported: false,
             name,
             shown,
             destr,
@@ -271,6 +272,7 @@ impl Parser {
             align,
         } = shape;
         Ok(EnumDecl {
+            exported: false,
             name,
             shown,
             destr,
@@ -517,7 +519,11 @@ impl Parser {
                         return self.err("`#[test]` applies only to non-`pub` functions");
                     }
                     Attr::Test => test = true,
-                    Attr::OnAbort(_) if !self.is_kw("struct") => {
+                    Attr::OnAbort(_)
+                        if !self.is_kw("struct")
+                            && !(self.is_kw("export")
+                                && matches!(self.peek_at(2), Tok::Ident(w) if w == "struct")) =>
+                    {
                         return self.err("`#[on_abort = …]` applies only to struct declarations");
                     }
                     Attr::OnAbort(g) => on_abort = Some(g),
@@ -565,8 +571,8 @@ impl Parser {
                     return self.expected("the ABI string `\"C\"` after `export`");
                 }
                 self.bump();
-                if !self.is_kw("fn") {
-                    return self.expected("`fn` after `export \"C\"`");
+                if !["fn", "struct", "enum"].contains(&self.word()) {
+                    return self.expected("`fn`, `struct` or `enum` after `export \"C\"`");
                 }
             }
             if public && !self.is_kw("fn") && !self.is_kw("const") {
@@ -638,8 +644,14 @@ impl Parser {
                     prog.effects.push(e)
                 }
                 ItemKw::Limit => prog.limits.push(self.limit_item(start)?),
-                ItemKw::Struct => prog.structs.push(self.struct_decl(on_abort, start)?),
-                ItemKw::Enum => prog.enums.push(self.enum_decl(start)?),
+                ItemKw::Struct => prog.structs.push(StructDecl {
+                    exported,
+                    ..self.struct_decl(on_abort, start)?
+                }),
+                ItemKw::Enum => prog.enums.push(EnumDecl {
+                    exported,
+                    ..self.enum_decl(start)?
+                }),
                 ItemKw::Fn => {
                     let mut f = self.fn_decl((public, evaluable), test, start)?;
                     f.inline = inline.map(|(h, _)| h);

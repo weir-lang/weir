@@ -1,0 +1,143 @@
+// What an export's C entry does for the values C has by a handle (docs/core.md R-ExportHandle clause
+// 5): it claims each it is given in the runtime's table, takes out those the export takes by value,
+// gives back the others once the body has run, and has the table keep what the export answers.
+use std::buf::{Buf};
+use std::string::{String};
+use native::index::{Fn, Index, Name};
+use native::lower::{Cx};
+use native::mir::{Code, Inst as Do, Lowering, Rep, Rt, Val, load, past};
+use native::types::{Access, Ty, TyId};
+use native::value::{SOME, address_of, is_variant, store};
+use table::{rows};
+
+// What an export does with the value a handle names.
+pub enum Use: forget copy {
+    Shared,
+    Exclusive,
+    Owned,
+}
+
+// A handle claimed until the call returns: it, and whether nobody else may have it meanwhile.
+pub struct Lent: forget copy {
+    id: Val,
+    alone: Val,
+}
+
+// The type whose value a `t` that an export takes is, by a handle, and what the export does with it;
+// `None` where C has a `t` as itself.
+pub fn handle(cx: &Cx, idx: &Index, t: TyId) -> Option<(TyId, Use)> with Panic {
+    let (of, how) = match cx.types.get(t) {
+        Ty::Borrow(Access::Shared, u) => (u, Use::Shared),
+        Ty::Borrow(Access::Mut, u) => (u, Exclusive),
+        _ => (t, Owned),
+    };
+    kind(cx, idx, of)?;
+    Some((of, how))
+}
+
+// The type of the value that an export which answers a `t` hands C by a handle, and whether there may
+// be none.
+pub fn handed(cx: &Cx, idx: &Index, t: TyId) -> Option<(TyId, Bool)> with Panic {
+    let Ty::Named(d, _, args) = cx.types.get(t) else { return None };
+    let some = idx.text(idx.data(d).name) == b"Option";
+    let of = if some { cx.types.tys(args)[0] } else { t };
+    kind(cx, idx, of)?;
+    Some((of, some))
+}
+
+// Which kind of value the table has a `t` as, where its type is declared `export "C"`: a handle of
+// another is refused.
+fn kind(cx: &Cx, idx: &Index, t: TyId) -> Option<Val> with Panic {
+    let Ty::Named(d, _, _) = cx.types.get(t) else { return None };
+    if idx.data(d).exported { Some(Val::Bits(u64::from(d.0))) } else { None }
+}
+
+// Adds to `args` the arguments of the export `d`, which C calls `symbol`, from what C gives, and
+// answers what is lent of them. All are claimed before any is taken out, so that one value given twice
+// is met here.
+pub fn from_c(
+    cx: &mut Cx,
+    idx: &Index,
+    d: &Fn,
+    symbol: &[u8],
+    args: &mut Buf<Val>,
+) -> Buf<Lent> with Lowering {
+    let lent: Buf<Lent> = Buf::new();
+    // Each value to take out: which argument it is, its handle, its block and its type.
+    let taken: Buf<(usize, Val, Val, TyId)> = Buf::new();
+    for &t in rows(&idx.tys, d.params), k in 0usize.. {
+        let id = Val::Param(k.wrap::<u32>());
+        let Some((of, how)) = handle(cx, idx, t) else {
+            args.push(id);
+            continue
+        };
+        let alone = Val::Bits(if how is Shared { 0 } else { 1 });
+        let who = String::from_fmt(f"{symbol}: `{idx.text(name(idx, d, k))}`");
+        let at = reg();
+        let who = Val::Text(text(who.as_bytes()));
+        runtime(
+            Rt::HandleClaim,
+            &[id, kind(cx, idx, of).expect("a handle's type"), alone, who],
+            Some(at),
+        );
+        match how {
+            Owned => taken.push((args.len(), id, Val::Reg(at), of)),
+            _ => lent.push(Lent { id, alone }),
+        };
+        args.push(Val::Reg(at))
+    };
+    for &(k, id, at, of) in &taken {
+        let l = cx.layout(idx, of);
+        args[k] = if l.rep is Rep::Memory {
+            let room = cx.room(idx, of);
+            store(cx, idx, of, at, room);
+            room
+        } else {
+            load(l.rep, at, l.align)
+        };
+        runtime(Rt::HeapFree, &[at], None);
+        runtime(Rt::HandleEnd, &[id], None)
+    };
+    lent
+}
+
+pub fn give_back(lent: &[Lent]) with Panic, Code {
+    for l in lent { runtime(Rt::HandleRelease, &[l.id, l.alone], None) }
+}
+
+// The handle by which C has `v`, the answer of an export, a `t`.
+pub fn to_c(cx: &mut Cx, idx: &Index, v: Val, t: TyId) -> Val with Lowering {
+    let Some((of, maybe)) = handed(cx, idx, t) else { Panic.panic("an answer by a handle") };
+    let l = cx.layout(idx, of);
+    let id = Val::Slot(slot(8, 8));
+    let done = label();
+    let value = v;
+    if maybe {
+        cx.layout(idx, t);
+        let at = address_of(cx, idx, t, v);
+        put(Do::Store(Rep::I64, Val::Bits(0), id, 8));
+        let has = label();
+        put(Do::Branch(is_variant(cx, t, SOME, at), has, done));
+        put(Do::Label(has));
+        let p = past(at, cx.layouts.part(t, SOME, 0).at);
+        value = if l.rep is Rep::Memory { p } else { load(l.rep, p, l.align) }
+    };
+    let block = reg();
+    runtime(Rt::HeapAlloc, &[Val::Bits(l.size), Val::Bits(l.align)], Some(block));
+    store(cx, idx, of, value, Val::Reg(block));
+    let made = reg();
+    runtime(
+        Rt::HandleNew,
+        &[Val::Reg(block), kind(cx, idx, of).expect("a handle's type")],
+        Some(made),
+    );
+    put(Do::Store(Rep::I64, Val::Reg(made), id, 8));
+    put(Do::Jump(done));
+    put(Do::Label(done));
+    load(Rep::I64, id, 8)
+}
+
+// The name of parameter `k` of `d`.
+fn name(idx: &Index, d: &Fn, k: usize) -> Name with Panic {
+    idx.locals[d.body.named.expect("an export has a body") + k]
+}

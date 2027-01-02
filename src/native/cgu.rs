@@ -17,6 +17,7 @@ pub(super) fn splittable(opts: BuildOpts<'_>) -> bool {
         && opts.debug == DebugInfo::None
         && opts.remarks == Remarks::Off
         && opts.sanitizer.is_none()
+        && opts.library.is_none()
 }
 
 pub(super) fn eligible(ir: &str, opts: BuildOpts<'_>) -> bool {

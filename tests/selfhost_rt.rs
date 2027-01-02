@@ -18,20 +18,21 @@ use common::{OutputWithin, Scratch, par_map};
 use selfhost::ASM;
 
 /// The libraries the runtime is made of, each a file of `selfhost/rt`.
-const PARTS: [&str; 14] = [
-    "alone", "arena", "files", "heap", "lock", "malloc", "math", "mem", "reactor", "report",
-    "resolve", "sched", "sim", "trace",
+const PARTS: [&str; 15] = [
+    "alone", "arena", "files", "handles", "heap", "lock", "malloc", "math", "mem", "reactor",
+    "report", "resolve", "sched", "sim", "trace",
 ];
 
 /// Programs that together call every part: tasks and their device ops, files and sockets of the
-/// simulator, groups, cancels, threads, owners, floats, halts.
-const PROGRAMS: [&str; 14] = [
+/// simulator, groups, cancels, threads, owners, floats, halts, handles.
+const PROGRAMS: [&str; 15] = [
     "examples/hello.weir",
     "examples/forkjoin.weir",
     "examples/raft/find_ack.weir",
     "examples/raft/wal_search.weir",
     "examples/http/blocking_selftest.weir",
     "tests/corpus/accept/A-answer-copy.w",
+    "tests/corpus/accept/A-export-handle.w",
     "tests/corpus/accept/A-fs-symlink-long-sim.w",
     "tests/corpus/accept/A-group-cancel-submit-after.w",
     "tests/corpus/accept/A-io-listen-any-serves-loopback.w",

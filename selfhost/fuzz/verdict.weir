@@ -184,8 +184,7 @@ pub fn checked(p: &mut Program, blind: Option<Rule>) -> Result<Option<(Rule, u32
         with Alone;
         // By the rounds that a program is judged in: of the first one alone, what a later leaves out is told.
         if p.items.iter().any(|i| i is Item::Const(_)) {
-            with PanicIsFatal;
-            again(p)
+            if let Some(why) = again(p) { panic(why) }
         } else {
             check_knowing(p, &mut Heads::none(), &mut Evaluated::new())
         };
@@ -195,16 +194,20 @@ pub fn checked(p: &mut Program, blind: Option<Rule>) -> Result<Option<(Rule, u32
     Ok(found)
 }
 
-// The check of `p`, whose `const`s are run where that is needed to know them.
-pub fn again(p: &mut Program) with
+// The check of `p`, whose `const`s are run where that is needed to know them; what the checker panics with,
+// if it does. Its panic is caught within the rounds, where no run of the interpreter is under way: one of
+// those is left by its end alone, and a panic of it ends the process.
+pub fn again(p: &mut Program) -> Option<Str> with
     Lock portable,
     Alloc {alloc: tail} portable,
-    Panic quiet,
+    Fatal terminates quiet,
     Report,
     Refuse,
 {
     with Every;
-    for f in rounds::judged(
+    with PanicIsFatal;
+    let fell: Option<Str> = None;
+    let all = rounds::judged(
         p,
         &mut Heads::none(),
         &[false],
@@ -212,9 +215,21 @@ pub fn again(p: &mut Program) with
         |p, lines| rounds::ran_within(p, lines, |_| Heads::none(), CONST),
         |p, std, e| {
             with Alone;
-            check_knowing(p, std, e)
+            let went = with Fell {
+                check_knowing(p, std, e);
+                Ok(())
+            };
+            // No round comes after one that gave up.
+            if let Err(why) = went {
+                fell = Some(why);
+                e.wanted.clear();
+                e.ahead = false
+            }
         },
-    ).into_iter() { wrong(f.rule, f.at) }
+    );
+    if fell.is_some() { return fell };
+    for f in all.into_iter() { wrong(f.rule, f.at) };
+    None
 }
 
 // What the paths of `p`, which is accepted, come to.

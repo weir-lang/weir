@@ -163,6 +163,8 @@ pub struct DropDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StructDecl {
+    /// `export "C"`: C has its values by handles (R-ExportHandle).
+    pub exported: bool,
     pub name: String,
     /// `as N`: the name the program wrote, which reflection yields (`type_name<T>()`, the one
     /// variant's `v.name`), when the surface's elaboration gave the item another (`Door__m`).
@@ -203,6 +205,8 @@ pub struct VariantDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnumDecl {
+    /// `export "C"`: C has its values by handles (R-ExportHandle).
+    pub exported: bool,
     pub name: String,
     /// `as N`: the name the program wrote, which `type_name<T>()` yields (`StructDecl::shown`).
     pub shown: Option<String>,
@@ -1283,6 +1287,7 @@ impl SpansMut for LimitItem {
 impl SpansMut for StructDecl {
     fn spans_mut(&mut self, f: &mut dyn FnMut(&mut Span)) {
         let StructDecl {
+            exported: _,
             name: _,
             shown: _,
             destr: _,
@@ -1313,6 +1318,7 @@ impl SpansMut for StructDecl {
 impl SpansMut for EnumDecl {
     fn spans_mut(&mut self, f: &mut dyn FnMut(&mut Span)) {
         let EnumDecl {
+            exported: _,
             name: _,
             shown: _,
             destr: _,

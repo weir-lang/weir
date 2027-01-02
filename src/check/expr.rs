@@ -2705,9 +2705,15 @@ impl<'p> Checker<'p> {
         let l = &ctx.locals[root];
         // Through a borrow, the write lands on what the root points at.
         let through = ctx.through_root_borrow(place, root);
-        // A write through a captured borrow leaves the capture itself alone: the closure's
-        // exclusive borrow carries it (R-Spawn's capture rule, `value_writes_in`).
-        if l.captured && matches!(l.kind, LocalKind::Var(_)) && !through {
+        // A write through a captured borrow, or an `&mut` the capture holds, leaves the capture
+        // itself alone: the closure's exclusive borrow carries it (R-Spawn's capture rule,
+        // `value_writes_in`).
+        let through_held = through
+            || !past
+                && self.passes(ctx, place, |c| {
+                    matches!(c, super::places::StorageCell::Referent(Mutability::Mut))
+                });
+        if l.captured && matches!(l.kind, LocalKind::Var(_)) && !through_held {
             ctx.cap_writes.insert(match past {
                 true => CapWrite::Region(root),
                 false => CapWrite::Local(root),
@@ -2726,7 +2732,10 @@ impl<'p> Checker<'p> {
         } else {
             BTreeSet::from([root])
         };
-        let by = through.then(|| BTreeSet::from([root]));
+        // Who writes it, where that says the way: an `&mut` of a lock needs none to what it guards.
+        let l = &ctx.locals[root];
+        let leads = || self.has_mut_borrow(l.ty()) && !self.holder_positions(l.ty()).holds_lock();
+        let by = (through || leads()).then(|| BTreeSet::from([root]));
         self.write_beside(ctx, flow, (&targets, by.as_ref()), span, ctx.via(root));
     }
 
@@ -4347,6 +4356,7 @@ impl<'p> Checker<'p> {
     fn struct_view(&self, s: &StructDecl, span: Span) -> EnumDecl {
         let fields = (s.fields.iter()).map(|f| (f.ty.clone(), f.span)).collect();
         EnumDecl {
+            exported: s.exported,
             name: s.name.clone(),
             shown: s.shown.clone(),
             destr: s.destr,

@@ -1,0 +1,63 @@
+// Values C has by a handle, for tests/cases/native/library_handles.case and tests/native/export.rs.
+use std::buf::{Buf};
+use std::cell::{OnceCell};
+use std::map::{HashMap};
+
+pub export "C" struct Names {
+    of: HashMap<Buf<u8>, i64>,
+    // What two threads may write that hold it at once.
+    asked: Atomic<i64>,
+    first: OnceCell<i64>,
+}
+
+pub export "C" enum Shape {
+    Dot,
+    Box { w: i64, h: i64, name: Box<i64> },
+}
+
+pub export "C" fn names_new() -> Names in heap with Alloc in heap {
+    Names { of: HashMap::new(), asked: atomic(0), first: OnceCell::new() }
+}
+
+pub export "C" fn names_put(n: &mut Names, name: &[u8], to: i64) with Alloc {
+    n.of.insert(name.to_buf(), to);
+}
+
+// How many more names `n` has than `m`.
+pub export "C" fn names_more(n: &Names, m: &Names) -> i64 {
+    let _ = n.asked.fetch_add(1, Relaxed);
+    let _ = n.first.try_set(m.asked.load(Relaxed));
+    n.of.len().wrap::<i64>() -% m.of.len().wrap::<i64>()
+}
+
+pub export "C" fn names_get(n: &Names, name: &[u8]) -> i64 {
+    n.of.get_view(name).copied() ?? -1
+}
+
+// All of `m` into `n`.
+pub export "C" fn names_join(n: &mut Names, m: Names) with Alloc {
+    let Names { of, .. } = m;
+    n.of.extend(of.into_iter())
+}
+
+pub export "C" fn names_end(_n: Names) with Alloc {}
+
+// None of a side below 0.
+pub export "C" fn shape_new(w: i64, h: i64) -> Option<Shape> with Alloc {
+    if w < 0 || h < 0 { return None };
+    Some(if w == 0 { Shape::Dot } else { Shape::Box { w, h, name: Box::new(w) } })
+}
+
+pub export "C" fn shape_area(s: &Shape) -> i64 {
+    match s {
+        Dot => 0,
+        Shape::Box { w, h, .. } => *w *% *h,
+    }
+}
+
+pub export "C" fn shape_end(s: Shape) -> i64 with Alloc {
+    match s {
+        Dot => 0,
+        Shape::Box { name, .. } => *name,
+    }
+}
