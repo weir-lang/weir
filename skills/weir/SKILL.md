@@ -148,7 +148,7 @@ fn main() with Alloc, Panic, Stdout {
 
 Also: `const LIMITS: [u32; 2] = [2, 3];`, `while let Some(x) = it.next()`, `let Some(x) = o else { return };`, `match &v[..] { [b'-', rest @ ..] => …, [b'0'..=b'9', ..] | b"x" => …, _ => … }`, `0 <= i < n`, `for i in (0..n).iter().rev()`, `for x in a, y in b` over two slices of one length, `&v[a..b]`, `trait Size { fn size(&self) -> usize; }`, `b'x'` a byte, `destroy x;` to end a value early.
 
-In a pattern `&` stands before a name or a variant, `Some(&x)`, `&Some(x)`: `for &x in &xs` and `|&x|` copy once. `is Some(2)` and `{:?}` want `.copied()` on an `Option<&Int>`. `for x in &c` is for std's collections; else `for x in c.iter()`.
+In a pattern `&` stands before a name or a variant, `Some(&x)`, `&Some(x)`: `for &x in &xs` and `|&x|` copy once. A `&T` compares, hashes and prints as its `T`: `v.get(0) == Some(&3)`; `is Some(2)` wants `.copied()`. `for x in &c` is for std's collections; else `for x in c.iter()`.
 
 `v[i]` copies a `copy` element, `&v[i]` borrows any; `v.get(i)` answers an `Option<&T>` (of one element, no range). A value leaves a box by `Box::into_inner(b)`, an `Option` field by `.take()`. A container is `impl<T: owned + drops {Alloc}> Stack<T> { … }`.
 

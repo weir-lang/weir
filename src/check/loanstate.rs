@@ -95,6 +95,12 @@ impl Route {
         }
     }
 
+    /// What stands in a closure's body for local `x` of the code it is written in, which it did not
+    /// capture: no number of a local of its own.
+    pub(super) fn outside(x: usize) -> usize {
+        x | 1 << (usize::BITS - 1)
+    }
+
     /// Whether it says more than the last borrow on the way does: that lies at a field.
     pub(super) fn tells(&self) -> bool {
         !self.by.is_empty() && (self.at.iter().rposition(|s| *s == Step::Deref)) > Some(0)

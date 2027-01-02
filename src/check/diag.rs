@@ -294,9 +294,13 @@ pub struct Diag {
     /// causes, a borrow held only inside values of it (`Checker::err_owned`): the parameter,
     /// to whose declaration `owned` is added (`Diag::owned_bound`).
     pub(super) owned: Option<Box<OwnedBound>>,
-    /// R-Canon for a missing `Debug` or `Display` impl of a struct or enum the program's own
-    /// package declares: the impl to write (`Diag::impl_help`).
+    /// R-Canon for a missing impl: the one to write, or what is written instead
+    /// (`Diag::impl_help`).
     pub(super) missing_impl: Option<Box<MissingImpl>>,
+    /// R-Canon that comes down to a trait nothing declares at these arguments: another with the
+    /// same of a part of its expression, or fewer requirements below, is the one told
+    /// (`drop_repeated_wants`).
+    pub(super) lacks: Option<Box<(String, Vec<Ty>, usize)>>,
     /// R-EntryFact or R-OverflowFact at a site a parameter's entry value would discharge, in a
     /// private function declaring no entry facts: the `requires` to write on it
     /// (`Diag::fact_decl`).
@@ -330,17 +334,35 @@ pub(super) struct FactDecl {
     pub(super) recursive: bool,
 }
 
-/// A `Debug` or `Display` impl a struct or enum of the program's own package lacks
-/// (`Diag::impl_help`): the type as its module writes it, with its type parameters.
+/// What is written for want of an impl (`Diag::impl_help`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct MissingImpl {
-    /// `Debug`, else `Display`.
-    pub(super) debug: bool,
-    pub(super) ty: String,
-    pub(super) params: Vec<String>,
-    /// Why `DeriveDebug` does not apply to the instance (its `reflect(Debug)` bound), if not.
-    pub(super) underivable: Option<String>,
+pub(super) enum MissingImpl {
+    /// The impl of `of` for a struct or enum of the program's own package: the type as its
+    /// module writes it, its type parameters, and why the derive does not apply to the instance
+    /// (its `reflect` bound), if it does not.
+    Written {
+        of: StdTrait,
+        ty: String,
+        params: Vec<String>,
+        underivable: Option<String>,
+    },
+    /// What is written where the type's impl is not the program's to give.
+    Instead(&'static str),
 }
+
+/// A trait of std's whose missing impl a message writes: its name in Core W and in its module,
+/// and its derive, empty where it has none.
+pub(super) type StdTrait = [&'static str; 4];
+
+/// `Debug` is the first.
+pub(super) const STD_TRAITS: [StdTrait; 6] = [
+    ["Debug__std__debug", "Debug", "std::debug", "DeriveDebug"],
+    ["Display__std__string", "Display", "std::string", ""],
+    ["Eq__std__cmp", "Eq", "std::cmp", "DeriveEq"],
+    ["Ord__std__cmp", "Ord", "std::cmp", "DeriveOrd"],
+    ["Hash__std__cmp", "Hash", "std::cmp", "DeriveHash"],
+    ["Clone__std__clone", "Clone", "std::clone", "DeriveClone"],
+];
 
 /// What reported a diagnostic: a check, which leaves a `const` whose reach holds it without a
 /// value, or a `const`'s evaluation, which a check of the reach does not wait for (R-Comptime
@@ -444,6 +466,7 @@ impl Diag {
             rewrite: None,
             owned: None,
             missing_impl: None,
+            lacks: None,
             fact_decl: None,
             stage: Stage::Check,
         }
@@ -610,39 +633,53 @@ impl Diag {
         Some((span, atom, function, false, d.recursive))
     }
 
-    /// R-Canon for a `Debug` or `Display` impl a struct or enum of the program's own package
-    /// lacks (`MissingImpl`): the impl to write beside its declaration, in a surface program. A
-    /// `Debug` impl is `DeriveDebug` where every field is `Debug`, else written by hand;
-    /// `Display` has no derive.
+    /// R-Canon for want of an impl (`MissingImpl`), in a surface program: of a struct or enum of
+    /// the program's own package the impl to write beside its declaration, its derive where
+    /// every field has the trait, else by hand; `Display` has no derive.
     pub fn impl_help(&self, sm: &SourceMap) -> Option<String> {
         let m = self.missing_impl.as_deref().filter(|_| sm.surface())?;
-        let (t, tr) = (&m.ty, if m.debug { "Debug" } else { "Display" });
-        let (generics, args) = match m.params.is_empty() {
+        let ([_, tr, module, derive], t, params, underivable) = match m {
+            MissingImpl::Written {
+                of,
+                ty,
+                params,
+                underivable,
+            } => (of, ty, params, underivable),
+            MissingImpl::Instead(what) => return Some((*what).to_string()),
+        };
+        let (generics, args) = match params.is_empty() {
             true => (String::new(), String::new()),
             false => (
                 format!(
                     "<{}>",
-                    m.params
-                        .iter()
-                        .map(|p| format!("{p}: {tr}"))
+                    (params.iter().map(|p| format!("{p}: {tr}")))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                format!("<{}>", m.params.join(", ")),
+                format!("<{}>", params.join(", ")),
             ),
         };
         let head = format!("impl{generics} {tr} for {t}{args}");
-        Some(match (m.debug, &m.underivable) {
-            (true, None) => format!(
-                "write `{head} = DeriveDebug;` beside `{t}`'s declaration, with `use std::debug::{{Debug, DeriveDebug}};`"
+        Some(match underivable {
+            _ if derive.is_empty() => format!(
+                "`{tr}` has no derive: write `{head} {{ fn fmt(&self) with Fmt {{ … }} }}` beside `{t}`'s declaration, with `use {module}::{{{tr}, Fmt}};`"
             ),
-            (true, Some(why)) => format!(
-                "`DeriveDebug` does not apply to `{t}`: {}; write `{head} {{ fn debug(&self) with Fmt {{ … }} }}` by hand, with `use std::debug::{{Debug}};` and `use std::string::{{Fmt}};`",
-                rename(sm, self.span, why)
+            None => format!(
+                "write `{head} = {derive};` beside `{t}`'s declaration, with `use {module}::{{{tr}, {derive}}};`"
             ),
-            (false, _) => format!(
-                "`Display` has no derive: write `{head} {{ fn fmt(&self) with Fmt {{ … }} }}` beside `{t}`'s declaration, with `use std::string::{{Display, Fmt}};`"
-            ),
+            Some(why) => {
+                let (method, fmt) = match *tr {
+                    "Debug" => (
+                        "fn debug(&self) with Fmt { … }",
+                        " and `use std::string::{Fmt};`",
+                    ),
+                    _ => ("…", ""),
+                };
+                format!(
+                    "`{derive}` does not apply to `{t}`: {}; write `{head} {{ {method} }}` by hand, with `use {module}::{{{tr}}};`{fmt}",
+                    rename(sm, self.span, why)
+                )
+            }
         })
     }
 

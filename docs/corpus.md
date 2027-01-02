@@ -7909,6 +7909,12 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-shared-state-atomic-borrowed-mut-in-a-par** ❌ R-SharedState, R-Par: `fetch_add(&mut self.out, …)` borrows `&mut` a field that `Fanout` does not declare `mut`; the branches of the `par` share what it writes besides (R-Par)
 
+**R-slice-unsized-argument-beside-an-override** ❌ W-Type: no type parameter of a function that another runs for, of a `reflect` bound's or of a `const`'s call is given `Slice u8`, and no variant holds one
+
+**R-slice-unsized-pointee** ❌ W-Type: no built-in type is of `Slice u8`: a box, a pointer, a handle, a count, a cell, an array, a slice, or what code takes or answers
+
+**R-slice-unsized-type-argument** ❌ W-Type: no type parameter is given `Slice u8`: a struct's, an enum's, a function's, a handler's, an effect's, a `canon`'s or a built-in's
+
 **R-spawn-box-that-holds-a-borrow-beside-a-writer** ❌ R-Spawn: `use` takes an arena whose `free` writes a node, beside a box of a generic struct that holds a borrow of that node
 
 **R-spawn-callback-that-empties-what-a-shared-writer-backs** ❌ R-Spawn: `em` is handed the option that owns an arena of `b`, whose `free` writes the node `y`, beside a closure that holds a borrow of that node over a perform that may empty the option
@@ -16209,6 +16215,10 @@ A `const`'s initialiser is checked as a body under the compile-time root (`Alloc
 
 A trait effect's `canon` table names the one handler serving it at a type, and `with h = canon E<τ̄>[c̄] { … }` installs it per use, checked as a `with` of the effect's derived trait bound. A handler with `T: reflect(B̄)` walks `T`'s variants and fields with `comptime for`, checked once over abstract field types and run from the frame's type arguments (systems.md §12.5). Rejects are static only unless they carry an `UNCHECKED` line.
 
+**A-canon-a-borrow-of-any-type-beside-a-view** ✅ R-Canon: `canon<T> Eq<&T>` and `canon Eq<&Slice u8>` have no common instance, as no type parameter stands for an unsized type
+
+**R-canon-a-view-as-the-borrow-of-a-parameter** ❌ R-Canon: `canon<T> Size<&T>` serves no `&Slice u8`, nor a bound's `It<&A>` an item that is a view
+
 **R-canon-abstract-abort-edge** ❌ R-Bound
 
 **A-canon-abstract-install** ✅ R-Canon: an installation at a type parameter bounded `canon(Eq)` is checked once against the trait bound and resolved per instance
@@ -16350,6 +16360,8 @@ A trait effect's `canon` table names the one handler serving it at a type, and `
 **R-canon-op-linear** ❌ R-Canon
 
 **R-canon-overlap** ❌ R-Canon
+
+**R-canon-overlap-of-a-borrow-and-every-borrow** ❌ R-Canon: `canon Eq<&Point>` beside `canon<T> Eq<&T>`, and `canon Eq<&Slice u8>` beside `canon<T> Eq<&Slice T>`
 
 **A-canon-pattern-disjoint** ✅ R-Canon: `canon` declarations at `&Int` and `&Bool` share a head and do not overlap
 

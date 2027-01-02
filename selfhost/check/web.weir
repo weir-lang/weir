@@ -162,11 +162,30 @@ const EMPTY: List<Held> = List(0);
 pub struct Path {
     // What each node holds, by node: none that holds nothing.
     sets: Buf<(Dep, List<Held>)>,
+    // By which way each loan, or the value a local was bound to, was reached by name, in order of the nodes:
+    // a row of the unit's (R-Loan clause 30). None where nothing says it.
+    pub ways: Buf<(Dep, u32)>,
 }
 
 impl Path {
     pub fn new() -> Path with Alloc {
-        Path { sets: Buf::new() }
+        Path { sets: Buf::new(), ways: Buf::new() }
+    }
+
+    pub fn way(&self, d: Dep) -> Option<u32> {
+        self.ways.iter().find(|w| w.0 == d).map(|w| w.1)
+    }
+
+    // `d` was reached by way `w`.
+    pub fn leads(&mut self, d: Dep, w: Option<u32>) with Alloc, Panic {
+        self.ways.retain(|x| x.0 != d);
+        let w = w ?? return;
+        let i = self.ways.partition_point(|x| x.0.0 < d.0);
+        self.ways.insert(i, (d, w))
+    }
+
+    pub fn has_ways(&self) -> Bool {
+        !self.ways.is_empty()
     }
 
     fn at(&self, d: Dep) -> Result<usize, usize> {
@@ -176,7 +195,7 @@ impl Path {
 
 impl Clone for Path {
     fn clone(&self) -> Path with Alloc {
-        Path { sets: Buf::from_slice(&self.sets) }
+        Path { sets: Buf::from_slice(&self.sets), ways: Buf::from_slice(&self.ways) }
     }
 }
 
@@ -378,6 +397,12 @@ impl Web {
 
     // What holds `d` holds `to` in its place.
     pub fn renames(&mut self, p: &mut Path, d: Dep, to: Dep) with Alloc, Panic {
+        if p.has_ways() {
+            // One loan stands for each that its row took before: a way is all of theirs, or none's.
+            let w = p.way(d);
+            if w == p.way(to) || !self.is_held(p, to) { p.leads(to, w) } else { p.leads(to, None) };
+            p.leads(d, None)
+        };
         self.maps(p, &BitSet::new(), d, Held { of: to, end: LIVE })
     }
 
@@ -497,9 +522,23 @@ impl Web {
         p.sets.retain(|s| keep(*self.nodes.at(s.0)))
     }
 
+    // Keeps of the ways in `a` and `b` those that both say, and of a loan that one path alone took what that
+    // says; whether that is not what `a` said.
+    fn meets(&self, a: &mut Path, b: &Path) -> Bool with Alloc, Panic {
+        if !a.has_ways() && !b.has_ways() { return false };
+        let lacks = |p: &Path, d: Dep| self.loans.contains(d) && !self.is_held(p, d);
+        let out: Buf<(Dep, u32)> = Buf::new();
+        for &(d, w) in &a.ways { if b.way(d) == Some(w) || lacks(b, d) { out.push((d, w)) } };
+        for &(d, w) in &b.ways { if a.way(d).is_none() && lacks(a, d) { out.push((d, w)) } };
+        out.sort_by_key(|w| w.0.0);
+        let news = out != a.ways;
+        a.ways = out;
+        news
+    }
+
     // Adds to `a` what `b` knows; whether any was new.
     pub fn learns(&mut self, a: &mut Path, b: &Path) -> Bool with Alloc, Panic {
-        let news = false;
+        let news = self.meets(a, b);
         for &(d, l) in &b.sets {
             if self.set(a, d) == l { continue };
             let hs = Buf::from_slice(self.held.at(l));

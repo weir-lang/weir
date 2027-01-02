@@ -1,0 +1,91 @@
+// surface-only R-loan-half-written-by-what-was-given-the-other ❌ R-Loan clause 30, R-Spawn clause 19: A-loan-half-written-by-what-holds-it's neighbours: a method, a branch or `swap` gave the holder the other half, or the task writes the half that is used beside it
+//~ ERROR R-Loan @42
+//~ ERROR R-Loan @44
+//~ ERROR R-Loan @45
+//~ ERROR R-Loan @53
+//~ ERROR R-Loan @54
+//~ ERROR R-Loan @61
+//~ ERROR R-Loan @63
+//~ ERROR R-Loan @64
+//~ ERROR R-Spawn @71
+//~ ERROR R-Loan @78
+//~ ERROR R-Loan @80
+//~ UNCHECKED violation frozen-referent
+use std::task::{Pool, Scope, Tasks};
+
+struct It {
+    s: &mut [Int],
+}
+
+impl It {
+    fn next(&mut self) with Panic {
+        self.s[0] = 7
+    }
+    fn to(&mut self, s: &mut [Int]) {
+        self.s = s
+    }
+}
+
+fn beside(p: &mut Int, f: fn()) -> Int {
+    *p = 1;
+    f();
+    *p
+}
+
+fn halves(s: &mut [Int]) -> (&mut [Int], &mut [Int]) with Panic {
+    s.split_at_mut(2)
+}
+
+fn method(m: &mut [Int]) -> Int with Panic {
+    let (l, r) = halves(m);
+    let it = It { s: r };
+    it.to(&mut *l);
+    let p = &l[0];
+    it.next();
+    *p
+}
+
+fn branch(m: &mut [Int], c: Bool) -> Int with Panic {
+    let (l, r) = halves(m);
+    let it = It { s: r };
+    if c { it.s = &mut *l };
+    let p = &l[0];
+    it.next();
+    *p
+}
+
+fn swapped(m: &mut [Int]) -> Int with Panic {
+    let (l, r) = halves(m);
+    let it = It { s: &mut *r };
+    let q = &mut *l;
+    swap(&mut it.s, &mut q);
+    let p = &l[0];
+    it.next();
+    *p
+}
+
+fn forked(m: &mut [Int]) -> Int with Tasks, Panic {
+    let (l, _) = halves(m);
+    with Scope(open()) {
+        fork(|| { l[0] = 7 });
+        l[1]
+    }
+}
+
+fn carried(m: &mut [Int]) -> Int with Panic {
+    let (l, r) = halves(m);
+    let f = || { r[0] = 5 };
+    beside(&mut r[0], || {
+        l[0] = 3;
+        f()
+    })
+}
+
+fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
+    let xs = [0, 0, 0, 0];
+    let n = method(&mut xs[..]) +% branch(&mut xs[..], true) +% swapped(&mut xs[..]) +% carried(
+        &mut xs[..],
+    );
+    with Pool(slots(), 1, atomic(false)) { n +%= forked(&mut xs[..]) };
+    n
+}

@@ -1,0 +1,48 @@
+// surface-only A-migrate-callback-abort-caught-within-the-handed-closure ✅ The closure that a function hands to an op catches what its callback aborts with, so the abort passes no move (decision 17890)
+//~ OUTCOME value 1
+use std::sched::{migrate};
+
+effect Ys {
+    linear fn ys();
+}
+
+handler Hop: shared strict for Ys {
+    linear fn ys() cont k {
+        migrate();
+        resume k(())
+    }
+}
+
+effect Run {
+    fn run(f: fn() -> Int portable) -> Int;
+}
+
+handler Moves: shared for Run {
+    fn run(f) {
+        with Hop;
+        ys();
+        f() on_abort { ys() }
+    }
+}
+
+effect Leave {
+    raise fn leave(r: Rc<Int>);
+}
+
+handler Catch: shared for Leave with Free {
+    raise fn leave(r) {
+        *r
+    }
+}
+
+fn via(g: fn() -> Int portable with Leave) -> Int with Run, Free portable {
+    run(|| {
+        with Catch;
+        g()
+    })
+}
+
+fn main() -> Int with Alloc {
+    with Moves;
+    via(|| leave(rc(1)))
+}

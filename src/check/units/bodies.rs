@@ -356,7 +356,7 @@ impl<'p> Checker<'p> {
         for (id, reached) in left.reached {
             let reached: BTreeSet<usize> = reached.into_iter().flatten().collect();
             let at = nodes().find(|(_, (x, _))| **x == id).map(|(i, _)| i);
-            if let Some(i) = at.filter(|_| !ctx.unsafe_code) {
+            if let Some(i) = at.filter(|_| ctx.unsafe_code.is_none()) {
                 let ty = &f.params[i].ty;
                 let plain = self.idx.plain_through_shared(ty);
                 let mut named = Vec::new();
@@ -480,6 +480,8 @@ impl<'p> Checker<'p> {
                     .map(|(at, msg, why)| (at, msg, param_fact(&why, &cap_uids)))
                     .collect(),
                 holds,
+                handed: pin.handed,
+                handed_of: pin.handed_of,
                 locked: pin.locked,
                 aborts_held: (self.cb_abort_holds.as_mut())
                     .and_then(|h| h.remove(&p.name))
@@ -1009,7 +1011,13 @@ impl<'p> Checker<'p> {
         // What it stores behind `self`'s fields outlives it; glue never aborts (R-DropRow).
         let who = format!("the drop glue of `{}`", s.name);
         let told = self.leave_self(&ctx, &[(&flow, fixed())], &who, &s.fields);
-        for at in std::mem::take(&mut self.glue_stores) {
+        let stores = std::mem::take(&mut self.glue_stores);
+        // One that no origin follows is told by the types: whoever drops the value sees no call.
+        let fields: Vec<&Ty> = s.fields.iter().map(|f| &f.ty).collect();
+        let unseen = ctx.unsafe_store.or(ctx.unsafe_code).filter(|_| {
+            stores.is_empty() && self.unseen_landing(&fields, &fields, |_| true).is_some()
+        });
+        for at in stores.into_iter().chain(unseen) {
             if !told {
                 self.err(Rule::Store, at, crate::check::expr::UNCONFINED);
             }

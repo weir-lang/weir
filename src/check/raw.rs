@@ -65,7 +65,6 @@ impl<'p> Checker<'p> {
         expected: Option<&Ty>,
     ) -> ExprInfo {
         ctx.unsafe_depth += 1;
-        ctx.unsafe_code = true;
         let info = self.check_block_typed(ctx, flow, b, expected);
         ctx.unsafe_depth -= 1;
         info

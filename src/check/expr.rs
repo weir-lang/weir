@@ -316,6 +316,15 @@ impl<'p> Checker<'p> {
         }
         info.eff.mark_sites(e.span, e.id);
         self.keep_origins(ctx, &info.ty, &mut info.origins);
+        // Only a struct has fields that facts name.
+        if let Ty::Borrow(_, t, _) = &info.ty
+            && info.origins.is_empty()
+            && matches!(**t, Ty::Named(..))
+            && !matches!(e.kind, ExprKind::Const(..))
+            && !ctx.unfollowed.contains(t)
+        {
+            ctx.unfollowed.push((**t).clone());
+        }
         if self.mute == 0 {
             let ty = if flow.dead { &Ty::Never } else { &info.ty };
             types::note_literal(&mut self.literals, e, ty);
@@ -711,7 +720,10 @@ impl<'p> Checker<'p> {
                 ctx.shield = outer;
                 r
             }
-            ExprKind::Unsafe(b) => self.check_unsafe(ctx, flow, b, exp),
+            ExprKind::Unsafe(b) => {
+                ctx.unsafe_code.get_or_insert(span);
+                self.check_unsafe(ctx, flow, b, exp)
+            }
             // A `Str`, or a borrow of bytes, traced as its text (decision 4509).
             ExprKind::Event(x) => {
                 let ix = self.check_expr(ctx, flow, x);
@@ -2539,6 +2551,9 @@ impl<'p> Checker<'p> {
                 }
                 let (pt, pe, _) = self.place_ty(ctx, flow, place);
                 self.site_owns = None;
+                if ctx.unsafe_depth > 0 && origins.is_empty() && self.carries_borrow(&pt) {
+                    ctx.unsafe_store.get_or_insert(span);
+                }
                 self.place_region_writes(ctx, flow, &pe.gets, span);
                 eff.join(pe);
                 if !self.field_escape(&rt, &pt, span) && !self.home_store(ctx, place, &rt, rhs.span)

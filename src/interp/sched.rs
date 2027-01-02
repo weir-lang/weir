@@ -144,8 +144,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         match self.sims[j].state {
             SimState::Ready => true,
             SimState::SlotNext(t) => {
-                let t = self.tables[t].view();
-                !t.ready.is_empty() || t.running_count(self.sims.len()) == 0
+                let table = self.tables[t].view();
+                !table.ready.is_empty()
+                    || table.running_count(self.sims.len()) == 0
+                    || self.lands_any(t)
             }
             SimState::MutexWait(m) => self.mutexes[m].holder.is_none(),
             SimState::Join(g) => self.groups[g].left == 0,
@@ -326,7 +328,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The next thread that can run, in the order they were made and round, but for those that
     /// wait for a continuation of table `t`, as the running one could, and for a branch that has
     /// not begun and asks the scheduler for nothing first (`Sim::asks`): the one it gives way to
-    /// (`before_next`). Such a branch might never give the run back, and what it waits for,
+    /// (`before_next`, `before_reap`). Such a branch might never give the run back, and what it waits for,
     /// spinning, be a task of `t`.
     pub(super) fn next_beside(&self, t: Id) -> Option<usize> {
         let (cur, n) = (self.cur_sim, self.sims.len());
@@ -338,14 +340,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         })
     }
 
-    /// The running thread, in a `slot_next` of table `t`, hands over to thread `j` without a
-    /// choice (`before_next`). It finds continuations ready again and again, so it would never
-    /// wait, and `j` never run. It goes on as any thread that waits for a continuation of `t`.
-    pub(super) fn give_way(&mut self, j: usize, t: Id, env: Env<'p>) -> R<Mode<'p>> {
+    /// The running thread, in a `slot_next` or `slot_reap`, hands over to thread `j` without a
+    /// choice (`before_next`, `before_reap`). It finds what it asks for again and again, so it
+    /// would never wait, and `j` never run. It goes on as any thread that waits in `state`.
+    pub(super) fn give_way(&mut self, j: usize, state: SimState, env: Env<'p>) -> R<Mode<'p>> {
         self.end_transition();
         self.check_awake(j)?;
         let e = self.cur_expr.expect("a call is being evaluated");
-        self.park_current(Some(Mode::Eval(e, env)), SimState::SlotNext(t));
+        self.park_current(Some(Mode::Eval(e, env)), state);
         Ok(self.load(j))
     }
 

@@ -152,6 +152,11 @@ impl ITy {
         ITy::Named("Option".into(), None, vec![t])
     }
 
+    /// Whether a type parameter may stand for it (`Ty::is_sized`).
+    pub fn is_sized(&self) -> bool {
+        !matches!(self, ITy::Slice(_))
+    }
+
     /// The prelude's `Result<t, e>`.
     pub fn result(t: ITy, e: ITy) -> ITy {
         ITy::Named("Result".into(), None, vec![t, e])

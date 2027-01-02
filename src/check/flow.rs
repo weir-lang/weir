@@ -1710,9 +1710,15 @@ pub(super) struct Ctx {
     /// This code writes raw storage no node stands for (R-Footprint clause 7): a closure's
     /// raw writes are the enclosing code's (`note_raw_write`).
     pub(super) raw_writes: bool,
-    /// This code, or a closure it builds, holds an `unsafe` block, which may make a borrow no
+    /// The first `unsafe` block of this code or a closure it builds, which may make a borrow no
     /// origin follows (`ptr_ref`): what a caller may assume it stores is its signature's.
-    pub(super) unsafe_code: bool,
+    pub(super) unsafe_code: Option<Span>,
+    /// The first store of such a borrow in one of them.
+    pub(super) unsafe_store: Option<Span>,
+    /// What the borrows with no origins that code before here made point at (`ptr_ref` of a
+    /// `static`): storage that has some may hold one, so what is read through a borrow of such a
+    /// type may be read through it.
+    pub(super) unfollowed: Vec<Ty>,
     /// The locals naming each region identity, for `region_binder` (`RegionLocals`).
     pub(super) region_locals: RefCell<RegionLocals>,
     /// In a `fn` body: its block and the `&mut` parameters whose stores the exit check reports
@@ -2215,6 +2221,8 @@ impl Ctx {
             region_writes: _,
             raw_writes: _,
             unsafe_code: _,
+            unsafe_store: _,
+            unfollowed: _,
             region_locals: _,
             escaped: _,
         } = self;
@@ -2814,6 +2822,8 @@ impl Ctx {
             region_writes: _,
             raw_writes: _,
             unsafe_code: _,
+            unsafe_store: _,
+            unfollowed: _,
             region_locals: _,
         } = self;
         PassMark {
@@ -3419,6 +3429,10 @@ pub(super) struct Pin {
     /// What the held values reach, and the callback parameters held: the caller checks a
     /// parameter's referent or callback among them.
     pub(super) nodes: BTreeSet<usize>,
+    /// Some of `why` is what a call hands the callback (`CallbackSummary::handed`).
+    pub(super) handed: bool,
+    /// The same of values of these type parameters (`CallbackSummary::handed_of`).
+    pub(super) handed_of: BTreeSet<String>,
     /// Some call runs under a lock (`with_lock`, R-Envelope clause 8): the closure supplied
     /// reaches no scheduling point and does not migrate the task, even through a handler it
     /// installs.
@@ -3458,6 +3472,8 @@ impl Pin {
             }
         }
         self.nodes.extend(o.nodes.iter().copied());
+        self.handed |= o.handed;
+        self.handed_of.extend(o.handed_of.iter().cloned());
         self.locked |= o.locked;
         self.tasks.extend(o.tasks.iter().copied());
         self.task_local |= o.task_local;
@@ -3657,6 +3673,9 @@ pub(super) struct ClosureSig {
     /// Parameters, by index, whose referent the body may hold across a migration point, with
     /// that migration's fact in the enclosing code's terms (R-Migrate).
     pub(super) holds_params: BTreeMap<usize, Fact>,
+    /// Those of them it holds across a move it makes itself, not only across its call of a
+    /// callback, whose own pin carries the hold where the closure is handed on.
+    pub(super) moves_params: BTreeMap<usize, Fact>,
     /// Uids of the closure's own capability parameters (`fn[a: Alloc[r]] |…|`).
     pub(super) cap_param_uids: Vec<usize>,
     /// The capabilities whose state it holds a loan of, exclusive or not, where the backing of
@@ -3713,7 +3732,7 @@ pub(super) struct ClosureSig {
 pub(super) struct Task {
     pub(super) uid: usize,
     pub(super) deps: BTreeSet<usize>,
-    pub(super) copies: Vec<(BTreeSet<usize>, Ty)>,
+    pub(super) copies: Vec<TaskCopy>,
     pub(super) values: Vec<Ty>,
     pub(super) enters: VecSet<usize>,
     pub(super) backs: VecSet<usize>,
@@ -3721,6 +3740,10 @@ pub(super) struct Task {
     pub(super) of: Option<String>,
     pub(super) span: Span,
 }
+
+/// A value a task holds in its frame: what it holds, its type, and the way to all that leads to
+/// where one is known (`Checker::way_behind`).
+pub(super) type TaskCopy = (BTreeSet<usize>, Ty, Option<Route>);
 
 impl Task {
     /// The record the code a literal is written in inherits, its nodes renamed by `g` (those
@@ -3732,7 +3755,7 @@ impl Task {
             uid: self.uid,
             deps: names(&self.deps),
             copies: (self.copies.iter())
-                .map(|(o, t)| (names(o), t.clone()))
+                .map(|(o, t, _)| (names(o), t.clone(), None))
                 .collect(),
             values: self.values.clone(),
             enters: self.enters.clone(),
@@ -3774,6 +3797,17 @@ impl Task {
 }
 
 impl ClosureSig {
+    /// Whether the closure may move the task while it holds what it is handed: by a migration its
+    /// caller's frames see, or by one of a handler it installs, which moves its own frames and
+    /// with them a parameter's referent they hold (`moves_params`).
+    pub(super) fn moves_handed(&self) -> bool {
+        self.eff.migrates() || !self.moves_params.is_empty()
+    }
+    /// Why `moves_handed` holds.
+    pub(super) fn moves_handed_why(&self) -> Fact {
+        let held = self.moves_params.values().flatten().cloned();
+        self.eff.strict_why().into_iter().chain(held).collect()
+    }
     /// Whether its code reads the environment the literal built where it was written: a
     /// captured local, capability or callback. A copy of the value still points there, so a
     /// `held` literal capturing it depends on the local holding it (R-Held clause 4).
@@ -3798,6 +3832,7 @@ impl ClosureSig {
             puts,
             captured_puts,
             holds_params,
+            moves_params,
             cap_param_uids,
             param_backs,
             own_backs,
@@ -3830,6 +3865,7 @@ impl ClosureSig {
             puts: puts.clone(),
             captured_puts: captured_puts.clone(),
             holds_params: holds_params.clone(),
+            moves_params: moves_params.clone(),
             cap_param_uids: cap_param_uids.clone(),
             param_backs: param_backs.clone(),
             own_backs: (own_backs.iter())
